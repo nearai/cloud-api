@@ -96,7 +96,11 @@ pub async fn score(
             {
                 // Extract and validate encryption headers if present
                 let encryption_headers =
-                    match crate::routes::common::validate_encryption_headers(&headers) {
+                    match crate::routes::common::validate_encryption_headers_with_policy(
+                        &headers,
+                        app_state.config.min_e2ee_version,
+                        Some(app_state.metrics_service.as_ref()),
+                    ) {
                         Ok(headers) => headers,
                         Err(err) => return err.into_response(),
                     };

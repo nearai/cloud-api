@@ -1603,3 +1603,50 @@ fn prompt_array_shapes_deserialize_without_422() {
     let token_batches = parse_completion_request(r#"{"model":"m","prompt":[[1,2],[3,4]]}"#);
     assert!(token_batches.prompt.single_text().is_err());
 }
+
+#[test]
+fn gateway_body_mutation_detectors_match_stripped_fields() {
+    use serde_json::json;
+
+    let clean_req: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "deepseek-ai/DeepSeek-V3.1",
+        "messages": [{"role": "user", "content": [{"type": "text", "text": "hello"}]}],
+        "tools": [{"type": "function", "function": {"name": "get_weather"}}],
+        "tool_choice": "auto"
+    }))
+    .unwrap();
+    assert!(!chat::messages_have_cache_control(&clean_req.messages));
+    assert!(!chat::tool_choice_none_strips_tools(&clean_req.extra));
+    assert!(
+        !inference_providers::attested::nearai::contains_stripped_internal_keys(&clean_req.extra)
+    );
+
+    let cached_req: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "deepseek-ai/DeepSeek-V3.1",
+        "messages": [{
+            "role": "user",
+            "content": [{"type": "text", "text": "hello", "cache_control": {"type": "ephemeral"}}]
+        }]
+    }))
+    .unwrap();
+    assert!(chat::messages_have_cache_control(&cached_req.messages));
+
+    let tool_none_req: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "deepseek-ai/DeepSeek-V3.1",
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [{"type": "function", "function": {"name": "get_weather"}}],
+        "tool_choice": "none"
+    }))
+    .unwrap();
+    assert!(chat::tool_choice_none_strips_tools(&tool_none_req.extra));
+
+    let spoofed_req: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "deepseek-ai/DeepSeek-V3.1",
+        "messages": [{"role": "user", "content": "hi"}],
+        "x_placement_affinity": "spoofed"
+    }))
+    .unwrap();
+    assert!(
+        inference_providers::attested::nearai::contains_stripped_internal_keys(&spoofed_req.extra)
+    );
+}

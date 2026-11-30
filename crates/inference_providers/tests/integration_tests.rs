@@ -129,6 +129,7 @@ async fn test_chat_completion_streaming() {
         modalities: None,
         original_request: None,
         upstream_cache_salt: None,
+        raw_body: None,
         extra: std::collections::HashMap::new(),
     };
 
@@ -370,6 +371,7 @@ async fn test_error_handling() {
         modalities: None,
         original_request: None,
         upstream_cache_salt: None,
+        raw_body: None,
         extra: std::collections::HashMap::new(),
     };
 
@@ -467,6 +469,7 @@ async fn test_chat_completion_streaming_with_tool_calls() {
         modalities: None,
         original_request: None,
         upstream_cache_salt: None,
+        raw_body: None,
         extra: std::collections::HashMap::new(),
     };
 
@@ -668,6 +671,7 @@ async fn test_reasoning_content() {
         modalities: None,
         original_request: None,
         upstream_cache_salt: None,
+        raw_body: None,
         extra: std::collections::HashMap::new(),
     };
 

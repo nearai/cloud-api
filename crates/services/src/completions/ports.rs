@@ -129,6 +129,12 @@ pub struct CompletionRequest {
     #[serde(default, skip_serializing, skip_deserializing)]
     pub original_request: Option<serde_json::Value>,
 
+    /// Exact unmodified client wire body bytes for verbatim forwarding to an
+    /// attested NEAR backend when the gateway has not rewritten the request
+    /// body. Never logged, serialized, or persisted.
+    #[serde(skip)]
+    pub raw_body: Option<bytes::Bytes>,
+
     pub extra: std::collections::HashMap<String, serde_json::Value>,
 }
 

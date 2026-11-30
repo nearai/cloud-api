@@ -1161,6 +1161,16 @@ impl inference_providers::BackendVerifier for PoolBackendVerifier {
         &self,
         base_url: &str,
     ) -> Result<reqwest::Client, inference_providers::BackendVerifyError> {
+        self.create_verified_client_with_capabilities(base_url)
+            .await
+            .map(|verified| verified.client)
+    }
+
+    async fn create_verified_client_with_capabilities(
+        &self,
+        base_url: &str,
+    ) -> Result<inference_providers::VerifiedBackendClient, inference_providers::BackendVerifyError>
+    {
         // Fast path: if discovery has already pinned fingerprints for this
         // model's backends, skip the per-bucket attestation round-trip. The
         // shared `fingerprint_state` is updated every discovery cycle (~5 min)
@@ -1182,12 +1192,13 @@ impl inference_providers::BackendVerifier for PoolBackendVerifier {
         let pinned_count = pinned_snapshot.pinned_count();
         if pinned_count > 0 {
             match self.try_pinned_fast_path(base_url, pinned_snapshot).await {
-                Ok(client) => {
+                Ok(verified) => {
                     tracing::debug!(
                         pinned_count,
+                        supports_verbatim_request = verified.supports_verbatim_request,
                         "Fast-path TLS probe succeeded, skipping attestation"
                     );
-                    return Ok(client);
+                    return Ok(verified);
                 }
                 Err(reason) => {
                     tracing::debug!(
@@ -1239,9 +1250,11 @@ impl inference_providers::BackendVerifier for PoolBackendVerifier {
             return Err(format!("Attestation HTTP {status}: {body}").into());
         }
 
-        // The certificate the server presented on this connection. Read it
-        // before `.json()` consumes the response.
+        // Read peer certificate and proxy capability header before `.json()`
+        // consumes the response.
         let observed_fingerprint = peer_spki_fingerprint(&response);
+        let supports_verbatim_request =
+            inference_providers::attested::nearai::response_supports_verbatim_request(&response);
 
         let report: serde_json::Map<String, serde_json::Value> = response
             .json()
@@ -1330,11 +1343,15 @@ impl inference_providers::BackendVerifier for PoolBackendVerifier {
                 .add_fingerprint(fp.clone());
         }
 
-        // 6. Return the client. Its pooled connection is the one that carried
-        //    the report, and step 4 checked that it presented the attested key.
-        //    A reconnect must present that same key (client state is now
-        //    Pinned({fp}) and TLS session resumption is disabled).
-        Ok(client)
+        // 6. Return the client and observed capabilities. Its pooled connection
+        //    is the one that carried the report, and step 4 checked that it
+        //    presented the attested key. A reconnect must present that same key
+        //    (client state is now Pinned({fp}) and TLS session resumption is
+        //    disabled).
+        Ok(inference_providers::VerifiedBackendClient {
+            client,
+            supports_verbatim_request,
+        })
     }
 }
 
@@ -1400,7 +1417,7 @@ impl PoolBackendVerifier {
         &self,
         base_url: &str,
         pinned_snapshot: FingerprintState,
-    ) -> Result<reqwest::Client, String> {
+    ) -> Result<inference_providers::VerifiedBackendClient, String> {
         let client_state = Arc::new(std::sync::RwLock::new(pinned_snapshot));
         let client = self
             .build_bucket_client(client_state)
@@ -1425,7 +1442,7 @@ impl PoolBackendVerifier {
         // connection pool for the subsequent inference request. /v1/models
         // returns a tiny static payload (~1 KB) so this completes instantly
         // in practice.
-        tokio::time::timeout(Duration::from_secs(5), async {
+        let supports_verbatim_request = tokio::time::timeout(Duration::from_secs(5), async {
             let response = request
                 .send()
                 .await
@@ -1434,11 +1451,15 @@ impl PoolBackendVerifier {
                 let status = response.status();
                 return Err(format!("Fast-path probe HTTP {status}"));
             }
+            let verbatim =
+                inference_providers::attested::nearai::response_supports_verbatim_request(
+                    &response,
+                );
             response
                 .bytes()
                 .await
                 .map_err(|e| format!("Failed to drain probe body: {e}"))?;
-            Ok(())
+            Ok(verbatim)
         })
         .await
         .map_err(|_| "Fast-path probe timed out".to_string())??;
@@ -1448,7 +1469,10 @@ impl PoolBackendVerifier {
         // to pin. Discovery (every ~5 min) remains the sole writer of the
         // shared state; contrast with the slow path's lines above that call
         // `shared.add_fingerprint` after a fresh attestation.
-        Ok(client)
+        Ok(inference_providers::VerifiedBackendClient {
+            client,
+            supports_verbatim_request,
+        })
     }
 }
 
@@ -8797,6 +8821,7 @@ mod tests {
             modalities: None,
             original_request: None,
             upstream_cache_salt: None,
+            raw_body: None,
             extra: std::collections::HashMap::new(),
         };
 
@@ -8874,6 +8899,7 @@ mod tests {
             modalities: None,
             original_request: None,
             upstream_cache_salt: None,
+            raw_body: None,
             extra: std::collections::HashMap::new(),
         };
 
@@ -11682,6 +11708,7 @@ mod tests {
             modalities: None,
             original_request: None,
             upstream_cache_salt: None,
+            raw_body: None,
             extra: std::collections::HashMap::new(),
         }
     }

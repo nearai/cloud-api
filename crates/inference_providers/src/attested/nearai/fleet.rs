@@ -346,6 +346,14 @@ pub(super) struct Fleet {
     pub(super) fingerprint_state: Arc<RwLock<FingerprintState>>,
     /// Builds verified clients for lazy index init (None in legacy/test mode).
     pub(super) backend_verifier: Option<Arc<dyn BackendVerifier>>,
+    /// Per-index verbatim-request capability observed during verification or
+    /// responses (`X-NearAI-Verbatim-Request: 1`). Reset whenever the index
+    /// client is cleared or the backend count/keys change.
+    pub(super) index_verbatim: Vec<AtomicBool>,
+    /// Verbatim-request capability observed on a single non-rotation backend
+    /// (`rotation_parts.is_none()`). Never set for multi-backend load-balanced
+    /// canonical URLs so mixed fleets cannot send verbatim headers to old nodes.
+    pub(super) fallback_verbatim: AtomicBool,
 }
 
 impl Fleet {
@@ -363,6 +371,10 @@ impl Fleet {
         backend_verifier: Option<Arc<dyn BackendVerifier>>,
     ) -> Self {
         let channel_binding_failed_at = index_clients.iter().map(|_| Mutex::new(None)).collect();
+        let index_verbatim = index_clients
+            .iter()
+            .map(|_| AtomicBool::new(false))
+            .collect();
         Self {
             pending_rotation: Mutex::new(HashMap::new()),
             signature_rotation: Mutex::new(HashMap::new()),
@@ -390,6 +402,34 @@ impl Fleet {
             verification_semaphore,
             fingerprint_state,
             backend_verifier,
+            index_verbatim,
+            fallback_verbatim: AtomicBool::new(false),
+        }
+    }
+
+    pub(super) fn supports_verbatim_index(&self, index: usize) -> bool {
+        self.index_verbatim
+            .get(index)
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
+
+    pub(super) fn set_index_verbatim(&self, index: usize, supported: bool) {
+        if let Some(flag) = self.index_verbatim.get(index) {
+            flag.store(supported, Ordering::Release);
+        }
+    }
+
+    pub(super) fn supports_verbatim_fallback(&self) -> bool {
+        if self.rotation_parts.is_none() {
+            return self.fallback_verbatim.load(Ordering::Acquire);
+        }
+        let count = self.rotation_count();
+        count > 0 && (0..count).all(|i| self.supports_verbatim_index(i))
+    }
+
+    pub(super) fn observe_fallback_verbatim(&self, supported: bool) {
+        if self.rotation_parts.is_none() {
+            self.fallback_verbatim.store(supported, Ordering::Release);
         }
     }
 
@@ -759,6 +799,9 @@ impl Fleet {
                     *lock(slot) = None;
                 }
             }
+            for flag in &self.index_verbatim {
+                flag.store(false, Ordering::Release);
+            }
             // Index `i` may now reach a different backend.
             for failed_at in &self.channel_binding_failed_at {
                 *lock(failed_at) = None;
@@ -790,6 +833,9 @@ impl Fleet {
             for slot in &self.index_clients {
                 *lock(slot) = None;
             }
+        }
+        for flag in &self.index_verbatim {
+            flag.store(false, Ordering::Release);
         }
         let mut stats = lock(&self.backend_stats);
         for stat in stats.iter_mut() {

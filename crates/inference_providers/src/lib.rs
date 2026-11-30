@@ -293,6 +293,18 @@ impl ProviderTier {
     }
 }
 
+/// Verified backend HTTP client and protocol capabilities observed on the
+/// verification probe (`GET /v1/models` or `GET /v1/attestation/report`).
+#[derive(Clone, Debug)]
+pub struct VerifiedBackendClient {
+    pub client: Client,
+    /// True when the backend advertised `X-NearAI-Verbatim-Request: 1`,
+    /// meaning it hashes received wire request bodies directly (ignoring
+    /// `X-Request-Hash`) and honors `X-NearAI-Include-Usage` and
+    /// `X-NearAI-Cache-Salt` from trusted gateways.
+    pub supports_verbatim_request: bool,
+}
+
 /// Creates a verified `reqwest::Client` with an H2 connection to a specific backend.
 ///
 /// Used by `nearai::Provider` for inline backend verification: when a bucket needs a new
@@ -304,6 +316,21 @@ pub trait BackendVerifier: Send + Sync {
     /// Connect to `base_url`, verify the backend's attestation, and return a client
     /// whose H2 connection is pinned to that verified backend.
     async fn create_verified_client(&self, base_url: &str) -> Result<Client, BackendVerifyError>;
+
+    /// Connect to `base_url`, verify the backend's attestation, and return the
+    /// verified client together with response-header capabilities observed on
+    /// the probe. Defaults to [`Self::create_verified_client`] with
+    /// `supports_verbatim_request = false`.
+    async fn create_verified_client_with_capabilities(
+        &self,
+        base_url: &str,
+    ) -> Result<VerifiedBackendClient, BackendVerifyError> {
+        let client = self.create_verified_client(base_url).await?;
+        Ok(VerifiedBackendClient {
+            client,
+            supports_verbatim_request: false,
+        })
+    }
 }
 
 /// Why [`BackendVerifier::create_verified_client`] failed.

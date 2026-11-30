@@ -399,6 +399,14 @@ pub struct ChatCompletionParams {
     #[serde(skip)]
     pub upstream_cache_salt: Option<UpstreamCacheSalt>,
 
+    /// Exact unmodified client request bytes for verbatim forwarding to an
+    /// attested NEAR backend that supports header-carried gateway controls
+    /// (`X-NearAI-Cache-Salt`, `X-NearAI-Include-Usage`) without `X-Request-Hash`.
+    /// `None` whenever the gateway mutated the request body or translated from
+    /// another API surface. Never serialized or logged.
+    #[serde(skip)]
+    pub raw_body: Option<bytes::Bytes>,
+
     #[serde(flatten)]
     pub extra: std::collections::HashMap<String, serde_json::Value>,
 }

@@ -1171,8 +1171,6 @@ pub fn build_app_with_config_and_options(
     let rate_limit_state = middleware::RateLimitState::default();
 
     // Build individual route groups
-    let auth_routes = build_auth_routes(Arc::new(auth_components.clone()), config.clone());
-
     let completion_routes = build_completion_routes(
         app_state.clone(),
         &auth_components.auth_state_middleware,
@@ -1203,20 +1201,13 @@ pub fn build_app_with_config_and_options(
         rate_limit_state.clone(),
     );
 
-    let organization_credit_service = build_organization_credit_service(&database, &config);
-    let transfer_routes = crate::routes::credit_transfers::routes(
-        organization_credit_service,
-        auth_components.auth_state_middleware.clone(),
-    );
     let management_routes = build_management_router(
         app_state.clone(),
         auth_components.auth_state_middleware.clone(),
     );
 
-    let workspace_routes =
-        build_workspace_routes(app_state.clone(), &auth_components.auth_state_middleware);
-
     let removed_read_routes = routes::unsupported::removed_read_routes();
+    let removed_write_routes = routes::unsupported::removed_write_routes();
 
     let attestation_routes = build_attestation_routes(
         app_state.clone(),
@@ -1273,14 +1264,12 @@ pub fn build_app_with_config_and_options(
         .nest(
             "/v1",
             Router::new()
-                .nest("/auth", auth_routes)
                 .merge(completion_routes)
                 .merge(response_routes)
                 .merge(unsupported_openai_routes)
                 .merge(management_routes)
-                .merge(transfer_routes)
-                .merge(workspace_routes)
                 .merge(removed_read_routes)
+                .merge(removed_write_routes)
                 .merge(attestation_routes.clone())
                 .merge(model_routes)
                 .merge(admin_routes)
@@ -2171,21 +2160,6 @@ async fn swagger_ui_handler() -> Html<String> {
     )
 }
 
-fn build_organization_credit_service(
-    database: &database::Database,
-    config: &ApiConfig,
-) -> Arc<dyn services::organization_credits::OrganizationCreditServiceTrait> {
-    use database::repositories::credit_transfers::CreditTransferRepository;
-    use services::organization_credits::OrganizationCreditService;
-
-    let transfers = Arc::new(CreditTransferRepository::new(
-        database.pool().clone(),
-        &config.credit_allocation,
-    ));
-
-    Arc::new(OrganizationCreditService::new(transfers))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2258,6 +2232,43 @@ mod tests {
         ];
         for (method, path) in removed {
             let app = Router::new().nest("/v1", routes::unsupported::removed_read_routes());
+            let (status, headers, body) = status_and_body(app, method.clone(), path).await;
+            assert_eq!(status, StatusCode::GONE, "{method} {path}");
+            assert_eq!(headers["x-should-retry"], "false", "{method} {path}");
+            assert_eq!(headers["cache-control"], "no-store", "{method} {path}");
+            assert_eq!(
+                body,
+                serde_json::json!({"error": {
+                    "message": "This endpoint has been removed from this API. See the API documentation for its new location.",
+                    "type": "gone",
+                    "param": null,
+                    "code": null,
+                }}),
+                "{method} {path}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn removed_write_routes_return_static_410_without_auth_or_database() {
+        use axum::http::Method;
+        let removed = [
+            (Method::POST, "/v1/organizations"),
+            (Method::POST, "/v1/organizations/o/workspaces"),
+            (Method::POST, "/v1/workspaces/w/api-keys"),
+            (Method::DELETE, "/v1/workspaces/w/api-keys/k"),
+            (Method::PATCH, "/v1/workspaces/w/api-keys/k"),
+            (Method::PATCH, "/v1/workspaces/w/api-keys/k/spend-limit"),
+            (Method::POST, "/v1/organizations/o/credit/transfer"),
+            (Method::POST, "/v1/users/me/access-tokens"),
+            (Method::GET, "/v1/auth/login"),
+            (Method::GET, "/v1/auth/github"),
+            (Method::GET, "/v1/auth/google"),
+            (Method::GET, "/v1/auth/callback"),
+            (Method::POST, "/v1/auth/near"),
+        ];
+        for (method, path) in removed {
+            let app = Router::new().nest("/v1", routes::unsupported::removed_write_routes());
             let (status, headers, body) = status_and_body(app, method.clone(), path).await;
             assert_eq!(status, StatusCode::GONE, "{method} {path}");
             assert_eq!(headers["x-should-retry"], "false", "{method} {path}");
@@ -2352,6 +2363,40 @@ mod tests {
         let (status, _, _) = status_and_body(app.clone(), Method::GET, "/v1/organizations").await;
         assert_eq!(status, StatusCode::GONE);
         let (status, _, _) = status_and_body(app, Method::POST, "/v1/organizations").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn read_and_write_removals_share_paths_and_leave_the_kept_routes() {
+        use axum::http::Method;
+        async fn ok() -> &'static str {
+            "ok"
+        }
+        // The kept balance route stays behind auth next to both 410 groups.
+        let kept = Router::new()
+            .route("/organizations/{id}/usage/balance", get(ok))
+            .layer(from_fn_with_state(
+                offline_auth_state(),
+                middleware::auth::auth_middleware_with_workspace_context,
+            ));
+        let app = Router::new().nest(
+            "/v1",
+            kept.merge(routes::unsupported::removed_read_routes())
+                .merge(routes::unsupported::removed_write_routes()),
+        );
+        for (method, path) in [
+            (Method::GET, "/v1/organizations"),
+            (Method::POST, "/v1/organizations"),
+            (Method::GET, "/v1/organizations/o/workspaces"),
+            (Method::POST, "/v1/organizations/o/workspaces"),
+            (Method::GET, "/v1/workspaces/w/api-keys"),
+            (Method::POST, "/v1/workspaces/w/api-keys"),
+        ] {
+            let (status, _, _) = status_and_body(app.clone(), method.clone(), path).await;
+            assert_eq!(status, StatusCode::GONE, "{method} {path}");
+        }
+        let (status, _, _) =
+            status_and_body(app, Method::GET, "/v1/organizations/o/usage/balance").await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 

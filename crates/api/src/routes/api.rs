@@ -35,34 +35,18 @@ pub struct AppState {
 }
 
 // Import route handlers
-use crate::routes::{organizations::*, users::create_access_token};
 
 /// Build the complete API router with all management endpoints
 pub fn build_management_router(app_state: AppState, auth_state: AuthState) -> Router {
     // Organization routes
-    let org_routes = Router::new()
-        .route("/", axum::routing::post(create_organization))
-        .route(
-            "/{id}/usage/balance",
-            get(crate::routes::usage::get_organization_balance),
-        );
-
-    // Refresh token routes (require refresh token authentication)
-    let refresh_token_routes = Router::new()
-        .route(
-            "/users/me/access-tokens",
-            axum::routing::post(create_access_token),
-        )
-        .with_state(app_state.clone())
-        .layer(from_fn_with_state(
-            auth_state.clone(),
-            crate::middleware::auth::refresh_middleware,
-        ));
+    let org_routes = Router::new().route(
+        "/{id}/usage/balance",
+        get(crate::routes::usage::get_organization_balance),
+    );
 
     // Combine all routes with appropriate auth middleware
     Router::new()
         .nest("/organizations", org_routes)
         .with_state(app_state)
         .layer(from_fn_with_state(auth_state, auth_middleware))
-        .merge(refresh_token_routes)
 }

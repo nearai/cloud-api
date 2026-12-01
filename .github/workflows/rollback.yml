@@ -224,6 +224,7 @@ jobs:
       # Notify a downstream workflow that :prod moved. Optional: skipped when not configured, and a failure here never fails the promotion.
       - name: Check the downstream notification settings
         id: notify-config
+        if: ${{ !cancelled() && steps.retag-prod.outcome == 'success' }}
         env:
           NOTIFY_CLIENT_ID: ${{ secrets.PROMOTION_NOTIFY_CLIENT_ID }}
         run: |
@@ -234,7 +235,7 @@ jobs:
           fi
       - name: Mint a token for the downstream notification
         id: notify-token
-        if: steps.notify-config.outputs.enabled == 'true'
+        if: ${{ !cancelled() && steps.notify-config.outputs.enabled == 'true' }}
         continue-on-error: true
         uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
         with:
@@ -244,7 +245,7 @@ jobs:
           repositories: ${{ secrets.PROMOTION_NOTIFY_REPO }}
           permission-actions: write
       - name: Notify downstream of the :prod change
-        if: steps.notify-token.outcome == 'success'
+        if: ${{ !cancelled() && steps.notify-token.outcome == 'success' }}
         continue-on-error: true
         env:
           GH_TOKEN: ${{ steps.notify-token.outputs.token }}

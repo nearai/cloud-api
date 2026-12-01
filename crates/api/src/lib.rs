@@ -1236,9 +1236,6 @@ pub fn build_app_with_config_and_options(
         },
     );
 
-    let files_routes =
-        build_files_routes(app_state.clone(), &auth_components.auth_state_middleware);
-
     let billing_routes = build_billing_routes(
         domain_services.usage_service.clone(),
         &auth_components.auth_state_middleware,
@@ -1287,7 +1284,6 @@ pub fn build_app_with_config_and_options(
                 .merge(attestation_routes.clone())
                 .merge(model_routes)
                 .merge(admin_routes)
-                .merge(files_routes)
                 .merge(billing_routes)
                 .merge(gateway_routes)
                 .merge(internal_routes)
@@ -2292,8 +2288,21 @@ mod tests {
         let (status, _, _) =
             status_and_body(app.clone(), Method::DELETE, "/v1/organizations").await;
         assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
-        let (status, _, _) = status_and_body(app, Method::GET, "/v1/organizations/o/other").await;
+        let (status, _, _) =
+            status_and_body(app.clone(), Method::GET, "/v1/organizations/o/other").await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+        // Files paths are not registered at all: the app fallback answers 404.
+        for (method, path) in [
+            (Method::GET, "/v1/files"),
+            (Method::GET, "/v1/files/file_1"),
+            (Method::GET, "/v1/files/file_1/content"),
+            (Method::DELETE, "/v1/files/file_1"),
+            (Method::POST, "/v1/files"),
+        ] {
+            let (status, _, body) = status_and_body(app.clone(), method.clone(), path).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}");
+            assert_eq!(body["error"]["message"], "Not found", "{method} {path}");
+        }
     }
 
     #[tokio::test]

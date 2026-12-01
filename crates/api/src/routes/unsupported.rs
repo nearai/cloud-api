@@ -47,6 +47,68 @@ pub async fn unknown_route() -> (
     )
 }
 
+/// Static body for endpoints that have been removed from this API.
+pub const REMOVED_ENDPOINT_MESSAGE: &str =
+    "This endpoint has been removed from this API. See the API documentation for its new location.";
+
+/// Handler for removed endpoints: 410 Gone with a static body, no auth and no
+/// database access. Clients must not retry, and intermediaries must not cache.
+pub async fn removed_endpoint() -> (
+    StatusCode,
+    [(&'static str, &'static str); 2],
+    Json<ErrorResponse>,
+) {
+    (
+        StatusCode::GONE,
+        [
+            (HEADER_SHOULD_RETRY, SHOULD_RETRY_FALSE),
+            ("cache-control", "no-store"),
+        ],
+        Json(ErrorResponse::new(
+            REMOVED_ENDPOINT_MESSAGE.to_string(),
+            "gone".to_string(),
+        )),
+    )
+}
+
+/// Removed read routes, mounted under `/v1` with no auth layer. Only the exact
+/// method+path pairs listed here return 410; other methods keep the app-wide
+/// 404/405 fallbacks.
+pub fn removed_read_routes() -> Router {
+    Router::new()
+        .route("/organizations", get(removed_endpoint))
+        .route(
+            "/organizations/{org_id}/usage/history",
+            get(removed_endpoint),
+        )
+        .route(
+            "/organizations/{org_id}/usage/by-model",
+            get(removed_endpoint),
+        )
+        .route(
+            "/organizations/{org_id}/usage/metrics",
+            get(removed_endpoint),
+        )
+        .route(
+            "/organizations/{org_id}/usage/timeseries",
+            get(removed_endpoint),
+        )
+        .route("/organizations/{org_id}/workspaces", get(removed_endpoint))
+        .route("/workspaces/{workspace_id}/api-keys", get(removed_endpoint))
+        .route(
+            "/workspaces/{workspace_id}/api-keys/{key_id}/usage/history",
+            get(removed_endpoint),
+        )
+        .route(
+            "/organizations/{org_id}/credit/transfers",
+            get(removed_endpoint),
+        )
+        .route(
+            "/organizations/{org_id}/credit/transfer/capacity",
+            get(removed_endpoint),
+        )
+}
+
 /// Fallback for requests that match a route path but not the HTTP method:
 /// the same stable generic envelope as [`unknown_route`], with 405.
 pub async fn method_not_allowed() -> (

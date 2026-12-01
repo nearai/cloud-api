@@ -1216,6 +1216,8 @@ pub fn build_app_with_config_and_options(
     let workspace_routes =
         build_workspace_routes(app_state.clone(), &auth_components.auth_state_middleware);
 
+    let removed_read_routes = routes::unsupported::removed_read_routes();
+
     let attestation_routes = build_attestation_routes(
         app_state.clone(),
         &auth_components.auth_state_middleware,
@@ -1283,6 +1285,7 @@ pub fn build_app_with_config_and_options(
                 .merge(management_routes)
                 .merge(transfer_routes)
                 .merge(workspace_routes)
+                .merge(removed_read_routes)
                 .merge(attestation_routes.clone())
                 .merge(model_routes)
                 .merge(services_routes)
@@ -1729,14 +1732,11 @@ pub fn build_workspace_routes(app_state: AppState, auth_state_middleware: &AuthS
 
     Router::new()
         // Workspace management routes
-        .route(
-            "/organizations/{org_id}/workspaces",
-            get(list_organization_workspaces).post(create_workspace),
-        )
+        .route("/organizations/{org_id}/workspaces", post(create_workspace))
         // Workspace API key management
         .route(
             "/workspaces/{workspace_id}/api-keys",
-            get(list_workspace_api_keys).post(create_workspace_api_key),
+            post(create_workspace_api_key),
         )
         .route(
             "/workspaces/{workspace_id}/api-keys/{key_id}",
@@ -1745,10 +1745,6 @@ pub fn build_workspace_routes(app_state: AppState, auth_state_middleware: &AuthS
         .route(
             "/workspaces/{workspace_id}/api-keys/{key_id}/spend-limit",
             axum::routing::patch(update_api_key_spend_limit),
-        )
-        .route(
-            "/workspaces/{workspace_id}/api-keys/{key_id}/usage/history",
-            get(crate::routes::usage::get_api_key_usage_history),
         )
         .with_state(app_state)
         .layer(from_fn_with_state(
@@ -2202,6 +2198,154 @@ mod tests {
     use super::*;
     use crate::attested_3p_startup::{CHUTES_SUPPORTED_FEATURES, CHUTES_SUPPORTED_SAMPLING_PARAMS};
     use crate::openapi::ApiDoc;
+
+    /// State whose repositories hold an uninitialized pool: any database use panics.
+    fn offline_auth_state() -> AuthState {
+        let pool = database::DbPool::uninitialized();
+        AuthState::new(
+            Arc::new(OAuthManager::new(None, None).unwrap()),
+            Arc::new(MockAuthService {
+                apikey_repository: Arc::new(database::repositories::ApiKeyRepository::new(
+                    pool.clone(),
+                )),
+            }),
+            Arc::new(database::repositories::WorkspaceRepository::new(
+                pool.clone(),
+            )),
+            Arc::new(AdminAccessTokenRepository::new(pool)),
+            Vec::new(),
+            String::new(),
+        )
+    }
+
+    async fn status_and_body(
+        app: Router,
+        method: axum::http::Method,
+        path: &str,
+    ) -> (StatusCode, axum::http::HeaderMap, serde_json::Value) {
+        use tower::ServiceExt;
+        let response = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (
+            status,
+            headers,
+            serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null),
+        )
+    }
+
+    #[tokio::test]
+    async fn removed_read_routes_return_static_410_without_auth_or_database() {
+        use axum::http::Method;
+        let removed = [
+            (Method::GET, "/v1/organizations"),
+            (Method::GET, "/v1/organizations/o/usage/history"),
+            (Method::GET, "/v1/organizations/o/usage/by-model"),
+            (Method::GET, "/v1/organizations/o/usage/metrics"),
+            (Method::GET, "/v1/organizations/o/usage/timeseries"),
+            (Method::GET, "/v1/organizations/o/workspaces"),
+            (Method::GET, "/v1/workspaces/w/api-keys"),
+            (Method::GET, "/v1/workspaces/w/api-keys/k/usage/history"),
+            (Method::GET, "/v1/organizations/o/credit/transfers"),
+            (Method::GET, "/v1/organizations/o/credit/transfer/capacity"),
+        ];
+        for (method, path) in removed {
+            let app = Router::new().nest("/v1", routes::unsupported::removed_read_routes());
+            let (status, headers, body) = status_and_body(app, method.clone(), path).await;
+            assert_eq!(status, StatusCode::GONE, "{method} {path}");
+            assert_eq!(headers["x-should-retry"], "false", "{method} {path}");
+            assert_eq!(headers["cache-control"], "no-store", "{method} {path}");
+            assert_eq!(
+                body,
+                serde_json::json!({"error": {
+                    "message": "This endpoint has been removed from this API. See the API documentation for its new location.",
+                    "type": "gone",
+                    "param": null,
+                    "code": null,
+                }}),
+                "{method} {path}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn removed_read_routes_keep_the_fallback_for_other_methods() {
+        use axum::http::Method;
+        let app = with_app_fallbacks_and_layers(
+            Router::new().nest("/v1", routes::unsupported::removed_read_routes()),
+            middleware::MetricsState {
+                metrics_service: Arc::new(services::metrics::MockMetricsService),
+            },
+            build_cors_layer(config::CorsConfig::default()),
+        );
+        let (status, _, _) =
+            status_and_body(app.clone(), Method::DELETE, "/v1/organizations").await;
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+        let (status, _, _) = status_and_body(app, Method::GET, "/v1/organizations/o/other").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn key_routes_still_require_a_key_next_to_the_removed_routes() {
+        use axum::http::Method;
+        async fn ok() -> &'static str {
+            "ok"
+        }
+        // Same middleware the real check_api_key and inference routes use.
+        let keyed = Router::new()
+            .route("/check_api_key", post(ok))
+            .route("/chat/completions", post(ok))
+            .layer(from_fn_with_state(
+                offline_auth_state(),
+                middleware::auth::auth_middleware_with_workspace_context,
+            ));
+        let app = Router::new().nest(
+            "/v1",
+            keyed.merge(routes::unsupported::removed_read_routes()),
+        );
+        for path in ["/v1/check_api_key", "/v1/chat/completions"] {
+            let (status, _, _) = status_and_body(app.clone(), Method::POST, path).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");
+        }
+        let (status, _, _) = status_and_body(app, Method::GET, "/v1/organizations").await;
+        assert_eq!(status, StatusCode::GONE);
+    }
+
+    #[tokio::test]
+    async fn a_removed_read_shares_its_path_with_the_authenticated_write() {
+        use axum::http::Method;
+        async fn ok() -> &'static str {
+            "ok"
+        }
+        // Same shape as production: the write stays behind auth on the same
+        // path whose GET answers 410.
+        let write = Router::new()
+            .route("/organizations", post(ok))
+            .layer(from_fn_with_state(
+                offline_auth_state(),
+                middleware::auth::auth_middleware_with_workspace_context,
+            ));
+        let app = Router::new().nest(
+            "/v1",
+            write.merge(routes::unsupported::removed_read_routes()),
+        );
+        let (status, _, _) = status_and_body(app.clone(), Method::GET, "/v1/organizations").await;
+        assert_eq!(status, StatusCode::GONE);
+        let (status, _, _) = status_and_body(app, Method::POST, "/v1/organizations").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
 
     /// Regression for issue #781 (M1): the Chutes catalog seed must advertise a
     /// NON-EMPTY `supported_features` / `supported_sampling_parameters` so

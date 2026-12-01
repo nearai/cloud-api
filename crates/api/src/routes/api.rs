@@ -41,26 +41,10 @@ use crate::routes::{organizations::*, users::create_access_token};
 pub fn build_management_router(app_state: AppState, auth_state: AuthState) -> Router {
     // Organization routes
     let org_routes = Router::new()
-        .route("/", get(list_organizations).post(create_organization))
+        .route("/", axum::routing::post(create_organization))
         .route(
             "/{id}/usage/balance",
             get(crate::routes::usage::get_organization_balance),
-        )
-        .route(
-            "/{id}/usage/history",
-            get(crate::routes::usage::get_organization_usage_history),
-        )
-        .route(
-            "/{id}/usage/by-model",
-            get(crate::routes::usage::get_organization_usage_by_model),
-        )
-        .route(
-            "/{id}/usage/metrics",
-            get(crate::routes::usage::get_user_organization_metrics),
-        )
-        .route(
-            "/{id}/usage/timeseries",
-            get(crate::routes::usage::get_user_organization_timeseries),
         );
 
     // Refresh token routes (require refresh token authentication)

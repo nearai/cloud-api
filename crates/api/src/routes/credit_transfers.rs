@@ -7,7 +7,7 @@ use axum::{
     extract::{Extension, Path, Query},
     http::{HeaderMap, StatusCode},
     middleware::from_fn_with_state,
-    routing::{get, post},
+    routing::post,
     Json, Router,
 };
 use jiff::Timestamp;
@@ -41,11 +41,6 @@ fn error(error: anyhow::Error) -> ApiError {
 pub fn routes(service: Arc<dyn OrganizationCreditServiceTrait>, auth: AuthState) -> Router {
     Router::new()
         .route("/organizations/{org_id}/credit/transfer", post(create))
-        .route("/organizations/{org_id}/credit/transfers", get(history))
-        .route(
-            "/organizations/{org_id}/credit/transfer/capacity",
-            get(capacity),
-        )
         .layer(Extension(service))
         .layer(from_fn_with_state(auth, authenticate))
 }

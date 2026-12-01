@@ -221,6 +221,42 @@ jobs:
           fi
           echo "- release: [\`${TAG}\`](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/${TAG})" >> "$GITHUB_STEP_SUMMARY"
 
+      # Notify a downstream workflow that :prod moved. Optional: skipped when not configured, and a failure here never fails the promotion.
+      - name: Check the downstream notification settings
+        id: notify-config
+        env:
+          NOTIFY_CLIENT_ID: ${{ secrets.PROMOTION_NOTIFY_CLIENT_ID }}
+        run: |
+          if [ -n "$NOTIFY_CLIENT_ID" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Downstream notification is not configured; skipped"
+          fi
+      - name: Mint a token for the downstream notification
+        id: notify-token
+        if: steps.notify-config.outputs.enabled == 'true'
+        continue-on-error: true
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ secrets.PROMOTION_NOTIFY_CLIENT_ID }}
+          private-key: ${{ secrets.PROMOTION_NOTIFY_APP_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ secrets.PROMOTION_NOTIFY_REPO }}
+          permission-actions: write
+      - name: Notify downstream of the :prod change
+        if: steps.notify-token.outcome == 'success'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ steps.notify-token.outputs.token }}
+          OWNER: ${{ github.repository_owner }}
+          NOTIFY_REPO: ${{ secrets.PROMOTION_NOTIFY_REPO }}
+          NOTIFY_WORKFLOW: ${{ secrets.PROMOTION_NOTIFY_WORKFLOW }}
+          IMAGE_DIGEST: ${{ steps.resolve.outputs.target_digest }}
+        run: |
+          d="${IMAGE_DIGEST#sha256:}"
+          reason="Rolled back ${IMAGE_NAME}:prod to sha256:${d:0:12}"
+          gh workflow run "$NOTIFY_WORKFLOW" --repo "$OWNER/$NOTIFY_REPO" --ref main -f publish=true -f reason="$reason"
+
   trigger-redeploy:
     name: Trigger the production redeploy
     needs: rollback-prod

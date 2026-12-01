@@ -11,7 +11,7 @@ use utoipa::openapi::{Deprecated, OpenApi};
 use utoipa::Modify;
 
 /// Added at the start of the `check_api_key` description.
-pub const DEPRECATION_NOTE: &str = "**Deprecated:** this endpoint is moving to cloud-platform at the same path; the cloud-platform base URL will be announced. Behaviour may differ in edge cases.";
+pub const DEPRECATION_NOTE: &str = "**Deprecated:** this endpoint will be removed from this API. The removal date has not been set yet.";
 
 /// Operations that move to cloud-platform at the same path.
 pub const MOVED_HOST: &str = "https://cloud-platform.near.ai";

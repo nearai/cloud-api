@@ -12,7 +12,7 @@ use utoipa::{Modify, OpenApi};
 
 ## Deprecations
 
-Operations marked deprecated have moved to https://cloud-platform.near.ai at the same path and will be removed from this API: read operations on 2026-12-04, write operations on 2026-12-07. The Files operations are retired without a replacement and will be removed on 2026-12-04. `GET /v1/organizations/{id}/usage/balance` and `POST /v1/billing/costs` are not deprecated. Inference and content endpoints (chat completions, responses, conversations, embeddings, images, audio, attestation) are unaffected.",
+Operations marked deprecated with a date have moved to https://cloud-platform.near.ai at the same path and will be removed from this API: read operations on 2026-12-04, write operations on 2026-12-07. `POST /v1/check_api_key` is deprecated without a removal date yet. The Files operations are retired without a replacement and will be removed on 2026-12-04. `GET /v1/organizations/{id}/usage/balance` and `POST /v1/billing/costs` are not deprecated. Inference and content endpoints (chat completions, responses, conversations, embeddings, images, audio, attestation) are unaffected.",
         version = "1.0.0",
         contact(
             name = "NEAR AI Team",

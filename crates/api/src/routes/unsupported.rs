@@ -107,6 +107,8 @@ pub fn removed_read_routes() -> Router {
             "/organizations/{org_id}/credit/transfer/capacity",
             get(removed_endpoint),
         )
+        .route("/services", get(removed_endpoint))
+        .route("/services/{service_name}", get(removed_endpoint))
 }
 
 /// Fallback for requests that match a route path but not the HTTP method:

@@ -1226,8 +1226,6 @@ pub fn build_app_with_config_and_options(
 
     let model_routes = build_model_routes(domain_services.models_service.clone());
 
-    let services_routes = build_services_routes(database.pool().clone());
-
     let admin_routes = build_admin_routes_with_options(
         database.clone(),
         &auth_components.auth_state_middleware,
@@ -1288,7 +1286,6 @@ pub fn build_app_with_config_and_options(
                 .merge(removed_read_routes)
                 .merge(attestation_routes.clone())
                 .merge(model_routes)
-                .merge(services_routes)
                 .merge(admin_routes)
                 .merge(files_routes)
                 .merge(billing_routes)
@@ -2260,6 +2257,8 @@ mod tests {
             (Method::GET, "/v1/workspaces/w/api-keys/k/usage/history"),
             (Method::GET, "/v1/organizations/o/credit/transfers"),
             (Method::GET, "/v1/organizations/o/credit/transfer/capacity"),
+            (Method::GET, "/v1/services"),
+            (Method::GET, "/v1/services/web_search"),
         ];
         for (method, path) in removed {
             let app = Router::new().nest("/v1", routes::unsupported::removed_read_routes());

@@ -531,6 +531,7 @@ impl ResponseTemplate {
                         .or_else(|| requested_service_tier.clone()),
                     prompt_token_ids: None,
                     modality: None,
+                    v4_frame_kind: None,
                     extra: Default::default(),
                 });
             }
@@ -586,6 +587,7 @@ impl ResponseTemplate {
                         .or_else(|| requested_service_tier.clone()),
                     prompt_token_ids: None,
                     modality: None,
+                    v4_frame_kind: None,
                     extra: Default::default(),
                 });
             }
@@ -642,6 +644,7 @@ impl ResponseTemplate {
                         .or_else(|| requested_service_tier.clone()),
                     prompt_token_ids: None,
                     modality: None,
+                    v4_frame_kind: None,
                     extra: Default::default(),
                 });
 
@@ -703,6 +706,7 @@ impl ResponseTemplate {
                             .or_else(|| requested_service_tier.clone()),
                         prompt_token_ids: None,
                         modality: None,
+                        v4_frame_kind: None,
                         extra: Default::default(),
                     });
                 }
@@ -724,6 +728,7 @@ impl ResponseTemplate {
                 .or(requested_service_tier),
             prompt_token_ids: None,
             modality: None,
+            v4_frame_kind: None,
             extra: Default::default(),
         });
 
@@ -1798,6 +1803,8 @@ impl crate::InferenceProvider for MockProvider {
             id: format!("img-{}", self.generate_id()),
             created,
             data,
+            usage: None,
+            encrypted_response: None,
         };
 
         // Serialize to raw bytes for TEE verification consistency
@@ -1837,6 +1844,8 @@ impl crate::InferenceProvider for MockProvider {
             id: format!("img-edit-{}", self.generate_id()),
             created,
             data,
+            usage: None,
+            encrypted_response: None,
         };
 
         // Serialize to raw bytes for TEE verification consistency
@@ -1876,6 +1885,8 @@ impl crate::InferenceProvider for MockProvider {
                 completion_tokens: Some(0),
                 prompt_tokens_details: None,
             }),
+            encrypted_response: None,
+            raw_bytes: None,
         })
     }
 
@@ -1924,6 +1935,8 @@ impl crate::InferenceProvider for MockProvider {
                 prompt_tokens: None,
                 total_tokens: Some(total_tokens),
             }),
+            encrypted_response: None,
+            raw_bytes: None,
         };
 
         Ok(response)

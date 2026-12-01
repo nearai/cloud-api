@@ -680,10 +680,14 @@ impl Fleet {
     /// fail to decrypt, turning a retryable 5xx into a misleading
     /// `400 "Decryption failed"`. An exhausted group yields an empty list, and
     /// the caller then surfaces the original 5xx.
-    pub(super) fn fallback_indices_for(
+    /// Like [`Self::fallback_indices_for`], but when `strict_v4_pin` is true
+    /// and a `pinned_pub_key` was supplied, NEVER falls back to unrestricted
+    /// indices if the key group is unknown/empty.
+    pub(super) fn fallback_indices_for_with_policy(
         &self,
         tried: usize,
         pinned_pub_key: Option<&str>,
+        strict_v4_pin: bool,
     ) -> Vec<usize> {
         let count = self.rotation_count();
         let key_group = self.resolve_key_group(pinned_pub_key, count);
@@ -694,6 +698,7 @@ impl Fleet {
                 .copied()
                 .filter(|&index| index != tried)
                 .collect(),
+            None if strict_v4_pin && pinned_pub_key.is_some() => Vec::new(),
             None => (0..count).filter(|&index| index != tried).collect(),
         };
         idxs.sort_by(|&a, &b| {
@@ -710,6 +715,61 @@ impl Fleet {
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
         idxs
+    }
+
+    pub(super) fn fallback_indices_for(
+        &self,
+        tried: usize,
+        pinned_pub_key: Option<&str>,
+    ) -> Vec<usize> {
+        self.fallback_indices_for_with_policy(tried, pinned_pub_key, false)
+    }
+
+    /// Enforce strict model-key pinning for E2EE v4 requests on rotation-enabled
+    /// fleets. Returns `Ok(())` when rotation is disabled (single-endpoint URL)
+    /// or when at least one live backend matches `pinned_pub_key`.
+    ///
+    /// - Cold discovery (`rotation_count() == 0` or empty key map): returns
+    ///   retryable 503 instead of falling back to the unpinned load balancer.
+    /// - Unknown key against a populated key map: returns `NoPubKeyProvider`.
+    pub(super) fn ensure_strict_v4_pin(
+        &self,
+        pinned_pub_key: Option<&str>,
+    ) -> Result<(), crate::CompletionError> {
+        if self.rotation_parts.is_none() {
+            return Ok(());
+        }
+        let Some(pub_key) = pinned_pub_key else {
+            return Ok(());
+        };
+        let count = self.rotation_count();
+        if count == 0 {
+            return Err(crate::CompletionError::HttpError {
+                status_code: 503,
+                message: "Backend encryption key mapping not yet available; retry shortly"
+                    .to_string(),
+                is_external: false,
+            });
+        }
+        let backend_keys = self.backend_keys.read().unwrap_or_else(|e| e.into_inner());
+        if backend_keys.is_empty() {
+            return Err(crate::CompletionError::HttpError {
+                status_code: 503,
+                message: "Backend encryption key mapping not yet available; retry shortly"
+                    .to_string(),
+                is_external: false,
+            });
+        }
+        let normalized = pub_key.to_lowercase();
+        let has_live_match = backend_keys
+            .get(&normalized)
+            .is_some_and(|indices| indices.iter().any(|&idx| idx < count));
+        if !has_live_match {
+            return Err(crate::CompletionError::NoPubKeyProvider(
+                "No live backend holds the requested E2EE v4 model key".to_string(),
+            ));
+        }
+        Ok(())
     }
 
     /// Number of rotation-SNI indices to fan out across, clamped to the
@@ -890,16 +950,38 @@ impl Fleet {
     /// (`no_state`). A `Legacy` decision, an incomplete host map or
     /// snapshot, an unmapped host, or a host outside the pinned E2EE key
     /// group all run the existing path.
+    #[cfg(test)]
     pub(super) fn acquire_index_placed(
         &self,
         messages: &[crate::ChatMessage],
         pinned_pub_key: Option<&str>,
         request: &PlacementRequest,
     ) -> Option<RouteLease> {
+        self.acquire_index_placed_with_hash(messages, pinned_pub_key, request, None)
+    }
+
+    /// Like [`Self::acquire_index_placed`], but accepts an optional request-hash
+    /// routing key used when `messages` is empty (such as E2EE v4 requests whose
+    /// prompt is inside `encrypted_request`) so non-placement traffic spreads
+    /// across the key group instead of piling onto index 0.
+    pub(super) fn acquire_index_placed_with_hash(
+        &self,
+        messages: &[crate::ChatMessage],
+        pinned_pub_key: Option<&str>,
+        request: &PlacementRequest,
+        empty_messages_hash: Option<&str>,
+    ) -> Option<RouteLease> {
         if let Some(lease) = self.try_place(messages, pinned_pub_key, request) {
             return Some(lease);
         }
-        let mut lease = self.acquire_index(messages, pinned_pub_key);
+        let mut lease = if messages.is_empty() {
+            match empty_messages_hash {
+                Some(hash) => self.acquire_systemone_index(hash, pinned_pub_key),
+                None => self.acquire_index(messages, pinned_pub_key),
+            }
+        } else {
+            self.acquire_index(messages, pinned_pub_key)
+        };
         // A request placement did not place on a Fleet whose hosts
         // have published: its latency is still recorded, as
         // `legacy`, so the two paths compare. A Fleet no host of
@@ -1018,6 +1100,18 @@ impl Fleet {
                         if key_group
                             .indices()
                             .is_some_and(|group| !group.contains(&index)) =>
+                    {
+                        demote(&mut record, LegacyReason::KeyGroup);
+                        Err(record)
+                    }
+                    Some(_index)
+                        if pinned_pub_key.is_some()
+                            && !matches!(key_group, KeyGroup::Indices(_))
+                            && !self
+                                .backend_keys
+                                .read()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .is_empty() =>
                     {
                         demote(&mut record, LegacyReason::KeyGroup);
                         Err(record)

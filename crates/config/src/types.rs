@@ -782,14 +782,14 @@ pub const MIN_E2EE_VERSION_ENV: &str = "CLOUD_API_MIN_E2EE_VERSION";
 pub const DEFAULT_MIN_E2EE_VERSION: u8 = 1;
 
 /// Parse `CLOUD_API_MIN_E2EE_VERSION`: unset means the default (1); a set value
-/// must be 1, 2, or 3.
+/// must be 1, 2, 3, or 4.
 fn parse_min_e2ee_version(raw: Option<&str>) -> Result<u8, String> {
     let Some(raw) = raw else {
         return Ok(DEFAULT_MIN_E2EE_VERSION);
     };
-    let invalid = || format!("{MIN_E2EE_VERSION_ENV} must be 1, 2, or 3");
+    let invalid = || format!("{MIN_E2EE_VERSION_ENV} must be 1, 2, 3, or 4");
     let value = raw.trim().parse::<u8>().map_err(|_| invalid())?;
-    if !matches!(value, 1..=3) {
+    if !matches!(value, 1..=4) {
         return Err(invalid());
     }
     Ok(value)
@@ -4055,11 +4055,12 @@ mod min_e2ee_version_tests {
         assert_eq!(parse_min_e2ee_version(Some("1")).unwrap(), 1);
         assert_eq!(parse_min_e2ee_version(Some(" 2 ")).unwrap(), 2);
         assert_eq!(parse_min_e2ee_version(Some("3")).unwrap(), 3);
+        assert_eq!(parse_min_e2ee_version(Some("4")).unwrap(), 4);
     }
 
     #[test]
     fn rejects_out_of_range_and_non_numeric() {
-        for bad in ["0", "4", "-1", "v3", "abc", ""] {
+        for bad in ["0", "5", "-1", "v3", "abc", ""] {
             assert!(parse_min_e2ee_version(Some(bad)).is_err(), "{bad}");
         }
     }

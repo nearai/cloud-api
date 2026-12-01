@@ -20,6 +20,18 @@ pub(super) fn convert_text_request_to_service(
     // are rejected upstream (see unsupported_completion_param) — they have no
     // equivalent under the translate-to-chat path — so they never reach here set.
     let mut extra = request.extra.clone();
+    // Strip reserved internal encryption markers so legacy /v1/completions body
+    // extras can never smuggle encryption headers past the HTTP-header check.
+    super::insert_encryption_headers(
+        &crate::routes::common::EncryptionHeaders {
+            signing_algo: None,
+            client_pub_key: None,
+            model_pub_key: None,
+            encryption_version: None,
+            encrypt_all_fields: None,
+        },
+        &mut extra,
+    );
     if let Some(presence_penalty) = request.presence_penalty {
         extra.insert(
             "presence_penalty".to_string(),

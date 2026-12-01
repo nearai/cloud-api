@@ -280,3 +280,250 @@ async fn mixed_fleet_sends_verbatim_to_upgraded_index_and_legacy_to_old_index() 
     let body_i1: serde_json::Value = serde_json::from_slice(&requests[1].body).unwrap();
     assert_eq!(body_i1["cache_salt"], "org-derived-salt-0123");
 }
+
+#[tokio::test]
+async fn e2ee_v4_cold_backend_receives_exact_raw_bytes_and_parses_v4_responses() {
+    let upstream = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(|request: &wiremock::Request| {
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            if body["stream"] == true {
+                let c0 = json!({
+                    "id": "chatcmpl-v4-sse",
+                    "object": "chat.completion.chunk",
+                    "created": 1,
+                    "model": "synthetic-model",
+                    "encrypted_event": "aabb"
+                });
+                let usage = json!({
+                    "id": "chatcmpl-v4-sse",
+                    "object": "chat.completion.chunk",
+                    "created": 1,
+                    "model": "synthetic-model",
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8},
+                    "encrypted_event": "bbcc"
+                });
+                let end = json!({
+                    "id": "chatcmpl-v4-sse",
+                    "object": "chat.completion.chunk",
+                    "created": 1,
+                    "model": "synthetic-model",
+                    "encrypted_end": "ccdd"
+                });
+                ResponseTemplate::new(200).set_body_raw(
+                    format!("data: {c0}\n\ndata: {usage}\n\ndata: {end}\n\ndata: [DONE]\n\n"),
+                    "text/event-stream",
+                )
+            } else {
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "id": "chatcmpl-v4-json",
+                    "object": "chat.completion",
+                    "created": 1,
+                    "model": "synthetic-model",
+                    "usage": {"prompt_tokens": 4, "completion_tokens": 2, "total_tokens": 6},
+                    "encrypted_response": "aabb"
+                }))
+            }
+        })
+        .expect(2)
+        .mount(&upstream)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/v1/rerank"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "rerank-v4",
+            "model": "synthetic-model",
+            "usage": {"total_tokens": 11},
+            "encrypted_response": "eeff"
+        })))
+        .expect(1)
+        .mount(&upstream)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/v1/score"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "score-v4",
+            "model": "synthetic-model",
+            "usage": {"total_tokens": 7},
+            "encrypted_response": "0011"
+        })))
+        .expect(1)
+        .mount(&upstream)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/v1/images/generations"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "img-v4",
+            "created": 1700000000,
+            "usage": {"images": 2},
+            "encrypted_response": "2233"
+        })))
+        .expect(1)
+        .mount(&upstream)
+        .await;
+
+    // Cold backend: intentionally NOT probed via /v1/models and does NOT send X-NearAI-Verbatim-Request.
+    let provider = Provider::new(Config {
+        base_url: upstream.uri(),
+        api_key: Some("synthetic-backend-token".into()),
+        completion_timeout_seconds: 5,
+        control_timeout_seconds: 5,
+    });
+
+    let v4_headers = || {
+        HashMap::from([
+            (
+                encryption_headers::ENCRYPTION_VERSION.to_string(),
+                json!("4"),
+            ),
+            (
+                encryption_headers::SIGNING_ALGO.to_string(),
+                json!("ed25519"),
+            ),
+            (
+                encryption_headers::CLIENT_PUB_KEY.to_string(),
+                json!("11".repeat(32)),
+            ),
+        ])
+    };
+
+    // 1. Non-streaming v4 chat completion.
+    let raw_chat_json =
+        br#"{"model":"synthetic-model","stream":false,"encrypted_request":"deadbeef"}"#;
+    let mut chat_params = ChatCompletionParams {
+        model: "synthetic-model".to_string(),
+        messages: vec![],
+        temperature: None,
+        top_p: None,
+        max_tokens: None,
+        max_completion_tokens: None,
+        stream: Some(false),
+        stop: None,
+        n: None,
+        request_priority: 0,
+        placement: PlacementContext::default(),
+        frequency_penalty: None,
+        presence_penalty: None,
+        logit_bias: None,
+        logprobs: None,
+        top_logprobs: None,
+        user: None,
+        seed: None,
+        tools: None,
+        tool_choice: None,
+        parallel_tool_calls: None,
+        metadata: None,
+        store: None,
+        stream_options: None,
+        service_tier: None,
+        modalities: None,
+        original_request: None,
+        upstream_cache_salt: Some(UpstreamCacheSalt::new("org-salt".to_string())),
+        raw_body: Some(Bytes::from_static(raw_chat_json)),
+        extra: v4_headers(),
+    };
+    let chat_resp = provider
+        .chat_completion(chat_params.clone(), "v4-hash-1".into())
+        .await
+        .unwrap();
+    assert_eq!(chat_resp.response.id, "chatcmpl-v4-json");
+    assert_eq!(chat_resp.response.usage.total_tokens, 6);
+    assert_eq!(
+        chat_resp.response.extra.get("encrypted_response"),
+        Some(&json!("aabb"))
+    );
+
+    // 2. Streaming v4 chat completion.
+    let raw_chat_sse =
+        br#"{"model":"synthetic-model","stream":true,"encrypted_request":"cafebabe"}"#;
+    chat_params.stream = Some(true);
+    chat_params.raw_body = Some(Bytes::from_static(raw_chat_sse));
+    chat_params.extra = v4_headers();
+    let stream = provider
+        .chat_completion_stream(chat_params, "v4-hash-2".into())
+        .await
+        .unwrap();
+    let events: Vec<_> = stream.try_collect().await.unwrap();
+    assert!(events.iter().any(|ev| {
+        matches!(
+            &ev.chunk,
+            Some(StreamChunk::Chat(c)) if c.extra.get("encrypted_end") == Some(&json!("ccdd"))
+        )
+    }));
+
+    // 3. Rerank v4 passthrough.
+    let raw_rerank = br#"{"model":"synthetic-model","encrypted_request":"11223344"}"#;
+    let rerank_resp = provider
+        .rerank(RerankParams {
+            model: "synthetic-model".to_string(),
+            query: String::new(),
+            documents: vec![],
+            extra: v4_headers(),
+            raw_body: Some(Bytes::from_static(raw_rerank)),
+        })
+        .await
+        .unwrap();
+    assert_eq!(rerank_resp.encrypted_response.as_deref(), Some("eeff"));
+    assert_eq!(rerank_resp.usage.as_ref().unwrap().total_tokens, Some(11));
+    assert!(rerank_resp.raw_bytes.is_some());
+
+    // 4. Score v4 passthrough.
+    let raw_score = br#"{"model":"synthetic-model","encrypted_request":"55667788"}"#;
+    let score_resp = provider
+        .score(
+            ScoreParams {
+                model: "synthetic-model".to_string(),
+                text_1: String::new(),
+                text_2: String::new(),
+                extra: v4_headers(),
+                raw_body: Some(Bytes::from_static(raw_score)),
+            },
+            "score-hash".to_string(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(score_resp.encrypted_response.as_deref(), Some("0011"));
+    assert_eq!(score_resp.usage.as_ref().unwrap().total_tokens, Some(7));
+    assert!(score_resp.raw_bytes.is_some());
+
+    // 5. Image generation v4 passthrough.
+    let raw_img = br#"{"model":"synthetic-model","encrypted_request":"99aabbcc"}"#;
+    let img_resp = provider
+        .image_generation(
+            ImageGenerationParams {
+                model: "synthetic-model".to_string(),
+                prompt: String::new(),
+                n: None,
+                size: None,
+                response_format: None,
+                quality: None,
+                style: None,
+                extra: v4_headers(),
+                raw_body: Some(Bytes::from_static(raw_img)),
+            },
+            "img-hash".to_string(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        img_resp.response.encrypted_response.as_deref(),
+        Some("2233")
+    );
+    assert_eq!(img_resp.response.usage.as_ref().unwrap().images, Some(2));
+
+    let received = upstream.received_requests().await.unwrap();
+    assert_eq!(received.len(), 5);
+    assert_eq!(received[0].body.as_slice(), raw_chat_json);
+    assert_eq!(received[0].headers["x-encryption-version"], "4");
+    assert_eq!(received[0].headers[CACHE_SALT_HEADER], "org-salt");
+    assert_eq!(received[1].body.as_slice(), raw_chat_sse);
+    assert_eq!(received[1].headers[INCLUDE_USAGE_HEADER], "true");
+    assert_eq!(received[2].body.as_slice(), raw_rerank);
+    assert_eq!(received[3].body.as_slice(), raw_score);
+    assert_eq!(received[4].body.as_slice(), raw_img);
+}

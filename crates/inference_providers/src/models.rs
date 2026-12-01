@@ -807,6 +807,15 @@ pub struct AudioOutput {
 
 /// Chat completion streaming chunk (matches OpenAI format)
 ///
+/// Negotiated E2EE v4 Option A SSE frame kind, populated exclusively by the
+/// v4-configured SSE parser (never deserialized from untrusted upstream JSON).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum V4SseFrameKind {
+    Event,
+    End,
+    Abort,
+}
+
 /// Represents a single chunk in a streaming chat completion response.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatCompletionChunk {
@@ -845,6 +854,11 @@ pub struct ChatCompletionChunk {
     /// Modality indicator for Qwen3-Omni streaming ("text" or "audio")
     #[serde(skip_serializing_if = "Option::is_none")]
     pub modality: Option<String>,
+
+    /// Set only by the E2EE v4 SSE parser when a negotiated v4 frame passed
+    /// strict outer validation. Never deserialized from wire JSON.
+    #[serde(skip)]
+    pub v4_frame_kind: Option<V4SseFrameKind>,
 
     /// Preserve any additional top-level fields the upstream emits on a
     /// streaming chunk that we don't have an explicit slot for, so they
@@ -1141,6 +1155,22 @@ pub struct ChatResponseMessage {
     pub reasoning: Option<String>,
 }
 
+impl Default for ChatResponseMessage {
+    fn default() -> Self {
+        Self {
+            role: MessageRole::Assistant,
+            content: None,
+            refusal: None,
+            annotations: None,
+            audio: None,
+            function_call: None,
+            tool_calls: None,
+            reasoning_content: None,
+            reasoning: None,
+        }
+    }
+}
+
 /// Model object (matches OpenAI API)
 /// Describes an OpenAI model offering that can be used with the API.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1251,6 +1281,11 @@ pub enum CompletionError {
     /// Client should refresh their attestation report and retry.
     #[error("No provider found for encryption key: {0}")]
     NoPubKeyProvider(String),
+    /// Upstream model TEE rejected a duplicate E2EE v4 request nonce
+    /// (`error.code == "e2ee_replay"`). Non-retryable client error unless it
+    /// occurred on an internal gateway retry after an earlier retryable error.
+    #[error("Duplicate encrypted request nonce: {0}")]
+    E2eeReplay(String),
     /// The request exceeded the per-call timeout configured on the provider.
     /// Distinct from connection errors: the request was sent and the server is
     /// (probably) still working — retrying the same request would just hit the
@@ -1290,6 +1325,16 @@ pub struct ImageGenerationParams {
     /// Extra parameters for encryption headers and other pass-through data
     #[serde(flatten, skip_serializing_if = "std::collections::HashMap::is_empty")]
     pub extra: std::collections::HashMap<String, serde_json::Value>,
+    /// Verbatim client request body bytes forwarded untouched for E2EE v4 envelopes.
+    #[serde(skip)]
+    pub raw_body: Option<bytes::Bytes>,
+}
+
+/// Plaintext image billing metadata surfaced on E2EE v4 image generation responses.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ImageGenerationUsage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub images: Option<i32>,
 }
 
 /// Response from image generation
@@ -1301,6 +1346,12 @@ pub struct ImageGenerationResponse {
     pub created: i64,
     /// Generated images
     pub data: Vec<ImageData>,
+    /// Optional plaintext usage metadata (for E2EE v4 billing)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<ImageGenerationUsage>,
+    /// E2EE v4 encrypted response payload
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encrypted_response: Option<String>,
 }
 
 /// Individual generated image
@@ -1383,6 +1434,9 @@ pub struct RerankParams {
     /// Extra parameters for future extensions
     #[serde(flatten, skip_serializing_if = "std::collections::HashMap::is_empty")]
     pub extra: std::collections::HashMap<String, serde_json::Value>,
+    /// Verbatim client request body bytes forwarded untouched for E2EE v4 envelopes.
+    #[serde(skip)]
+    pub raw_body: Option<bytes::Bytes>,
 }
 
 /// Response from document reranking
@@ -1397,6 +1451,12 @@ pub struct RerankResponse {
     /// Usage information (optional)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub usage: Option<RerankUsage>,
+    /// E2EE v4 encrypted response payload
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encrypted_response: Option<String>,
+    /// Raw provider response bytes preserved for verbatim E2EE v4 passthrough.
+    #[serde(skip)]
+    pub raw_bytes: Option<Vec<u8>>,
 }
 
 /// A numeric rerank score or its E2EE ciphertext.
@@ -2650,6 +2710,9 @@ pub struct ScoreParams {
     pub text_1: String,
     pub text_2: String,
     pub extra: std::collections::HashMap<String, serde_json::Value>,
+    /// Verbatim client request body bytes forwarded untouched for E2EE v4 envelopes.
+    #[serde(skip)]
+    pub raw_body: Option<bytes::Bytes>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2661,6 +2724,173 @@ pub struct ScoreResponse {
     pub data: Vec<ScoreResult>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub usage: Option<ScoreUsage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encrypted_response: Option<String>,
+    /// Raw provider response bytes preserved for verbatim E2EE v4 passthrough.
+    #[serde(skip)]
+    pub raw_bytes: Option<Vec<u8>>,
+}
+
+/// Parse an E2EE v4 Option A non-streaming chat completion envelope into
+/// `ChatCompletionResponse`, enforcing the strict outer allowlist and non-empty
+/// hex `encrypted_response` while keeping plaintext `ChatCompletionResponse`
+/// deserialization strict.
+pub fn parse_v4_chat_completion_response(
+    raw_bytes: &[u8],
+) -> Result<ChatCompletionResponse, String> {
+    let mut obj = crate::validate_v4_json_envelope(raw_bytes)?;
+    let encrypted_response = obj
+        .remove("encrypted_response")
+        .and_then(|v| v.as_str().map(str::to_string))
+        .ok_or_else(|| "Missing encrypted_response".to_string())?;
+    let id = obj
+        .remove("id")
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_default();
+    let object = obj
+        .remove("object")
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_else(|| "chat.completion".to_string());
+    let created = obj.remove("created").and_then(|v| v.as_i64()).unwrap_or(0);
+    let model = obj
+        .remove("model")
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_default();
+    let service_tier = obj
+        .remove("service_tier")
+        .and_then(|v| v.as_str().map(str::to_string));
+    let usage = match obj.remove("usage") {
+        Some(v) if !v.is_null() => serde_json::from_value::<TokenUsage>(v)
+            .map_err(|e| format!("Invalid E2EE v4 usage metadata: {e}"))?,
+        _ => TokenUsage {
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            total_tokens: 0,
+            prompt_tokens_details: None,
+            completion_tokens_details: None,
+            reasoning_tokens: None,
+        },
+    };
+    let mut extra = std::collections::HashMap::new();
+    extra.insert(
+        "encrypted_response".to_string(),
+        serde_json::Value::String(encrypted_response),
+    );
+    Ok(ChatCompletionResponse {
+        id,
+        object,
+        created,
+        model,
+        choices: Vec::new(),
+        service_tier,
+        system_fingerprint: None,
+        usage,
+        prompt_logprobs: None,
+        prompt_token_ids: None,
+        kv_transfer_params: None,
+        extra,
+    })
+}
+
+/// Parse an E2EE v4 Option A image generation envelope into `ImageGenerationResponse`.
+pub fn parse_v4_image_generation_response(
+    raw_bytes: &[u8],
+) -> Result<ImageGenerationResponse, String> {
+    let mut obj = crate::validate_v4_json_envelope(raw_bytes)?;
+    let encrypted_response = obj
+        .remove("encrypted_response")
+        .and_then(|v| v.as_str().map(str::to_string))
+        .ok_or_else(|| "Missing encrypted_response".to_string())?;
+    let id = obj
+        .remove("id")
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_default();
+    let created = obj.remove("created").and_then(|v| v.as_i64()).unwrap_or(0);
+    let usage = match obj.remove("usage") {
+        Some(v) if !v.is_null() => Some(
+            serde_json::from_value::<ImageGenerationUsage>(v)
+                .map_err(|e| format!("Invalid E2EE v4 image usage metadata: {e}"))?,
+        ),
+        _ => None,
+    };
+    Ok(ImageGenerationResponse {
+        id,
+        created,
+        data: Vec::new(),
+        usage,
+        encrypted_response: Some(encrypted_response),
+    })
+}
+
+/// Parse an E2EE v4 Option A rerank envelope into `RerankResponse`.
+pub fn parse_v4_rerank_response(raw_bytes: &[u8]) -> Result<RerankResponse, String> {
+    let mut obj = crate::validate_v4_json_envelope(raw_bytes)?;
+    let encrypted_response = obj
+        .remove("encrypted_response")
+        .and_then(|v| v.as_str().map(str::to_string))
+        .ok_or_else(|| "Missing encrypted_response".to_string())?;
+    let id = obj
+        .remove("id")
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_default();
+    let model = obj
+        .remove("model")
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_default();
+    let usage = match obj.remove("usage") {
+        Some(v) if !v.is_null() => Some(
+            serde_json::from_value::<RerankUsage>(v)
+                .map_err(|e| format!("Invalid E2EE v4 rerank usage metadata: {e}"))?,
+        ),
+        _ => None,
+    };
+    Ok(RerankResponse {
+        id,
+        model,
+        results: Vec::new(),
+        usage,
+        encrypted_response: Some(encrypted_response),
+        raw_bytes: Some(raw_bytes.to_vec()),
+    })
+}
+
+/// Parse an E2EE v4 Option A score envelope into `ScoreResponse`.
+pub fn parse_v4_score_response(raw_bytes: &[u8]) -> Result<ScoreResponse, String> {
+    let mut obj = crate::validate_v4_json_envelope(raw_bytes)?;
+    let encrypted_response = obj
+        .remove("encrypted_response")
+        .and_then(|v| v.as_str().map(str::to_string))
+        .ok_or_else(|| "Missing encrypted_response".to_string())?;
+    let id = obj
+        .remove("id")
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_default();
+    let object = obj
+        .remove("object")
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_default();
+    let created = obj.remove("created").and_then(|v| v.as_i64()).unwrap_or(0);
+    let model = obj
+        .remove("model")
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_default();
+    let usage = match obj.remove("usage") {
+        Some(v) if !v.is_null() => Some(
+            serde_json::from_value::<ScoreUsage>(v)
+                .map_err(|e| format!("Invalid E2EE v4 score usage metadata: {e}"))?,
+        ),
+        _ => None,
+    };
+    Ok(ScoreResponse {
+        id,
+        object,
+        created,
+        model,
+        data: Vec::new(),
+        usage,
+        encrypted_response: Some(encrypted_response),
+        raw_bytes: Some(raw_bytes.to_vec()),
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2745,4 +2975,85 @@ fn parse_retry_after_secs(value: &str) -> Option<u64> {
         return None;
     }
     value.parse().ok()
+}
+
+#[cfg(test)]
+mod v4_model_tests {
+    use super::*;
+
+    #[test]
+    fn plaintext_response_structs_reject_missing_required_payload_fields() {
+        let chat = br#"{"id":"c1","object":"chat.completion","created":1,"model":"m","usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2},"encrypted_response":"aabb"}"#;
+        assert!(
+            serde_json::from_slice::<ChatCompletionResponse>(chat).is_err(),
+            "plaintext ChatCompletionResponse must require choices"
+        );
+
+        let image = br#"{"id":"img1","created":1,"encrypted_response":"aabb"}"#;
+        assert!(
+            serde_json::from_slice::<ImageGenerationResponse>(image).is_err(),
+            "plaintext ImageGenerationResponse must require data"
+        );
+
+        let rerank = br#"{"id":"rr1","model":"m","encrypted_response":"aabb"}"#;
+        assert!(
+            serde_json::from_slice::<RerankResponse>(rerank).is_err(),
+            "plaintext RerankResponse must require results"
+        );
+
+        let score =
+            br#"{"id":"sc1","object":"list","created":1,"model":"m","encrypted_response":"aabb"}"#;
+        assert!(
+            serde_json::from_slice::<ScoreResponse>(score).is_err(),
+            "plaintext ScoreResponse must require data"
+        );
+    }
+
+    #[test]
+    fn v4_parsers_accept_valid_envelopes_and_reject_malformed_or_plaintext_leaks() {
+        let minimal = br#"{"encrypted_response":"0a1b2c3d"}"#;
+        let chat = parse_v4_chat_completion_response(minimal).expect("minimal v4 chat");
+        assert_eq!(
+            chat.extra.get("encrypted_response"),
+            Some(&serde_json::Value::String("0a1b2c3d".to_string()))
+        );
+        let img = parse_v4_image_generation_response(minimal).expect("minimal v4 image");
+        assert_eq!(img.encrypted_response.as_deref(), Some("0a1b2c3d"));
+        let rerank = parse_v4_rerank_response(minimal).expect("minimal v4 rerank");
+        assert_eq!(rerank.encrypted_response.as_deref(), Some("0a1b2c3d"));
+        let score = parse_v4_score_response(minimal).expect("minimal v4 score");
+        assert_eq!(score.encrypted_response.as_deref(), Some("0a1b2c3d"));
+
+        let bad_payloads: &[&[u8]] = &[
+            br#"{"encrypted_response":""}"#,
+            br#"{"encrypted_response":"abc"}"#,
+            br#"{"encrypted_response":"zzzz"}"#,
+            br#"{"encrypted_response":"aabb","choices":[]}"#,
+            br#"{"encrypted_response":"aabb","results":[]}"#,
+            br#"{"encrypted_response":"aabb","data":[]}"#,
+            br#"{"encrypted_response":"aabb","unexpected":1}"#,
+        ];
+        for bad in bad_payloads {
+            assert!(
+                parse_v4_chat_completion_response(bad).is_err(),
+                "chat v4 parser must reject {:?}",
+                String::from_utf8_lossy(bad)
+            );
+            assert!(
+                parse_v4_image_generation_response(bad).is_err(),
+                "image v4 parser must reject {:?}",
+                String::from_utf8_lossy(bad)
+            );
+            assert!(
+                parse_v4_rerank_response(bad).is_err(),
+                "rerank v4 parser must reject {:?}",
+                String::from_utf8_lossy(bad)
+            );
+            assert!(
+                parse_v4_score_response(bad).is_err(),
+                "score v4 parser must reject {:?}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+    }
 }

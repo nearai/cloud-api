@@ -176,6 +176,20 @@ pub async fn embeddings(
         Ok(headers) => headers,
         Err(err) => return err.into_response(),
     };
+    if encryption_headers.is_e2ee_v4() {
+        if let Err(err) = crate::routes::common::reject_auto_redact_for_v4(&headers) {
+            return err.into_response();
+        }
+        if let Err(err) = crate::routes::common::require_attestation_for_v4(
+            model.attestation_supported,
+            &model_name,
+        ) {
+            return err.into_response();
+        }
+        if let Err(err) = crate::routes::common::validate_e2ee_v4_outer_envelope(&body, false) {
+            return err.into_response();
+        }
+    }
     let mut extra = std::collections::HashMap::new();
     insert_encryption_headers(&encryption_headers, &mut extra);
 
@@ -185,6 +199,13 @@ pub async fn embeddings(
         .await
     {
         Ok(response_bytes) => {
+            if encryption_headers.is_e2ee_v4() {
+                if let Err(err) =
+                    crate::routes::common::require_v4_encrypted_response_bytes(&response_bytes)
+                {
+                    return err.into_response();
+                }
+            }
             // Minimal deserialization: extract only usage for billing
             #[derive(serde::Deserialize)]
             struct UsageExtract {

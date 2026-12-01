@@ -329,6 +329,7 @@ fn make_chat_chunk(id: &str) -> inference_providers::StreamChunk {
         service_tier: None,
         prompt_token_ids: None,
         modality: None,
+        v4_frame_kind: None,
         extra: Default::default(),
     })
 }
@@ -372,6 +373,7 @@ fn chat_stream_chunk_with_usage(
         service_tier: None,
         prompt_token_ids: None,
         modality: None,
+        v4_frame_kind: None,
         extra: Default::default(),
     }
 }
@@ -1039,6 +1041,7 @@ fn make_chat_chunk_with_choice(
         service_tier: None,
         prompt_token_ids: None,
         modality: None,
+        v4_frame_kind: None,
         extra: Default::default(),
     })
 }
@@ -1260,6 +1263,7 @@ fn test_stream_chunk_serialization_preserves_field_order() {
         service_tier: None,
         prompt_token_ids: None,
         modality: None,
+        v4_frame_kind: None,
         extra: Default::default(),
     };
 

@@ -35,8 +35,27 @@ pub async fn score(
         request.model, api_key.organization.id, api_key.workspace.id.0
     );
 
-    // Validate the request
-    if let Err(error) = request.validate() {
+    // Extract and validate encryption headers before body validation so E2EE v4
+    // outer envelopes without plaintext text_1/text_2 are validated strictly.
+    let encryption_headers = match crate::routes::common::validate_encryption_headers_with_policy(
+        &headers,
+        app_state.config.min_e2ee_version,
+        Some(app_state.metrics_service.as_ref()),
+    ) {
+        Ok(headers) => headers,
+        Err(err) => return err.into_response(),
+    };
+
+    if encryption_headers.is_e2ee_v4() {
+        if let Err(err) = crate::routes::common::reject_auto_redact_for_v4(&headers) {
+            return err.into_response();
+        }
+        if let Err(err) =
+            crate::routes::common::validate_e2ee_v4_outer_envelope(&body_hash.body_bytes, false)
+        {
+            return err.into_response();
+        }
+    } else if let Err(error) = request.validate() {
         return (
             StatusCode::BAD_REQUEST,
             ResponseJson(ErrorResponse::new(
@@ -81,6 +100,14 @@ pub async fn score(
         }
     };
     let model_id = model.id;
+    if encryption_headers.is_e2ee_v4() {
+        if let Err(err) = crate::routes::common::require_attestation_for_v4(
+            model.attestation_supported,
+            &request.model,
+        ) {
+            return err.into_response();
+        }
+    }
     let organization_id = api_key.organization.id.0;
 
     // Call completion service which handles concurrent request limiting
@@ -94,16 +121,6 @@ pub async fn score(
             &request.model,
             body_hash.hash.clone(),
             {
-                // Extract and validate encryption headers if present
-                let encryption_headers =
-                    match crate::routes::common::validate_encryption_headers_with_policy(
-                        &headers,
-                        app_state.config.min_e2ee_version,
-                        Some(app_state.metrics_service.as_ref()),
-                    ) {
-                        Ok(headers) => headers,
-                        Err(err) => return err.into_response(),
-                    };
                 let mut extra = std::collections::HashMap::new();
                 insert_encryption_headers(&encryption_headers, &mut extra);
 
@@ -112,12 +129,32 @@ pub async fn score(
                     text_1: request.text_1.clone(),
                     text_2: request.text_2.clone(),
                     extra,
+                    raw_body: encryption_headers
+                        .is_e2ee_v4()
+                        .then(|| body_hash.body_bytes.clone()),
                 }
             },
         )
         .await
     {
         Ok(response) => {
+            if encryption_headers.is_e2ee_v4() {
+                let Some(raw_bytes) = response.raw_bytes.as_deref() else {
+                    return (
+                        StatusCode::BAD_GATEWAY,
+                        ResponseJson(ErrorResponse::new(
+                            "Upstream did not return raw bytes for E2EE v4 response".to_string(),
+                            "server_error".to_string(),
+                        )),
+                    )
+                        .into_response();
+                };
+                if let Err(err) =
+                    crate::routes::common::require_v4_encrypted_response_bytes(raw_bytes)
+                {
+                    return err.into_response();
+                }
+            }
             let organization_id = api_key.organization.id.0;
             let workspace_id = api_key.workspace.id.0;
 
@@ -180,7 +217,20 @@ pub async fn score(
             {
                 return response;
             }
-            with_billing_inference_id(ResponseJson(response).into_response(), inference_id)
+            let http_response = if response.encrypted_response.is_some() {
+                if let Some(raw_bytes) = response.raw_bytes {
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(raw_bytes))
+                        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+                } else {
+                    ResponseJson(response).into_response()
+                }
+            } else {
+                ResponseJson(response).into_response()
+            };
+            with_billing_inference_id(http_response, inference_id)
         }
         Err(e) => {
             let (status_code, error_type, message) = match e {
@@ -192,19 +242,27 @@ pub async fn score(
                     status_code,
                     message,
                 } => {
-                    tracing::error!(
-                        model = %request.model,
-                        upstream_status = status_code,
-                        error_message_len = message.len(),
-                        "Score provider error"
+                    let classified = super::embeddings::classify_provider_error_with(
+                        status_code,
+                        message.clone(),
+                        "Scoring failed. Please try again later.",
                     );
-                    let http_status = StatusCode::from_u16(status_code)
-                        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-                    (
-                        http_status,
-                        "server_error",
-                        "Scoring failed. Please try again later.".to_string(),
-                    )
+                    if classified.0.is_client_error() {
+                        tracing::warn!(
+                            model = %request.model,
+                            upstream_status = status_code,
+                            error_message_len = message.len(),
+                            "Score rejected by upstream with client error"
+                        );
+                    } else {
+                        tracing::error!(
+                            model = %request.model,
+                            upstream_status = status_code,
+                            error_message_len = message.len(),
+                            "Score provider error"
+                        );
+                    }
+                    classified
                 }
                 services::completions::ports::CompletionError::InvalidModel(msg) => {
                     tracing::warn!("Score model not found");

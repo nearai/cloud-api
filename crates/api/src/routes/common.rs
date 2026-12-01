@@ -364,6 +364,130 @@ pub struct EncryptionHeaders {
     pub encrypt_all_fields: Option<String>,
 }
 
+impl EncryptionHeaders {
+    /// True when the client requested E2EE v4 (`X-Encryption-Version: 4`).
+    pub fn is_e2ee_v4(&self) -> bool {
+        self.encryption_version.as_deref() == Some("4")
+    }
+}
+
+/// Validate the strict outer JSON allowlist for an E2EE v4 request envelope.
+///
+/// Allowed outer top-level keys:
+/// - `model` (required non-empty string)
+/// - `encrypted_request` (required non-empty even-length hex string)
+/// - `stream` (optional boolean, only when `allow_stream` is true)
+pub fn validate_e2ee_v4_outer_envelope(
+    raw_body: &[u8],
+    allow_stream: bool,
+) -> Result<(), (StatusCode, ResponseJson<ErrorResponse>)> {
+    let bad = |msg: String| {
+        (
+            StatusCode::BAD_REQUEST,
+            ResponseJson(ErrorResponse::new(msg, "invalid_request_error".to_string())),
+        )
+    };
+    let parsed: serde_json::Value = serde_json::from_slice(raw_body)
+        .map_err(|_| bad("Invalid JSON request body".to_string()))?;
+    let Some(obj) = parsed.as_object() else {
+        return Err(bad("E2EE v4 request body must be a JSON object".to_string()));
+    };
+    for key in obj.keys() {
+        let allowed = match key.as_str() {
+            "model" | "encrypted_request" => true,
+            "stream" if allow_stream => true,
+            _ => false,
+        };
+        if !allowed {
+            return Err(bad(format!(
+                "E2EE v4 does not allow outer request field '{key}'; place request parameters inside encrypted_request"
+            )));
+        }
+    }
+    match obj.get("model").and_then(|v| v.as_str()) {
+        Some(m) if !m.trim().is_empty() => {}
+        _ => return Err(bad("model is required".to_string())),
+    }
+    if allow_stream {
+        if let Some(stream) = obj.get("stream") {
+            if !stream.is_boolean() {
+                return Err(bad("stream must be a boolean".to_string()));
+            }
+        }
+    }
+    match obj.get("encrypted_request").and_then(|v| v.as_str()) {
+        Some(hex_ct)
+            if !hex_ct.is_empty()
+                && hex_ct.len().is_multiple_of(2)
+                && hex_ct.bytes().all(|b| b.is_ascii_hexdigit()) => {}
+        _ => {
+            return Err(bad(
+                "E2EE v4 requires a non-empty hex-encoded 'encrypted_request' string".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Reject `X-Auto-Redact` when combined with E2EE v4 across any gateway endpoint.
+pub fn reject_auto_redact_for_v4(
+    headers: &HeaderMap,
+) -> Result<(), (StatusCode, ResponseJson<ErrorResponse>)> {
+    let auto_redact_headers: Vec<&str> = headers
+        .get_all(services::auto_redact::AUTO_REDACT_HEADER)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .collect();
+    if services::auto_redact::is_enabled(auto_redact_headers.iter().copied(), None) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            ResponseJson(ErrorResponse::new(
+                "Auto-redact is not supported with E2EE v4".to_string(),
+                "unsupported_parameter".to_string(),
+            )),
+        ));
+    }
+    Ok(())
+}
+
+/// Fail closed if a gateway v4 request targets a model without TEE attestation.
+pub fn require_attestation_for_v4(
+    attestation_supported: bool,
+    model_name: &str,
+) -> Result<(), (StatusCode, ResponseJson<ErrorResponse>)> {
+    if !attestation_supported {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            ResponseJson(ErrorResponse::new(
+                format!(
+                    "Model '{}' does not support E2EE v4. External providers run outside of our Trusted Execution Environment.",
+                    model_name
+                ),
+                "invalid_request_error".to_string(),
+            )),
+        ));
+    }
+    Ok(())
+}
+
+/// Verify that a non-streaming E2EE v4 provider JSON response conforms to the
+/// strict Option A outer allowlist and carries a non-empty hex
+/// `encrypted_response` ciphertext before billing or returning it.
+pub fn require_v4_encrypted_response_bytes(
+    raw_bytes: &[u8],
+) -> Result<(), (StatusCode, ResponseJson<ErrorResponse>)> {
+    if inference_providers::validate_v4_json_envelope(raw_bytes).is_err() {
+        return Err((
+            StatusCode::BAD_GATEWAY,
+            ResponseJson(ErrorResponse::new(
+                "Upstream did not return an E2EE v4 encrypted_response envelope".to_string(),
+                "server_error".to_string(),
+            )),
+        ));
+    }
+    Ok(())
+}
+
 /// Validate and extract encryption headers from HTTP request
 ///
 /// Validates:
@@ -373,7 +497,8 @@ pub struct EncryptionHeaders {
 ///   - ECDSA: 128 hex characters (64 bytes) or 130 hex characters (65 bytes with 0x04 prefix)
 /// - `x-model-pub-key`: NEAR hex key (64-130 characters) or Chutes standard
 ///   base64 ML-KEM-768 key (1184 decoded bytes); routing alone needs no client key
-/// - `x-encryption-version`: Must be "1", "2" or "3" (v3 binds the reply key and requires all-field encryption)
+/// - `x-encryption-version`: Must be "1", "2", "3", or "4" (v3 binds the reply key and
+///   requires all-field encryption; v4 uses a whole-body Padme-padded authenticated envelope)
 ///
 /// Returns:
 /// - `Ok(EncryptionHeaders)` if all provided headers are valid
@@ -432,12 +557,13 @@ pub fn validate_encryption_headers_with_policy(
         Some("1") => 1,
         Some("2") => 2,
         Some("3") => 3,
+        Some("4") => 4,
         Some(version) => {
             return Err((
                 StatusCode::BAD_REQUEST,
                 ResponseJson(ErrorResponse::new(
                     format!(
-                        "Invalid X-Encryption-Version: '{}'. Must be '1', '2' or '3'",
+                        "Invalid X-Encryption-Version: '{}'. Must be '1', '2', '3' or '4'",
                         version
                     ),
                     "invalid_parameter".to_string(),
@@ -445,6 +571,19 @@ pub fn validate_encryption_headers_with_policy(
             ));
         }
     };
+
+    if parsed_version == 4
+        && (signing_algo.is_none() || client_pub_key.is_none() || model_pub_key.is_none())
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            ResponseJson(ErrorResponse::new(
+                "X-Encryption-Version: 4 requires X-Signing-Algo, X-Client-Pub-Key, and X-Model-Pub-Key headers"
+                    .to_string(),
+                "invalid_parameter".to_string(),
+            )),
+        ));
+    }
 
     // Validate signing algorithm if provided
     if let Some(ref algo) = signing_algo {
@@ -560,6 +699,7 @@ pub fn validate_encryption_headers_with_policy(
             1 => "version:1",
             2 => "version:2",
             3 => "version:3",
+            4 => "version:4",
             _ => "version:other",
         };
         let algo_tag = match signing_algo
@@ -1044,12 +1184,54 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_encryption_version_invalid() {
+    fn test_validate_encryption_version_v4() {
         let mut headers = HeaderMap::new();
         headers.insert("x-encryption-version", "4".parse().unwrap());
+        // Missing signing_algo / client_pub_key / model_pub_key is rejected.
+        assert_eq!(
+            validate_encryption_headers(&headers).unwrap_err().0,
+            StatusCode::BAD_REQUEST
+        );
+
+        headers.insert("x-signing-algo", "ed25519".parse().unwrap());
+        headers.insert("x-client-pub-key", "11".repeat(32).parse().unwrap());
+        // Missing X-Model-Pub-Key is also rejected on v4.
+        assert_eq!(
+            validate_encryption_headers(&headers).unwrap_err().0,
+            StatusCode::BAD_REQUEST
+        );
+
+        headers.insert("x-model-pub-key", "22".repeat(32).parse().unwrap());
+        let result = validate_encryption_headers(&headers).unwrap();
+        assert!(result.is_e2ee_v4());
+    }
+
+    #[test]
+    fn test_validate_encryption_version_invalid() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-encryption-version", "5".parse().unwrap());
         let err = validate_encryption_headers(&headers).unwrap_err();
         assert_eq!(err.0, StatusCode::BAD_REQUEST);
         assert!(err.1 .0.error.message.contains("X-Encryption-Version"));
+    }
+
+    #[test]
+    fn test_validate_e2ee_v4_outer_envelope() {
+        let ok_chat = br#"{"model":"m","stream":true,"encrypted_request":"deadbeef"}"#;
+        assert!(validate_e2ee_v4_outer_envelope(ok_chat, true).is_ok());
+        // Stream disallowed on non-stream endpoints.
+        assert!(validate_e2ee_v4_outer_envelope(ok_chat, false).is_err());
+
+        let ok_emb = br#"{"model":"m","encrypted_request":"deadbeef"}"#;
+        assert!(validate_e2ee_v4_outer_envelope(ok_emb, false).is_ok());
+
+        // Extra keys rejected.
+        let extra = br#"{"model":"m","encrypted_request":"deadbeef","messages":[]}"#;
+        assert!(validate_e2ee_v4_outer_envelope(extra, true).is_err());
+
+        // Non-hex rejected.
+        let bad_hex = br#"{"model":"m","encrypted_request":"zzzz"}"#;
+        assert!(validate_e2ee_v4_outer_envelope(bad_hex, true).is_err());
     }
 
     #[test]
@@ -1084,13 +1266,32 @@ mod tests {
             .message
             .contains("below minimum supported version 3"));
 
-        // Explicit v3 is accepted at min=3.
+        // Explicit v3 is accepted at min=3, rejected at min=4; v4 is accepted at min=4.
         let mut v3 = unversioned.clone();
         v3.insert("x-encryption-version", "3".parse().unwrap());
         assert!(validate_encryption_headers_with_policy(&v3, 3, Some(&metrics)).is_ok());
+        assert_eq!(
+            validate_encryption_headers_with_policy(&v3, 4, Some(&metrics))
+                .unwrap_err()
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+
+        let mut v4_missing_model = unversioned.clone();
+        v4_missing_model.insert("x-encryption-version", "4".parse().unwrap());
+        assert_eq!(
+            validate_encryption_headers_with_policy(&v4_missing_model, 4, Some(&metrics))
+                .unwrap_err()
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+
+        let mut v4 = v4_missing_model;
+        v4.insert("x-model-pub-key", "22".repeat(32).parse().unwrap());
+        assert!(validate_encryption_headers_with_policy(&v4, 4, Some(&metrics)).is_ok());
 
         let recorded = metrics.get_metrics();
-        assert_eq!(recorded.len(), 3);
+        assert_eq!(recorded.len(), 5);
         assert!(
             recorded[0].tags.iter().any(|t| t == "version:1")
                 && recorded[0].tags.iter().any(|t| t == "outcome:accepted")
@@ -1105,6 +1306,17 @@ mod tests {
         assert!(
             recorded[2].tags.iter().any(|t| t == "version:3")
                 && recorded[2].tags.iter().any(|t| t == "outcome:accepted")
+        );
+        assert!(
+            recorded[3].tags.iter().any(|t| t == "version:3")
+                && recorded[3]
+                    .tags
+                    .iter()
+                    .any(|t| t == "outcome:rejected_min_version")
+        );
+        assert!(
+            recorded[4].tags.iter().any(|t| t == "version:4")
+                && recorded[4].tags.iter().any(|t| t == "outcome:accepted")
         );
     }
 

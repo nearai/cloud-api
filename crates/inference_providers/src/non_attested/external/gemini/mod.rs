@@ -475,6 +475,8 @@ impl ExternalBackend for GeminiBackend {
                     revised_prompt: None,
                 })
                 .collect(),
+            usage: None,
+            encrypted_response: None,
         };
 
         let serialized_bytes = serde_json::to_vec(&openai_response).map_err(|e| {

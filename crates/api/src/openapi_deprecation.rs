@@ -34,14 +34,15 @@ pub fn retired_note(date: &str) -> String {
     format!("**Deprecated:** this endpoint is retired and will be removed from this API on {date}. There is no replacement.")
 }
 
-/// Lowercase HTTP method and OpenAPI path of every operation to deprecate,
-/// grouped by the note it gets.
-///
-/// Not listed: `/v1/auth/*`, which moves too but has no `#[utoipa::path]`
-/// annotation, so it is not in the generated spec for the hook to mark.
-/// `GET /v1/organizations/{org_id}/usage/balance` and `POST /v1/billing/costs`
-/// stay in this API and are not deprecated.
+/// Lowercase HTTP method and OpenAPI path pairs.
 type Routes = &'static [(&'static str, &'static str)];
+
+// Operations to deprecate, grouped by the note each gets.
+//
+// Not listed: `/v1/auth/*`, which moves too but has no `#[utoipa::path]`
+// annotation, so it is not in the generated spec for the hook to mark.
+// `GET /v1/organizations/{org_id}/usage/balance` and `POST /v1/billing/costs`
+// stay in this API and are not deprecated.
 
 /// Keeps the original wording: its removal is not scheduled.
 pub const UNDATED: Routes = &[("post", "/v1/check_api_key")];

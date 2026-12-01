@@ -99,6 +99,19 @@ fn insert_encryption_headers(
     encryption_headers: &crate::routes::common::EncryptionHeaders,
     extra: &mut std::collections::HashMap<String, serde_json::Value>,
 ) {
+    // Always clear client-supplied JSON keys with the same internal names before
+    // inserting validated HTTP-header values so body markers can never enable
+    // encryption or bypass CLOUD_API_MIN_E2EE_VERSION.
+    for key in [
+        service_encryption_headers::SIGNING_ALGO,
+        service_encryption_headers::CLIENT_PUB_KEY,
+        service_encryption_headers::MODEL_PUB_KEY,
+        service_encryption_headers::ENCRYPTION_VERSION,
+        service_encryption_headers::ENCRYPT_ALL_FIELDS,
+    ] {
+        extra.remove(key);
+    }
+
     if let Some(ref signing_algo) = encryption_headers.signing_algo {
         extra.insert(
             service_encryption_headers::SIGNING_ALGO.to_string(),

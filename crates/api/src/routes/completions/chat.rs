@@ -128,6 +128,17 @@ pub(super) fn messages_have_cache_control(messages: &[Message]) -> bool {
     })
 }
 
+/// True when any message content part uses OpenAI `input_audio`, which
+/// `convert_content_to_vllm` converts to a vLLM `audio_url` data URL.
+pub(super) fn messages_have_input_audio(messages: &[Message]) -> bool {
+    messages.iter().any(|msg| match &msg.content {
+        Some(MessageContent::Parts(parts)) => parts
+            .iter()
+            .any(|part| matches!(part, MessageContentPart::InputAudio { .. })),
+        _ => false,
+    })
+}
+
 /// True when `tool_choice == "none"` causes `CompletionServiceImpl` to strip
 /// `tools` from the request body before forwarding.
 pub(super) fn tool_choice_none_strips_tools(
@@ -487,6 +498,7 @@ pub(super) async fn chat_completions_inner(
         || auto_redact_enabled
         || auto_redact_body_field_present
         || messages_have_cache_control(&request.messages)
+        || messages_have_input_audio(&request.messages)
         || tool_choice_none_strips_tools(&request.extra)
         || inference_providers::attested::nearai::contains_stripped_internal_keys(&request.extra)
         || services::completions::CompletionServiceImpl::will_disable_deepseek_v4_flash_thinking(

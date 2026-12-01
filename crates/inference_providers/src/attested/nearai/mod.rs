@@ -271,7 +271,8 @@ pub mod placement_headers {
 }
 
 /// True when a client's raw JSON `extra` fields contain any internal header
-/// marker keys that `NearAIProvider` strips before sending a serialized body.
+/// marker or engine-control keys that `cloud-api` strips before sending a
+/// serialized body.
 pub fn contains_stripped_internal_keys(
     extra: &std::collections::HashMap<String, serde_json::Value>,
 ) -> bool {
@@ -280,6 +281,10 @@ pub fn contains_stripped_internal_keys(
         .chain(upstream_headers::ALL.iter())
         .chain(
             [
+                "rid",
+                "request_id",
+                "priority",
+                "request_priority",
                 tracing_headers::REQUEST_ID,
                 tracing_headers::ORG_ID,
                 tracing_headers::WORKSPACE_ID,
@@ -535,7 +540,6 @@ impl Fleet {
         *self.index_clients[index]
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
-        self.set_index_verbatim(index, false);
     }
 
     /// Build base HTTP request headers (Content-Type + bearer auth).
@@ -619,7 +623,7 @@ impl Fleet {
     pub(super) async fn get_or_verify_index_client(
         &self,
         index: usize,
-    ) -> Result<Client, CompletionError> {
+    ) -> Result<crate::VerifiedBackendClient, CompletionError> {
         // Defensive bound. By construction every caller derives `index` from
         // `select_index`/`fallback_indices_for` (both bounded by `rotation_count()`
         // ≤ `MAX_FANOUT` = `index_clients.len()`) or from a `signature_rotation`
@@ -632,13 +636,13 @@ impl Fleet {
                 self.index_clients.len()
             )));
         }
-        // Fast path: index already has a verified client.
+        // Fast path: index already has a verified client + capability snapshot.
         {
             let guard = self.index_clients[index]
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if let Some(ref client) = *guard {
-                return Ok(client.clone());
+            if let Some(ref verified) = *guard {
+                return Ok(verified.clone());
             }
         }
 
@@ -670,8 +674,8 @@ impl Fleet {
             let guard = self.index_clients[index]
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if let Some(ref client) = *guard {
-                return Ok(client.clone());
+            if let Some(ref verified) = *guard {
+                return Ok(verified.clone());
             }
         }
         // A concurrent verification of this index may have just failed the
@@ -712,12 +716,11 @@ impl Fleet {
                     if let Some(ref existing) = *guard {
                         return Ok(existing.clone());
                     }
-                    *guard = Some(verified.client.clone());
-                    self.set_index_verbatim(index, verified.supports_verbatim_request);
+                    *guard = Some(verified.clone());
                     *self.channel_binding_failed_at[index]
                         .lock()
                         .unwrap_or_else(|e| e.into_inner()) = None;
-                    return Ok(verified.client);
+                    return Ok(verified);
                 }
                 Err(e) => {
                     let guard = self.index_clients[index]
@@ -774,7 +777,10 @@ impl Fleet {
                 error_kind,
                 "Inline backend verification failed; serving with fallback client"
             );
-            Ok(self.fallback_client.clone())
+            Ok(crate::VerifiedBackendClient {
+                client: self.fallback_client.clone(),
+                supports_verbatim_request: false,
+            })
         } else {
             tracing::warn!(
                 index,
@@ -794,7 +800,7 @@ impl Fleet {
         &self,
         index: usize,
         remaining: Duration,
-    ) -> Result<Client, CompletionError> {
+    ) -> Result<crate::VerifiedBackendClient, CompletionError> {
         let err_msg = format!(
             "Inline backend verification of index {index} failed the TLS channel binding check; \
              not verifying it again for {}s",
@@ -806,7 +812,10 @@ impl Fleet {
                 error_kind = "channel_binding_backoff",
                 "Serving with fallback client"
             );
-            Ok(self.fallback_client.clone())
+            Ok(crate::VerifiedBackendClient {
+                client: self.fallback_client.clone(),
+                supports_verbatim_request: false,
+            })
         } else {
             tracing::debug!(
                 index,
@@ -933,29 +942,35 @@ impl Provider {
         // fan-out cap. Lazily filled when a verifier is available (each index
         // gets a verified client pinned to backend `i` on first use), or
         // eagerly pre-created (legacy / non-TEE mode).
-        let index_clients: Vec<std::sync::Mutex<Option<Client>>> = if backend_verifier.is_some() {
-            (0..crate::rotation::MAX_FANOUT)
-                .map(|_| std::sync::Mutex::new(None))
-                .collect()
-        } else {
-            (0..crate::rotation::MAX_FANOUT)
-                .map(|_| {
-                    let builder = Client::builder()
-                        .use_preconfigured_tls(tls_roots.build_config(fingerprint_state.clone()))
-                        .pool_max_idle_per_host(1)
-                        .http2_adaptive_window(true)
-                        .connect_timeout(Duration::from_secs(5))
-                        .read_timeout(completion_timeout);
-                    // Index clients need the H2 connection to stay sticky to a
-                    // single backend across long idle gaps; see
-                    // `crate::bucket_keepalive`.
-                    let c = crate::bucket_keepalive::apply(builder)
-                        .build()
-                        .expect("Failed to create index HTTP client");
-                    std::sync::Mutex::new(Some(c))
-                })
-                .collect()
-        };
+        let index_clients: Vec<std::sync::Mutex<Option<crate::VerifiedBackendClient>>> =
+            if backend_verifier.is_some() {
+                (0..crate::rotation::MAX_FANOUT)
+                    .map(|_| std::sync::Mutex::new(None))
+                    .collect()
+            } else {
+                (0..crate::rotation::MAX_FANOUT)
+                    .map(|_| {
+                        let builder = Client::builder()
+                            .use_preconfigured_tls(
+                                tls_roots.build_config(fingerprint_state.clone()),
+                            )
+                            .pool_max_idle_per_host(1)
+                            .http2_adaptive_window(true)
+                            .connect_timeout(Duration::from_secs(5))
+                            .read_timeout(completion_timeout);
+                        // Index clients need the H2 connection to stay sticky to a
+                        // single backend across long idle gaps; see
+                        // `crate::bucket_keepalive`.
+                        let c = crate::bucket_keepalive::apply(builder)
+                            .build()
+                            .expect("Failed to create index HTTP client");
+                        std::sync::Mutex::new(Some(crate::VerifiedBackendClient {
+                            client: c,
+                            supports_verbatim_request: false,
+                        }))
+                    })
+                    .collect()
+            };
 
         // Pre-parse the base URL into rotation parts once. URLs that don't fit
         // the rotation scheme (one-label host, IP literal, etc.) yield `None`,
@@ -1286,8 +1301,8 @@ impl Fleet {
                 None => continue,
             };
             let _route_lease = self.reserve_index(route_key, index);
-            let client = match self.get_or_verify_index_client(index).await {
-                Ok(c) => c,
+            let verified = match self.get_or_verify_index_client(index).await {
+                Ok(v) => v,
                 Err(e) => {
                     tracing::debug!(
                         index,
@@ -1299,9 +1314,9 @@ impl Fleet {
             };
             crate::retry_admission::before_retry().await?;
             let (attempt_headers, attempt_body) =
-                payload.headers_and_body(self.supports_verbatim_index(index), None);
+                payload.headers_and_body(verified.supports_verbatim_request, None);
             let send_res = attempt_body
-                .apply(client.post(&url).headers(attempt_headers))
+                .apply(verified.client.post(&url).headers(attempt_headers))
                 .timeout(timeout)
                 .send_with_admission()
                 .await;
@@ -1417,8 +1432,8 @@ impl Fleet {
                 None => continue,
             };
             let route_lease = self.reserve_index(route_key, index);
-            let client = match self.get_or_verify_index_client(index).await {
-                Ok(c) => c,
+            let verified = match self.get_or_verify_index_client(index).await {
+                Ok(v) => v,
                 Err(e) => {
                     tracing::debug!(
                         index,
@@ -1432,9 +1447,14 @@ impl Fleet {
             // Capture the send instant for the per-backend TTFT measurement.
             let started = std::time::Instant::now();
             let (attempt_headers, attempt_body) =
-                payload.headers_and_body(self.supports_verbatim_index(index), None);
+                payload.headers_and_body(verified.supports_verbatim_request, None);
             let response = match self
-                .send_streaming_chat_request(&url, attempt_headers, attempt_body, Some(&client))
+                .send_streaming_chat_request(
+                    &url,
+                    attempt_headers,
+                    attempt_body,
+                    Some(&verified.client),
+                )
                 .await
             {
                 Ok(r) => r,
@@ -1718,7 +1738,7 @@ impl InferenceProvider for Fleet {
             let attempt = async {
                 let (client, url) = match index {
                     Some(index) => (
-                        self.get_or_verify_index_client(index).await?,
+                        self.get_or_verify_index_client(index).await?.client,
                         self.rotation_url(index as u64, "/v1/systemone")
                             .expect("rotation lease requires a rotation URL"),
                     ),
@@ -1820,7 +1840,7 @@ impl InferenceProvider for Fleet {
                     // connection as the completion). Lazy-create + verify it if
                     // it was cleared (e.g. a count change reset the slot).
                     match self.get_or_verify_index_client(index as usize).await {
-                        Ok(client) => Some((index, url, client)),
+                        Ok(verified) => Some((index, url, verified.client)),
                         Err(e) => {
                             tracing::debug!(
                                 index,
@@ -2231,13 +2251,18 @@ impl InferenceProvider for Fleet {
         let replica_lease = rotation_url.as_ref().map(|_| &route_lease);
         let url =
             rotation_url.unwrap_or_else(|| format!("{}/v1/chat/completions", self.config.base_url));
-        let index_client = self.get_or_verify_index_client(index).await?;
+        let verified = self.get_or_verify_index_client(index).await?;
         let (primary_headers, primary_body) =
-            payload.headers_and_body(self.supports_verbatim_index(index), replica_lease);
+            payload.headers_and_body(verified.supports_verbatim_request, replica_lease);
         // Capture the send instant for the per-backend TTFT measurement.
         let started = std::time::Instant::now();
         let primary_send = match self
-            .send_streaming_chat_request(&url, primary_headers, primary_body, Some(&index_client))
+            .send_streaming_chat_request(
+                &url,
+                primary_headers,
+                primary_body,
+                Some(&verified.client),
+            )
             .await
         {
             Ok(r) => Ok(r),
@@ -2248,9 +2273,14 @@ impl InferenceProvider for Fleet {
                 let fresh = self.get_or_verify_index_client(index).await?;
                 crate::retry_admission::before_retry().await?;
                 let (retry_headers, retry_body) =
-                    payload.headers_and_body(self.supports_verbatim_index(index), replica_lease);
-                self.send_streaming_chat_request(&url, retry_headers, retry_body, Some(&fresh))
-                    .await
+                    payload.headers_and_body(fresh.supports_verbatim_request, replica_lease);
+                self.send_streaming_chat_request(
+                    &url,
+                    retry_headers,
+                    retry_body,
+                    Some(&fresh.client),
+                )
+                .await
             }
             Err(e) => Err(e),
         };
@@ -2447,16 +2477,17 @@ impl InferenceProvider for Fleet {
         let replica_lease = rotation_url.as_ref().map(|_| &route_lease);
         let url =
             rotation_url.unwrap_or_else(|| format!("{}/v1/chat/completions", self.config.base_url));
-        let index_client = self.get_or_verify_index_client(index).await?;
+        let verified = self.get_or_verify_index_client(index).await?;
 
-        let send = |client: &Client, supports_verbatim: bool| {
-            let (hdrs, body) = payload.headers_and_body(supports_verbatim, replica_lease);
-            body.apply(client.post(&url).headers(hdrs))
+        let send = |target: &crate::VerifiedBackendClient| {
+            let (hdrs, body) =
+                payload.headers_and_body(target.supports_verbatim_request, replica_lease);
+            body.apply(target.client.post(&url).headers(hdrs))
                 .timeout(timeout)
                 .send_with_admission()
         };
 
-        let response = match send(&index_client, self.supports_verbatim_index(index)).await {
+        let response = match send(&verified).await {
             Ok(r) => r,
             // Connection dropped or fingerprint mismatch on reconnect: clear
             // the index client and re-verify with a fresh attestation. Two
@@ -2478,9 +2509,7 @@ impl InferenceProvider for Fleet {
                 self.clear_index(index);
                 let fresh = self.get_or_verify_index_client(index).await?;
                 crate::retry_admission::before_retry().await?;
-                send(&fresh, self.supports_verbatim_index(index))
-                    .await
-                    .map_err(map_send_err)?
+                send(&fresh).await.map_err(map_send_err)?
             }
             Err(e) => return Err(map_send_err(e)),
         };
@@ -5991,7 +6020,10 @@ mod tests {
             Arc::new(NoopVerifier),
         );
         provider.set_backend_count(4);
-        *provider.fleet.index_clients[0].lock().unwrap() = Some(reqwest::Client::new());
+        *provider.fleet.index_clients[0].lock().unwrap() = Some(crate::VerifiedBackendClient {
+            client: reqwest::Client::new(),
+            supports_verbatim_request: false,
+        });
         for _ in 0..super::fleet::TTFT_WARMUP_SAMPLES {
             provider.fleet.record_ttft(0, 123.0);
         }
@@ -6049,7 +6081,10 @@ mod tests {
         let provider = verifier_rotation_provider(4);
         let map = HashMap::from([("key-a".to_string(), vec![0, 2])]);
         provider.fleet.set_backend_keys(map.clone());
-        *provider.fleet.index_clients[0].lock().unwrap() = Some(reqwest::Client::new());
+        *provider.fleet.index_clients[0].lock().unwrap() = Some(crate::VerifiedBackendClient {
+            client: reqwest::Client::new(),
+            supports_verbatim_request: false,
+        });
         provider.fleet.record_ttft(0, 123.0);
 
         // When: discovery publishes equal map content again.
@@ -6069,7 +6104,10 @@ mod tests {
         provider
             .fleet
             .set_backend_keys(HashMap::from([("key-a".to_string(), vec![0, 2])]));
-        *provider.fleet.index_clients[0].lock().unwrap() = Some(reqwest::Client::new());
+        *provider.fleet.index_clients[0].lock().unwrap() = Some(crate::VerifiedBackendClient {
+            client: reqwest::Client::new(),
+            supports_verbatim_request: false,
+        });
         provider.fleet.record_ttft(0, 123.0);
 
         // When: the key map changes while backend count stays fixed.

@@ -1616,6 +1616,7 @@ fn gateway_body_mutation_detectors_match_stripped_fields() {
     }))
     .unwrap();
     assert!(!chat::messages_have_cache_control(&clean_req.messages));
+    assert!(!chat::messages_have_input_audio(&clean_req.messages));
     assert!(!chat::tool_choice_none_strips_tools(&clean_req.extra));
     assert!(
         !inference_providers::attested::nearai::contains_stripped_internal_keys(&clean_req.extra)
@@ -1631,6 +1632,16 @@ fn gateway_body_mutation_detectors_match_stripped_fields() {
     .unwrap();
     assert!(chat::messages_have_cache_control(&cached_req.messages));
 
+    let audio_req: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "deepseek-ai/DeepSeek-V3.1",
+        "messages": [{
+            "role": "user",
+            "content": [{"type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}}]
+        }]
+    }))
+    .unwrap();
+    assert!(chat::messages_have_input_audio(&audio_req.messages));
+
     let tool_none_req: ChatCompletionRequest = serde_json::from_value(json!({
         "model": "deepseek-ai/DeepSeek-V3.1",
         "messages": [{"role": "user", "content": "hi"}],
@@ -1640,13 +1651,57 @@ fn gateway_body_mutation_detectors_match_stripped_fields() {
     .unwrap();
     assert!(chat::tool_choice_none_strips_tools(&tool_none_req.extra));
 
-    let spoofed_req: ChatCompletionRequest = serde_json::from_value(json!({
-        "model": "deepseek-ai/DeepSeek-V3.1",
-        "messages": [{"role": "user", "content": "hi"}],
-        "x_placement_affinity": "spoofed"
-    }))
-    .unwrap();
-    assert!(
-        inference_providers::attested::nearai::contains_stripped_internal_keys(&spoofed_req.extra)
-    );
+    for key in [
+        "x_placement_affinity",
+        "rid",
+        "request_id",
+        "priority",
+        "request_priority",
+        "x_signing_algo",
+    ] {
+        let mut body = json!({
+            "model": "deepseek-ai/DeepSeek-V3.1",
+            "messages": [{"role": "user", "content": "hi"}],
+        });
+        body.as_object_mut()
+            .unwrap()
+            .insert(key.to_string(), json!("spoofed"));
+        let spoofed_req: ChatCompletionRequest = serde_json::from_value(body).unwrap();
+        assert!(
+            inference_providers::attested::nearai::contains_stripped_internal_keys(
+                &spoofed_req.extra
+            ),
+            "expected key {key} to trigger gateway body mutation"
+        );
+    }
+}
+
+#[test]
+fn insert_encryption_headers_clears_client_body_markers() {
+    use serde_json::json;
+
+    let mut extra = std::collections::HashMap::from([
+        ("x_signing_algo".to_string(), json!("ecdsa")),
+        ("x_client_pub_key".to_string(), json!("04".repeat(65))),
+        ("x_model_pub_key".to_string(), json!("04".repeat(65))),
+        ("x_encryption_version".to_string(), json!("1")),
+        ("x_encrypt_all_fields".to_string(), json!("true")),
+        ("temperature".to_string(), json!(0.2)),
+    ]);
+
+    let empty = crate::routes::common::EncryptionHeaders {
+        signing_algo: None,
+        client_pub_key: None,
+        model_pub_key: None,
+        encryption_version: None,
+        encrypt_all_fields: None,
+    };
+    insert_encryption_headers(&empty, &mut extra);
+
+    assert!(!extra.contains_key("x_signing_algo"));
+    assert!(!extra.contains_key("x_client_pub_key"));
+    assert!(!extra.contains_key("x_model_pub_key"));
+    assert!(!extra.contains_key("x_encryption_version"));
+    assert!(!extra.contains_key("x_encrypt_all_fields"));
+    assert_eq!(extra.get("temperature"), Some(&json!(0.2)));
 }

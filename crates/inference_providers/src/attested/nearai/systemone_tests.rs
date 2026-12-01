@@ -127,7 +127,10 @@ fn fleet_provider(server: &MockServer) -> Provider {
     }
     let client = builder.build().unwrap();
     for index in 0..3 {
-        *provider.fleet.index_clients[index].lock().unwrap() = Some(client.clone());
+        *provider.fleet.index_clients[index].lock().unwrap() = Some(crate::VerifiedBackendClient {
+            client: client.clone(),
+            supports_verbatim_request: false,
+        });
     }
     provider
 }

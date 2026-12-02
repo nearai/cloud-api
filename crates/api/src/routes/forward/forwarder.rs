@@ -275,43 +275,42 @@ impl Forwarder {
 }
 
 impl Forwarder {
-    /// Scope an upstream `Location` to the public side. A relative reference
-    /// that stays on the upstream origin is kept as is. An absolute one on the
-    /// upstream origin becomes path and query with the base path removed. Any
-    /// other origin, or an unparsable value, is dropped.
+    /// Scope an upstream `Location` to the public side. The value is resolved
+    /// against the upstream base, so relative and absolute forms are treated
+    /// alike: one on the upstream origin becomes path and query with the base
+    /// path removed. Any other origin, or an unparsable value, is dropped.
     fn public_location(&self, value: &HeaderValue) -> Option<HeaderValue> {
         let text = value.to_str().ok()?;
-        match reqwest::Url::parse(text) {
-            Ok(url) => {
-                if url.origin() != self.base.origin() {
-                    return None;
-                }
-                let rest = if self.base_path.is_empty() {
-                    url.path()
-                } else if url.path() == self.base_path {
-                    "/"
-                } else {
-                    url.path()
-                        .strip_prefix(self.base_path.as_str())
-                        .filter(|rest| rest.starts_with('/'))?
-                };
-                let mut out = rest.to_string();
-                if let Some(query) = url.query() {
-                    out.push('?');
-                    out.push_str(query);
-                }
-                HeaderValue::from_str(&out).ok()
-            }
-            Err(_) => {
-                // Relative: resolving it must not leave the upstream origin
-                // (`//host/..` and `/\host` forms).
-                let joined = self.base.join(text).ok()?;
-                if joined.origin() != self.base.origin() {
-                    return None;
-                }
-                Some(value.clone())
-            }
+        let url = match reqwest::Url::parse(text) {
+            Ok(url) => url,
+            Err(_) => self.base.join(text).ok()?,
+        };
+        self.public_path(&url)
+    }
+
+    fn public_path(&self, url: &reqwest::Url) -> Option<HeaderValue> {
+        if url.origin() != self.base.origin() {
+            return None;
         }
+        let rest = if self.base_path.is_empty() {
+            url.path()
+        } else if url.path() == self.base_path {
+            "/"
+        } else {
+            url.path()
+                .strip_prefix(self.base_path.as_str())
+                .filter(|rest| rest.starts_with('/'))?
+        };
+        let mut out = rest.to_string();
+        if let Some(query) = url.query() {
+            out.push('?');
+            out.push_str(query);
+        }
+        // Must be a path on this host, never scheme-relative (`//host`).
+        if !out.starts_with('/') || out.starts_with("//") {
+            return None;
+        }
+        HeaderValue::from_str(&out).ok()
     }
 }
 
@@ -595,7 +594,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn relative_redirect_is_kept() {
+    async fn relative_redirect_is_rewritten_like_absolute() {
         assert_eq!(
             redirected_location("", |_| "/v1/other?x=1".into())
                 .await
@@ -604,7 +603,46 @@ mod tests {
         );
         assert_eq!(
             redirected_location("", |_| "other".into()).await.as_deref(),
-            Some("other")
+            Some("/other")
+        );
+        assert_eq!(
+            redirected_location("", |_| "v1/x".into()).await.as_deref(),
+            Some("/v1/x")
+        );
+        assert_eq!(
+            redirected_location("/edge", |_| "/edge/v1/x".into())
+                .await
+                .as_deref(),
+            Some("/v1/x")
+        );
+        // Outside the base path once resolved.
+        assert_eq!(
+            redirected_location("/edge", |_| "/other/v1".into()).await,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn scheme_relative_results_are_dropped() {
+        assert_eq!(
+            redirected_location("", |o| format!("{o}//evil.example/x")).await,
+            None
+        );
+        assert_eq!(
+            redirected_location("/edge", |o| format!("{o}/edge//evil.example/x")).await,
+            None
+        );
+        assert_eq!(
+            redirected_location("/edge", |o| format!("{o}/edge//evil.example")).await,
+            None
+        );
+        assert_eq!(
+            redirected_location("", |o| format!("{o}/\\evil.example")).await,
+            None
+        );
+        assert_eq!(
+            redirected_location("/edge", |o| format!("{o}/edge/\\evil.example")).await,
+            None
         );
     }
 

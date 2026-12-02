@@ -139,17 +139,23 @@ pub(super) async fn respond(
             .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
         (response, id, serving)
     } else {
-        let result = state
-            .completion_service
-            .create_chat_completion(completion)
-            .await
-            .map_err(service_error)?;
+        // The usage record is held until the receipt exists, so both leave in one message.
+        let (result, usage_deferral) = services::usage_sink::defer_usage(
+            state.completion_service.create_chat_completion(completion),
+        )
+        .await;
+        let result = result.map_err(service_error)?;
         let message = from_chat(&result.response, model, show_thinking, &stop_sequences)?;
         let bytes = serde_json::to_vec(&message).map_err(|_| upstream("Invalid chat response"))?;
         let id = result.response.id;
         signing
             .store(id.clone(), signatures::body_hash(&bytes))
             .await;
+        usage_deferral.send().await.map_err(|error| {
+            service_error(CompletionError::InternalError(format!(
+                "Failed to record usage: {error}"
+            )))
+        })?;
         let mut response = Response::new(Body::from(bytes));
         response.headers_mut().insert(
             header::CONTENT_TYPE,

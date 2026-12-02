@@ -1249,10 +1249,19 @@ async fn build_upstream_response(
         // Once a full response has arrived, cancellation must not interrupt
         // billing or receipt storage. Only hashes/IDs enter the signing task.
         let finalized = tokio::spawn(services::detached::track(async move {
+            // With a usage queue the receipt is stored first: it leaves in the usage
+            // message of this response.
+            let receipts_first = services::usage_sink::carries_signatures();
+            let mut receipt = signing.zip(message_id);
+            if receipts_first {
+                if let Some((signing, id)) = receipt.take() {
+                    signing.store(id, response_hash.clone()).await;
+                }
+            }
             if let Some(billing) = billing {
                 record_native_usage(billing, usage, reason).await?;
             }
-            if let (Some(signing), Some(id)) = (signing, message_id) {
+            if let Some((signing, id)) = receipt.take() {
                 signing.store(id, response_hash).await;
             }
             Ok::<_, services::usage::UsageError>(())

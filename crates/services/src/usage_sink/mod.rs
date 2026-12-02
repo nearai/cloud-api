@@ -26,9 +26,12 @@ use crate::metrics::MetricsServiceTrait;
 pub use envelope::{build_envelope, BuildError};
 pub use internal_report::{publish_report, report_pricing_service, reports_are_published};
 pub use outcomes::{PublishWatch, WatchError};
-pub use recorder::{execute, plan, record, record_with_attempts, Plan};
+pub use recorder::{defer_usage, execute, plan, record, record_with_attempts, Plan, UsageDeferral};
 use signatures::wire_signatures;
-pub use signatures::{store_signatures_directly, SignatureQueueRepository};
+pub use signatures::{
+    expect_signature, settle_signature, store_signatures_directly, SignatureQueueRepository,
+    SignatureTicket, METRIC_SIGNATURE_WAIT_TIMEOUT, SIGNATURE_WAIT,
+};
 pub use sink::{MemorySink, SinkError, SqsSink, UsageSink};
 
 pub const METRIC_PUBLISHED: &str = "cloud_api.usage_sink.published";
@@ -177,6 +180,13 @@ pub fn uninstall() {
 
 pub fn installed() -> Option<Arc<UsageSinkRouter>> {
     INSTALLED.read().unwrap_or_else(|p| p.into_inner()).clone()
+}
+
+/// Whether usage leaves as a queue message, which carries the signatures of its response:
+/// a route then stores them before it records. Without a queue (tests) the usage service
+/// writes the usage, and routes keep their earlier order.
+pub fn carries_signatures() -> bool {
+    installed().is_some()
 }
 
 /// A fresh inference id for a usage record, or `None` in a process with no sink installed

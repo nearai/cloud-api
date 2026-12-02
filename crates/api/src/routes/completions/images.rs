@@ -158,7 +158,13 @@ pub async fn image_generations(
             let attestation_service = app_state.attestation_service.clone();
             let image_id_for_sig = response_with_bytes.response.id.clone();
             let signature_owner = api_key.signature_owner();
+            // The usage record of this image waits for the signature.
+            let signature_ticket = services::usage_sink::expect_signature(
+                signature_owner.organization_id,
+                &image_id_for_sig,
+            );
             inference_providers::tracing_context::spawn_with_tracing_context(async move {
+                let _signature_ticket = signature_ticket;
                 if attestation_service
                     .store_chat_signature_from_provider(signature_owner, &image_id_for_sig)
                     .await
@@ -597,7 +603,13 @@ pub async fn image_edits(
             let attestation_service = app_state.attestation_service.clone();
             let image_id_for_sig = response_with_bytes.response.id.clone();
             let signature_owner = api_key.signature_owner();
+            // The usage record of this image waits for the signature.
+            let signature_ticket = services::usage_sink::expect_signature(
+                signature_owner.organization_id,
+                &image_id_for_sig,
+            );
             inference_providers::tracing_context::spawn_with_tracing_context(async move {
+                let _signature_ticket = signature_ticket;
                 if attestation_service
                     .store_chat_signature_from_provider(signature_owner, &image_id_for_sig)
                     .await

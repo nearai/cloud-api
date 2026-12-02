@@ -241,17 +241,17 @@ pub async fn systemone(
                 tracing::error!("System One signature finalization failed or timed out");
             }
         };
-        let (_, billing_result) = tokio::join!(
-            signature,
-            completions::record_usage_before_response(
-                state.usage_service,
-                usage_request,
-                "System One",
-                minted_inference_id,
-                &model.model_name,
-            ),
-        );
-        if let Err(response) = billing_result {
+        // The signature is stored first: it leaves in the usage message of this response.
+        signature.await;
+        if let Err(response) = completions::record_usage_before_response(
+            state.usage_service,
+            usage_request,
+            "System One",
+            minted_inference_id,
+            &model.model_name,
+        )
+        .await
+        {
             return response;
         }
         let tier = serving_from_attribution(&served.provider_attribution).label();

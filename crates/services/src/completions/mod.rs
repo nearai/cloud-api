@@ -2539,8 +2539,11 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
                 organization_id,
                 workspace_id: request.workspace_id,
             };
+            // The usage record of this chat waits for the signature.
+            let ticket = crate::usage_sink::expect_signature(organization_id, chat_id.as_str());
             inference_providers::tracing_context::spawn_with_tracing_context(
                 async move {
+                    let _ticket = ticket;
                     match attestation_service
                         .store_chat_signature_from_provider(owner, chat_id.as_str())
                         .await

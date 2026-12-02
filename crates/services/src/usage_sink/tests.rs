@@ -759,12 +759,119 @@ async fn a_queued_signature_rides_in_the_message_of_its_record() {
     assert_eq!(signatures.len(), 2);
     assert!(signatures.iter().all(|s| s.chat_id == "chat-1"));
 
-    // A signature that arrives after its record was planned cannot join it.
+    // A signature that arrives after its record was planned cannot join it: it is dropped
+    // and counted, never written to the database.
     repository
         .add_chat_signatures(owner(org), "chat-1", vec![provider_signature("ecdsa")])
         .await
         .unwrap();
-    assert_eq!(inner.0.lock().unwrap().len(), 1, "stored directly");
+    assert!(inner.0.lock().unwrap().is_empty(), "no database write");
+    assert_eq!(installed.sink.sent().len(), 1);
+    let late = installed
+        .metrics
+        .get_metrics()
+        .into_iter()
+        .filter(|m| {
+            m.name == signatures::METRIC_SIGNATURE_DROPPED
+                && m.tags.contains(&"kind:late".to_string())
+        })
+        .count();
+    assert_eq!(late, 1);
+}
+
+#[tokio::test]
+async fn a_record_waits_for_a_signature_its_route_is_producing() {
+    let installed = install_sink(5);
+    let inner = Arc::new(HeldSignatures::default());
+    let repository = Arc::new(SignatureQueueRepository::new(inner.clone()));
+    let org = Uuid::new_v4();
+    let ticket = expect_signature(org, "chat-w").expect("a queue is installed");
+    let producer = {
+        let repository = repository.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            repository
+                .add_chat_signatures(owner(org), "chat-w", vec![provider_signature("ecdsa")])
+                .await
+                .unwrap();
+            drop(ticket);
+        })
+    };
+    let usage = crate::test_utils::CapturingUsageService::new();
+    record(&usage, chat_request(org, "chat-w"), Some(Uuid::new_v4()))
+        .await
+        .unwrap();
+    producer.await.unwrap();
+    let sent = installed.sink.sent();
+    assert_eq!(sent.len(), 1, "one message");
+    assert_eq!(parsed(&sent[0]).usage.signatures.unwrap().len(), 1);
+    assert!(inner.0.lock().unwrap().is_empty(), "no database write");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_signature_that_never_comes_does_not_hold_the_usage() {
+    let installed = install_sink(5);
+    let org = Uuid::new_v4();
+    let _ticket = expect_signature(org, "chat-n").expect("a queue is installed");
+    let usage = crate::test_utils::CapturingUsageService::new();
+    record(&usage, chat_request(org, "chat-n"), Some(Uuid::new_v4()))
+        .await
+        .unwrap();
+    let sent = installed.sink.sent();
+    assert_eq!(sent.len(), 1, "the usage is published without it");
+    assert!(parsed(&sent[0]).usage.signatures.is_none());
+    let waits = installed
+        .metrics
+        .get_metrics()
+        .into_iter()
+        .filter(|m| m.name == METRIC_SIGNATURE_WAIT_TIMEOUT)
+        .count();
+    assert_eq!(waits, 1);
+}
+
+#[tokio::test]
+async fn a_deferred_record_leaves_once_its_signature_exists() {
+    let installed = install_sink(5);
+    let inner = Arc::new(HeldSignatures::default());
+    let repository = SignatureQueueRepository::new(inner.clone());
+    let org = Uuid::new_v4();
+    let usage = crate::test_utils::CapturingUsageService::new();
+    let (result, deferral) = defer_usage(async {
+        record(&usage, chat_request(org, "chat-d"), Some(Uuid::new_v4())).await
+    })
+    .await;
+    result.unwrap();
+    assert!(installed.sink.sent().is_empty(), "held for the signature");
+    // The route's own signature, after the service returned.
+    repository
+        .add_chat_signatures(owner(org), "chat-d", vec![provider_signature("ed25519")])
+        .await
+        .unwrap();
+    deferral.send().await.unwrap();
+    let sent = installed.sink.sent();
+    assert_eq!(sent.len(), 1, "one message");
+    assert_eq!(parsed(&sent[0]).usage.signatures.unwrap().len(), 1);
+    assert!(inner.0.lock().unwrap().is_empty(), "no database write");
+}
+
+#[tokio::test]
+async fn a_deferral_dropped_unsent_still_publishes_the_usage() {
+    let installed = install_sink(5);
+    let org = Uuid::new_v4();
+    let usage = crate::test_utils::CapturingUsageService::new();
+    let (result, deferral) = defer_usage(async {
+        record(&usage, chat_request(org, "chat-e"), Some(Uuid::new_v4())).await
+    })
+    .await;
+    result.unwrap();
+    drop(deferral);
+    for _ in 0..100 {
+        if !installed.sink.sent().is_empty() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(installed.sink.sent().len(), 1);
 }
 
 #[tokio::test]
@@ -812,6 +919,7 @@ async fn signatures_stored_directly_bypass_the_queue() {
     let _installed = install_sink(5);
     let inner = Arc::new(HeldSignatures::default());
     let repository = SignatureQueueRepository::new(inner.clone());
+    // For a response signature no usage record carries.
     store_signatures_directly(repository.add_chat_signatures(
         owner(Uuid::new_v4()),
         "resp_x",

@@ -158,7 +158,8 @@ async fn messages_chat_compat_header_is_the_published_id() {
 
 #[tokio::test]
 async fn typed_response_ids_are_the_published_ids() {
-    let (server, _pool, _mock, _database) = setup_test_server_with_pool().await;
+    let (server, _pool, mock, database) = setup_test_server_with_pool().await;
+    mock.use_provider_tee_signatures();
     let model = setup_qwen_model(&server).await;
     let tenant = tenant(&server).await;
     let response = server
@@ -170,11 +171,14 @@ async fn typed_response_ids_are_the_published_ids() {
     assert_eq!(response.status_code(), 200, "{}", response.text());
     let id = header(&response, "inference-id");
     // The confirmation used the publish result: no row exists in the database for it.
-    assert_one_message(
-        &published(&tenant.sink, 1).await,
-        &id,
-        "chat_completion_stream",
-    );
+    let messages = published(&tenant.sink, 1).await;
+    assert_one_message(&messages, &id, "chat_completion_stream");
+    // The provider signatures of the round leave in its message, not in the database.
+    let signatures = messages[0]["usage"]["signatures"]
+        .as_array()
+        .expect("the round carries its signatures");
+    assert!(!signatures.is_empty());
+    assert_eq!(stored_signatures(&database, signatures).await, 0);
 }
 
 #[tokio::test]
@@ -487,4 +491,80 @@ async fn a_report_naming_an_admission_is_published_without_it() {
     assert_eq!(usage["id"], "report-0006");
     assert_eq!(usage["input_tokens"], 10);
     assert_eq!(reporter.rows().await, 0, "no usage row is written");
+}
+
+/// How many signatures the database holds for the chat ids a message carries signatures of.
+async fn stored_signatures(database: &database::Database, signatures: &[Value]) -> i64 {
+    let ids: Vec<String> = signatures
+        .iter()
+        .map(|s| s["chat_id"].as_str().unwrap().to_string())
+        .collect();
+    database
+        .pool()
+        .get()
+        .await
+        .unwrap()
+        .query_one(
+            "SELECT count(*) FROM chat_signatures WHERE chat_id = ANY($1)",
+            &[&ids],
+        )
+        .await
+        .unwrap()
+        .get(0)
+}
+
+/// Each route sends one message that carries its signatures, and writes none of them to
+/// the database.
+#[tokio::test]
+async fn every_signing_route_sends_its_signatures_in_its_one_message() {
+    let (server, _pool, mock, database) = setup_test_server_with_pool_and_config(|config| {
+        config.external_providers.enable_anthropic_messages = true;
+    })
+    .await;
+    mock.use_provider_tee_signatures();
+    let model = setup_qwen_model(&server).await;
+    setup_qwen_image_model(&server).await;
+    let tenant = tenant(&server).await;
+
+    let chat = json!({"model": model, "messages": [{"role": "user", "content": "Hello"}]});
+    let chat_stream = json!({"model": model, "stream": true,
+        "stream_options": {"include_usage": true},
+        "messages": [{"role": "user", "content": "Hello"}]});
+    let text = json!({"model": model, "prompt": "Hello"});
+    let text_stream = json!({"model": model, "prompt": "Hello", "stream": true});
+    let image = json!({"model": "Qwen/Qwen-Image-2512", "prompt": "A sunset", "n": 1,
+        "response_format": "b64_json"});
+    let messages = json!({"model": model, "max_tokens": 50,
+        "messages": [{"role": "user", "content": "Hello"}]});
+    let cases = [
+        ("chat", "/v1/chat/completions", chat),
+        ("chat stream", "/v1/chat/completions", chat_stream),
+        ("text", "/v1/completions", text),
+        ("text stream", "/v1/completions", text_stream),
+        ("images", "/v1/images/generations", image),
+        ("messages", "/v1/messages?beta=true", messages),
+    ];
+    for (index, (name, path, body)) in cases.into_iter().enumerate() {
+        let response = server
+            .post(path)
+            .add_header("Authorization", format!("Bearer {}", tenant.key))
+            .add_header("x-api-key", &tenant.key)
+            .add_header("anthropic-version", "2023-06-01")
+            .add_header("User-Agent", MOCK_USER_AGENT)
+            .json(&body)
+            .await;
+        assert_eq!(response.status_code(), 200, "{name}: {}", response.text());
+        let _ = response.text();
+        let sent = published(&tenant.sink, index + 1).await;
+        assert_eq!(sent.len(), index + 1, "{name}: one message per request");
+        let signatures = sent[index]["usage"]["signatures"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{name}: the message carries its signatures"));
+        assert!(!signatures.is_empty(), "{name}");
+        assert_eq!(
+            stored_signatures(&database, signatures).await,
+            0,
+            "{name}: no signature is written to the database"
+        );
+    }
 }

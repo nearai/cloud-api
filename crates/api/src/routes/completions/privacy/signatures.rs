@@ -60,6 +60,12 @@ pub(super) async fn finalize(
     served: PrivacyResponse,
 ) -> Response {
     tokio::spawn(async move {
+        // With a usage queue the receipt is stored first: it leaves in the usage message
+        // of this response.
+        let receipts_first = services::usage_sink::carries_signatures();
+        if receipts_first {
+            store_receipt(&state, &api_key, endpoint, &served).await;
+        }
         if let Err(response) = settle_privacy_usage(
             &state,
             &api_key,
@@ -73,30 +79,8 @@ pub(super) async fn finalize(
         {
             return response;
         }
-        if let Some(id) = served.identity.response_id.as_deref() {
-            let stored = tokio::time::timeout(
-                SIGNATURE_STORE_TIMEOUT,
-                state.attestation_service.store_chat_signature(
-                    api_key.signature_owner(),
-                    id,
-                    served.request_hash,
-                    hex::encode(Sha256::digest(&served.body)),
-                ),
-            )
-            .await;
-            if !matches!(stored, Ok(Ok(()))) {
-                // Never include upstream response content or error payloads.
-                // A receipt failure must not trigger another inference call.
-                tracing::error!(
-                    endpoint = endpoint.label(),
-                    "Privacy gateway signature storage failed or timed out"
-                );
-            }
-        } else {
-            tracing::warn!(
-                endpoint = endpoint.label(),
-                "Privacy response has no valid ID; gateway receipt unavailable"
-            );
+        if !receipts_first {
+            store_receipt(&state, &api_key, endpoint, &served).await;
         }
         Response::builder()
             .status(StatusCode::OK)
@@ -111,6 +95,39 @@ pub(super) async fn finalize(
     })
     .await
     .unwrap_or_else(|_| finalization_error())
+}
+
+async fn store_receipt(
+    state: &AppState,
+    api_key: &AuthenticatedApiKey,
+    endpoint: PrivacyEndpoint,
+    served: &PrivacyResponse,
+) {
+    if let Some(id) = served.identity.response_id.as_deref() {
+        let stored = tokio::time::timeout(
+            SIGNATURE_STORE_TIMEOUT,
+            state.attestation_service.store_chat_signature(
+                api_key.signature_owner(),
+                id,
+                served.request_hash.clone(),
+                hex::encode(Sha256::digest(&served.body)),
+            ),
+        )
+        .await;
+        if !matches!(stored, Ok(Ok(()))) {
+            // Never include upstream response content or error payloads.
+            // A receipt failure must not trigger another inference call.
+            tracing::error!(
+                endpoint = endpoint.label(),
+                "Privacy gateway signature storage failed or timed out"
+            );
+        }
+    } else {
+        tracing::warn!(
+            endpoint = endpoint.label(),
+            "Privacy response has no valid ID; gateway receipt unavailable"
+        );
+    }
 }
 
 fn finalization_error() -> Response {

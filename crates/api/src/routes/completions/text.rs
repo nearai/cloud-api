@@ -424,6 +424,18 @@ pub(super) async fn completions_inner(
                                     };
                                     let mut stored_chat_id = public_signature_chat_id.lock().await;
                                     if stored_chat_id.is_none() {
+                                        // The stream tail may sign the public bytes: the
+                                        // usage record of this chat waits for it.
+                                        if legacy_gateway_signature_enabled {
+                                            if let Some(ticket) =
+                                                services::usage_sink::expect_signature(
+                                                    organization_id,
+                                                    &chat_id,
+                                                )
+                                            {
+                                                ticket.leave_open();
+                                            }
+                                        }
                                         *stored_chat_id = Some(chat_id);
                                     }
                                     drop(stored_chat_id);
@@ -527,6 +539,10 @@ pub(super) async fn completions_inner(
                                 }
                             }
 
+                            if let Some(chat_id) = public_signature_chat_id.lock().await.clone() {
+                                services::usage_sink::settle_signature(organization_id, &chat_id);
+                            }
+
                             Ok::<Bytes, Infallible>(done)
                         }
                     }));
@@ -578,11 +594,15 @@ pub(super) async fn completions_inner(
             }
         }
     } else {
-        match app_state
-            .completion_service
-            .create_chat_completion(service_request)
-            .await
-        {
+        // The usage record is held until the signature of the final bytes exists, so both
+        // leave in one message.
+        let (completion_result, usage_deferral) = services::usage_sink::defer_usage(
+            app_state
+                .completion_service
+                .create_chat_completion(service_request),
+        )
+        .await;
+        match completion_result {
             Ok(response_with_bytes) => {
                 let chat_id = response_with_bytes.response.id.clone();
                 let inference_id = services::usage_sink::exposed_id(
@@ -645,6 +665,17 @@ pub(super) async fn completions_inner(
                         .attestation_service
                         .release_chat_signature_pin(&chat_id)
                         .await;
+                }
+
+                if let Err(error) = usage_deferral.send().await {
+                    let domain_error = services::completions::ports::CompletionError::InternalError(
+                        format!("Failed to record usage: {error}"),
+                    );
+                    return (
+                        map_domain_error_to_status(&domain_error),
+                        ResponseJson::<ErrorResponse>(domain_error.into()),
+                    )
+                        .into_response();
                 }
 
                 let mut response_builder = Response::builder()

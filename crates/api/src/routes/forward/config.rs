@@ -76,6 +76,7 @@ impl ForwarderConfig {
             (Some(url), Some(file)) => (url, file),
         };
         check_base_url(&base_url).map_err(|e| e.replace("CLOUD_PLATFORM_URL", URL_VAR))?;
+        check_no_credentials(&base_url)?;
         let secret = read_secret_file(Path::new(&secret_file)).map_err(|e| e.to_string())?;
         Ok(Some(Self {
             base_url,
@@ -85,6 +86,19 @@ impl ForwarderConfig {
             body_read_timeout: Self::DEFAULT_BODY_READ_TIMEOUT,
         }))
     }
+}
+
+/// The base URL must be a bare origin plus optional path: no userinfo, query
+/// or fragment. Errors never include the value.
+fn check_no_credentials(base_url: &str) -> Result<(), String> {
+    let url = reqwest::Url::parse(base_url).map_err(|_| format!("{URL_VAR} is not a valid URL"))?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(format!("{URL_VAR} must not contain a username or password"));
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err(format!("{URL_VAR} must not contain a query or fragment"));
+    }
+    Ok(())
 }
 
 /// Read the forwarder secret, refusing a file that group or others can read.
@@ -166,6 +180,27 @@ mod tests {
         .unwrap_err();
         assert!(err.contains(URL_VAR));
         assert!(!err.contains("cp.example"));
+    }
+
+    #[test]
+    fn url_must_not_carry_credentials_query_or_fragment() {
+        for (bad, needle) in [
+            ("https://user@cp.example", "username or password"),
+            ("https://user:pw@cp.example", "username or password"),
+            ("https://:pw@cp.example", "username or password"),
+            ("https://cp.example/?a=b", "query or fragment"),
+            ("https://cp.example/?", "query or fragment"),
+            ("https://cp.example/#frag", "query or fragment"),
+        ] {
+            let err = ForwarderConfig::from_lookup(lookup(&[
+                (URL_VAR, bad),
+                (SECRET_FILE_VAR, "/x/secret"),
+            ]))
+            .unwrap_err();
+            assert!(err.contains(needle), "{err}");
+            assert!(!err.contains("cp.example") && !err.contains("pw"), "{err}");
+        }
+        assert!(check_no_credentials("https://cp.example/base").is_ok());
     }
 
     #[cfg(unix)]

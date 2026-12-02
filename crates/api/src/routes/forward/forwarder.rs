@@ -82,6 +82,8 @@ pub struct Forwarder {
     base_url: String,
     /// Path component of `base_url` without a trailing slash.
     base_path: String,
+    /// Parsed `base_url`, used to scope `Location` headers.
+    base: reqwest::Url,
     body_read_timeout: Duration,
     secret: HeaderValue,
 }
@@ -109,15 +111,14 @@ impl Forwarder {
             .build()
             .map_err(|_| anyhow::anyhow!("forwarder HTTP client could not be built"))?;
         let base_url = config.base_url.trim_end_matches('/').to_string();
-        let base_path = reqwest::Url::parse(&base_url)
-            .map_err(|_| anyhow::anyhow!("forwarder base URL is not valid"))?
-            .path()
-            .trim_end_matches('/')
-            .to_string();
+        let base = reqwest::Url::parse(&base_url)
+            .map_err(|_| anyhow::anyhow!("forwarder base URL is not valid"))?;
+        let base_path = base.path().trim_end_matches('/').to_string();
         Ok(Self {
             client,
             base_url,
             base_path,
+            base,
             body_read_timeout: config.body_read_timeout,
             secret,
         })
@@ -126,6 +127,11 @@ impl Forwarder {
     pub async fn forward(&self, entry: &Entry, req: Request<Body>) -> Response {
         let started = Instant::now();
         let (parts, body) = req.into_parts();
+
+        // Only the entry's own method and path template are forwarded.
+        if !entry.matches(&parts.method, parts.uri.path()) {
+            return fail(entry, FailureKind::Path, started);
+        }
 
         let mut url = format!("{}{}", self.base_url, parts.uri.path());
         if let Some(query) = parts.uri.query() {
@@ -210,6 +216,12 @@ impl Forwarder {
         let mut response_headers = HeaderMap::new();
         for name in RESPONSE_HEADERS {
             for value in upstream.headers().get_all(name) {
+                if name == "location" {
+                    if let Some(value) = self.public_location(value) {
+                        response_headers.append(header::LOCATION, value);
+                    }
+                    continue;
+                }
                 response_headers.append(HeaderName::from_static(name), value.clone());
             }
         }
@@ -259,6 +271,47 @@ impl Forwarder {
         *response.status_mut() = status;
         *response.headers_mut() = response_headers;
         response
+    }
+}
+
+impl Forwarder {
+    /// Scope an upstream `Location` to the public side. A relative reference
+    /// that stays on the upstream origin is kept as is. An absolute one on the
+    /// upstream origin becomes path and query with the base path removed. Any
+    /// other origin, or an unparsable value, is dropped.
+    fn public_location(&self, value: &HeaderValue) -> Option<HeaderValue> {
+        let text = value.to_str().ok()?;
+        match reqwest::Url::parse(text) {
+            Ok(url) => {
+                if url.origin() != self.base.origin() {
+                    return None;
+                }
+                let rest = if self.base_path.is_empty() {
+                    url.path()
+                } else if url.path() == self.base_path {
+                    "/"
+                } else {
+                    url.path()
+                        .strip_prefix(self.base_path.as_str())
+                        .filter(|rest| rest.starts_with('/'))?
+                };
+                let mut out = rest.to_string();
+                if let Some(query) = url.query() {
+                    out.push('?');
+                    out.push_str(query);
+                }
+                HeaderValue::from_str(&out).ok()
+            }
+            Err(_) => {
+                // Relative: resolving it must not leave the upstream origin
+                // (`//host/..` and `/\host` forms).
+                let joined = self.base.join(text).ok()?;
+                if joined.origin() != self.base.origin() {
+                    return None;
+                }
+                Some(value.clone())
+            }
+        }
     }
 }
 
@@ -463,29 +516,128 @@ mod tests {
         assert_eq!(received.headers.get("x-nearai-forwarder").unwrap(), SECRET);
     }
 
-    #[tokio::test]
-    async fn redirect_is_passed_not_followed() {
+    /// Forward POST /v1/things/42 to a server that answers 302 with
+    /// `location`; returns the Location the caller would see, and checks the
+    /// redirect was not followed.
+    async fn redirected_location(
+        base_path: &str,
+        location: impl Fn(&str) -> String,
+    ) -> Option<String> {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
-            .and(path("/v1/things/42"))
+            .and(path(format!("{base_path}/v1/things/42")))
             .respond_with(
                 ResponseTemplate::new(302)
-                    .insert_header("location", "https://idp.example/auth?x=1"),
+                    .insert_header("location", location(&server.uri()).as_str()),
             )
             .mount(&server)
             .await;
+        let f = Forwarder::new(&config(&format!("{}{base_path}", server.uri()))).unwrap();
         let req = Request::builder()
             .method(Method::POST)
             .uri("/v1/things/42")
             .body(Body::empty())
             .unwrap();
-        let response = forwarder(&server).forward(&entry(), req).await;
+        let response = f.forward(&entry(), req).await;
         assert_eq!(response.status(), 302);
-        assert_eq!(
-            response.headers().get("location").unwrap(),
-            "https://idp.example/auth?x=1"
-        );
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        response
+            .headers()
+            .get("location")
+            .map(|v| v.to_str().unwrap().to_string())
+    }
+
+    #[tokio::test]
+    async fn redirect_to_another_origin_is_dropped() {
+        assert_eq!(
+            redirected_location("", |_| "https://idp.example/auth?x=1".into()).await,
+            None
+        );
+        assert_eq!(
+            redirected_location("", |_| "//idp.example/auth".into()).await,
+            None
+        );
+        assert_eq!(
+            redirected_location("", |_| "/\\idp.example/auth".into()).await,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn redirect_to_upstream_origin_is_made_public() {
+        assert_eq!(
+            redirected_location("", |o| format!("{o}/v1/things/43?x=1#f"))
+                .await
+                .as_deref(),
+            Some("/v1/things/43?x=1")
+        );
+        assert_eq!(
+            redirected_location("/edge", |o| format!("{o}/edge/v1/things/43?x=1"))
+                .await
+                .as_deref(),
+            Some("/v1/things/43?x=1")
+        );
+        assert_eq!(
+            redirected_location("/edge", |o| format!("{o}/edge"))
+                .await
+                .as_deref(),
+            Some("/")
+        );
+        // Outside the base path, or only sharing its prefix: not ours.
+        assert_eq!(
+            redirected_location("/edge", |o| format!("{o}/other/v1")).await,
+            None
+        );
+        assert_eq!(
+            redirected_location("/edge", |o| format!("{o}/edgex/v1")).await,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn relative_redirect_is_kept() {
+        assert_eq!(
+            redirected_location("", |_| "/v1/other?x=1".into())
+                .await
+                .as_deref(),
+            Some("/v1/other?x=1")
+        );
+        assert_eq!(
+            redirected_location("", |_| "other".into()).await.as_deref(),
+            Some("other")
+        );
+    }
+
+    #[tokio::test]
+    async fn wrong_method_or_path_is_refused_without_reaching_upstream() {
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        let f = forwarder(&server);
+        for (m, uri) in [
+            (Method::GET, "/v1/things/42"),
+            (Method::DELETE, "/v1/things/42"),
+            (Method::POST, "/v1/other/42"),
+            (Method::POST, "/v1/things"),
+            (Method::POST, "/v1/things/42/extra"),
+        ] {
+            let req = Request::builder()
+                .method(m)
+                .uri(uri)
+                .body(Body::empty())
+                .unwrap();
+            let response = f.forward(&entry(), req).await;
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
+            let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(json["error"]["code"], "invalid_request_path");
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]

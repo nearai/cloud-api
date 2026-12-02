@@ -15,7 +15,7 @@ impl Entry {
         Self { method, template }
     }
 
-    fn matches(&self, method: &Method, path: &str) -> bool {
+    pub(super) fn matches(&self, method: &Method, path: &str) -> bool {
         if self.method != *method {
             return false;
         }

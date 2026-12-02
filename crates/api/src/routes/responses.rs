@@ -423,7 +423,7 @@ async fn persist_response_attestation(
     request_hash: String,
     response_hash: String,
 ) {
-    // No usage record carries this response's own id, so it is stored directly.
+    // No usage record carries this response's own id: the platform stores it.
     match tokio::time::timeout(
         RESPONSE_ATTESTATION_STORE_TIMEOUT,
         services::usage_sink::store_signatures_directly(
@@ -915,9 +915,13 @@ fn signed_response_sse_stream(
         StreamingResponseAttestation::default(),
         false,
     );
+    // The body is polled outside the request's scope; the platform stores the response
+    // signature with the caller's key, so it is taken here.
+    let caller = services::caller_credential::current_caller_credential();
     Box::pin(futures::stream::unfold(
         state,
         move |(mut stream, mut adapter, mut signature_state, ended)| {
+            let caller = caller.clone();
             let attestation_service = attestation_service.clone();
             let request_hash = request_hash.clone();
             let usage = usage.clone();
@@ -967,14 +971,20 @@ fn signed_response_sse_stream(
                 let signature = signature_state.record_event(&event, sse_bytes.as_bytes());
 
                 if let Some((response_id, response_hash)) = signature {
-                    persist_response_attestation(
+                    let persist = persist_response_attestation(
                         attestation_service.as_ref(),
                         owner,
                         &response_id,
                         request_hash,
                         response_hash,
-                    )
-                    .await;
+                    );
+                    match caller {
+                        Some(token) => {
+                            services::caller_credential::with_caller_credential(token, persist)
+                                .await
+                        }
+                        None => persist.await,
+                    }
                 }
 
                 Some((

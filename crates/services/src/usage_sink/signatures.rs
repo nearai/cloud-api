@@ -186,7 +186,8 @@ tokio::task_local! {
     static STORE_DIRECTLY: ();
 }
 
-/// Runs `fut` with chat signatures stored directly instead of queued. For a signature whose
+/// Runs `fut` with chat signatures stored through the attestation repository (the platform's
+/// signature API) instead of queued. For a signature whose
 /// id no usage record carries (a response signature under an id of its own, or the signature
 /// of a response that has no usage to bill).
 pub async fn store_signatures_directly<F: std::future::Future>(fut: F) -> F::Output {

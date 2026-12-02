@@ -47,6 +47,8 @@ pub enum CallType {
     CatalogRead,
     ModelAccessRead,
     SignatureRead,
+    /// Stores the signatures of a response for the caller (`PUT /v1/internal/chat-signatures`).
+    SignatureWrite,
     CheckApiKey,
     /// The per-request key and credit decision. Its own breaker, so a slow or
     /// failing decision call never opens the breaker of the key-check route.
@@ -54,10 +56,11 @@ pub enum CallType {
 }
 
 impl CallType {
-    const ALL: [CallType; 5] = [
+    const ALL: [CallType; 6] = [
         CallType::CatalogRead,
         CallType::ModelAccessRead,
         CallType::SignatureRead,
+        CallType::SignatureWrite,
         CallType::CheckApiKey,
         CallType::Authorize,
     ];
@@ -67,6 +70,7 @@ impl CallType {
             Self::CatalogRead => "catalog_read",
             Self::ModelAccessRead => "model_access_read",
             Self::SignatureRead => "signature_read",
+            Self::SignatureWrite => "signature_write",
             Self::CheckApiKey => "check_api_key",
             Self::Authorize => "authorize",
         }
@@ -81,15 +85,16 @@ impl CallType {
     fn body_limit(self) -> usize {
         match self {
             Self::CatalogRead => 4 * 1024 * 1024,
-            Self::ModelAccessRead | Self::SignatureRead | Self::CheckApiKey | Self::Authorize => {
-                1024 * 1024
-            }
+            Self::ModelAccessRead
+            | Self::SignatureRead
+            | Self::SignatureWrite
+            | Self::CheckApiKey
+            | Self::Authorize => 1024 * 1024,
         }
     }
 
     fn is_write(self) -> bool {
-        // Increment 1 has reads only; writes get `write_timeout` when added.
-        false
+        matches!(self, Self::SignatureWrite)
     }
 }
 
@@ -289,7 +294,7 @@ pub struct CpClient {
     service_key: Option<String>,
     read_timeout: Duration,
     write_timeout: Duration,
-    breakers: [Breaker; 5],
+    breakers: [Breaker; 6],
     metrics: Option<Arc<dyn MetricsServiceTrait>>,
 }
 
@@ -332,7 +337,14 @@ impl CpClient {
             service_key,
             read_timeout: config.read_timeout,
             write_timeout: config.write_timeout,
-            breakers: [breaker(), breaker(), breaker(), breaker(), breaker()],
+            breakers: [
+                breaker(),
+                breaker(),
+                breaker(),
+                breaker(),
+                breaker(),
+                breaker(),
+            ],
             metrics,
         })
     }

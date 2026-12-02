@@ -808,11 +808,12 @@ async fn a_record_waits_for_a_signature_its_route_is_producing() {
     assert!(inner.0.lock().unwrap().is_empty(), "no database write");
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_signature_that_never_comes_does_not_hold_the_usage() {
     let installed = install_sink(5);
     let org = Uuid::new_v4();
-    let _ticket = expect_signature(org, "chat-n").expect("a queue is installed");
+    // The work holding the ticket ends without a signature.
+    drop(expect_signature(org, "chat-n").expect("a queue is installed"));
     let usage = crate::test_utils::CapturingUsageService::new();
     record(&usage, chat_request(org, "chat-n"), Some(Uuid::new_v4()))
         .await
@@ -820,13 +821,13 @@ async fn a_signature_that_never_comes_does_not_hold_the_usage() {
     let sent = installed.sink.sent();
     assert_eq!(sent.len(), 1, "the usage is published without it");
     assert!(parsed(&sent[0]).usage.signatures.is_none());
-    let waits = installed
+    let missing = installed
         .metrics
         .get_metrics()
         .into_iter()
-        .filter(|m| m.name == METRIC_SIGNATURE_WAIT_TIMEOUT)
+        .filter(|m| m.name == METRIC_SIGNATURE_MISSING)
         .count();
-    assert_eq!(waits, 1);
+    assert_eq!(missing, 1);
 }
 
 #[tokio::test]

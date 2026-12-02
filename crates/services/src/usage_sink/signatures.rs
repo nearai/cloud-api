@@ -4,8 +4,9 @@
 //! installed, [`SignatureQueueRepository`] holds it instead, keyed by (organization, chat
 //! id), and the usage record with that chat id as its upstream request id takes it into its
 //! message. A route that is still producing a signature when its record is planned holds a
-//! ticket ([`expect_signature`]); the record waits for the tickets of its chat, at most
-//! [`SIGNATURE_WAIT`], and goes without a signature that is not there by then. A signature
+//! ticket ([`expect_signature`]); the record waits for the tickets of its chat to end (the
+//! work holding a ticket is itself bounded, and ending or dropping it ends the wait), and
+//! goes without a signature that did not arrive, counting it. A signature
 //! that arrives after its record was planned cannot join it and is dropped and counted; one
 //! that no record claims within [`PENDING_AGE`] is dropped the next time the outbox is used.
 //! A signature is never written to the database from these paths. Only identifiers and
@@ -27,10 +28,7 @@ pub const METRIC_SIGNATURE_QUEUED: &str = "cloud_api.usage_sink.signature_queued
 pub const METRIC_SIGNATURE_STORED_DIRECTLY: &str = "cloud_api.usage_sink.signature_stored_directly";
 pub const METRIC_SIGNATURE_DROPPED: &str = "cloud_api.usage_sink.signature_dropped";
 
-/// How long a record waits for the signatures its route is still producing. Below the
-/// five-second bound of the routes that record before they respond.
-pub const SIGNATURE_WAIT: Duration = Duration::from_secs(4);
-pub const METRIC_SIGNATURE_WAIT_TIMEOUT: &str = "cloud_api.usage_sink.signature_wait_timeout";
+pub const METRIC_SIGNATURE_MISSING: &str = "cloud_api.usage_sink.signature_missing";
 
 /// How long a queued signature waits for its record.
 const PENDING_AGE: Duration = Duration::from_secs(120);
@@ -52,6 +50,8 @@ struct State {
     planned_order: VecDeque<Key>,
     /// Signatures a route is still producing, per chat.
     expected: HashMap<Key, u32>,
+    /// Chats a route has said it would sign, until their record claims.
+    awaited: HashSet<Key>,
 }
 
 #[derive(Default)]
@@ -118,10 +118,9 @@ impl SignatureOutbox {
     /// Notes that a route is producing a signature for `chat_id`.
     pub(super) fn expect(&self, organization_id: Uuid, chat_id: &str) {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        *state
-            .expected
-            .entry((organization_id, chat_id.to_string()))
-            .or_insert(0) += 1;
+        let key = (organization_id, chat_id.to_string());
+        state.awaited.insert(key.clone());
+        *state.expected.entry(key).or_insert(0) += 1;
     }
 
     /// Notes that a signature for `chat_id` is stored or will not come. Nothing happens for
@@ -139,16 +138,9 @@ impl SignatureOutbox {
         self.changed.notify_waiters();
     }
 
-    /// Waits until no signature is expected for `chat_id`, at most `cap`. `true` when the cap
-    /// ended the wait.
-    pub(super) async fn wait_ready(
-        &self,
-        organization_id: Uuid,
-        chat_id: &str,
-        cap: Duration,
-    ) -> bool {
+    /// Waits until no signature is expected for `chat_id`.
+    pub(super) async fn wait_ready(&self, organization_id: Uuid, chat_id: &str) {
         let key = (organization_id, chat_id.to_string());
-        let deadline = tokio::time::Instant::now() + cap;
         loop {
             let notified = self.changed.notified();
             tokio::pin!(notified);
@@ -160,20 +152,19 @@ impl SignatureOutbox {
                 .expected
                 .contains_key(&key);
             if !waiting {
-                return false;
+                return;
             }
-            if tokio::time::timeout_at(deadline, notified).await.is_err() {
-                return true;
-            }
+            notified.await;
         }
     }
 
     /// The signatures waiting for the record of (`organization_id`, `chat_id`); later ones
     /// are stored directly.
-    pub(super) fn claim(&self, organization_id: Uuid, chat_id: &str) -> Vec<ChatSignature> {
+    pub(super) fn claim(&self, organization_id: Uuid, chat_id: &str) -> (Vec<ChatSignature>, bool) {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let key = (organization_id, chat_id.to_string());
         state.expected.remove(&key);
+        let awaited = state.awaited.remove(&key);
         let taken = state
             .pending
             .remove(&key)
@@ -187,7 +178,7 @@ impl SignatureOutbox {
                 }
             }
         }
-        taken
+        (taken, awaited)
     }
 }
 
@@ -203,7 +194,7 @@ pub async fn store_signatures_directly<F: std::future::Future>(fut: F) -> F::Out
 }
 
 /// A signature a route is still producing. The usage record of its chat waits for it
-/// (at most [`SIGNATURE_WAIT`]) until the ticket is dropped.
+/// until the ticket is dropped.
 pub struct SignatureTicket {
     organization_id: Uuid,
     chat_id: String,
@@ -371,7 +362,13 @@ pub(super) fn wire_signatures(
     organization_id: Uuid,
     chat_id: &str,
 ) -> Vec<ev::ChatSignatureV2> {
-    let claimed = router.signatures.claim(organization_id, chat_id);
+    let (claimed, awaited) = router.signatures.claim(organization_id, chat_id);
+    if awaited && claimed.is_empty() {
+        router
+            .metrics
+            .record_count(METRIC_SIGNATURE_MISSING, 1, &[]);
+        tracing::warn!(%organization_id, "A chat signature did not arrive before its usage was sent");
+    }
     let mut wire: Vec<ev::ChatSignatureV2> = Vec::new();
     for signature in &claimed {
         let reason = match to_wire(chat_id, signature) {

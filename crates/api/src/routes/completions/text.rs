@@ -384,6 +384,12 @@ pub(super) async fn completions_inner(
                 let public_signature_chat_id =
                     Arc::new(tokio::sync::Mutex::new(stream_chat_id.clone()));
                 let stream_error_count = Arc::new(std::sync::atomic::AtomicU32::new(0));
+                // Held while the tail may still sign; dropped with the stream if it never
+                // gets there.
+                let signature_ticket: Arc<
+                    std::sync::Mutex<Option<services::usage_sink::SignatureTicket>>,
+                > = Arc::new(std::sync::Mutex::new(None));
+                let signature_ticket_for_chunks = signature_ticket.clone();
                 let attestation_service = app_state.attestation_service.clone();
                 let signature_owner = api_key.signature_owner();
 
@@ -405,6 +411,7 @@ pub(super) async fn completions_inner(
                         let public_signature_hasher = public_signature_hasher_for_chunks.clone();
                         let public_signature_chat_id = public_signature_chat_id_for_chunks.clone();
                         let stream_error_count = stream_error_count_for_chunks.clone();
+                        let signature_ticket = signature_ticket_for_chunks.clone();
                         async move {
                             match result {
                                 // Control lines (blank/comment/[DONE]) carry no
@@ -433,7 +440,10 @@ pub(super) async fn completions_inner(
                                                     &chat_id,
                                                 )
                                             {
-                                                ticket.leave_open();
+                                                *signature_ticket
+                                                    .lock()
+                                                    .unwrap_or_else(|p| p.into_inner()) =
+                                                    Some(ticket);
                                             }
                                         }
                                         *stored_chat_id = Some(chat_id);
@@ -490,6 +500,7 @@ pub(super) async fn completions_inner(
                         let public_signature_hasher = public_signature_hasher.clone();
                         let public_signature_chat_id = public_signature_chat_id.clone();
                         let stream_error_count = stream_error_count.clone();
+                        let signature_ticket = signature_ticket.clone();
                         let request_hash = request_hash.clone();
                         let model_name = request.model.clone();
                         async move {
@@ -539,9 +550,10 @@ pub(super) async fn completions_inner(
                                 }
                             }
 
-                            if let Some(chat_id) = public_signature_chat_id.lock().await.clone() {
-                                services::usage_sink::settle_signature(organization_id, &chat_id);
-                            }
+                            signature_ticket
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .take();
 
                             Ok::<Bytes, Infallible>(done)
                         }

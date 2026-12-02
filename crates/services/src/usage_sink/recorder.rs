@@ -58,19 +58,13 @@ pub async fn plan(
         ));
     }
     // The signatures of this chat, if any are waiting, ride in the same message.
-    // A signature its route is still producing is waited for, within a bound; the usage is
-    // sent either way.
+    // A signature its route is still producing is joined first; the usage is sent either way.
     let signatures = match request.provider_request_id.as_deref() {
         Some(chat_id) => {
-            if router
+            router
                 .signatures
-                .wait_ready(request.organization_id, chat_id, super::SIGNATURE_WAIT)
-                .await
-            {
-                router
-                    .metrics
-                    .record_count(super::METRIC_SIGNATURE_WAIT_TIMEOUT, 1, &[]);
-            }
+                .wait_ready(request.organization_id, chat_id)
+                .await;
             super::wire_signatures(&router, request.organization_id, chat_id)
         }
         None => Vec::new(),

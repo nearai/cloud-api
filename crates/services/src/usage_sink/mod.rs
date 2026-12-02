@@ -30,7 +30,7 @@ pub use recorder::{defer_usage, execute, plan, record, record_with_attempts, Pla
 use signatures::wire_signatures;
 pub use signatures::{
     expect_signature, settle_signature, store_signatures_directly, SignatureQueueRepository,
-    SignatureTicket, METRIC_SIGNATURE_WAIT_TIMEOUT, SIGNATURE_WAIT,
+    SignatureTicket, METRIC_SIGNATURE_MISSING,
 };
 pub use sink::{MemorySink, SinkError, SqsSink, UsageSink};
 

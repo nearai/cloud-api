@@ -385,3 +385,98 @@ async fn a_request_with_no_platform_decision_fails_and_is_counted() {
         .count();
     assert!(counted >= 1);
 }
+
+/// The platform's credit refusal on every metered inference route, as the server decides
+/// it: 402 before the stream or any provider call, with the platform's body (re-typed for
+/// the Anthropic envelope on `/v1/messages`).
+#[tokio::test]
+async fn a_platform_refusal_is_402_before_any_provider_call_on_every_metered_route() {
+    let cp = MockServer::start().await;
+    let refused = "sk-0000000000000000000000000000cccc";
+    Mock::given(method("POST"))
+        .and(path("/v1/check_api_key"))
+        .and(header("authorization", format!("Bearer {refused}").as_str()))
+        .respond_with(ResponseTemplate::new(402).set_body_string(
+            r#"{"error":{"message":"No credits available. Please purchase credits to use the API.","type":"no_credits","param":null,"code":null}}"#,
+        ))
+        .mount(&cp)
+        .await;
+    let client = cp_client(&cp);
+    let (server, _database, mock) = setup_test_server_with_config_domain_services_and_mock(
+        |config| config.external_providers.enable_anthropic_messages = true,
+        |domain, _db| {
+            domain.admission = Some(Arc::new(api::middleware::authorize::Admission::new(
+                Arc::new(database::cp_client::Authorizer::new(
+                    client.clone(),
+                    Duration::from_secs(1),
+                )),
+                Arc::new(services::metrics::capturing::CapturingMetricsService::new()),
+            )));
+        },
+    )
+    .await;
+    let model = setup_qwen_model(&server).await;
+    let auth = format!("Bearer {refused}");
+
+    for stream in [false, true] {
+        let chat = server
+            .post("/v1/chat/completions")
+            .add_header("Authorization", &auth)
+            .add_header("User-Agent", MOCK_USER_AGENT)
+            .json(&serde_json::json!({"model": model, "stream": stream,
+                "messages": [{"role": "user", "content": "Hello"}]}))
+            .await;
+        assert_eq!(chat.status_code(), 402, "chat {stream}: {}", chat.text());
+        assert_eq!(
+            chat.json::<serde_json::Value>()["error"]["type"],
+            "no_credits"
+        );
+
+        let completions = server
+            .post("/v1/completions")
+            .add_header("Authorization", &auth)
+            .add_header("User-Agent", MOCK_USER_AGENT)
+            .json(&serde_json::json!({"model": model, "prompt": "Hello", "stream": stream}))
+            .await;
+        assert_eq!(completions.status_code(), 402, "completions {stream}");
+        assert_eq!(
+            completions.json::<serde_json::Value>()["error"]["type"],
+            "no_credits"
+        );
+
+        // The refusal comes before the stream starts: a plain 402, not a failed event.
+        let responses = server
+            .post("/v1/responses")
+            .add_header("Authorization", &auth)
+            .add_header("User-Agent", MOCK_USER_AGENT)
+            .json(
+                &serde_json::json!({"model": model, "input": "Hi", "stream": stream,
+                "max_output_tokens": 10}),
+            )
+            .await;
+        assert_eq!(responses.status_code(), 402, "responses {stream}");
+        assert_eq!(
+            responses.json::<serde_json::Value>()["error"]["type"],
+            "no_credits"
+        );
+
+        let messages = server
+            .post("/v1/messages")
+            .add_header("x-api-key", refused)
+            .add_header("anthropic-version", "2023-06-01")
+            .json(
+                &serde_json::json!({"model": model, "max_tokens": 16, "stream": stream,
+                "messages": [{"role": "user", "content": "Hello"}]}),
+            )
+            .await;
+        assert_eq!(messages.status_code(), 402, "messages {stream}");
+        let body = messages.json::<serde_json::Value>();
+        // The type the local usage check gave a refusal on the Anthropic routes.
+        assert_eq!(body["error"]["type"], "invalid_request_error");
+        assert_eq!(
+            body["error"]["message"],
+            "No credits available. Please purchase credits to use the API."
+        );
+    }
+    assert_eq!(mock.chat_completion_call_count(), 0);
+}

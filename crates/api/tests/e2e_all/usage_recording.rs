@@ -1195,3 +1195,60 @@ async fn test_internal_usage_rejects_discount_above_ceiling() {
     assert_eq!(body["output_cost"], 90_000_000i64);
     assert_eq!(body["total_cost"], 180_000_000i64);
 }
+
+/// The internal budget routes are still mounted until they are retired. With no hold placed,
+/// they answer: 401 without the token, 200 with a null id for the audit and off modes, and
+/// 503 for an unknown or release notice, since no reservation can exist to settle.
+#[tokio::test]
+async fn internal_budget_routes_answer_without_placing_a_hold() {
+    let server = enable_internal_usage_server().await;
+    setup_qwen_model(&server).await;
+    let identity = provision_identity(&server).await;
+    let features = services::usage::budget::UsageFeatures::from_json(
+        services::usage::InferenceType::ChatCompletion,
+        &serde_json::json!({"max_tokens": 1}),
+    )
+    .unwrap();
+    let authorized = |path: &str| {
+        server
+            .post(path)
+            .add_header("Authorization", format!("Bearer {INTERNAL_USAGE_TOKEN}"))
+    };
+    for mode in ["audit", "off"] {
+        let request = internal_usage_body(
+            &identity,
+            serde_json::json!({"id": uuid::Uuid::new_v4(),
+                "model": "Qwen/Qwen3-30B-A3B-Instruct-2507", "features": features, "mode": mode}),
+        );
+        assert_eq!(
+            server
+                .post("/v1/internal/budget")
+                .json(&request)
+                .await
+                .status_code(),
+            401
+        );
+        let response = authorized("/v1/internal/budget").json(&request).await;
+        assert_eq!(response.status_code(), 200, "{}", response.text());
+        let body: serde_json::Value = response.json();
+        assert!(body["id"].is_null(), "no hold is placed");
+        assert_eq!(body["mode"], mode);
+    }
+    let notice =
+        serde_json::json!({"organization_id": identity.org_id, "id": uuid::Uuid::new_v4()});
+    for path in ["/v1/internal/budget/unknown", "/v1/internal/budget/release"] {
+        assert_eq!(
+            server.post(path).json(&notice).await.status_code(),
+            401,
+            "{path}"
+        );
+        for _ in 0..2 {
+            let response = authorized(path).json(&notice).await;
+            assert_eq!(response.status_code(), 503, "{path}");
+            assert_eq!(
+                response.json::<serde_json::Value>()["error"]["type"],
+                "budget_admission_error"
+            );
+        }
+    }
+}

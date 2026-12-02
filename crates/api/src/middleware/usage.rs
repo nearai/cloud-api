@@ -531,6 +531,84 @@ mod tests {
         assert_eq!(events.lock().unwrap().as_slice(), &["staking", "usage"]);
     }
 
+    /// A repository whose only answer is the spend of an API key, or a failed read.
+    struct FixedSpend(Result<i64, ()>);
+
+    #[async_trait::async_trait]
+    impl services::usage::UsageRepository for FixedSpend {
+        async fn record_usage(
+            &self,
+            _request: services::usage::RecordUsageDbRequest,
+        ) -> anyhow::Result<UsageLogEntry> {
+            anyhow::bail!("unused")
+        }
+        async fn get_balance(
+            &self,
+            _organization_id: Uuid,
+        ) -> anyhow::Result<Option<OrganizationBalanceInfo>> {
+            Ok(None)
+        }
+        async fn get_usage_history(
+            &self,
+            _organization_id: Uuid,
+            _limit: Option<i64>,
+            _offset: Option<i64>,
+        ) -> anyhow::Result<(Vec<UsageLogEntry>, i64)> {
+            Ok((Vec::new(), 0))
+        }
+        async fn get_usage_history_by_api_key(
+            &self,
+            _api_key_id: Uuid,
+            _credit_type: Option<&str>,
+            _limit: Option<i64>,
+            _offset: Option<i64>,
+        ) -> anyhow::Result<(Vec<UsageLogEntry>, i64)> {
+            Ok((Vec::new(), 0))
+        }
+        async fn get_api_key_spend(&self, _api_key_id: Uuid) -> anyhow::Result<i64> {
+            self.0.map_err(|_| anyhow::anyhow!("database down"))
+        }
+        async fn get_costs_by_inference_ids(
+            &self,
+            _organization_id: Uuid,
+            _inference_ids: Vec<Uuid>,
+        ) -> anyhow::Result<Vec<InferenceCost>> {
+            Ok(Vec::new())
+        }
+        async fn get_usage_by_model(
+            &self,
+            _organization_id: Uuid,
+            _start_date: jiff::Timestamp,
+            _end_date: Option<jiff::Timestamp>,
+        ) -> anyhow::Result<Vec<UsageByModelEntry>> {
+            Ok(Vec::new())
+        }
+        async fn list_inference_usage_history(
+            &self,
+            _query: InferenceUsageHistoryQuery,
+        ) -> anyhow::Result<(Vec<InferenceUsageReportRow>, i64)> {
+            Ok((Vec::new(), 0))
+        }
+    }
+
+    #[tokio::test]
+    async fn spend_under_the_limit_passes_and_a_failed_read_is_a_500() {
+        let id = Uuid::new_v4().to_string();
+        check_api_key_spend_limit(&FixedSpend(Ok(4_999_999_999)), &id, 5_000_000_000)
+            .await
+            .unwrap();
+        let (status, _, axum::Json(body)) =
+            check_api_key_spend_limit(&FixedSpend(Err(())), &id, 5_000_000_000)
+                .await
+                .unwrap_err();
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body.error.message, "Failed to check API key spend");
+        let (status, _, _) = check_api_key_spend_limit(&FixedSpend(Ok(0)), "not-a-uuid", 1)
+            .await
+            .unwrap_err();
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
     /// The 402 body is the one clients have always seen, for a spend at the limit and
     /// over it; a spend under the limit passes.
     #[test]

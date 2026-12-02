@@ -1702,13 +1702,9 @@ impl Fleet {
 
     /// Streaming sibling of `try_chat_completion_fallback_indices`.
     ///
-    /// When `held_v4_abort` is `Some((abort_stream, lease, index, started))`,
-    /// the primary backend emitted an E2EE v4 `encrypted_abort` as its very
-    /// first SSE frame (before any `encrypted_event`). If a same-key sibling
-    /// succeeds we serve the sibling; if every sibling also aborts or fails,
-    /// we return the last observed `encrypted_abort` stream so the client still
-    /// receives the authenticated abort descriptor.
-    #[allow(clippy::too_many_arguments)]
+    /// A first-frame E2EE v4 `encrypted_abort` is returned directly to the
+    /// caller without failing over, because execution may already have started
+    /// on the backend that emitted the abort.
     async fn try_stream_fallback_indices(
         &self,
         indices: &[usize],
@@ -1716,12 +1712,6 @@ impl Fleet {
         payload: &PreparedChatPayload,
         request_hash: &str,
         canonical_err: CompletionError,
-        mut held_v4_abort: Option<(
-            StreamingResult,
-            fleet::RouteLease,
-            usize,
-            std::time::Instant,
-        )>,
     ) -> Result<StreamingResult, CompletionError> {
         let is_v4 = payload.is_e2ee_v4();
         let mut last_error = canonical_err;
@@ -1759,19 +1749,6 @@ impl Fleet {
                 Ok(r) => r,
                 Err(e) => match &e {
                     CompletionError::E2eeReplay(_) => {
-                        if let Some((abort_stream, abort_lease, abort_idx, abort_started)) =
-                            held_v4_abort.take()
-                        {
-                            let probed: StreamingResult = Box::pin(TtftProbe::new(
-                                abort_stream,
-                                self.backend_stats.clone(),
-                                abort_idx,
-                                payload.params.placement.prompt_tokens,
-                                abort_started,
-                                Some(abort_lease),
-                            ));
-                            return Ok(probed);
-                        }
                         return Err(last_error);
                     }
                     CompletionError::HttpError { status_code, .. }
@@ -1789,19 +1766,6 @@ impl Fleet {
                         continue;
                     }
                     _ if is_v4 && !Fleet::is_v4_pre_execution_connect_error(&e) => {
-                        if let Some((abort_stream, abort_lease, abort_idx, abort_started)) =
-                            held_v4_abort.take()
-                        {
-                            let probed: StreamingResult = Box::pin(TtftProbe::new(
-                                abort_stream,
-                                self.backend_stats.clone(),
-                                abort_idx,
-                                payload.params.placement.prompt_tokens,
-                                abort_started,
-                                Some(abort_lease),
-                            ));
-                            return Ok(probed);
-                        }
                         return Err(e);
                     }
                     _ => {
@@ -1819,31 +1783,21 @@ impl Fleet {
             } else {
                 Box::pin(new_sse_parser(response.bytes_stream(), true))
             };
-            let (first_outcome, stream) = Self::peek_first_payload_outcome(stream, is_v4).await;
-            match first_outcome {
-                FirstPayloadOutcome::RetryableHttpError(status_code) => {
-                    tracing::debug!(
-                        index,
-                        status_code,
-                        "Fallback index stream attempt: first chunk was an error, trying next backend"
-                    );
-                    last_error = CompletionError::HttpError {
-                        status_code,
-                        message: "Upstream stream emitted an error event".to_string(),
-                        is_external: false,
-                    };
-                    drop(stream);
-                    continue;
-                }
-                FirstPayloadOutcome::V4FirstEventAbort => {
-                    tracing::debug!(
-                        index,
-                        "Fallback index v4 stream attempt: first chunk was encrypted_abort, trying next sibling"
-                    );
-                    held_v4_abort = Some((stream, route_lease, index, started));
-                    continue;
-                }
-                FirstPayloadOutcome::Ready => {}
+            let (first_err_status, stream) =
+                Self::peek_first_payload_status_for(stream, is_v4).await;
+            if let Some(status_code) = first_err_status {
+                tracing::debug!(
+                    index,
+                    status_code,
+                    "Fallback index stream attempt: first chunk was an error, trying next backend"
+                );
+                last_error = CompletionError::HttpError {
+                    status_code,
+                    message: "Upstream stream emitted an error event".to_string(),
+                    is_external: false,
+                };
+                drop(stream);
+                continue;
             }
             self.pending_rotation
                 .lock()
@@ -1863,24 +1817,13 @@ impl Fleet {
             ));
             return Ok(probed);
         }
-        if let Some((abort_stream, abort_lease, abort_idx, abort_started)) = held_v4_abort {
-            let probed: StreamingResult = Box::pin(TtftProbe::new(
-                abort_stream,
-                self.backend_stats.clone(),
-                abort_idx,
-                payload.params.placement.prompt_tokens,
-                abort_started,
-                Some(abort_lease),
-            ));
-            return Ok(probed);
-        }
         Err(last_error)
     }
 
-    async fn peek_first_payload_outcome(
+    async fn peek_first_payload_status_for(
         stream: StreamingResult,
         is_e2ee_v4: bool,
-    ) -> (FirstPayloadOutcome, StreamingResult) {
+    ) -> (Option<u16>, StreamingResult) {
         const MAX_LEADING_CONTROL_EVENTS: usize = 32;
         let mut peekable = StreamingResultExt::peekable(stream);
         let mut leading_control: Vec<Result<SSEEvent, CompletionError>> = Vec::new();
@@ -1892,18 +1835,13 @@ impl Fleet {
             }
         }
 
-        let outcome = match peekable.peek().await {
+        let err_status = match peekable.peek().await {
             Some(Err(CompletionError::HttpError { status_code, .. }))
                 if Fleet::is_rotation_retryable_status_for(*status_code, is_e2ee_v4) =>
             {
-                FirstPayloadOutcome::RetryableHttpError(*status_code)
+                Some(*status_code)
             }
-            Some(Ok(event))
-                if is_e2ee_v4 && event.v4_frame_kind() == Some(crate::V4SseFrameKind::Abort) =>
-            {
-                FirstPayloadOutcome::V4FirstEventAbort
-            }
-            _ => FirstPayloadOutcome::Ready,
+            _ => None,
         };
 
         let stream: StreamingResult = if leading_control.is_empty() {
@@ -1914,25 +1852,13 @@ impl Fleet {
                 peekable,
             ))
         };
-        (outcome, stream)
+        (err_status, stream)
     }
 
     #[cfg(test)]
     async fn peek_first_payload_status(stream: StreamingResult) -> (Option<u16>, StreamingResult) {
-        let (outcome, stream) = Self::peek_first_payload_outcome(stream, false).await;
-        let status = match outcome {
-            FirstPayloadOutcome::RetryableHttpError(code) => Some(code),
-            FirstPayloadOutcome::Ready | FirstPayloadOutcome::V4FirstEventAbort => None,
-        };
-        (status, stream)
+        Self::peek_first_payload_status_for(stream, false).await
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FirstPayloadOutcome {
-    Ready,
-    RetryableHttpError(u16),
-    V4FirstEventAbort,
 }
 
 /// Stream adapter that measures time-to-first-content-token for a backend
@@ -2663,8 +2589,9 @@ impl InferenceProvider for Fleet {
         // Decision tree before exposing the stream:
         //   - HTTP-level retryable rejection (5xx/429, or 429/503 for v4): walk
         //     the other matching backend indices ordered by EMA.
-        //   - HTTP 200 + first SSE chunk is a retryable error frame or v4
-        //     first-event `encrypted_abort`: walk matching siblings.
+        //   - HTTP 200 + first SSE chunk is a retryable error frame: walk
+        //     matching siblings. A v4 first-frame `encrypted_abort` is returned
+        //     directly to the caller because execution may already have started.
         //   - Otherwise: record the index, wrap the stream in a TTFT probe, and
         //     return it as the live stream.
         match primary_send {
@@ -2674,64 +2601,41 @@ impl InferenceProvider for Fleet {
                 } else {
                     Box::pin(new_sse_parser(response.bytes_stream(), true))
                 };
-                let (first_outcome, stream) = Self::peek_first_payload_outcome(stream, is_v4).await;
-                match first_outcome {
-                    FirstPayloadOutcome::Ready => {
-                        self.pending_rotation
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .insert(request_hash, index as u64);
-                        let probed: StreamingResult = Box::pin(TtftProbe::new(
-                            stream,
-                            self.backend_stats.clone(),
-                            index,
-                            payload.params.placement.prompt_tokens,
-                            started,
-                            Some(route_lease),
-                        ));
-                        Ok(probed)
-                    }
-                    FirstPayloadOutcome::RetryableHttpError(status_code) => {
-                        drop(stream);
-                        drop(route_lease);
-                        self.try_stream_fallback_indices(
-                            &self.fallback_indices_for_with_policy(
-                                index,
-                                pinned_pub_key.as_deref(),
-                                is_v4,
-                            ),
-                            route_key,
-                            &payload,
-                            &request_hash,
-                            CompletionError::HttpError {
-                                status_code,
-                                message: "Upstream stream emitted an error event".to_string(),
-                                is_external: false,
-                            },
-                            None,
-                        )
-                        .await
-                    }
-                    FirstPayloadOutcome::V4FirstEventAbort => {
-                        let fallback_indices = self.fallback_indices_for_with_policy(
+                let (first_err_status, stream) =
+                    Self::peek_first_payload_status_for(stream, is_v4).await;
+                if let Some(status_code) = first_err_status {
+                    drop(stream);
+                    drop(route_lease);
+                    self.try_stream_fallback_indices(
+                        &self.fallback_indices_for_with_policy(
                             index,
                             pinned_pub_key.as_deref(),
-                            true,
-                        );
-                        self.try_stream_fallback_indices(
-                            &fallback_indices,
-                            route_key,
-                            &payload,
-                            &request_hash,
-                            CompletionError::HttpError {
-                                status_code: 503,
-                                message: "Upstream v4 stream aborted on first event".to_string(),
-                                is_external: false,
-                            },
-                            Some((stream, route_lease, index, started)),
-                        )
-                        .await
-                    }
+                            is_v4,
+                        ),
+                        route_key,
+                        &payload,
+                        &request_hash,
+                        CompletionError::HttpError {
+                            status_code,
+                            message: "Upstream stream emitted an error event".to_string(),
+                            is_external: false,
+                        },
+                    )
+                    .await
+                } else {
+                    self.pending_rotation
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(request_hash, index as u64);
+                    let probed: StreamingResult = Box::pin(TtftProbe::new(
+                        stream,
+                        self.backend_stats.clone(),
+                        index,
+                        payload.params.placement.prompt_tokens,
+                        started,
+                        Some(route_lease),
+                    ));
+                    Ok(probed)
                 }
             }
             Err(canonical_err) => match &canonical_err {
@@ -2749,7 +2653,6 @@ impl InferenceProvider for Fleet {
                         &payload,
                         &request_hash,
                         canonical_err,
-                        None,
                     )
                     .await
                 }
@@ -3020,15 +2923,16 @@ impl InferenceProvider for Fleet {
     ) -> Result<ImageGenerationResponseWithBytes, ImageGenerationError> {
         let mut headers = self.build_headers().map_err(to_image_gen_error)?;
 
-        headers.insert(
-            "X-Request-Hash",
-            HeaderValue::from_str(&request_hash).map_err(to_image_gen_error)?,
-        );
-
         // Forward tracing and encryption headers from extra to HTTP headers
         self.prepare_tracing_headers(&mut headers, &mut params.extra);
         let pinned_pub_key = self.prepare_encryption_headers(&mut headers, &mut params.extra);
         let is_v4 = headers_are_e2ee_v4(&headers);
+        if !is_v4 {
+            headers.insert(
+                "X-Request-Hash",
+                HeaderValue::from_str(&request_hash).map_err(to_image_gen_error)?,
+            );
+        }
 
         let body_bytes = match params.raw_body.take() {
             Some(raw) => raw,
@@ -3303,11 +3207,13 @@ impl InferenceProvider for Fleet {
         let mut headers = self.build_headers().map_err(to_score_error)?;
         self.prepare_tracing_headers(&mut headers, &mut params.extra);
         let pinned_pub_key = self.prepare_encryption_headers(&mut headers, &mut params.extra);
-        headers.insert(
-            "X-Request-Hash",
-            reqwest::header::HeaderValue::from_str(&request_hash).map_err(to_score_error)?,
-        );
         let is_v4 = headers_are_e2ee_v4(&headers);
+        if !is_v4 {
+            headers.insert(
+                "X-Request-Hash",
+                reqwest::header::HeaderValue::from_str(&request_hash).map_err(to_score_error)?,
+            );
+        }
         let body_bytes = match params.raw_body.take() {
             Some(raw) => raw,
             None => bytes::Bytes::from(serde_json::to_vec(&params).map_err(to_score_error)?),

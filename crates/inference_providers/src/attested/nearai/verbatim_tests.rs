@@ -525,5 +525,286 @@ async fn e2ee_v4_cold_backend_receives_exact_raw_bytes_and_parses_v4_responses()
     assert_eq!(received[1].headers[INCLUDE_USAGE_HEADER], "true");
     assert_eq!(received[2].body.as_slice(), raw_rerank);
     assert_eq!(received[3].body.as_slice(), raw_score);
+    assert!(!received[3].headers.contains_key("x-request-hash"));
     assert_eq!(received[4].body.as_slice(), raw_img);
+    assert!(!received[4].headers.contains_key("x-request-hash"));
+}
+
+#[tokio::test]
+async fn image_and_score_retain_request_hash_for_v3_and_omit_for_v4() {
+    let upstream = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/v1/images/generations"))
+        .respond_with(|request: &wiremock::Request| {
+            if request
+                .headers
+                .get("x-encryption-version")
+                .and_then(|v| v.to_str().ok())
+                == Some("4")
+            {
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "id": "img-v4-1",
+                    "encrypted_response": "aabb",
+                    "usage": {"images": 1}
+                }))
+            } else {
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "id": "img-v3-1",
+                    "created": 1,
+                    "data": [{"b64_json": "AA=="}]
+                }))
+            }
+        })
+        .expect(2)
+        .mount(&upstream)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/v1/score"))
+        .respond_with(|request: &wiremock::Request| {
+            if request
+                .headers
+                .get("x-encryption-version")
+                .and_then(|v| v.to_str().ok())
+                == Some("4")
+            {
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "id": "score-v4-1",
+                    "encrypted_response": "ccdd",
+                    "usage": {"prompt_tokens": 3, "total_tokens": 3}
+                }))
+            } else {
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "id": "score-v3-1",
+                    "object": "list",
+                    "created": 1,
+                    "model": "synthetic-model",
+                    "data": [{"index": 0, "object": "score", "score": 0.9}],
+                    "usage": {"prompt_tokens": 3, "total_tokens": 3}
+                }))
+            }
+        })
+        .expect(2)
+        .mount(&upstream)
+        .await;
+
+    let provider = Provider::new(Config {
+        base_url: upstream.uri(),
+        api_key: Some("synthetic-backend-token".into()),
+        completion_timeout_seconds: 5,
+        control_timeout_seconds: 5,
+    });
+
+    let headers_with_version = |ver: &str| {
+        let mut m = HashMap::new();
+        m.insert("x_signing_algo".to_string(), json!("ed25519"));
+        m.insert("x_client_pub_key".to_string(), json!("00".repeat(32)));
+        m.insert("x_encryption_version".to_string(), json!(ver));
+        m
+    };
+
+    // Image v3 retains X-Request-Hash; Image v4 omits it.
+    provider
+        .image_generation(
+            ImageGenerationParams {
+                model: "synthetic-model".to_string(),
+                prompt: "cipher".to_string(),
+                n: Some(1),
+                size: None,
+                response_format: None,
+                quality: None,
+                style: None,
+                extra: headers_with_version("3"),
+                raw_body: None,
+            },
+            "img-v3-hash".to_string(),
+        )
+        .await
+        .unwrap();
+    provider
+        .image_generation(
+            ImageGenerationParams {
+                model: "synthetic-model".to_string(),
+                prompt: String::new(),
+                n: None,
+                size: None,
+                response_format: None,
+                quality: None,
+                style: None,
+                extra: headers_with_version("4"),
+                raw_body: Some(Bytes::from_static(
+                    br#"{"model":"synthetic-model","encrypted_request":"1122"}"#,
+                )),
+            },
+            "img-v4-hash".to_string(),
+        )
+        .await
+        .unwrap();
+
+    // Score v3 retains X-Request-Hash; Score v4 omits it.
+    provider
+        .score(
+            ScoreParams {
+                model: "synthetic-model".to_string(),
+                text_1: "a".to_string(),
+                text_2: "b".to_string(),
+                extra: headers_with_version("3"),
+                raw_body: None,
+            },
+            "score-v3-hash".to_string(),
+        )
+        .await
+        .unwrap();
+    provider
+        .score(
+            ScoreParams {
+                model: "synthetic-model".to_string(),
+                text_1: String::new(),
+                text_2: String::new(),
+                extra: headers_with_version("4"),
+                raw_body: Some(Bytes::from_static(
+                    br#"{"model":"synthetic-model","encrypted_request":"3344"}"#,
+                )),
+            },
+            "score-v4-hash".to_string(),
+        )
+        .await
+        .unwrap();
+
+    let received = upstream.received_requests().await.unwrap();
+    assert_eq!(received.len(), 4);
+    assert_eq!(received[0].headers["x-request-hash"], "img-v3-hash");
+    assert!(!received[1].headers.contains_key("x-request-hash"));
+    assert_eq!(received[2].headers["x-request-hash"], "score-v3-hash");
+    assert!(!received[3].headers.contains_key("x-request-hash"));
+}
+
+#[tokio::test]
+async fn v4_first_frame_encrypted_abort_returns_original_stream_without_sibling_failover() {
+    let upstream = MockServer::start().await;
+    let port = upstream.address().port();
+
+    let abort_frame = json!({
+        "id": "chatcmpl-v4-abort-0",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": "synthetic-model",
+        "encrypted_abort": "deadbeef"
+    });
+    let abort_sse = format!("data: {abort_frame}\n\ndata: [DONE]\n\n");
+
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header(VERBATIM_REQUEST_HEADER, "1")
+                .set_body_raw(abort_sse, "text/event-stream"),
+        )
+        .expect(1)
+        .mount(&upstream)
+        .await;
+
+    struct DualVerifier {
+        addr: std::net::SocketAddr,
+    }
+
+    #[async_trait]
+    impl crate::BackendVerifier for DualVerifier {
+        async fn create_verified_client(
+            &self,
+            _base_url: &str,
+        ) -> Result<Client, crate::BackendVerifyError> {
+            unreachable!("Fleet calls create_verified_client_with_capabilities")
+        }
+
+        async fn create_verified_client_with_capabilities(
+            &self,
+            base_url: &str,
+        ) -> Result<crate::VerifiedBackendClient, crate::BackendVerifyError> {
+            let host = reqwest::Url::parse(base_url)
+                .unwrap()
+                .host_str()
+                .unwrap()
+                .to_string();
+            let client = Client::builder().resolve(&host, self.addr).build().unwrap();
+            Ok(crate::VerifiedBackendClient {
+                client,
+                supports_verbatim_request: true,
+            })
+        }
+    }
+
+    let fingerprint_state = Arc::new(std::sync::RwLock::new(FingerprintState::Bootstrap));
+    let provider = Provider::new_with_verifier(
+        Config {
+            base_url: format!("http://model.fleet.test:{port}"),
+            api_key: Some("synthetic-backend-token".into()),
+            completion_timeout_seconds: 5,
+            control_timeout_seconds: 5,
+        },
+        fingerprint_state,
+        Arc::new(DualVerifier {
+            addr: *upstream.address(),
+        }),
+    );
+    provider.set_backend_count(2);
+    provider
+        .fleet
+        .set_backend_keys(HashMap::from([("shared-key".to_string(), vec![0, 1])]));
+
+    let raw_v4 = br#"{"model":"synthetic-model","stream":true,"encrypted_request":"aabbccdd"}"#;
+    let mut extra = HashMap::new();
+    extra.insert("x_signing_algo".to_string(), json!("ed25519"));
+    extra.insert("x_client_pub_key".to_string(), json!("11".repeat(32)));
+    extra.insert("x_model_pub_key".to_string(), json!("shared-key"));
+    extra.insert("x_encryption_version".to_string(), json!("4"));
+    let params = ChatCompletionParams {
+        model: "synthetic-model".to_string(),
+        messages: vec![],
+        temperature: None,
+        top_p: None,
+        max_tokens: None,
+        max_completion_tokens: None,
+        stream: Some(true),
+        stop: None,
+        n: None,
+        request_priority: 0,
+        placement: PlacementContext::default(),
+        frequency_penalty: None,
+        presence_penalty: None,
+        logit_bias: None,
+        logprobs: None,
+        top_logprobs: None,
+        user: None,
+        seed: None,
+        tools: None,
+        tool_choice: None,
+        parallel_tool_calls: None,
+        metadata: None,
+        store: None,
+        stream_options: None,
+        service_tier: None,
+        modalities: None,
+        original_request: None,
+        upstream_cache_salt: Some(UpstreamCacheSalt::new("org-salt".to_string())),
+        raw_body: Some(Bytes::from_static(raw_v4)),
+        extra,
+    };
+
+    let stream = provider
+        .chat_completion_stream(params, "v4-abort-hash".into())
+        .await
+        .expect("first-frame encrypted_abort should be returned to caller");
+    let events: Vec<_> = stream.try_collect().await.unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|ev| ev.v4_frame_kind() == Some(crate::V4SseFrameKind::Abort)),
+        "caller must receive the original encrypted_abort frame"
+    );
+
+    // Crucially, only ONE backend must have received the request (no sibling failover).
+    let received = upstream.received_requests().await.unwrap();
+    assert_eq!(received.len(), 1);
 }

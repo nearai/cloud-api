@@ -165,6 +165,9 @@ where
     /// the API route may append one and the provider signature does not cover
     /// the complete public stream.
     saw_upstream_done_marker: bool,
+    /// Whether this stream is a negotiated E2EE v4 stream (requires a validated
+    /// `encrypted_end` frame before fetching a provider receipt).
+    is_e2ee_v4: bool,
     /// Whether a validated E2EE v4 `encrypted_end` frame was observed.
     v4_saw_end: bool,
     /// Whether a validated E2EE v4 `encrypted_abort` frame was observed.
@@ -244,8 +247,13 @@ where
 
         // A provider signature only verifies the exact upstream stream. Do
         // not publish one if the stream reported an error, emitted an E2EE v4
-        // `encrypted_abort`, or did not carry an upstream `[DONE]` marker.
-        if self.last_error.is_some() || self.v4_saw_abort || !self.saw_upstream_done_marker {
+        // `encrypted_abort`, omitted the v4 `encrypted_end` terminal frame on a
+        // negotiated v4 stream, or did not carry an upstream `[DONE]` marker.
+        if self.last_error.is_some()
+            || self.v4_saw_abort
+            || !self.saw_upstream_done_marker
+            || (self.is_e2ee_v4 && !self.v4_saw_end)
+        {
             return Box::pin(async move {
                 attestation_service
                     .release_chat_signature_pin(&chat_id)
@@ -1802,10 +1810,7 @@ impl CompletionServiceImpl {
                     "E2EE v4 replay nonce rejected during {}",
                     operation
                 );
-                ports::CompletionError::ProviderError {
-                    status_code: 400,
-                    message: msg.clone(),
-                }
+                ports::CompletionError::E2eeReplay(msg.clone())
             }
             inference_providers::CompletionError::CompletionError(msg) => {
                 if msg.contains("not found in any configured provider") {
@@ -1880,6 +1885,7 @@ impl CompletionServiceImpl {
         let error_type = match error {
             ports::CompletionError::InvalidModel(_) => ERROR_TYPE_INVALID_MODEL,
             ports::CompletionError::InvalidParams(_)
+            | ports::CompletionError::E2eeReplay(_)
             | ports::CompletionError::ContextLengthExceeded { .. } => ERROR_TYPE_INVALID_PARAMS,
             ports::CompletionError::RateLimitExceeded(_) => ERROR_TYPE_RATE_LIMIT,
             ports::CompletionError::Admission { .. } => "admission",
@@ -2048,6 +2054,7 @@ impl CompletionServiceImpl {
         cache_write_cost_per_token: Option<i64>,
         requested_service_tier: Option<TextServiceTier>,
         latency_reporter: Option<super::inference_provider_pool::ProviderLatencyReporter>,
+        is_e2ee_v4: bool,
     ) -> StreamingResult {
         // Create low-cardinality metric tags (no org/workspace/key - those go to database)
         let metric_tags = Self::create_metric_tags(&model_name);
@@ -2093,6 +2100,7 @@ impl CompletionServiceImpl {
             last_chat_id: None,
             stream_completed: false,
             saw_upstream_done_marker: false,
+            is_e2ee_v4,
             v4_saw_end: false,
             v4_saw_abort: false,
             response_id,
@@ -2299,6 +2307,11 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
         // Compute routing hints from the request messages for adaptive load balancing.
         let estimated_input_tokens = estimate_input_tokens(&chat_params);
         let client_encryption = Self::extra_has_client_encryption(&chat_params.extra);
+        let is_e2ee_v4 = chat_params
+            .extra
+            .get(crate::common::encryption_headers::ENCRYPTION_VERSION)
+            .and_then(|v| v.as_str())
+            .is_some_and(|v| v.trim() == "4");
         let routing_hints = super::inference_provider_pool::ChatRoutingHints {
             prefix_hash: Some(compute_prefix_hash(&chat_params.messages)),
             estimated_tokens: Some(estimate_text_input_tokens(&chat_params)),
@@ -2375,6 +2388,7 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
                 cache_write_cost_per_token,
                 requested_service_tier,
                 Some(latency_reporter),
+                is_e2ee_v4,
             )
             .await;
 
@@ -3170,6 +3184,7 @@ mod tests {
             last_chat_id: None,
             stream_completed: false,
             saw_upstream_done_marker: false,
+            is_e2ee_v4: false,
             v4_saw_end: false,
             v4_saw_abort: false,
             response_id: None,
@@ -4273,6 +4288,7 @@ mod tests {
             last_chat_id: None,
             stream_completed: false,
             saw_upstream_done_marker: false,
+            is_e2ee_v4: false,
             v4_saw_end: false,
             v4_saw_abort: false,
             response_id: None,
@@ -4457,6 +4473,7 @@ mod tests {
             last_chat_id: None,
             stream_completed: false,
             saw_upstream_done_marker: false,
+            is_e2ee_v4: false,
             v4_saw_end: false,
             v4_saw_abort: false,
             response_id: None,
@@ -4624,6 +4641,7 @@ mod tests {
             last_chat_id: None,
             stream_completed: false,
             saw_upstream_done_marker: false,
+            is_e2ee_v4: false,
             v4_saw_end: false,
             v4_saw_abort: false,
             response_id: None,
@@ -4763,6 +4781,7 @@ mod tests {
             last_chat_id: None,
             stream_completed: false,
             saw_upstream_done_marker: false,
+            is_e2ee_v4: false,
             v4_saw_end: false,
             v4_saw_abort: false,
             response_id: None,
@@ -4982,6 +5001,7 @@ mod tests {
                 last_chat_id: None,
                 stream_completed: false,
                 saw_upstream_done_marker: false,
+                is_e2ee_v4: false,
                 v4_saw_end: false,
                 v4_saw_abort: false,
                 response_id: None,
@@ -6331,6 +6351,7 @@ mod tests {
         stream.usage_service = usage_service.clone();
         stream.attestation_service = attestation.clone();
         stream.attestation_supported = true;
+        stream.is_e2ee_v4 = true;
 
         let items: Vec<_> = stream.collect().await;
         assert!(items.iter().all(Result::is_ok));
@@ -6368,6 +6389,7 @@ mod tests {
         stream.usage_service = usage_service.clone();
         stream.attestation_service = attestation.clone();
         stream.attestation_supported = true;
+        stream.is_e2ee_v4 = true;
 
         let items: Vec<_> = stream.collect().await;
         assert!(items.iter().all(Result::is_ok));
@@ -6385,6 +6407,46 @@ mod tests {
             attestation.released_pin_ids.lock().unwrap().as_slice(),
             &["chat-v4-abort".to_string()],
             "aborted v4 stream must release signature routing pin"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_intercept_stream_v4_done_without_encrypted_end_releases_pin_and_keeps_usage() {
+        let usage_service = Arc::new(crate::test_utils::CapturingUsageService::new());
+        let attestation = Arc::new(SpyAttestationService::new());
+        let mut stream = terminal_test_stream(vec![
+            Ok(v4_sse_chunk(
+                "chat-v4-missing-end",
+                inference_providers::V4SseFrameKind::Event,
+                Some(TokenUsage::new(11, 4)),
+            )),
+            Ok(terminal_control_event(b"data: [DONE]\n")),
+            Ok(terminal_control_event(b"\n")),
+        ]);
+        stream.usage_service = usage_service.clone();
+        stream.attestation_service = attestation.clone();
+        stream.attestation_supported = true;
+        stream.is_e2ee_v4 = true;
+
+        let items: Vec<_> = stream.collect().await;
+        assert!(items.iter().all(Result::is_ok));
+
+        let recorded = recorded_usage(&usage_service).await;
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].input_tokens, 11);
+        assert_eq!(recorded[0].output_tokens, 4);
+        assert_eq!(
+            recorded[0].stop_reason,
+            Some(crate::usage::StopReason::Incomplete)
+        );
+        assert!(
+            attestation.stored_stream_ids.lock().unwrap().is_empty(),
+            "v4 stream ending with bare [DONE] without encrypted_end must not fetch receipt"
+        );
+        assert_eq!(
+            attestation.released_pin_ids.lock().unwrap().as_slice(),
+            &["chat-v4-missing-end".to_string()],
+            "v4 stream ending without encrypted_end must release signature routing pin"
         );
     }
 }

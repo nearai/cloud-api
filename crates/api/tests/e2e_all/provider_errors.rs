@@ -534,3 +534,36 @@ async fn test_vllm_400_stays_400() {
     let err = response.json::<api::models::ErrorResponse>();
     assert_eq!(err.error.r#type, "invalid_request_error");
 }
+
+/// First-attempt E2EE v4 replay rejections must return HTTP 400 with
+/// `error.type == "invalid_request_error"` and `error.code == "e2ee_replay"`.
+#[tokio::test]
+async fn test_e2ee_replay_error_preserves_http_400_and_error_code() {
+    let (server, _pool, mock_provider, _db) = setup_test_server_with_pool().await;
+    setup_qwen_model(&server).await;
+    let org = setup_org_with_credits(&server, 10_000_000_000i64).await;
+    let api_key = get_api_key_for_org(&server, org.id).await;
+
+    mock_provider
+        .set_error_override(Some(inference_providers::CompletionError::E2eeReplay(
+            "Duplicate encrypted request nonce".to_string(),
+        )))
+        .await;
+
+    let response = server
+        .post("/v1/chat/completions")
+        .add_header("Authorization", format!("Bearer {api_key}"))
+        .json(&chat_request("Qwen/Qwen3-30B-A3B-Instruct-2507", false))
+        .await;
+
+    assert_eq!(
+        response.status_code(),
+        400,
+        "E2EE replay must return HTTP 400, got {}",
+        response.status_code()
+    );
+
+    let err = response.json::<api::models::ErrorResponse>();
+    assert_eq!(err.error.r#type, "invalid_request_error");
+    assert_eq!(err.error.code.as_deref(), Some("e2ee_replay"));
+}

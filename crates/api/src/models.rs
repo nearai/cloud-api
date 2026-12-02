@@ -1750,6 +1750,17 @@ impl ErrorResponse {
             },
         }
     }
+
+    pub fn with_code(message: String, error_type: String, code: String) -> Self {
+        Self {
+            error: ErrorDetail {
+                message,
+                r#type: error_type,
+                param: None,
+                code: Some(code),
+            },
+        }
+    }
 }
 
 // ============================================

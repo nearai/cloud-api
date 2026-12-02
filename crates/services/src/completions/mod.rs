@@ -1054,9 +1054,7 @@ impl CompletionServiceImpl {
     async fn resolve_long_context_allowed(&self, organization_id: Uuid, model_name: &str) -> bool {
         // The platform's answer for this request, when it carries the policy.
         if let Some(policy) = crate::request_policy::current_request_policy() {
-            if let Some(long_context) = &policy.long_context {
-                return long_context.allows(model_name);
-            }
+            return policy.long_context.allows(model_name);
         }
         match &self.long_context_access {
             Some(access) => access.is_allowed(organization_id, model_name).await,

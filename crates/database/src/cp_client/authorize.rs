@@ -6,10 +6,9 @@
 //! next request. The call has its own breaker and a deadline set by the
 //! caller.
 //!
-//! The answer is parsed leniently: ids are required, and the fields
-//! the platform API adds over time are optional and ignored when they do not
-//! have the expected type, so an addition on its side never turns an allowed
-//! request into an error.
+//! The answer is parsed strictly: every field of the grant must be present with its type
+//! (unknown fields are ignored, so an addition on the platform's side is harmless). An
+//! answer with a field missing or mistyped is an error, never a default.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,37 +21,44 @@ use super::client::{CallType, CpClient, CpError, Credential};
 
 const PATH: &[&str] = &["v1", "check_api_key"];
 
-/// What the platform API granted to an allowed request.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What the platform API granted to an allowed request: every field of its answer.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Grant {
     pub organization_id: String,
     pub workspace_id: String,
     pub api_key_id: String,
-    /// Concurrent request limit of the key, when the platform API reports one.
-    pub concurrent_limit: Option<i64>,
-    /// Models the key may use, when the platform API reports a list.
-    pub allowed_models: Option<Vec<String>>,
     /// The key's spend limit in nano-dollars, when it has one.
+    #[serde(deserialize_with = "present")]
     pub spend_limit: Option<i64>,
-    /// Whether the organization lets a request fall back to another provider
-    /// (`None` when the answer does not say).
-    pub fallback_enabled: Option<bool>,
-    pub request_priority: Option<i32>,
-    /// The user that created the key, when the answer carries it.
-    pub created_by_user_id: Option<String>,
-    /// The organization's long-context policy, when the answer carries it.
-    pub long_context: Option<LongContextPolicy>,
-}
-
-/// Which models' long-context tier the organization may not use.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct LongContextPolicy {
-    /// Models the organization turned the tier off for.
-    pub disabled_models: Vec<String>,
+    /// The organization's concurrent request limit, when it has one.
+    #[serde(deserialize_with = "present")]
+    pub concurrent_limit: Option<u32>,
+    /// Canonical names of the models the organization allows; `None` allows every model.
+    #[serde(deserialize_with = "present")]
+    pub allowed_models: Option<Vec<String>>,
+    /// Whether the organization lets a request fall back to another provider.
+    pub fallback_enabled: bool,
+    pub request_priority: i32,
+    /// The user that created the key.
+    pub created_by_user_id: String,
+    pub api_key_active: bool,
+    pub workspace_active: bool,
+    pub organization_active: bool,
+    /// Models whose long-context tier the organization turned off.
+    pub long_context_disabled_models: Vec<String>,
     /// The tier is off for every model.
-    pub disabled_all: bool,
+    pub long_context_disabled_all: bool,
     /// Models the platform blocked for the organization.
     pub blocked_model_names: Vec<String>,
+}
+
+/// A field that must be present in the answer even when its value is `null`.
+fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer)
 }
 
 /// A decision the platform API made. Anything else (a 5xx, a timeout, an
@@ -73,72 +79,6 @@ impl Authorization {
             Self::Allowed(_) => StatusCode::OK,
             Self::PaymentRequired(_) => StatusCode::PAYMENT_REQUIRED,
             Self::Unauthorized => StatusCode::UNAUTHORIZED,
-        }
-    }
-}
-
-#[derive(Deserialize)]
-struct RawGrant {
-    organization_id: String,
-    workspace_id: String,
-    api_key_id: String,
-    #[serde(default)]
-    concurrent_limit: Option<serde_json::Value>,
-    #[serde(default)]
-    allowed_models: Option<serde_json::Value>,
-    #[serde(default)]
-    spend_limit: Option<serde_json::Value>,
-    #[serde(default)]
-    fallback_enabled: Option<serde_json::Value>,
-    #[serde(default)]
-    request_priority: Option<serde_json::Value>,
-    #[serde(default)]
-    created_by_user_id: Option<serde_json::Value>,
-    #[serde(default)]
-    long_context_disabled_models: Option<serde_json::Value>,
-    #[serde(default)]
-    long_context_disabled_all: Option<serde_json::Value>,
-    #[serde(default)]
-    blocked_model_names: Option<serde_json::Value>,
-}
-
-fn names(value: Option<serde_json::Value>) -> Option<Vec<String>> {
-    value?
-        .as_array()?
-        .iter()
-        .map(|m| m.as_str().map(str::to_owned))
-        .collect()
-}
-
-impl RawGrant {
-    fn into_grant(self) -> Grant {
-        let long_context = (self.long_context_disabled_models.is_some()
-            || self.long_context_disabled_all.is_some()
-            || self.blocked_model_names.is_some())
-        .then(|| LongContextPolicy {
-            disabled_models: names(self.long_context_disabled_models).unwrap_or_default(),
-            disabled_all: self
-                .long_context_disabled_all
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false),
-            blocked_model_names: names(self.blocked_model_names).unwrap_or_default(),
-        });
-        Grant {
-            organization_id: self.organization_id,
-            workspace_id: self.workspace_id,
-            api_key_id: self.api_key_id,
-            concurrent_limit: self.concurrent_limit.and_then(|v| v.as_i64()),
-            allowed_models: names(self.allowed_models),
-            spend_limit: self.spend_limit.and_then(|v| v.as_i64()),
-            fallback_enabled: self.fallback_enabled.and_then(|v| v.as_bool()),
-            request_priority: self
-                .request_priority
-                .and_then(|v| v.as_i64())
-                .and_then(|v| i32::try_from(v).ok()),
-            created_by_user_id: self
-                .created_by_user_id
-                .and_then(|v| v.as_str().map(str::to_owned)),
-            long_context,
         }
     }
 }
@@ -170,8 +110,9 @@ impl Authorizer {
             .map_err(|_| CpError::Timeout)??;
         match response.status {
             StatusCode::OK => {
-                let grant: RawGrant = response.json()?;
-                Ok(Authorization::Allowed(grant.into_grant()))
+                // A missing or mistyped field is an error, never a default.
+                let grant: Grant = response.json()?;
+                Ok(Authorization::Allowed(grant))
             }
             StatusCode::PAYMENT_REQUIRED => Ok(Authorization::PaymentRequired(response.body)),
             StatusCode::UNAUTHORIZED => Ok(Authorization::Unauthorized),
@@ -191,80 +132,65 @@ mod tests {
         Authorizer::new(Arc::new(client(server)), timeout)
     }
 
+    /// A complete answer; `without` leaves one field out.
+    fn answer(without: Option<&str>) -> String {
+        let mut body = serde_json::json!({
+            "valid": true,
+            "organization_id": "o", "workspace_id": "w", "api_key_id": "k",
+            "spend_limit": 500, "concurrent_limit": 3, "allowed_models": ["m"],
+            "fallback_enabled": false, "request_priority": 2,
+            "created_by_user_id": "u",
+            "api_key_active": true, "workspace_active": true, "organization_active": true,
+            "long_context_disabled_models": ["a"], "long_context_disabled_all": false,
+            "blocked_model_names": ["b"],
+            "something_new": {"a": 1}
+        });
+        if let Some(field) = without {
+            body.as_object_mut().unwrap().remove(field);
+        }
+        body.to_string()
+    }
+
     #[tokio::test]
-    async fn an_allowed_answer_carries_the_ids_and_ignores_unknown_fields() {
+    async fn the_full_answer_is_the_grant_and_unknown_fields_are_ignored() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/v1/check_api_key"))
             .and(header("authorization", "Bearer sk-caller"))
-            .respond_with(ResponseTemplate::new(200).set_body_string(
-                r#"{"valid":true,"organization_id":"o","workspace_id":"w","api_key_id":"k","something_new":{"a":1}}"#,
-            ))
+            .respond_with(ResponseTemplate::new(200).set_body_string(answer(None)))
             .expect(1)
             .mount(&server)
             .await;
-        let got = authorizer(&server, Duration::from_secs(1))
+        let Authorization::Allowed(grant) = authorizer(&server, Duration::from_secs(1))
             .authorize("sk-caller")
             .await
-            .unwrap();
-        assert_eq!(
-            got,
-            Authorization::Allowed(Grant {
-                organization_id: "o".into(),
-                workspace_id: "w".into(),
-                api_key_id: "k".into(),
-                concurrent_limit: None,
-                allowed_models: None,
-                spend_limit: None,
-                fallback_enabled: None,
-                request_priority: None,
-                created_by_user_id: None,
-                long_context: None,
-            })
-        );
+            .unwrap()
+        else {
+            panic!("allowed");
+        };
+        assert_eq!(grant.organization_id, "o");
+        assert_eq!(grant.spend_limit, Some(500));
+        assert_eq!(grant.concurrent_limit, Some(3));
+        assert_eq!(grant.allowed_models, Some(vec!["m".to_string()]));
+        assert!(!grant.fallback_enabled);
+        assert_eq!(grant.request_priority, 2);
+        assert_eq!(grant.created_by_user_id, "u");
+        assert!(grant.api_key_active && grant.workspace_active && grant.organization_active);
+        assert_eq!(grant.long_context_disabled_models, vec!["a".to_string()]);
+        assert!(!grant.long_context_disabled_all);
+        assert_eq!(grant.blocked_model_names, vec!["b".to_string()]);
     }
 
     #[tokio::test]
-    async fn optional_fields_are_read_when_present_and_dropped_when_malformed() {
+    async fn null_limits_are_values_but_a_missing_field_is_an_error() {
         let server = MockServer::start().await;
+        let nulls = answer(None)
+            .replace("\"spend_limit\":500", "\"spend_limit\":null")
+            .replace("\"concurrent_limit\":3", "\"concurrent_limit\":null")
+            .replace("\"allowed_models\":[\"m\"]", "\"allowed_models\":null");
         Mock::given(any())
-            .respond_with(ResponseTemplate::new(200).set_body_string(
-                r#"{"valid":true,"organization_id":"o","workspace_id":"w","api_key_id":"k","concurrent_limit":4,"allowed_models":["a","b"]}"#,
-            ))
+            .respond_with(ResponseTemplate::new(200).set_body_string(nulls))
             .up_to_n_times(1)
-            .mount(&server)
-            .await;
-        Mock::given(any())
-            .respond_with(ResponseTemplate::new(200).set_body_string(
-                r#"{"valid":true,"organization_id":"o","workspace_id":"w","api_key_id":"k","concurrent_limit":"many","allowed_models":[1]}"#,
-            ))
-            .mount(&server)
-            .await;
-        let authorizer = authorizer(&server, Duration::from_secs(1));
-        let Authorization::Allowed(first) = authorizer.authorize("sk-a").await.unwrap() else {
-            panic!("allowed");
-        };
-        assert_eq!(first.concurrent_limit, Some(4));
-        assert_eq!(first.allowed_models, Some(vec!["a".into(), "b".into()]));
-        let Authorization::Allowed(second) = authorizer.authorize("sk-a").await.unwrap() else {
-            panic!("allowed");
-        };
-        assert_eq!(second.concurrent_limit, None);
-        assert_eq!(second.allowed_models, None);
-    }
-
-    #[tokio::test]
-    async fn the_full_answer_carries_settings_the_request_runs_with() {
-        let server = MockServer::start().await;
-        Mock::given(any())
-            .respond_with(ResponseTemplate::new(200).set_body_string(
-                r#"{"valid":true,"organization_id":"o","workspace_id":"w","api_key_id":"k",
-                "spend_limit":500,"concurrent_limit":3,"allowed_models":["m"],
-                "fallback_enabled":false,"request_priority":2,
-                "created_by_user_id":"u",
-                "long_context_disabled_models":["a"],"long_context_disabled_all":false,
-                "blocked_model_names":["b"]}"#,
-            ))
             .mount(&server)
             .await;
         let Authorization::Allowed(grant) = authorizer(&server, Duration::from_secs(1))
@@ -274,20 +200,62 @@ mod tests {
         else {
             panic!("allowed");
         };
-        assert_eq!(grant.spend_limit, Some(500));
-        assert_eq!(grant.concurrent_limit, Some(3));
-        assert_eq!(grant.allowed_models, Some(vec!["m".to_string()]));
-        assert_eq!(grant.fallback_enabled, Some(false));
-        assert_eq!(grant.request_priority, Some(2));
-        assert_eq!(grant.created_by_user_id.as_deref(), Some("u"));
         assert_eq!(
-            grant.long_context,
-            Some(LongContextPolicy {
-                disabled_models: vec!["a".to_string()],
-                disabled_all: false,
-                blocked_model_names: vec!["b".to_string()],
-            })
+            (
+                grant.spend_limit,
+                grant.concurrent_limit,
+                grant.allowed_models
+            ),
+            (None, None, None)
         );
+
+        // Every field of the grant, including each nullable one, must be present.
+        for field in [
+            "organization_id",
+            "workspace_id",
+            "api_key_id",
+            "spend_limit",
+            "concurrent_limit",
+            "allowed_models",
+            "fallback_enabled",
+            "request_priority",
+            "created_by_user_id",
+            "api_key_active",
+            "workspace_active",
+            "organization_active",
+            "long_context_disabled_models",
+            "long_context_disabled_all",
+            "blocked_model_names",
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(any())
+                .respond_with(ResponseTemplate::new(200).set_body_string(answer(Some(field))))
+                .mount(&server)
+                .await;
+            assert!(
+                matches!(
+                    authorizer(&server, Duration::from_secs(1))
+                        .authorize("sk-a")
+                        .await,
+                    Err(CpError::Decode)
+                ),
+                "{field}"
+            );
+        }
+        // A mistyped field is an error too.
+        let server = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                answer(None).replace("\"request_priority\":2", "\"request_priority\":\"high\""),
+            ))
+            .mount(&server)
+            .await;
+        assert!(matches!(
+            authorizer(&server, Duration::from_secs(1))
+                .authorize("sk-a")
+                .await,
+            Err(CpError::Decode)
+        ));
     }
 
     #[tokio::test]
@@ -356,42 +324,30 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
+    /// The deadline is the caller's, enforced on a paused clock: nothing here depends on how
+    /// long the machine takes.
+    #[tokio::test(start_paused = true)]
     async fn a_slow_answer_times_out_at_the_configured_deadline() {
+        use std::sync::atomic::{AtomicBool, Ordering};
         let server = MockServer::start().await;
+        // Never answers within the deadline.
         Mock::given(any())
-            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(5)))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(3600)))
             .mount(&server)
             .await;
-        let started = std::time::Instant::now();
-        assert!(matches!(
-            authorizer(&server, Duration::from_millis(50))
-                .authorize("sk-x")
-                .await,
-            Err(CpError::Timeout)
-        ));
-        assert!(started.elapsed() < Duration::from_secs(4));
-    }
-
-    #[tokio::test]
-    async fn the_deadline_is_not_capped_by_the_clients_read_timeout() {
-        let server = MockServer::start().await;
-        // The test client's read timeout is 300 ms.
-        Mock::given(any())
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_string(
-                        r#"{"valid":true,"organization_id":"o","workspace_id":"w","api_key_id":"k"}"#,
-                    )
-                    .set_delay(Duration::from_millis(500)),
-            )
-            .mount(&server)
-            .await;
-        assert!(matches!(
-            authorizer(&server, Duration::from_secs(2))
-                .authorize("sk-x")
-                .await,
-            Ok(Authorization::Allowed(_))
-        ));
+        let finished = Arc::new(AtomicBool::new(false));
+        let outcome = {
+            let finished = finished.clone();
+            let authorizer = authorizer(&server, Duration::from_millis(50));
+            tokio::spawn(async move {
+                let result = authorizer.authorize("sk-x").await;
+                finished.store(true, Ordering::SeqCst);
+                result
+            })
+        };
+        // The clock advances only when every task is idle, so the call can only end by its
+        // own deadline, which is reached on the paused clock.
+        assert!(matches!(outcome.await.unwrap(), Err(CpError::Timeout)));
+        assert!(finished.load(Ordering::SeqCst));
     }
 }

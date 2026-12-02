@@ -149,13 +149,27 @@ async fn platform_authenticated_server(
     (server, database)
 }
 
+/// A complete answer of the platform; `extra` is a JSON object of fields to override.
 fn grant(extra: &str) -> String {
-    format!(
-        r#"{{"valid":true,"organization_id":"{}","workspace_id":"{}","api_key_id":"{}"{extra}}}"#,
-        uuid::Uuid::new_v4(),
-        uuid::Uuid::new_v4(),
-        uuid::Uuid::new_v4()
-    )
+    let mut body = serde_json::json!({
+        "valid": true,
+        "organization_id": uuid::Uuid::new_v4(),
+        "workspace_id": uuid::Uuid::new_v4(),
+        "api_key_id": uuid::Uuid::new_v4(),
+        "spend_limit": null, "concurrent_limit": null, "allowed_models": null,
+        "fallback_enabled": true, "request_priority": 0,
+        "created_by_user_id": uuid::Uuid::new_v4(),
+        "api_key_active": true, "workspace_active": true, "organization_active": true,
+        "long_context_disabled_models": [], "long_context_disabled_all": false,
+        "blocked_model_names": []
+    });
+    if !extra.is_empty() {
+        let overrides: serde_json::Value = serde_json::from_str(extra).unwrap();
+        for (key, value) in overrides.as_object().unwrap() {
+            body[key] = value.clone();
+        }
+    }
+    body.to_string()
 }
 
 #[tokio::test]
@@ -171,7 +185,7 @@ async fn api_key_requests_are_authenticated_by_the_platform_alone() {
         (
             restricted,
             ResponseTemplate::new(200)
-                .set_body_string(grant(r#","allowed_models":["not-the-model"]"#)),
+                .set_body_string(grant(r#"{"allowed_models":["not-the-model"]}"#)),
         ),
         (
             refused,

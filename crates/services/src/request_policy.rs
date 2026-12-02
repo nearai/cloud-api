@@ -32,8 +32,7 @@ pub struct RequestPolicy {
     pub allowed_models: Option<Arc<HashSet<String>>>,
     /// The organization's concurrent-request limit; `None` when it has none.
     pub concurrent_limit: Option<u32>,
-    /// `None` when the answer carries no long-context policy.
-    pub long_context: Option<LongContextPolicy>,
+    pub long_context: LongContextPolicy,
 }
 
 tokio::task_local! {

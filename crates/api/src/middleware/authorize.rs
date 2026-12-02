@@ -101,11 +101,14 @@ impl Admission {
             }
         };
         match authorization {
-            Authorization::Allowed(grant) => authenticated_from(grant).ok_or_else(|| {
-                // An answer that does not parse into identities cannot be used.
-                self.count_cp_error(&CpError::Decode);
-                unavailable()
-            }),
+            Authorization::Allowed(grant) => match authenticated_from(grant) {
+                Some(decided) => decided,
+                None => {
+                    // An answer whose ids are not UUIDs cannot be used.
+                    self.count_cp_error(&CpError::Decode);
+                    Err(unavailable())
+                }
+            },
             Authorization::PaymentRequired(body) => {
                 match serde_json::from_slice::<ErrorResponse>(&body) {
                     Ok(parsed) => Err((StatusCode::PAYMENT_REQUIRED, Json(parsed))),
@@ -133,9 +136,10 @@ impl Admission {
     }
 }
 
-/// The identities and settings of an allowed request. `None` when an id in the answer is
-/// not a UUID.
-fn authenticated_from(grant: Grant) -> Option<AuthenticatedApiKey> {
+/// The identities and settings of an allowed request. A rejection when the answer reports
+/// the key, its workspace or its organization as not active (the status the local lookup
+/// checked), and `None` when an id in the answer is not a UUID.
+fn authenticated_from(grant: Grant) -> Option<Result<AuthenticatedApiKey, AuthRejection>> {
     use services::organization::{Organization, OrganizationId};
     use services::request_policy::{LongContextPolicy, RequestPolicy};
     use services::workspace::{ApiKey, ApiKeyId, Workspace, WorkspaceId};
@@ -143,16 +147,28 @@ fn authenticated_from(grant: Grant) -> Option<AuthenticatedApiKey> {
     let organization_id = uuid::Uuid::parse_str(&grant.organization_id).ok()?;
     let workspace_id = uuid::Uuid::parse_str(&grant.workspace_id).ok()?;
     let api_key_id = uuid::Uuid::parse_str(&grant.api_key_id).ok()?;
-    // Until the answer carries the creator, requests run under the nil user.
-    let creator = match &grant.created_by_user_id {
-        Some(user) => services::auth::UserId(uuid::Uuid::parse_str(user).ok()?),
-        None => services::auth::UserId(uuid::Uuid::nil()),
+    let creator = services::auth::UserId(uuid::Uuid::parse_str(&grant.created_by_user_id).ok()?);
+    let rejected = |message: &str| {
+        Some(Err((
+            StatusCode::UNAUTHORIZED,
+            Json(ErrorResponse::new(
+                message.to_string(),
+                "invalid_api_key".to_string(),
+            )),
+        )))
     };
+    if !grant.api_key_active {
+        return rejected("Invalid or expired API key");
+    }
+    if !grant.workspace_active || !grant.organization_active {
+        return rejected("Workspace not found for API key");
+    }
     let epoch = jiff::Timestamp::UNIX_EPOCH;
     let mut settings = serde_json::Map::new();
-    if let Some(fallback) = grant.fallback_enabled {
-        settings.insert("fallback_enabled".into(), serde_json::json!(fallback));
-    }
+    settings.insert(
+        "fallback_enabled".into(),
+        serde_json::json!(grant.fallback_enabled),
+    );
     if let Some(models) = &grant.allowed_models {
         settings.insert("allowed_models".into(), serde_json::json!(models));
     }
@@ -161,16 +177,14 @@ fn authenticated_from(grant: Grant) -> Option<AuthenticatedApiKey> {
             .allowed_models
             .as_ref()
             .map(|models| Arc::new(models.iter().cloned().collect())),
-        concurrent_limit: grant
-            .concurrent_limit
-            .and_then(|limit| u32::try_from(limit).ok()),
-        long_context: grant.long_context.as_ref().map(|policy| LongContextPolicy {
-            disabled_models: policy.disabled_models.iter().cloned().collect(),
-            disabled_all: policy.disabled_all,
-            blocked_model_names: policy.blocked_model_names.iter().cloned().collect(),
-        }),
+        concurrent_limit: grant.concurrent_limit,
+        long_context: LongContextPolicy {
+            disabled_models: grant.long_context_disabled_models.iter().cloned().collect(),
+            disabled_all: grant.long_context_disabled_all,
+            blocked_model_names: grant.blocked_model_names.iter().cloned().collect(),
+        },
     };
-    Some(AuthenticatedApiKey {
+    Some(Ok(AuthenticatedApiKey {
         api_key: ApiKey {
             id: ApiKeyId(api_key_id.to_string()),
             key: None,
@@ -198,7 +212,7 @@ fn authenticated_from(grant: Grant) -> Option<AuthenticatedApiKey> {
             settings: None,
         },
         organization: Organization {
-            request_priority: grant.request_priority.unwrap_or_default(),
+            request_priority: grant.request_priority,
             id: OrganizationId(organization_id),
             name: String::new(),
             description: None,
@@ -209,7 +223,7 @@ fn authenticated_from(grant: Grant) -> Option<AuthenticatedApiKey> {
             updated_at: epoch,
         },
         policy: Some(Arc::new(policy)),
-    })
+    }))
 }
 
 fn unavailable() -> AuthRejection {
@@ -291,9 +305,26 @@ mod tests {
     const ORG: &str = "11111111-1111-4111-8111-111111111111";
     const WORKSPACE: &str = "22222222-2222-4222-8222-222222222222";
     const KEY: &str = "33333333-3333-4333-8333-333333333333";
-    const ALLOWED: &str = r#"{"valid":true,"organization_id":"11111111-1111-4111-8111-111111111111",
-        "workspace_id":"22222222-2222-4222-8222-222222222222",
-        "api_key_id":"33333333-3333-4333-8333-333333333333"}"#;
+    fn full_answer(extra: serde_json::Value) -> String {
+        let mut body = serde_json::json!({
+            "valid": true,
+            "organization_id": ORG, "workspace_id": WORKSPACE, "api_key_id": KEY,
+            "spend_limit": null, "concurrent_limit": null, "allowed_models": null,
+            "fallback_enabled": true, "request_priority": 0,
+            "created_by_user_id": "44444444-4444-4444-8444-444444444444",
+            "api_key_active": true, "workspace_active": true, "organization_active": true,
+            "long_context_disabled_models": [], "long_context_disabled_all": false,
+            "blocked_model_names": []
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            body[key] = value.clone();
+        }
+        body.to_string()
+    }
+
+    fn allowed() -> String {
+        full_answer(serde_json::json!({}))
+    }
 
     /// Every refusal the local checks produce, as (status, message, type).
     fn local_refusals() -> Vec<(StatusCode, &'static str, &'static str)> {
@@ -342,7 +373,11 @@ mod tests {
             }
 
             let server = MockServer::start().await;
-            serve(&server, ResponseTemplate::new(200).set_body_string(ALLOWED)).await;
+            serve(
+                &server,
+                ResponseTemplate::new(200).set_body_string(allowed()),
+            )
+            .await;
             let (admission, _) = setup(&server, Duration::from_secs(1));
             let granted = admission.authenticate("sk-a").await.unwrap();
             assert_eq!(granted.organization.id.0.to_string(), ORG);
@@ -367,16 +402,11 @@ mod tests {
         let server = MockServer::start().await;
         serve(
             &server,
-            ResponseTemplate::new(200).set_body_string(
-                r#"{"valid":true,"organization_id":"11111111-1111-4111-8111-111111111111",
-                "workspace_id":"22222222-2222-4222-8222-222222222222",
-                "api_key_id":"33333333-3333-4333-8333-333333333333",
-                "spend_limit":900,"concurrent_limit":4,"allowed_models":["m1"],
-                "fallback_enabled":false,"request_priority":3,
-                "created_by_user_id":"44444444-4444-4444-8444-444444444444",
-                "long_context_disabled_models":["x"],"long_context_disabled_all":false,
-                "blocked_model_names":[]}"#,
-            ),
+            ResponseTemplate::new(200).set_body_string(full_answer(serde_json::json!({
+                "spend_limit": 900, "concurrent_limit": 4, "allowed_models": ["m1"],
+                "fallback_enabled": false, "request_priority": 3,
+                "long_context_disabled_models": ["x"]
+            }))),
         )
         .await;
         let (admission, _) = setup(&server, Duration::from_secs(1));
@@ -394,8 +424,8 @@ mod tests {
         );
         let policy = granted.policy.expect("a policy");
         assert_eq!(policy.concurrent_limit, Some(4));
-        assert!(!policy.long_context.as_ref().unwrap().allows("x"));
-        assert!(policy.long_context.as_ref().unwrap().allows("y"));
+        assert!(!policy.long_context.allows("x"));
+        assert!(policy.long_context.allows("y"));
         assert!(policy.allowed_models.as_ref().unwrap().contains("m1"));
     }
 
@@ -404,8 +434,46 @@ mod tests {
         let server = MockServer::start().await;
         serve(
             &server,
+            ResponseTemplate::new(200)
+                .set_body_string(full_answer(serde_json::json!({"organization_id": "o"}))),
+        )
+        .await;
+        let (admission, _) = setup(&server, Duration::from_secs(1));
+        let got = admission.authenticate("sk-a").await.unwrap_err();
+        assert_eq!(got.0, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn an_inactive_key_workspace_or_organization_is_the_401_the_local_lookup_gave() {
+        for (field, message) in [
+            ("api_key_active", "Invalid or expired API key"),
+            ("workspace_active", "Workspace not found for API key"),
+            ("organization_active", "Workspace not found for API key"),
+        ] {
+            let server = MockServer::start().await;
+            serve(
+                &server,
+                ResponseTemplate::new(200)
+                    .set_body_string(full_answer(serde_json::json!({ field: false }))),
+            )
+            .await;
+            let (admission, _) = setup(&server, Duration::from_secs(1));
+            let got = admission.authenticate("sk-a").await.unwrap_err();
+            assert_eq!(got.0, StatusCode::UNAUTHORIZED, "{field}");
+            assert_eq!(got.1 .0.error.message, message);
+            assert_eq!(got.1 .0.error.r#type, "invalid_api_key");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_answer_missing_a_field_gives_503() {
+        let server = MockServer::start().await;
+        serve(
+            &server,
             ResponseTemplate::new(200).set_body_string(
-                r#"{"valid":true,"organization_id":"o","workspace_id":"w","api_key_id":"k"}"#,
+                r#"{"valid":true,"organization_id":"11111111-1111-4111-8111-111111111111",
+                "workspace_id":"22222222-2222-4222-8222-222222222222",
+                "api_key_id":"33333333-3333-4333-8333-333333333333"}"#,
             ),
         )
         .await;

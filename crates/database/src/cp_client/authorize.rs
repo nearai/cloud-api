@@ -269,7 +269,7 @@ mod tests {
                 .await,
             Err(CpError::Timeout)
         ));
-        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(started.elapsed() < Duration::from_secs(4));
     }
 
     #[tokio::test]

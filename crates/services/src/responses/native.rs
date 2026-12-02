@@ -60,7 +60,6 @@ pub struct NativeResponsesContext {
     pub workspace_id: Uuid,
     pub api_key_id: Uuid,
     pub fallback_enabled: bool,
-    pub system_prompt: Option<String>,
 }
 
 #[derive(Debug)]
@@ -168,14 +167,6 @@ impl NativeResponsesService {
                 .as_i64()
                 .unwrap_or(i64::from(limit));
             body["max_output_tokens"] = json!(requested.min(i64::from(limit)));
-        }
-        if let Some(prompt) = context.system_prompt.as_deref().filter(|s| !s.is_empty()) {
-            let instructions = body["instructions"].as_str().unwrap_or("");
-            body["instructions"] = json!(if instructions.is_empty() {
-                prompt.to_string()
-            } else {
-                format!("{prompt}\n\n{instructions}")
-            });
         }
         let budget = crate::usage::budget::BudgetExecution::new(
             self.usage_service.clone(),

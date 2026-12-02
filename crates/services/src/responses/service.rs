@@ -36,14 +36,12 @@ struct ProcessStreamContext {
     response_repository: Arc<dyn ports::ResponseRepositoryTrait>,
     response_items_repository: Arc<dyn ports::ResponseItemRepositoryTrait>,
     completion_service: Arc<dyn CompletionServiceTrait>,
-    organization_service: Arc<dyn crate::organization::OrganizationServiceTrait>,
     source_registry: Option<models::SourceRegistry>,
     search_tools: tools::ToolRegistry,
 }
 
 pub struct ResponseServiceImpl {
     pub completion_service: Arc<dyn CompletionServiceTrait>,
-    pub organization_service: Arc<dyn crate::organization::OrganizationServiceTrait>,
     pub web_search_provider: Option<Arc<dyn tools::WebSearchProviderTrait>>,
     pub web_context_search_provider: Option<Arc<dyn tools::WebContextSearchProviderTrait>>,
 }
@@ -59,13 +57,11 @@ enum TagTransition {
 impl ResponseServiceImpl {
     pub fn new(
         completion_service: Arc<dyn CompletionServiceTrait>,
-        organization_service: Arc<dyn crate::organization::OrganizationServiceTrait>,
         web_search_provider: Option<Arc<dyn tools::WebSearchProviderTrait>>,
         web_context_search_provider: Option<Arc<dyn tools::WebContextSearchProviderTrait>>,
     ) -> Self {
         Self {
             completion_service,
-            organization_service,
             web_search_provider,
             web_context_search_provider,
         }
@@ -203,7 +199,6 @@ impl ResponseServiceImpl {
 
         // Clone necessary references for the async task
         let completion_service = self.completion_service.clone();
-        let organization_service = self.organization_service.clone();
         let web_search_provider = self.web_search_provider.clone();
         let web_context_search_provider = self.web_context_search_provider.clone();
         let signing_algo_clone = signing_algo.clone();
@@ -246,7 +241,6 @@ impl ResponseServiceImpl {
                     response_repository,
                     response_items_repository,
                     completion_service,
-                    organization_service,
                     source_registry: None,
                     search_tools,
                 };
@@ -818,13 +812,7 @@ impl ResponseServiceImpl {
                 .emit_created(&mut ctx, initial_response.clone())
                 .await?;
 
-            let mut messages = Self::build_stateless_messages(
-                &context.request,
-                context.organization_id,
-                context.user_id.clone(),
-                &context.organization_service,
-            )
-            .await?;
+            let mut messages = Self::build_stateless_messages(&context.request).await?;
 
             // Store request input as response items and keep the IDs created for
             // this request. Input may contain historical assistant messages, so
@@ -1575,44 +1563,13 @@ impl ResponseServiceImpl {
     ///
     /// Stateless Responses clients carry any prior messages in `input`; this
     /// path deliberately does not resolve a conversation, a prior response, or
-    /// a stored file. Organization policy and request instructions remain part
-    /// of the supported request execution path.
+    /// a stored file.
     async fn build_stateless_messages(
         request: &models::CreateResponseRequest,
-        organization_id: uuid::Uuid,
-        user_id: crate::UserId,
-        organization_service: &Arc<dyn crate::organization::OrganizationServiceTrait>,
     ) -> Result<Vec<crate::completions::ports::CompletionMessage>, errors::ResponseError> {
         use crate::completions::ports::CompletionMessage;
 
         let mut messages = Vec::new();
-
-        let org_system_prompt = match organization_service
-            .get_system_prompt(
-                crate::organization::OrganizationId(organization_id),
-                user_id,
-            )
-            .await
-        {
-            Ok(prompt) => prompt,
-            Err(error) => {
-                tracing::warn!(
-                    error_kind = Self::organization_error_kind(&error),
-                    "Failed to fetch organization system prompt"
-                );
-                None
-            }
-        };
-
-        if let Some(prompt) = org_system_prompt.filter(|prompt| !prompt.is_empty()) {
-            messages.push(CompletionMessage {
-                role: "system".to_string(),
-                content: serde_json::Value::String(prompt),
-                tool_call_id: None,
-                tool_calls: None,
-                reasoning_content: None,
-            });
-        }
 
         messages.push(CompletionMessage {
             role: "system".to_string(),
@@ -1743,21 +1700,6 @@ impl ResponseServiceImpl {
                 )
             })
         })
-    }
-
-    fn organization_error_kind(error: &crate::organization::OrganizationError) -> &'static str {
-        use crate::organization::OrganizationError;
-        match error {
-            OrganizationError::NotFound => "not_found",
-            OrganizationError::UserNotFound => "user_not_found",
-            OrganizationError::Unauthorized(_) => "unauthorized",
-            OrganizationError::InvalidParams(_) => "invalid_params",
-            OrganizationError::AlreadyExists => "already_exists",
-            OrganizationError::StakingWalletBound => "staking_wallet_bound",
-            OrganizationError::DefaultOrganization => "default_organization",
-            OrganizationError::InternalError(_) => "internal_error",
-            OrganizationError::AlreadyMember => "already_member",
-        }
     }
 
     /// Convert supported text/image request parts without consulting the Files
@@ -3586,29 +3528,12 @@ mod tests {
         serde_json::from_value(value).unwrap()
     }
 
-    fn organization_service_returning(
-        result: Result<Option<String>, crate::organization::OrganizationError>,
-    ) -> Arc<dyn crate::organization::OrganizationServiceTrait> {
-        let mut service = crate::organization::MockOrganizationServiceTrait::new();
-        service
-            .expect_get_system_prompt()
-            .times(1)
-            .return_once(move |_, _| result);
-        Arc::new(service)
-    }
-
     async fn stateless_messages(
         request: &models::CreateResponseRequest,
-        organization_service: Arc<dyn crate::organization::OrganizationServiceTrait>,
     ) -> Vec<crate::completions::ports::CompletionMessage> {
-        ResponseServiceImpl::build_stateless_messages(
-            request,
-            Uuid::new_v4(),
-            crate::UserId(Uuid::new_v4()),
-            &organization_service,
-        )
-        .await
-        .unwrap()
+        ResponseServiceImpl::build_stateless_messages(request)
+            .await
+            .unwrap()
     }
 
     fn message_shape(
@@ -3625,7 +3550,7 @@ mod tests {
         let request = stateless_request(serde_json::json!({
             "model": "test", "store": false, "input": "Bonjour"
         }));
-        let messages = stateless_messages(&request, organization_service_returning(Ok(None))).await;
+        let messages = stateless_messages(&request).await;
         assert_eq!(
             message_shape(&messages),
             vec![
@@ -3650,7 +3575,7 @@ mod tests {
             "tools": [{"type": "function", "name": WEB_SEARCH_TOOL_NAME}]
         }));
         assert!(!ResponseServiceImpl::uses_hosted_search(&request));
-        let messages = stateless_messages(&request, organization_service_returning(Ok(None))).await;
+        let messages = stateless_messages(&request).await;
         assert_eq!(
             messages[0].content,
             serde_json::json!(ResponseServiceImpl::STATELESS_LANGUAGE_INSTRUCTION)
@@ -3677,8 +3602,7 @@ mod tests {
                 )
             );
 
-            let messages =
-                stateless_messages(&request, organization_service_returning(Ok(None))).await;
+            let messages = stateless_messages(&request).await;
             assert_eq!(messages.len(), 2);
             let system = messages[0].content.as_str().unwrap();
             let prefix = format!(
@@ -3695,53 +3619,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stateless_preserves_organization_and_request_instructions_verbatim() {
-        let organization_prompt = "  Organization policy.\nSecond line.  ";
+    async fn stateless_preserves_request_instructions_verbatim() {
         let instructions = "\tAnswer in French.\n\nUse short sentences.\n";
         let request = stateless_request(serde_json::json!({
             "model": "test", "store": false, "input": "Hello",
             "instructions": instructions
         }));
-        let messages = stateless_messages(
-            &request,
-            organization_service_returning(Ok(Some(organization_prompt.to_string()))),
-        )
-        .await;
+        let messages = stateless_messages(&request).await;
         assert_eq!(
             message_shape(&messages),
             vec![
                 (
                     "system".to_string(),
                     serde_json::json!(format!(
-                        "{organization_prompt}\n\n{instructions}\n\n{}",
+                        "{instructions}\n\n{}",
                         ResponseServiceImpl::STATELESS_LANGUAGE_INSTRUCTION
                     ))
                 ),
                 ("user".to_string(), serde_json::json!("Hello")),
             ]
         );
-    }
-
-    #[tokio::test]
-    async fn stateless_organization_prompt_failure_keeps_request_instructions() {
-        let request = stateless_request(serde_json::json!({
-            "model": "test", "store": false, "input": "Hello",
-            "instructions": "Be brief."
-        }));
-        let messages = stateless_messages(
-            &request,
-            organization_service_returning(Err(
-                crate::organization::OrganizationError::InternalError("synthetic".to_string()),
-            )),
-        )
-        .await;
-        assert_eq!(
-            messages[0].content,
-            serde_json::json!(format!(
-                "Be brief.\n\n{}",
-                ResponseServiceImpl::STATELESS_LANGUAGE_INSTRUCTION
-            ))
-        );
-        assert_eq!(messages.len(), 2);
     }
 }

@@ -645,7 +645,6 @@ pub async fn init_domain_services_with_pool(
 
     let response_service = Arc::new(services::ResponseService::new(
         completion_service.clone(),
-        organization_service.clone(),
         Some(web_search_provider.clone()),
         Some(web_context_search_provider),
     ));
@@ -771,7 +770,6 @@ pub async fn init_domain_services_with_pool_and_search_providers(
 
     let response_service = Arc::new(services::ResponseService::new(
         domain_services.completion_service.clone(),
-        organization_service,
         Some(web_search_provider.clone()),
         web_context_search_provider,
     ));

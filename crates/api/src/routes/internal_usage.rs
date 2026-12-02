@@ -494,8 +494,13 @@ pub async fn reserve_usage_internal(
     ))
 }
 
+/// The notice body is validated and otherwise unused: there is no reservation to settle.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+#[allow(
+    dead_code,
+    reason = "validated for its shape only; no reservation exists"
+)]
 struct ReleaseUsageRequest {
     organization_id: Uuid,
     id: Uuid,
@@ -535,23 +540,9 @@ async fn finish_budget_internal(
     };
     let request: ReleaseUsageRequest = serde_json::from_slice(&body)
         .map_err(|_| failure(StatusCode::BAD_REQUEST, "Invalid release metadata"))?;
-    let result = if unknown {
-        state
-            .usage_service
-            .mark_budget_unknown(request.organization_id, request.id)
-            .await
-    } else {
-        state
-            .usage_service
-            .release_budget(request.organization_id, request.id)
-            .await
-    };
-    result.map_err(|_| {
-        failure(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Budget release unavailable",
-        )
-    })?;
+    // Inference requests place no hold, so there is no reservation to mark or release:
+    // the notice is accepted and nothing is done, as for a reservation already settled.
+    let _ = (request, unknown);
     Ok(StatusCode::NO_CONTENT)
 }
 

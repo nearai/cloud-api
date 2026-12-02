@@ -1198,7 +1198,7 @@ async fn test_internal_usage_rejects_discount_above_ceiling() {
 
 /// The internal budget routes are still mounted until they are retired. With no hold placed,
 /// they answer: 401 without the token, 200 with a null id for the audit and off modes, and
-/// 503 for an unknown or release notice, since no reservation can exist to settle.
+/// an idempotent 204 for an unknown or release notice, which has nothing to settle.
 #[tokio::test]
 async fn internal_budget_routes_answer_without_placing_a_hold() {
     let server = enable_internal_usage_server().await;
@@ -1243,11 +1243,10 @@ async fn internal_budget_routes_answer_without_placing_a_hold() {
             "{path}"
         );
         for _ in 0..2 {
-            let response = authorized(path).json(&notice).await;
-            assert_eq!(response.status_code(), 503, "{path}");
             assert_eq!(
-                response.json::<serde_json::Value>()["error"]["type"],
-                "budget_admission_error"
+                authorized(path).json(&notice).await.status_code(),
+                204,
+                "{path}"
             );
         }
     }

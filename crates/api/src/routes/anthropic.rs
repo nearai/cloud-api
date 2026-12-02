@@ -207,6 +207,8 @@ struct NativeBillingContext {
     estimate_incomplete_streams: bool,
     /// The id minted for this request's usage record when it goes to the queue sink.
     minted_inference_id: Option<Uuid>,
+    /// Canonical name of the model that served the request.
+    model_name: String,
 }
 
 #[derive(Debug, PartialEq)]
@@ -770,6 +772,7 @@ async fn handle_request(
         cache_write_cost_per_token: seed.cache_write_cost_per_token,
         estimate_incomplete_streams: app_state.config.usage_estimate_incomplete_streams,
         minted_inference_id: services::usage_sink::mint(),
+        model_name: model.model_name.clone(),
     });
 
     build_upstream_response(
@@ -1430,6 +1433,7 @@ async fn record_native_usage(
         context.usage_service.as_ref(),
         request,
         context.minted_inference_id,
+        &context.model_name,
     )
     .await
 }
@@ -2267,6 +2271,7 @@ redact-thinking-2026-02-12";
             cache_write_cost_per_token: 0,
             estimate_incomplete_streams: true,
             minted_inference_id: None,
+            model_name: "claude-test".to_string(),
         }
     }
 
@@ -2353,32 +2358,6 @@ redact-thinking-2026-02-12";
         assert_eq!(recorded.output_tokens, 9);
     }
 
-    struct OneModel;
-
-    #[async_trait::async_trait]
-    impl services::usage::ModelRepository for OneModel {
-        async fn get_model_by_name(
-            &self,
-            _: &str,
-        ) -> anyhow::Result<Option<services::usage::ports::ModelPricing>> {
-            Ok(None)
-        }
-        async fn get_model_by_id(
-            &self,
-            id: Uuid,
-        ) -> anyhow::Result<Option<services::usage::ports::ModelPricing>> {
-            Ok(Some(services::usage::ports::ModelPricing {
-                id,
-                model_name: "claude-test".to_string(),
-                input_cost_per_token: 1,
-                output_cost_per_token: 1,
-                cost_per_image: 0,
-                cache_read_cost_per_token: None,
-                text_pricing: None,
-            }))
-        }
-    }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_queue_sink_stream_exposes_and_publishes_the_minted_id() {
         let sink = Arc::new(services::usage_sink::MemorySink::default());
@@ -2390,7 +2369,6 @@ redact-thinking-2026-02-12";
                 region: "us-east-1".into(),
             },
             sink.clone(),
-            Arc::new(OneModel),
             Arc::new(services::metrics::capturing::CapturingMetricsService::new()),
         );
         let usage_service = Arc::new(RecordingUsageService::default());

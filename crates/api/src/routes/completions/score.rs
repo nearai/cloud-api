@@ -174,6 +174,7 @@ pub async fn score(
                 usage_request,
                 "Score",
                 minted_inference_id,
+                &model.model_name,
             )
             .await
             {

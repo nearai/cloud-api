@@ -322,6 +322,7 @@ pub async fn rerank(
                 app_state.usage_service.as_ref(),
                 usage_request,
                 minted_inference_id,
+                &model.model_name,
             )
             .await
             .is_err()

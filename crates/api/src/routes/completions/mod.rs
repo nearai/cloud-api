@@ -249,6 +249,7 @@ pub(super) async fn record_usage_before_response(
     request: services::usage::RecordUsageServiceRequest,
     operation_label: &str,
     minted_inference_id: Option<Uuid>,
+    model_name: &str,
 ) -> Result<(), Response> {
     let organization_id = request.organization_id;
     let mut outcome = services::usage::budget::OutcomeGuard::new(
@@ -268,7 +269,7 @@ pub(super) async fn record_usage_before_response(
     // Decided and built once: both attempts send the same bytes.
     let planned = tokio::time::timeout(
         Duration::from_secs(USAGE_RECORDING_TIMEOUT_SECS),
-        services::usage_sink::plan(request.clone(), minted_inference_id),
+        services::usage_sink::plan(request.clone(), minted_inference_id, model_name),
     )
     .await;
     let plan = match planned {

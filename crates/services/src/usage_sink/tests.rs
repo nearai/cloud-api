@@ -55,21 +55,31 @@ fn the_queue_settings_are_required_and_attempts_default_to_five() {
     assert!(!error.contains("secret-looking"), "{error}");
 }
 
-struct NoModels;
-#[async_trait::async_trait]
-impl crate::usage::ModelRepository for NoModels {
-    async fn get_model_by_name(
-        &self,
-        _: &str,
-    ) -> anyhow::Result<Option<crate::usage::ports::ModelPricing>> {
-        Ok(None)
-    }
-    async fn get_model_by_id(
-        &self,
-        _: Uuid,
-    ) -> anyhow::Result<Option<crate::usage::ports::ModelPricing>> {
-        Ok(None)
-    }
+/// The canonical model name the tests' records are published under.
+const MODEL: &str = "canonical-model";
+
+async fn record(
+    usage: &dyn crate::usage::UsageServiceTrait,
+    request: RecordUsageServiceRequest,
+    minted: Option<Uuid>,
+) -> Result<(), crate::usage::UsageError> {
+    super::record(usage, request, minted, MODEL).await
+}
+
+async fn record_with_attempts(
+    usage: &dyn crate::usage::UsageServiceTrait,
+    request: RecordUsageServiceRequest,
+    minted: Option<Uuid>,
+    cap: Option<u32>,
+) -> Result<(), crate::usage::UsageError> {
+    super::record_with_attempts(usage, request, minted, MODEL, cap).await
+}
+
+async fn plan(
+    request: RecordUsageServiceRequest,
+    minted: Option<Uuid>,
+) -> Result<Plan, crate::usage::UsageError> {
+    super::plan(request, minted, MODEL).await
 }
 
 #[test]
@@ -81,7 +91,6 @@ fn nothing_is_minted_until_a_queue_is_installed() {
     install_from_config(
         super::test_support::test_config(1),
         Arc::new(MemorySink::default()),
-        Arc::new(NoModels),
         Arc::new(CapturingMetricsService::new()),
     );
     assert!(mint().is_some());
@@ -532,59 +541,6 @@ async fn a_second_attempt_sends_the_identical_message() {
     let offered = installed.sink.offered.lock().unwrap().clone();
     assert_eq!(offered.len(), 2);
     assert_eq!(offered[0], offered[1], "same bytes, emitted_at included");
-}
-
-struct CountingModel(std::sync::atomic::AtomicUsize);
-#[async_trait::async_trait]
-impl crate::usage::ModelRepository for CountingModel {
-    async fn get_model_by_name(
-        &self,
-        _: &str,
-    ) -> anyhow::Result<Option<crate::usage::ports::ModelPricing>> {
-        Ok(None)
-    }
-    async fn get_model_by_id(
-        &self,
-        id: Uuid,
-    ) -> anyhow::Result<Option<crate::usage::ports::ModelPricing>> {
-        self.0.fetch_add(1, Ordering::SeqCst);
-        Ok(Some(crate::usage::ports::ModelPricing {
-            id,
-            model_name: "canonical-model".to_string(),
-            input_cost_per_token: 1,
-            output_cost_per_token: 1,
-            cost_per_image: 0,
-            cache_read_cost_per_token: None,
-            text_pricing: None,
-        }))
-    }
-}
-
-#[tokio::test]
-#[allow(
-    clippy::await_holding_lock,
-    reason = "the lock only serializes tests that install the process-wide sink"
-)]
-async fn the_model_is_read_once_not_on_every_record() {
-    let _guard = INSTALL_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let models = Arc::new(CountingModel(Default::default()));
-    let sink = Arc::new(MemorySink::default());
-    install_from_config(
-        super::test_support::test_config(1),
-        sink.clone(),
-        models.clone(),
-        Arc::new(CapturingMetricsService::new()),
-    );
-    let usage = crate::test_utils::CapturingUsageService::new();
-    let request = base(InferenceType::Embedding);
-    for _ in 0..3 {
-        record(&usage, request.clone(), Some(Uuid::new_v4()))
-            .await
-            .unwrap();
-    }
-    uninstall();
-    assert_eq!(sink.sent().len(), 3);
-    assert_eq!(models.0.load(Ordering::SeqCst), 1);
 }
 
 #[test]

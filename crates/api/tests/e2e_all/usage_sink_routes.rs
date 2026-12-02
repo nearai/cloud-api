@@ -10,7 +10,7 @@ use std::time::Duration;
 use uuid::Uuid;
 
 /// Installs an in-memory usage queue for the test process.
-fn install(database: &Arc<database::Database>) -> Arc<MemorySink> {
+fn install() -> Arc<MemorySink> {
     let sink = Arc::new(MemorySink::default());
     install_from_config(
         UsageSinkConfig {
@@ -20,9 +20,6 @@ fn install(database: &Arc<database::Database>) -> Arc<MemorySink> {
             region: "us-east-1".into(),
         },
         sink.clone(),
-        Arc::new(database::repositories::ModelRepository::new(
-            database.pool().clone(),
-        )) as Arc<dyn services::usage::ModelRepository>,
         Arc::new(services::metrics::capturing::CapturingMetricsService::new()),
     );
     sink
@@ -60,10 +57,10 @@ struct Tenant {
     sink: Arc<MemorySink>,
 }
 
-async fn tenant(server: &axum_test::TestServer, database: &Arc<database::Database>) -> Tenant {
+async fn tenant(server: &axum_test::TestServer) -> Tenant {
     let org = setup_org_with_credits(server, 10_000_000_000i64).await;
     let key = get_api_key_for_org(server, org.id.clone()).await;
-    let sink = install(database);
+    let sink = install();
     Tenant { key, sink }
 }
 
@@ -81,9 +78,9 @@ fn assert_one_message(messages: &[Value], header_id: &str, kind: &str) {
 
 #[tokio::test]
 async fn chat_completion_header_is_the_published_id() {
-    let (server, _pool, _mock, database) = setup_test_server_with_pool().await;
+    let (server, _pool, _mock, _database) = setup_test_server_with_pool().await;
     let model = setup_qwen_model(&server).await;
-    let tenant = tenant(&server, &database).await;
+    let tenant = tenant(&server).await;
     let response = server
         .post("/v1/chat/completions")
         .add_header("Authorization", format!("Bearer {}", tenant.key))
@@ -97,9 +94,9 @@ async fn chat_completion_header_is_the_published_id() {
 
 #[tokio::test]
 async fn streamed_chat_completion_header_is_the_published_id() {
-    let (server, _pool, _mock, database) = setup_test_server_with_pool().await;
+    let (server, _pool, _mock, _database) = setup_test_server_with_pool().await;
     let model = setup_qwen_model(&server).await;
-    let tenant = tenant(&server, &database).await;
+    let tenant = tenant(&server).await;
     let response = server
         .post("/v1/chat/completions")
         .add_header("Authorization", format!("Bearer {}", tenant.key))
@@ -120,9 +117,9 @@ async fn streamed_chat_completion_header_is_the_published_id() {
 
 #[tokio::test]
 async fn text_completion_header_is_the_published_id() {
-    let (server, _pool, _mock, database) = setup_test_server_with_pool().await;
+    let (server, _pool, _mock, _database) = setup_test_server_with_pool().await;
     let model = setup_qwen_model(&server).await;
-    let tenant = tenant(&server, &database).await;
+    let tenant = tenant(&server).await;
     for (stream, kind) in [(false, "chat_completion"), (true, "chat_completion_stream")] {
         let before = tenant.sink.sent().len();
         let response = server
@@ -141,12 +138,12 @@ async fn text_completion_header_is_the_published_id() {
 
 #[tokio::test]
 async fn messages_chat_compat_header_is_the_published_id() {
-    let (server, _pool, _mock, database) = setup_test_server_with_pool_and_config(|config| {
+    let (server, _pool, _mock, _database) = setup_test_server_with_pool_and_config(|config| {
         config.external_providers.enable_anthropic_messages = true;
     })
     .await;
     let model = setup_qwen_model(&server).await;
-    let tenant = tenant(&server, &database).await;
+    let tenant = tenant(&server).await;
     let response = server
         .post("/v1/messages?beta=true")
         .add_header("x-api-key", &tenant.key)
@@ -161,9 +158,9 @@ async fn messages_chat_compat_header_is_the_published_id() {
 
 #[tokio::test]
 async fn typed_response_ids_are_the_published_ids() {
-    let (server, _pool, _mock, database) = setup_test_server_with_pool().await;
+    let (server, _pool, _mock, _database) = setup_test_server_with_pool().await;
     let model = setup_qwen_model(&server).await;
-    let tenant = tenant(&server, &database).await;
+    let tenant = tenant(&server).await;
     let response = server
         .post("/v1/responses")
         .add_header("Authorization", format!("Bearer {}", tenant.key))
@@ -182,7 +179,7 @@ async fn typed_response_ids_are_the_published_ids() {
 
 #[tokio::test]
 async fn score_rerank_embeddings_and_image_headers_are_the_published_ids() {
-    let (server, _pool, _mock, database) = setup_test_server_with_pool().await;
+    let (server, _pool, _mock, _database) = setup_test_server_with_pool().await;
     setup_qwen_reranker_model(&server).await;
     setup_rerank_model(&server).await;
     setup_qwen_image_model(&server).await;
@@ -204,7 +201,7 @@ async fn score_rerank_embeddings_and_image_headers_are_the_published_ids() {
     );
     seed_models(&server, batch, get_session_id()).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
-    let tenant = tenant(&server, &database).await;
+    let tenant = tenant(&server).await;
 
     let cases = [
         (
@@ -246,7 +243,7 @@ async fn score_rerank_embeddings_and_image_headers_are_the_published_ids() {
 
 #[tokio::test]
 async fn audio_transcription_header_is_the_published_id() {
-    let (server, pool, mock, database) = setup_test_server_with_pool().await;
+    let (server, pool, mock, _database) = setup_test_server_with_pool().await;
     let model = format!("test-audio-transcription/Whisper-{}", Uuid::new_v4());
     let mut batch = BatchUpdateModelApiRequest::new();
     batch.insert(
@@ -269,7 +266,7 @@ async fn audio_transcription_header_is_the_published_id() {
     seed_models(&server, batch, get_session_id()).await;
     let provider: Arc<dyn inference_providers::InferenceProvider + Send + Sync> = mock;
     pool.register_provider(model.clone(), provider).await;
-    let tenant = tenant(&server, &database).await;
+    let tenant = tenant(&server).await;
     let response = server
         .post("/v1/audio/transcriptions")
         .add_header("Authorization", format!("Bearer {}", tenant.key))
@@ -317,7 +314,7 @@ async fn reporter() -> Reporter {
         .id
         .clone();
     let key = create_api_key_in_workspace(&server, workspace.clone(), "reporter".to_string()).await;
-    let sink = install(&database);
+    let sink = install();
     Reporter {
         identity: json!({
             "organization_id": org.id,

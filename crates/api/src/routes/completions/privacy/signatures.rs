@@ -137,24 +137,6 @@ mod tests {
         assert_eq!(identity.inference_id, hash_inference_id_to_uuid(id));
     }
 
-    struct NoModels;
-
-    #[async_trait::async_trait]
-    impl services::usage::ModelRepository for NoModels {
-        async fn get_model_by_name(
-            &self,
-            _: &str,
-        ) -> anyhow::Result<Option<services::usage::ports::ModelPricing>> {
-            Ok(None)
-        }
-        async fn get_model_by_id(
-            &self,
-            _: Uuid,
-        ) -> anyhow::Result<Option<services::usage::ports::ModelPricing>> {
-            Ok(None)
-        }
-    }
-
     #[test]
     fn a_usage_queue_exposes_and_records_one_minted_id() {
         let body = br#"{"data":[],"id":"privacy-upstream-123"}"#;
@@ -174,7 +156,6 @@ mod tests {
                 region: "us-east-1".into(),
             },
             Arc::new(services::usage_sink::MemorySink::default()),
-            Arc::new(NoModels),
             Arc::new(services::metrics::capturing::CapturingMetricsService::new()),
         );
         let queued = PrivacyIdentity::from_response(body);

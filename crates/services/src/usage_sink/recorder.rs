@@ -20,20 +20,22 @@ pub enum Plan {
     },
 }
 
-/// Decides how `request` is written. `minted` is the id [`super::mint`] returned for it.
+/// Decides how `request` is written. `minted` is the id [`super::mint`] returned for it;
+/// `model_name` is the canonical name of the model the route resolved.
 /// With a queue installed the record is published under that id, and a record without one
 /// fails; the usage service write exists only for a process with no queue installed
 /// (tests).
 pub async fn plan(
     mut request: RecordUsageServiceRequest,
     minted: Option<Uuid>,
+    model_name: &str,
 ) -> Result<Plan, UsageError> {
-    let Some(router) = installed() else {
+    if installed().is_none() {
         if minted.is_some() {
             request.inference_id = minted;
         }
         return Ok(Plan::Db(Box::new(request)));
-    };
+    }
     let Some(inference_id) = minted else {
         tracing::error!(
             organization_id = %request.organization_id,
@@ -52,8 +54,7 @@ pub async fn plan(
             "Usage record carries unsupported state".to_string(),
         ));
     }
-    let model_name = router.model_name(request.model_id).await?;
-    let body = build_envelope(&request, &model_name, inference_id, Timestamp::now())
+    let body = build_envelope(&request, model_name, inference_id, Timestamp::now())
         .map_err(|_| UsageError::InternalError("Failed to encode usage message".into()))?;
     Ok(Plan::Publish {
         body,
@@ -123,8 +124,9 @@ pub async fn record(
     usage: &dyn UsageServiceTrait,
     request: RecordUsageServiceRequest,
     minted: Option<Uuid>,
+    model_name: &str,
 ) -> Result<(), UsageError> {
-    record_with_attempts(usage, request, minted, None).await
+    record_with_attempts(usage, request, minted, model_name, None).await
 }
 
 /// [`record`] with the publish attempts capped.
@@ -132,8 +134,9 @@ pub async fn record_with_attempts(
     usage: &dyn UsageServiceTrait,
     request: RecordUsageServiceRequest,
     minted: Option<Uuid>,
+    model_name: &str,
     attempts_cap: Option<u32>,
 ) -> Result<(), UsageError> {
-    let plan = plan(request, minted).await?;
+    let plan = plan(request, minted, model_name).await?;
     execute(usage, &plan, attempts_cap).await
 }

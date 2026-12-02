@@ -248,6 +248,7 @@ pub async fn systemone(
                 usage_request,
                 "System One",
                 minted_inference_id,
+                &model.model_name,
             ),
         );
         if let Err(response) = billing_result {

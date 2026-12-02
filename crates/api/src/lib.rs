@@ -312,7 +312,6 @@ pub fn create_oauth_manager(config: &ApiConfig) -> OAuthManager {
 /// destination. The server refuses to start when the queue settings are missing or invalid.
 /// The errors name settings, never values.
 pub fn install_usage_queue(
-    database: &database::Database,
     metrics: Arc<dyn services::metrics::MetricsServiceTrait>,
 ) -> Result<(), String> {
     let config = services::usage_sink::UsageSinkConfig::from_env()?;
@@ -321,14 +320,7 @@ pub fn install_usage_queue(
         &config.credentials_url,
         &config.region,
     )?;
-    services::usage_sink::install_from_config(
-        config,
-        Arc::new(sink),
-        Arc::new(database::repositories::ModelRepository::new(
-            database.pool().clone(),
-        )) as Arc<dyn services::usage::ModelRepository>,
-        metrics,
-    );
+    services::usage_sink::install_from_config(config, Arc::new(sink), metrics);
     Ok(())
 }
 

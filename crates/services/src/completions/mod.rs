@@ -170,6 +170,8 @@ where
     /// Id minted for this usage record when it goes to the queue sink; `None` keeps the
     /// database write and its id.
     minted_inference_id: Option<Uuid>,
+    /// Canonical name of the model that served the request, for the usage message.
+    model_name: String,
     /// Last finish_reason from provider (e.g., "stop", "length", "tool_calls")
     last_finish_reason: Option<inference_providers::FinishReason>,
     /// Last error from provider (for determining stop_reason)
@@ -400,6 +402,7 @@ where
         };
 
         let minted_inference_id = self.minted_inference_id;
+        let model_name = self.model_name.clone();
         let inference_id = minted_inference_id.unwrap_or_else(|| {
             chat_id
                 .as_deref()
@@ -548,6 +551,7 @@ where
                                 usage_service.as_ref(),
                                 usage_request,
                                 minted_inference_id,
+                                &model_name,
                             )
                             .await?;
                             outcome.disarm();
@@ -2042,6 +2046,7 @@ impl CompletionServiceImpl {
             saw_upstream_done_marker: false,
             response_id,
             minted_inference_id,
+            model_name,
             last_finish_reason: None,
             last_error: None,
             state: StreamState::Streaming,
@@ -2650,6 +2655,7 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
                 )
             },
             minted_inference_id,
+            &model.model_name,
         )
         .await
         .map_err(|e| {
@@ -3082,6 +3088,7 @@ mod tests {
             saw_upstream_done_marker: false,
             response_id: None,
             minted_inference_id: None,
+            model_name: "test-model".to_string(),
             last_finish_reason: None,
             last_error: None,
             state: StreamState::Streaming,
@@ -4270,6 +4277,7 @@ mod tests {
             saw_upstream_done_marker: false,
             response_id: None,
             minted_inference_id: None,
+            model_name: "test-model".to_string(),
             last_finish_reason: None,
             last_error: None,
             state: StreamState::Streaming,
@@ -4452,6 +4460,7 @@ mod tests {
             saw_upstream_done_marker: false,
             response_id: None,
             minted_inference_id: None,
+            model_name: "test-model".to_string(),
             last_finish_reason: None,
             last_error: None,
             state: StreamState::Streaming,
@@ -4615,6 +4624,7 @@ mod tests {
             saw_upstream_done_marker: false,
             response_id: None,
             minted_inference_id: None,
+            model_name: "test-model".to_string(),
             last_finish_reason: None,
             last_error: None,
             state: StreamState::Streaming,
@@ -4752,6 +4762,7 @@ mod tests {
             saw_upstream_done_marker: false,
             response_id: None,
             minted_inference_id: None,
+            model_name: "test-model".to_string(),
             last_finish_reason: None,
             last_error: None,
             state: StreamState::Streaming,
@@ -4970,6 +4981,7 @@ mod tests {
                 saw_upstream_done_marker: false,
                 response_id: None,
                 minted_inference_id: None,
+                model_name: "test-model".to_string(),
                 last_finish_reason: None,
                 last_error: None,
                 state: StreamState::Streaming,

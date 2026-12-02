@@ -112,55 +112,22 @@ fn check_credentials_url(value: &str) -> Result<(), String> {
 pub struct UsageSinkRouter {
     config: UsageSinkConfig,
     sink: Arc<dyn UsageSink>,
-    models: Arc<dyn crate::usage::ModelRepository>,
     metrics: Arc<dyn MetricsServiceTrait>,
     outcomes: outcomes::PublishOutcomes,
-    model_names: std::sync::Mutex<std::collections::HashMap<Uuid, String>>,
 }
 
 impl UsageSinkRouter {
     pub fn new(
         config: UsageSinkConfig,
         sink: Arc<dyn UsageSink>,
-        models: Arc<dyn crate::usage::ModelRepository>,
         metrics: Arc<dyn MetricsServiceTrait>,
     ) -> Self {
         Self {
             config,
             sink,
-            models,
             metrics,
             outcomes: outcomes::PublishOutcomes::default(),
-            model_names: Default::default(),
         }
-    }
-
-    /// The canonical name of a model, read once and kept: it is informational in the
-    /// message (the consumer resolves the model by id), so a record does not put a
-    /// database read on the request path after the first.
-    async fn model_name(&self, id: Uuid) -> Result<String, crate::usage::UsageError> {
-        const MAX_CACHED: usize = 1024;
-        if let Some(name) = self
-            .model_names
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(&id)
-        {
-            return Ok(name.clone());
-        }
-        let name = self
-            .models
-            .get_model_by_id(id)
-            .await
-            .map_err(|e| crate::usage::UsageError::InternalError(e.to_string()))?
-            .ok_or_else(|| crate::usage::UsageError::ModelNotFound(id.to_string()))?
-            .model_name;
-        let mut names = self.model_names.lock().unwrap_or_else(|p| p.into_inner());
-        if names.len() >= MAX_CACHED {
-            names.clear();
-        }
-        names.insert(id, name.clone());
-        Ok(name)
     }
 
     /// Starts watching the publish result of `inference_id`.
@@ -184,10 +151,9 @@ impl UsageSinkRouter {
 pub fn install_from_config(
     config: UsageSinkConfig,
     sink: Arc<dyn UsageSink>,
-    models: Arc<dyn crate::usage::ModelRepository>,
     metrics: Arc<dyn MetricsServiceTrait>,
 ) -> Arc<UsageSinkRouter> {
-    let router = Arc::new(UsageSinkRouter::new(config, sink, models, metrics));
+    let router = Arc::new(UsageSinkRouter::new(config, sink, metrics));
     install(router.clone());
     router
 }

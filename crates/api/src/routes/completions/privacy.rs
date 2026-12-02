@@ -283,6 +283,7 @@ async fn settle_privacy_usage(
         usage_request,
         endpoint.label(),
         identity.minted_inference_id,
+        model_name,
     )
     .await?;
 

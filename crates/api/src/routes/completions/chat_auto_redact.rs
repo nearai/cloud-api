@@ -185,6 +185,7 @@ pub(super) async fn bill_auto_redact_classify(
         app_state.usage_service.as_ref(),
         usage_request,
         minted_inference_id,
+        &model.model_name,
     )
     .await
     {

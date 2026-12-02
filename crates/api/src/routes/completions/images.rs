@@ -231,6 +231,7 @@ pub async fn image_generations(
                 usage_request,
                 "Image generation",
                 minted_inference_id,
+                &model.model_name,
             )
             .await
             {
@@ -669,6 +670,7 @@ pub async fn image_edits(
                 usage_request,
                 "Image edit",
                 minted_inference_id,
+                &model.model_name,
             )
             .await
             {

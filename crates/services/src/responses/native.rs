@@ -533,7 +533,14 @@ impl Billing {
                 self.inference_type,
             )
         };
-        match crate::usage_sink::record(self.usage_service.as_ref(), request, self.minted).await {
+        match crate::usage_sink::record(
+            self.usage_service.as_ref(),
+            request,
+            self.minted,
+            &self.model_name,
+        )
+        .await
+        {
             Ok(()) => BillingVerdict::Recorded,
             Err(e) => {
                 let verdict = BillingVerdict::of_error(&e);

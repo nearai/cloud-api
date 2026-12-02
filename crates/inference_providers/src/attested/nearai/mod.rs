@@ -203,6 +203,27 @@ fn classify_upstream_http_error(status_code: u16, error_text: &str) -> Completio
     }
 }
 
+fn map_non_chat_dispatch_error<E>(
+    err: CompletionError,
+    http_err: fn(u16, String) -> E,
+    other_err: fn(String) -> E,
+) -> E {
+    match err {
+        CompletionError::HttpError {
+            status_code,
+            message,
+            ..
+        } => http_err(status_code, message),
+        CompletionError::E2eeReplay(message) => http_err(400, format!("e2ee_replay: {message}")),
+        CompletionError::NoPubKeyProvider(message) => http_err(421, message),
+        CompletionError::Admission {
+            status_code,
+            message,
+        } => http_err(status_code, message),
+        other => other_err(other.to_string()),
+    }
+}
+
 /// True when a `reqwest::Error` is a guaranteed pre-execution connect or TLS
 /// SPKI-fingerprint rejection (safe to clear stale index client and retry once
 /// even for E2EE v4). Read timeouts and post-write resets return `false`.
@@ -1153,7 +1174,16 @@ impl Fleet {
                     CompletionError::CompletionError(format_error_chain(&e))
                 }
             })?;
-            return Ok((response, None));
+            let status = response.status();
+            if status.is_success() {
+                return Ok((response, None));
+            }
+            let status_code = status.as_u16();
+            let error_text = response
+                .text()
+                .await
+                .unwrap_or_else(|_| "Unknown error".to_string());
+            return Err(classify_upstream_http_error(status_code, &error_text));
         }
 
         let primary_lease = self
@@ -1887,8 +1917,7 @@ impl Fleet {
         (outcome, stream)
     }
 
-    /// Peek past any leading control events to classify the first real SSE payload.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     async fn peek_first_payload_status(stream: StreamingResult) -> (Option<u16>, StreamingResult) {
         let (outcome, stream) = Self::peek_first_payload_outcome(stream, false).await;
         let status = match outcome {
@@ -3016,31 +3045,15 @@ impl InferenceProvider for Fleet {
                 true,
             )
             .await
-            .map_err(|err| match err {
-                CompletionError::HttpError {
-                    status_code,
-                    message,
-                    ..
-                } => ImageGenerationError::HttpError {
-                    status_code,
-                    message,
-                },
-                CompletionError::E2eeReplay(message) => ImageGenerationError::HttpError {
-                    status_code: 400,
-                    message: format!("e2ee_replay: {message}"),
-                },
-                CompletionError::NoPubKeyProvider(message) => ImageGenerationError::HttpError {
-                    status_code: 421,
-                    message,
-                },
-                CompletionError::Admission {
-                    status_code,
-                    message,
-                } => ImageGenerationError::HttpError {
-                    status_code,
-                    message,
-                },
-                other => ImageGenerationError::GenerationError(other.to_string()),
+            .map_err(|err| {
+                map_non_chat_dispatch_error(
+                    err,
+                    |status_code, message| ImageGenerationError::HttpError {
+                        status_code,
+                        message,
+                    },
+                    ImageGenerationError::GenerationError,
+                )
             })?;
 
         // Get raw bytes first for exact hash verification (same pattern as chat_completion)
@@ -3310,31 +3323,15 @@ impl InferenceProvider for Fleet {
                 false,
             )
             .await
-            .map_err(|err| match err {
-                CompletionError::HttpError {
-                    status_code,
-                    message,
-                    ..
-                } => ScoreError::HttpError {
-                    status_code,
-                    message,
-                },
-                CompletionError::E2eeReplay(message) => ScoreError::HttpError {
-                    status_code: 400,
-                    message: format!("e2ee_replay: {message}"),
-                },
-                CompletionError::NoPubKeyProvider(message) => ScoreError::HttpError {
-                    status_code: 421,
-                    message,
-                },
-                CompletionError::Admission {
-                    status_code,
-                    message,
-                } => ScoreError::HttpError {
-                    status_code,
-                    message,
-                },
-                other => ScoreError::GenerationError(other.to_string()),
+            .map_err(|err| {
+                map_non_chat_dispatch_error(
+                    err,
+                    |status_code, message| ScoreError::HttpError {
+                        status_code,
+                        message,
+                    },
+                    ScoreError::GenerationError,
+                )
             })?;
 
         let raw_bytes = response.bytes().await.map_err(to_score_error)?.to_vec();
@@ -3372,31 +3369,15 @@ impl InferenceProvider for Fleet {
                 false,
             )
             .await
-            .map_err(|err| match err {
-                CompletionError::HttpError {
-                    status_code,
-                    message,
-                    ..
-                } => RerankError::HttpError {
-                    status_code,
-                    message,
-                },
-                CompletionError::E2eeReplay(message) => RerankError::HttpError {
-                    status_code: 400,
-                    message: format!("e2ee_replay: {message}"),
-                },
-                CompletionError::NoPubKeyProvider(message) => RerankError::HttpError {
-                    status_code: 421,
-                    message,
-                },
-                CompletionError::Admission {
-                    status_code,
-                    message,
-                } => RerankError::HttpError {
-                    status_code,
-                    message,
-                },
-                other => RerankError::GenerationError(other.to_string()),
+            .map_err(|err| {
+                map_non_chat_dispatch_error(
+                    err,
+                    |status_code, message| RerankError::HttpError {
+                        status_code,
+                        message,
+                    },
+                    RerankError::GenerationError,
+                )
             })?;
 
         let raw_bytes = response.bytes().await.map_err(to_rerank_error)?.to_vec();
@@ -3430,31 +3411,15 @@ impl InferenceProvider for Fleet {
                 false,
             )
             .await
-            .map_err(|err| match err {
-                CompletionError::HttpError {
-                    status_code,
-                    message,
-                    ..
-                } => EmbeddingError::HttpError {
-                    status_code,
-                    message,
-                },
-                CompletionError::E2eeReplay(message) => EmbeddingError::HttpError {
-                    status_code: 400,
-                    message: format!("e2ee_replay: {message}"),
-                },
-                CompletionError::NoPubKeyProvider(message) => EmbeddingError::HttpError {
-                    status_code: 421,
-                    message,
-                },
-                CompletionError::Admission {
-                    status_code,
-                    message,
-                } => EmbeddingError::HttpError {
-                    status_code,
-                    message,
-                },
-                other => EmbeddingError::RequestFailed(other.to_string()),
+            .map_err(|err| {
+                map_non_chat_dispatch_error(
+                    err,
+                    |status_code, message| EmbeddingError::HttpError {
+                        status_code,
+                        message,
+                    },
+                    EmbeddingError::RequestFailed,
+                )
             })?;
 
         let raw_bytes = response.bytes().await.map_err(to_embedding_error)?;
@@ -9263,6 +9228,77 @@ mod tests {
         assert!(!Fleet::is_rotation_retryable_status_for(504, true));
         assert!(Fleet::is_rotation_retryable_status_for(500, false));
         assert!(Fleet::is_rotation_retryable_status_for(502, false));
+    }
+
+    #[tokio::test]
+    async fn send_non_chat_pinned_classifies_http_errors_on_non_pinned_path() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn spawn_status_server(status_line: &'static str, body: &'static str) -> String {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind test listener");
+            let addr = listener.local_addr().expect("local addr");
+            tokio::spawn(async move {
+                if let Ok((mut socket, _)) = listener.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let _ = socket.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                }
+            });
+            format!("http://{addr}")
+        }
+
+        let cases = [
+            (
+                "400 Bad Request",
+                r#"{"error":{"message":"Duplicate nonce","type":"invalid_request_error","code":"e2ee_replay"}}"#,
+                None,
+            ),
+            (
+                "429 Too Many Requests",
+                r#"{"error":{"message":"Queue full","type":"rate_limit_error"}}"#,
+                Some(429u16),
+            ),
+            (
+                "503 Service Unavailable",
+                r#"{"error":{"message":"Busy","type":"server_error"}}"#,
+                Some(503u16),
+            ),
+        ];
+
+        for (status_line, body, expected_http_status) in cases {
+            let base_url = spawn_status_server(status_line, body).await;
+            let provider = Provider::new(Config {
+                base_url,
+                api_key: None,
+                completion_timeout_seconds: 5,
+                control_timeout_seconds: 5,
+            });
+            let res = provider
+                .fleet
+                .send_non_chat_pinned(
+                    "/v1/score",
+                    &reqwest::header::HeaderMap::new(),
+                    bytes::Bytes::from_static(b"{}"),
+                    None,
+                    "seed",
+                    Duration::from_secs(5),
+                    false,
+                )
+                .await;
+            match (expected_http_status, res) {
+                (None, Err(CompletionError::E2eeReplay(_))) => {}
+                (Some(expected), Err(CompletionError::HttpError { status_code, .. })) => {
+                    assert_eq!(status_code, expected);
+                }
+                (_, other) => panic!("unexpected result for {status_line}: {other:?}"),
+            }
+        }
     }
 }
 

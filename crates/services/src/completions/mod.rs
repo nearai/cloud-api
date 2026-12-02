@@ -2670,18 +2670,22 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
         let input_tokens = response_with_bytes.response.usage.prompt_tokens;
         let output_tokens = response_with_bytes.response.usage.completion_tokens;
         let cache_read_tokens = response_with_bytes.response.usage.cached_tokens();
-        // Hash the full chat ID to UUID for storage
+        // Hash the full chat ID to UUID for storage, falling back to a fresh
+        // UUID if a provider returned an empty ID so billing records cannot collide.
         let provider_request_id = response_with_bytes.response.id.clone();
-        let inference_id = hash_inference_id_to_uuid(&provider_request_id);
+        let inference_id = if provider_request_id.trim().is_empty() {
+            Uuid::new_v4()
+        } else {
+            hash_inference_id_to_uuid(&provider_request_id)
+        };
         let budget_id = budget
             .id()
             .await
             .map_err(crate::usage::budget::service_error)?;
         let response_id = request.response_id;
 
-        // Extract finish_reason from provider response. For validated E2EE v4
-        // Option A responses, choices are encrypted inside `encrypted_response`
-        // so a valid completed envelope maps to `Stop` rather than `Incomplete`.
+        // For validated E2EE v4 responses, choices are encrypted inside
+        // `encrypted_response`, so a completed envelope maps to `Stop`.
         let is_v4_encrypted = response_with_bytes
             .response
             .extra

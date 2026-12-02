@@ -191,7 +191,11 @@ pub async fn score(
                 Err(response) => return *response,
             };
 
-            let inference_id = hash_inference_id_to_uuid(&response.id);
+            let inference_id = if response.id.trim().is_empty() {
+                uuid::Uuid::new_v4()
+            } else {
+                hash_inference_id_to_uuid(&response.id)
+            };
 
             let usage_request = services::usage::ports::RecordUsageServiceRequest {
                 input_tokens: token_count,

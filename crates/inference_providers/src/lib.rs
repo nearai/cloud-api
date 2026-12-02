@@ -441,8 +441,8 @@ fn validate_v4_outer_metadata_field(key: &str, value: &serde_json::Value) -> Res
     }
 }
 
-/// Strictly validate an E2EE v4 Option A non-streaming JSON response envelope
-/// against the positive outer field allowlist and hex `encrypted_response` rule.
+/// Validate an E2EE v4 non-streaming JSON response envelope against the outer
+/// field allowlist and require a non-empty hex `encrypted_response`.
 pub fn validate_v4_json_envelope(
     raw_bytes: &[u8],
 ) -> Result<serde_json::Map<String, serde_json::Value>, String> {
@@ -454,13 +454,11 @@ pub fn validate_v4_json_envelope(
     let mut saw_ciphertext = false;
     for (key, value) in obj {
         if key == "encrypted_response" {
-            let hex_str = value
-                .as_str()
-                .filter(|s| is_valid_non_empty_hex(s))
-                .ok_or_else(|| {
-                    "E2EE v4 'encrypted_response' must be a non-empty hex string".to_string()
-                })?;
-            let _ = hex_str;
+            if value.as_str().is_none_or(|s| !is_valid_non_empty_hex(s)) {
+                return Err(
+                    "E2EE v4 'encrypted_response' must be a non-empty hex string".to_string(),
+                );
+            }
             saw_ciphertext = true;
         } else {
             validate_v4_outer_metadata_field(key, value)?;
@@ -472,9 +470,9 @@ pub fn validate_v4_json_envelope(
     Ok(obj.clone())
 }
 
-/// Strictly validate an E2EE v4 Option A SSE JSON event object against the
-/// positive outer field allowlist, requiring exactly one non-empty hex
-/// ciphertext marker (`encrypted_event`, `encrypted_end`, or `encrypted_abort`).
+/// Validate an E2EE v4 SSE JSON event against the outer field allowlist,
+/// requiring exactly one non-empty hex ciphertext marker (`encrypted_event`,
+/// `encrypted_end`, or `encrypted_abort`).
 pub fn validate_v4_sse_event_object(
     obj: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<V4SseFrameKind, String> {

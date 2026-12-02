@@ -805,10 +805,7 @@ pub struct AudioOutput {
     pub mime_type: Option<String>,
 }
 
-/// Chat completion streaming chunk (matches OpenAI format)
-///
-/// Negotiated E2EE v4 Option A SSE frame kind, populated exclusively by the
-/// v4-configured SSE parser (never deserialized from untrusted upstream JSON).
+/// Validated E2EE v4 SSE frame kind, populated exclusively by the v4 SSE parser.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum V4SseFrameKind {
     Event,
@@ -816,7 +813,7 @@ pub enum V4SseFrameKind {
     Abort,
 }
 
-/// Represents a single chunk in a streaming chat completion response.
+/// Chat completion streaming chunk (matches OpenAI format).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatCompletionChunk {
     /// Unique identifier for the completion
@@ -2731,10 +2728,19 @@ pub struct ScoreResponse {
     pub raw_bytes: Option<Vec<u8>>,
 }
 
-/// Parse an E2EE v4 Option A non-streaming chat completion envelope into
-/// `ChatCompletionResponse`, enforcing the strict outer allowlist and non-empty
-/// hex `encrypted_response` while keeping plaintext `ChatCompletionResponse`
-/// deserialization strict.
+fn require_non_empty_v4_id(
+    obj: &mut serde_json::Map<String, serde_json::Value>,
+    endpoint: &str,
+) -> Result<String, String> {
+    obj.remove("id")
+        .and_then(|v| v.as_str().map(str::to_string))
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(|| format!("Missing or empty E2EE v4 {endpoint} response id"))
+}
+
+/// Parse an E2EE v4 non-streaming chat completion envelope into
+/// `ChatCompletionResponse`, enforcing the strict outer allowlist, a non-empty
+/// response `id`, and a non-empty hex `encrypted_response`.
 pub fn parse_v4_chat_completion_response(
     raw_bytes: &[u8],
 ) -> Result<ChatCompletionResponse, String> {
@@ -2743,10 +2749,7 @@ pub fn parse_v4_chat_completion_response(
         .remove("encrypted_response")
         .and_then(|v| v.as_str().map(str::to_string))
         .ok_or_else(|| "Missing encrypted_response".to_string())?;
-    let id = obj
-        .remove("id")
-        .and_then(|v| v.as_str().map(str::to_string))
-        .unwrap_or_default();
+    let id = require_non_empty_v4_id(&mut obj, "chat")?;
     let object = obj
         .remove("object")
         .and_then(|v| v.as_str().map(str::to_string))
@@ -2792,7 +2795,7 @@ pub fn parse_v4_chat_completion_response(
     })
 }
 
-/// Parse an E2EE v4 Option A image generation envelope into `ImageGenerationResponse`.
+/// Parse an E2EE v4 image generation envelope into `ImageGenerationResponse`.
 pub fn parse_v4_image_generation_response(
     raw_bytes: &[u8],
 ) -> Result<ImageGenerationResponse, String> {
@@ -2801,10 +2804,7 @@ pub fn parse_v4_image_generation_response(
         .remove("encrypted_response")
         .and_then(|v| v.as_str().map(str::to_string))
         .ok_or_else(|| "Missing encrypted_response".to_string())?;
-    let id = obj
-        .remove("id")
-        .and_then(|v| v.as_str().map(str::to_string))
-        .unwrap_or_default();
+    let id = require_non_empty_v4_id(&mut obj, "image")?;
     let created = obj.remove("created").and_then(|v| v.as_i64()).unwrap_or(0);
     let usage = match obj.remove("usage") {
         Some(v) if !v.is_null() => Some(
@@ -2822,7 +2822,7 @@ pub fn parse_v4_image_generation_response(
     })
 }
 
-/// Parse an E2EE v4 Option A rerank envelope into `RerankResponse`.
+/// Parse an E2EE v4 rerank envelope into `RerankResponse`.
 pub fn parse_v4_rerank_response(raw_bytes: &[u8]) -> Result<RerankResponse, String> {
     let mut obj = crate::validate_v4_json_envelope(raw_bytes)?;
     let encrypted_response = obj
@@ -2854,17 +2854,14 @@ pub fn parse_v4_rerank_response(raw_bytes: &[u8]) -> Result<RerankResponse, Stri
     })
 }
 
-/// Parse an E2EE v4 Option A score envelope into `ScoreResponse`.
+/// Parse an E2EE v4 score envelope into `ScoreResponse`.
 pub fn parse_v4_score_response(raw_bytes: &[u8]) -> Result<ScoreResponse, String> {
     let mut obj = crate::validate_v4_json_envelope(raw_bytes)?;
     let encrypted_response = obj
         .remove("encrypted_response")
         .and_then(|v| v.as_str().map(str::to_string))
         .ok_or_else(|| "Missing encrypted_response".to_string())?;
-    let id = obj
-        .remove("id")
-        .and_then(|v| v.as_str().map(str::to_string))
-        .unwrap_or_default();
+    let id = require_non_empty_v4_id(&mut obj, "score")?;
     let object = obj
         .remove("object")
         .and_then(|v| v.as_str().map(str::to_string))
@@ -3011,27 +3008,42 @@ mod v4_model_tests {
 
     #[test]
     fn v4_parsers_accept_valid_envelopes_and_reject_malformed_or_plaintext_leaks() {
-        let minimal = br#"{"encrypted_response":"0a1b2c3d"}"#;
-        let chat = parse_v4_chat_completion_response(minimal).expect("minimal v4 chat");
+        let with_id = br#"{"id":"resp-1","encrypted_response":"0a1b2c3d"}"#;
+        let chat = parse_v4_chat_completion_response(with_id).expect("valid v4 chat");
+        assert_eq!(chat.id, "resp-1");
         assert_eq!(
             chat.extra.get("encrypted_response"),
             Some(&serde_json::Value::String("0a1b2c3d".to_string()))
         );
-        let img = parse_v4_image_generation_response(minimal).expect("minimal v4 image");
+        let img = parse_v4_image_generation_response(with_id).expect("valid v4 image");
+        assert_eq!(img.id, "resp-1");
         assert_eq!(img.encrypted_response.as_deref(), Some("0a1b2c3d"));
-        let rerank = parse_v4_rerank_response(minimal).expect("minimal v4 rerank");
+        let rerank = parse_v4_rerank_response(with_id).expect("valid v4 rerank");
         assert_eq!(rerank.encrypted_response.as_deref(), Some("0a1b2c3d"));
-        let score = parse_v4_score_response(minimal).expect("minimal v4 score");
+        let score = parse_v4_score_response(with_id).expect("valid v4 score");
+        assert_eq!(score.id, "resp-1");
         assert_eq!(score.encrypted_response.as_deref(), Some("0a1b2c3d"));
 
+        // Chat, image, and score routes hash `response.id` into their billing
+        // dedupe key, so missing or blank IDs must be rejected.
+        for missing_id in [
+            br#"{"encrypted_response":"0a1b2c3d"}"#.as_slice(),
+            br#"{"id":"","encrypted_response":"0a1b2c3d"}"#.as_slice(),
+            br#"{"id":"   ","encrypted_response":"0a1b2c3d"}"#.as_slice(),
+        ] {
+            assert!(parse_v4_chat_completion_response(missing_id).is_err());
+            assert!(parse_v4_image_generation_response(missing_id).is_err());
+            assert!(parse_v4_score_response(missing_id).is_err());
+        }
+
         let bad_payloads: &[&[u8]] = &[
-            br#"{"encrypted_response":""}"#,
-            br#"{"encrypted_response":"abc"}"#,
-            br#"{"encrypted_response":"zzzz"}"#,
-            br#"{"encrypted_response":"aabb","choices":[]}"#,
-            br#"{"encrypted_response":"aabb","results":[]}"#,
-            br#"{"encrypted_response":"aabb","data":[]}"#,
-            br#"{"encrypted_response":"aabb","unexpected":1}"#,
+            br#"{"id":"r1","encrypted_response":""}"#,
+            br#"{"id":"r1","encrypted_response":"abc"}"#,
+            br#"{"id":"r1","encrypted_response":"zzzz"}"#,
+            br#"{"id":"r1","encrypted_response":"aabb","choices":[]}"#,
+            br#"{"id":"r1","encrypted_response":"aabb","results":[]}"#,
+            br#"{"id":"r1","encrypted_response":"aabb","data":[]}"#,
+            br#"{"id":"r1","encrypted_response":"aabb","unexpected":1}"#,
         ];
         for bad in bad_payloads {
             assert!(

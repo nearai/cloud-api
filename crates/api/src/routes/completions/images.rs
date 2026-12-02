@@ -268,7 +268,11 @@ pub async fn image_generations(
                 }
             };
 
-            let inference_id = hash_inference_id_to_uuid(&provider_request_id);
+            let inference_id = if provider_request_id.trim().is_empty() {
+                Uuid::new_v4()
+            } else {
+                hash_inference_id_to_uuid(&provider_request_id)
+            };
 
             let mut usage_request = build_image_usage_request(ImageUsageRecord {
                 organization_id,
@@ -762,7 +766,11 @@ pub async fn image_edits(
                 }
             };
 
-            let inference_id = hash_inference_id_to_uuid(&provider_request_id);
+            let inference_id = if provider_request_id.trim().is_empty() {
+                Uuid::new_v4()
+            } else {
+                hash_inference_id_to_uuid(&provider_request_id)
+            };
 
             let mut usage_request = build_image_usage_request(ImageUsageRecord {
                 organization_id,

@@ -471,8 +471,8 @@ pub fn require_attestation_for_v4(
 }
 
 /// Verify that a non-streaming E2EE v4 provider JSON response conforms to the
-/// strict Option A outer allowlist and carries a non-empty hex
-/// `encrypted_response` ciphertext before billing or returning it.
+/// outer allowlist and carries a non-empty hex `encrypted_response` before
+/// billing or returning it.
 pub fn require_v4_encrypted_response_bytes(
     raw_bytes: &[u8],
 ) -> Result<(), (StatusCode, ResponseJson<ErrorResponse>)> {

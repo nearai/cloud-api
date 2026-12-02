@@ -43,8 +43,8 @@ impl SSEEvent {
             .is_some_and(|d| d.trim() == "[DONE]")
     }
 
-    /// Returns the validated E2EE v4 Option A frame kind if this event was
-    /// produced by a negotiated v4 SSE parser.
+    /// Returns the validated E2EE v4 frame kind if this event was parsed by a
+    /// negotiated v4 SSE parser.
     pub fn v4_frame_kind(&self) -> Option<V4SseFrameKind> {
         match &self.chunk {
             Some(StreamChunk::Chat(chunk)) => chunk.v4_frame_kind,
@@ -299,9 +299,8 @@ pub struct OpenAIParserState {
     /// — e.g. a 404 from a third-party provider is a `ProviderError 502`,
     /// while a 404 from our own vLLM is `InvalidModel`.
     pub(crate) is_external: bool,
-    /// True only when the request negotiated E2EE v4 (`X-Encryption-Version: 4`).
-    /// Enforces strict Option A outer allowlist validation and prohibits falling
-    /// back to plaintext chunk shapes.
+    /// True when the request negotiated E2EE v4 (`X-Encryption-Version: 4`),
+    /// enforcing strict outer allowlist validation with no plaintext fallback.
     pub(crate) is_e2ee_v4: bool,
 }
 
@@ -359,8 +358,7 @@ impl SSEEventParser for OpenAIEventParser {
         // Parse JSON data
         match serde_json::from_str::<serde_json::Value>(data) {
             Ok(json) => {
-                // Negotiated E2EE v4 streams require strict Option A envelopes:
-                // never fall back to plaintext chunks or accept plaintext errors.
+                // Negotiated E2EE v4 streams reject plaintext chunks and errors.
                 if state.is_e2ee_v4 {
                     if !state.is_chat {
                         return Err(CompletionError::InvalidResponse(
@@ -508,8 +506,8 @@ where
     BufferedSSEParser::new(stream, OpenAIParserState::new(is_chat))
 }
 
-/// Create a new SSE parser for negotiated E2EE v4 streams (`X-Encryption-Version: 4`).
-/// Strictly enforces Option A v4 frames and tags each event with [`V4SseFrameKind`].
+/// Create a new SSE parser for negotiated E2EE v4 streams (`X-Encryption-Version: 4`),
+/// tagging each validated event with [`V4SseFrameKind`].
 pub fn new_v4_sse_parser<S>(stream: S, is_chat: bool) -> SSEParser<S>
 where
     S: Stream<Item = Result<Bytes, reqwest::Error>> + Unpin,

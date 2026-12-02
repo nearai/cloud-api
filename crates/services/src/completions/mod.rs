@@ -1,6 +1,7 @@
 pub mod affinity;
 pub mod cache_salt;
 pub mod ports;
+mod tool_results;
 
 use crate::attestation::ports::AttestationServiceTrait;
 use crate::attestation::STREAM_SIGNATURE_STORE_TIMEOUT;
@@ -2262,6 +2263,9 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
         if Self::apply_deepseek_v4_flash_thinking_compat(canonical_name, &mut chat_params) {
             chat_params.raw_body = None;
         }
+        if tool_results::match_call_order(&mut chat_params.messages) {
+            chat_params.raw_body = None;
+        }
         let long_context_allowed = self
             .long_context_routing(organization_id, &chat_params)
             .await?;
@@ -2517,6 +2521,9 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
             chat_params.raw_body = None;
         }
         if Self::apply_deepseek_v4_flash_thinking_compat(canonical_name, &mut chat_params) {
+            chat_params.raw_body = None;
+        }
+        if tool_results::match_call_order(&mut chat_params.messages) {
             chat_params.raw_body = None;
         }
 
@@ -5610,6 +5617,50 @@ mod tests {
             is_listed: true,
             created_at: jiff::Timestamp::now(),
         }
+    }
+
+    #[test]
+    fn only_complete_unambiguous_tool_results_follow_call_order() {
+        use serde_json::json;
+        let assistant = |ids: &[&str]| {
+            json!({"role":"assistant","tool_calls":ids.iter().map(|id|
+            json!({"id":id,"type":"function","function":{"name":"read","arguments":"{}"}})
+        ).collect::<Vec<_>>()})
+        };
+        let result = |id| json!({"role":"tool","tool_call_id":id,"content":id});
+        let user = json!({"role":"user","content":"continue"});
+        let history = json!([
+            assistant(&["a", "b"]),
+            result("b"),
+            result("a"),
+            assistant(&["a", "b"]),
+            result("b"),
+            result("b"),
+            assistant(&["a", "b"]),
+            result("b"),
+            result("unknown"),
+            assistant(&["a", "a"]),
+            result("a"),
+            result("b"),
+            assistant(&["", "b"]),
+            result("b"),
+            result(""),
+            assistant(&["a", "b"]),
+            result("b"),
+            user,
+            result("a"),
+            assistant(&["b", "a"]),
+            result("a"),
+            result("b")
+        ]);
+        let mut messages: Vec<ChatMessage> = serde_json::from_value(history.clone()).unwrap();
+        assert!(tool_results::match_call_order(&mut messages));
+        let mut expected = history.as_array().unwrap().clone();
+        expected.swap(1, 2);
+        let last = expected.len() - 1;
+        expected.swap(last - 1, last);
+        assert_eq!(serde_json::to_value(&messages).unwrap(), json!(expected));
+        assert!(!tool_results::match_call_order(&mut messages));
     }
 
     #[test]

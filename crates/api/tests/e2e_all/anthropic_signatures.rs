@@ -139,6 +139,11 @@ async fn verify_message(stream: bool, queued: bool) {
         }
         assert_eq!(sent.len(), 1, "one message");
         let message: Value = serde_json::from_str(&sent[0]).unwrap();
+        // The header names the one published message.
+        assert_eq!(
+            response.header("Inference-Id").to_str().unwrap(),
+            message["usage"]["inference_id"].as_str().unwrap()
+        );
         let receipts = message["usage"]["signatures"].as_array().expect("receipts");
         assert_eq!(receipts.len(), 2);
         for receipt in receipts {

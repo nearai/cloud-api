@@ -10,11 +10,12 @@
 //! not part of [`AnthropicRawHeaders`] (for example `anthropic-client-platform`)
 //! are ignored at the gateway rather than rejected, so stock clients are not
 //! blocked when Anthropic adds new header names. Body-gated billing and product
-//! restrictions remain enforced by [`reject_unsupported_features`]. An accepted beta can still
-//! introduce header-only pricing or change the response shape: incompatible
-//! non-streaming usage yields a 502 after upstream may already have billed the
-//! work. `ANTHROPIC_DENIED_BETAS` is the global operator kill-switch for these
-//! cases; model-specific pricing restrictions need separate policy.
+//! restrictions remain enforced by [`reject_unsupported_features`]. An accepted
+//! beta can still introduce header-only pricing or change the response shape:
+//! incompatible non-streaming usage yields a 502 after upstream may already
+//! have billed the work. `ANTHROPIC_DENIED_BETAS` is the global operator
+//! kill-switch for these cases; model-specific pricing restrictions need
+//! separate policy.
 
 mod chat_compat;
 mod signatures;

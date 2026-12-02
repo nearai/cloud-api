@@ -558,6 +558,38 @@ impl UsageConfirmation {
             return Err("unreported_usage");
         };
         let deadline = tokio::time::Instant::now() + RESPONSE_USAGE_CONFIRM_TIMEOUT;
+        // Rounds published to the queue sink are confirmed by their in-process publish
+        // result; only rounds written to the database are looked up.
+        let watches: Vec<_> = self
+            .billing
+            .watches()
+            .into_iter()
+            .filter(|watch| inference_ids.contains(&watch.id()))
+            .collect();
+        let published: Vec<Uuid> = watches.iter().map(|watch| watch.id()).collect();
+        for mut watch in watches {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let failure_kind = match watch.wait(remaining).await {
+                Ok(()) => continue,
+                Err(services::usage_sink::WatchError::Failed) => "publish_failed",
+                Err(services::usage_sink::WatchError::TimedOut) => "timeout",
+            };
+            tracing::error!(
+                %organization_id,
+                inference_id = %watch.id(),
+                failure_kind,
+                "Responses usage was not confirmed"
+            );
+            return Err(failure_kind);
+        }
+        let db_ids: Vec<Uuid> = inference_ids
+            .iter()
+            .filter(|id| !published.contains(id))
+            .copied()
+            .collect();
+        if db_ids.is_empty() {
+            return Ok(inference_ids);
+        }
         let mut delay = RESPONSE_USAGE_CONFIRM_FIRST_DELAY;
         let mut found = 0usize;
         let failure_kind = loop {
@@ -565,16 +597,16 @@ impl UsageConfirmation {
             let failure_kind = match tokio::time::timeout(
                 remaining,
                 self.usage_service
-                    .get_costs_by_inference_ids(organization_id, inference_ids.clone()),
+                    .get_costs_by_inference_ids(organization_id, db_ids.clone()),
             )
             .await
             {
                 Ok(Ok(costs)) => {
-                    found = inference_ids
+                    found = db_ids
                         .iter()
                         .filter(|id| costs.iter().any(|cost| cost.inference_id == **id))
                         .count();
-                    if found == inference_ids.len() {
+                    if found == db_ids.len() {
                         return Ok(inference_ids);
                     }
                     "missing_rows"
@@ -590,7 +622,7 @@ impl UsageConfirmation {
         };
         tracing::error!(
             %organization_id,
-            expected = inference_ids.len(),
+            expected = db_ids.len(),
             found,
             failure_kind,
             "Responses usage was not confirmed"

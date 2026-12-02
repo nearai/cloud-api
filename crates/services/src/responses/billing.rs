@@ -20,6 +20,11 @@ struct BillingRound {
     /// Whether the last reported usage had any tokens. The completion layer
     /// writes no row for a round with zero input and zero output tokens.
     has_tokens: bool,
+    /// Id minted for this round's usage record when it goes to the queue sink. It is
+    /// the round's id for the header and for confirmation; the provider's id is not used.
+    minted: Option<Uuid>,
+    /// Result of the round's publish, taken when the request confirms its usage.
+    watch: Option<crate::usage_sink::PublishWatch>,
 }
 
 /// Why a round cannot be matched to a usage row.
@@ -58,9 +63,29 @@ impl ResponseBilling {
         }
     }
 
-    /// Start tracking a new inference round.
+    /// Start tracking a new inference round whose usage is written to the database.
     pub fn begin_round(&self) {
         self.rounds().push(BillingRound::default());
+    }
+
+    /// Start tracking a round whose usage record was minted for the queue sink under
+    /// `minted` (`None`: the database write, as [`Self::begin_round`]).
+    pub fn begin_round_minted(&self, minted: Option<Uuid>) {
+        let watch = minted.and_then(|id| crate::usage_sink::installed().map(|r| r.watch(id)));
+        self.rounds().push(BillingRound {
+            minted,
+            watch,
+            ..BillingRound::default()
+        });
+    }
+
+    /// The publish watches of the rounds that went to the queue sink. Asking again gives
+    /// the same results, so a request may confirm its usage more than once.
+    pub fn watches(&self) -> Vec<crate::usage_sink::PublishWatch> {
+        self.rounds()
+            .iter()
+            .filter_map(|round| round.watch.clone())
+            .collect()
     }
 
     /// Record the provider completion ID carried by a streamed chunk.
@@ -86,10 +111,11 @@ impl ResponseBilling {
 
     /// Identifier of the first round, available once its first chunk arrives.
     pub fn first_inference_id(&self) -> Option<Uuid> {
-        self.rounds()
-            .first()
-            .and_then(|round| round.provider_id.as_deref())
-            .map(hash_inference_id_to_uuid)
+        self.rounds().first().and_then(|round| {
+            round
+                .minted
+                .or_else(|| round.provider_id.as_deref().map(hash_inference_id_to_uuid))
+        })
     }
 
     /// Identifiers of every round with a usage row, in round order. Fails when
@@ -102,13 +128,15 @@ impl ResponseBilling {
             if !round.usage_reported {
                 return Err(UnbilledRound::MissingUsage);
             }
-            let Some(provider_id) = round.provider_id.as_deref() else {
-                return Err(UnbilledRound::MissingIdentity);
+            let id = match (round.minted, round.provider_id.as_deref()) {
+                // A minted round is identified without the provider's id.
+                (Some(id), _) => id,
+                (None, Some(provider_id)) => hash_inference_id_to_uuid(provider_id),
+                (None, None) => return Err(UnbilledRound::MissingIdentity),
             };
             if !round.has_tokens {
                 return Err(UnbilledRound::MissingUsage);
             }
-            let id = hash_inference_id_to_uuid(provider_id);
             if !ids.contains(&id) {
                 ids.push(id);
             }
@@ -205,5 +233,57 @@ mod tests {
             ResponseBilling::default().billed_inference_ids(),
             Err(UnbilledRound::MissingUsage)
         );
+    }
+
+    #[tokio::test]
+    async fn a_minted_round_is_identified_and_watched_without_a_provider_id() {
+        use crate::usage::budget::policy::AdmissionMode;
+        let installed = crate::usage_sink::test_support::install_sink(2, Some(AdmissionMode::Off));
+        let billing = ResponseBilling::default();
+        let minted = Uuid::new_v4();
+        billing.begin_round_minted(Some(minted));
+        billing.record_usage(5, 2);
+        // The round has no provider id and still confirms under its minted id.
+        assert_eq!(billing.first_inference_id(), Some(minted));
+        assert_eq!(billing.billed_inference_ids(), Ok(vec![minted]));
+        let mut watches = billing.watches();
+        assert_eq!(watches.len(), 1);
+        assert_eq!(watches[0].id(), minted);
+        // Asking again gives the same watch: a second confirmation sees the same result.
+        let mut again = billing.watches();
+        assert_eq!(again.len(), 1);
+
+        // A database round of the same response keeps the id derived from its provider's.
+        billing.begin_round();
+        billing.record_provider_id("chatcmpl-db");
+        billing.record_usage(1, 1);
+        assert_eq!(
+            billing.billed_inference_ids(),
+            Ok(vec![minted, hash_inference_id_to_uuid("chatcmpl-db")])
+        );
+
+        let usage = crate::test_utils::CapturingUsageService::new();
+        let request = crate::usage::RecordUsageServiceRequest::base(
+            crate::usage::BillingIdentity {
+                organization_id: Uuid::new_v4(),
+                workspace_id: Uuid::new_v4(),
+                api_key_id: Uuid::new_v4(),
+                model_id: Uuid::new_v4(),
+            },
+            crate::usage::InferenceType::ChatCompletionStream,
+        );
+        crate::usage_sink::record(&usage, request, Some(minted))
+            .await
+            .unwrap();
+        assert_eq!(
+            watches[0].wait(std::time::Duration::from_secs(1)).await,
+            Ok(())
+        );
+        assert_eq!(installed.sink.sent().len(), 1);
+        assert_eq!(
+            again[0].wait(std::time::Duration::from_secs(1)).await,
+            Ok(())
+        );
+        assert_eq!(billing.watches().len(), 1);
     }
 }

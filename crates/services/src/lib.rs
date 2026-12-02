@@ -8,6 +8,7 @@ pub mod caller_credential;
 pub mod common;
 pub mod completions;
 pub mod conversations;
+pub mod detached;
 pub mod email;
 pub mod encryption_keys;
 mod key_fingerprint;
@@ -26,6 +27,7 @@ pub mod service_usage;
 pub mod staking_farm;
 pub mod timestamps;
 pub mod usage;
+pub mod usage_sink;
 pub mod web_search;
 pub mod workspace;
 

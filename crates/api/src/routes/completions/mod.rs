@@ -246,6 +246,7 @@ pub(super) async fn record_usage_before_response(
     usage_service: Arc<dyn services::usage::UsageServiceTrait + Send + Sync>,
     request: services::usage::RecordUsageServiceRequest,
     operation_label: &str,
+    minted_inference_id: Option<Uuid>,
 ) -> Result<(), Response> {
     let organization_id = request.organization_id;
     let mut outcome = services::usage::budget::OutcomeGuard::new(
@@ -262,10 +263,31 @@ pub(super) async fn record_usage_before_response(
         return Err(usage_recording_error());
     };
 
+    // Decided and built once: both attempts send the same bytes.
+    let planned = tokio::time::timeout(
+        Duration::from_secs(USAGE_RECORDING_TIMEOUT_SECS),
+        services::usage_sink::plan(request.clone(), minted_inference_id),
+    )
+    .await;
+    let plan = match planned {
+        Ok(Ok(plan)) => plan,
+        _ => {
+            tracing::error!(
+                operation = operation_label,
+                %organization_id,
+                %inference_id,
+                failure_kind = "plan_failed",
+                "Usage write failed before response"
+            );
+            return Err(usage_recording_error());
+        }
+    };
+
     for attempt in 1..=2 {
         let failure_kind = match tokio::time::timeout(
             Duration::from_secs(USAGE_RECORDING_TIMEOUT_SECS),
-            usage_service.record_usage(request.clone()),
+            // One publish per attempt: the two attempts here are the whole retry budget.
+            services::usage_sink::execute(usage_service.as_ref(), &plan, Some(1)),
         )
         .await
         {

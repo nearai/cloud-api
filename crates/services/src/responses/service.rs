@@ -1079,6 +1079,10 @@ impl ResponseServiceImpl {
             );
         }
 
+        // The round's usage record goes to the queue sink or the database; decided here,
+        // with its id, and carried to the write.
+        let minted_inference_id = crate::usage_sink::mint_for(process_context.organization_id);
+
         // `session_hint` stays None: /responses does not read or forward
         // `x-session-id` (unlike /chat/completions).
         let completion_request = CompletionRequest {
@@ -1101,6 +1105,7 @@ impl ResponseServiceImpl {
             store: process_context.request.store,
             body_hash: process_context.body_hash.clone(),
             response_id: None,
+            inference_id: minted_inference_id,
             skip_provider_chat_signature: false,
             original_request: None,
             n: None,
@@ -1108,7 +1113,7 @@ impl ResponseServiceImpl {
             extra,
         };
 
-        ctx.begin_completion();
+        ctx.begin_completion_minted(minted_inference_id);
         let mut completion_stream = process_context
             .completion_service
             .create_chat_completion_stream(completion_request)

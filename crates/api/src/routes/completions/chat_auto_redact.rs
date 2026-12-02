@@ -165,9 +165,10 @@ pub(super) async fn bill_auto_redact_classify(
         }
     };
 
+    let minted_inference_id = services::usage_sink::mint_for(api_key.organization.id.0);
     let usage_request = services::usage::RecordUsageServiceRequest {
         input_tokens,
-        inference_id: Some(Uuid::new_v4()),
+        inference_id: Some(minted_inference_id.unwrap_or_else(Uuid::new_v4)),
         stop_reason: Some(services::usage::StopReason::Completed),
         ..services::usage::RecordUsageServiceRequest::base(
             services::usage::BillingIdentity {
@@ -180,7 +181,13 @@ pub(super) async fn bill_auto_redact_classify(
         )
     };
 
-    if let Err(e) = app_state.usage_service.record_usage(usage_request).await {
+    if let Err(e) = services::usage_sink::record(
+        app_state.usage_service.as_ref(),
+        usage_request,
+        minted_inference_id,
+    )
+    .await
+    {
         tracing::error!(error = %e, "auto_redact: failed to record classify usage");
     }
 }

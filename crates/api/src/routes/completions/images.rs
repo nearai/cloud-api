@@ -210,7 +210,9 @@ pub async fn image_generations(
                 }
             };
 
-            let inference_id = hash_inference_id_to_uuid(&provider_request_id);
+            let minted_inference_id = services::usage_sink::mint_for(organization_id);
+            let inference_id = minted_inference_id
+                .unwrap_or_else(|| hash_inference_id_to_uuid(&provider_request_id));
 
             let mut usage_request = build_image_usage_request(ImageUsageRecord {
                 organization_id,
@@ -222,9 +224,15 @@ pub async fn image_generations(
                 provider_attribution,
                 inference_type: services::usage::InferenceType::ImageGeneration,
             });
+            usage_request.inference_id = Some(inference_id);
             usage_request.budget_id = budget.id().await.ok().flatten();
-            if let Err(response) =
-                record_usage_before_response(usage_service, usage_request, "Image generation").await
+            if let Err(response) = record_usage_before_response(
+                usage_service,
+                usage_request,
+                "Image generation",
+                minted_inference_id,
+            )
+            .await
             {
                 return response;
             }
@@ -640,7 +648,9 @@ pub async fn image_edits(
                 }
             };
 
-            let inference_id = hash_inference_id_to_uuid(&provider_request_id);
+            let minted_inference_id = services::usage_sink::mint_for(organization_id);
+            let inference_id = minted_inference_id
+                .unwrap_or_else(|| hash_inference_id_to_uuid(&provider_request_id));
 
             let mut usage_request = build_image_usage_request(ImageUsageRecord {
                 organization_id,
@@ -652,9 +662,15 @@ pub async fn image_edits(
                 provider_attribution,
                 inference_type: services::usage::InferenceType::ImageEdit,
             });
+            usage_request.inference_id = Some(inference_id);
             usage_request.budget_id = budget.id().await.ok().flatten();
-            if let Err(response) =
-                record_usage_before_response(usage_service, usage_request, "Image edit").await
+            if let Err(response) = record_usage_before_response(
+                usage_service,
+                usage_request,
+                "Image edit",
+                minted_inference_id,
+            )
+            .await
             {
                 return response;
             }

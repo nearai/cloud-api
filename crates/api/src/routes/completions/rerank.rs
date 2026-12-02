@@ -299,7 +299,8 @@ pub async fn rerank(
                 Err(response) => return *response,
             };
 
-            let inference_id = uuid::Uuid::new_v4();
+            let minted_inference_id = services::usage_sink::mint_for(organization_id);
+            let inference_id = minted_inference_id.unwrap_or_else(uuid::Uuid::new_v4);
             let usage_request = services::usage::RecordUsageServiceRequest {
                 input_tokens: token_count,
                 inference_id: Some(inference_id),
@@ -317,11 +318,13 @@ pub async fn rerank(
 
             // Record usage synchronously - this is billing-critical and must succeed
             // If usage recording fails, we must fail the request to prevent revenue loss
-            if app_state
-                .usage_service
-                .record_usage(usage_request)
-                .await
-                .is_err()
+            if services::usage_sink::record(
+                app_state.usage_service.as_ref(),
+                usage_request,
+                minted_inference_id,
+            )
+            .await
+            .is_err()
             {
                 tracing::error!(
                     "Failed to record rerank usage - blocking request to ensure billing accuracy"

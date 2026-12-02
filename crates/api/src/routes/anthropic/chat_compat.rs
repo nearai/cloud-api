@@ -108,6 +108,7 @@ pub(super) async fn respond(
     drop(request);
     completion.skip_provider_chat_signature = true;
     completion.session_hint = session_hint_from_headers(headers);
+    let minted_inference_id = completion.inference_id;
 
     let (mut response, id, serving) = if streaming {
         let source = state
@@ -164,7 +165,10 @@ pub(super) async fn respond(
     add_model_headers(
         &mut response,
         alias,
-        id.as_deref().map(hash_inference_id_to_uuid),
+        services::usage_sink::exposed_id(
+            minted_inference_id,
+            id.as_deref().map(hash_inference_id_to_uuid),
+        ),
     );
     Ok(response)
 }

@@ -101,6 +101,8 @@ pub(crate) fn convert_chat_request_to_service(
         store: None,
         body_hash,
         response_id: None, // Direct chat completions API calls don't have a response_id
+        // Decided with the id: the queue sink for this record, or the database write.
+        inference_id: services::usage_sink::mint_for(organization_id),
         skip_provider_chat_signature: false,
         original_request,
         extra,
@@ -379,7 +381,7 @@ pub(super) async fn chat_completions_inner(
     if auto_redact_requested {
         let app_state = app_state.clone();
         let api_key = api_key.clone();
-        tokio::spawn(async move {
+        tokio::spawn(services::detached::track(async move {
             if tokio::time::timeout(
                 AUTO_REDACT_BILL_TIMEOUT,
                 bill_auto_redact_classify(&app_state, &api_key, auto_redact_classify_tokens),
@@ -389,7 +391,7 @@ pub(super) async fn chat_completions_inner(
             {
                 tracing::error!("auto_redact: classify billing timed out; usage not recorded");
             }
-        });
+        }));
     }
     // Treat auto-redact as effectively *enabled* only when the detector
     // actually minted placeholders. A request that opts in but contains no
@@ -428,6 +430,7 @@ pub(super) async fn chat_completions_inner(
     // Never publish a provider signature over bytes that this route rewrites.
     // The actual provider can additionally require Gateway signing once the
     // stream starts, even if no public bytes need rewriting.
+    let minted_inference_id = service_request.inference_id;
     service_request.skip_provider_chat_signature =
         gateway_signature_enabled || public_response_rewritten;
     // Defer an upstream terminator whenever this route would otherwise relay it
@@ -495,6 +498,10 @@ pub(super) async fn chat_completions_inner(
                         }
                     }
                 };
+
+                // A minted id is the header id, known before the first chunk.
+                let inference_id =
+                    services::usage_sink::exposed_id(minted_inference_id, inference_id);
 
                 // The model may have fallen back to Chutes, which attests its
                 // deployment but does not sign individual responses. Decide
@@ -1239,8 +1246,10 @@ pub(super) async fn chat_completions_inner(
         {
             Ok(mut response_with_bytes) => {
                 // Extract inference ID from response ID (reuse same hashing as usage tracking)
-                let inference_id =
-                    Some(hash_inference_id_to_uuid(&response_with_bytes.response.id));
+                let inference_id = services::usage_sink::exposed_id(
+                    minted_inference_id,
+                    Some(hash_inference_id_to_uuid(&response_with_bytes.response.id)),
+                );
 
                 // When auto-redact is enabled, we substitute placeholders back to
                 // originals and re-serialize. The provider's raw_bytes are over the

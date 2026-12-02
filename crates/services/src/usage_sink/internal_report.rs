@@ -10,6 +10,8 @@ use jiff::Timestamp;
 use uuid::Uuid;
 
 use super::{installed, METRIC_PUBLISHED, METRIC_PUBLISH_EXHAUSTED};
+
+pub const METRIC_ADMISSION_ID_IGNORED: &str = "cloud_api.internal_usage.admission_id_ignored";
 use crate::metrics::MetricsServiceTrait;
 use crate::usage::{
     InferenceCost, InferenceUsageHistoryQuery, InferenceUsageReportRow, ModelRepository,
@@ -138,10 +140,16 @@ pub fn reports_are_published() -> bool {
 /// message, unchanged. `attempts` come from the queue configuration; an exhausted
 /// publish is an internal error, so the reporter retries.
 pub async fn publish_report(body: &[u8]) -> Result<(), UsageError> {
-    let report: ev::InternalUsageReport = serde_json::from_slice(body)
+    let mut report: ev::InternalUsageReport = serde_json::from_slice(body)
         .map_err(|_| UsageError::ValidationError("Invalid request body".to_string()))?;
     let router = installed()
         .ok_or_else(|| UsageError::InternalError("Usage queue is not available".to_string()))?;
+    // No monetary hold exists to settle, so a named admission is dropped from the message.
+    if report.admission_id.take().is_some() {
+        router
+            .metrics
+            .record_count(METRIC_ADMISSION_ID_IGNORED, 1, &[]);
+    }
     let message = ev::UsageEnvelope {
         v: ev::PREVIOUS_USAGE_VERSION,
         producer: ev::Producer::CloudApi,

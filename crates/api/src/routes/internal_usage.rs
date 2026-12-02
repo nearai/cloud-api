@@ -317,10 +317,9 @@ pub async fn record_usage_internal(
     )?;
 
     // With a usage queue installed the report is validated and priced as before but
-    // published unchanged instead of stored, and the answer carries the same fields. A
-    // report that names a monetary admission still settles that reservation in the
-    // database, which the queue consumer does not do.
-    let published = services::usage_sink::reports_are_published() && request.admission_id.is_none();
+    // published instead of stored, and the answer carries the same fields. No hold
+    // exists to settle, so an `admission_id` is ignored.
+    let published = services::usage_sink::reports_are_published();
     let service = if published {
         &app_state.internal_usage_pricing
     } else {
@@ -333,7 +332,11 @@ pub async fn record_usage_internal(
             api_key_id,
             request.usage,
             discount,
-            request.admission_id,
+            if published {
+                None
+            } else {
+                request.admission_id
+            },
         )
         .await
         .map_err(|e| match &e {

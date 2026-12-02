@@ -470,3 +470,24 @@ async fn invalid_reports_keep_their_client_errors_and_publish_nothing() {
     assert!(reporter.sink.sent().is_empty());
     assert_eq!(reporter.rows().await, 0);
 }
+
+#[tokio::test]
+async fn a_report_naming_an_admission_is_published_without_it() {
+    let reporter = reporter().await;
+    let mut body = reporter.body(json!({
+        "type": "embedding",
+        "model": "Qwen/Qwen3-30B-A3B-Instruct-2507",
+        "input_tokens": 10,
+        "id": "report-0006"
+    }));
+    body["admission_id"] = json!(Uuid::new_v4().to_string());
+    let response = reporter.post(&body).await;
+    assert_eq!(response.status_code(), 200, "{}", response.text());
+    let messages = published(&reporter.sink, 1).await;
+    assert_eq!(messages.len(), 1);
+    let usage = messages[0]["usage"].as_object().unwrap();
+    assert!(!usage.contains_key("admission_id"));
+    assert_eq!(usage["id"], "report-0006");
+    assert_eq!(usage["input_tokens"], 10);
+    assert_eq!(reporter.rows().await, 0, "no usage row is written");
+}

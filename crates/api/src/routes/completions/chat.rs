@@ -1419,7 +1419,7 @@ pub(super) async fn chat_completions_inner(
                         .await;
                 }
 
-                if let Err(error) = usage_deferral.send().await {
+                if let Err(error) = usage_deferral.send_unless_signing().await {
                     let domain_error = services::completions::ports::CompletionError::InternalError(
                         format!("Failed to record usage: {error}"),
                     );

@@ -231,6 +231,13 @@ async fn api_key_requests_are_authenticated_by_the_platform_alone() {
     // The key and its organization exist only in the platform's answer.
     let response = chat(ok).await;
     assert_eq!(response.status_code(), 200, "{}", response.text());
+    // The message follows the response when a signature is still being fetched.
+    for _ in 0..100 {
+        if !queue.sent().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     assert_eq!(queue.sent().len(), 1);
     // The organization's model filter comes from the answer too.
     assert_eq!(chat(restricted).await.status_code(), 400);

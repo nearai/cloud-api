@@ -155,6 +155,17 @@ impl UsageSinkRouter {
     }
 }
 
+/// Counts a usage record that was not published because a route's own cap ended it first
+/// (`plan_failed`, `write_timeout`), under the exhausted-publish metric. Nothing is
+/// counted in a process with no usage queue.
+pub fn count_unpublished(reason: &str) {
+    if let Some(router) = installed() {
+        router
+            .metrics
+            .record_count(METRIC_PUBLISH_EXHAUSTED, 1, &[&format!("result:{reason}")]);
+    }
+}
+
 /// Installs `sink` as the process's usage destination.
 pub fn install_from_config(
     config: UsageSinkConfig,

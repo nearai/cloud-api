@@ -568,6 +568,13 @@ pub trait InferenceProvider {
         signing_algo: Option<String>,
     ) -> Result<ChatSignature, CompletionError>;
 
+    /// The provider client's own configured timeout for a signature fetch, when it has one.
+    /// The whole fetch (retries included) is bounded by it; `None` leaves the fetch to the
+    /// client's per-request timeouts.
+    fn signature_fetch_timeout(&self) -> Option<std::time::Duration> {
+        None
+    }
+
     /// Pin a dedicated TLS connection to a chat_id for signature fetching.
     /// Called by the pool after peeking the chat_id from the stream.
     /// For L4 load-balanced backends, this ensures the signature fetch

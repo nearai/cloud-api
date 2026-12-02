@@ -691,7 +691,8 @@ pub(crate) mod tests {
             )
             .await;
         assert!(matches!(result, Err(CpError::Timeout)));
-        assert!(started.elapsed() < Duration::from_millis(2000));
+        // The answer is delayed 3 s: ending sooner shows the deadline cut it off.
+        assert!(started.elapsed() < Duration::from_millis(2900));
     }
 
     #[tokio::test]

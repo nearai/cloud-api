@@ -93,6 +93,7 @@ where
                 tracing::error!(%inference_id, error_kind = "usage_write_failed", "Failed to record usage");
             }
             Err(_) => {
+                crate::usage_sink::count_unpublished("write_timeout");
                 tracing::error!(
                     %inference_id,
                     error_kind = "usage_write_timeout",

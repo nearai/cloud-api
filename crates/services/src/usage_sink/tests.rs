@@ -856,6 +856,54 @@ async fn a_deferred_record_leaves_once_its_signature_exists() {
 }
 
 #[tokio::test]
+async fn a_response_does_not_wait_for_a_signature_fetch_the_usage_follows_it() {
+    let installed = install_sink(5);
+    let inner = Arc::new(HeldSignatures::default());
+    let repository = SignatureQueueRepository::new(inner.clone());
+    let org = Uuid::new_v4();
+    let ticket = expect_signature(org, "chat-b").expect("a queue is installed");
+    let usage = crate::test_utils::CapturingUsageService::new();
+    let (result, deferral) = defer_usage(async {
+        record(&usage, chat_request(org, "chat-b"), Some(Uuid::new_v4())).await
+    })
+    .await;
+    result.unwrap();
+    // The route is not held by the fetch, and nothing is published yet.
+    deferral.send_unless_signing().await.unwrap();
+    assert!(installed.sink.sent().is_empty());
+    // The fetch ends: the one message follows, carrying the signature.
+    repository
+        .add_chat_signatures(owner(org), "chat-b", vec![provider_signature("ecdsa")])
+        .await
+        .unwrap();
+    drop(ticket);
+    for _ in 0..200 {
+        if !installed.sink.sent().is_empty() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    let sent = installed.sink.sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(parsed(&sent[0]).usage.signatures.unwrap().len(), 1);
+    assert!(inner.0.lock().unwrap().is_empty(), "no database write");
+}
+
+#[tokio::test]
+async fn a_cap_that_ends_a_record_is_counted_with_the_exhausted_publishes() {
+    let installed = install_sink(5);
+    count_unpublished("plan_failed");
+    count_unpublished("write_timeout");
+    let counted = installed
+        .metrics
+        .get_metrics()
+        .into_iter()
+        .filter(|m| m.name == METRIC_PUBLISH_EXHAUSTED)
+        .count();
+    assert_eq!(counted, 2);
+}
+
+#[tokio::test]
 async fn a_deferral_dropped_unsent_still_publishes_the_usage() {
     let installed = install_sink(5);
     let org = Uuid::new_v4();

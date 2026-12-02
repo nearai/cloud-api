@@ -250,6 +250,32 @@ impl UsageDeferral {
         self.slot.lock().unwrap_or_else(|p| p.into_inner()).take()
     }
 
+    /// Sends the kept record without making the caller wait for a signature still being
+    /// fetched: while one is, the record is joined and published in the background after
+    /// the response (`Ok` at once; the shutdown drain covers it). With none pending it is
+    /// sent now, as [`Self::send`].
+    pub async fn send_unless_signing(self) -> Result<(), UsageError> {
+        let signing = self
+            .slot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .and_then(|held| {
+                held.request
+                    .provider_request_id
+                    .as_deref()
+                    .map(|chat_id| (held.request.organization_id, chat_id.to_string()))
+            })
+            .zip(installed())
+            .is_some_and(|((org, chat_id), router)| router.signatures.is_expected(org, &chat_id));
+        if signing {
+            // Dropping the deferral publishes it in the background, tracked by the drain.
+            drop(self);
+            return Ok(());
+        }
+        self.send().await
+    }
+
     /// Sends the kept record, with the signatures that exist now. `Ok` when none was kept.
     pub async fn send(self) -> Result<(), UsageError> {
         match self.take() {

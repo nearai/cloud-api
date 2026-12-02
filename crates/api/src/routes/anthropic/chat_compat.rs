@@ -151,11 +151,14 @@ pub(super) async fn respond(
         signing
             .store(id.clone(), signatures::body_hash(&bytes))
             .await;
-        usage_deferral.send().await.map_err(|error| {
-            service_error(CompletionError::InternalError(format!(
-                "Failed to record usage: {error}"
-            )))
-        })?;
+        usage_deferral
+            .send_unless_signing()
+            .await
+            .map_err(|error| {
+                service_error(CompletionError::InternalError(format!(
+                    "Failed to record usage: {error}"
+                )))
+            })?;
         let mut response = Response::new(Body::from(bytes));
         response.headers_mut().insert(
             header::CONTENT_TYPE,

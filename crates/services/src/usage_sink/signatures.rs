@@ -138,6 +138,15 @@ impl SignatureOutbox {
         self.changed.notify_waiters();
     }
 
+    /// Whether a route is still producing a signature for `chat_id`.
+    pub(super) fn is_expected(&self, organization_id: Uuid, chat_id: &str) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .expected
+            .contains_key(&(organization_id, chat_id.to_string()))
+    }
+
     /// Waits until no signature is expected for `chat_id`.
     pub(super) async fn wait_ready(&self, organization_id: Uuid, chat_id: &str) {
         let key = (organization_id, chat_id.to_string());

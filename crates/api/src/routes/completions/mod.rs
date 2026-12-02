@@ -275,6 +275,7 @@ pub(super) async fn record_usage_before_response(
     let plan = match planned {
         Ok(Ok(plan)) => plan,
         _ => {
+            services::usage_sink::count_unpublished("plan_failed");
             tracing::error!(
                 operation = operation_label,
                 %organization_id,

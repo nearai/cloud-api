@@ -438,6 +438,7 @@ fn spawn_native_usage_recording(
                 );
             }
             Err(_) => {
+                services::usage_sink::count_unpublished("write_timeout");
                 tracing::error!("Timed out recording native Anthropic stream usage");
             }
         }

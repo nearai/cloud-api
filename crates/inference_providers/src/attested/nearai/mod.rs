@@ -1527,6 +1527,10 @@ fn is_token_chunk(chunk: &StreamChunk) -> bool {
 
 #[async_trait]
 impl InferenceProvider for Fleet {
+    fn signature_fetch_timeout(&self) -> Option<Duration> {
+        Some(self.config.control_timeout())
+    }
+
     fn supports_systemone(&self) -> bool {
         true
     }
@@ -2832,6 +2836,10 @@ impl InferenceProvider for Fleet {
 /// to its Fleet, which holds all NEAR-AI model-proxy state and logic.
 #[async_trait]
 impl InferenceProvider for Provider {
+    fn signature_fetch_timeout(&self) -> Option<Duration> {
+        self.fleet.signature_fetch_timeout()
+    }
+
     fn supports_systemone(&self) -> bool {
         true
     }

@@ -3290,10 +3290,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_stream_record_without_a_minted_id_keeps_the_database_write_and_its_id() {
+    async fn a_stream_record_without_a_minted_id_keeps_the_derived_id_when_no_queue_is_installed() {
         use crate::test_utils::CapturingUsageService;
 
-        let installed = crate::usage_sink::test_support::install_sink(3);
         let service = Arc::new(CapturingUsageService::new());
         let mut stream = terminal_test_stream(vec![Ok(usage_test_chunk(
             Some("hello"),
@@ -3310,7 +3309,6 @@ mod tests {
             requests[0].inference_id,
             Some(hash_inference_id_to_uuid("chat-usage-test"))
         );
-        assert!(installed.sink.offered.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

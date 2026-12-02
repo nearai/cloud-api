@@ -20,15 +20,29 @@ pub enum Plan {
     },
 }
 
-/// Decides how `request` is written. `minted` is the id [`super::mint`] returned for it:
-/// `Some` means the record is published under that id, `None` (no queue installed) means
-/// the usage service write.
+/// Decides how `request` is written. `minted` is the id [`super::mint`] returned for it.
+/// With a queue installed the record is published under that id, and a record without one
+/// fails; the usage service write exists only for a process with no queue installed
+/// (tests).
 pub async fn plan(
     mut request: RecordUsageServiceRequest,
     minted: Option<Uuid>,
 ) -> Result<Plan, UsageError> {
-    let Some(inference_id) = minted else {
+    let Some(router) = installed() else {
+        if minted.is_some() {
+            request.inference_id = minted;
+        }
         return Ok(Plan::Db(Box::new(request)));
+    };
+    let Some(inference_id) = minted else {
+        tracing::error!(
+            organization_id = %request.organization_id,
+            error_kind = "usage_not_minted",
+            "Usage record has no inference id"
+        );
+        return Err(UsageError::InternalError(
+            "Usage record has no inference id".to_string(),
+        ));
     };
     request.inference_id = Some(inference_id);
     // A hold, a reporter discount or a stored response is never set on these paths; if one
@@ -38,9 +52,6 @@ pub async fn plan(
             "Usage record carries unsupported state".to_string(),
         ));
     }
-    let Some(router) = installed() else {
-        return Ok(Plan::Db(Box::new(request)));
-    };
     let model_name = router.model_name(request.model_id).await?;
     let body = build_envelope(&request, &model_name, inference_id, Timestamp::now())
         .map_err(|_| UsageError::InternalError("Failed to encode usage message".into()))?;

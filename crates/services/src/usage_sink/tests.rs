@@ -320,13 +320,18 @@ fn counted(metrics: &CapturingMetricsService, name: &str) -> usize {
 }
 
 #[tokio::test]
-async fn a_record_without_a_minted_id_is_written_through_the_usage_service() {
-    let installed = install_sink(5);
+#[allow(
+    clippy::await_holding_lock,
+    reason = "the lock only serializes tests that install the process-wide sink"
+)]
+async fn with_no_queue_installed_a_record_is_written_through_the_usage_service() {
+    let _guard = INSTALL_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    uninstall();
     let usage = crate::test_utils::CapturingUsageService::new();
-    let request = base(InferenceType::Embedding);
-    record(&usage, request, None).await.unwrap();
+    record(&usage, base(InferenceType::Embedding), None)
+        .await
+        .unwrap();
     assert_eq!(usage.get_requests().len(), 1);
-    assert!(installed.sink.offered.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -364,6 +369,20 @@ async fn unsupported_record_state_fails_instead_of_writing_anywhere() {
         ));
         assert!(usage.get_requests().is_empty());
     }
+    assert!(installed.sink.offered.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_record_without_a_minted_id_fails_when_a_queue_is_installed() {
+    let installed = install_sink(5);
+    let usage = crate::test_utils::CapturingUsageService::new();
+    let result = record(&usage, base(InferenceType::Embedding), None).await;
+    assert!(matches!(
+        result,
+        Err(crate::usage::UsageError::InternalError(_))
+    ));
+    // Nothing was written anywhere.
+    assert!(usage.get_requests().is_empty());
     assert!(installed.sink.offered.lock().unwrap().is_empty());
 }
 

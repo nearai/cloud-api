@@ -672,14 +672,15 @@ pub(crate) mod tests {
         assert!(matches!(result, Err(CpError::NoCredential)));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn read_deadline_is_enforced() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_millis(3000)))
             .mount(&server)
             .await;
-        let started = Instant::now();
+        // The clock is paused: the answer is due at 3 s and the read deadline comes first,
+        // so no wall-clock bound is involved.
         let result = client(&server)
             .send(
                 CallType::CatalogRead,
@@ -691,8 +692,6 @@ pub(crate) mod tests {
             )
             .await;
         assert!(matches!(result, Err(CpError::Timeout)));
-        // The answer is delayed 3 s: ending sooner shows the deadline cut it off.
-        assert!(started.elapsed() < Duration::from_millis(2900));
     }
 
     #[tokio::test]

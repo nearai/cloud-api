@@ -1,44 +1,30 @@
-//! For an organization on the queue usage sink, the id a route exposes is the id of the
+//! With the usage queue installed, the id a route exposes is the id of the
 //! one message published for its usage record, and nothing is written to the database.
 
 use crate::common::*;
 use api::models::BatchUpdateModelApiRequest;
 use serde_json::{json, Value};
-use services::usage_sink::{
-    install_from_config, AdmissionModes, MemorySink, OrgSelection, SinkMode, UsageSinkConfig,
-};
+use services::usage_sink::{install_from_config, MemorySink, UsageSinkConfig};
 use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
 
-struct Off;
-impl AdmissionModes for Off {
-    fn mode(&self, _: Uuid) -> Option<services::usage::budget::policy::AdmissionMode> {
-        Some(services::usage::budget::policy::AdmissionMode::Off)
-    }
-}
-
-/// Puts `org_id` on the queue sink, with an in-memory queue.
-fn install(database: &Arc<database::Database>, org_id: &str) -> Arc<MemorySink> {
+/// Installs an in-memory usage queue for the test process.
+fn install(database: &Arc<database::Database>) -> Arc<MemorySink> {
     let sink = Arc::new(MemorySink::default());
-    let org = Uuid::parse_str(org_id).unwrap();
     install_from_config(
         UsageSinkConfig {
-            mode: SinkMode::Sqs,
-            orgs: OrgSelection::Some([org].into_iter().collect()),
             max_attempts: 3,
-            queue_url: Some("queue-location".into()),
-            credentials_url: None,
-            region: None,
+            queue_url: "queue-location".into(),
+            credentials_url: "http://127.0.0.1:9912".into(),
+            region: "us-east-1".into(),
         },
         sink.clone(),
         Arc::new(database::repositories::ModelRepository::new(
             database.pool().clone(),
         )) as Arc<dyn services::usage::ModelRepository>,
-        Some(Arc::new(Off)),
         Arc::new(services::metrics::capturing::CapturingMetricsService::new()),
-    )
-    .expect("sink installed");
+    );
     sink
 }
 
@@ -77,7 +63,7 @@ struct Tenant {
 async fn tenant(server: &axum_test::TestServer, database: &Arc<database::Database>) -> Tenant {
     let org = setup_org_with_credits(server, 10_000_000_000i64).await;
     let key = get_api_key_for_org(server, org.id.clone()).await;
-    let sink = install(database, &org.id);
+    let sink = install(database);
     Tenant { key, sink }
 }
 

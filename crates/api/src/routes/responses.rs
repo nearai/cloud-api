@@ -558,8 +558,9 @@ impl UsageConfirmation {
             return Err("unreported_usage");
         };
         let deadline = tokio::time::Instant::now() + RESPONSE_USAGE_CONFIRM_TIMEOUT;
-        // Rounds published to the queue sink are confirmed by their in-process publish
-        // result; only rounds written to the database are looked up.
+        // Rounds published to the usage queue are confirmed by their in-process publish
+        // result. Only a process with no queue installed (tests) looks rounds up in the
+        // database.
         let watches: Vec<_> = self
             .billing
             .watches()
@@ -589,6 +590,16 @@ impl UsageConfirmation {
             .collect();
         if db_ids.is_empty() {
             return Ok(inference_ids);
+        }
+        if services::usage_sink::installed().is_some() {
+            // With the usage queue installed every round is minted and watched; a round
+            // without a publish result cannot be confirmed.
+            tracing::error!(
+                %organization_id,
+                failure_kind = "unwatched_round",
+                "Responses usage was not confirmed"
+            );
+            return Err("unwatched_round");
         }
         let mut delay = RESPONSE_USAGE_CONFIRM_FIRST_DELAY;
         let mut found = 0usize;

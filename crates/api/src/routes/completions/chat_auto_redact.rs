@@ -165,7 +165,7 @@ pub(super) async fn bill_auto_redact_classify(
         }
     };
 
-    let minted_inference_id = services::usage_sink::mint_for(api_key.organization.id.0);
+    let minted_inference_id = services::usage_sink::mint();
     let usage_request = services::usage::RecordUsageServiceRequest {
         input_tokens,
         inference_id: Some(minted_inference_id.unwrap_or_else(Uuid::new_v4)),

@@ -15,8 +15,6 @@ const PROVIDER_REQUEST_ID_MAX_CHARS: usize = 255;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BuildError {
-    /// The record's kind has no message form; its usage is written to the database.
-    Unsupported,
     Encode,
 }
 
@@ -27,8 +25,8 @@ fn truncate_id(id: &str) -> String {
     }
 }
 
-fn inference_type(kind: InferenceType) -> Result<ev::InferenceType, BuildError> {
-    Ok(match kind {
+fn inference_type(kind: InferenceType) -> ev::InferenceType {
+    match kind {
         InferenceType::ChatCompletion => ev::InferenceType::ChatCompletion,
         InferenceType::ChatCompletionStream => ev::InferenceType::ChatCompletionStream,
         InferenceType::ImageGeneration => ev::InferenceType::ImageGeneration,
@@ -38,8 +36,8 @@ fn inference_type(kind: InferenceType) -> Result<ev::InferenceType, BuildError> 
         InferenceType::Score => ev::InferenceType::Score,
         InferenceType::Embedding => ev::InferenceType::Embedding,
         InferenceType::PrivacyClassify => ev::InferenceType::PrivacyClassify,
-        InferenceType::Decisions => return Err(BuildError::Unsupported),
-    })
+        InferenceType::Decisions => ev::InferenceType::Decisions,
+    }
 }
 
 fn attribution(value: ProviderAttribution) -> ev::ProviderAttribution {
@@ -101,7 +99,7 @@ pub fn build_envelope(
     inference_id: Uuid,
     emitted_at: Timestamp,
 ) -> Result<String, BuildError> {
-    let kind = inference_type(request.inference_type)?;
+    let kind = inference_type(request.inference_type);
     let model = model_name.to_string();
     let id = request.provider_request_id.as_deref().map(truncate_id);
     let provider_attribution = attribution(request.provider_attribution);
@@ -170,7 +168,14 @@ pub fn build_envelope(
             id,
             provider_attribution,
         },
-        InferenceType::Decisions => return Err(BuildError::Unsupported),
+        InferenceType::Decisions => ev::RecordUsageApiRequestV2::Decisions {
+            model,
+            input_tokens: request.input_tokens,
+            output_tokens: request.output_tokens,
+            stop_reason: request.stop_reason.as_ref().map(stop_reason),
+            id,
+            provider_attribution,
+        },
     };
     ev::UsageEnvelopeV2 {
         v: ev::CURRENT_USAGE_VERSION,

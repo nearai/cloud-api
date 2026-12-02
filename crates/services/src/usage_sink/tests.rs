@@ -2,10 +2,9 @@ use std::sync::Arc;
 
 use uuid::Uuid;
 
-use super::test_support::{install_sink, Modes};
+use super::test_support::install_sink;
 use super::*;
 use crate::metrics::capturing::CapturingMetricsService;
-use crate::usage::budget::policy::AdmissionMode;
 
 fn lookup(pairs: Vec<(&'static str, String)>) -> impl Fn(&str) -> Option<String> {
     move |name| {
@@ -16,66 +15,44 @@ fn lookup(pairs: Vec<(&'static str, String)>) -> impl Fn(&str) -> Option<String>
     }
 }
 
-#[test]
-fn defaults_are_db_and_five_attempts() {
-    let config = UsageSinkConfig::from_lookup(|_| None).unwrap();
-    assert_eq!(config, UsageSinkConfig::default());
-    assert_eq!(config.mode, SinkMode::Db);
-    assert_eq!(config.orgs, OrgSelection::None);
-    assert_eq!(config.max_attempts, 5);
-}
-
-#[test]
-fn sqs_settings_parse_and_bad_values_name_the_setting_only() {
-    let org = Uuid::new_v4();
-    let config = UsageSinkConfig::from_lookup(lookup(vec![
-        ("USAGE_SINK", "sqs".into()),
-        ("USAGE_SINK_SQS_ORGS", format!("{org}, {}", Uuid::new_v4())),
-        ("USAGE_SQS_MAX_ATTEMPTS", "3".into()),
+fn queue_settings() -> Vec<(&'static str, String)> {
+    vec![
         ("USAGE_SQS_QUEUE_URL", "queue-location".into()),
         ("USAGE_SQS_CREDENTIALS_URL", "http://127.0.0.1:9912".into()),
         ("USAGE_SQS_REGION", "us-east-1".into()),
-    ]))
-    .unwrap();
-    assert_eq!(config.mode, SinkMode::Sqs);
-    assert_eq!(config.region.as_deref(), Some("us-east-1"));
-    assert_eq!(config.max_attempts, 3);
-    assert!(config.orgs.contains(org));
-    let all = UsageSinkConfig::from_lookup(lookup(vec![
-        ("USAGE_SINK", "sqs".into()),
-        ("USAGE_SINK_SQS_ORGS", "*".into()),
-        ("USAGE_SQS_QUEUE_URL", "queue-location".into()),
-        (
-            "USAGE_SQS_CREDENTIALS_URL",
-            "https://credentials.example".into(),
-        ),
-        ("USAGE_SQS_REGION", "us-east-1".into()),
-    ]))
-    .unwrap();
-    assert!(all.orgs.contains(Uuid::new_v4()));
+    ]
+}
 
-    for (pairs, setting) in [
-        (
-            vec![("USAGE_SINK", "secret-looking".to_string())],
-            "USAGE_SINK",
-        ),
-        (
-            vec![("USAGE_SINK_SQS_ORGS", "secret-looking".to_string())],
-            "USAGE_SINK_SQS_ORGS",
-        ),
-        (
-            vec![("USAGE_SQS_MAX_ATTEMPTS", "0".to_string())],
-            "USAGE_SQS_MAX_ATTEMPTS",
-        ),
-        (
-            vec![("USAGE_SINK", "sqs".to_string())],
-            "USAGE_SQS_QUEUE_URL",
-        ),
-    ] {
-        let error = UsageSinkConfig::from_lookup(lookup(pairs)).unwrap_err();
-        assert!(error.contains(setting), "{error}");
-        assert!(!error.contains("secret-looking"), "{error}");
-    }
+#[test]
+fn the_queue_settings_are_required_and_attempts_default_to_five() {
+    let config = UsageSinkConfig::from_lookup(lookup(queue_settings())).unwrap();
+    assert_eq!(config.max_attempts, 5);
+    assert_eq!(config.region, "us-east-1");
+    let mut pairs = queue_settings();
+    pairs.push(("USAGE_SQS_MAX_ATTEMPTS", "3".into()));
+    assert_eq!(
+        UsageSinkConfig::from_lookup(lookup(pairs))
+            .unwrap()
+            .max_attempts,
+        3
+    );
+
+    // Every missing setting is named, and nothing else.
+    assert_eq!(
+        UsageSinkConfig::from_lookup(|_| None).unwrap_err(),
+        "usage queue needs USAGE_SQS_QUEUE_URL, USAGE_SQS_CREDENTIALS_URL, USAGE_SQS_REGION"
+    );
+    let mut pairs = queue_settings();
+    pairs.retain(|(name, _)| *name != "USAGE_SQS_REGION");
+    assert_eq!(
+        UsageSinkConfig::from_lookup(lookup(pairs)).unwrap_err(),
+        "usage queue needs USAGE_SQS_REGION"
+    );
+    let mut pairs = queue_settings();
+    pairs.push(("USAGE_SQS_MAX_ATTEMPTS", "secret-looking".into()));
+    let error = UsageSinkConfig::from_lookup(lookup(pairs)).unwrap_err();
+    assert!(error.contains("USAGE_SQS_MAX_ATTEMPTS"), "{error}");
+    assert!(!error.contains("secret-looking"), "{error}");
 }
 
 struct NoModels;
@@ -95,75 +72,20 @@ impl crate::usage::ModelRepository for NoModels {
     }
 }
 
-fn router(
-    mode: SinkMode,
-    orgs: OrgSelection,
-    modes: Option<Option<AdmissionMode>>,
-) -> UsageSinkRouter {
-    UsageSinkRouter::new(
-        UsageSinkConfig {
-            mode,
-            orgs,
-            max_attempts: 5,
-            queue_url: None,
-            credentials_url: None,
-            region: None,
-        },
-        Arc::new(MemorySink::default()),
-        modes.map(|m| Arc::new(Modes(m)) as Arc<dyn AdmissionModes>),
-        Arc::new(NoModels),
-        Arc::new(CapturingMetricsService::new()),
-    )
-}
-
 #[test]
-fn only_selected_orgs_that_are_not_enforcing_use_the_queue() {
-    let org = Uuid::new_v4();
-    let selected = || OrgSelection::Some([org].into_iter().collect());
-    // Off and audit organizations of the selection use it.
-    for mode in [AdmissionMode::Off, AdmissionMode::Audit] {
-        assert!(router(SinkMode::Sqs, selected(), Some(Some(mode))).uses_sqs(org));
-    }
-    // enforce, and a policy that cannot be read, never do.
-    assert!(!router(
-        SinkMode::Sqs,
-        selected(),
-        Some(Some(AdmissionMode::Enforce))
-    )
-    .uses_sqs(org));
-    assert!(!router(SinkMode::Sqs, selected(), Some(None)).uses_sqs(org));
-    // Unselected organizations and the db sink never do.
-    assert!(
-        !router(SinkMode::Sqs, selected(), Some(Some(AdmissionMode::Off))).uses_sqs(Uuid::new_v4())
-    );
-    assert!(!router(
-        SinkMode::Db,
-        OrgSelection::All,
-        Some(Some(AdmissionMode::Off))
-    )
-    .uses_sqs(org));
-    assert!(router(
-        SinkMode::Sqs,
-        OrgSelection::All,
-        Some(Some(AdmissionMode::Off))
-    )
-    .uses_sqs(org));
-}
-
-#[test]
-fn nothing_is_minted_or_installed_by_default() {
+fn nothing_is_minted_until_a_queue_is_installed() {
     let _guard = INSTALL_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     uninstall();
-    assert!(mint_for(Uuid::new_v4()).is_none());
-    assert!(install_from_config(
-        UsageSinkConfig::default(),
+    assert!(mint().is_none());
+    assert!(installed().is_none());
+    install_from_config(
+        super::test_support::test_config(1),
         Arc::new(MemorySink::default()),
         Arc::new(NoModels),
-        None,
         Arc::new(CapturingMetricsService::new()),
-    )
-    .is_none());
-    assert!(installed().is_none());
+    );
+    assert!(mint().is_some());
+    uninstall();
 }
 
 // ---- messages and recording ----
@@ -373,6 +295,11 @@ fn every_other_kind_maps_to_its_payload_and_decisions_has_none() {
             ev::RecordUsageApiRequestV2::AudioTranscription {
                 duration_seconds, ..
             } => assert_eq!(duration_seconds, 77),
+            ev::RecordUsageApiRequestV2::Decisions {
+                input_tokens,
+                output_tokens,
+                ..
+            } => assert_eq!((input_tokens, output_tokens), (77, 0)),
             ev::RecordUsageApiRequestV2::Embedding { input_tokens, .. }
             | ev::RecordUsageApiRequestV2::Rerank { input_tokens, .. }
             | ev::RecordUsageApiRequestV2::Score { input_tokens, .. }
@@ -382,15 +309,6 @@ fn every_other_kind_maps_to_its_payload_and_decisions_has_none() {
             other => panic!("unexpected payload {other:?}"),
         }
     }
-    assert_eq!(
-        build_envelope(
-            &base(InferenceType::Decisions),
-            "m",
-            Uuid::new_v4(),
-            Timestamp::now()
-        ),
-        Err(BuildError::Unsupported)
-    );
 }
 
 fn counted(metrics: &CapturingMetricsService, name: &str) -> usize {
@@ -402,8 +320,8 @@ fn counted(metrics: &CapturingMetricsService, name: &str) -> usize {
 }
 
 #[tokio::test]
-async fn the_default_sink_writes_to_the_database_and_never_publishes() {
-    let installed = install_sink(5, Some(AdmissionMode::Off));
+async fn a_record_without_a_minted_id_is_written_through_the_usage_service() {
+    let installed = install_sink(5);
     let usage = crate::test_utils::CapturingUsageService::new();
     let request = base(InferenceType::Embedding);
     record(&usage, request, None).await.unwrap();
@@ -413,9 +331,9 @@ async fn the_default_sink_writes_to_the_database_and_never_publishes() {
 
 #[tokio::test]
 async fn a_minted_record_is_published_once_and_not_written() {
-    let installed = install_sink(5, Some(AdmissionMode::Off));
+    let installed = install_sink(5);
     let usage = crate::test_utils::CapturingUsageService::new();
-    let minted = mint_for(Uuid::new_v4()).expect("selected organization");
+    let minted = mint().expect("a queue is installed");
     let mut request = base(InferenceType::Embedding);
     request.input_tokens = 9;
     request.inference_id = Some(Uuid::new_v4()); // a derived id is replaced by the minted one
@@ -428,27 +346,44 @@ async fn a_minted_record_is_published_once_and_not_written() {
 }
 
 #[tokio::test]
-async fn records_that_cannot_be_published_keep_the_database_write_under_the_same_id() {
-    let installed = install_sink(5, Some(AdmissionMode::Off));
+async fn unsupported_record_state_fails_instead_of_writing_anywhere() {
+    let installed = install_sink(5);
     let minted = Uuid::new_v4();
-    let mut held = base(InferenceType::ChatCompletion);
-    held.budget_id = Some(Uuid::new_v4());
     let mut stored = base(InferenceType::ChatCompletion);
     stored.response_id = Some(Uuid::new_v4().into());
-    let decisions = base(InferenceType::Decisions);
-    for request in [held, stored, decisions] {
+    let mut discounted = base(InferenceType::ChatCompletion);
+    discounted.discount = crate::usage::UsageDiscount::from_fraction(0.2).unwrap();
+    for request in [stored, discounted] {
         let usage = crate::test_utils::CapturingUsageService::new();
-        record(&usage, request, Some(minted)).await.unwrap();
-        let written = usage.get_requests();
-        assert_eq!(written.len(), 1);
-        assert_eq!(written[0].inference_id, Some(minted));
+        let result = record(&usage, request, Some(minted)).await;
+        assert!(matches!(
+            result,
+            Err(crate::usage::UsageError::InternalError(_))
+        ));
+        assert!(usage.get_requests().is_empty());
     }
     assert!(installed.sink.offered.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
+async fn decisions_records_are_published_like_every_other_kind() {
+    let installed = install_sink(5);
+    let usage = crate::test_utils::CapturingUsageService::new();
+    let minted = Uuid::new_v4();
+    record(&usage, base(InferenceType::Decisions), Some(minted))
+        .await
+        .unwrap();
+    assert!(usage.get_requests().is_empty());
+    let sent = installed.sink.sent();
+    assert_eq!(
+        parsed(&sent[0]).usage.inference_type,
+        ev::InferenceType::Decisions
+    );
+}
+
+#[tokio::test]
 async fn retries_send_the_same_message_and_count_attempts() {
-    let installed = install_sink(5, Some(AdmissionMode::Audit));
+    let installed = install_sink(5);
     installed.sink.fail_next.store(2, Ordering::SeqCst);
     let usage = crate::test_utils::CapturingUsageService::new();
     let minted = Uuid::new_v4();
@@ -464,7 +399,7 @@ async fn retries_send_the_same_message_and_count_attempts() {
 
 #[tokio::test]
 async fn an_exhausted_publish_fails_like_a_failed_write_and_writes_nothing() {
-    let installed = install_sink(3, Some(AdmissionMode::Audit));
+    let installed = install_sink(3);
     installed.sink.fail_next.store(100, Ordering::SeqCst);
     let usage = crate::test_utils::CapturingUsageService::new();
     let result = record(&usage, base(InferenceType::Score), Some(Uuid::new_v4())).await;
@@ -479,7 +414,7 @@ async fn an_exhausted_publish_fails_like_a_failed_write_and_writes_nothing() {
 
 #[tokio::test]
 async fn routes_that_retry_cap_the_publish_attempts() {
-    let installed = install_sink(5, Some(AdmissionMode::Audit));
+    let installed = install_sink(5);
     installed.sink.fail_next.store(100, Ordering::SeqCst);
     let usage = crate::test_utils::CapturingUsageService::new();
     let result = record_with_attempts(
@@ -494,17 +429,8 @@ async fn routes_that_retry_cap_the_publish_attempts() {
 }
 
 #[tokio::test]
-async fn enforcing_organizations_are_never_minted_an_id() {
-    let _installed = install_sink(5, Some(AdmissionMode::Enforce));
-    assert!(mint_for(Uuid::new_v4()).is_none());
-    drop(_installed);
-    let _installed = install_sink(5, Some(AdmissionMode::Off));
-    assert!(mint_for(Uuid::new_v4()).is_some());
-}
-
-#[tokio::test]
 async fn the_drain_waits_for_a_publish_in_flight() {
-    let installed = install_sink(5, Some(AdmissionMode::Off));
+    let installed = install_sink(5);
     installed.sink.delay_ms.store(300, Ordering::SeqCst);
     let usage = Arc::new(crate::test_utils::CapturingUsageService::new());
     let task = {
@@ -529,7 +455,7 @@ async fn the_drain_waits_for_a_publish_in_flight() {
 
 #[tokio::test]
 async fn a_watch_sees_the_publish_result_of_its_record() {
-    let installed = install_sink(2, Some(AdmissionMode::Audit));
+    let installed = install_sink(2);
     let router = installed_router();
     let ok = Uuid::new_v4();
     let mut watch = router.watch(ok);
@@ -572,7 +498,7 @@ fn the_exposed_id_is_the_minted_one_when_there_is_one() {
 
 #[tokio::test]
 async fn a_second_attempt_sends_the_identical_message() {
-    let installed = install_sink(5, Some(AdmissionMode::Off));
+    let installed = install_sink(5);
     installed.sink.fail_next.store(1, Ordering::SeqCst);
     let usage = crate::test_utils::CapturingUsageService::new();
     let planned = plan(base(InferenceType::Score), Some(Uuid::new_v4()))
@@ -589,7 +515,7 @@ async fn a_second_attempt_sends_the_identical_message() {
 
 #[tokio::test]
 async fn a_minted_record_written_to_the_database_still_tells_its_watcher() {
-    let installed = install_sink(5, Some(AdmissionMode::Off));
+    let installed = install_sink(5);
     let router = installed_router();
     let minted = Uuid::new_v4();
     let mut watch = router.watch(minted);
@@ -639,17 +565,9 @@ async fn the_model_is_read_once_not_on_every_record() {
     let models = Arc::new(CountingModel(Default::default()));
     let sink = Arc::new(MemorySink::default());
     install_from_config(
-        UsageSinkConfig {
-            mode: SinkMode::Sqs,
-            orgs: OrgSelection::All,
-            max_attempts: 1,
-            queue_url: Some("queue-location".into()),
-            credentials_url: None,
-            region: None,
-        },
+        super::test_support::test_config(1),
         sink.clone(),
         models.clone(),
-        Some(Arc::new(Modes(Some(AdmissionMode::Off))) as Arc<dyn AdmissionModes>),
         Arc::new(CapturingMetricsService::new()),
     );
     let usage = crate::test_utils::CapturingUsageService::new();
@@ -667,10 +585,7 @@ async fn the_model_is_read_once_not_on_every_record() {
 #[test]
 fn the_queue_needs_its_own_credentials_endpoint_and_region() {
     let sqs = |extra: Vec<(&'static str, String)>| {
-        let mut pairs = vec![
-            ("USAGE_SINK", "sqs".to_string()),
-            ("USAGE_SQS_QUEUE_URL", "queue-location".to_string()),
-        ];
+        let mut pairs = vec![("USAGE_SQS_QUEUE_URL", "queue-location".to_string())];
         pairs.extend(extra);
         UsageSinkConfig::from_lookup(lookup(pairs))
     };
@@ -678,10 +593,10 @@ fn the_queue_needs_its_own_credentials_endpoint_and_region() {
     let error = sqs(vec![]).unwrap_err();
     assert_eq!(
         error,
-        "USAGE_SINK=sqs needs USAGE_SQS_CREDENTIALS_URL, USAGE_SQS_REGION"
+        "usage queue needs USAGE_SQS_CREDENTIALS_URL, USAGE_SQS_REGION"
     );
     let error = sqs(vec![("USAGE_SQS_REGION", "us-east-1".into())]).unwrap_err();
-    assert_eq!(error, "USAGE_SINK=sqs needs USAGE_SQS_CREDENTIALS_URL");
+    assert_eq!(error, "usage queue needs USAGE_SQS_CREDENTIALS_URL");
     // Only https, or http to a loopback address, without embedded credentials.
     for ok in [
         "http://127.0.0.1:9912",
@@ -713,12 +628,6 @@ fn the_queue_needs_its_own_credentials_endpoint_and_region() {
         assert!(error.contains("USAGE_SQS_CREDENTIALS_URL"), "{error}");
         assert!(!error.contains("secret-value"), "{error}");
     }
-    // The setting is checked even when the sink is not on the queue.
-    assert!(UsageSinkConfig::from_lookup(lookup(vec![(
-        "USAGE_SQS_CREDENTIALS_URL",
-        "http://credentials.example".into()
-    )]))
-    .is_err());
 }
 
 /// The queue client takes its credentials from the configured endpoint only, even when

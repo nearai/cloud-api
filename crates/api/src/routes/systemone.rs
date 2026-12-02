@@ -185,7 +185,9 @@ pub async fn systemone(
     let finalize = tokio::spawn(without_tracing_context(async move {
         let _slot = slot;
         let decision_id = &served.decision_id;
-        let inference_id = hash_inference_id_to_uuid(decision_id);
+        let minted_inference_id = services::usage_sink::mint();
+        let inference_id =
+            minted_inference_id.unwrap_or_else(|| hash_inference_id_to_uuid(decision_id));
         let usage = &served.response.response.usage;
         let usage_request = RecordUsageServiceRequest {
             budget_id: budget.id().await.ok().flatten(),
@@ -245,8 +247,7 @@ pub async fn systemone(
                 state.usage_service,
                 usage_request,
                 "System One",
-                // Typed decisions keep the database write.
-                None,
+                minted_inference_id,
             ),
         );
         if let Err(response) = billing_result {

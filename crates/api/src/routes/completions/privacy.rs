@@ -435,8 +435,7 @@ pub async fn privacy_classify(
             let token_sum_i64: i64 = services::auto_redact::parse_usage_entries(&response_bytes)
                 .iter()
                 .fold(0i64, |acc, e| acc.saturating_add(e.input_tokens));
-            let identity =
-                PrivacyIdentity::from_response_for(&response_bytes, api_key.organization.id.0);
+            let identity = PrivacyIdentity::from_response(&response_bytes);
             signatures::finalize(
                 app_state,
                 api_key,
@@ -754,7 +753,7 @@ pub async fn privacy_redact(
     let token_sum_i64: i64 = per_index_tokens
         .values()
         .fold(0i64, |acc, t| acc.saturating_add(*t));
-    let identity = PrivacyIdentity::from_response_for(&response_bytes, api_key.organization.id.0);
+    let identity = PrivacyIdentity::from_response(&response_bytes);
 
     let data: Vec<serde_json::Value> = redacted
         .into_iter()

@@ -9,15 +9,10 @@ pub(super) struct PrivacyIdentity {
 }
 
 impl PrivacyIdentity {
-    #[cfg(test)]
+    /// The identity of a response: its usage record gets a fresh inference id when a
+    /// usage queue is installed.
     pub fn from_response(bytes: &[u8]) -> Self {
-        Self::from_response_minted(bytes, None)
-    }
-
-    /// The identity of a response billed to `org`: its usage record is minted for the
-    /// queue sink when the organization uses it.
-    pub fn from_response_for(bytes: &[u8], org: Uuid) -> Self {
-        Self::from_response_minted(bytes, services::usage_sink::mint_for(org))
+        Self::from_response_minted(bytes, services::usage_sink::mint())
     }
 
     fn from_response_minted(bytes: &[u8], minted_inference_id: Option<Uuid>) -> Self {
@@ -160,18 +155,11 @@ mod tests {
         }
     }
 
-    struct Off;
-    impl services::usage_sink::AdmissionModes for Off {
-        fn mode(&self, _: Uuid) -> Option<services::usage::budget::policy::AdmissionMode> {
-            Some(services::usage::budget::policy::AdmissionMode::Off)
-        }
-    }
-
     #[test]
-    fn a_queue_sink_organization_exposes_and_records_one_minted_id() {
+    fn a_usage_queue_exposes_and_records_one_minted_id() {
         let body = br#"{"data":[],"id":"privacy-upstream-123"}"#;
-        // Default sink: the id derived from the upstream id, as before.
-        let db = PrivacyIdentity::from_response_for(body, Uuid::new_v4());
+        // No queue installed: the id derived from the upstream id.
+        let db = PrivacyIdentity::from_response(body);
         assert_eq!(db.minted_inference_id, None);
         assert_eq!(
             db.inference_id,
@@ -180,19 +168,16 @@ mod tests {
 
         services::usage_sink::install_from_config(
             services::usage_sink::UsageSinkConfig {
-                mode: services::usage_sink::SinkMode::Sqs,
-                orgs: services::usage_sink::OrgSelection::All,
                 max_attempts: 1,
-                queue_url: Some("queue-location".into()),
-                credentials_url: None,
-                region: None,
+                queue_url: "queue-location".into(),
+                credentials_url: "http://127.0.0.1:9912".into(),
+                region: "us-east-1".into(),
             },
             Arc::new(services::usage_sink::MemorySink::default()),
             Arc::new(NoModels),
-            Some(Arc::new(Off)),
             Arc::new(services::metrics::capturing::CapturingMetricsService::new()),
         );
-        let queued = PrivacyIdentity::from_response_for(body, Uuid::new_v4());
+        let queued = PrivacyIdentity::from_response(body);
         services::usage_sink::uninstall();
         // The header and the usage record both read this one id; the receipt key stays
         // the upstream id.

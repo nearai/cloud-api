@@ -6,14 +6,6 @@ use uuid::Uuid;
 
 use super::*;
 use crate::metrics::capturing::CapturingMetricsService;
-use crate::usage::budget::policy::AdmissionMode;
-
-pub(crate) struct Modes(pub Option<AdmissionMode>);
-impl AdmissionModes for Modes {
-    fn mode(&self, _: Uuid) -> Option<AdmissionMode> {
-        self.0
-    }
-}
 
 pub(crate) struct FixedModel;
 #[async_trait::async_trait]
@@ -52,25 +44,25 @@ impl Drop for Installed {
     }
 }
 
-pub(crate) fn install_sink(max_attempts: u32, mode: Option<AdmissionMode>) -> Installed {
+pub(crate) fn test_config(max_attempts: u32) -> UsageSinkConfig {
+    UsageSinkConfig {
+        max_attempts,
+        queue_url: "queue-location".into(),
+        credentials_url: "http://127.0.0.1:9912".into(),
+        region: "us-east-1".into(),
+    }
+}
+
+pub(crate) fn install_sink(max_attempts: u32) -> Installed {
     let guard = INSTALL_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let sink = Arc::new(MemorySink::default());
     let metrics = Arc::new(CapturingMetricsService::new());
     install_from_config(
-        UsageSinkConfig {
-            mode: SinkMode::Sqs,
-            orgs: OrgSelection::All,
-            max_attempts,
-            queue_url: Some("queue-location".into()),
-            credentials_url: None,
-            region: None,
-        },
+        test_config(max_attempts),
         sink.clone(),
         Arc::new(FixedModel),
-        Some(Arc::new(Modes(mode)) as Arc<dyn AdmissionModes>),
         metrics.clone(),
-    )
-    .unwrap();
+    );
     Installed {
         sink,
         metrics,

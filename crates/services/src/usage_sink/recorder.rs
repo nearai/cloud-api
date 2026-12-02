@@ -1,11 +1,11 @@
-//! Records one usage record: published when its id was minted for the queue sink, written
-//! through the usage service otherwise.
+//! Records one usage record: published to the usage queue under its minted id. Without an
+//! installed queue (tests) it is written through the usage service.
 
 use jiff::Timestamp;
 use uuid::Uuid;
 
 use super::{build_envelope, installed, METRIC_PUBLISHED, METRIC_PUBLISH_EXHAUSTED};
-use crate::usage::{InferenceType, RecordUsageServiceRequest, UsageError, UsageServiceTrait};
+use crate::usage::{RecordUsageServiceRequest, UsageError, UsageServiceTrait};
 
 /// How one record is written, fixed before its first attempt. A route that retries a
 /// record executes the same plan each time, so every attempt sends identical bytes.
@@ -38,13 +38,21 @@ pub async fn plan(
         });
     };
     request.inference_id = Some(inference_id);
-    // A record carrying a monetary reservation, a reporter discount or a stored response,
-    // or one without a message form, keeps the database write (under the same id).
-    let publishable = request.budget_id.is_none()
-        && request.discount.is_none()
-        && request.response_id.is_none()
-        && request.inference_type != InferenceType::Decisions;
-    let Some(router) = installed().filter(|_| publishable) else {
+    // A reporter discount or a stored response is never set on these paths; if one is,
+    // the record fails rather than being written somewhere else.
+    if request.discount.is_some() || request.response_id.is_some() {
+        return Err(UsageError::InternalError(
+            "Usage record carries unsupported state".to_string(),
+        ));
+    }
+    // A record holding a monetary reservation still settles through the usage service.
+    if request.budget_id.is_some() {
+        return Ok(Plan::Db {
+            request: Box::new(request),
+            minted,
+        });
+    }
+    let Some(router) = installed() else {
         return Ok(Plan::Db {
             request: Box::new(request),
             minted,

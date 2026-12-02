@@ -307,6 +307,30 @@ pub fn create_oauth_manager(config: &ApiConfig) -> OAuthManager {
 }
 
 /// Initialize domain services
+/// Connects the usage queue from the environment and installs it as the process's usage
+/// destination. The server refuses to start when the queue settings are missing or invalid.
+/// The errors name settings, never values.
+pub fn install_usage_queue(
+    database: &database::Database,
+    metrics: Arc<dyn services::metrics::MetricsServiceTrait>,
+) -> Result<(), String> {
+    let config = services::usage_sink::UsageSinkConfig::from_env()?;
+    let sink = services::usage_sink::SqsSink::connect(
+        &config.queue_url,
+        &config.credentials_url,
+        &config.region,
+    )?;
+    services::usage_sink::install_from_config(
+        config,
+        Arc::new(sink),
+        Arc::new(database::repositories::ModelRepository::new(
+            database.pool().clone(),
+        )) as Arc<dyn services::usage::ModelRepository>,
+        metrics,
+    );
+    Ok(())
+}
+
 pub async fn init_domain_services(
     database: Arc<Database>,
     config: &ApiConfig,
@@ -554,33 +578,6 @@ pub async fn init_domain_services_with_pool(
         )
         .with_admission_settings(admin_settings_service.clone()),
     ) as Arc<dyn services::usage::UsageServiceTrait + Send + Sync>;
-    // With the default `db` sink the usage service is used as built.
-    let usage_sink_config = services::usage_sink::UsageSinkConfig::from_env()
-        .unwrap_or_else(|error| panic!("usage sink configuration: {error}"));
-    let usage_sink: Arc<dyn services::usage_sink::UsageSink> = match (
-        &usage_sink_config.mode,
-        &usage_sink_config.queue_url,
-        &usage_sink_config.credentials_url,
-        &usage_sink_config.region,
-    ) {
-        (
-            services::usage_sink::SinkMode::Sqs,
-            Some(queue_url),
-            Some(credentials_url),
-            Some(region),
-        ) => Arc::new(
-            services::usage_sink::SqsSink::connect(queue_url, credentials_url, region)
-                .unwrap_or_else(|error| panic!("usage sink configuration: {error}")),
-        ),
-        _ => Arc::new(services::usage_sink::MemorySink::default()),
-    };
-    services::usage_sink::install_from_config(
-        usage_sink_config,
-        usage_sink,
-        models_repo.clone() as Arc<dyn services::usage::ModelRepository>,
-        Some(admin_settings_service.clone() as Arc<dyn services::usage_sink::AdmissionModes>),
-        metrics_service.clone(),
-    );
 
     // Create organization limit repository for completion service rate limiting
     let org_limit_repository = Arc::new(database::repositories::PgOrganizationRepository::new(

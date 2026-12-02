@@ -205,7 +205,7 @@ impl NativeResponsesService {
                 }
                 _ => NativeResponsesError::Provider("Native OpenAI Responses request failed"),
             })?;
-        let minted = crate::usage_sink::mint_for(context.organization_id);
+        let minted = crate::usage_sink::mint();
         let billing = Billing {
             budget_id: budget
                 .id()

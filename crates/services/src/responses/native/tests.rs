@@ -1140,8 +1140,7 @@ async fn interrupted_stream_bills_observed_usage_against_its_reservation() {
 
 #[tokio::test]
 async fn a_queue_sink_response_publishes_under_the_billing_id_it_returns() {
-    use crate::usage::budget::policy::AdmissionMode;
-    let installed = crate::usage_sink::test_support::install_sink(3, Some(AdmissionMode::Off));
+    let installed = crate::usage_sink::test_support::install_sink(3);
     let usage = ScriptedUsage::new(WriteOutcome::Succeed);
     let mut billing = billing(&usage, InferenceType::ChatCompletion);
     billing.budget_id = None;
@@ -1166,8 +1165,7 @@ async fn a_queue_sink_response_publishes_under_the_billing_id_it_returns() {
 
 #[tokio::test]
 async fn a_queue_sink_response_fails_when_the_publish_is_exhausted() {
-    use crate::usage::budget::policy::AdmissionMode;
-    let installed = crate::usage_sink::test_support::install_sink(2, Some(AdmissionMode::Off));
+    let installed = crate::usage_sink::test_support::install_sink(2);
     installed
         .sink
         .fail_next

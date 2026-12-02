@@ -3248,9 +3248,8 @@ mod tests {
     #[tokio::test]
     async fn a_minted_stream_record_is_published_under_its_minted_id() {
         use crate::test_utils::CapturingUsageService;
-        use crate::usage::budget::policy::AdmissionMode;
 
-        let installed = crate::usage_sink::test_support::install_sink(3, Some(AdmissionMode::Off));
+        let installed = crate::usage_sink::test_support::install_sink(3);
         let minted = Uuid::new_v4();
         let service = Arc::new(CapturingUsageService::new());
         let mut stream = terminal_test_stream(vec![Ok(usage_test_chunk(
@@ -3293,9 +3292,8 @@ mod tests {
     #[tokio::test]
     async fn a_stream_record_without_a_minted_id_keeps_the_database_write_and_its_id() {
         use crate::test_utils::CapturingUsageService;
-        use crate::usage::budget::policy::AdmissionMode;
 
-        let installed = crate::usage_sink::test_support::install_sink(3, Some(AdmissionMode::Off));
+        let installed = crate::usage_sink::test_support::install_sink(3);
         let service = Arc::new(CapturingUsageService::new());
         let mut stream = terminal_test_stream(vec![Ok(usage_test_chunk(
             Some("hello"),

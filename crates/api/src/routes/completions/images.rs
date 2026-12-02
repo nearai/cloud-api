@@ -210,7 +210,7 @@ pub async fn image_generations(
                 }
             };
 
-            let minted_inference_id = services::usage_sink::mint_for(organization_id);
+            let minted_inference_id = services::usage_sink::mint();
             let inference_id = minted_inference_id
                 .unwrap_or_else(|| hash_inference_id_to_uuid(&provider_request_id));
 
@@ -648,7 +648,7 @@ pub async fn image_edits(
                 }
             };
 
-            let minted_inference_id = services::usage_sink::mint_for(organization_id);
+            let minted_inference_id = services::usage_sink::mint();
             let inference_id = minted_inference_id
                 .unwrap_or_else(|| hash_inference_id_to_uuid(&provider_request_id));
 

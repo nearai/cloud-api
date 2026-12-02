@@ -237,8 +237,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_minted_round_is_identified_and_watched_without_a_provider_id() {
-        use crate::usage::budget::policy::AdmissionMode;
-        let installed = crate::usage_sink::test_support::install_sink(2, Some(AdmissionMode::Off));
+        let installed = crate::usage_sink::test_support::install_sink(2);
         let billing = ResponseBilling::default();
         let minted = Uuid::new_v4();
         billing.begin_round_minted(Some(minted));

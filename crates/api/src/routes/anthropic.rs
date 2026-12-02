@@ -769,7 +769,7 @@ async fn handle_request(
         provider_attribution: served.provider_attribution,
         cache_write_cost_per_token: seed.cache_write_cost_per_token,
         estimate_incomplete_streams: app_state.config.usage_estimate_incomplete_streams,
-        minted_inference_id: services::usage_sink::mint_for(api_key.organization.id.0),
+        minted_inference_id: services::usage_sink::mint(),
     });
 
     build_upstream_response(
@@ -2379,35 +2379,24 @@ redact-thinking-2026-02-12";
         }
     }
 
-    struct AuditOnly;
-    impl services::usage_sink::AdmissionModes for AuditOnly {
-        fn mode(&self, _: Uuid) -> Option<services::usage::budget::policy::AdmissionMode> {
-            Some(services::usage::budget::policy::AdmissionMode::Audit)
-        }
-    }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_queue_sink_stream_exposes_and_publishes_the_minted_id() {
         let sink = Arc::new(services::usage_sink::MemorySink::default());
         services::usage_sink::install_from_config(
             services::usage_sink::UsageSinkConfig {
-                mode: services::usage_sink::SinkMode::Sqs,
-                orgs: services::usage_sink::OrgSelection::All,
                 max_attempts: 2,
-                queue_url: Some("queue-location".into()),
-                credentials_url: None,
-                region: None,
+                queue_url: "queue-location".into(),
+                credentials_url: "http://127.0.0.1:9912".into(),
+                region: "us-east-1".into(),
             },
             sink.clone(),
             Arc::new(OneModel),
-            Some(Arc::new(AuditOnly)),
             Arc::new(services::metrics::capturing::CapturingMetricsService::new()),
         );
         let usage_service = Arc::new(RecordingUsageService::default());
         let mut context = billing_context(usage_service.clone());
         context.budget_id = None;
-        let minted = services::usage_sink::mint_for(context.organization_id)
-            .expect("the organization is on the queue sink");
+        let minted = services::usage_sink::mint().expect("a usage queue is installed");
         context.minted_inference_id = Some(minted);
         let mut stream = usage_stream_over(
             vec![

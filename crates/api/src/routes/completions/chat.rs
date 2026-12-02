@@ -102,7 +102,7 @@ pub(crate) fn convert_chat_request_to_service(
         body_hash,
         response_id: None, // Direct chat completions API calls don't have a response_id
         // Decided with the id: the queue sink for this record, or the database write.
-        inference_id: services::usage_sink::mint_for(organization_id),
+        inference_id: services::usage_sink::mint(),
         skip_provider_chat_signature: false,
         original_request,
         extra,

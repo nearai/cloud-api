@@ -1081,7 +1081,7 @@ impl ResponseServiceImpl {
 
         // The round's usage record goes to the queue sink or the database; decided here,
         // with its id, and carried to the write.
-        let minted_inference_id = crate::usage_sink::mint_for(process_context.organization_id);
+        let minted_inference_id = crate::usage_sink::mint();
 
         // `session_hint` stays None: /responses does not read or forward
         // `x-session-id` (unlike /chat/completions).

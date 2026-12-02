@@ -292,7 +292,7 @@ pub async fn audio_transcriptions(
                 }
             };
 
-            let minted_inference_id = services::usage_sink::mint_for(organization_id);
+            let minted_inference_id = services::usage_sink::mint();
             let inference_id = minted_inference_id.unwrap_or_else(uuid::Uuid::new_v4);
             let usage_request = services::usage::RecordUsageServiceRequest {
                 budget_id: budget.id().await.ok().flatten(),

@@ -110,6 +110,9 @@ impl ModelResolveCache {
         if let Some(policy) = crate::request_policy::current_request_policy() {
             return Ok(policy.allowed_models.clone());
         }
+        if crate::request_policy::policy_missing("model_filter") {
+            return Err(anyhow::anyhow!("no platform decision for this request"));
+        }
         let Some(source) = &self.filter_source else {
             return Ok(None);
         };

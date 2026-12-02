@@ -44,6 +44,35 @@ pub async fn with_request_policy<F: Future>(policy: Arc<RequestPolicy>, fut: F) 
     REQUEST_POLICY.scope(policy, fut).await
 }
 
+static REQUIRED: std::sync::OnceLock<Arc<dyn crate::metrics::MetricsServiceTrait>> =
+    std::sync::OnceLock::new();
+
+/// Metric for a request that needed the platform's decision and had none in scope.
+pub const METRIC_POLICY_MISSING: &str = "cloud_api.request_policy.missing";
+
+/// Called once at startup when the platform API decides every request: from then on a
+/// check that finds no policy in scope is an error, never a database read.
+pub fn require_policy(metrics: Arc<dyn crate::metrics::MetricsServiceTrait>) {
+    let _ = REQUIRED.set(metrics);
+}
+
+/// Whether a check at `site` found no policy where the platform decides every request. If
+/// so it is counted and logged (a site name only), and the caller must fail.
+pub fn policy_missing(site: &'static str) -> bool {
+    match REQUIRED.get() {
+        Some(metrics) if current_request_policy().is_none() => {
+            metrics.record_count(METRIC_POLICY_MISSING, 1, &[&format!("site:{site}")]);
+            tracing::error!(
+                site,
+                error_kind = "request_policy_missing",
+                "No platform decision in scope"
+            );
+            true
+        }
+        _ => false,
+    }
+}
+
 /// The policy in scope, if the request was decided by the platform API.
 pub fn current_request_policy() -> Option<Arc<RequestPolicy>> {
     REQUEST_POLICY.try_with(Arc::clone).ok()

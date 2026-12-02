@@ -460,41 +460,54 @@ pub async fn init_domain_services_with_pool(
     // attestation and completion services below share, so its invalidation
     // reaches all three. The filter source is attached before the cache is
     // handed out.
-    let models_service = Arc::new(
-        services::models::ModelsServiceImpl::new(
-            inference_provider_pool.clone(),
-            catalog_models.clone(),
-        )
-        .with_organization_model_filter(Arc::new(
+    //
+    // With the platform API deciding every request, the organization's model filter,
+    // concurrency limit and long-context policy come from its answer alone: the database
+    // sources below are wired only when no platform API is configured (tests), and a
+    // request with no platform decision in scope fails and is counted.
+    let platform_decides = admission.is_some();
+    if platform_decides {
+        services::request_policy::require_policy(metrics_service.clone());
+    }
+    let mut models_service = services::models::ModelsServiceImpl::new(
+        inference_provider_pool.clone(),
+        catalog_models.clone(),
+    );
+    if !platform_decides {
+        models_service = models_service.with_organization_model_filter(Arc::new(
             services::organization_model_filter::OrganizationSettingsModelFilter(Arc::new(
                 database::repositories::PgOrganizationRepository::new(database.pool().clone()),
             )),
-        )),
-    );
+        ));
+    }
+    let models_service = Arc::new(models_service);
 
     // Per-organization access to long-context tiers, shared by the
     // completion and attestation services below.
-    let long_context_access = Arc::new(services::long_context_access::LongContextAccess::new(
-        Arc::new(database::repositories::PgLongContextAccessRepository::new(
-            database.pool().clone(),
-        )),
-    ));
+    let long_context_access = (!platform_decides).then(|| {
+        Arc::new(services::long_context_access::LongContextAccess::new(
+            Arc::new(database::repositories::PgLongContextAccessRepository::new(
+                database.pool().clone(),
+            )),
+        ))
+    });
 
     // Create attestation service
-    let attestation_service = Arc::new(
-        services::attestation::AttestationService::init(
-            signature_repo,
-            inference_provider_pool.clone(),
-            catalog_models.clone(),
-            models_service.model_resolve_cache(),
-            metrics_service.clone(),
-            usage_repository_for_attestation,
-            config.ita.clone(),
-        )
-        .await
-        .unwrap()
-        .with_long_context_access(long_context_access.clone()),
-    );
+    let attestation_service = services::attestation::AttestationService::init(
+        signature_repo,
+        inference_provider_pool.clone(),
+        catalog_models.clone(),
+        models_service.model_resolve_cache(),
+        metrics_service.clone(),
+        usage_repository_for_attestation,
+        config.ita.clone(),
+    )
+    .await
+    .unwrap();
+    let attestation_service = Arc::new(match &long_context_access {
+        Some(access) => attestation_service.with_long_context_access(access.clone()),
+        None => attestation_service,
+    });
 
     // Prepare repositories for usage service (will be created after workspace service)
     let usage_repository = Arc::new(
@@ -569,10 +582,16 @@ pub async fn init_domain_services_with_pool(
     )) as Arc<dyn services::usage::UsageServiceTrait + Send + Sync>;
 
     // Create organization limit repository for completion service rate limiting
-    let org_limit_repository = Arc::new(database::repositories::PgOrganizationRepository::new(
-        database.pool().clone(),
-    ))
-        as Arc<dyn services::completions::ports::OrganizationConcurrentLimitRepository>;
+    // With the platform API deciding, the limit comes from its answer: no database source.
+    let org_limit_repository: Arc<
+        dyn services::completions::ports::OrganizationConcurrentLimitRepository,
+    > = if platform_decides {
+        Arc::new(services::completions::ports::NoLimitSource)
+    } else {
+        Arc::new(database::repositories::PgOrganizationRepository::new(
+            database.pool().clone(),
+        ))
+    };
 
     // Create completion service with usage tracking (needs usage_service)
     let mut completion_service = services::CompletionServiceImpl::new(
@@ -584,9 +603,11 @@ pub async fn init_domain_services_with_pool(
         org_limit_repository,
     )
     .with_model_resolve_cache(models_service.model_resolve_cache())
-    .with_long_context_access(long_context_access)
     .with_usage_estimate_incomplete_streams(config.usage_estimate_incomplete_streams);
     // Affinity keys only matter to a pool that places requests.
+    if let Some(access) = long_context_access {
+        completion_service = completion_service.with_long_context_access(access);
+    }
     if let Some(affinity_secret) = inference_provider_pool.affinity_secret() {
         completion_service = completion_service.with_affinity_secret(affinity_secret);
     }

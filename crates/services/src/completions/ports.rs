@@ -193,6 +193,17 @@ pub trait OrganizationConcurrentLimitRepository: Send + Sync {
     async fn get_concurrent_limit(&self, org_id: Uuid) -> Result<Option<u32>, anyhow::Error>;
 }
 
+/// The organization concurrency limit has no database source when the platform API decides
+/// every request; a request with no decision in scope fails before this is asked.
+pub struct NoLimitSource;
+
+#[async_trait]
+impl OrganizationConcurrentLimitRepository for NoLimitSource {
+    async fn get_concurrent_limit(&self, _org_id: Uuid) -> Result<Option<u32>, anyhow::Error> {
+        anyhow::bail!("the concurrency limit comes from the platform decision")
+    }
+}
+
 #[cfg_attr(test, mockall::automock)]
 #[async_trait]
 pub trait CompletionServiceTrait: Send + Sync {
@@ -211,6 +222,16 @@ pub trait CompletionServiceTrait: Send + Sync {
     /// for a model without such a tier now; the pool enforces it only where a
     /// tier boundary exists.
     async fn long_context_allowed(&self, organization_id: Uuid, model_name: &str) -> bool;
+
+    /// [`Self::long_context_allowed`], with an internal error when the platform decides
+    /// every request and none is in scope.
+    async fn try_long_context_allowed(
+        &self,
+        organization_id: Uuid,
+        model_name: &str,
+    ) -> Result<bool, CompletionError> {
+        Ok(self.long_context_allowed(organization_id, model_name).await)
+    }
 
     /// Fail with [`CompletionError::ContextLengthExceeded`] when `request`
     /// needs more context than its organization may use on the model, for a

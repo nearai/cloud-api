@@ -174,6 +174,10 @@ fn grant(extra: &str) -> String {
 
 #[tokio::test]
 async fn api_key_requests_are_authenticated_by_the_platform_alone() {
+    // As the server runs: a check with no platform decision in scope fails, so a spawn
+    // that lost it would show here.
+    let missing = Arc::new(services::metrics::capturing::CapturingMetricsService::new());
+    services::request_policy::require_policy(missing.clone());
     let cp = MockServer::start().await;
     let ok = "sk-0000000000000000000000000000aaaa";
     let restricted = "sk-0000000000000000000000000000bbbb";
@@ -257,6 +261,11 @@ async fn api_key_requests_are_authenticated_by_the_platform_alone() {
     assert_eq!(body["error"]["type"], "service_unavailable");
     // A key that is not even well formed never reaches the platform.
     assert_eq!(chat("not-a-key").await.status_code(), 401);
+    // No request lost the platform's decision on the way.
+    assert!(missing
+        .get_metrics()
+        .into_iter()
+        .all(|m| m.name != services::request_policy::METRIC_POLICY_MISSING));
 }
 
 /// Routes that are not metered ask the platform for the key's identity only: an
@@ -345,4 +354,34 @@ async fn routes_that_are_not_metered_ask_for_the_identity_scope_only() {
         .json(&serde_json::json!({"model": model, "messages": [{"role": "user", "content": "Hi"}]}))
         .await;
     assert_eq!(response.status_code(), 402);
+}
+
+/// Where the platform decides every request, a request that reaches the model filter, the
+/// concurrency limit or the long-context check with no decision in scope fails and is
+/// counted, and the database is not read instead.
+#[tokio::test]
+async fn a_request_with_no_platform_decision_fails_and_is_counted() {
+    let metrics = Arc::new(services::metrics::capturing::CapturingMetricsService::new());
+    services::request_policy::require_policy(metrics.clone());
+    let (server, _pool, _mock, _database) = setup_test_server_with_pool().await;
+    let model = setup_qwen_model(&server).await;
+    let org = setup_org_with_credits(&server, 10_000_000_000i64).await;
+    let key = get_api_key_for_org(&server, org.id).await;
+    // The key is authenticated locally here, so no policy travels with the request.
+    let response = server
+        .post("/v1/chat/completions")
+        .add_header("Authorization", format!("Bearer {key}"))
+        .add_header("User-Agent", MOCK_USER_AGENT)
+        .json(&serde_json::json!({
+            "model": model,
+            "messages": [{"role": "user", "content": "Hello"}]
+        }))
+        .await;
+    assert_eq!(response.status_code(), 500, "{}", response.text());
+    let counted = metrics
+        .get_metrics()
+        .into_iter()
+        .filter(|m| m.name == services::request_policy::METRIC_POLICY_MISSING)
+        .count();
+    assert!(counted >= 1);
 }

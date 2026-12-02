@@ -107,10 +107,23 @@ pub async fn systemone(
         None
     };
     request.model = model.model_name.clone();
-    let long_context_allowed = state
+    let long_context_allowed = match state
         .completion_service
-        .long_context_allowed(api_key.organization.id.0, &model.model_name)
-        .await;
+        .try_long_context_allowed(api_key.organization.id.0, &model.model_name)
+        .await
+    {
+        Ok(allowed) => allowed,
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse::new(
+                    "Internal error".to_string(),
+                    "internal_server_error".to_string(),
+                )),
+            )
+                .into_response();
+        }
+    };
     if let Some(limit) = state
         .inference_provider_pool
         .systemone_long_context_limit_exceeded(&request, long_context_allowed)

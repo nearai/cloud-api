@@ -1053,14 +1053,32 @@ impl CompletionServiceImpl {
     /// right now: a tier that appears during the request is still covered,
     /// and the pool enforces the answer only where a tier boundary exists.
     async fn resolve_long_context_allowed(&self, organization_id: Uuid, model_name: &str) -> bool {
+        // Without a platform decision where one is required the long tier stays closed.
+        self.try_resolve_long_context_allowed(organization_id, model_name)
+            .await
+            .unwrap_or(false)
+    }
+
+    /// [`Self::resolve_long_context_allowed`], with an internal error when the platform
+    /// decides every request and none is in scope.
+    async fn try_resolve_long_context_allowed(
+        &self,
+        organization_id: Uuid,
+        model_name: &str,
+    ) -> Result<bool, ports::CompletionError> {
         // The platform's answer for this request, when it carries the policy.
         if let Some(policy) = crate::request_policy::current_request_policy() {
-            return policy.long_context.allows(model_name);
+            return Ok(policy.long_context.allows(model_name));
         }
-        match &self.long_context_access {
+        if crate::request_policy::policy_missing("long_context") {
+            return Err(ports::CompletionError::InternalError(
+                "No platform decision for this request".to_string(),
+            ));
+        }
+        Ok(match &self.long_context_access {
             Some(access) => access.is_allowed(organization_id, model_name).await,
             None => true,
-        }
+        })
     }
 
     /// The routing flag for a chat request, or the typed error when the
@@ -1072,8 +1090,8 @@ impl CompletionServiceImpl {
         chat_params: &inference_providers::ChatCompletionParams,
     ) -> Result<bool, ports::CompletionError> {
         let allowed = self
-            .resolve_long_context_allowed(organization_id, &chat_params.model)
-            .await;
+            .try_resolve_long_context_allowed(organization_id, &chat_params.model)
+            .await?;
         match self
             .inference_provider_pool
             .long_context_limit_exceeded(chat_params, allowed)
@@ -1111,8 +1129,8 @@ impl CompletionServiceImpl {
             )
             .await?;
         if self
-            .resolve_long_context_allowed(request.organization_id, &model.model_name)
-            .await
+            .try_resolve_long_context_allowed(request.organization_id, &model.model_name)
+            .await?
         {
             return Ok(());
         }
@@ -1366,18 +1384,27 @@ impl CompletionServiceImpl {
     }
 
     /// Get the concurrent request limit for an organization (cached)
-    async fn get_org_concurrent_limit(&self, organization_id: Uuid) -> u32 {
+    async fn get_org_concurrent_limit(
+        &self,
+        organization_id: Uuid,
+    ) -> Result<u32, ports::CompletionError> {
         let default_limit = self.concurrent_limit;
         // The platform's answer for this request: no limit, or 0, is the default.
         if let Some(policy) = crate::request_policy::current_request_policy() {
-            return match policy.concurrent_limit {
+            return Ok(match policy.concurrent_limit {
                 Some(limit) if limit > 0 => limit,
                 _ => default_limit,
-            };
+            });
+        }
+        if crate::request_policy::policy_missing("concurrent_limit") {
+            return Err(ports::CompletionError::InternalError(
+                "No platform decision for this request".to_string(),
+            ));
         }
         let repo = self.organization_limit_repository.clone();
 
-        self.org_concurrent_limits
+        Ok(self
+            .org_concurrent_limits
             .get_with(organization_id, async move {
                 match repo.get_concurrent_limit(organization_id).await {
                     Ok(Some(limit)) if limit > 0 => limit,
@@ -1392,7 +1419,7 @@ impl CompletionServiceImpl {
                     }
                 }
             })
-            .await
+            .await)
     }
 
     /// Create low-cardinality metric tags for a request
@@ -1947,7 +1974,7 @@ impl CompletionServiceImpl {
         model_name: &str,
     ) -> Result<Arc<AtomicU32>, ports::CompletionError> {
         // Get the dynamic limit for this organization (cached with 5-min TTL)
-        let limit = self.get_org_concurrent_limit(organization_id).await;
+        let limit = self.get_org_concurrent_limit(organization_id).await?;
 
         let counter = self
             .concurrent_counts
@@ -2090,6 +2117,15 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
 
     async fn long_context_allowed(&self, organization_id: Uuid, model_name: &str) -> bool {
         self.resolve_long_context_allowed(organization_id, model_name)
+            .await
+    }
+
+    async fn try_long_context_allowed(
+        &self,
+        organization_id: Uuid,
+        model_name: &str,
+    ) -> Result<bool, ports::CompletionError> {
+        self.try_resolve_long_context_allowed(organization_id, model_name)
             .await
     }
 

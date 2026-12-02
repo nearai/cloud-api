@@ -351,9 +351,11 @@ async fn unsupported_record_state_fails_instead_of_writing_anywhere() {
     let minted = Uuid::new_v4();
     let mut stored = base(InferenceType::ChatCompletion);
     stored.response_id = Some(Uuid::new_v4().into());
+    let mut held = base(InferenceType::ChatCompletion);
+    held.budget_id = Some(Uuid::new_v4());
     let mut discounted = base(InferenceType::ChatCompletion);
     discounted.discount = crate::usage::UsageDiscount::from_fraction(0.2).unwrap();
-    for request in [stored, discounted] {
+    for request in [stored, held, discounted] {
         let usage = crate::test_utils::CapturingUsageService::new();
         let result = record(&usage, request, Some(minted)).await;
         assert!(matches!(
@@ -511,22 +513,6 @@ async fn a_second_attempt_sends_the_identical_message() {
     let offered = installed.sink.offered.lock().unwrap().clone();
     assert_eq!(offered.len(), 2);
     assert_eq!(offered[0], offered[1], "same bytes, emitted_at included");
-}
-
-#[tokio::test]
-async fn a_minted_record_written_to_the_database_still_tells_its_watcher() {
-    let installed = install_sink(5);
-    let router = installed_router();
-    let minted = Uuid::new_v4();
-    let mut watch = router.watch(minted);
-    let usage = crate::test_utils::CapturingUsageService::new();
-    // The policy turned to enforce between mint and write: the record holds a reservation.
-    let mut request = base(InferenceType::ChatCompletionStream);
-    request.budget_id = Some(Uuid::new_v4());
-    record(&usage, request, Some(minted)).await.unwrap();
-    assert_eq!(usage.get_requests().len(), 1);
-    assert!(installed.sink.offered.lock().unwrap().is_empty());
-    assert_eq!(watch.wait(std::time::Duration::from_secs(1)).await, Ok(()));
 }
 
 struct CountingModel(std::sync::atomic::AtomicUsize);

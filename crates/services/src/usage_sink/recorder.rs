@@ -10,12 +10,8 @@ use crate::usage::{RecordUsageServiceRequest, UsageError, UsageServiceTrait};
 /// How one record is written, fixed before its first attempt. A route that retries a
 /// record executes the same plan each time, so every attempt sends identical bytes.
 pub enum Plan {
-    /// The database write. `minted` is the record's minted id, whose publish watchers
-    /// are told the outcome of the write.
-    Db {
-        request: Box<RecordUsageServiceRequest>,
-        minted: Option<Uuid>,
-    },
+    /// The usage service write, for a process with no queue installed (tests).
+    Db(Box<RecordUsageServiceRequest>),
     /// One message, built once.
     Publish {
         body: String,
@@ -24,39 +20,26 @@ pub enum Plan {
     },
 }
 
-/// Decides how `request` is written. `minted` is the id [`super::mint_for`] returned for
-/// it: `Some` means the record is published under that id, `None` means the existing
-/// database write.
+/// Decides how `request` is written. `minted` is the id [`super::mint`] returned for it:
+/// `Some` means the record is published under that id, `None` (no queue installed) means
+/// the usage service write.
 pub async fn plan(
     mut request: RecordUsageServiceRequest,
     minted: Option<Uuid>,
 ) -> Result<Plan, UsageError> {
     let Some(inference_id) = minted else {
-        return Ok(Plan::Db {
-            request: Box::new(request),
-            minted: None,
-        });
+        return Ok(Plan::Db(Box::new(request)));
     };
     request.inference_id = Some(inference_id);
-    // A reporter discount or a stored response is never set on these paths; if one is,
-    // the record fails rather than being written somewhere else.
-    if request.discount.is_some() || request.response_id.is_some() {
+    // A hold, a reporter discount or a stored response is never set on these paths; if one
+    // is, the record fails rather than being written somewhere else.
+    if request.budget_id.is_some() || request.discount.is_some() || request.response_id.is_some() {
         return Err(UsageError::InternalError(
             "Usage record carries unsupported state".to_string(),
         ));
     }
-    // A record holding a monetary reservation still settles through the usage service.
-    if request.budget_id.is_some() {
-        return Ok(Plan::Db {
-            request: Box::new(request),
-            minted,
-        });
-    }
     let Some(router) = installed() else {
-        return Ok(Plan::Db {
-            request: Box::new(request),
-            minted,
-        });
+        return Ok(Plan::Db(Box::new(request)));
     };
     let model_name = router.model_name(request.model_id).await?;
     let body = build_envelope(&request, &model_name, inference_id, Timestamp::now())
@@ -76,15 +59,7 @@ pub async fn execute(
     attempts_cap: Option<u32>,
 ) -> Result<(), UsageError> {
     match plan {
-        Plan::Db { request, minted } => {
-            let result = usage.record_usage((**request).clone()).await.map(|_| ());
-            if let (Some(id), Some(router)) = (minted, installed()) {
-                // A record minted for the queue but written to the database (its policy
-                // changed in between): whoever waits on its id learns the real outcome.
-                router.outcomes.report(*id, result.is_ok());
-            }
-            result
-        }
+        Plan::Db(request) => usage.record_usage((**request).clone()).await.map(|_| ()),
         Plan::Publish {
             body,
             inference_id,

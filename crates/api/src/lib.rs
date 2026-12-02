@@ -567,16 +567,17 @@ pub async fn init_domain_services_with_pool(
     };
 
     // Now create usage service with workspace_service
-    let usage_service = Arc::new(
-        services::usage::UsageServiceImpl::new(
-            usage_repository,
-            models_repo.clone() as Arc<dyn services::usage::ModelRepository>,
-            limits_repository_for_usage as Arc<dyn services::usage::OrganizationLimitsRepository>,
-            workspace_service.clone(),
-            metrics_service.clone(),
-        )
-        .with_admission_settings(admin_settings_service.clone()),
-    ) as Arc<dyn services::usage::UsageServiceTrait + Send + Sync>;
+    let usage_service = Arc::new(services::usage::UsageServiceImpl::new(
+        usage_repository,
+        models_repo.clone() as Arc<dyn services::usage::ModelRepository>,
+        limits_repository_for_usage as Arc<dyn services::usage::OrganizationLimitsRepository>,
+        workspace_service.clone(),
+        metrics_service.clone(),
+    )) as Arc<dyn services::usage::UsageServiceTrait + Send + Sync>;
+    // Inference requests place no monetary hold.
+    let usage_service = Arc::new(services::usage_holds_off::NoHoldUsageService::new(
+        usage_service,
+    )) as Arc<dyn services::usage::UsageServiceTrait + Send + Sync>;
 
     // Create organization limit repository for completion service rate limiting
     let org_limit_repository = Arc::new(database::repositories::PgOrganizationRepository::new(

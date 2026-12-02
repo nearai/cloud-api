@@ -184,6 +184,8 @@ mod tests {
                 orgs: services::usage_sink::OrgSelection::All,
                 max_attempts: 1,
                 queue_url: Some("queue-location".into()),
+                credentials_url: None,
+                region: None,
             },
             Arc::new(services::usage_sink::MemorySink::default()),
             Arc::new(NoModels),

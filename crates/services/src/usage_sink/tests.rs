@@ -33,15 +33,23 @@ fn sqs_settings_parse_and_bad_values_name_the_setting_only() {
         ("USAGE_SINK_SQS_ORGS", format!("{org}, {}", Uuid::new_v4())),
         ("USAGE_SQS_MAX_ATTEMPTS", "3".into()),
         ("USAGE_SQS_QUEUE_URL", "queue-location".into()),
+        ("USAGE_SQS_CREDENTIALS_URL", "http://127.0.0.1:9912".into()),
+        ("USAGE_SQS_REGION", "us-east-1".into()),
     ]))
     .unwrap();
     assert_eq!(config.mode, SinkMode::Sqs);
+    assert_eq!(config.region.as_deref(), Some("us-east-1"));
     assert_eq!(config.max_attempts, 3);
     assert!(config.orgs.contains(org));
     let all = UsageSinkConfig::from_lookup(lookup(vec![
         ("USAGE_SINK", "sqs".into()),
         ("USAGE_SINK_SQS_ORGS", "*".into()),
         ("USAGE_SQS_QUEUE_URL", "queue-location".into()),
+        (
+            "USAGE_SQS_CREDENTIALS_URL",
+            "https://credentials.example".into(),
+        ),
+        ("USAGE_SQS_REGION", "us-east-1".into()),
     ]))
     .unwrap();
     assert!(all.orgs.contains(Uuid::new_v4()));
@@ -98,6 +106,8 @@ fn router(
             orgs,
             max_attempts: 5,
             queue_url: None,
+            credentials_url: None,
+            region: None,
         },
         Arc::new(MemorySink::default()),
         modes.map(|m| Arc::new(Modes(m)) as Arc<dyn AdmissionModes>),
@@ -634,6 +644,8 @@ async fn the_model_is_read_once_not_on_every_record() {
             orgs: OrgSelection::All,
             max_attempts: 1,
             queue_url: Some("queue-location".into()),
+            credentials_url: None,
+            region: None,
         },
         sink.clone(),
         models.clone(),
@@ -650,4 +662,138 @@ async fn the_model_is_read_once_not_on_every_record() {
     uninstall();
     assert_eq!(sink.sent().len(), 3);
     assert_eq!(models.0.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn the_queue_needs_its_own_credentials_endpoint_and_region() {
+    let sqs = |extra: Vec<(&'static str, String)>| {
+        let mut pairs = vec![
+            ("USAGE_SINK", "sqs".to_string()),
+            ("USAGE_SQS_QUEUE_URL", "queue-location".to_string()),
+        ];
+        pairs.extend(extra);
+        UsageSinkConfig::from_lookup(lookup(pairs))
+    };
+    // Every missing setting is named, and nothing else.
+    let error = sqs(vec![]).unwrap_err();
+    assert_eq!(
+        error,
+        "USAGE_SINK=sqs needs USAGE_SQS_CREDENTIALS_URL, USAGE_SQS_REGION"
+    );
+    let error = sqs(vec![("USAGE_SQS_REGION", "us-east-1".into())]).unwrap_err();
+    assert_eq!(error, "USAGE_SINK=sqs needs USAGE_SQS_CREDENTIALS_URL");
+    // Only https, or http to a loopback address, without embedded credentials.
+    for ok in [
+        "http://127.0.0.1:9912",
+        "http://localhost:9912",
+        "http://[::1]:9912",
+        "https://credentials.example",
+    ] {
+        assert!(
+            sqs(vec![
+                ("USAGE_SQS_CREDENTIALS_URL", ok.into()),
+                ("USAGE_SQS_REGION", "us-east-1".into())
+            ])
+            .is_ok(),
+            "{ok}"
+        );
+    }
+    for bad in [
+        "http://credentials.example",
+        "http://10.0.0.5:9912",
+        "ftp://127.0.0.1",
+        "https://user:secret-value@credentials.example",
+        "not a url",
+    ] {
+        let error = sqs(vec![
+            ("USAGE_SQS_CREDENTIALS_URL", bad.into()),
+            ("USAGE_SQS_REGION", "us-east-1".into()),
+        ])
+        .unwrap_err();
+        assert!(error.contains("USAGE_SQS_CREDENTIALS_URL"), "{error}");
+        assert!(!error.contains("secret-value"), "{error}");
+    }
+    // The setting is checked even when the sink is not on the queue.
+    assert!(UsageSinkConfig::from_lookup(lookup(vec![(
+        "USAGE_SQS_CREDENTIALS_URL",
+        "http://credentials.example".into()
+    )]))
+    .is_err());
+}
+
+/// The queue client takes its credentials from the configured endpoint only, even when
+/// the process has static AWS keys in its environment.
+#[tokio::test]
+async fn the_queue_client_uses_the_credentials_endpoint_not_the_environment_keys() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("PUT"))
+        .and(path("/latest/api/token"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string("token")
+                .insert_header("x-aws-ec2-metadata-token-ttl-seconds", "21600"),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/latest/meta-data/iam/security-credentials/"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("queue-role"))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/latest/meta-data/iam/security-credentials/queue-role"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"Code":"Success","AccessKeyId":"AKIAENDPOINTKEY","SecretAccessKey":"endpoint-secret","Token":"endpoint-token","Expiration":"2099-01-01T00:00:00Z"}"#,
+        ))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+        .mount(&server)
+        .await;
+
+    // SAFETY: tests run one per process under nextest, and this test only reads the
+    // variable through the SDK it builds below.
+    unsafe {
+        std::env::set_var("AWS_ACCESS_KEY_ID", "AKIAENVIRONMENTKEY");
+        std::env::set_var("AWS_SECRET_ACCESS_KEY", "environment-secret");
+        std::env::set_var("AWS_REGION", "eu-west-1");
+    }
+    // Send one call through the real client, pointed at the same mock for the queue.
+    let config = SqsSink::client_config(&server.uri(), "us-east-1").unwrap();
+    assert_eq!(config.region().map(|r| r.as_ref()), Some("us-east-1"));
+    let client =
+        aws_sdk_sqs::Client::from_conf(config.to_builder().endpoint_url(server.uri()).build());
+    let _ = client
+        .send_message()
+        .queue_url(format!("{}/000000000000/usage", server.uri()))
+        .message_body("{}")
+        .send()
+        .await;
+    let signed: Vec<String> = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|request| request.method.as_str() == "POST")
+        .filter_map(|request| {
+            request
+                .headers
+                .get("authorization")
+                .map(|value| value.to_str().unwrap_or_default().to_string())
+        })
+        .collect();
+    assert!(!signed.is_empty(), "the queue call was signed");
+    for authorization in signed {
+        assert!(
+            authorization.contains("Credential=AKIAENDPOINTKEY/"),
+            "{authorization}"
+        );
+        assert!(authorization.contains("/us-east-1/sqs/"), "{authorization}");
+        assert!(!authorization.contains("AKIAENVIRONMENTKEY"));
+    }
 }

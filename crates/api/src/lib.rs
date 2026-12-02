@@ -534,13 +534,23 @@ pub async fn init_domain_services_with_pool(
     // With the default `db` sink the usage service is used as built.
     let usage_sink_config = services::usage_sink::UsageSinkConfig::from_env()
         .unwrap_or_else(|error| panic!("usage sink configuration: {error}"));
-    let usage_sink: Arc<dyn services::usage_sink::UsageSink> =
-        match (&usage_sink_config.mode, &usage_sink_config.queue_url) {
-            (services::usage_sink::SinkMode::Sqs, Some(queue_url)) => {
-                Arc::new(services::usage_sink::SqsSink::connect(queue_url).await)
-            }
-            _ => Arc::new(services::usage_sink::MemorySink::default()),
-        };
+    let usage_sink: Arc<dyn services::usage_sink::UsageSink> = match (
+        &usage_sink_config.mode,
+        &usage_sink_config.queue_url,
+        &usage_sink_config.credentials_url,
+        &usage_sink_config.region,
+    ) {
+        (
+            services::usage_sink::SinkMode::Sqs,
+            Some(queue_url),
+            Some(credentials_url),
+            Some(region),
+        ) => Arc::new(
+            services::usage_sink::SqsSink::connect(queue_url, credentials_url, region)
+                .unwrap_or_else(|error| panic!("usage sink configuration: {error}")),
+        ),
+        _ => Arc::new(services::usage_sink::MemorySink::default()),
+    };
     services::usage_sink::install_from_config(
         usage_sink_config,
         usage_sink,

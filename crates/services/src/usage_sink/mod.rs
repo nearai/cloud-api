@@ -78,6 +78,9 @@ pub struct UsageSinkConfig {
     pub orgs: OrgSelection,
     pub max_attempts: u32,
     pub queue_url: Option<String>,
+    /// Base URL of the IMDS-compatible endpoint the queue client takes its credentials from.
+    pub credentials_url: Option<String>,
+    pub region: Option<String>,
 }
 
 impl Default for UsageSinkConfig {
@@ -87,6 +90,8 @@ impl Default for UsageSinkConfig {
             orgs: OrgSelection::None,
             max_attempts: 5,
             queue_url: None,
+            credentials_url: None,
+            region: None,
         }
     }
 }
@@ -131,10 +136,50 @@ impl UsageSinkConfig {
                 .ok_or("USAGE_SQS_MAX_ATTEMPTS must be a whole number from 1 to 20")?;
         }
         config.queue_url = get("USAGE_SQS_QUEUE_URL").map(|url| url.trim().to_string());
-        if config.mode == SinkMode::Sqs && config.queue_url.is_none() {
-            return Err("USAGE_SINK=sqs needs USAGE_SQS_QUEUE_URL".to_string());
+        config.credentials_url = get("USAGE_SQS_CREDENTIALS_URL").map(|url| url.trim().to_string());
+        config.region = get("USAGE_SQS_REGION").map(|region| region.trim().to_string());
+        if let Some(url) = &config.credentials_url {
+            check_credentials_url(url)?;
+        }
+        if config.mode == SinkMode::Sqs {
+            let missing: Vec<&str> = [
+                ("USAGE_SQS_QUEUE_URL", config.queue_url.is_none()),
+                (
+                    "USAGE_SQS_CREDENTIALS_URL",
+                    config.credentials_url.is_none(),
+                ),
+                ("USAGE_SQS_REGION", config.region.is_none()),
+            ]
+            .into_iter()
+            .filter_map(|(name, missing)| missing.then_some(name))
+            .collect();
+            if !missing.is_empty() {
+                return Err(format!("USAGE_SINK=sqs needs {}", missing.join(", ")));
+            }
         }
         Ok(config)
+    }
+}
+
+/// The credentials endpoint must be protected in transit: `https`, or `http` to a
+/// loopback address.
+fn check_credentials_url(value: &str) -> Result<(), String> {
+    const MESSAGE: &str =
+        "USAGE_SQS_CREDENTIALS_URL must be an https URL or an http URL to a loopback address";
+    let url = url::Url::parse(value).map_err(|_| MESSAGE.to_string())?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(MESSAGE.to_string());
+    }
+    let loopback = match url.host() {
+        Some(url::Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    };
+    match url.scheme() {
+        "https" if url.host().is_some() => Ok(()),
+        "http" if loopback => Ok(()),
+        _ => Err(MESSAGE.to_string()),
     }
 }
 

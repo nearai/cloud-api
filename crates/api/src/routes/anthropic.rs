@@ -2395,6 +2395,8 @@ redact-thinking-2026-02-12";
                 orgs: services::usage_sink::OrgSelection::All,
                 max_attempts: 2,
                 queue_url: Some("queue-location".into()),
+                credentials_url: None,
+                region: None,
             },
             sink.clone(),
             Arc::new(OneModel),

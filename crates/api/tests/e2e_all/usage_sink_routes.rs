@@ -28,6 +28,8 @@ fn install(database: &Arc<database::Database>, org_id: &str) -> Arc<MemorySink> 
             orgs: OrgSelection::Some([org].into_iter().collect()),
             max_attempts: 3,
             queue_url: Some("queue-location".into()),
+            credentials_url: None,
+            region: None,
         },
         sink.clone(),
         Arc::new(database::repositories::ModelRepository::new(

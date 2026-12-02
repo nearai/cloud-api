@@ -62,6 +62,8 @@ pub(crate) fn install_sink(max_attempts: u32, mode: Option<AdmissionMode>) -> In
             orgs: OrgSelection::All,
             max_attempts,
             queue_url: Some("queue-location".into()),
+            credentials_url: None,
+            region: None,
         },
         sink.clone(),
         Arc::new(FixedModel),

@@ -21,21 +21,41 @@ pub struct SqsSink {
 }
 
 impl SqsSink {
-    /// One SDK attempt per send (the caller retries by count) and a bound on each send.
-    pub async fn connect(queue_url: &str) -> Self {
-        let config = aws_config::defaults(aws_config::BehaviorVersion::latest())
+    /// A sink whose credentials come only from the IMDS-compatible endpoint at
+    /// `credentials_url` and whose region is `region`. The process's other AWS settings
+    /// (environment keys, profiles, the default chain) are never consulted. One SDK
+    /// attempt per send (the caller retries by count) and a bound on each send.
+    pub fn connect(queue_url: &str, credentials_url: &str, region: &str) -> Result<Self, String> {
+        let config = Self::client_config(credentials_url, region)?;
+        Ok(Self {
+            client: aws_sdk_sqs::Client::from_conf(config),
+            queue_url: queue_url.to_string(),
+        })
+    }
+
+    /// The client settings of [`Self::connect`].
+    pub fn client_config(
+        credentials_url: &str,
+        region: &str,
+    ) -> Result<aws_sdk_sqs::Config, String> {
+        let imds = aws_config::imds::Client::builder()
+            .endpoint(credentials_url)
+            .map_err(|_| "USAGE_SQS_CREDENTIALS_URL is not a valid endpoint".to_string())?
+            .build();
+        let credentials = aws_config::imds::credentials::ImdsCredentialsProvider::builder()
+            .imds_client(imds)
+            .build();
+        Ok(aws_sdk_sqs::Config::builder()
+            .behavior_version(aws_config::BehaviorVersion::latest())
+            .region(aws_sdk_sqs::config::Region::new(region.to_string()))
+            .credentials_provider(credentials)
             .retry_config(aws_config::retry::RetryConfig::standard().with_max_attempts(1))
             .timeout_config(
                 aws_config::timeout::TimeoutConfig::builder()
                     .operation_timeout(SEND_TIMEOUT)
                     .build(),
             )
-            .load()
-            .await;
-        Self {
-            client: aws_sdk_sqs::Client::new(&config),
-            queue_url: queue_url.to_string(),
-        }
+            .build())
     }
 }
 

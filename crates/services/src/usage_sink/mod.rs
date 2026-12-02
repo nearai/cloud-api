@@ -11,6 +11,7 @@
 //! service instead; the server binary refuses to start without one.
 
 mod envelope;
+mod internal_report;
 mod outcomes;
 mod recorder;
 mod sink;
@@ -22,6 +23,7 @@ use uuid::Uuid;
 use crate::metrics::MetricsServiceTrait;
 
 pub use envelope::{build_envelope, BuildError};
+pub use internal_report::{publish_report, report_pricing_service, reports_are_published};
 pub use outcomes::{PublishWatch, WatchError};
 pub use recorder::{execute, plan, record, record_with_attempts, Plan};
 pub use sink::{MemorySink, SinkError, SqsSink, UsageSink};

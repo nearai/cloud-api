@@ -316,8 +316,17 @@ pub async fn record_usage_internal(
         app_state.config.internal_usage_max_discount,
     )?;
 
-    let entry = app_state
-        .usage_service
+    // With a usage queue installed the report is validated and priced as before but
+    // published unchanged instead of stored, and the answer carries the same fields. A
+    // report that names a monetary admission still settles that reservation in the
+    // database, which the queue consumer does not do.
+    let published = services::usage_sink::reports_are_published() && request.admission_id.is_none();
+    let service = if published {
+        &app_state.internal_usage_pricing
+    } else {
+        &app_state.usage_service
+    };
+    let entry = service
         .record_usage_from_api(
             organization_id,
             workspace_id,
@@ -355,6 +364,26 @@ pub async fn record_usage_internal(
                 )
             }
         })?;
+
+    if published {
+        services::usage_sink::publish_report(&body)
+            .await
+            .map_err(|_| {
+                tracing::error!(
+                    %organization_id,
+                    %workspace_id,
+                    %api_key_id,
+                    "Failed to publish internal usage"
+                );
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    ResponseJson(ErrorResponse::new(
+                        "Failed to record usage".to_string(),
+                        "internal_server_error".to_string(),
+                    )),
+                )
+            })?;
+    }
 
     Ok(ResponseJson(build_record_usage_response(entry)))
 }

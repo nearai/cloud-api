@@ -113,6 +113,8 @@ pub struct DomainServices {
         Arc<dyn services::organization::OrganizationServiceTrait + Send + Sync>,
     pub workspace_service: Arc<dyn services::workspace::WorkspaceServiceTrait + Send + Sync>,
     pub usage_service: Arc<dyn services::usage::UsageServiceTrait + Send + Sync>,
+    /// Validates and prices a usage report that is published instead of stored.
+    pub internal_usage_pricing: Arc<dyn services::usage::UsageServiceTrait + Send + Sync>,
     pub files_service: Arc<dyn services::files::FileServiceTrait + Send + Sync>,
     pub object_encryption_state: object_encryption::ObjectEncryptionState,
     pub metrics_service: Arc<dyn services::metrics::MetricsServiceTrait>,
@@ -570,10 +572,18 @@ pub async fn init_domain_services_with_pool(
     let usage_service = Arc::new(services::usage::UsageServiceImpl::new(
         usage_repository,
         models_repo.clone() as Arc<dyn services::usage::ModelRepository>,
-        limits_repository_for_usage as Arc<dyn services::usage::OrganizationLimitsRepository>,
+        limits_repository_for_usage.clone()
+            as Arc<dyn services::usage::OrganizationLimitsRepository>,
         workspace_service.clone(),
         metrics_service.clone(),
     )) as Arc<dyn services::usage::UsageServiceTrait + Send + Sync>;
+    // Reports from trusted infrastructure are priced like stored usage but published.
+    let internal_usage_pricing = services::usage_sink::report_pricing_service(
+        models_repo.clone() as Arc<dyn services::usage::ModelRepository>,
+        limits_repository_for_usage as Arc<dyn services::usage::OrganizationLimitsRepository>,
+        workspace_service.clone(),
+        metrics_service.clone(),
+    );
     // Inference requests place no monetary hold.
     let usage_service = Arc::new(services::usage_holds_off::NoHoldUsageService::new(
         usage_service,
@@ -722,6 +732,7 @@ pub async fn init_domain_services_with_pool(
         organization_service,
         workspace_service,
         usage_service,
+        internal_usage_pricing,
         files_service,
         object_encryption_state,
         metrics_service,
@@ -1215,6 +1226,7 @@ pub fn build_app_with_config_and_options(
         auth_service: auth_components.auth_service.clone(),
         attestation_service: domain_services.attestation_service.clone(),
         usage_service: domain_services.usage_service.clone(),
+        internal_usage_pricing: domain_services.internal_usage_pricing.clone(),
         service_usage_service: domain_services.service_usage_service.clone(),
         files_service: domain_services.files_service.clone(),
         inference_provider_pool: domain_services.inference_provider_pool.clone(),

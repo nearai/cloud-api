@@ -292,3 +292,181 @@ async fn audio_transcription_header_is_the_published_id() {
         "audio_transcription",
     );
 }
+
+const INTERNAL_USAGE_TOKEN: &str = "test-internal-secret";
+
+struct Reporter {
+    server: axum_test::TestServer,
+    database: Arc<database::Database>,
+    sink: Arc<MemorySink>,
+    identity: Value,
+    org_id: Uuid,
+}
+
+async fn reporter() -> Reporter {
+    let (server, database) = setup_test_server_with_config_and_database(|config| {
+        config.internal_usage_token = Some(INTERNAL_USAGE_TOKEN.to_string());
+    })
+    .await;
+    setup_qwen_model(&server).await;
+    let org = setup_org_with_credits(&server, 10_000_000_000i64).await;
+    let workspace = list_workspaces(&server, org.id.clone())
+        .await
+        .first()
+        .expect("a default workspace")
+        .id
+        .clone();
+    let key = create_api_key_in_workspace(&server, workspace.clone(), "reporter".to_string()).await;
+    let sink = install(&database);
+    Reporter {
+        identity: json!({
+            "organization_id": org.id,
+            "workspace_id": workspace,
+            "api_key_id": key.id,
+        }),
+        org_id: Uuid::parse_str(&org.id).unwrap(),
+        server,
+        database,
+        sink,
+    }
+}
+
+impl Reporter {
+    fn body(&self, usage: Value) -> Value {
+        let mut body = usage;
+        for (key, value) in self.identity.as_object().unwrap() {
+            body[key] = value.clone();
+        }
+        body
+    }
+
+    async fn post(&self, body: &Value) -> axum_test::TestResponse {
+        self.server
+            .post("/v1/internal/usage")
+            .add_header("Authorization", format!("Bearer {INTERNAL_USAGE_TOKEN}"))
+            .json(body)
+            .await
+    }
+
+    async fn rows(&self) -> i64 {
+        self.database
+            .pool()
+            .get()
+            .await
+            .unwrap()
+            .query_one(
+                "SELECT count(*) FROM organization_usage_log WHERE organization_id = $1",
+                &[&self.org_id],
+            )
+            .await
+            .unwrap()
+            .get(0)
+    }
+}
+
+#[tokio::test]
+async fn reported_usage_is_published_unchanged_and_never_stored() {
+    let reporter = reporter().await;
+    let mut body = reporter.body(json!({
+        "type": "chat_completion",
+        "model": "Qwen/Qwen3-30B-A3B-Instruct-2507",
+        "input_tokens": 100,
+        "output_tokens": 50,
+        "cache_read_tokens": 20,
+        "id": "report-0001",
+        "served_provider_tier": "near",
+        "served_provider_type": "vllm",
+        "discount_to_user": 0.1
+    }));
+    // The reporter's own ceiling allows it; the message carries it as sent.
+    body["admission_id"] = Value::Null;
+    let response = reporter.post(&body).await;
+    assert_eq!(response.status_code(), 200, "{}", response.text());
+
+    // The answer has the fields it always had, priced as before (with the discount).
+    let answer: Value = response.json();
+    assert_eq!(answer["type"], "chat_completion");
+    assert_eq!(answer["model"], "Qwen/Qwen3-30B-A3B-Instruct-2507");
+    assert_eq!(answer["input_tokens"], 100);
+    assert_eq!(answer["output_tokens"], 50);
+    assert_eq!(answer["total_tokens"], 150);
+    assert_eq!(answer["cache_read_tokens"], 20);
+    for field in [
+        "id",
+        "input_cost",
+        "output_cost",
+        "total_cost",
+        "total_cost_display",
+        "created_at",
+    ] {
+        assert!(!answer[field].is_null(), "{field} is present");
+    }
+
+    // One version 1 message with the body as sent, and nothing in the database.
+    let messages = published(&reporter.sink, 1).await;
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0]["v"], 1);
+    assert_eq!(messages[0]["type"], "usage");
+    assert_eq!(messages[0]["producer"], "cloud-api");
+    let usage = &messages[0]["usage"];
+    for (key, value) in body.as_object().unwrap() {
+        if !value.is_null() {
+            assert_eq!(&usage[key], value, "{key}");
+        }
+    }
+    assert_eq!(reporter.rows().await, 0, "no usage row is written");
+}
+
+#[tokio::test]
+async fn a_report_that_cannot_be_published_gets_a_server_error() {
+    let reporter = reporter().await;
+    reporter
+        .sink
+        .fail_next
+        .store(100, std::sync::atomic::Ordering::SeqCst);
+    let response = reporter
+        .post(&reporter.body(json!({
+            "type": "embedding",
+            "model": "Qwen/Qwen3-30B-A3B-Instruct-2507",
+            "input_tokens": 10,
+            "id": "report-0002"
+        })))
+        .await;
+    assert_eq!(response.status_code(), 500, "{}", response.text());
+    let answer: Value = response.json();
+    assert_eq!(answer["error"]["type"], "internal_server_error");
+    assert!(reporter.sink.sent().is_empty());
+    assert_eq!(reporter.rows().await, 0);
+}
+
+#[tokio::test]
+async fn invalid_reports_keep_their_client_errors_and_publish_nothing() {
+    let reporter = reporter().await;
+    for (usage, status) in [
+        (
+            json!({"type": "chat_completion", "model": "Qwen/Qwen3-30B-A3B-Instruct-2507",
+                "input_tokens": 0, "output_tokens": 0, "id": "report-0003"}),
+            400,
+        ),
+        (
+            json!({"type": "chat_completion", "model": "Qwen/Qwen3-30B-A3B-Instruct-2507",
+                "input_tokens": 5, "output_tokens": 1, "id": ""}),
+            400,
+        ),
+        (
+            json!({"type": "chat_completion", "model": "no-such-model",
+                "input_tokens": 5, "output_tokens": 1, "id": "report-0004"}),
+            404,
+        ),
+    ] {
+        let response = reporter.post(&reporter.body(usage)).await;
+        assert_eq!(response.status_code(), status, "{}", response.text());
+    }
+    let mut over_ceiling = reporter.body(json!({"type": "chat_completion",
+        "model": "Qwen/Qwen3-30B-A3B-Instruct-2507", "input_tokens": 5, "output_tokens": 1,
+        "id": "report-0005", "discount_to_user": 0.99}));
+    over_ceiling["discount_to_user"] = json!(0.99);
+    assert_eq!(reporter.post(&over_ceiling).await.status_code(), 400);
+    assert!(reporter.sink.sent().is_empty());
+    assert_eq!(reporter.rows().await, 0);
+}

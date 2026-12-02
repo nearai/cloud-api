@@ -1,19 +1,8 @@
-use crate::models::ModelWithPricing;
 use inference_providers::{ChatMessage, MessageRole};
 use std::collections::{HashMap, HashSet};
 
-/// The Gemini conversion and the Qwen3.8-27B template identify tool results by position.
-pub(super) fn order_for_model(model: &ModelWithPricing, messages: &mut [ChatMessage]) {
-    let gemini = model.provider_type == "external"
-        && model
-            .provider_config
-            .as_ref()
-            .and_then(|c| c["backend"].as_str())
-            == Some("gemini");
-    if !gemini && model.model_name != "Qwen/Qwen3.8-27B" {
-        return;
-    }
-
+/// Order complete, unambiguous tool result batches by the assistant's call IDs.
+pub(super) fn match_call_order(messages: &mut [ChatMessage]) {
     // Each group contains a message and the tool results immediately following it.
     for turn in messages.chunk_by_mut(|_, next| next.role == MessageRole::Tool) {
         let [assistant, results @ ..] = turn else {

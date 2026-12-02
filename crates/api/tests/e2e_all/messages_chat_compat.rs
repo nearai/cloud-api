@@ -8,7 +8,10 @@ use serde_json::{json, Value};
 
 #[tokio::test]
 async fn reversed_parallel_tool_results_reach_positional_models_in_call_order() {
-    use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+    use wiremock::{
+        matchers::{method, path},
+        Mock, MockServer, ResponseTemplate,
+    };
     let (server, pool, _, _) = setup_test_server_with_pool_and_config(|config| {
         config.external_providers.enable_anthropic_messages = true;
         config.external_providers.timeout_seconds = 5;
@@ -16,6 +19,7 @@ async fn reversed_parallel_tool_results_reach_positional_models_in_call_order() 
     .await;
     let gemini = format!("parallel-tools-{}", uuid::Uuid::new_v4());
     let qwen = "Qwen/Qwen3.8-27B";
+    let mapped_qwen = format!("mapped-tools-{}", uuid::Uuid::new_v4());
     let upstream = MockServer::start().await;
     Mock::given(method("POST")).respond_with(|request: &wiremock::Request| {
         let answer = json!({"candidates":[{"content":{"role":"model","parts":[{"text":"OK"}]},"finishReason":"STOP"}],
@@ -26,17 +30,47 @@ async fn reversed_parallel_tool_results_reach_positional_models_in_call_order() 
             ResponseTemplate::new(200).set_body_json(answer)
         }
     }).expect(4).mount(&upstream).await;
+    let chat_upstream = MockServer::start().await;
+    Mock::given(method("POST")).and(path("/v1/chat/completions"))
+        .respond_with(|request: &wiremock::Request| {
+            let body = request.body_json::<Value>().unwrap();
+            let streaming = body["stream"] == true;
+            let (object, field) = if streaming {
+                ("chat.completion.chunk", "delta")
+            } else {
+                ("chat.completion", "message")
+            };
+            let reply = json!({"id":format!("chatcmpl-{}",uuid::Uuid::new_v4()),"object":object,"created":1,
+                "model":body["model"], "choices":[{"index":0,(field):{"role":"assistant","content":"OK"},"finish_reason":"stop"}],
+                "usage":{"prompt_tokens":8,"completion_tokens":1,"total_tokens":9}});
+            if streaming {
+                ResponseTemplate::new(200).set_body_raw(format!("data: {reply}\n\ndata: [DONE]\n\n"), "text/event-stream")
+            } else {
+                ResponseTemplate::new(200).set_body_json(reply)
+            }
+        }).expect(4).mount(&chat_upstream).await;
     let mut batch = api::models::BatchUpdateModelApiRequest::new();
-    for model in [gemini.as_str(), qwen] {
+    for (model, provider_config) in [
+        (
+            gemini.as_str(),
+            Some(json!({"backend":"gemini","base_url":upstream.uri(),"api_key":"fixture"})),
+        ),
+        (qwen, None),
+        (
+            mapped_qwen.as_str(),
+            Some(
+                json!({"backend":"openai_compatible","base_url":format!("{}/v1",chat_upstream.uri()),"model_name":qwen,"api_key":"fixture"}),
+            ),
+        ),
+    ] {
         let mut entry = json!({
             "modelDisplayName":"Parallel tools", "modelDescription":"Tool result ordering",
             "contextLength":8192, "maxOutputLength":512, "isActive":true, "verifiable":false,
             "inputCostPerToken":{"amount":1,"currency":"USD"}, "outputCostPerToken":{"amount":1,"currency":"USD"}
         });
-        if model == gemini {
+        if let Some(config) = provider_config {
             entry["providerType"] = json!("external");
-            entry["providerConfig"] =
-                json!({"backend":"gemini","base_url":upstream.uri(),"api_key":"fixture"});
+            entry["providerConfig"] = config;
         }
         batch.insert(model.to_owned(), serde_json::from_value(entry).unwrap());
     }
@@ -65,7 +99,7 @@ async fn reversed_parallel_tool_results_reach_positional_models_in_call_order() 
             {"type":"tool_result","tool_use_id":"call-a","content":"74A2"}
         ]}
     ]);
-    for model in [gemini.as_str(), qwen] {
+    for model in [gemini.as_str(), qwen, mapped_qwen.as_str()] {
         for (route, history) in [("/v1/chat/completions", &chat), ("/v1/messages", &messages)] {
             for streaming in [false, true] {
                 let response = server.post(route)
@@ -102,6 +136,24 @@ async fn reversed_parallel_tool_results_reach_positional_models_in_call_order() 
         }
     }
     assert_eq!(mock.chat_completion_call_count(), 4);
+    chat_upstream.verify().await;
+    for request in chat_upstream.received_requests().await.unwrap() {
+        let body = request.body_json::<Value>().unwrap();
+        assert_eq!(body["model"], qwen);
+        let results: Vec<_> = body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|message| message["role"] == "tool")
+            .map(|message| {
+                (
+                    message["tool_call_id"].as_str().unwrap(),
+                    message["content"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(results, [("call-a", "74A2"), ("call-b", "C913")]);
+    }
     upstream.verify().await;
     for request in upstream.received_requests().await.unwrap() {
         let body = request.body_json::<Value>().unwrap();

@@ -2169,7 +2169,7 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
             chat_params.model = canonical_name.clone();
         }
         Self::apply_deepseek_v4_flash_thinking_compat(canonical_name, &mut chat_params);
-        tool_results::order_for_model(&model, &mut chat_params.messages);
+        tool_results::match_call_order(&mut chat_params.messages);
         let long_context_allowed = self
             .long_context_routing(organization_id, &chat_params)
             .await?;
@@ -2406,7 +2406,7 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
             chat_params.model = canonical_name.clone();
         }
         Self::apply_deepseek_v4_flash_thinking_compat(canonical_name, &mut chat_params);
-        tool_results::order_for_model(&model, &mut chat_params.messages);
+        tool_results::match_call_order(&mut chat_params.messages);
 
         let organization_id = request.organization_id;
         let long_context_allowed = self
@@ -5447,7 +5447,7 @@ mod tests {
     }
 
     #[test]
-    fn tool_result_order_is_scoped_to_unambiguous_turns_of_positional_models() {
+    fn only_complete_unambiguous_tool_results_follow_call_order() {
         use serde_json::json;
         let assistant = |ids: &[&str]| {
             json!({"role":"assistant","tool_calls":ids.iter().map(|id|
@@ -5469,6 +5469,9 @@ mod tests {
             assistant(&["a", "a"]),
             result("a"),
             result("b"),
+            assistant(&["", "b"]),
+            result("b"),
+            result(""),
             assistant(&["a", "b"]),
             result("b"),
             user,
@@ -5478,12 +5481,7 @@ mod tests {
             result("b")
         ]);
         let mut messages: Vec<ChatMessage> = serde_json::from_value(history.clone()).unwrap();
-        let mut model = profiled_gpt56_model();
-        tool_results::order_for_model(&model, &mut messages);
-        assert_eq!(serde_json::to_value(&messages).unwrap(), history);
-
-        model.model_name = "Qwen/Qwen3.8-27B".into();
-        tool_results::order_for_model(&model, &mut messages);
+        tool_results::match_call_order(&mut messages);
         let mut expected = history.as_array().unwrap().clone();
         expected.swap(1, 2);
         let last = expected.len() - 1;

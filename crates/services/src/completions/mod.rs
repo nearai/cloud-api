@@ -2873,6 +2873,9 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
                     message: msg,
                 }
             }
+            inference_providers::RerankError::E2eeReplay(msg) => {
+                ports::CompletionError::E2eeReplay(msg)
+            }
             inference_providers::RerankError::HttpError {
                 status_code,
                 message,
@@ -2920,6 +2923,9 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
                         status_code: 502,
                         message: msg,
                     }
+                }
+                inference_providers::EmbeddingError::E2eeReplay(msg) => {
+                    ports::CompletionError::E2eeReplay(msg)
                 }
                 inference_providers::EmbeddingError::HttpError {
                     status_code,
@@ -3034,6 +3040,9 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
                     status_code: 502,
                     message: msg,
                 }
+            }
+            inference_providers::ScoreError::E2eeReplay(msg) => {
+                ports::CompletionError::E2eeReplay(msg)
             }
             inference_providers::ScoreError::HttpError {
                 status_code,

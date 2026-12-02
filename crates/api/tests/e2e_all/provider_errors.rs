@@ -567,3 +567,152 @@ async fn test_e2ee_replay_error_preserves_http_400_and_error_code() {
     assert_eq!(err.error.r#type, "invalid_request_error");
     assert_eq!(err.error.code.as_deref(), Some("e2ee_replay"));
 }
+
+/// Pre-v4 `/v1/rerank` and `/v1/score` must preserve the legacy generic HTTP 502
+/// response when all providers fail (including when the last provider returns 404),
+/// without exposing upstream provider text.
+#[tokio::test]
+async fn test_pre_v4_rerank_and_score_all_providers_failed_404_returns_generic_502() {
+    let (server, _pool, mock_provider, _db) = setup_test_server_with_pool().await;
+    let model = setup_qwen_reranker_model(&server).await;
+    let org = setup_org_with_credits(&server, 10_000_000_000i64).await;
+    let api_key = get_api_key_for_org(&server, org.id).await;
+
+    mock_provider
+        .set_rerank_error_override(Some(inference_providers::RerankError::HttpError {
+            status_code: 404,
+            message: "internal provider route missing".to_string(),
+        }))
+        .await;
+    mock_provider
+        .set_score_error_override(Some(inference_providers::ScoreError::HttpError {
+            status_code: 404,
+            message: "internal provider route missing".to_string(),
+        }))
+        .await;
+
+    let rerank_response = server
+        .post("/v1/rerank")
+        .add_header("Authorization", format!("Bearer {api_key}"))
+        .json(&serde_json::json!({
+            "model": model,
+            "query": "hello",
+            "documents": ["doc 1"]
+        }))
+        .await;
+    assert_eq!(rerank_response.status_code(), 502);
+    let rerank_err = rerank_response.json::<api::models::ErrorResponse>();
+    assert_eq!(rerank_err.error.r#type, "server_error");
+    assert_eq!(
+        rerank_err.error.message,
+        "Reranking failed. Please try again later."
+    );
+
+    let score_response = server
+        .post("/v1/score")
+        .add_header("Authorization", format!("Bearer {api_key}"))
+        .json(&serde_json::json!({
+            "model": model,
+            "text_1": "hello",
+            "text_2": "world"
+        }))
+        .await;
+    assert_eq!(score_response.status_code(), 502);
+    let score_err = score_response.json::<api::models::ErrorResponse>();
+    assert_eq!(score_err.error.r#type, "server_error");
+    assert_eq!(
+        score_err.error.message,
+        "Scoring failed. Please try again later."
+    );
+}
+
+/// First-attempt E2EE v4 replay rejections on native endpoints (`/v1/embeddings`,
+/// `/v1/rerank`, `/v1/score`, `/v1/images/generations`) must return HTTP 400 with
+/// `error.type == "invalid_request_error"` and `error.code == "e2ee_replay"`.
+#[tokio::test]
+async fn test_native_endpoints_e2ee_replay_preserve_http_400_and_error_code() {
+    let (server, _pool, mock_provider, _db) = setup_test_server_with_pool().await;
+    let rerank_model = setup_qwen_reranker_model(&server).await;
+    let image_model = setup_qwen_image_model(&server).await;
+    let org = setup_org_with_credits(&server, 10_000_000_000i64).await;
+    let api_key = get_api_key_for_org(&server, org.id).await;
+
+    let msg = "Duplicate encrypted request nonce".to_string();
+    mock_provider
+        .set_embedding_error_override(Some(inference_providers::EmbeddingError::E2eeReplay(
+            msg.clone(),
+        )))
+        .await;
+    mock_provider
+        .set_rerank_error_override(Some(inference_providers::RerankError::E2eeReplay(
+            msg.clone(),
+        )))
+        .await;
+    mock_provider
+        .set_score_error_override(Some(inference_providers::ScoreError::E2eeReplay(
+            msg.clone(),
+        )))
+        .await;
+    mock_provider
+        .set_image_generation_error_override(Some(
+            inference_providers::ImageGenerationError::E2eeReplay(msg),
+        ))
+        .await;
+
+    let cases = [
+        (
+            "/v1/embeddings",
+            serde_json::json!({
+                "model": rerank_model,
+                "input": "hello"
+            }),
+        ),
+        (
+            "/v1/rerank",
+            serde_json::json!({
+                "model": rerank_model,
+                "query": "hello",
+                "documents": ["doc 1"]
+            }),
+        ),
+        (
+            "/v1/score",
+            serde_json::json!({
+                "model": rerank_model,
+                "text_1": "hello",
+                "text_2": "world"
+            }),
+        ),
+        (
+            "/v1/images/generations",
+            serde_json::json!({
+                "model": image_model,
+                "prompt": "a cat"
+            }),
+        ),
+    ];
+
+    for (path, body) in cases {
+        let response = server
+            .post(path)
+            .add_header("Authorization", format!("Bearer {api_key}"))
+            .json(&body)
+            .await;
+        assert_eq!(
+            response.status_code(),
+            400,
+            "{path} E2EE replay must return HTTP 400, got {}",
+            response.status_code()
+        );
+        let err = response.json::<api::models::ErrorResponse>();
+        assert_eq!(
+            err.error.r#type, "invalid_request_error",
+            "{path} wrong error.type"
+        );
+        assert_eq!(
+            err.error.code.as_deref(),
+            Some("e2ee_replay"),
+            "{path} must preserve error.code == \"e2ee_replay\""
+        );
+    }
+}

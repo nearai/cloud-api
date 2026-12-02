@@ -81,6 +81,41 @@ pub(super) fn classify_provider_error_with(
     }
 }
 
+/// Classify a provider error for `/v1/rerank` and `/v1/score`.
+///
+/// Pre-v4 requests preserve the legacy contract (generic `server_error`
+/// keeping `status_code`, e.g. HTTP 502 when all providers fail, without
+/// exposing upstream provider text), except HTTP 421 for stale `X-Model-Pub-Key`
+/// pinning. E2EE v4 requests surface sanitized 4xx client errors while keeping
+/// generic 502/500 responses for upstream server failures.
+pub(super) fn classify_rerank_or_score_provider_error(
+    is_e2ee_v4: bool,
+    upstream_status: u16,
+    upstream_message: String,
+    failure_message: &'static str,
+) -> (StatusCode, &'static str, String) {
+    if !is_e2ee_v4 {
+        if upstream_status == StatusCode::MISDIRECTED_REQUEST.as_u16() {
+            return (
+                StatusCode::MISDIRECTED_REQUEST,
+                "invalid_request_error",
+                upstream_message,
+            );
+        }
+        let http_status =
+            StatusCode::from_u16(upstream_status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        return (http_status, "server_error", failure_message.to_string());
+    }
+    if upstream_status == StatusCode::BAD_GATEWAY.as_u16() {
+        return (
+            StatusCode::BAD_GATEWAY,
+            "server_error",
+            failure_message.to_string(),
+        );
+    }
+    classify_provider_error_with(upstream_status, upstream_message, failure_message)
+}
+
 #[utoipa::path(
     post,
     path = "/v1/embeddings",
@@ -289,6 +324,18 @@ pub async fn embeddings(
             with_billing_inference_id(response, inference_id)
         }
         Err(e) => {
+            if let services::completions::ports::CompletionError::E2eeReplay(msg) = e {
+                tracing::warn!(model = %model_name, "Embeddings E2EE replay rejected");
+                return (
+                    StatusCode::BAD_REQUEST,
+                    ResponseJson(ErrorResponse::with_code(
+                        msg,
+                        "invalid_request_error".to_string(),
+                        "e2ee_replay".to_string(),
+                    )),
+                )
+                    .into_response();
+            }
             let (status_code, error_type, message) = match e {
                 services::completions::ports::CompletionError::RateLimitExceeded(msg) => {
                     tracing::warn!("Concurrent request limit exceeded for embeddings");

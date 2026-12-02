@@ -759,6 +759,12 @@ struct MockConfig {
     stream_error_override: Option<CompletionError>,
     /// When set, all embeddings calls return this error instead of generating a response
     embedding_error_override: Option<EmbeddingError>,
+    /// When set, all rerank calls return this error instead of generating a response
+    rerank_error_override: Option<RerankError>,
+    /// When set, all score calls return this error instead of generating a response
+    score_error_override: Option<ScoreError>,
+    /// When set, all image generation calls return this error instead of generating a response
+    image_generation_error_override: Option<ImageGenerationError>,
     /// When set, all audio transcription calls return this error instead of a response.
     audio_transcription_error_override: Option<AudioTranscriptionError>,
     omit_audio_duration: bool,
@@ -999,6 +1005,9 @@ impl MockProvider {
                 error_override: None,
                 stream_error_override: None,
                 embedding_error_override: None,
+                rerank_error_override: None,
+                score_error_override: None,
+                image_generation_error_override: None,
                 audio_transcription_error_override: None,
                 omit_audio_duration: false,
                 audio_usage_seconds: None,
@@ -1041,6 +1050,9 @@ impl MockProvider {
                 error_override: None,
                 stream_error_override: None,
                 embedding_error_override: None,
+                rerank_error_override: None,
+                score_error_override: None,
+                image_generation_error_override: None,
                 audio_transcription_error_override: None,
                 omit_audio_duration: false,
                 audio_usage_seconds: None,
@@ -1081,6 +1093,9 @@ impl MockProvider {
                 error_override: None,
                 stream_error_override: None,
                 embedding_error_override: None,
+                rerank_error_override: None,
+                score_error_override: None,
+                image_generation_error_override: None,
                 audio_transcription_error_override: None,
                 omit_audio_duration: false,
                 audio_usage_seconds: None,
@@ -1268,6 +1283,27 @@ impl MockProvider {
     pub async fn set_embedding_error_override(&self, error: Option<EmbeddingError>) {
         let mut config = self.config.lock().await;
         config.embedding_error_override = error;
+    }
+
+    /// Override the rerank response with an error (useful for testing error paths).
+    /// Pass `None` to clear the override.
+    pub async fn set_rerank_error_override(&self, error: Option<RerankError>) {
+        let mut config = self.config.lock().await;
+        config.rerank_error_override = error;
+    }
+
+    /// Override the score response with an error (useful for testing error paths).
+    /// Pass `None` to clear the override.
+    pub async fn set_score_error_override(&self, error: Option<ScoreError>) {
+        let mut config = self.config.lock().await;
+        config.score_error_override = error;
+    }
+
+    /// Override the image generation response with an error (useful for testing error paths).
+    /// Pass `None` to clear the override.
+    pub async fn set_image_generation_error_override(&self, error: Option<ImageGenerationError>) {
+        let mut config = self.config.lock().await;
+        config.image_generation_error_override = error;
     }
 
     /// Override the audio transcription response with an error (useful for
@@ -1779,6 +1815,9 @@ impl crate::InferenceProvider for MockProvider {
         _request_hash: String,
     ) -> Result<ImageGenerationResponseWithBytes, ImageGenerationError> {
         self.record_tracing("image_generation");
+        if let Some(ref error) = self.config.lock().await.image_generation_error_override {
+            return Err(error.clone());
+        }
         // Check for invalid model
         if !self.is_valid_model(&params.model) {
             return Err(ImageGenerationError::GenerationError(format!(
@@ -1864,6 +1903,9 @@ impl crate::InferenceProvider for MockProvider {
         _request_hash: String,
     ) -> Result<ScoreResponse, ScoreError> {
         self.record_tracing("score");
+        if let Some(ref error) = self.config.lock().await.score_error_override {
+            return Err(error.clone());
+        }
         // Mock implementation returns a similarity score based on text length similarity
         let len_1 = params.text_1.len() as f64;
         let len_2 = params.text_2.len() as f64;
@@ -1892,6 +1934,9 @@ impl crate::InferenceProvider for MockProvider {
 
     async fn rerank(&self, params: RerankParams) -> Result<RerankResponse, RerankError> {
         self.record_tracing("rerank");
+        if let Some(ref error) = self.config.lock().await.rerank_error_override {
+            return Err(error.clone());
+        }
         // Check for invalid model
         if !self.is_valid_model(&params.model) {
             return Err(RerankError::GenerationError(format!(

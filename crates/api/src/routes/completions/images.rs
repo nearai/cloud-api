@@ -303,8 +303,26 @@ pub async fn image_generations(
             )
         }
         Err(e) => {
+            if let inference_providers::ImageGenerationError::E2eeReplay(msg) = &e {
+                tracing::warn!(model = %request.model, "Image generation E2EE replay rejected");
+                let message = if msg.is_empty() {
+                    "Duplicate encrypted request nonce".to_string()
+                } else {
+                    msg.clone()
+                };
+                return (
+                    StatusCode::BAD_REQUEST,
+                    ResponseJson(ErrorResponse::with_code(
+                        message,
+                        "invalid_request_error".to_string(),
+                        "e2ee_replay".to_string(),
+                    )),
+                )
+                    .into_response();
+            }
             // Map error to appropriate status code and sanitized message
             let (status_code, error_type, message) = match &e {
+                inference_providers::ImageGenerationError::E2eeReplay(_) => unreachable!(),
                 inference_providers::ImageGenerationError::GenerationError(msg) => {
                     // Check if it's a model not found error
                     if msg.contains("not found") || msg.contains("does not exist") {

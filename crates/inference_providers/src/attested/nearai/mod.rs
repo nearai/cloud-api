@@ -206,6 +206,7 @@ fn classify_upstream_http_error(status_code: u16, error_text: &str) -> Completio
 fn map_non_chat_dispatch_error<E>(
     err: CompletionError,
     http_err: fn(u16, String) -> E,
+    replay_err: fn(String) -> E,
     other_err: fn(String) -> E,
 ) -> E {
     match err {
@@ -214,7 +215,7 @@ fn map_non_chat_dispatch_error<E>(
             message,
             ..
         } => http_err(status_code, message),
-        CompletionError::E2eeReplay(message) => http_err(400, format!("e2ee_replay: {message}")),
+        CompletionError::E2eeReplay(message) => replay_err(message),
         CompletionError::NoPubKeyProvider(message) => http_err(421, message),
         CompletionError::Admission {
             status_code,
@@ -2956,6 +2957,7 @@ impl InferenceProvider for Fleet {
                         status_code,
                         message,
                     },
+                    ImageGenerationError::E2eeReplay,
                     ImageGenerationError::GenerationError,
                 )
             })?;
@@ -3236,6 +3238,7 @@ impl InferenceProvider for Fleet {
                         status_code,
                         message,
                     },
+                    ScoreError::E2eeReplay,
                     ScoreError::GenerationError,
                 )
             })?;
@@ -3282,6 +3285,7 @@ impl InferenceProvider for Fleet {
                         status_code,
                         message,
                     },
+                    RerankError::E2eeReplay,
                     RerankError::GenerationError,
                 )
             })?;
@@ -3324,6 +3328,7 @@ impl InferenceProvider for Fleet {
                         status_code,
                         message,
                     },
+                    EmbeddingError::E2eeReplay,
                     EmbeddingError::RequestFailed,
                 )
             })?;

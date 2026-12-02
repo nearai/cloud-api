@@ -1381,6 +1381,8 @@ pub enum ImageGenerationError {
     GenerationError(String),
     #[error("HTTP error {status_code}: {message}")]
     HttpError { status_code: u16, message: String },
+    #[error("E2EE replay rejected: {0}")]
+    E2eeReplay(String),
 }
 
 /// Parameters for image edit requests
@@ -1510,6 +1512,8 @@ pub enum RerankError {
     GenerationError(String),
     #[error("HTTP error {status_code}: {message}")]
     HttpError { status_code: u16, message: String },
+    #[error("E2EE replay rejected: {0}")]
+    E2eeReplay(String),
 }
 
 /// Attestation report errors
@@ -2909,13 +2913,16 @@ pub struct ScoreUsage {
     pub prompt_tokens_details: Option<serde_json::Value>,
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum ScoreError {
     #[error("Generation error: {0}")]
     GenerationError(String),
 
     #[error("HTTP {status_code}: {message}")]
     HttpError { status_code: u16, message: String },
+
+    #[error("E2EE replay rejected: {0}")]
+    E2eeReplay(String),
 }
 
 #[derive(Debug, Clone, thiserror::Error)]
@@ -2925,6 +2932,9 @@ pub enum EmbeddingError {
 
     #[error("HTTP {status_code}: {message}")]
     HttpError { status_code: u16, message: String },
+
+    #[error("E2EE replay rejected: {0}")]
+    E2eeReplay(String),
 }
 
 #[derive(Debug, thiserror::Error)]

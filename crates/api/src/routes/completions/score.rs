@@ -237,6 +237,18 @@ pub async fn score(
             with_billing_inference_id(http_response, inference_id)
         }
         Err(e) => {
+            if let services::completions::ports::CompletionError::E2eeReplay(msg) = e {
+                tracing::warn!(model = %request.model, "Score E2EE replay rejected");
+                return (
+                    StatusCode::BAD_REQUEST,
+                    ResponseJson(ErrorResponse::with_code(
+                        msg,
+                        "invalid_request_error".to_string(),
+                        "e2ee_replay".to_string(),
+                    )),
+                )
+                    .into_response();
+            }
             let (status_code, error_type, message) = match e {
                 services::completions::ports::CompletionError::RateLimitExceeded(msg) => {
                     tracing::warn!("Concurrent request limit exceeded for score");
@@ -246,7 +258,8 @@ pub async fn score(
                     status_code,
                     message,
                 } => {
-                    let classified = super::embeddings::classify_provider_error_with(
+                    let classified = super::embeddings::classify_rerank_or_score_provider_error(
+                        encryption_headers.is_e2ee_v4(),
                         status_code,
                         message.clone(),
                         "Scoring failed. Please try again later.",

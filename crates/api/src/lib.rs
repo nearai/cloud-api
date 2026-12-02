@@ -446,8 +446,7 @@ pub async fn init_domain_services_with_pool(
         &authorize_config,
         cloud_platform.as_ref(),
         metrics_service.clone(),
-    )
-    .unwrap_or_else(|error| panic!("authorize configuration: {error}"));
+    );
 
     // Note: inference_url models and external providers are loaded in init_inference_providers.
     // Periodic refresh is also started there.

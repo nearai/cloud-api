@@ -94,6 +94,12 @@ async fn main() {
     )
     .await;
 
+    // Every request's key and credit decision comes from the platform API.
+    assert!(
+        domain_services.admission.is_some(),
+        "CLOUD_PLATFORM_URL and CLOUD_PLATFORM_API_KEY_FILE are required"
+    );
+
     let config = Arc::new(config);
 
     // Build application router with config

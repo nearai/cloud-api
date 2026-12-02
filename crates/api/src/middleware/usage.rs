@@ -61,25 +61,21 @@ pub struct UsageState {
     /// Answers the API key spend-limit check (see `services::api_key_spend`).
     pub spend_cache: services::api_key_spend::ApiKeySpendCache,
     pub api_key_repository: Arc<database::repositories::ApiKeyRepository>,
-    /// Set only when `ADMISSION_AUTHORIZE` is not `local`; unset, the local
-    /// checks alone decide and nothing else runs.
+    /// The platform decision. The server binary refuses to start without a platform
+    /// client; unset (tests only), the local checks decide.
     pub admission: Option<Arc<super::authorize::Admission>>,
 }
 
-/// The key and credit decision for a request: the local checks, or the
-/// configured decision source around them.
+/// The key and credit decision for a request: the platform's answer.
 async fn decide_usage(
     state: &UsageState,
     api_key: &AuthenticatedApiKey,
     bearer: Option<&str>,
 ) -> Result<(), UsageRejection> {
     match &state.admission {
+        Some(admission) => admission.decide(bearer).await,
+        // No platform client: only tests run this way.
         None => check_usage_for_api_key(state, api_key).await,
-        Some(admission) => {
-            admission
-                .decide(bearer, check_usage_for_api_key(state, api_key))
-                .await
-        }
     }
 }
 

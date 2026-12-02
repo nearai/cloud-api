@@ -79,6 +79,16 @@ async fn decide_usage(
     }
 }
 
+/// The Anthropic error type of a refusal: a server error is `api_error`, anything else
+/// (a 402 for credit or spend) `invalid_request_error`.
+pub(super) fn anthropic_refusal_type(status: StatusCode) -> &'static str {
+    if status.is_server_error() {
+        "api_error"
+    } else {
+        "invalid_request_error"
+    }
+}
+
 pub async fn check_usage_for_api_key(
     state: &UsageState,
     api_key: &AuthenticatedApiKey,
@@ -299,15 +309,13 @@ pub async fn anthropic_usage_check_middleware(
     decide_usage(&state, api_key)
         .await
         .map_err(|(status, headers, axum::Json(error))| {
-            let error_type = if status.is_server_error() {
-                "api_error"
-            } else {
-                "invalid_request_error"
-            };
             (
                 status,
                 headers,
-                axum::Json(AnthropicErrorResponse::new(error_type, error.error.message)),
+                axum::Json(AnthropicErrorResponse::new(
+                    anthropic_refusal_type(status),
+                    error.error.message,
+                )),
             )
         })?;
     Ok(next.run(request).await)

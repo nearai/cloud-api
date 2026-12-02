@@ -37,10 +37,11 @@ fn anthropic_auth_rejection(
     status: StatusCode,
     message: impl Into<String>,
 ) -> AnthropicAuthRejection {
+    // A 402 for credit or spend keeps the type the usage check gave it.
     let error_type = if status == StatusCode::UNAUTHORIZED {
         "authentication_error"
     } else {
-        "api_error"
+        super::usage::anthropic_refusal_type(status)
     };
     (
         status,
@@ -1106,6 +1107,30 @@ fn convert_user_to_db_user(user: services::auth::User) -> DbUser {
 mod tests {
     use super::*;
     use axum::http::{HeaderMap, HeaderValue};
+
+    /// A credit or spend refusal from the platform reads on `/v1/messages` exactly as the
+    /// local usage check read it: same status, same error type and message.
+    #[test]
+    fn an_anthropic_402_keeps_the_body_the_usage_check_gave() {
+        let message = "Insufficient credits";
+        let (status, axum::Json(body)) =
+            anthropic_auth_rejection(StatusCode::PAYMENT_REQUIRED, message);
+        assert_eq!(status, StatusCode::PAYMENT_REQUIRED);
+        let today = crate::models::AnthropicErrorResponse::new(
+            super::super::usage::anthropic_refusal_type(StatusCode::PAYMENT_REQUIRED),
+            message,
+        );
+        assert_eq!(
+            serde_json::to_value(&body).unwrap(),
+            serde_json::to_value(&today).unwrap()
+        );
+        assert_eq!(body.error.type_, "invalid_request_error");
+        let (_, axum::Json(unauthorized)) = anthropic_auth_rejection(StatusCode::UNAUTHORIZED, "x");
+        assert_eq!(unauthorized.error.type_, "authentication_error");
+        let (_, axum::Json(outage)) =
+            anthropic_auth_rejection(StatusCode::SERVICE_UNAVAILABLE, "x");
+        assert_eq!(outage.error.type_, "api_error");
+    }
 
     fn admin_test_user(auth_provider: &str, email: &str) -> DbUser {
         DbUser {

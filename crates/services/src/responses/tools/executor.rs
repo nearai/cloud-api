@@ -62,7 +62,7 @@ impl<'a> ToolEventContext<'a> {
 
         // Store response item if repository is provided
         if let Some(repo) = &self.response_items_repository {
-            if let Err(e) = repo
+            if repo
                 .create(
                     self.stream_ctx.response_id.clone(),
                     self.stream_ctx.api_key_id,
@@ -70,8 +70,12 @@ impl<'a> ToolEventContext<'a> {
                     item,
                 )
                 .await
+                .is_err()
             {
-                tracing::warn!("Failed to store response item: {:?}", e);
+                tracing::warn!(
+                    response_id = %self.stream_ctx.response_id,
+                    "Failed to store response item"
+                );
             }
         }
 

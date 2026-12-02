@@ -153,7 +153,7 @@ fn a_chat_message_carries_every_pricing_input() {
     };
     let id = Uuid::new_v4();
     let at = Timestamp::now();
-    let body = build_envelope(&request, "canonical-model", id, at).unwrap();
+    let body = build_envelope(&request, "canonical-model", id, at, Vec::new()).unwrap();
     // Nothing but the envelope's own time is carried, and no provider text.
     assert!(!body.contains("provider text") && !body.contains("created_at"));
     let message = parsed(&body);
@@ -223,7 +223,7 @@ fn a_chat_message_carries_every_pricing_input() {
 #[test]
 fn zero_token_chat_and_missing_ids_are_still_messages() {
     let request = base(InferenceType::ChatCompletion);
-    let body = build_envelope(&request, "m", Uuid::new_v4(), Timestamp::now()).unwrap();
+    let body = build_envelope(&request, "m", Uuid::new_v4(), Timestamp::now(), Vec::new()).unwrap();
     let ev::RecordUsageApiRequestV2::ChatCompletion {
         input_tokens,
         output_tokens,
@@ -251,7 +251,8 @@ fn provider_tiers_are_reduced_the_way_pricing_reads_them() {
     ] {
         let mut request = base(InferenceType::ChatCompletion);
         request.provider_service_tier = Some(reported.to_string());
-        let body = build_envelope(&request, "m", Uuid::new_v4(), Timestamp::now()).unwrap();
+        let body =
+            build_envelope(&request, "m", Uuid::new_v4(), Timestamp::now(), Vec::new()).unwrap();
         assert!(!body.contains("scale"));
         let ev::RecordUsageApiRequestV2::ChatCompletion {
             provider_service_tier,
@@ -290,7 +291,8 @@ fn every_other_kind_maps_to_its_payload_and_decisions_has_none() {
         request.input_tokens = 77;
         request.image_count = Some(3);
         request.provider_request_id = Some(long_id.clone());
-        let body = build_envelope(&request, "m", Uuid::new_v4(), Timestamp::now()).unwrap();
+        let body =
+            build_envelope(&request, "m", Uuid::new_v4(), Timestamp::now(), Vec::new()).unwrap();
         // `parse_message` also rejects a type that does not fit its payload.
         let usage = parsed(&body).usage;
         assert_eq!(usage.inference_type, wire);
@@ -666,4 +668,176 @@ async fn the_queue_client_uses_the_credentials_endpoint_not_the_environment_keys
         assert!(authorization.contains("/us-east-1/sqs/"), "{authorization}");
         assert!(!authorization.contains("AKIAENVIRONMENTKEY"));
     }
+}
+
+// ---- chat signatures ----
+
+use crate::attestation::ports::AttestationRepository;
+use crate::attestation::{AttestationError, ChatSignature, SignatureOwner};
+
+#[derive(Default)]
+struct HeldSignatures(std::sync::Mutex<Vec<(String, ChatSignature)>>);
+
+#[async_trait::async_trait]
+impl AttestationRepository for HeldSignatures {
+    async fn add_chat_signature(
+        &self,
+        _: SignatureOwner,
+        chat_id: &str,
+        signature: ChatSignature,
+    ) -> Result<(), AttestationError> {
+        self.0
+            .lock()
+            .unwrap()
+            .push((chat_id.to_string(), signature));
+        Ok(())
+    }
+    async fn get_chat_signature(
+        &self,
+        _: &str,
+        _: &str,
+    ) -> Result<ChatSignature, AttestationError> {
+        Err(AttestationError::InternalError("none".into()))
+    }
+}
+
+fn hash(c: char) -> String {
+    c.to_string().repeat(64)
+}
+
+fn provider_signature(algo: &str) -> ChatSignature {
+    ChatSignature {
+        text: format!("Qwen/Qwen3-30B:{}:{}", hash('a'), hash('b')),
+        signature: format!("0x{}", "c".repeat(130)),
+        signing_address: format!("0x{}", "d".repeat(40)),
+        signing_algo: algo.to_string(),
+        signature_kind: Some(crate::attestation::SignatureKind::ProviderTee),
+    }
+}
+
+fn owner(org: Uuid) -> SignatureOwner {
+    SignatureOwner {
+        organization_id: org,
+        workspace_id: Uuid::new_v4(),
+    }
+}
+
+fn chat_request(org: Uuid, chat_id: &str) -> RecordUsageServiceRequest {
+    let mut request = base(InferenceType::ChatCompletionStream);
+    request.organization_id = org;
+    request.input_tokens = 5;
+    request.provider_request_id = Some(chat_id.to_string());
+    request
+}
+
+#[tokio::test]
+async fn a_queued_signature_rides_in_the_message_of_its_record() {
+    let installed = install_sink(5);
+    let inner = Arc::new(HeldSignatures::default());
+    let repository = SignatureQueueRepository::new(inner.clone());
+    let org = Uuid::new_v4();
+    repository
+        .add_chat_signatures(
+            owner(org),
+            "chat-1",
+            vec![provider_signature("ecdsa"), provider_signature("ed25519")],
+        )
+        .await
+        .unwrap();
+    assert!(inner.0.lock().unwrap().is_empty(), "nothing is stored yet");
+
+    let usage = crate::test_utils::CapturingUsageService::new();
+    record(&usage, chat_request(org, "chat-1"), Some(Uuid::new_v4()))
+        .await
+        .unwrap();
+    let sent = installed.sink.sent();
+    assert_eq!(sent.len(), 1);
+    let message = parsed(&sent[0]);
+    // The consumer's own check accepts the whole message.
+    assert!(message.usage.signatures_are_well_formed());
+    let signatures = message.usage.signatures.expect("signatures ride along");
+    assert_eq!(signatures.len(), 2);
+    assert!(signatures.iter().all(|s| s.chat_id == "chat-1"));
+
+    // A signature that arrives after its record was planned cannot join it.
+    repository
+        .add_chat_signatures(owner(org), "chat-1", vec![provider_signature("ecdsa")])
+        .await
+        .unwrap();
+    assert_eq!(inner.0.lock().unwrap().len(), 1, "stored directly");
+}
+
+#[tokio::test]
+async fn an_invalid_signature_is_dropped_and_counted_and_the_usage_still_publishes() {
+    let installed = install_sink(5);
+    let repository = SignatureQueueRepository::new(Arc::new(HeldSignatures::default()));
+    let org = Uuid::new_v4();
+    let mut bad_text = provider_signature("ecdsa");
+    bad_text.text = "free text with a prompt in it".to_string();
+    let mut bad_algo = provider_signature("ecdsa");
+    bad_algo.signing_algo = "rsa".to_string();
+    let mut duplicate = provider_signature("ed25519");
+    duplicate.signing_address = "e".repeat(64);
+    repository
+        .add_chat_signatures(
+            owner(org),
+            "chat-2",
+            vec![bad_text, bad_algo, provider_signature("ed25519"), duplicate],
+        )
+        .await
+        .unwrap();
+    let usage = crate::test_utils::CapturingUsageService::new();
+    record(&usage, chat_request(org, "chat-2"), Some(Uuid::new_v4()))
+        .await
+        .unwrap();
+    let sent = installed.sink.sent();
+    assert_eq!(sent.len(), 1, "billing is never lost to a signature");
+    let signatures = parsed(&sent[0]).usage.signatures.unwrap();
+    assert_eq!(signatures.len(), 1);
+    let tags: Vec<String> = installed
+        .metrics
+        .get_metrics()
+        .into_iter()
+        .filter(|m| m.name == signatures::METRIC_SIGNATURE_DROPPED)
+        .flat_map(|m| m.tags)
+        .collect();
+    assert!(tags.contains(&"kind:malformed".to_string()));
+    assert!(tags.contains(&"kind:algorithm".to_string()));
+    // No value is in a label.
+    assert!(tags.iter().all(|tag| tag.starts_with("kind:")));
+}
+
+#[tokio::test]
+async fn signatures_stored_directly_bypass_the_queue() {
+    let _installed = install_sink(5);
+    let inner = Arc::new(HeldSignatures::default());
+    let repository = SignatureQueueRepository::new(inner.clone());
+    store_signatures_directly(repository.add_chat_signatures(
+        owner(Uuid::new_v4()),
+        "resp_x",
+        vec![provider_signature("ecdsa")],
+    ))
+    .await
+    .unwrap();
+    assert_eq!(inner.0.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+#[allow(
+    clippy::await_holding_lock,
+    reason = "the lock only serializes tests that install the process-wide sink"
+)]
+async fn with_no_queue_installed_signatures_are_stored_as_before() {
+    let _guard = INSTALL_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    uninstall();
+    let inner = Arc::new(HeldSignatures::default());
+    SignatureQueueRepository::new(inner.clone())
+        .add_chat_signatures(
+            owner(Uuid::new_v4()),
+            "chat-3",
+            vec![provider_signature("ecdsa")],
+        )
+        .await
+        .unwrap();
+    assert_eq!(inner.0.lock().unwrap().len(), 1);
 }

@@ -423,13 +423,16 @@ async fn persist_response_attestation(
     request_hash: String,
     response_hash: String,
 ) {
+    // No usage record carries this response's own id, so it is stored directly.
     match tokio::time::timeout(
         RESPONSE_ATTESTATION_STORE_TIMEOUT,
-        attestation_service.store_response_signature(
-            owner,
-            response_id,
-            request_hash,
-            response_hash,
+        services::usage_sink::store_signatures_directly(
+            attestation_service.store_response_signature(
+                owner,
+                response_id,
+                request_hash,
+                response_hash,
+            ),
         ),
     )
     .await

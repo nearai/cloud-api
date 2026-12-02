@@ -14,6 +14,7 @@ mod envelope;
 mod internal_report;
 mod outcomes;
 mod recorder;
+mod signatures;
 mod sink;
 
 use std::sync::{Arc, RwLock};
@@ -26,6 +27,8 @@ pub use envelope::{build_envelope, BuildError};
 pub use internal_report::{publish_report, report_pricing_service, reports_are_published};
 pub use outcomes::{PublishWatch, WatchError};
 pub use recorder::{execute, plan, record, record_with_attempts, Plan};
+use signatures::wire_signatures;
+pub use signatures::{store_signatures_directly, SignatureQueueRepository};
 pub use sink::{MemorySink, SinkError, SqsSink, UsageSink};
 
 pub const METRIC_PUBLISHED: &str = "cloud_api.usage_sink.published";
@@ -114,6 +117,7 @@ pub struct UsageSinkRouter {
     sink: Arc<dyn UsageSink>,
     metrics: Arc<dyn MetricsServiceTrait>,
     outcomes: outcomes::PublishOutcomes,
+    signatures: signatures::SignatureOutbox,
 }
 
 impl UsageSinkRouter {
@@ -127,6 +131,7 @@ impl UsageSinkRouter {
             sink,
             metrics,
             outcomes: outcomes::PublishOutcomes::default(),
+            signatures: signatures::SignatureOutbox::default(),
         }
     }
 

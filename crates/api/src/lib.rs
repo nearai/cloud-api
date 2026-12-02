@@ -429,10 +429,14 @@ pub async fn init_domain_services_with_pool(
         models_repo.clone() as Arc<dyn services::models::ModelsRepository>,
         cloud_platform_catalog.as_ref(),
     );
-    let signature_repo = cloud_platform::signature_repository(
-        attestation_repo.clone() as Arc<dyn services::attestation::ports::AttestationRepository>,
-        cloud_platform.as_ref(),
-    );
+    // A signature waits for the usage message of its chat when a usage queue is installed.
+    let signature_repo = Arc::new(services::usage_sink::SignatureQueueRepository::new(
+        cloud_platform::signature_repository(
+            attestation_repo.clone()
+                as Arc<dyn services::attestation::ports::AttestationRepository>,
+            cloud_platform.as_ref(),
+        ),
+    )) as Arc<dyn services::attestation::ports::AttestationRepository>;
     let cloud_platform_check_api_key =
         cloud_platform::check_api_key_verdicts(cloud_platform.as_ref());
     let authorize_config = middleware::authorize::AuthorizeConfig::from_env()

@@ -1296,7 +1296,7 @@ dependencies = [
 [[package]]
 name = "cloud-platform-events"
 version = "3.0.0"
-source = "git+https://github.com/nearai/cloud-platform-events?rev=52711f8249ad3dda2a31f0523db4887d6cd467b3#52711f8249ad3dda2a31f0523db4887d6cd467b3"
+source = "git+https://github.com/nearai/cloud-platform-events?rev=e7079ce1a9a392a345c3b197c2e027cb89b4d4e8#e7079ce1a9a392a345c3b197c2e027cb89b4d4e8"
 dependencies = [
  "jiff",
  "serde",

@@ -486,11 +486,20 @@ impl Billing {
         );
         let (verdict, recorded) = oneshot::channel();
         let done = runtime.spawn(crate::detached::track(async move {
+            // The signature joins the usage message, so it is stored first. A response with
+            // no usage to record has no message to join and is stored directly.
+            if usage.tokens.is_some() {
+                self.store_signature(usage.id.clone(), digest).await;
+            } else {
+                crate::usage_sink::store_signatures_directly(
+                    self.store_signature(usage.id.clone(), digest),
+                )
+                .await;
+            }
             let outcome = self.record(&usage, reason).await;
             let _ = verdict.send(outcome);
             if outcome == BillingVerdict::Recorded {
                 reservation_outcome.disarm();
-                self.store_signature(usage.id, digest).await;
             }
         }));
         BillingTask { recorded, done }
@@ -555,7 +564,7 @@ impl Billing {
         }
     }
 
-    async fn store_signature(self, id: Option<String>, digest: Option<String>) {
+    async fn store_signature(&self, id: Option<String>, digest: Option<String>) {
         let (Some(id), Some(digest)) = (id, digest) else {
             return;
         };
@@ -569,7 +578,7 @@ impl Billing {
             self.attestation_service.store_response_signature(
                 owner,
                 &id,
-                self.request_hash,
+                self.request_hash.clone(),
                 digest,
             ),
         )

@@ -30,12 +30,12 @@ pub async fn plan(
     minted: Option<Uuid>,
     model_name: &str,
 ) -> Result<Plan, UsageError> {
-    if installed().is_none() {
+    let Some(router) = installed() else {
         if minted.is_some() {
             request.inference_id = minted;
         }
         return Ok(Plan::Db(Box::new(request)));
-    }
+    };
     let Some(inference_id) = minted else {
         tracing::error!(
             organization_id = %request.organization_id,
@@ -54,8 +54,19 @@ pub async fn plan(
             "Usage record carries unsupported state".to_string(),
         ));
     }
-    let body = build_envelope(&request, model_name, inference_id, Timestamp::now())
-        .map_err(|_| UsageError::InternalError("Failed to encode usage message".into()))?;
+    // The signatures of this chat, if any are waiting, ride in the same message.
+    let signatures = match request.provider_request_id.as_deref() {
+        Some(chat_id) => super::wire_signatures(&router, request.organization_id, chat_id),
+        None => Vec::new(),
+    };
+    let body = build_envelope(
+        &request,
+        model_name,
+        inference_id,
+        Timestamp::now(),
+        signatures,
+    )
+    .map_err(|_| UsageError::InternalError("Failed to encode usage message".into()))?;
     Ok(Plan::Publish {
         body,
         inference_id,

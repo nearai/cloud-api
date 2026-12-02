@@ -98,6 +98,7 @@ pub fn build_envelope(
     model_name: &str,
     inference_id: Uuid,
     emitted_at: Timestamp,
+    signatures: Vec<ev::ChatSignatureV2>,
 ) -> Result<String, BuildError> {
     let kind = inference_type(request.inference_type);
     let model = model_name.to_string();
@@ -189,6 +190,7 @@ pub fn build_envelope(
             model_id: request.model_id.hyphenated().to_string(),
             inference_type: kind,
             discount_to_user: None,
+            signatures: (!signatures.is_empty()).then_some(signatures),
             usage,
         },
     }

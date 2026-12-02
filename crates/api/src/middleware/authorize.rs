@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use axum::http::StatusCode;
 use axum::Json;
-use database::cp_client::{Authorization, Authorizer, CpError, Grant};
+use database::cp_client::{Authorization, Authorizer, CpError, Grant, Scope};
 use services::metrics::MetricsServiceTrait;
 
 use super::auth::AuthenticatedApiKey;
@@ -93,7 +93,17 @@ impl Admission {
     /// local checks gave for the same case (401 for a key that is not valid, 402 for a
     /// refused credit or spend check) and 503 when the platform cannot answer.
     pub async fn authenticate(&self, bearer: &str) -> Result<AuthenticatedApiKey, AuthRejection> {
-        let authorization = match self.authorizer.authorize(bearer).await {
+        self.authenticate_scoped(bearer, Scope::Full).await
+    }
+
+    /// [`Self::authenticate`] for a route that is not metered: with [`Scope::Identity`] the
+    /// platform answers the key and its fields and never refuses for credit or spend.
+    pub async fn authenticate_scoped(
+        &self,
+        bearer: &str,
+        scope: Scope,
+    ) -> Result<AuthenticatedApiKey, AuthRejection> {
+        let authorization = match self.authorizer.authorize_scoped(bearer, scope).await {
             Ok(authorization) => authorization,
             Err(error) => {
                 self.count_cp_error(&error);

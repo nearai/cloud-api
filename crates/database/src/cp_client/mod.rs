@@ -15,7 +15,7 @@ pub mod client;
 pub mod config;
 pub mod signature;
 
-pub use authorize::{Authorization, Authorizer, Grant};
+pub use authorize::{Authorization, Authorizer, Grant, Scope};
 pub use catalog::{CatalogModels, InvalidatesCatalog};
 pub use check_api_key::{ApiKeyVerdicts, Verdict};
 pub use client::{

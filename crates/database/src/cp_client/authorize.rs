@@ -83,6 +83,17 @@ impl Authorization {
     }
 }
 
+/// What the platform decides about a key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Scope {
+    /// The identity and the credit and spend check: for metered inference routes.
+    #[default]
+    Full,
+    /// The identity, flags and fields only, never a credit or spend refusal: for routes
+    /// that are not metered.
+    Identity,
+}
+
 pub struct Authorizer {
     client: Arc<CpClient>,
     timeout: Duration,
@@ -93,14 +104,27 @@ impl Authorizer {
         Self { client, timeout }
     }
 
-    /// Asks the platform API about `bearer`. The call is abandoned after the
-    /// configured timeout.
+    /// Asks the platform API about `bearer`, with the credit and spend check. The call is
+    /// abandoned after the configured timeout.
     pub async fn authorize(&self, bearer: &str) -> Result<Authorization, CpError> {
+        self.authorize_scoped(bearer, Scope::Full).await
+    }
+
+    /// [`Self::authorize`] with the scope of the check.
+    pub async fn authorize_scoped(
+        &self,
+        bearer: &str,
+        scope: Scope,
+    ) -> Result<Authorization, CpError> {
+        let query: &[(&str, &str)] = match scope {
+            Scope::Full => &[],
+            Scope::Identity => &[("scope", "identity")],
+        };
         let call = self.client.send_with_deadline(
             CallType::Authorize,
             Method::POST,
             PATH,
-            &[],
+            query,
             Credential::Caller(bearer),
             None,
             Some(self.timeout),
@@ -326,6 +350,35 @@ mod tests {
 
     /// The deadline is the caller's, enforced on a paused clock: nothing here depends on how
     /// long the machine takes.
+    #[tokio::test]
+    async fn an_identity_check_asks_for_the_identity_scope_only() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/check_api_key"))
+            .and(wiremock::matchers::query_param("scope", "identity"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(answer(None)))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/check_api_key"))
+            .respond_with(ResponseTemplate::new(402).set_body_string("{}"))
+            .mount(&server)
+            .await;
+        let authorizer = authorizer(&server, Duration::from_secs(1));
+        assert!(matches!(
+            authorizer
+                .authorize_scoped("sk-x", Scope::Identity)
+                .await
+                .unwrap(),
+            Authorization::Allowed(_)
+        ));
+        assert!(matches!(
+            authorizer.authorize("sk-x").await.unwrap(),
+            Authorization::PaymentRequired(_)
+        ));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_slow_answer_times_out_at_the_configured_deadline() {
         use std::sync::atomic::{AtomicBool, Ordering};

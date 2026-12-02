@@ -1500,7 +1500,7 @@ pub fn build_completion_routes(
                 middleware::rate_limit::anthropic_count_tokens_rate_limit_middleware,
             ))
             .layer(from_fn_with_state(
-                auth_state_middleware.clone(),
+                auth_state_middleware.identity_only(),
                 middleware::auth::anthropic_auth_middleware_with_workspace_context,
             ));
 
@@ -1605,7 +1605,7 @@ pub fn build_completion_routes(
             "public, max-age=30, stale-while-revalidate=120",
         ))
         .layer(from_fn_with_state(
-            auth_state_middleware.clone(),
+            auth_state_middleware.identity_only(),
             middleware::auth::filtered_catalog_middleware,
         ));
 
@@ -1693,7 +1693,7 @@ pub fn build_response_routes(
             middleware::api_key_rate_limit_middleware,
         ))
         .layer(from_fn_with_state(
-            auth_state_middleware.clone(),
+            auth_state_middleware.identity_only(),
             middleware::auth::auth_middleware_with_workspace_context,
         ));
 
@@ -1721,7 +1721,7 @@ pub fn build_unsupported_openai_routes(
             middleware::api_key_rate_limit_middleware,
         ))
         .layer(from_fn_with_state(
-            auth_state_middleware.clone(),
+            auth_state_middleware.identity_only(),
             middleware::auth::auth_middleware_with_workspace_context,
         ))
 }
@@ -1778,14 +1778,14 @@ pub fn build_attestation_routes(
         .route("/signature/{chat_id}", get(get_signature))
         .with_state(attestation_route_state.clone())
         .layer(from_fn_with_state(
-            auth_state_middleware.clone(),
+            auth_state_middleware.identity_only(),
             middleware::auth::auth_middleware_with_workspace_context,
         ));
     let optional_key_routes = Router::new()
         .route("/attestation/report", get(get_attestation_report))
         .with_state(attestation_route_state.clone())
         .layer(from_fn_with_state(
-            auth_state_middleware.clone(),
+            auth_state_middleware.identity_only(),
             middleware::auth::optional_auth_middleware_with_workspace_context,
         ));
 
@@ -1858,7 +1858,7 @@ pub fn build_files_routes(app_state: AppState, auth_state_middleware: &AuthState
     )
     .with_state(app_state)
     .layer(from_fn_with_state(
-        auth_state_middleware.clone(),
+        auth_state_middleware.identity_only(),
         auth_middleware_with_api_key,
     ))
     // File metadata and content are confidential. Keep both the temporary
@@ -1908,7 +1908,7 @@ pub fn build_billing_routes(
         .route("/billing/costs", post(get_billing_costs))
         .with_state(billing_state)
         .layer(from_fn_with_state(
-            auth_state_middleware.clone(),
+            auth_state_middleware.identity_only(),
             middleware::auth::auth_middleware_with_workspace_context,
         ))
 }

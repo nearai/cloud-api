@@ -251,3 +251,91 @@ async fn api_key_requests_are_authenticated_by_the_platform_alone() {
     // A key that is not even well formed never reaches the platform.
     assert_eq!(chat("not-a-key").await.status_code(), 401);
 }
+
+/// Routes that are not metered ask the platform for the key's identity only: an
+/// organization out of credit still gets its answers, while a metered route refuses it.
+#[tokio::test]
+async fn routes_that_are_not_metered_ask_for_the_identity_scope_only() {
+    let cp = MockServer::start().await;
+    let broke = "sk-0000000000000000000000000000ffff";
+    // Identity scope: the key's answer, never a credit refusal.
+    Mock::given(method("POST"))
+        .and(path("/v1/check_api_key"))
+        .and(wiremock::matchers::query_param("scope", "identity"))
+        .and(header("authorization", format!("Bearer {broke}").as_str()))
+        .respond_with(ResponseTemplate::new(200).set_body_string(grant("")))
+        .mount(&cp)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/check_api_key"))
+        .and(header("authorization", format!("Bearer {broke}").as_str()))
+        .respond_with(ResponseTemplate::new(402).set_body_string(
+            r#"{"error":{"message":"No credits available. Please purchase credits to use the API.","type":"no_credits","param":null,"code":null}}"#,
+        ))
+        .mount(&cp)
+        .await;
+    let (server, _database) = platform_authenticated_server(&cp).await;
+    let model = setup_qwen_model(&server).await;
+    let auth = format!("Bearer {broke}");
+
+    let response = server
+        .get("/v1/models")
+        .add_header("Authorization", &auth)
+        .await;
+    assert_eq!(response.status_code(), 200, "models: {}", response.text());
+    let response = server
+        .get("/v1/signature/chatcmpl-none")
+        .add_header("Authorization", &auth)
+        .await;
+    assert_ne!(
+        response.status_code(),
+        402,
+        "signature: {}",
+        response.text()
+    );
+    assert_ne!(response.status_code(), 401);
+    let response = server
+        .get("/v1/attestation/report")
+        .add_header("Authorization", &auth)
+        .await;
+    assert_ne!(response.status_code(), 402, "report: {}", response.text());
+    assert_ne!(response.status_code(), 401);
+    let response = server
+        .get("/v1/responses/resp_none")
+        .add_header("Authorization", &auth)
+        .await;
+    assert_eq!(response.status_code(), 410, "retired: {}", response.text());
+    let response = server
+        .post("/v1/moderations")
+        .add_header("Authorization", &auth)
+        .json(&serde_json::json!({"input": "x"}))
+        .await;
+    assert_eq!(
+        response.status_code(),
+        501,
+        "placeholder: {}",
+        response.text()
+    );
+    let response = server
+        .post("/v1/billing/costs")
+        .add_header("Authorization", &auth)
+        .json(&serde_json::json!({"requestIds": [uuid::Uuid::new_v4()]}))
+        .await;
+    assert_ne!(response.status_code(), 402, "billing: {}", response.text());
+    assert_ne!(response.status_code(), 401);
+    let response = server
+        .get("/v1/files")
+        .add_header("Authorization", &auth)
+        .await;
+    assert_ne!(response.status_code(), 402, "files: {}", response.text());
+    assert_ne!(response.status_code(), 401);
+
+    // A metered route keeps the full check.
+    let response = server
+        .post("/v1/chat/completions")
+        .add_header("Authorization", &auth)
+        .add_header("User-Agent", MOCK_USER_AGENT)
+        .json(&serde_json::json!({"model": model, "messages": [{"role": "user", "content": "Hi"}]}))
+        .await;
+    assert_eq!(response.status_code(), 402);
+}

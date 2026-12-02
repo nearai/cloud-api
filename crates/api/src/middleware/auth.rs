@@ -978,7 +978,7 @@ async fn authenticate_api_key_with_context(
                 )),
             ));
         }
-        return platform.authenticate(api_key).await;
+        return platform.authenticate_scoped(api_key, state.scope).await;
     }
     // First validate the API key material. The parent lookup below is required
     // even after a cache hit so deactivated/deleted parents fail closed immediately.
@@ -1048,6 +1048,8 @@ pub struct AuthState {
     pub admin_tokens_only: bool,
     /// The platform API: when set, API keys are authenticated by it alone.
     pub platform: Option<Arc<super::authorize::Admission>>,
+    /// What the platform decides for a key on the routes this state guards.
+    pub scope: database::cp_client::Scope,
 }
 
 impl AuthState {
@@ -1068,6 +1070,16 @@ impl AuthState {
             encoding_key,
             admin_tokens_only: false,
             platform: None,
+            scope: database::cp_client::Scope::Full,
+        }
+    }
+
+    /// This state for routes that are not metered: the platform answers the key's identity
+    /// and fields and never refuses for credit or spend.
+    pub fn identity_only(&self) -> Self {
+        Self {
+            scope: database::cp_client::Scope::Identity,
+            ..self.clone()
         }
     }
 

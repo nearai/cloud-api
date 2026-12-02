@@ -3,9 +3,6 @@
 //! `ADMISSION_AUTHORIZE` selects:
 //! - `local` (default): the local checks decide and the platform API is never
 //!   called. Nothing in this module is constructed.
-//! - `shadow`: the local checks decide. For a sampled share of requests the
-//!   platform API decision is fetched in a spawned task that nothing waits
-//!   for, and only a counter comparing the two outcomes is recorded.
 //! - `cp_with_local_fallback`: the platform API decides; when it cannot answer
 //!   (error, timeout, open breaker) the local checks decide.
 //! - `cp`: the platform API decides; when it cannot answer the request gets 503.
@@ -16,7 +13,6 @@
 //! case.
 
 use std::future::Future;
-use std::hash::{BuildHasher, Hasher};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,24 +20,17 @@ use axum::http::StatusCode;
 use axum::Json;
 use database::cp_client::{Authorization, Authorizer, CpError};
 use services::metrics::MetricsServiceTrait;
-use tokio::sync::Semaphore;
 
 use crate::models::ErrorResponse;
 
 /// The rejection shape the usage checks use.
 pub type Rejection = (StatusCode, Json<ErrorResponse>);
 
-pub const METRIC_AUTHORIZE_SHADOW: &str = "cloud_api.authorize.shadow";
 pub const METRIC_AUTHORIZE_CP_ERRORS: &str = "cloud_api.authorize.cp_errors";
-
-/// Shadow comparisons in flight at once; beyond it a sampled request is not
-/// compared, so a slow the platform API never accumulates tasks.
-const MAX_SHADOW_IN_FLIGHT: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthorizeMode {
     Local,
-    Shadow,
     CpWithLocalFallback,
     Cp,
 }
@@ -50,12 +39,10 @@ impl AuthorizeMode {
     fn parse(value: &str) -> Result<Self, String> {
         match value {
             "local" => Ok(Self::Local),
-            "shadow" => Ok(Self::Shadow),
             "cp_with_local_fallback" => Ok(Self::CpWithLocalFallback),
             "cp" => Ok(Self::Cp),
             _ => Err(
-                "ADMISSION_AUTHORIZE must be one of local, shadow, cp_with_local_fallback, cp"
-                    .to_string(),
+                "ADMISSION_AUTHORIZE must be one of local, cp_with_local_fallback, cp".to_string(),
             ),
         }
     }
@@ -65,8 +52,6 @@ impl AuthorizeMode {
 pub struct AuthorizeConfig {
     pub mode: AuthorizeMode,
     pub timeout: Duration,
-    /// Share of requests compared in `shadow`, 0 to 100.
-    pub shadow_sample_pct: u8,
 }
 
 impl Default for AuthorizeConfig {
@@ -74,7 +59,6 @@ impl Default for AuthorizeConfig {
         Self {
             mode: AuthorizeMode::Local,
             timeout: Duration::from_millis(1000),
-            shadow_sample_pct: 1,
         }
     }
 }
@@ -101,15 +85,6 @@ impl AuthorizeConfig {
             }
             config.timeout = Duration::from_millis(ms);
         }
-        if let Some(value) = get("ADMISSION_SHADOW_SAMPLE_PCT").filter(|v| !v.trim().is_empty()) {
-            let pct: u8 = value
-                .trim()
-                .parse()
-                .ok()
-                .filter(|pct| *pct <= 100)
-                .ok_or("ADMISSION_SHADOW_SAMPLE_PCT must be a whole number from 0 to 100")?;
-            config.shadow_sample_pct = pct;
-        }
         Ok(config)
     }
 }
@@ -118,9 +93,7 @@ impl AuthorizeConfig {
 pub struct Admission {
     mode: AuthorizeMode,
     authorizer: Arc<Authorizer>,
-    sample_pct: u8,
     metrics: Arc<dyn MetricsServiceTrait>,
-    shadow_slots: Arc<Semaphore>,
 }
 
 impl Admission {
@@ -142,7 +115,6 @@ impl Admission {
                 cloud_platform.client.clone(),
                 config.timeout,
             )),
-            config.shadow_sample_pct,
             metrics,
         ))))
     }
@@ -150,15 +122,12 @@ impl Admission {
     pub fn new(
         mode: AuthorizeMode,
         authorizer: Arc<Authorizer>,
-        sample_pct: u8,
         metrics: Arc<dyn MetricsServiceTrait>,
     ) -> Self {
         Self {
             mode,
             authorizer,
-            sample_pct,
             metrics,
-            shadow_slots: Arc::new(Semaphore::new(MAX_SHADOW_IN_FLIGHT)),
         }
     }
 
@@ -171,13 +140,6 @@ impl Admission {
     ) -> Result<(), Rejection> {
         match self.mode {
             AuthorizeMode::Local => local.await,
-            AuthorizeMode::Shadow => {
-                let local = local.await;
-                if let Some(bearer) = bearer {
-                    self.compare_in_background(bearer, &local);
-                }
-                local
-            }
             AuthorizeMode::CpWithLocalFallback => match self.ask(bearer).await {
                 Ok(answer) => answer,
                 Err(error) => {
@@ -212,71 +174,6 @@ impl Admission {
             "platform authorize unavailable"
         );
     }
-
-    /// Never awaited by the request: the call and the comparison run in their
-    /// own task, and a request that finds no free slot is simply not compared.
-    fn compare_in_background(&self, bearer: &str, local: &Result<(), Rejection>) {
-        if !sampled(self.sample_pct, unit_interval()) {
-            return;
-        }
-        let Ok(permit) = self.shadow_slots.clone().try_acquire_owned() else {
-            return;
-        };
-        let authorizer = self.authorizer.clone();
-        let metrics = self.metrics.clone();
-        let bearer = bearer.to_owned();
-        let local_status = local.as_ref().err().map(|(status, _)| *status);
-        let local_type = local
-            .as_ref()
-            .err()
-            .map(|(_, Json(body))| body.error.r#type.clone());
-        tokio::spawn(async move {
-            let _permit = permit;
-            let cp = authorizer.authorize(&bearer).await;
-            record_comparison(&*metrics, local_status, local_type.as_deref(), cp);
-        });
-    }
-}
-
-fn record_comparison(
-    metrics: &dyn MetricsServiceTrait,
-    local_status: Option<StatusCode>,
-    local_type: Option<&str>,
-    cp: Result<Authorization, CpError>,
-) {
-    let local_label = local_status.unwrap_or(StatusCode::OK).as_u16();
-    let (cp_label, kind) = match &cp {
-        Err(error) => ("error".to_string(), error.kind()),
-        Ok(answer) => {
-            let status = answer.status();
-            let agrees = status == local_status.unwrap_or(StatusCode::OK)
-                && match answer {
-                    Authorization::PaymentRequired(body) => {
-                        error_type(body).as_deref() == local_type
-                    }
-                    _ => true,
-                };
-            (
-                status.as_u16().to_string(),
-                if agrees { "match" } else { "mismatch" },
-            )
-        }
-    };
-    metrics.record_count(
-        METRIC_AUTHORIZE_SHADOW,
-        1,
-        &[
-            &format!("local_status:{local_label}"),
-            &format!("cp_status:{cp_label}"),
-            &format!("kind:{kind}"),
-        ],
-    );
-}
-
-fn error_type(body: &[u8]) -> Option<String> {
-    serde_json::from_slice::<ErrorResponse>(body)
-        .ok()
-        .map(|parsed| parsed.error.r#type)
 }
 
 /// The local path's answer for the case the platform API decided. A refusal
@@ -309,25 +206,11 @@ fn unavailable() -> Rejection {
     )
 }
 
-fn sampled(pct: u8, unit: f64) -> bool {
-    unit * 100.0 < f64::from(pct)
-}
-
-/// A random number in [0, 1). Sampling only has to be spread out, so the std
-/// hasher's per-instance random seed is enough.
-fn unit_interval() -> f64 {
-    let bits = std::collections::hash_map::RandomState::new()
-        .build_hasher()
-        .finish();
-    (bits >> 11) as f64 / (1u64 << 53) as f64
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use axum::response::IntoResponse;
     use services::metrics::capturing::CapturingMetricsService;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use wiremock::matchers::any;
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -341,11 +224,10 @@ mod tests {
     }
 
     #[test]
-    fn defaults_are_local_one_second_one_percent() {
+    fn defaults_are_local_and_one_second() {
         let config = AuthorizeConfig::from_lookup(|_| None).unwrap();
         assert_eq!(config.mode, AuthorizeMode::Local);
         assert_eq!(config.timeout, Duration::from_millis(1000));
-        assert_eq!(config.shadow_sample_pct, 1);
         assert_eq!(config, AuthorizeConfig::default());
     }
 
@@ -353,21 +235,18 @@ mod tests {
     fn every_mode_and_setting_parses_and_bad_values_name_the_setting() {
         for (text, mode) in [
             ("local", AuthorizeMode::Local),
-            ("shadow", AuthorizeMode::Shadow),
             ("cp_with_local_fallback", AuthorizeMode::CpWithLocalFallback),
             ("cp", AuthorizeMode::Cp),
         ] {
             assert_eq!(AuthorizeMode::parse(text), Ok(mode));
         }
         let config = AuthorizeConfig::from_lookup(lookup(&[
-            ("ADMISSION_AUTHORIZE", "shadow"),
+            ("ADMISSION_AUTHORIZE", "cp"),
             ("ADMISSION_AUTHORIZE_TIMEOUT_MS", "250"),
-            ("ADMISSION_SHADOW_SAMPLE_PCT", "100"),
         ]))
         .unwrap();
-        assert_eq!(config.mode, AuthorizeMode::Shadow);
+        assert_eq!(config.mode, AuthorizeMode::Cp);
         assert_eq!(config.timeout, Duration::from_millis(250));
-        assert_eq!(config.shadow_sample_pct, 100);
 
         for (pairs, setting) in [
             (
@@ -377,10 +256,6 @@ mod tests {
             (
                 &[("ADMISSION_AUTHORIZE_TIMEOUT_MS", "0")][..],
                 "ADMISSION_AUTHORIZE_TIMEOUT_MS",
-            ),
-            (
-                &[("ADMISSION_SHADOW_SAMPLE_PCT", "101")][..],
-                "ADMISSION_SHADOW_SAMPLE_PCT",
             ),
         ] {
             let pairs: Vec<(String, String)> = pairs
@@ -407,19 +282,11 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        let shadow = AuthorizeConfig {
-            mode: AuthorizeMode::Shadow,
+        let cp = AuthorizeConfig {
+            mode: AuthorizeMode::Cp,
             ..AuthorizeConfig::default()
         };
-        assert!(Admission::build(&shadow, None, metrics).is_err());
-    }
-
-    #[test]
-    fn sampling_follows_the_percentage() {
-        assert!(!sampled(0, 0.0));
-        assert!(sampled(100, 0.999_999));
-        assert!(sampled(1, 0.009));
-        assert!(!sampled(1, 0.011));
+        assert!(Admission::build(&cp, None, metrics).is_err());
     }
 
     fn local_reject(status: StatusCode, message: &str, kind: &str) -> Rejection {
@@ -441,7 +308,6 @@ mod tests {
     fn setup(
         server: &MockServer,
         mode: AuthorizeMode,
-        pct: u8,
         timeout: Duration,
     ) -> (Admission, Arc<CapturingMetricsService>) {
         let metrics = Arc::new(CapturingMetricsService::new());
@@ -458,7 +324,6 @@ mod tests {
             Admission::new(
                 mode,
                 Arc::new(Authorizer::new(client, timeout)),
-                pct,
                 metrics.clone(),
             ),
             metrics,
@@ -509,7 +374,7 @@ mod tests {
                 let local = local_reject(status, message, kind);
                 let wire = serde_json::to_string(&local.1 .0).unwrap();
                 serve(&server, ResponseTemplate::new(402).set_body_string(wire)).await;
-                let (admission, _) = setup(&server, mode, 0, Duration::from_secs(1));
+                let (admission, _) = setup(&server, mode, Duration::from_secs(1));
                 let got = admission
                     .decide(Some("sk-a"), async { panic!("local must not run") })
                     .await
@@ -519,7 +384,7 @@ mod tests {
 
             let server = MockServer::start().await;
             serve(&server, ResponseTemplate::new(200).set_body_string(ALLOWED)).await;
-            let (admission, _) = setup(&server, mode, 0, Duration::from_secs(1));
+            let (admission, _) = setup(&server, mode, Duration::from_secs(1));
             assert!(admission
                 .decide(Some("sk-a"), async { panic!("local must not run") })
                 .await
@@ -527,7 +392,7 @@ mod tests {
 
             let server = MockServer::start().await;
             serve(&server, ResponseTemplate::new(401)).await;
-            let (admission, _) = setup(&server, mode, 0, Duration::from_secs(1));
+            let (admission, _) = setup(&server, mode, Duration::from_secs(1));
             let got = admission
                 .decide(Some("sk-a"), async { panic!("local must not run") })
                 .await
@@ -553,7 +418,7 @@ mod tests {
             let server = MockServer::start().await;
             serve(&server, template).await;
             let (admission, metrics) =
-                setup(&server, AuthorizeMode::Cp, 0, Duration::from_millis(100));
+                setup(&server, AuthorizeMode::Cp, Duration::from_millis(100));
             let got = admission
                 .decide(Some("sk-a"), async { panic!("local must not run") })
                 .await
@@ -567,7 +432,7 @@ mod tests {
         }
         // No caller credential in scope is the same refusal.
         let server = MockServer::start().await;
-        let (admission, _) = setup(&server, AuthorizeMode::Cp, 0, Duration::from_secs(1));
+        let (admission, _) = setup(&server, AuthorizeMode::Cp, Duration::from_secs(1));
         let got = admission.decide(None, async { Ok(()) }).await.unwrap_err();
         assert_eq!(got.0, StatusCode::SERVICE_UNAVAILABLE);
     }
@@ -583,7 +448,6 @@ mod tests {
             let (admission, _) = setup(
                 &server,
                 AuthorizeMode::CpWithLocalFallback,
-                0,
                 Duration::from_millis(100),
             );
             assert!(admission
@@ -605,97 +469,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn shadow_mode_returns_the_local_answer_and_records_one_comparison() {
-        let server = MockServer::start().await;
-        serve(&server, ResponseTemplate::new(200).set_body_string(ALLOWED)).await;
-        let (admission, metrics) =
-            setup(&server, AuthorizeMode::Shadow, 100, Duration::from_secs(1));
-        let local_calls = AtomicUsize::new(0);
-        let got = admission
-            .decide(Some("sk-a"), async {
-                local_calls.fetch_add(1, Ordering::SeqCst);
-                Err(local_reject(
-                    StatusCode::PAYMENT_REQUIRED,
-                    "m",
-                    "no_credits",
-                ))
-            })
-            .await
-            .unwrap_err();
-        assert_eq!(got.0, StatusCode::PAYMENT_REQUIRED);
-        assert_eq!(local_calls.load(Ordering::SeqCst), 1);
-        let tags = wait_for_comparison(&metrics).await;
-        assert_eq!(
-            tags,
-            vec![
-                "local_status:402".to_string(),
-                "cp_status:200".to_string(),
-                "kind:mismatch".to_string()
-            ]
-        );
-    }
-
-    #[tokio::test]
-    async fn shadow_mode_never_waits_for_cloud_platform_and_labels_errors() {
-        let server = MockServer::start().await;
-        serve(
-            &server,
-            ResponseTemplate::new(200)
-                .set_body_string(ALLOWED)
-                .set_delay(Duration::from_millis(400)),
-        )
-        .await;
-        let (admission, metrics) =
-            setup(&server, AuthorizeMode::Shadow, 100, Duration::from_secs(2));
-        let started = std::time::Instant::now();
-        assert!(admission
-            .decide(Some("sk-a"), async { Ok(()) })
-            .await
-            .is_ok());
-        assert!(started.elapsed() < Duration::from_millis(200));
-        let tags = wait_for_comparison(&metrics).await;
-        assert_eq!(tags[1..], ["cp_status:200", "kind:match"]);
-
-        // A failing the platform API leaves the answer untouched and is counted.
-        let server = MockServer::start().await;
-        serve(&server, ResponseTemplate::new(500)).await;
-        let (admission, metrics) =
-            setup(&server, AuthorizeMode::Shadow, 100, Duration::from_secs(1));
-        assert!(admission
-            .decide(Some("sk-a"), async { Ok(()) })
-            .await
-            .is_ok());
-        let tags = wait_for_comparison(&metrics).await;
-        assert_eq!(
-            tags,
-            vec![
-                "local_status:200".to_string(),
-                "cp_status:error".to_string(),
-                "kind:status".to_string()
-            ]
-        );
-    }
-
-    #[tokio::test]
-    async fn shadow_mode_at_zero_percent_makes_no_call() {
-        let server = MockServer::start().await;
-        Mock::given(any())
-            .respond_with(ResponseTemplate::new(200).set_body_string(ALLOWED))
-            .expect(0)
-            .mount(&server)
-            .await;
-        let (admission, metrics) = setup(&server, AuthorizeMode::Shadow, 0, Duration::from_secs(1));
-        for _ in 0..20 {
-            assert!(admission
-                .decide(Some("sk-a"), async { Ok(()) })
-                .await
-                .is_ok());
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(metrics.get_metrics().is_empty());
-    }
-
-    #[tokio::test]
     async fn local_mode_runs_only_the_local_check() {
         let server = MockServer::start().await;
         Mock::given(any())
@@ -703,24 +476,10 @@ mod tests {
             .expect(0)
             .mount(&server)
             .await;
-        let (admission, _) = setup(&server, AuthorizeMode::Local, 100, Duration::from_secs(1));
+        let (admission, _) = setup(&server, AuthorizeMode::Local, Duration::from_secs(1));
         assert!(admission
             .decide(Some("sk-a"), async { Ok(()) })
             .await
             .is_ok());
-    }
-
-    async fn wait_for_comparison(metrics: &CapturingMetricsService) -> Vec<String> {
-        for _ in 0..100 {
-            if let Some(found) = metrics
-                .get_metrics()
-                .iter()
-                .find(|m| m.name == METRIC_AUTHORIZE_SHADOW)
-            {
-                return found.tags.clone();
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        panic!("no comparison recorded");
     }
 }

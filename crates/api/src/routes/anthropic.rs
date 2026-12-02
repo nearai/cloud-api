@@ -205,6 +205,8 @@ struct NativeBillingContext {
     provider_attribution: ProviderAttribution,
     cache_write_cost_per_token: i64,
     estimate_incomplete_streams: bool,
+    /// The id minted for this request's usage record when it goes to the queue sink.
+    minted_inference_id: Option<Uuid>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -416,27 +418,31 @@ fn spawn_native_usage_recording(
         context.budget_id,
     );
     let task_handle = handle.clone();
+    // A record published to the queue keeps the stream cap of the chat path, so its
+    // attempts are not cut short; a database write keeps its short one.
+    let cap = if context.minted_inference_id.is_some() {
+        Duration::from_secs(30)
+    } else {
+        Duration::from_secs(2)
+    };
+    // Counted from now, so a shutdown drain waits for it even before the thread starts.
+    let tracked = services::detached::track(async move {
+        match tokio::time::timeout(cap, record_native_usage(context, usage, stop_reason)).await {
+            Ok(Ok(())) => outcome.disarm(),
+            Ok(Err(_)) => {
+                tracing::error!(
+                    error_kind = "usage_write_failed",
+                    "Failed to record native Anthropic stream usage"
+                );
+            }
+            Err(_) => {
+                tracing::error!("Timed out recording native Anthropic stream usage");
+            }
+        }
+    });
     let spawned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         handle.spawn_blocking(move || {
-            task_handle.block_on(async move {
-                match tokio::time::timeout(
-                    Duration::from_secs(2),
-                    record_native_usage(context, usage, stop_reason),
-                )
-                .await
-                {
-                    Ok(Ok(())) => outcome.disarm(),
-                    Ok(Err(_)) => {
-                        tracing::error!(
-                            error_kind = "usage_write_failed",
-                            "Failed to record native Anthropic stream usage"
-                        );
-                    }
-                    Err(_) => {
-                        tracing::error!("Timed out recording native Anthropic stream usage");
-                    }
-                }
-            });
+            task_handle.block_on(tracked);
         });
     }));
     if spawned.is_err() {
@@ -763,6 +769,7 @@ async fn handle_request(
         provider_attribution: served.provider_attribution,
         cache_write_cost_per_token: seed.cache_write_cost_per_token,
         estimate_incomplete_streams: app_state.config.usage_estimate_incomplete_streams,
+        minted_inference_id: services::usage_sink::mint_for(api_key.organization.id.0),
     });
 
     build_upstream_response(
@@ -1230,12 +1237,15 @@ async fn build_upstream_response(
             }
         };
         let reason = usage.stop_reason.clone().unwrap_or(StopReason::Incomplete);
-        let inference_id = usage.inference_id();
+        let inference_id = services::usage_sink::exposed_id(
+            billing.as_ref().and_then(|b| b.minted_inference_id),
+            usage.inference_id(),
+        );
         let message_id = usage.provider_request_id.clone();
         let response_hash = signatures::body_hash(&bytes);
         // Once a full response has arrived, cancellation must not interrupt
         // billing or receipt storage. Only hashes/IDs enter the signing task.
-        let finalized = tokio::spawn(async move {
+        let finalized = tokio::spawn(services::detached::track(async move {
             if let Some(billing) = billing {
                 record_native_usage(billing, usage, reason).await?;
             }
@@ -1243,7 +1253,7 @@ async fn build_upstream_response(
                 signing.store(id, response_hash).await;
             }
             Ok::<_, services::usage::UsageError>(())
-        })
+        }))
         .await;
         let failed = match finalized {
             Ok(Ok(())) => false,
@@ -1277,6 +1287,7 @@ async fn build_upstream_response(
         return response_from_bytes(status, upstream.headers, bytes, alias_from, inference_id);
     }
 
+    let minted_inference_id = billing.as_ref().and_then(|b| b.minted_inference_id);
     let mut inference_id = None;
     let body = if status.is_success() && endpoint == AnthropicRawEndpoint::Messages && stream {
         // Construct the billing-owning stream before the first await so a
@@ -1297,7 +1308,10 @@ async fn build_upstream_response(
             outcome.disarm();
         }
         let _ = tokio::time::timeout(STREAM_ID_PEEK_TIMEOUT, usage_stream.peek_message_id()).await;
-        inference_id = usage_stream.parser.usage.inference_id();
+        inference_id = services::usage_sink::exposed_id(
+            minted_inference_id,
+            usage_stream.parser.usage.inference_id(),
+        );
         if inference_id.is_none() {
             tracing::warn!(
                 "Native Anthropic stream did not reveal a message id before response start"
@@ -1384,7 +1398,10 @@ async fn record_native_usage(
     // clients can look the request up via /v1/billing/costs, exactly like the
     // OpenAI-compatible plane. Random fallback keeps the row when the
     // upstream response carried no id.
-    let inference_id = usage.inference_id().unwrap_or_else(Uuid::new_v4);
+    let inference_id = context
+        .minted_inference_id
+        .or_else(|| usage.inference_id())
+        .unwrap_or_else(Uuid::new_v4);
     let request = RecordUsageServiceRequest {
         budget_id: context.budget_id,
         input_tokens,
@@ -1409,11 +1426,12 @@ async fn record_native_usage(
         )
     };
 
-    context
-        .usage_service
-        .record_usage(request)
-        .await
-        .map(|_| ())
+    services::usage_sink::record(
+        context.usage_service.as_ref(),
+        request,
+        context.minted_inference_id,
+    )
+    .await
 }
 
 fn response_from_bytes(
@@ -2248,6 +2266,7 @@ redact-thinking-2026-02-12";
             provider_attribution: ProviderAttribution::default(),
             cache_write_cost_per_token: 0,
             estimate_incomplete_streams: true,
+            minted_inference_id: None,
         }
     }
 
@@ -2332,6 +2351,101 @@ redact-thinking-2026-02-12";
         assert_eq!(recorded.stop_reason, Some(StopReason::Completed));
         assert_eq!(recorded.input_tokens, 4);
         assert_eq!(recorded.output_tokens, 9);
+    }
+
+    struct OneModel;
+
+    #[async_trait::async_trait]
+    impl services::usage::ModelRepository for OneModel {
+        async fn get_model_by_name(
+            &self,
+            _: &str,
+        ) -> anyhow::Result<Option<services::usage::ports::ModelPricing>> {
+            Ok(None)
+        }
+        async fn get_model_by_id(
+            &self,
+            id: Uuid,
+        ) -> anyhow::Result<Option<services::usage::ports::ModelPricing>> {
+            Ok(Some(services::usage::ports::ModelPricing {
+                id,
+                model_name: "claude-test".to_string(),
+                input_cost_per_token: 1,
+                output_cost_per_token: 1,
+                cost_per_image: 0,
+                cache_read_cost_per_token: None,
+                text_pricing: None,
+            }))
+        }
+    }
+
+    struct AuditOnly;
+    impl services::usage_sink::AdmissionModes for AuditOnly {
+        fn mode(&self, _: Uuid) -> Option<services::usage::budget::policy::AdmissionMode> {
+            Some(services::usage::budget::policy::AdmissionMode::Audit)
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_queue_sink_stream_exposes_and_publishes_the_minted_id() {
+        let sink = Arc::new(services::usage_sink::MemorySink::default());
+        services::usage_sink::install_from_config(
+            services::usage_sink::UsageSinkConfig {
+                mode: services::usage_sink::SinkMode::Sqs,
+                orgs: services::usage_sink::OrgSelection::All,
+                max_attempts: 2,
+                queue_url: Some("queue-location".into()),
+                credentials_url: None,
+                region: None,
+            },
+            sink.clone(),
+            Arc::new(OneModel),
+            Some(Arc::new(AuditOnly)),
+            Arc::new(services::metrics::capturing::CapturingMetricsService::new()),
+        );
+        let usage_service = Arc::new(RecordingUsageService::default());
+        let mut context = billing_context(usage_service.clone());
+        context.budget_id = None;
+        let minted = services::usage_sink::mint_for(context.organization_id)
+            .expect("the organization is on the queue sink");
+        context.minted_inference_id = Some(minted);
+        let mut stream = usage_stream_over(
+            vec![
+                Ok(Bytes::from_static(
+                    b"data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_stream\",\"usage\":{\"input_tokens\":4}}}\n\n",
+                )),
+                Ok(Bytes::from_static(
+                    b"data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":9}}\n\n",
+                )),
+            ],
+            Some(context),
+        );
+        stream.peek_message_id().await;
+        // The header id: the minted one wins over the id derived from the message id.
+        assert_eq!(
+            services::usage_sink::exposed_id(Some(minted), stream.parser.usage.inference_id()),
+            Some(minted)
+        );
+
+        use futures_util::StreamExt as _;
+        let mut stream = Box::pin(stream);
+        while let Some(item) = stream.next().await {
+            item.unwrap();
+        }
+        drop(stream);
+        for _ in 0..100 {
+            if !sink.sent().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let sent = sink.sent();
+        assert_eq!(sent.len(), 1);
+        let message: serde_json::Value = serde_json::from_str(&sent[0]).unwrap();
+        assert_eq!(message["usage"]["inference_id"], minted.to_string());
+        assert_eq!(message["usage"]["id"], "msg_stream");
+        assert!(usage_service.records.lock().unwrap().is_empty());
+        services::usage_sink::uninstall();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

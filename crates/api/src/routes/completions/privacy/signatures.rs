@@ -4,10 +4,23 @@ use super::*;
 pub(super) struct PrivacyIdentity {
     pub response_id: Option<String>,
     pub inference_id: Uuid,
+    /// The id minted for the queue sink; `inference_id` is then this.
+    pub minted_inference_id: Option<Uuid>,
 }
 
 impl PrivacyIdentity {
+    #[cfg(test)]
     pub fn from_response(bytes: &[u8]) -> Self {
+        Self::from_response_minted(bytes, None)
+    }
+
+    /// The identity of a response billed to `org`: its usage record is minted for the
+    /// queue sink when the organization uses it.
+    pub fn from_response_for(bytes: &[u8], org: Uuid) -> Self {
+        Self::from_response_minted(bytes, services::usage_sink::mint_for(org))
+    }
+
+    fn from_response_minted(bytes: &[u8], minted_inference_id: Option<Uuid>) -> Self {
         #[derive(serde::Deserialize)]
         struct Identity {
             id: Option<String>,
@@ -18,13 +31,16 @@ impl PrivacyIdentity {
             // Usage stores provider_request_id in VARCHAR(255). Do not let
             // malformed metadata break otherwise usable classification data.
             .filter(|id| !id.is_empty() && id.len() <= 255 && !id.chars().any(char::is_control));
-        let inference_id = response_id
-            .as_deref()
-            .map(hash_inference_id_to_uuid)
-            .unwrap_or_else(Uuid::new_v4);
+        let inference_id = minted_inference_id.unwrap_or_else(|| {
+            response_id
+                .as_deref()
+                .map(hash_inference_id_to_uuid)
+                .unwrap_or_else(Uuid::new_v4)
+        });
         Self {
             response_id,
             inference_id,
+            minted_inference_id,
         }
     }
 }
@@ -124,6 +140,68 @@ mod tests {
             PrivacyIdentity::from_response(br#"{ "data":[], "id":"privacy-upstream-123" }"#);
         assert_eq!(identity.response_id.as_deref(), Some(id));
         assert_eq!(identity.inference_id, hash_inference_id_to_uuid(id));
+    }
+
+    struct NoModels;
+
+    #[async_trait::async_trait]
+    impl services::usage::ModelRepository for NoModels {
+        async fn get_model_by_name(
+            &self,
+            _: &str,
+        ) -> anyhow::Result<Option<services::usage::ports::ModelPricing>> {
+            Ok(None)
+        }
+        async fn get_model_by_id(
+            &self,
+            _: Uuid,
+        ) -> anyhow::Result<Option<services::usage::ports::ModelPricing>> {
+            Ok(None)
+        }
+    }
+
+    struct Off;
+    impl services::usage_sink::AdmissionModes for Off {
+        fn mode(&self, _: Uuid) -> Option<services::usage::budget::policy::AdmissionMode> {
+            Some(services::usage::budget::policy::AdmissionMode::Off)
+        }
+    }
+
+    #[test]
+    fn a_queue_sink_organization_exposes_and_records_one_minted_id() {
+        let body = br#"{"data":[],"id":"privacy-upstream-123"}"#;
+        // Default sink: the id derived from the upstream id, as before.
+        let db = PrivacyIdentity::from_response_for(body, Uuid::new_v4());
+        assert_eq!(db.minted_inference_id, None);
+        assert_eq!(
+            db.inference_id,
+            hash_inference_id_to_uuid("privacy-upstream-123")
+        );
+
+        services::usage_sink::install_from_config(
+            services::usage_sink::UsageSinkConfig {
+                mode: services::usage_sink::SinkMode::Sqs,
+                orgs: services::usage_sink::OrgSelection::All,
+                max_attempts: 1,
+                queue_url: Some("queue-location".into()),
+                credentials_url: None,
+                region: None,
+            },
+            Arc::new(services::usage_sink::MemorySink::default()),
+            Arc::new(NoModels),
+            Some(Arc::new(Off)),
+            Arc::new(services::metrics::capturing::CapturingMetricsService::new()),
+        );
+        let queued = PrivacyIdentity::from_response_for(body, Uuid::new_v4());
+        services::usage_sink::uninstall();
+        // The header and the usage record both read this one id; the receipt key stays
+        // the upstream id.
+        assert_eq!(queued.minted_inference_id, Some(queued.inference_id));
+        assert_ne!(
+            queued.inference_id,
+            hash_inference_id_to_uuid("privacy-upstream-123")
+        );
+        assert_eq!(queued.response_id.as_deref(), Some("privacy-upstream-123"));
     }
 
     #[test]

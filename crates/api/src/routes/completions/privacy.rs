@@ -282,6 +282,7 @@ async fn settle_privacy_usage(
         app_state.usage_service.clone(),
         usage_request,
         endpoint.label(),
+        identity.minted_inference_id,
     )
     .await?;
 
@@ -328,7 +329,7 @@ struct PrivacyClassifyResponseDoc {
     tag = "Privacy",
     request_body = PrivacyClassifyRequestDoc,
     responses(
-        (status = 200, description = "Classification supports a Gateway receipt keyed by a valid upstream id. Inference-Id is the billing key.", body = PrivacyClassifyResponseDoc, headers(("Inference-Id" = String, description = "Billing UUID derived from the response id; random fallback if the upstream has no valid id"))),
+        (status = 200, description = "Classification supports a Gateway receipt keyed by a valid upstream id. Inference-Id is the billing key.", body = PrivacyClassifyResponseDoc, headers(("Inference-Id" = String, description = "Billing UUID of the usage record, usable with /v1/billing/costs"))),
         (status = 400, description = "Invalid request", body = ErrorResponse),
         (status = 401, description = "Unauthorized", body = ErrorResponse),
         (status = 404, description = "Model not found", body = ErrorResponse),
@@ -434,7 +435,8 @@ pub async fn privacy_classify(
             let token_sum_i64: i64 = services::auto_redact::parse_usage_entries(&response_bytes)
                 .iter()
                 .fold(0i64, |acc, e| acc.saturating_add(e.input_tokens));
-            let identity = PrivacyIdentity::from_response(&response_bytes);
+            let identity =
+                PrivacyIdentity::from_response_for(&response_bytes, api_key.organization.id.0);
             signatures::finalize(
                 app_state,
                 api_key,
@@ -506,7 +508,7 @@ struct PrivacyRedactResponseDoc {
     tag = "Privacy",
     request_body = PrivacyRedactRequestDoc,
     responses(
-        (status = 200, description = "Redacted text supports a Gateway receipt keyed by a valid upstream id. Inference-Id is the billing key.", body = PrivacyRedactResponseDoc, headers(("Inference-Id" = String, description = "Billing UUID derived from the response id; random fallback if the upstream has no valid id"))),
+        (status = 200, description = "Redacted text supports a Gateway receipt keyed by a valid upstream id. Inference-Id is the billing key.", body = PrivacyRedactResponseDoc, headers(("Inference-Id" = String, description = "Billing UUID of the usage record, usable with /v1/billing/costs"))),
         (status = 400, description = "Invalid request", body = ErrorResponse),
         (status = 401, description = "Unauthorized", body = ErrorResponse),
         (status = 404, description = "Model not found", body = ErrorResponse),
@@ -752,7 +754,7 @@ pub async fn privacy_redact(
     let token_sum_i64: i64 = per_index_tokens
         .values()
         .fold(0i64, |acc, t| acc.saturating_add(*t));
-    let identity = PrivacyIdentity::from_response(&response_bytes);
+    let identity = PrivacyIdentity::from_response_for(&response_bytes, api_key.organization.id.0);
 
     let data: Vec<serde_json::Value> = redacted
         .into_iter()

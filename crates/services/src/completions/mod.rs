@@ -86,7 +86,7 @@ fn spawn_usage_write<F>(
 where
     F: Future<Output = Result<(), crate::usage::UsageError>> + Send + 'static,
 {
-    handle.spawn(async move {
+    handle.spawn(crate::detached::track(async move {
         match tokio::time::timeout(hard_cap, write).await {
             Ok(Ok(())) => {}
             Ok(Err(_)) => {
@@ -101,7 +101,7 @@ where
                 );
             }
         }
-    })
+    }))
 }
 
 fn get_input_bucket(token_count: i32) -> &'static str {
@@ -167,6 +167,9 @@ where
     saw_upstream_done_marker: bool,
     /// Response ID when called from Responses API (for usage tracking FK)
     response_id: Option<ResponseId>,
+    /// Id minted for this usage record when it goes to the queue sink; `None` keeps the
+    /// database write and its id.
+    minted_inference_id: Option<Uuid>,
     /// Last finish_reason from provider (e.g., "stop", "length", "tool_calls")
     last_finish_reason: Option<inference_providers::FinishReason>,
     /// Last error from provider (for determining stop_reason)
@@ -396,10 +399,13 @@ where
             }
         };
 
-        let inference_id = chat_id
-            .as_deref()
-            .map(hash_inference_id_to_uuid)
-            .unwrap_or_else(Uuid::new_v4);
+        let minted_inference_id = self.minted_inference_id;
+        let inference_id = minted_inference_id.unwrap_or_else(|| {
+            chat_id
+                .as_deref()
+                .map(hash_inference_id_to_uuid)
+                .unwrap_or_else(Uuid::new_v4)
+        });
         let budget_id = self.budget_id;
 
         // Create span with full context for async task
@@ -465,7 +471,11 @@ where
         let handle_clone = handle.clone();
         let write_handle = handle.clone();
         let write_span = span.clone();
+        // Counted from now, before the blocking task is scheduled, so a drain that starts
+        // in between still waits for this record.
+        let in_flight = crate::detached::hold();
         handle.spawn_blocking(move || {
+            let _in_flight = in_flight;
             // These streaming-only TTFT series require the final usage chunk so
             // the real input-token bucket is known. They intentionally exclude
             // streams that produced a first token but ended without billable
@@ -534,7 +544,12 @@ where
                     let usage_write = spawn_usage_write(
                         &write_handle,
                         async move {
-                            usage_service.record_usage(usage_request).await?;
+                            crate::usage_sink::record(
+                                usage_service.as_ref(),
+                                usage_request,
+                                minted_inference_id,
+                            )
+                            .await?;
                             outcome.disarm();
                             Ok(())
                         }
@@ -1973,6 +1988,7 @@ impl CompletionServiceImpl {
         estimated_input_tokens: Option<u32>,
         concurrent_counter: Option<Arc<AtomicU32>>,
         response_id: Option<ResponseId>,
+        minted_inference_id: Option<Uuid>,
         attestation_supported: bool,
         store_provider_chat_signature: bool,
         provider_attribution: crate::usage::ProviderAttribution,
@@ -2025,6 +2041,7 @@ impl CompletionServiceImpl {
             stream_completed: false,
             saw_upstream_done_marker: false,
             response_id,
+            minted_inference_id,
             last_finish_reason: None,
             last_error: None,
             state: StreamState::Streaming,
@@ -2282,7 +2299,11 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
                 provider_start_time,
                 estimated_input_tokens,
                 counter,
-                request.response_id,
+                request.response_id.clone(),
+                // A stored response keeps the database write.
+                request
+                    .inference_id
+                    .filter(|_| request.response_id.is_none()),
                 model.attestation_supported,
                 !request.skip_provider_chat_signature,
                 provider_attribution,
@@ -2571,7 +2592,13 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
         let cache_read_tokens = response_with_bytes.response.usage.cached_tokens();
         // Hash the full chat ID to UUID for storage
         let provider_request_id = response_with_bytes.response.id.clone();
-        let inference_id = hash_inference_id_to_uuid(&provider_request_id);
+        // Minted at request start for the queue sink (never for a stored response); the
+        // database write keeps the id derived from the provider's.
+        let minted_inference_id = request
+            .inference_id
+            .filter(|_| request.response_id.is_none());
+        let inference_id =
+            minted_inference_id.unwrap_or_else(|| hash_inference_id_to_uuid(&provider_request_id));
         let budget_id = budget
             .id()
             .await
@@ -2587,8 +2614,9 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
             .map(|reason| crate::usage::StopReason::from_finish_reason(reason))
             .unwrap_or(crate::usage::StopReason::Incomplete);
 
-        usage_service
-            .record_usage(RecordUsageServiceRequest {
+        crate::usage_sink::record(
+            usage_service.as_ref(),
+            RecordUsageServiceRequest {
                 budget_id,
                 input_tokens,
                 output_tokens,
@@ -2620,14 +2648,15 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
                     },
                     crate::usage::ports::InferenceType::ChatCompletion,
                 )
-            })
-            .await
-            .map_err(|e| {
-                let err =
-                    ports::CompletionError::InternalError(format!("Failed to record usage: {e}"));
-                self.record_error(&err, Some(&model.model_name));
-                err
-            })?;
+            },
+            minted_inference_id,
+        )
+        .await
+        .map_err(|e| {
+            let err = ports::CompletionError::InternalError(format!("Failed to record usage: {e}"));
+            self.record_error(&err, Some(&model.model_name));
+            err
+        })?;
 
         tracing::debug!(
             "Recorded usage for org {}: {} input, {} output tokens (api_key: {})",
@@ -3052,6 +3081,7 @@ mod tests {
             stream_completed: false,
             saw_upstream_done_marker: false,
             response_id: None,
+            minted_inference_id: None,
             last_finish_reason: None,
             last_error: None,
             state: StreamState::Streaming,
@@ -3190,6 +3220,99 @@ mod tests {
                 Some(crate::usage::StopReason::ClientDisconnect)
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_dropped_stream_counts_as_in_flight_before_its_write_runs() {
+        use crate::test_utils::CapturingUsageService;
+
+        let service = Arc::new(CapturingUsageService::new());
+        service
+            .stall_recording
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut stream = terminal_test_stream(vec![Ok(usage_test_chunk(
+            Some("hello"),
+            None,
+            Some(TokenUsage::new(42, 11)),
+            None,
+        ))]);
+        stream.usage_service = service;
+        stream.budget_id = None;
+        assert!(stream.next().await.unwrap().is_ok());
+        drop(stream);
+        // Counted synchronously by the drop itself, so a shutdown drain cannot miss it
+        // while the blocking task has not started.
+        assert!(crate::detached::live() >= 1);
+    }
+
+    #[tokio::test]
+    async fn a_minted_stream_record_is_published_under_its_minted_id() {
+        use crate::test_utils::CapturingUsageService;
+        use crate::usage::budget::policy::AdmissionMode;
+
+        let installed = crate::usage_sink::test_support::install_sink(3, Some(AdmissionMode::Off));
+        let minted = Uuid::new_v4();
+        let service = Arc::new(CapturingUsageService::new());
+        let mut stream = terminal_test_stream(vec![Ok(usage_test_chunk(
+            Some("hello"),
+            None,
+            Some(TokenUsage::new(42, 11)),
+            None,
+        ))]);
+        stream.usage_service = service.clone();
+        stream.budget_id = None;
+        stream.minted_inference_id = Some(minted);
+        assert!(stream.next().await.unwrap().is_ok());
+        drop(stream);
+        let sent = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let sent = installed.sink.sent();
+                if !sent.is_empty() {
+                    return sent;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the record is published");
+        assert_eq!(sent.len(), 1);
+        let cloud_platform_events::ParsedMessage::UsageV2(message) =
+            cloud_platform_events::parse_message(sent[0].as_bytes()).unwrap()
+        else {
+            panic!("version 2 message");
+        };
+        // The id minted at request start, not the one derived from the provider's.
+        assert_eq!(message.usage.inference_id, minted.to_string());
+        assert_eq!(
+            message.usage.inference_type,
+            cloud_platform_events::InferenceType::ChatCompletionStream
+        );
+        assert!(service.get_requests().is_empty(), "exactly one writer");
+    }
+
+    #[tokio::test]
+    async fn a_stream_record_without_a_minted_id_keeps_the_database_write_and_its_id() {
+        use crate::test_utils::CapturingUsageService;
+        use crate::usage::budget::policy::AdmissionMode;
+
+        let installed = crate::usage_sink::test_support::install_sink(3, Some(AdmissionMode::Off));
+        let service = Arc::new(CapturingUsageService::new());
+        let mut stream = terminal_test_stream(vec![Ok(usage_test_chunk(
+            Some("hello"),
+            None,
+            Some(TokenUsage::new(42, 11)),
+            None,
+        ))]);
+        stream.usage_service = service.clone();
+        stream.budget_id = None;
+        assert!(stream.next().await.unwrap().is_ok());
+        drop(stream);
+        let requests = recorded_usage(&service).await;
+        assert_eq!(
+            requests[0].inference_id,
+            Some(hash_inference_id_to_uuid("chat-usage-test"))
+        );
+        assert!(installed.sink.offered.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -4150,6 +4273,7 @@ mod tests {
             stream_completed: false,
             saw_upstream_done_marker: false,
             response_id: None,
+            minted_inference_id: None,
             last_finish_reason: None,
             last_error: None,
             state: StreamState::Streaming,
@@ -4331,6 +4455,7 @@ mod tests {
             stream_completed: false,
             saw_upstream_done_marker: false,
             response_id: None,
+            minted_inference_id: None,
             last_finish_reason: None,
             last_error: None,
             state: StreamState::Streaming,
@@ -4493,6 +4618,7 @@ mod tests {
             stream_completed: false,
             saw_upstream_done_marker: false,
             response_id: None,
+            minted_inference_id: None,
             last_finish_reason: None,
             last_error: None,
             state: StreamState::Streaming,
@@ -4629,6 +4755,7 @@ mod tests {
             stream_completed: false,
             saw_upstream_done_marker: false,
             response_id: None,
+            minted_inference_id: None,
             last_finish_reason: None,
             last_error: None,
             state: StreamState::Streaming,
@@ -4846,6 +4973,7 @@ mod tests {
                 stream_completed: false,
                 saw_upstream_done_marker: false,
                 response_id: None,
+                minted_inference_id: None,
                 last_finish_reason: None,
                 last_error: None,
                 state: StreamState::Streaming,

@@ -124,6 +124,8 @@ pub struct DomainServices {
     pub admin_settings_service: Arc<services::admin_settings::AdminSettingsService>,
     /// The gateway key-check verdicts, present when cloud-platform is configured.
     pub cloud_platform_check_api_key: Option<Arc<database::cp_client::ApiKeyVerdicts>>,
+    /// The key and credit decision source when `ADMISSION_AUTHORIZE` is not `local`.
+    pub admission: Option<Arc<middleware::authorize::Admission>>,
     /// The catalog adapter behind `models_service`, present when cloud-platform
     /// is configured. Invalidated with the models cache.
     pub cloud_platform_catalog: Option<Arc<database::cp_client::CatalogModels>>,
@@ -414,6 +416,14 @@ pub async fn init_domain_services_with_pool(
     );
     let cloud_platform_check_api_key =
         cloud_platform::check_api_key_verdicts(cloud_platform.as_ref());
+    let authorize_config = middleware::authorize::AuthorizeConfig::from_env()
+        .unwrap_or_else(|error| panic!("authorize configuration: {error}"));
+    let admission = middleware::authorize::Admission::build(
+        &authorize_config,
+        cloud_platform.as_ref(),
+        metrics_service.clone(),
+    )
+    .unwrap_or_else(|error| panic!("authorize configuration: {error}"));
 
     // Note: inference_url models and external providers are loaded in init_inference_providers.
     // Periodic refresh is also started there.
@@ -544,6 +554,33 @@ pub async fn init_domain_services_with_pool(
         )
         .with_admission_settings(admin_settings_service.clone()),
     ) as Arc<dyn services::usage::UsageServiceTrait + Send + Sync>;
+    // With the default `db` sink the usage service is used as built.
+    let usage_sink_config = services::usage_sink::UsageSinkConfig::from_env()
+        .unwrap_or_else(|error| panic!("usage sink configuration: {error}"));
+    let usage_sink: Arc<dyn services::usage_sink::UsageSink> = match (
+        &usage_sink_config.mode,
+        &usage_sink_config.queue_url,
+        &usage_sink_config.credentials_url,
+        &usage_sink_config.region,
+    ) {
+        (
+            services::usage_sink::SinkMode::Sqs,
+            Some(queue_url),
+            Some(credentials_url),
+            Some(region),
+        ) => Arc::new(
+            services::usage_sink::SqsSink::connect(queue_url, credentials_url, region)
+                .unwrap_or_else(|error| panic!("usage sink configuration: {error}")),
+        ),
+        _ => Arc::new(services::usage_sink::MemorySink::default()),
+    };
+    services::usage_sink::install_from_config(
+        usage_sink_config,
+        usage_sink,
+        models_repo.clone() as Arc<dyn services::usage::ModelRepository>,
+        Some(admin_settings_service.clone() as Arc<dyn services::usage_sink::AdmissionModes>),
+        metrics_service.clone(),
+    );
 
     // Create organization limit repository for completion service rate limiting
     let org_limit_repository = Arc::new(database::repositories::PgOrganizationRepository::new(
@@ -678,6 +715,7 @@ pub async fn init_domain_services_with_pool(
 
     DomainServices {
         cloud_platform_check_api_key,
+        admission,
         cloud_platform_catalog,
         response_service,
         completion_service,
@@ -1203,6 +1241,7 @@ pub fn build_app_with_config_and_options(
         staking_farm_service: domain_services.staking_farm_service.clone(),
         spend_cache,
         api_key_repository,
+        admission: domain_services.admission.clone(),
     };
 
     let rate_limit_state = middleware::RateLimitState::default();

@@ -120,6 +120,11 @@ pub struct CompletionRequest {
     pub body_hash: String,
     /// Response ID when called from Responses API (for usage tracking FK)
     pub response_id: Option<ResponseId>,
+    /// Inference id minted for this request's usage record when that record goes to the
+    /// queue sink; `None` keeps the database write and the id derived from the provider's.
+    /// Never accepted from a client.
+    #[serde(skip)]
+    pub inference_id: Option<uuid::Uuid>,
     /// Skip provider-side chat signature fetch/storage because the API route
     /// will store a gateway signature over bytes it rewrites before returning.
     pub skip_provider_chat_signature: bool,

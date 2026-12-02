@@ -244,7 +244,9 @@ pub async fn systemone(
             completions::record_usage_before_response(
                 state.usage_service,
                 usage_request,
-                "System One"
+                "System One",
+                // Typed decisions keep the database write.
+                None,
             ),
         );
         if let Err(response) = billing_result {

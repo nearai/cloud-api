@@ -61,6 +61,35 @@ pub struct UsageState {
     /// Answers the API key spend-limit check (see `services::api_key_spend`).
     pub spend_cache: services::api_key_spend::ApiKeySpendCache,
     pub api_key_repository: Arc<database::repositories::ApiKeyRepository>,
+    /// Set only when `ADMISSION_AUTHORIZE` is not `local`; unset, the local
+    /// checks alone decide and nothing else runs.
+    pub admission: Option<Arc<super::authorize::Admission>>,
+}
+
+/// The key and credit decision for a request: the local checks, or the
+/// configured decision source around them.
+async fn decide_usage(
+    state: &UsageState,
+    api_key: &AuthenticatedApiKey,
+    bearer: Option<&str>,
+) -> Result<(), UsageRejection> {
+    match &state.admission {
+        None => check_usage_for_api_key(state, api_key).await,
+        Some(admission) => {
+            admission
+                .decide(bearer, check_usage_for_api_key(state, api_key))
+                .await
+        }
+    }
+}
+
+fn bearer_of(request: &Request) -> Option<String> {
+    request
+        .headers()
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .map(str::to_owned)
 }
 
 pub async fn check_usage_for_api_key(
@@ -269,7 +298,8 @@ pub async fn usage_check_middleware(
             ))
         })?;
 
-    check_usage_for_api_key(&state, api_key).await?;
+    let bearer = state.admission.as_ref().and_then(|_| bearer_of(&request));
+    decide_usage(&state, api_key, bearer.as_deref()).await?;
     Ok(next.run(request).await)
 }
 
@@ -294,7 +324,8 @@ pub async fn anthropic_usage_check_middleware(
             )
         })?;
 
-    check_usage_for_api_key(&state, api_key).await.map_err(
+    let bearer = state.admission.as_ref().and_then(|_| bearer_of(&request));
+    decide_usage(&state, api_key, bearer.as_deref()).await.map_err(
         |(status, headers, axum::Json(error))| {
             let error_type = if status.is_server_error() {
                 "api_error"

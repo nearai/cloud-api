@@ -205,6 +205,7 @@ impl NativeResponsesService {
                 }
                 _ => NativeResponsesError::Provider("Native OpenAI Responses request failed"),
             })?;
+        let minted = crate::usage_sink::mint_for(context.organization_id);
         let billing = Billing {
             budget_id: budget
                 .id()
@@ -212,7 +213,8 @@ impl NativeResponsesService {
                 .map_err(|_| NativeResponsesError::Internal("Missing budget reservation"))?,
             usage_service: self.usage_service.clone(),
             attestation_service: self.attestation_service.clone(),
-            inference_id: Uuid::new_v4(),
+            inference_id: minted.unwrap_or_else(Uuid::new_v4),
+            minted,
             request_hash: context.request_hash,
             organization_id: context.organization_id,
             workspace_id: context.workspace_id,
@@ -275,6 +277,8 @@ struct Billing {
     attestation_service: Arc<dyn AttestationServiceTrait>,
     /// Generated per request; the usage row is written under exactly this id.
     inference_id: Uuid,
+    /// The id when the record goes to the queue sink (then equal to `inference_id`).
+    minted: Option<Uuid>,
     request_hash: String,
     organization_id: Uuid,
     workspace_id: Uuid,
@@ -490,14 +494,14 @@ impl Billing {
             self.budget_id,
         );
         let (verdict, recorded) = oneshot::channel();
-        let done = runtime.spawn(async move {
+        let done = runtime.spawn(crate::detached::track(async move {
             let outcome = self.record(&usage, reason).await;
             let _ = verdict.send(outcome);
             if outcome == BillingVerdict::Recorded {
                 reservation_outcome.disarm();
                 self.store_signature(usage.id, digest).await;
             }
-        });
+        }));
         BillingTask { recorded, done }
     }
 
@@ -538,8 +542,8 @@ impl Billing {
                 self.inference_type,
             )
         };
-        match self.usage_service.record_usage(request).await {
-            Ok(_) => BillingVerdict::Recorded,
+        match crate::usage_sink::record(self.usage_service.as_ref(), request, self.minted).await {
+            Ok(()) => BillingVerdict::Recorded,
             Err(e) => {
                 let verdict = BillingVerdict::of_error(&e);
                 tracing::error!(

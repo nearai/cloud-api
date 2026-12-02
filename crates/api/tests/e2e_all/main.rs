@@ -101,6 +101,7 @@ mod usage_hourly;
 mod usage_provider_attribution;
 mod usage_recording;
 mod usage_responses;
+mod usage_sink_routes;
 mod vpc_login_removed;
 mod web_context_search;
 mod workspace_change_permissions;

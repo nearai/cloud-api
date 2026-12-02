@@ -61,6 +61,7 @@ pub(super) fn convert_text_request_to_service(
         store: None,
         body_hash: body_hash.hash.clone(),
         response_id: None, // Direct text completions API calls don't have a response_id
+        inference_id: services::usage_sink::mint_for(organization_id),
         skip_provider_chat_signature: false,
         original_request: None,
         extra,
@@ -314,6 +315,7 @@ pub(super) async fn completions_inner(
     // This endpoint always converts the provider's chat-completion payload
     // into the legacy completion format, so a provider signature cannot
     // verify the bytes returned to the client.
+    let minted_inference_id = service_request.inference_id;
     service_request.skip_provider_chat_signature = true;
 
     if request.stream == Some(true) {
@@ -357,6 +359,8 @@ pub(super) async fn completions_inner(
                     }
                 };
 
+                let inference_id =
+                    services::usage_sink::exposed_id(minted_inference_id, inference_id);
                 if inference_id.is_none() {
                     tracing::warn!(
                         organization_id = %api_key.organization.id.0,
@@ -581,7 +585,11 @@ pub(super) async fn completions_inner(
         {
             Ok(response_with_bytes) => {
                 let chat_id = response_with_bytes.response.id.clone();
-                let inference_id = hash_inference_id_to_uuid(&chat_id);
+                let inference_id = services::usage_sink::exposed_id(
+                    minted_inference_id,
+                    Some(hash_inference_id_to_uuid(&chat_id)),
+                )
+                .unwrap_or_else(|| hash_inference_id_to_uuid(&chat_id));
                 let completion = chat_response_to_text_response(response_with_bytes.response);
 
                 let body_bytes = match serde_json::to_vec(&completion) {

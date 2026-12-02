@@ -325,8 +325,9 @@ pub async fn anthropic_usage_check_middleware(
         })?;
 
     let bearer = state.admission.as_ref().and_then(|_| bearer_of(&request));
-    decide_usage(&state, api_key, bearer.as_deref()).await.map_err(
-        |(status, headers, axum::Json(error))| {
+    decide_usage(&state, api_key, bearer.as_deref())
+        .await
+        .map_err(|(status, headers, axum::Json(error))| {
             let error_type = if status.is_server_error() {
                 "api_error"
             } else if status == StatusCode::TOO_MANY_REQUESTS {
@@ -339,8 +340,7 @@ pub async fn anthropic_usage_check_middleware(
                 headers,
                 axum::Json(AnthropicErrorResponse::new(error_type, error.error.message)),
             )
-        },
-    )?;
+        })?;
     Ok(next.run(request).await)
 }
 

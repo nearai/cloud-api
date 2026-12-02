@@ -16,7 +16,7 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use database::cp_client::{Authorization, Authorizer, CpError};
 use services::metrics::MetricsServiceTrait;
@@ -184,10 +184,15 @@ fn into_outcome(authorization: Authorization) -> Result<Result<(), Rejection>, C
         Authorization::PaymentRequired(body) => {
             let parsed: ErrorResponse =
                 serde_json::from_slice(&body).map_err(|_| CpError::Decode)?;
-            Ok(Err((StatusCode::PAYMENT_REQUIRED, Json(parsed))))
+            Ok(Err((
+                StatusCode::PAYMENT_REQUIRED,
+                HeaderMap::new(),
+                Json(parsed),
+            )))
         }
         Authorization::Unauthorized => Ok(Err((
             StatusCode::UNAUTHORIZED,
+            HeaderMap::new(),
             Json(ErrorResponse::new(
                 "Invalid or expired API key".to_string(),
                 "invalid_api_key".to_string(),
@@ -199,6 +204,7 @@ fn into_outcome(authorization: Authorization) -> Result<Result<(), Rejection>, C
 fn unavailable() -> Rejection {
     (
         StatusCode::SERVICE_UNAVAILABLE,
+        HeaderMap::new(),
         Json(ErrorResponse::new(
             "Key verification is temporarily unavailable".to_string(),
             "service_unavailable".to_string(),
@@ -292,6 +298,7 @@ mod tests {
     fn local_reject(status: StatusCode, message: &str, kind: &str) -> Rejection {
         (
             status,
+            HeaderMap::new(),
             Json(ErrorResponse::new(message.to_string(), kind.to_string())),
         )
     }
@@ -372,7 +379,7 @@ mod tests {
             for (status, message, kind) in local_refusals() {
                 let server = MockServer::start().await;
                 let local = local_reject(status, message, kind);
-                let wire = serde_json::to_string(&local.1 .0).unwrap();
+                let wire = serde_json::to_string(&local.2 .0).unwrap();
                 serve(&server, ResponseTemplate::new(402).set_body_string(wire)).await;
                 let (admission, _) = setup(&server, mode, Duration::from_secs(1));
                 let got = admission
@@ -424,7 +431,7 @@ mod tests {
                 .await
                 .unwrap_err();
             assert_eq!(got.0, StatusCode::SERVICE_UNAVAILABLE);
-            assert_eq!(got.1 .0.error.r#type, "service_unavailable");
+            assert_eq!(got.2 .0.error.r#type, "service_unavailable");
             assert!(metrics
                 .get_metrics()
                 .iter()

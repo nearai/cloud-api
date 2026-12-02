@@ -916,6 +916,56 @@ async fn an_invalid_signature_is_dropped_and_counted_and_the_usage_still_publish
 }
 
 #[tokio::test]
+async fn the_pre_send_check_follows_the_events_field_rules() {
+    let installed = install_sink(5);
+    let repository = SignatureQueueRepository::new(Arc::new(HeldSignatures::default()));
+    let org = Uuid::new_v4();
+    // Printable text with no spaces is accepted in the address and the signature.
+    let mut printable = provider_signature("ecdsa");
+    printable.signing_address = "addr_with-any.printable:chars".to_string();
+    printable.signature = "not-hex/but+printable==".to_string();
+    // A space, an empty field, or too many bytes is not.
+    let mut spaced = provider_signature("ed25519");
+    spaced.signing_address = "has a space".to_string();
+    repository
+        .add_chat_signatures(owner(org), "chat-r", vec![printable, spaced])
+        .await
+        .unwrap();
+    let mut long = provider_signature("ecdsa");
+    long.signature = "s".repeat(1025);
+    repository
+        .add_chat_signatures(
+            owner(org),
+            "chat with space",
+            vec![provider_signature("ecdsa")],
+        )
+        .await
+        .unwrap();
+    repository
+        .add_chat_signatures(owner(org), "chat-l", vec![long])
+        .await
+        .unwrap();
+    let usage = crate::test_utils::CapturingUsageService::new();
+    for chat in ["chat-r", "chat with space", "chat-l"] {
+        record(&usage, chat_request(org, chat), Some(Uuid::new_v4()))
+            .await
+            .unwrap();
+    }
+    let sent = installed.sink.sent();
+    assert_eq!(sent.len(), 3, "the usage is always sent");
+    assert_eq!(parsed(&sent[0]).usage.signatures.unwrap().len(), 1);
+    assert!(parsed(&sent[1]).usage.signatures.is_none());
+    assert!(parsed(&sent[2]).usage.signatures.is_none());
+    let dropped = installed
+        .metrics
+        .get_metrics()
+        .into_iter()
+        .filter(|m| m.name == signatures::METRIC_SIGNATURE_DROPPED)
+        .count();
+    assert_eq!(dropped, 3);
+}
+
+#[tokio::test]
 async fn signatures_stored_directly_bypass_the_queue() {
     let _installed = install_sink(5);
     let inner = Arc::new(HeldSignatures::default());

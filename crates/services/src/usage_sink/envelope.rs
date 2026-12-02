@@ -193,6 +193,7 @@ pub fn build_envelope(
             signatures: (!signatures.is_empty()).then_some(signatures),
             usage,
         },
+        signatures_dropped: 0,
     }
     .try_to_json()
     .map_err(|_| BuildError::Encode)

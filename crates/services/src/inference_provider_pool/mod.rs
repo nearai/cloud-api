@@ -5616,13 +5616,10 @@ impl InferenceProviderPool {
                         error_message_len = message.len(),
                         "Rerank failed with provider"
                     );
-                    // Stop immediately on definitive client 4xx (except 429/408),
-                    // and under E2EE v4 only fail over across providers on
-                    // guaranteed pre-execution 429/503.
-                    let definitive_client = status_code
-                        .is_some_and(|s| (400..=499).contains(&s) && s != 429 && s != 408);
-                    let v4_ambiguous = is_e2ee_v4 && !matches!(status_code, Some(429) | Some(503));
-                    if definitive_client || v4_ambiguous {
+                    // Under E2EE v4, only fail over across providers on
+                    // guaranteed pre-execution 429/503. Preserve legacy
+                    // multi-provider fallback for plaintext and v1-v3 requests.
+                    if is_e2ee_v4 && !matches!(status_code, Some(429) | Some(503)) {
                         return Err(match e {
                             RerankError::HttpError {
                                 status_code,
@@ -5733,10 +5730,10 @@ impl InferenceProviderPool {
                         error_message_len = message.len(),
                         "Embeddings failed with provider"
                     );
-                    let definitive_client = status_code
-                        .is_some_and(|s| (400..=499).contains(&s) && s != 429 && s != 408);
-                    let v4_ambiguous = is_e2ee_v4 && !matches!(status_code, Some(429) | Some(503));
-                    if definitive_client || v4_ambiguous {
+                    // Under E2EE v4, only fail over across providers on
+                    // guaranteed pre-execution 429/503. Preserve legacy
+                    // multi-provider fallback for plaintext and v1-v3 requests.
+                    if is_e2ee_v4 && !matches!(status_code, Some(429) | Some(503)) {
                         return Err(match e {
                             inference_providers::EmbeddingError::HttpError {
                                 status_code,
@@ -6051,10 +6048,10 @@ impl InferenceProviderPool {
                         error_message_len = message.len(),
                         "Score failed with provider"
                     );
-                    let definitive_client = status_code
-                        .is_some_and(|s| (400..=499).contains(&s) && s != 429 && s != 408);
-                    let v4_ambiguous = is_e2ee_v4 && !matches!(status_code, Some(429) | Some(503));
-                    if definitive_client || v4_ambiguous {
+                    // Under E2EE v4, only fail over across providers on
+                    // guaranteed pre-execution 429/503. Preserve legacy
+                    // multi-provider fallback for plaintext and v1-v3 requests.
+                    if is_e2ee_v4 && !matches!(status_code, Some(429) | Some(503)) {
                         return Err(match e {
                             inference_providers::ScoreError::HttpError {
                                 status_code,
@@ -15402,5 +15399,146 @@ mod tests {
         );
         assert_eq!(p1.calls.load(std::sync::atomic::Ordering::SeqCst), 3);
         assert_eq!(p2.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn test_pre_v4_non_chat_preserves_provider_fallback_on_404() {
+        use inference_providers::mock::MockProvider;
+
+        let model = "legacy-fallback-model".to_string();
+        let make_pool = || {
+            let model = model.clone();
+            async move {
+                let pool = InferenceProviderPool::new(None, ExternalProvidersConfig::default());
+                let p1 = Arc::new(V4NonChatProbeProvider::new(404));
+                let p2 = Arc::new(MockProvider::new_accept_all());
+                {
+                    let mut mappings = pool.provider_mappings.write().await;
+                    mappings.model_to_providers.insert(
+                        model,
+                        vec![
+                            p1.clone() as Arc<InferenceProviderTrait>,
+                            p2.clone() as Arc<InferenceProviderTrait>,
+                        ],
+                    );
+                }
+                (pool, p1)
+            }
+        };
+
+        let legacy_modes = [
+            std::collections::HashMap::new(),
+            std::collections::HashMap::from([(
+                crate::common::encryption_headers::ENCRYPTION_VERSION.to_string(),
+                serde_json::json!("3"),
+            )]),
+        ];
+
+        // Plaintext and v1-v3 requests must fall back to p2 when p1 returns 404.
+        for extra in legacy_modes {
+            let (pool, p1) = make_pool().await;
+            assert!(pool
+                .embeddings(
+                    &model,
+                    bytes::Bytes::from_static(br#"{"model":"legacy-fallback-model","input":"hi"}"#),
+                    extra.clone(),
+                )
+                .await
+                .is_ok());
+
+            let (pool, p1_rerank) = make_pool().await;
+            assert!(pool
+                .rerank(RerankParams {
+                    model: model.clone(),
+                    query: "q".to_string(),
+                    documents: vec!["d".to_string()],
+                    extra: extra.clone(),
+                    raw_body: None,
+                })
+                .await
+                .is_ok());
+
+            let (pool, p1_score) = make_pool().await;
+            assert!(pool
+                .score(
+                    inference_providers::ScoreParams {
+                        model: model.clone(),
+                        text_1: "a".to_string(),
+                        text_2: "b".to_string(),
+                        extra,
+                        raw_body: None,
+                    },
+                    "score-hash".to_string(),
+                )
+                .await
+                .is_ok());
+
+            assert_eq!(p1.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert_eq!(p1_rerank.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert_eq!(p1_score.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
+
+        // Under E2EE v4, HTTP 404 on p1 stops immediately without falling back to p2.
+        let v4_extra = std::collections::HashMap::from([(
+            crate::common::encryption_headers::ENCRYPTION_VERSION.to_string(),
+            serde_json::json!("4"),
+        )]);
+        let (pool, p1) = make_pool().await;
+        assert!(matches!(
+            pool.embeddings(
+                &model,
+                bytes::Bytes::from_static(
+                    br#"{"model":"legacy-fallback-model","encrypted_request":"aabb"}"#
+                ),
+                v4_extra.clone(),
+            )
+            .await,
+            Err(inference_providers::EmbeddingError::HttpError {
+                status_code: 404,
+                ..
+            })
+        ));
+        assert_eq!(p1.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let (pool, p1) = make_pool().await;
+        assert!(matches!(
+            pool.rerank(RerankParams {
+                model: model.clone(),
+                query: String::new(),
+                documents: vec![],
+                extra: v4_extra.clone(),
+                raw_body: Some(bytes::Bytes::from_static(
+                    br#"{"model":"legacy-fallback-model","encrypted_request":"aabb"}"#
+                )),
+            })
+            .await,
+            Err(RerankError::HttpError {
+                status_code: 404,
+                ..
+            })
+        ));
+        assert_eq!(p1.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let (pool, p1) = make_pool().await;
+        assert!(matches!(
+            pool.score(
+                inference_providers::ScoreParams {
+                    model: model.clone(),
+                    text_1: String::new(),
+                    text_2: String::new(),
+                    extra: v4_extra,
+                    raw_body: Some(bytes::Bytes::from_static(
+                        br#"{"model":"legacy-fallback-model","encrypted_request":"aabb"}"#
+                    )),
+                },
+                "score-hash".to_string(),
+            )
+            .await,
+            Err(inference_providers::ScoreError::HttpError {
+                status_code: 404,
+                ..
+            })
+        ));
+        assert_eq!(p1.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

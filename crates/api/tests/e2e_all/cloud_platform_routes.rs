@@ -130,3 +130,110 @@ async fn check_api_key_is_cloud_platforms_verdict_and_grants_use_the_callers_key
     assert_ne!(response.status_code(), 401, "{}", response.text());
     cp.verify().await;
 }
+
+/// A key the local database has never seen, and the answers cloud-platform gives for it.
+async fn platform_authenticated_server(
+    cp: &MockServer,
+) -> (axum_test::TestServer, Arc<database::Database>) {
+    let client = cp_client(cp);
+    let (server, database) = setup_test_server_with_domain_services(|domain, _db| {
+        domain.admission = Some(Arc::new(api::middleware::authorize::Admission::new(
+            Arc::new(database::cp_client::Authorizer::new(
+                client.clone(),
+                Duration::from_secs(1),
+            )),
+            Arc::new(services::metrics::capturing::CapturingMetricsService::new()),
+        )));
+    })
+    .await;
+    (server, database)
+}
+
+fn grant(extra: &str) -> String {
+    format!(
+        r#"{{"valid":true,"organization_id":"{}","workspace_id":"{}","api_key_id":"{}"{extra}}}"#,
+        uuid::Uuid::new_v4(),
+        uuid::Uuid::new_v4(),
+        uuid::Uuid::new_v4()
+    )
+}
+
+#[tokio::test]
+async fn api_key_requests_are_authenticated_by_the_platform_alone() {
+    let cp = MockServer::start().await;
+    let ok = "sk-0000000000000000000000000000aaaa";
+    let restricted = "sk-0000000000000000000000000000bbbb";
+    let refused = "sk-0000000000000000000000000000cccc";
+    let unknown = "sk-0000000000000000000000000000dddd";
+    let down = "sk-0000000000000000000000000000eeee";
+    for (key, template) in [
+        (ok, ResponseTemplate::new(200).set_body_string(grant(""))),
+        (
+            restricted,
+            ResponseTemplate::new(200)
+                .set_body_string(grant(r#","allowed_models":["not-the-model"]"#)),
+        ),
+        (
+            refused,
+            ResponseTemplate::new(402).set_body_string(
+                r#"{"error":{"message":"No credits available. Please purchase credits to use the API.","type":"no_credits","param":null,"code":null}}"#,
+            ),
+        ),
+        (unknown, ResponseTemplate::new(401)),
+        (down, ResponseTemplate::new(500)),
+    ] {
+        Mock::given(method("POST"))
+            .and(path("/v1/check_api_key"))
+            .and(header("authorization", format!("Bearer {key}").as_str()))
+            .respond_with(template)
+            .mount(&cp)
+            .await;
+    }
+    let (server, _database) = platform_authenticated_server(&cp).await;
+    // Usage goes to the queue: the organization has no row to write one to.
+    let queue = Arc::new(services::usage_sink::MemorySink::default());
+    services::usage_sink::install_from_config(
+        services::usage_sink::UsageSinkConfig {
+            max_attempts: 1,
+            queue_url: "queue-location".into(),
+            credentials_url: "http://127.0.0.1:9912".into(),
+            region: "us-east-1".into(),
+        },
+        queue.clone(),
+        Arc::new(services::metrics::capturing::CapturingMetricsService::new()),
+    );
+    let model = setup_qwen_model(&server).await;
+    let chat = |key: &str| {
+        server
+            .post("/v1/chat/completions")
+            .add_header("Authorization", format!("Bearer {key}"))
+            .add_header("User-Agent", MOCK_USER_AGENT)
+            .json(&serde_json::json!({
+                "model": model,
+                "messages": [{"role": "user", "content": "Hello"}]
+            }))
+    };
+
+    // The key and its organization exist only in the platform's answer.
+    let response = chat(ok).await;
+    assert_eq!(response.status_code(), 200, "{}", response.text());
+    assert_eq!(queue.sent().len(), 1);
+    // The organization's model filter comes from the answer too.
+    assert_eq!(chat(restricted).await.status_code(), 400);
+    // The refusal statuses and bodies are the ones the local checks gave.
+    let response = chat(refused).await;
+    assert_eq!(response.status_code(), 402);
+    let body: serde_json::Value = response.json();
+    assert_eq!(body["error"]["type"], "no_credits");
+    let response = chat(unknown).await;
+    assert_eq!(response.status_code(), 401);
+    let body: serde_json::Value = response.json();
+    assert_eq!(body["error"]["type"], "invalid_api_key");
+    assert_eq!(body["error"]["message"], "Invalid or expired API key");
+    let response = chat(down).await;
+    assert_eq!(response.status_code(), 503);
+    let body: serde_json::Value = response.json();
+    assert_eq!(body["error"]["type"], "service_unavailable");
+    // A key that is not even well formed never reaches the platform.
+    assert_eq!(chat("not-a-key").await.status_code(), 401);
+}

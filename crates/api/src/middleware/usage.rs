@@ -66,26 +66,17 @@ pub struct UsageState {
     pub admission: Option<Arc<super::authorize::Admission>>,
 }
 
-/// The key and credit decision for a request: the platform's answer.
+/// The key and credit decision for a request. With the platform API configured the key
+/// middleware already asked it (one call answers the key and the credit check), so there
+/// is nothing left to decide here; otherwise (tests) the local checks decide.
 async fn decide_usage(
     state: &UsageState,
     api_key: &AuthenticatedApiKey,
-    bearer: Option<&str>,
 ) -> Result<(), UsageRejection> {
     match &state.admission {
-        Some(admission) => admission.decide(bearer).await,
-        // No platform client: only tests run this way.
+        Some(_) => Ok(()),
         None => check_usage_for_api_key(state, api_key).await,
     }
-}
-
-fn bearer_of(request: &Request) -> Option<String> {
-    request
-        .headers()
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-        .map(str::to_owned)
 }
 
 pub async fn check_usage_for_api_key(
@@ -280,8 +271,7 @@ pub async fn usage_check_middleware(
             ))
         })?;
 
-    let bearer = state.admission.as_ref().and_then(|_| bearer_of(&request));
-    decide_usage(&state, api_key, bearer.as_deref()).await?;
+    decide_usage(&state, api_key).await?;
     Ok(next.run(request).await)
 }
 
@@ -306,8 +296,7 @@ pub async fn anthropic_usage_check_middleware(
             )
         })?;
 
-    let bearer = state.admission.as_ref().and_then(|_| bearer_of(&request));
-    decide_usage(&state, api_key, bearer.as_deref())
+    decide_usage(&state, api_key)
         .await
         .map_err(|(status, headers, axum::Json(error))| {
             let error_type = if status.is_server_error() {

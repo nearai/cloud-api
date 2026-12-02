@@ -125,6 +125,9 @@ pub struct AuthenticatedApiKey {
     pub api_key: services::workspace::ApiKey,
     pub workspace: services::workspace::Workspace,
     pub organization: services::organization::Organization,
+    /// What the platform API decided for this request (models allowed, concurrency limit,
+    /// long-context policy); `None` when the key was authenticated locally.
+    pub policy: Option<Arc<services::request_policy::RequestPolicy>>,
 }
 
 impl AuthenticatedApiKey {
@@ -155,8 +158,15 @@ fn bearer(auth_header: Option<&str>) -> Option<&str> {
 /// cloud-platform reads that answer only for that key (model access).
 async fn with_caller_key(
     token: Option<String>,
+    policy: Option<Arc<services::request_policy::RequestPolicy>>,
     request: impl std::future::Future<Output = Response>,
 ) -> Response {
+    let request = async move {
+        match policy {
+            Some(policy) => services::request_policy::with_request_policy(policy, request).await,
+            None => request.await,
+        }
+    };
     match token {
         Some(token) => database::cp_client::with_caller_credential(token, request).await,
         None => request.await,
@@ -196,6 +206,7 @@ pub(crate) fn record_tenant_on_span(api_key: &AuthenticatedApiKey) {
 /// request's tenant ids in scope.
 async fn with_inference_scope(
     token: Option<String>,
+    policy: Option<Arc<services::request_policy::RequestPolicy>>,
     tracing: Option<inference_providers::tracing_context::TracingContext>,
     request: impl std::future::Future<Output = Response>,
 ) -> Response {
@@ -203,11 +214,11 @@ async fn with_inference_scope(
         Some(context) => {
             inference_providers::tracing_context::with_tracing_context(
                 context,
-                with_caller_key(token, request),
+                with_caller_key(token, policy, request),
             )
             .await
         }
-        None => with_caller_key(token, request).await,
+        None => with_caller_key(token, policy, request).await,
     }
 }
 
@@ -251,13 +262,14 @@ pub async fn auth_middleware_with_api_key(
     };
 
     match auth_result {
-        Ok(api_key) => {
+        Ok(authenticated) => {
             // Clone request to add extension
-            debug!(api_key_id = %api_key.id.0, "Adding API key to request");
+            debug!(api_key_id = %authenticated.api_key.id.0, "Adding API key to request");
             let caller_token = caller_key(bearer(auth_header));
+            let policy = authenticated.policy.clone();
             let mut request = request;
-            request.extensions_mut().insert(api_key);
-            Ok(with_caller_key(caller_token, next.run(request)).await)
+            request.extensions_mut().insert(authenticated.api_key);
+            Ok(with_caller_key(caller_token, policy, next.run(request)).await)
         }
         Err(error) => Err(error),
     }
@@ -309,9 +321,10 @@ pub async fn auth_middleware_with_workspace_context(
             let caller_token = caller_key(bearer(auth_header));
             let tracing = tracing_context_for(&request, &authenticated_api_key);
             record_tenant_on_span(&authenticated_api_key);
+            let policy = authenticated_api_key.policy.clone();
             let mut request = request;
             request.extensions_mut().insert(authenticated_api_key);
-            Ok(with_inference_scope(caller_token, tracing, next.run(request)).await)
+            Ok(with_inference_scope(caller_token, policy, tracing, next.run(request)).await)
         }
         Err(error) => Err(error),
     }
@@ -366,9 +379,10 @@ pub async fn filtered_catalog_middleware(
     match authenticate_api_key_with_context(&state, &token).await {
         Ok(api_key) if api_key.organization.allowed_models().is_some() => {
             let caller_token = caller_key(Some(&token));
+            let policy = api_key.policy.clone();
             let mut request = request;
             request.extensions_mut().insert(api_key);
-            with_caller_key(caller_token, next.run(request)).await
+            with_caller_key(caller_token, policy, next.run(request)).await
         }
         _ => next.run(request).await,
     }
@@ -393,9 +407,10 @@ pub async fn anthropic_auth_middleware_with_workspace_context(
     let caller_token = caller_key(Some(token));
     let tracing = tracing_context_for(&request, &authenticated);
     record_tenant_on_span(&authenticated);
+    let policy = authenticated.policy.clone();
     let mut request = request;
     request.extensions_mut().insert(authenticated);
-    Ok(with_inference_scope(caller_token, tracing, next.run(request)).await)
+    Ok(with_inference_scope(caller_token, policy, tracing, next.run(request)).await)
 }
 
 /// Authentication middleware that validates session tokens only
@@ -940,10 +955,8 @@ async fn validate_api_key_credentials(
 async fn authenticate_api_key(
     state: &AuthState,
     api_key: &str,
-) -> Result<services::workspace::ApiKey, (StatusCode, axum::Json<crate::models::ErrorResponse>)> {
-    Ok(authenticate_api_key_with_context(state, api_key)
-        .await?
-        .api_key)
+) -> Result<AuthenticatedApiKey, (StatusCode, axum::Json<crate::models::ErrorResponse>)> {
+    authenticate_api_key_with_context(state, api_key).await
 }
 
 /// Authenticate using API key and resolve workspace/organization context
@@ -951,6 +964,21 @@ async fn authenticate_api_key_with_context(
     state: &AuthState,
     api_key: &str,
 ) -> Result<AuthenticatedApiKey, (StatusCode, axum::Json<crate::models::ErrorResponse>)> {
+    // With the platform API configured, it alone answers: the key, its workspace and
+    // organization, their status and settings, and the credit decision. Nothing is read
+    // from the database and no `last_used_at` is written.
+    if let Some(platform) = &state.platform {
+        if !services::common::is_valid_api_key_format(api_key) {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                axum::Json(crate::models::ErrorResponse::new(
+                    "Invalid or expired API key".to_string(),
+                    "invalid_api_key".to_string(),
+                )),
+            ));
+        }
+        return platform.authenticate(api_key).await;
+    }
     // First validate the API key material. The parent lookup below is required
     // even after a cache hit so deactivated/deleted parents fail closed immediately.
     let validated_api_key = validate_api_key_credentials(state, api_key).await?;
@@ -978,6 +1006,7 @@ async fn authenticate_api_key_with_context(
                 api_key: validated_api_key,
                 workspace,
                 organization,
+                policy: None,
             })
         }
         Ok(None) => {
@@ -1016,6 +1045,8 @@ pub struct AuthState {
     /// tokens, and require the token's creator to have an admin passkey. See
     /// `AuthConfig::admin_tokens_only`.
     pub admin_tokens_only: bool,
+    /// The platform API: when set, API keys are authenticated by it alone.
+    pub platform: Option<Arc<super::authorize::Admission>>,
 }
 
 impl AuthState {
@@ -1035,7 +1066,13 @@ impl AuthState {
             admin_emails,
             encoding_key,
             admin_tokens_only: false,
+            platform: None,
         }
+    }
+
+    pub fn with_platform(mut self, platform: Option<Arc<super::authorize::Admission>>) -> Self {
+        self.platform = platform;
+        self
     }
 
     pub fn with_admin_tokens_only(mut self, admin_tokens_only: bool) -> Self {

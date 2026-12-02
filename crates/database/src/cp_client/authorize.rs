@@ -32,6 +32,27 @@ pub struct Grant {
     pub concurrent_limit: Option<i64>,
     /// Models the key may use, when the platform API reports a list.
     pub allowed_models: Option<Vec<String>>,
+    /// The key's spend limit in nano-dollars, when it has one.
+    pub spend_limit: Option<i64>,
+    /// Whether the organization lets a request fall back to another provider
+    /// (`None` when the answer does not say).
+    pub fallback_enabled: Option<bool>,
+    pub request_priority: Option<i32>,
+    /// The user that created the key, when the answer carries it.
+    pub created_by_user_id: Option<String>,
+    /// The organization's long-context policy, when the answer carries it.
+    pub long_context: Option<LongContextPolicy>,
+}
+
+/// Which models' long-context tier the organization may not use.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LongContextPolicy {
+    /// Models the organization turned the tier off for.
+    pub disabled_models: Vec<String>,
+    /// The tier is off for every model.
+    pub disabled_all: bool,
+    /// Models the platform blocked for the organization.
+    pub blocked_model_names: Vec<String>,
 }
 
 /// A decision the platform API made. Anything else (a 5xx, a timeout, an
@@ -65,21 +86,59 @@ struct RawGrant {
     concurrent_limit: Option<serde_json::Value>,
     #[serde(default)]
     allowed_models: Option<serde_json::Value>,
+    #[serde(default)]
+    spend_limit: Option<serde_json::Value>,
+    #[serde(default)]
+    fallback_enabled: Option<serde_json::Value>,
+    #[serde(default)]
+    request_priority: Option<serde_json::Value>,
+    #[serde(default)]
+    created_by_user_id: Option<serde_json::Value>,
+    #[serde(default)]
+    long_context_disabled_models: Option<serde_json::Value>,
+    #[serde(default)]
+    long_context_disabled_all: Option<serde_json::Value>,
+    #[serde(default)]
+    blocked_model_names: Option<serde_json::Value>,
+}
+
+fn names(value: Option<serde_json::Value>) -> Option<Vec<String>> {
+    value?
+        .as_array()?
+        .iter()
+        .map(|m| m.as_str().map(str::to_owned))
+        .collect()
 }
 
 impl RawGrant {
     fn into_grant(self) -> Grant {
+        let long_context = (self.long_context_disabled_models.is_some()
+            || self.long_context_disabled_all.is_some()
+            || self.blocked_model_names.is_some())
+        .then(|| LongContextPolicy {
+            disabled_models: names(self.long_context_disabled_models).unwrap_or_default(),
+            disabled_all: self
+                .long_context_disabled_all
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            blocked_model_names: names(self.blocked_model_names).unwrap_or_default(),
+        });
         Grant {
             organization_id: self.organization_id,
             workspace_id: self.workspace_id,
             api_key_id: self.api_key_id,
             concurrent_limit: self.concurrent_limit.and_then(|v| v.as_i64()),
-            allowed_models: self.allowed_models.and_then(|v| {
-                v.as_array()?
-                    .iter()
-                    .map(|m| m.as_str().map(str::to_owned))
-                    .collect()
-            }),
+            allowed_models: names(self.allowed_models),
+            spend_limit: self.spend_limit.and_then(|v| v.as_i64()),
+            fallback_enabled: self.fallback_enabled.and_then(|v| v.as_bool()),
+            request_priority: self
+                .request_priority
+                .and_then(|v| v.as_i64())
+                .and_then(|v| i32::try_from(v).ok()),
+            created_by_user_id: self
+                .created_by_user_id
+                .and_then(|v| v.as_str().map(str::to_owned)),
+            long_context,
         }
     }
 }
@@ -156,6 +215,11 @@ mod tests {
                 api_key_id: "k".into(),
                 concurrent_limit: None,
                 allowed_models: None,
+                spend_limit: None,
+                fallback_enabled: None,
+                request_priority: None,
+                created_by_user_id: None,
+                long_context: None,
             })
         );
     }
@@ -187,6 +251,43 @@ mod tests {
         };
         assert_eq!(second.concurrent_limit, None);
         assert_eq!(second.allowed_models, None);
+    }
+
+    #[tokio::test]
+    async fn the_full_answer_carries_settings_the_request_runs_with() {
+        let server = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                r#"{"valid":true,"organization_id":"o","workspace_id":"w","api_key_id":"k",
+                "spend_limit":500,"concurrent_limit":3,"allowed_models":["m"],
+                "fallback_enabled":false,"request_priority":2,
+                "created_by_user_id":"u",
+                "long_context_disabled_models":["a"],"long_context_disabled_all":false,
+                "blocked_model_names":["b"]}"#,
+            ))
+            .mount(&server)
+            .await;
+        let Authorization::Allowed(grant) = authorizer(&server, Duration::from_secs(1))
+            .authorize("sk-a")
+            .await
+            .unwrap()
+        else {
+            panic!("allowed");
+        };
+        assert_eq!(grant.spend_limit, Some(500));
+        assert_eq!(grant.concurrent_limit, Some(3));
+        assert_eq!(grant.allowed_models, Some(vec!["m".to_string()]));
+        assert_eq!(grant.fallback_enabled, Some(false));
+        assert_eq!(grant.request_priority, Some(2));
+        assert_eq!(grant.created_by_user_id.as_deref(), Some("u"));
+        assert_eq!(
+            grant.long_context,
+            Some(LongContextPolicy {
+                disabled_models: vec!["a".to_string()],
+                disabled_all: false,
+                blocked_model_names: vec!["b".to_string()],
+            })
+        );
     }
 
     #[tokio::test]

@@ -1,6 +1,7 @@
-//! Where the key and credit decision for an inference request comes from: always the
-//! platform API, called with the caller's own credential. When it cannot answer (error,
-//! timeout, open breaker) the request gets 503.
+//! Where the key and credit decision for an API-key request comes from: always the
+//! platform API, called with the caller's own credential. Its answer is the key, its
+//! workspace and organization, their status and settings, and the credit decision. When it
+//! cannot answer (error, timeout, open breaker) the request gets 503.
 //!
 //! The per-key request limiter is not part of this decision and stays local. A platform
 //! API answer is turned into the status and body the local checks gave for the same case.
@@ -8,15 +9,16 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::Json;
-use database::cp_client::{Authorization, Authorizer, CpError};
+use database::cp_client::{Authorization, Authorizer, CpError, Grant};
 use services::metrics::MetricsServiceTrait;
 
+use super::auth::AuthenticatedApiKey;
 use crate::models::ErrorResponse;
 
-/// The rejection shape the usage checks use.
-pub type Rejection = super::usage::UsageRejection;
+/// The rejection shape of the key middleware.
+pub type AuthRejection = (StatusCode, Json<ErrorResponse>);
 
 pub const METRIC_AUTHORIZE_CP_ERRORS: &str = "cloud_api.authorize.cp_errors";
 
@@ -87,21 +89,40 @@ impl Admission {
         }
     }
 
-    /// The decision for one request: the platform's answer, or 503 when it cannot answer.
-    pub async fn decide(&self, bearer: Option<&str>) -> Result<(), Rejection> {
-        match self.ask(bearer).await {
-            Ok(answer) => answer,
+    /// Authenticates one API key with the platform API: its grant, or the rejection the
+    /// local checks gave for the same case (401 for a key that is not valid, 402 for a
+    /// refused credit or spend check) and 503 when the platform cannot answer.
+    pub async fn authenticate(&self, bearer: &str) -> Result<AuthenticatedApiKey, AuthRejection> {
+        let authorization = match self.authorizer.authorize(bearer).await {
+            Ok(authorization) => authorization,
             Err(error) => {
                 self.count_cp_error(&error);
-                Err(unavailable())
+                return Err(unavailable());
             }
+        };
+        match authorization {
+            Authorization::Allowed(grant) => authenticated_from(grant).ok_or_else(|| {
+                // An answer that does not parse into identities cannot be used.
+                self.count_cp_error(&CpError::Decode);
+                unavailable()
+            }),
+            Authorization::PaymentRequired(body) => {
+                match serde_json::from_slice::<ErrorResponse>(&body) {
+                    Ok(parsed) => Err((StatusCode::PAYMENT_REQUIRED, Json(parsed))),
+                    Err(_) => {
+                        self.count_cp_error(&CpError::Decode);
+                        Err(unavailable())
+                    }
+                }
+            }
+            Authorization::Unauthorized => Err((
+                StatusCode::UNAUTHORIZED,
+                Json(ErrorResponse::new(
+                    "Invalid or expired API key".to_string(),
+                    "invalid_api_key".to_string(),
+                )),
+            )),
         }
-    }
-
-    async fn ask(&self, bearer: Option<&str>) -> Result<Result<(), Rejection>, CpError> {
-        let bearer = bearer.ok_or(CpError::NoCallerCredential)?;
-        let authorization = self.authorizer.authorize(bearer).await?;
-        into_outcome(authorization)
     }
 
     fn count_cp_error(&self, error: &CpError) {
@@ -112,35 +133,88 @@ impl Admission {
     }
 }
 
-/// The local path's answer for the case the platform API decided. A refusal
-/// whose body cannot be read is an error, not a decision.
-fn into_outcome(authorization: Authorization) -> Result<Result<(), Rejection>, CpError> {
-    match authorization {
-        Authorization::Allowed(_) => Ok(Ok(())),
-        Authorization::PaymentRequired(body) => {
-            let parsed: ErrorResponse =
-                serde_json::from_slice(&body).map_err(|_| CpError::Decode)?;
-            Ok(Err((
-                StatusCode::PAYMENT_REQUIRED,
-                HeaderMap::new(),
-                Json(parsed),
-            )))
-        }
-        Authorization::Unauthorized => Ok(Err((
-            StatusCode::UNAUTHORIZED,
-            HeaderMap::new(),
-            Json(ErrorResponse::new(
-                "Invalid or expired API key".to_string(),
-                "invalid_api_key".to_string(),
-            )),
-        ))),
+/// The identities and settings of an allowed request. `None` when an id in the answer is
+/// not a UUID.
+fn authenticated_from(grant: Grant) -> Option<AuthenticatedApiKey> {
+    use services::organization::{Organization, OrganizationId};
+    use services::request_policy::{LongContextPolicy, RequestPolicy};
+    use services::workspace::{ApiKey, ApiKeyId, Workspace, WorkspaceId};
+
+    let organization_id = uuid::Uuid::parse_str(&grant.organization_id).ok()?;
+    let workspace_id = uuid::Uuid::parse_str(&grant.workspace_id).ok()?;
+    let api_key_id = uuid::Uuid::parse_str(&grant.api_key_id).ok()?;
+    // Until the answer carries the creator, requests run under the nil user.
+    let creator = match &grant.created_by_user_id {
+        Some(user) => services::auth::UserId(uuid::Uuid::parse_str(user).ok()?),
+        None => services::auth::UserId(uuid::Uuid::nil()),
+    };
+    let epoch = jiff::Timestamp::UNIX_EPOCH;
+    let mut settings = serde_json::Map::new();
+    if let Some(fallback) = grant.fallback_enabled {
+        settings.insert("fallback_enabled".into(), serde_json::json!(fallback));
     }
+    if let Some(models) = &grant.allowed_models {
+        settings.insert("allowed_models".into(), serde_json::json!(models));
+    }
+    let policy = RequestPolicy {
+        allowed_models: grant
+            .allowed_models
+            .as_ref()
+            .map(|models| Arc::new(models.iter().cloned().collect())),
+        concurrent_limit: grant
+            .concurrent_limit
+            .and_then(|limit| u32::try_from(limit).ok()),
+        long_context: grant.long_context.as_ref().map(|policy| LongContextPolicy {
+            disabled_models: policy.disabled_models.iter().cloned().collect(),
+            disabled_all: policy.disabled_all,
+            blocked_model_names: policy.blocked_model_names.iter().cloned().collect(),
+        }),
+    };
+    Some(AuthenticatedApiKey {
+        api_key: ApiKey {
+            id: ApiKeyId(api_key_id.to_string()),
+            key: None,
+            key_prefix: String::new(),
+            name: String::new(),
+            workspace_id: WorkspaceId(workspace_id),
+            created_by_user_id: creator.clone(),
+            created_at: epoch,
+            expires_at: None,
+            last_used_at: None,
+            is_active: true,
+            deleted_at: None,
+            spend_limit: grant.spend_limit,
+            usage: None,
+        },
+        workspace: Workspace {
+            id: WorkspaceId(workspace_id),
+            name: String::new(),
+            description: None,
+            organization_id: OrganizationId(organization_id),
+            created_by_user_id: creator.clone(),
+            created_at: epoch,
+            updated_at: epoch,
+            is_active: true,
+            settings: None,
+        },
+        organization: Organization {
+            request_priority: grant.request_priority.unwrap_or_default(),
+            id: OrganizationId(organization_id),
+            name: String::new(),
+            description: None,
+            owner_id: creator,
+            settings: serde_json::Value::Object(settings),
+            is_active: true,
+            created_at: epoch,
+            updated_at: epoch,
+        },
+        policy: Some(Arc::new(policy)),
+    })
 }
 
-fn unavailable() -> Rejection {
+fn unavailable() -> AuthRejection {
     (
         StatusCode::SERVICE_UNAVAILABLE,
-        HeaderMap::new(),
         Json(ErrorResponse::new(
             "Key verification is temporarily unavailable".to_string(),
             "service_unavailable".to_string(),
@@ -181,15 +255,14 @@ mod tests {
         assert!(Admission::build(&AuthorizeConfig::default(), None, metrics).is_none());
     }
 
-    fn local_reject(status: StatusCode, message: &str, kind: &str) -> Rejection {
+    fn local_reject(status: StatusCode, message: &str, kind: &str) -> AuthRejection {
         (
             status,
-            HeaderMap::new(),
             Json(ErrorResponse::new(message.to_string(), kind.to_string())),
         )
     }
 
-    async fn body_of(rejection: Rejection) -> (StatusCode, Vec<u8>) {
+    async fn body_of(rejection: AuthRejection) -> (StatusCode, Vec<u8>) {
         let response = rejection.into_response();
         let status = response.status();
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
@@ -215,8 +288,12 @@ mod tests {
         )
     }
 
-    const ALLOWED: &str =
-        r#"{"valid":true,"organization_id":"o","workspace_id":"w","api_key_id":"k"}"#;
+    const ORG: &str = "11111111-1111-4111-8111-111111111111";
+    const WORKSPACE: &str = "22222222-2222-4222-8222-222222222222";
+    const KEY: &str = "33333333-3333-4333-8333-333333333333";
+    const ALLOWED: &str = r#"{"valid":true,"organization_id":"11111111-1111-4111-8111-111111111111",
+        "workspace_id":"22222222-2222-4222-8222-222222222222",
+        "api_key_id":"33333333-3333-4333-8333-333333333333"}"#;
 
     /// Every refusal the local checks produce, as (status, message, type).
     fn local_refusals() -> Vec<(StatusCode, &'static str, &'static str)> {
@@ -257,22 +334,25 @@ mod tests {
             for (status, message, kind) in local_refusals() {
                 let server = MockServer::start().await;
                 let local = local_reject(status, message, kind);
-                let wire = serde_json::to_string(&local.2 .0).unwrap();
+                let wire = serde_json::to_string(&local.1 .0).unwrap();
                 serve(&server, ResponseTemplate::new(402).set_body_string(wire)).await;
                 let (admission, _) = setup(&server, Duration::from_secs(1));
-                let got = admission.decide(Some("sk-a")).await.unwrap_err();
+                let got = admission.authenticate("sk-a").await.unwrap_err();
                 assert_eq!(body_of(got).await, body_of(local).await, "{kind}");
             }
 
             let server = MockServer::start().await;
             serve(&server, ResponseTemplate::new(200).set_body_string(ALLOWED)).await;
             let (admission, _) = setup(&server, Duration::from_secs(1));
-            assert!(admission.decide(Some("sk-a")).await.is_ok());
+            let granted = admission.authenticate("sk-a").await.unwrap();
+            assert_eq!(granted.organization.id.0.to_string(), ORG);
+            assert_eq!(granted.workspace.id.0.to_string(), WORKSPACE);
+            assert_eq!(granted.api_key.id.0, KEY);
 
             let server = MockServer::start().await;
             serve(&server, ResponseTemplate::new(401)).await;
             let (admission, _) = setup(&server, Duration::from_secs(1));
-            let got = admission.decide(Some("sk-a")).await.unwrap_err();
+            let got = admission.authenticate("sk-a").await.unwrap_err();
             let local = local_reject(
                 StatusCode::UNAUTHORIZED,
                 "Invalid or expired API key",
@@ -280,6 +360,58 @@ mod tests {
             );
             assert_eq!(body_of(got).await, body_of(local).await);
         }
+    }
+
+    #[tokio::test]
+    async fn the_answer_becomes_the_request_identity_and_settings() {
+        let server = MockServer::start().await;
+        serve(
+            &server,
+            ResponseTemplate::new(200).set_body_string(
+                r#"{"valid":true,"organization_id":"11111111-1111-4111-8111-111111111111",
+                "workspace_id":"22222222-2222-4222-8222-222222222222",
+                "api_key_id":"33333333-3333-4333-8333-333333333333",
+                "spend_limit":900,"concurrent_limit":4,"allowed_models":["m1"],
+                "fallback_enabled":false,"request_priority":3,
+                "created_by_user_id":"44444444-4444-4444-8444-444444444444",
+                "long_context_disabled_models":["x"],"long_context_disabled_all":false,
+                "blocked_model_names":[]}"#,
+            ),
+        )
+        .await;
+        let (admission, _) = setup(&server, Duration::from_secs(1));
+        let granted = admission.authenticate("sk-a").await.unwrap();
+        assert_eq!(granted.api_key.spend_limit, Some(900));
+        assert_eq!(
+            granted.api_key.created_by_user_id.0.to_string(),
+            "44444444-4444-4444-8444-444444444444"
+        );
+        assert!(!granted.organization.fallback_enabled());
+        assert_eq!(granted.organization.request_priority, 3);
+        assert_eq!(
+            granted.organization.allowed_models(),
+            Some(["m1".to_string()].into_iter().collect())
+        );
+        let policy = granted.policy.expect("a policy");
+        assert_eq!(policy.concurrent_limit, Some(4));
+        assert!(!policy.long_context.as_ref().unwrap().allows("x"));
+        assert!(policy.long_context.as_ref().unwrap().allows("y"));
+        assert!(policy.allowed_models.as_ref().unwrap().contains("m1"));
+    }
+
+    #[tokio::test]
+    async fn an_answer_with_ids_that_are_not_uuids_is_unusable() {
+        let server = MockServer::start().await;
+        serve(
+            &server,
+            ResponseTemplate::new(200).set_body_string(
+                r#"{"valid":true,"organization_id":"o","workspace_id":"w","api_key_id":"k"}"#,
+            ),
+        )
+        .await;
+        let (admission, _) = setup(&server, Duration::from_secs(1));
+        let got = admission.authenticate("sk-a").await.unwrap_err();
+        assert_eq!(got.0, StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[tokio::test]
@@ -294,18 +426,13 @@ mod tests {
             let server = MockServer::start().await;
             serve(&server, template).await;
             let (admission, metrics) = setup(&server, Duration::from_millis(100));
-            let got = admission.decide(Some("sk-a")).await.unwrap_err();
+            let got = admission.authenticate("sk-a").await.unwrap_err();
             assert_eq!(got.0, StatusCode::SERVICE_UNAVAILABLE);
-            assert_eq!(got.2 .0.error.r#type, "service_unavailable");
+            assert_eq!(got.1 .0.error.r#type, "service_unavailable");
             assert!(metrics
                 .get_metrics()
                 .iter()
                 .any(|m| m.name == METRIC_AUTHORIZE_CP_ERRORS));
         }
-        // No caller credential in scope is the same refusal.
-        let server = MockServer::start().await;
-        let (admission, _) = setup(&server, Duration::from_secs(1));
-        let got = admission.decide(None).await.unwrap_err();
-        assert_eq!(got.0, StatusCode::SERVICE_UNAVAILABLE);
     }
 }

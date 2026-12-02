@@ -224,6 +224,8 @@ pub fn init_auth_services(database: Arc<Database>, config: &ApiConfig) -> AuthCo
             workspace_repository_for_auth,
             organization_service.clone(),
             &config.auth,
+            // API keys are authenticated by the platform API when it is configured.
+            !matches!(database::cp_client::CpClientConfig::from_env(), Ok(Some(_))),
         ))
     };
 
@@ -1100,11 +1102,16 @@ pub fn build_app_with_config(
 /// Build the complete application router with explicit process-level behavior.
 pub fn build_app_with_config_and_options(
     database: Arc<Database>,
-    auth_components: AuthComponents,
+    mut auth_components: AuthComponents,
     domain_services: DomainServices,
     config: Arc<ApiConfig>,
     build_options: AppBuildOptions,
 ) -> Router {
+    // API keys are authenticated by the platform API when it is configured.
+    auth_components.auth_state_middleware = auth_components
+        .auth_state_middleware
+        .clone()
+        .with_platform(domain_services.admission.clone());
     if build_options.start_usage_budget_expiry {
         // Release expired holds even when no new request arrives for their organization.
         let budget_service = domain_services.usage_service.clone();

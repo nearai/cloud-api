@@ -1052,6 +1052,12 @@ impl CompletionServiceImpl {
     /// right now: a tier that appears during the request is still covered,
     /// and the pool enforces the answer only where a tier boundary exists.
     async fn resolve_long_context_allowed(&self, organization_id: Uuid, model_name: &str) -> bool {
+        // The platform's answer for this request, when it carries the policy.
+        if let Some(policy) = crate::request_policy::current_request_policy() {
+            if let Some(long_context) = &policy.long_context {
+                return long_context.allows(model_name);
+            }
+        }
         match &self.long_context_access {
             Some(access) => access.is_allowed(organization_id, model_name).await,
             None => true,
@@ -1363,6 +1369,13 @@ impl CompletionServiceImpl {
     /// Get the concurrent request limit for an organization (cached)
     async fn get_org_concurrent_limit(&self, organization_id: Uuid) -> u32 {
         let default_limit = self.concurrent_limit;
+        // The platform's answer for this request: no limit, or 0, is the default.
+        if let Some(policy) = crate::request_policy::current_request_policy() {
+            return match policy.concurrent_limit {
+                Some(limit) if limit > 0 => limit,
+                _ => default_limit,
+            };
+        }
         let repo = self.organization_limit_repository.clone();
 
         self.org_concurrent_limits

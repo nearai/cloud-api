@@ -641,17 +641,40 @@ impl DiscoveryOutcome {
     /// All lowercased signing public keys verified across every live backend
     /// on a complete homogeneous discovery cycle.
     ///
-    /// Returns empty on incomplete (`!replaced_state`) or divergent cycles so
-    /// strict E2EE v4 pinning never treats partial coverage of a potentially
-    /// divergent fleet as homogeneous.
+    /// Returns empty unless `replaced_state` is true, `divergent_algos()` is
+    /// empty, and every `(index, algo)` pair in `0..backend_count` x `ALGOS`
+    /// produced an accepted signing-key probe (which also enforces
+    /// `ChannelBinding::Match`). This ensures strict E2EE v4 pinning never
+    /// assumes homogeneity when a backend's signing key was rejected or missed.
     fn homogeneous_pubkeys(&self) -> HashSet<String> {
         if !self.replaced_state || self.backend_count == 0 || !self.divergent_algos().is_empty() {
             return HashSet::new();
         }
-        self.backend_probes
-            .iter()
-            .map(|probe| probe.pubkey.to_lowercase())
-            .collect()
+        let mut covered_by_algo: HashMap<&str, HashSet<usize>> = HashMap::new();
+        let mut keys = HashSet::new();
+        for probe in &self.backend_probes {
+            if probe.index >= self.backend_count || !ALGOS.contains(&probe.algo.as_str()) {
+                continue;
+            }
+            let normalized = probe.pubkey.trim().to_lowercase();
+            if normalized.is_empty() {
+                continue;
+            }
+            covered_by_algo
+                .entry(probe.algo.as_str())
+                .or_default()
+                .insert(probe.index);
+            keys.insert(normalized);
+        }
+        let full_probe_coverage = ALGOS.iter().all(|algo| {
+            covered_by_algo
+                .get(algo)
+                .is_some_and(|indices| indices.len() == self.backend_count)
+        });
+        if !full_probe_coverage {
+            return HashSet::new();
+        }
+        keys
     }
 
     /// All distinct TEE identities observed this cycle, preserving probe order.
@@ -8235,6 +8258,33 @@ mod tests {
         );
         assert!(incomplete.key_index_map().is_empty());
         assert!(incomplete.homogeneous_pubkeys().is_empty());
+
+        // Even if replaced_state is true (e.g. backend 1's fingerprint verified
+        // while its TLS channel binding mismatched so backend_probe() dropped
+        // its signing key), missing per-backend probe coverage MUST stay empty.
+        let mut channel_binding_gap = discovery_outcome_with_probes(
+            2,
+            vec![
+                backend_probe(0, "ecdsa", "0xAbCd", identity),
+                backend_probe(0, "ed25519", "EfGh", identity),
+            ],
+        );
+        channel_binding_gap.replaced_state = true;
+        assert!(channel_binding_gap.key_index_map().is_empty());
+        assert!(channel_binding_gap.homogeneous_pubkeys().is_empty());
+
+        // Missing one algorithm on a backend also fails closed even with replaced_state = true.
+        let mut missing_algo = discovery_outcome_with_probes(
+            2,
+            vec![
+                backend_probe(0, "ecdsa", "0xAbCd", identity),
+                backend_probe(0, "ed25519", "EfGh", identity),
+                backend_probe(1, "ecdsa", "0xabcd", identity),
+            ],
+        );
+        missing_algo.replaced_state = true;
+        assert!(missing_algo.key_index_map().is_empty());
+        assert!(missing_algo.homogeneous_pubkeys().is_empty());
 
         // Complete homogeneous discovery: key_index_map stays empty while
         // homogeneous_pubkeys carries every lowercased verified signing key.

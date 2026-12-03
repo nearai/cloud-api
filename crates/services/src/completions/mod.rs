@@ -1314,6 +1314,12 @@ impl CompletionServiceImpl {
         changed
     }
 
+    /// Returns true if `tool_results::match_call_order` will reorder any
+    /// parallel tool-result batch in `messages`.
+    pub fn will_reorder_tool_results(messages: &[ports::CompletionMessage]) -> bool {
+        tool_results::will_reorder_completion_messages(messages)
+    }
+
     /// Returns true if `apply_deepseek_v4_flash_thinking_compat` will rewrite
     /// `chat_template_kwargs` on this request body.
     pub fn will_disable_deepseek_v4_flash_thinking(
@@ -5547,6 +5553,35 @@ mod tests {
             result("b")
         ]);
         let mut messages: Vec<ChatMessage> = serde_json::from_value(history.clone()).unwrap();
+        let completion_messages: Vec<ports::CompletionMessage> = messages
+            .iter()
+            .map(|msg| ports::CompletionMessage {
+                role: match msg.role {
+                    inference_providers::MessageRole::System => "system",
+                    inference_providers::MessageRole::User => "user",
+                    inference_providers::MessageRole::Assistant => "assistant",
+                    inference_providers::MessageRole::Tool => "tool",
+                }
+                .to_string(),
+                content: msg.content.clone().unwrap_or(serde_json::Value::Null),
+                tool_call_id: msg.tool_call_id.clone(),
+                tool_calls: msg.tool_calls.as_ref().map(|calls| {
+                    calls
+                        .iter()
+                        .map(|tc| ports::CompletionToolCall {
+                            id: tc.id.clone().unwrap_or_default(),
+                            name: tc.function.name.clone().unwrap_or_default(),
+                            arguments: tc.function.arguments.clone().unwrap_or_default(),
+                            thought_signature: tc.thought_signature.clone(),
+                        })
+                        .collect()
+                }),
+                reasoning_content: msg.reasoning_content.clone(),
+            })
+            .collect();
+        assert!(CompletionServiceImpl::will_reorder_tool_results(
+            &completion_messages
+        ));
         assert!(tool_results::match_call_order(&mut messages));
         let mut expected = history.as_array().unwrap().clone();
         expected.swap(1, 2);
@@ -5554,6 +5589,35 @@ mod tests {
         expected.swap(last - 1, last);
         assert_eq!(serde_json::to_value(&messages).unwrap(), json!(expected));
         assert!(!tool_results::match_call_order(&mut messages));
+        let ordered_completion_messages: Vec<ports::CompletionMessage> = messages
+            .iter()
+            .map(|msg| ports::CompletionMessage {
+                role: match msg.role {
+                    inference_providers::MessageRole::System => "system",
+                    inference_providers::MessageRole::User => "user",
+                    inference_providers::MessageRole::Assistant => "assistant",
+                    inference_providers::MessageRole::Tool => "tool",
+                }
+                .to_string(),
+                content: msg.content.clone().unwrap_or(serde_json::Value::Null),
+                tool_call_id: msg.tool_call_id.clone(),
+                tool_calls: msg.tool_calls.as_ref().map(|calls| {
+                    calls
+                        .iter()
+                        .map(|tc| ports::CompletionToolCall {
+                            id: tc.id.clone().unwrap_or_default(),
+                            name: tc.function.name.clone().unwrap_or_default(),
+                            arguments: tc.function.arguments.clone().unwrap_or_default(),
+                            thought_signature: tc.thought_signature.clone(),
+                        })
+                        .collect()
+                }),
+                reasoning_content: msg.reasoning_content.clone(),
+            })
+            .collect();
+        assert!(!CompletionServiceImpl::will_reorder_tool_results(
+            &ordered_completion_messages
+        ));
     }
 
     #[test]

@@ -129,7 +129,7 @@ fn fleet_provider(server: &MockServer) -> Provider {
     for index in 0..3 {
         *provider.fleet.index_clients[index].lock().unwrap() = Some(crate::VerifiedBackendClient {
             client: client.clone(),
-            supports_verbatim_request: false,
+            verbatim_request: crate::VerbatimRequestSupport::Legacy,
         });
     }
     provider

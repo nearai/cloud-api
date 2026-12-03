@@ -20,6 +20,9 @@ pub(super) fn convert_text_request_to_service(
     // are rejected upstream (see unsupported_completion_param) — they have no
     // equivalent under the translate-to-chat path — so they never reach here set.
     let mut extra = request.extra.clone();
+    // Plaintext-only endpoint: strip reserved internal encryption marker keys
+    // from JSON `extra` so body fields can never enable E2EE upstream.
+    strip_encryption_headers(&mut extra);
     if let Some(presence_penalty) = request.presence_penalty {
         extra.insert(
             "presence_penalty".to_string(),

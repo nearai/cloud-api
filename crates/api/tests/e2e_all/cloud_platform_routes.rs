@@ -480,3 +480,74 @@ async fn a_platform_refusal_is_402_before_any_provider_call_on_every_metered_rou
     }
     assert_eq!(mock.chat_completion_call_count(), 0);
 }
+
+/// The platform decides on the credential the auth middleware resolved: `x-api-key` when
+/// the request has one, otherwise the Bearer token, whatever the other header carries.
+#[tokio::test]
+async fn the_platform_decides_on_the_credential_authentication_resolved() {
+    let cp = MockServer::start().await;
+    let funded = "sk-0000000000000000000000000000aaaa";
+    let refused = "sk-0000000000000000000000000000cccc";
+    Mock::given(method("POST"))
+        .and(path("/v1/check_api_key"))
+        .and(header("authorization", format!("Bearer {funded}").as_str()))
+        .respond_with(ResponseTemplate::new(200).set_body_string(grant("")))
+        .mount(&cp)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/check_api_key"))
+        .and(header("authorization", format!("Bearer {refused}").as_str()))
+        .respond_with(ResponseTemplate::new(402).set_body_string(
+            r#"{"error":{"message":"No credits available. Please purchase credits to use the API.","type":"no_credits","param":null,"code":null}}"#,
+        ))
+        .mount(&cp)
+        .await;
+    let client = cp_client(&cp);
+    let (server, _database, _mock) = setup_test_server_with_config_domain_services_and_mock(
+        |config| config.external_providers.enable_anthropic_messages = true,
+        |domain, _db| {
+            domain.admission = Some(Arc::new(api::middleware::authorize::Admission::new(
+                Arc::new(database::cp_client::Authorizer::new(
+                    client.clone(),
+                    Duration::from_secs(1),
+                )),
+                Arc::new(services::metrics::capturing::CapturingMetricsService::new()),
+            )));
+        },
+    )
+    .await;
+    let queue = Arc::new(services::usage_sink::MemorySink::default());
+    services::usage_sink::install_from_config(
+        services::usage_sink::UsageSinkConfig {
+            max_attempts: 1,
+            queue_url: "queue-location".into(),
+            credentials_url: "http://127.0.0.1:9912".into(),
+            region: "us-east-1".into(),
+        },
+        queue,
+        Arc::new(services::metrics::capturing::CapturingMetricsService::new()),
+    );
+    let model = setup_qwen_model(&server).await;
+    let body = serde_json::json!({"model": model, "max_tokens": 16,
+        "messages": [{"role": "user", "content": "Hello"}]});
+    let send = |x_api_key: Option<&str>, bearer: Option<&str>| {
+        let mut request = server
+            .post("/v1/messages")
+            .add_header("anthropic-version", "2023-06-01");
+        if let Some(key) = x_api_key {
+            request = request.add_header("x-api-key", key);
+        }
+        if let Some(key) = bearer {
+            request = request.add_header("Authorization", format!("Bearer {key}"));
+        }
+        request.json(&body)
+    };
+    // One credential, in either header.
+    assert_eq!(send(Some(funded), None).await.status_code(), 200);
+    assert_eq!(send(None, Some(funded)).await.status_code(), 200);
+    assert_eq!(send(Some(refused), None).await.status_code(), 402);
+    assert_eq!(send(None, Some(refused)).await.status_code(), 402);
+    // Both headers: the decision is on the `x-api-key` the request is authenticated with.
+    assert_eq!(send(Some(refused), Some(funded)).await.status_code(), 402);
+    assert_eq!(send(Some(funded), Some(refused)).await.status_code(), 200);
+}

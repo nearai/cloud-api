@@ -295,7 +295,10 @@ async fn test_request_id_contract_for_non_streaming_chat() {
     let inbound_request_id = Uuid::new_v4();
     let client_org_id = Uuid::new_v4().to_string();
 
-    // When
+    // When (1): client sends spoofed body keys (`rid`, `request_id`,
+    // `x_request_id`, `x_org_id`, `x_workspace_id`). Stripping these mutates
+    // the body, so cloud-api serves a gateway signature instead of requesting a
+    // mismatched provider signature.
     let response = server
         .post("/v1/chat/completions")
         .add_header("Authorization", format!("Bearer {api_key}"))
@@ -313,17 +316,17 @@ async fn test_request_id_contract_for_non_streaming_chat() {
         }))
         .await;
 
-    // Then
+    // Then (1)
     assert_eq!(response.status_code(), 200);
     assert_eq!(
         assert_uuid_response_id("non-streaming success", &response),
         inbound_request_id
     );
-    let calls = wait_for_operations(&mock_provider, &["chat_completion", "get_signature"]).await;
+    let calls = wait_for_operations(&mock_provider, &["chat_completion"]).await;
     let context = assert_calls_carry_tenant(
         "POST /v1/chat/completions",
         &calls,
-        &["chat_completion", "get_signature"],
+        &["chat_completion"],
         TenantIds {
             org_id: parse_uuid(&org.id),
             workspace_id: parse_uuid(&workspace_id),
@@ -335,6 +338,43 @@ async fn test_request_id_contract_for_non_streaming_chat() {
         .await
         .expect("non-streaming request should reach mock provider");
     assert_no_client_ids_in_extra("POST /v1/chat/completions", &params.extra, context);
+
+    // When (2): clean chat body with spoofed HTTP headers only. The unmutated
+    // body fetches a provider signature, and both `chat_completion` and the
+    // deferred `get_signature` call must carry the server tenant/request IDs.
+    let clean_inbound_id = Uuid::new_v4();
+    let start = mock_provider.tracing_calls().len();
+    let clean_response = server
+        .post("/v1/chat/completions")
+        .add_header("Authorization", format!("Bearer {api_key}"))
+        .add_header(REQUEST_ID_HEADER, clean_inbound_id.to_string())
+        .add_header(ORG_ID_HEADER, Uuid::new_v4().to_string())
+        .json(&serde_json::json!({
+            "model": model,
+            "stream": false,
+            "messages": [{"role": "user", "content": "non-stream-clean"}]
+        }))
+        .await;
+
+    // Then (2)
+    assert_eq!(clean_response.status_code(), 200);
+    let clean_calls = wait_for_row_operations(
+        &mock_provider,
+        start,
+        parse_uuid(&org.id),
+        &["chat_completion", "get_signature"],
+    )
+    .await;
+    assert_calls_carry_tenant(
+        "POST /v1/chat/completions (clean)",
+        &clean_calls,
+        &["chat_completion", "get_signature"],
+        TenantIds {
+            org_id: parse_uuid(&org.id),
+            workspace_id: parse_uuid(&workspace_id),
+        },
+        clean_inbound_id,
+    );
 }
 
 /// Engine request ids a client could set in a body. The route drops them
@@ -531,6 +571,7 @@ async fn test_request_id_contract_provider_receives_the_logged_request_id() {
 enum InferenceRoute {
     ChatCompletion,
     ChatCompletionStream,
+    ChatCompletionSpoofedBodyIds,
     ChatCompletionAutoRedact,
     TextCompletion,
     Responses,
@@ -544,9 +585,10 @@ enum InferenceRoute {
     ImageEdit,
 }
 
-const INFERENCE_ROUTES: [InferenceRoute; 13] = [
+const INFERENCE_ROUTES: [InferenceRoute; 14] = [
     InferenceRoute::ChatCompletion,
     InferenceRoute::ChatCompletionStream,
+    InferenceRoute::ChatCompletionSpoofedBodyIds,
     InferenceRoute::ChatCompletionAutoRedact,
     InferenceRoute::TextCompletion,
     InferenceRoute::Responses,
@@ -573,6 +615,7 @@ impl InferenceRoute {
         match self {
             Self::ChatCompletion => "POST /v1/chat/completions",
             Self::ChatCompletionStream => "POST /v1/chat/completions (stream)",
+            Self::ChatCompletionSpoofedBodyIds => "POST /v1/chat/completions (spoofed body ids)",
             Self::ChatCompletionAutoRedact => "POST /v1/chat/completions (x-auto-redact)",
             Self::TextCompletion => "POST /v1/completions",
             Self::Responses => "POST /v1/responses",
@@ -589,9 +632,10 @@ impl InferenceRoute {
 
     fn path(self) -> &'static str {
         match self {
-            Self::ChatCompletion | Self::ChatCompletionStream | Self::ChatCompletionAutoRedact => {
-                "/v1/chat/completions"
-            }
+            Self::ChatCompletion
+            | Self::ChatCompletionStream
+            | Self::ChatCompletionSpoofedBodyIds
+            | Self::ChatCompletionAutoRedact => "/v1/chat/completions",
             Self::TextCompletion => "/v1/completions",
             Self::Responses => "/v1/responses",
             Self::PrivacyClassify => "/v1/privacy/classify",
@@ -610,6 +654,7 @@ impl InferenceRoute {
         match self {
             Self::ChatCompletion => &["chat_completion", "get_signature"],
             Self::ChatCompletionStream => &["chat_completion_stream", "get_signature"],
+            Self::ChatCompletionSpoofedBodyIds => &["chat_completion"],
             Self::ChatCompletionAutoRedact => &["privacy_classify_raw", "chat_completion"],
             Self::TextCompletion => &["chat_completion"],
             Self::Responses => &["chat_completion_stream", "get_signature"],
@@ -635,7 +680,7 @@ impl InferenceRoute {
 
     fn json_body(self, model: &str) -> Option<serde_json::Value> {
         let body = match self {
-            Self::ChatCompletion => serde_json::json!({
+            Self::ChatCompletion | Self::ChatCompletionSpoofedBodyIds => serde_json::json!({
                 "model": model,
                 "stream": false,
                 "messages": [{"role": "user", "content": "tenant-chat"}]
@@ -731,18 +776,22 @@ impl InferenceRoute {
             request = request.add_header("x-auto-redact", "on");
         }
         if let Some(mut body) = self.json_body(model) {
-            // Every JSON route accepts unknown fields, so each also gets the
-            // body-level value.
-            let fields = body.as_object_mut().expect("request body is an object");
-            fields.insert(
-                "x_request_id".to_string(),
-                client_ids.request_id.to_string().into(),
-            );
-            fields.insert("x_org_id".to_string(), client_ids.org_id.to_string().into());
-            fields.insert(
-                "x_workspace_id".to_string(),
-                client_ids.workspace_id.to_string().into(),
-            );
+            // Canonical chat rows keep clean JSON bodies so the unmutated
+            // provider-signature fetch path (`get_signature`) is exercised;
+            // `ChatCompletionSpoofedBodyIds` and all other JSON rows also send
+            // body-level tracing keys to verify stripping/isolation.
+            if !matches!(self, Self::ChatCompletion | Self::ChatCompletionStream) {
+                let fields = body.as_object_mut().expect("request body is an object");
+                fields.insert(
+                    "x_request_id".to_string(),
+                    client_ids.request_id.to_string().into(),
+                );
+                fields.insert("x_org_id".to_string(), client_ids.org_id.to_string().into());
+                fields.insert(
+                    "x_workspace_id".to_string(),
+                    client_ids.workspace_id.to_string().into(),
+                );
+            }
             return request.json(&body).await;
         }
         let form = match self {

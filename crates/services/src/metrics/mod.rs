@@ -128,6 +128,9 @@ impl MetricsServiceTrait for OtlpMetricsService {
                 }
                 consts::METRIC_VERIFICATION_SUCCESS => "Successful verification operations",
                 consts::METRIC_VERIFICATION_FAILURE => "Failed verification operations",
+                consts::METRIC_E2EE_REQUESTS => {
+                    "E2EE requests by protocol version, signing algorithm, and enforcement outcome"
+                }
                 consts::METRIC_SIGNATURE_CREATION_SUCCESS => {
                     "Successful gateway signature creation operations"
                 }

@@ -7,6 +7,8 @@ mod prefix_router;
 mod systemone_tests;
 #[cfg(test)]
 mod tracing_context_tests;
+#[cfg(test)]
+mod verbatim_tests;
 
 use crate::spki_verifier::{FingerprintState, SharedTlsRoots};
 use crate::{
@@ -22,6 +24,85 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Semaphore;
+
+/// Response header advertised by `inference-proxy` builds that hash received
+/// wire bodies directly (never honoring `X-Request-Hash`) and accept
+/// `X-NearAI-Include-Usage` and `X-NearAI-Cache-Salt` from trusted gateways.
+pub const VERBATIM_REQUEST_HEADER: &str = "x-nearai-verbatim-request";
+
+/// Trusted-gateway header asking a verbatim-capable `inference-proxy` to inject
+/// streaming usage options (`include_usage` and `continuous_usage_stats`)
+/// after hashing the wire request body.
+pub const INCLUDE_USAGE_HEADER: &str = "x-nearai-include-usage";
+
+/// Trusted-gateway header passing the organization-scoped `cache_salt` to a
+/// verbatim-capable `inference-proxy` so it can inject `cache_salt` post-hash.
+pub const CACHE_SALT_HEADER: &str = "x-nearai-cache-salt";
+
+/// True when an upstream HTTP response advertises verbatim request forwarding.
+pub fn response_supports_verbatim_request(response: &reqwest::Response) -> bool {
+    response
+        .headers()
+        .get(VERBATIM_REQUEST_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim() == "1")
+}
+
+/// Request body variant sent to a NEAR backend: raw client wire bytes when
+/// verbatim forwarding is active, or serialized `ChatCompletionParams` otherwise.
+enum ChatRequestBody<'a> {
+    Raw(bytes::Bytes),
+    Json(&'a ChatCompletionParams),
+}
+
+impl ChatRequestBody<'_> {
+    fn apply(self, builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        match self {
+            Self::Raw(bytes) => builder.body(bytes),
+            Self::Json(params) => builder.json(params),
+        }
+    }
+}
+
+/// Prepared chat completion payload that can dispatch either verbatim raw wire
+/// bytes (with header-carried `cache_salt` / `include_usage`, no `X-Request-Hash`)
+/// to upgraded backends or serialized JSON (with `X-Request-Hash`) to legacy
+/// backends during a mixed-fleet rollout.
+struct PreparedChatPayload {
+    base_headers: reqwest::header::HeaderMap,
+    request_hash_header: HeaderValue,
+    params: ChatCompletionParams,
+    raw_body: Option<bytes::Bytes>,
+    cache_salt_header: Option<HeaderValue>,
+    is_stream: bool,
+}
+
+impl PreparedChatPayload {
+    fn headers_and_body(
+        &self,
+        supports_verbatim: bool,
+        replica_lease: Option<&fleet::RouteLease>,
+    ) -> (reqwest::header::HeaderMap, ChatRequestBody<'_>) {
+        let mut headers = match replica_lease {
+            Some(lease) => Fleet::with_replica_hint(&self.base_headers, lease),
+            None => self.base_headers.clone(),
+        };
+        if supports_verbatim {
+            if let Some(raw) = &self.raw_body {
+                if let Some(salt) = &self.cache_salt_header {
+                    headers.insert(CACHE_SALT_HEADER, salt.clone());
+                }
+                if self.is_stream {
+                    headers.insert(INCLUDE_USAGE_HEADER, HeaderValue::from_static("true"));
+                }
+                return (headers, ChatRequestBody::Raw(raw.clone()));
+            }
+            return (headers, ChatRequestBody::Json(&self.params));
+        }
+        headers.insert("X-Request-Hash", self.request_hash_header.clone());
+        (headers, ChatRequestBody::Json(&self.params))
+    }
+}
 
 /// Convert any displayable error to ImageGenerationError::GenerationError
 fn to_image_gen_error<E: std::fmt::Display>(e: E) -> ImageGenerationError {
@@ -189,6 +270,35 @@ pub mod placement_headers {
         ["x_placement_affinity", "x_placement_affinity_source"];
 }
 
+/// True when a client's raw JSON `extra` fields contain any internal header
+/// marker or engine-control keys that `cloud-api` strips before sending a
+/// serialized body.
+pub fn contains_stripped_internal_keys(
+    extra: &std::collections::HashMap<String, serde_json::Value>,
+) -> bool {
+    placement_headers::LEGACY_DENIED_EXTRA_KEYS
+        .iter()
+        .chain(upstream_headers::ALL.iter())
+        .chain(
+            [
+                "rid",
+                "request_id",
+                "priority",
+                "request_priority",
+                tracing_headers::REQUEST_ID,
+                tracing_headers::ORG_ID,
+                tracing_headers::WORKSPACE_ID,
+                encryption_headers::SIGNING_ALGO,
+                encryption_headers::CLIENT_PUB_KEY,
+                encryption_headers::MODEL_PUB_KEY,
+                encryption_headers::ENCRYPTION_VERSION,
+                encryption_headers::ENCRYPT_ALL_FIELDS,
+            ]
+            .iter(),
+        )
+        .any(|key| extra.contains_key(*key))
+}
+
 /// Configuration for vLLM provider.
 ///
 /// Two timeouts are kept independent because they have very different shapes:
@@ -344,7 +454,9 @@ struct ModelsRequest {
     url: String,
 }
 
-async fn send_models_request(request: ModelsRequest) -> Result<ModelsResponse, ListModelsError> {
+async fn send_models_request(
+    request: ModelsRequest,
+) -> Result<(ModelsResponse, bool), ListModelsError> {
     let response = request
         .client
         .get(&request.url)
@@ -362,12 +474,13 @@ async fn send_models_request(request: ModelsRequest) -> Result<ModelsResponse, L
         )));
     }
 
+    let verbatim = response_supports_verbatim_request(&response);
     let models_response = response
         .json()
         .await
         .map_err(|_| ListModelsError::InvalidResponse)?;
 
-    Ok(models_response)
+    Ok((models_response, verbatim))
 }
 
 /// vLLM provider implementation
@@ -427,6 +540,71 @@ impl Fleet {
         *self.index_clients[index]
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
+        self.clear_index_verbatim(index);
+    }
+
+    fn models_url_for(&self, index: Option<usize>) -> String {
+        index
+            .and_then(|i| self.rotation_url(i as u64, "/v1/models"))
+            .unwrap_or_else(|| format!("{}/v1/models", self.config.base_url))
+    }
+
+    /// Resolve whether `target` supports verbatim request forwarding before
+    /// sending a chat request. When capability is `Unknown` (for example on the
+    /// fallback client after an inline verification failure or during
+    /// channel-binding backoff) and `has_raw_body` is true, probe `GET /v1/models`
+    /// once on `target.client` so an upgraded backend receives verbatim bytes
+    /// rather than serialized JSON + `X-Request-Hash`.
+    async fn resolve_verbatim_for_attempt(
+        &self,
+        index: Option<usize>,
+        target: &crate::VerifiedBackendClient,
+        has_raw_body: bool,
+    ) -> bool {
+        let state = match target.verbatim_request {
+            crate::VerbatimRequestSupport::Supported => return true,
+            crate::VerbatimRequestSupport::Legacy => return false,
+            crate::VerbatimRequestSupport::Unknown => match index {
+                Some(i) => self.index_verbatim(i),
+                None => self.fallback_verbatim_support(),
+            },
+        };
+        match state {
+            crate::VerbatimRequestSupport::Supported => return true,
+            crate::VerbatimRequestSupport::Legacy => return false,
+            crate::VerbatimRequestSupport::Unknown => {}
+        }
+        if !has_raw_body {
+            return false;
+        }
+        // Only probe a concrete backend (specific rotation index or single
+        // non-rotation backend), never a multi-backend canonical URL.
+        if index.is_none() && self.rotation_url(0, "").is_some() {
+            return false;
+        }
+        let Ok(headers) = self.build_headers() else {
+            return false;
+        };
+        let probe_url = self.models_url_for(index);
+        let probe_timeout = Duration::from_secs(2).min(self.config.control_timeout());
+        if let Ok(resp) = target
+            .client
+            .get(&probe_url)
+            .headers(headers)
+            .timeout(probe_timeout)
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                let supported = response_supports_verbatim_request(&resp);
+                match index {
+                    Some(i) => self.observe_index_verbatim(i, supported),
+                    None => self.observe_fallback_verbatim(supported),
+                }
+                return supported;
+            }
+        }
+        false
     }
 
     /// Build base HTTP request headers (Content-Type + bearer auth).
@@ -510,7 +688,7 @@ impl Fleet {
     pub(super) async fn get_or_verify_index_client(
         &self,
         index: usize,
-    ) -> Result<Client, CompletionError> {
+    ) -> Result<crate::VerifiedBackendClient, CompletionError> {
         // Defensive bound. By construction every caller derives `index` from
         // `select_index`/`fallback_indices_for` (both bounded by `rotation_count()`
         // ≤ `MAX_FANOUT` = `index_clients.len()`) or from a `signature_rotation`
@@ -523,13 +701,13 @@ impl Fleet {
                 self.index_clients.len()
             )));
         }
-        // Fast path: index already has a verified client.
+        // Fast path: index already has a verified client + capability snapshot.
         {
             let guard = self.index_clients[index]
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if let Some(ref client) = *guard {
-                return Ok(client.clone());
+            if let Some(ref verified) = *guard {
+                return Ok(verified.clone());
             }
         }
 
@@ -561,8 +739,8 @@ impl Fleet {
             let guard = self.index_clients[index]
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if let Some(ref client) = *guard {
-                return Ok(client.clone());
+            if let Some(ref verified) = *guard {
+                return Ok(verified.clone());
             }
         }
         // A concurrent verification of this index may have just failed the
@@ -592,19 +770,25 @@ impl Fleet {
         let mut attempts = 0;
         for _attempt in 0..=Self::INLINE_VERIFY_RETRIES {
             attempts += 1;
-            match verifier.create_verified_client(&verify_url).await {
-                Ok(client) => {
+            match verifier
+                .create_verified_client_with_capabilities(&verify_url)
+                .await
+            {
+                Ok(verified) => {
+                    if verified.verbatim_request != crate::VerbatimRequestSupport::Unknown {
+                        self.observe_index_verbatim(index, verified.supports_verbatim_request());
+                    }
                     let mut guard = self.index_clients[index]
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
                     if let Some(ref existing) = *guard {
                         return Ok(existing.clone());
                     }
-                    *guard = Some(client.clone());
+                    *guard = Some(verified.clone());
                     *self.channel_binding_failed_at[index]
                         .lock()
                         .unwrap_or_else(|e| e.into_inner()) = None;
-                    return Ok(client);
+                    return Ok(verified);
                 }
                 Err(e) => {
                     let guard = self.index_clients[index]
@@ -661,7 +845,10 @@ impl Fleet {
                 error_kind,
                 "Inline backend verification failed; serving with fallback client"
             );
-            Ok(self.fallback_client.clone())
+            Ok(crate::VerifiedBackendClient {
+                client: self.fallback_client.clone(),
+                verbatim_request: self.index_verbatim(index),
+            })
         } else {
             tracing::warn!(
                 index,
@@ -681,7 +868,7 @@ impl Fleet {
         &self,
         index: usize,
         remaining: Duration,
-    ) -> Result<Client, CompletionError> {
+    ) -> Result<crate::VerifiedBackendClient, CompletionError> {
         let err_msg = format!(
             "Inline backend verification of index {index} failed the TLS channel binding check; \
              not verifying it again for {}s",
@@ -693,7 +880,10 @@ impl Fleet {
                 error_kind = "channel_binding_backoff",
                 "Serving with fallback client"
             );
-            Ok(self.fallback_client.clone())
+            Ok(crate::VerifiedBackendClient {
+                client: self.fallback_client.clone(),
+                verbatim_request: self.index_verbatim(index),
+            })
         } else {
             tracing::debug!(
                 index,
@@ -820,29 +1010,35 @@ impl Provider {
         // fan-out cap. Lazily filled when a verifier is available (each index
         // gets a verified client pinned to backend `i` on first use), or
         // eagerly pre-created (legacy / non-TEE mode).
-        let index_clients: Vec<std::sync::Mutex<Option<Client>>> = if backend_verifier.is_some() {
-            (0..crate::rotation::MAX_FANOUT)
-                .map(|_| std::sync::Mutex::new(None))
-                .collect()
-        } else {
-            (0..crate::rotation::MAX_FANOUT)
-                .map(|_| {
-                    let builder = Client::builder()
-                        .use_preconfigured_tls(tls_roots.build_config(fingerprint_state.clone()))
-                        .pool_max_idle_per_host(1)
-                        .http2_adaptive_window(true)
-                        .connect_timeout(Duration::from_secs(5))
-                        .read_timeout(completion_timeout);
-                    // Index clients need the H2 connection to stay sticky to a
-                    // single backend across long idle gaps; see
-                    // `crate::bucket_keepalive`.
-                    let c = crate::bucket_keepalive::apply(builder)
-                        .build()
-                        .expect("Failed to create index HTTP client");
-                    std::sync::Mutex::new(Some(c))
-                })
-                .collect()
-        };
+        let index_clients: Vec<std::sync::Mutex<Option<crate::VerifiedBackendClient>>> =
+            if backend_verifier.is_some() {
+                (0..crate::rotation::MAX_FANOUT)
+                    .map(|_| std::sync::Mutex::new(None))
+                    .collect()
+            } else {
+                (0..crate::rotation::MAX_FANOUT)
+                    .map(|_| {
+                        let builder = Client::builder()
+                            .use_preconfigured_tls(
+                                tls_roots.build_config(fingerprint_state.clone()),
+                            )
+                            .pool_max_idle_per_host(1)
+                            .http2_adaptive_window(true)
+                            .connect_timeout(Duration::from_secs(5))
+                            .read_timeout(completion_timeout);
+                        // Index clients need the H2 connection to stay sticky to a
+                        // single backend across long idle gaps; see
+                        // `crate::bucket_keepalive`.
+                        let c = crate::bucket_keepalive::apply(builder)
+                            .build()
+                            .expect("Failed to create index HTTP client");
+                        std::sync::Mutex::new(Some(crate::VerifiedBackendClient {
+                            client: c,
+                            verbatim_request: crate::VerbatimRequestSupport::Legacy,
+                        }))
+                    })
+                    .collect()
+            };
 
         // Pre-parse the base URL into rotation parts once. URLs that don't fit
         // the rotation scheme (one-label host, IP literal, etc.) yield `None`,
@@ -1043,6 +1239,43 @@ impl Fleet {
     /// kills long-running SSE streams at 30s.
     ///
     /// `client_override` allows using a dedicated client for connection pinning.
+    async fn send_streaming_chat_request(
+        &self,
+        url: &str,
+        headers: reqwest::header::HeaderMap,
+        body: ChatRequestBody<'_>,
+        client_override: Option<&Client>,
+    ) -> Result<reqwest::Response, CompletionError> {
+        let client = client_override.unwrap_or(&self.client);
+        let ttfb_timeout_secs = self.config.control_timeout_seconds.max(0) as u64;
+        let response = tokio::time::timeout(
+            self.config.control_timeout(),
+            body.apply(client.post(url).headers(headers))
+                .send_with_admission(),
+        )
+        .await
+        .map_err(|_| CompletionError::Timeout {
+            operation: "chat_completion_stream".to_string(),
+            timeout_seconds: ttfb_timeout_secs,
+        })?
+        .map_err(|e| CompletionError::CompletionError(format_error_chain(&e)))?;
+
+        if !response.status().is_success() {
+            let status_code = response.status().as_u16();
+            let error_text = response
+                .text()
+                .await
+                .unwrap_or_else(|e| format!("Failed to read error response body: {e}"));
+            return Err(CompletionError::HttpError {
+                status_code,
+                message: crate::extract_error_message(&error_text),
+                is_external: false,
+            });
+        }
+
+        Ok(response)
+    }
+
     async fn send_streaming_request<T: serde::Serialize + Send + Sync>(
         &self,
         url: &str,
@@ -1116,8 +1349,7 @@ impl Fleet {
         &self,
         indices: &[usize],
         route_key: u64,
-        params: &ChatCompletionParams,
-        headers: &reqwest::header::HeaderMap,
+        payload: &PreparedChatPayload,
         timeout: Duration,
         canonical_err: CompletionError,
     ) -> Result<ChatCompletionResponseWithBytes, CompletionError> {
@@ -1137,8 +1369,8 @@ impl Fleet {
                 None => continue,
             };
             let _route_lease = self.reserve_index(route_key, index);
-            let client = match self.get_or_verify_index_client(index).await {
-                Ok(c) => c,
+            let verified = match self.get_or_verify_index_client(index).await {
+                Ok(v) => v,
                 Err(e) => {
                     tracing::debug!(
                         index,
@@ -1149,15 +1381,20 @@ impl Fleet {
                 }
             };
             crate::retry_admission::before_retry().await?;
-            let send_res = client
-                .post(&url)
-                .headers(headers.clone())
-                .json(params)
+            let supports_verbatim = self
+                .resolve_verbatim_for_attempt(Some(index), &verified, payload.raw_body.is_some())
+                .await;
+            let (attempt_headers, attempt_body) = payload.headers_and_body(supports_verbatim, None);
+            let send_res = attempt_body
+                .apply(verified.client.post(&url).headers(attempt_headers))
                 .timeout(timeout)
                 .send_with_admission()
                 .await;
             let response = match send_res {
-                Ok(r) => r,
+                Ok(r) => {
+                    self.observe_index_verbatim(index, response_supports_verbatim_request(&r));
+                    r
+                }
                 Err(e) => {
                     // Connect / network / TTFB-timeout errors against this
                     // index — try the next backend. The rotation listener
@@ -1249,8 +1486,7 @@ impl Fleet {
         &self,
         indices: &[usize],
         route_key: u64,
-        params: &ChatCompletionParams,
-        headers: &reqwest::header::HeaderMap,
+        payload: &PreparedChatPayload,
         request_hash: &str,
         canonical_err: CompletionError,
     ) -> Result<StreamingResult, CompletionError> {
@@ -1269,8 +1505,8 @@ impl Fleet {
                 None => continue,
             };
             let route_lease = self.reserve_index(route_key, index);
-            let client = match self.get_or_verify_index_client(index).await {
-                Ok(c) => c,
+            let verified = match self.get_or_verify_index_client(index).await {
+                Ok(v) => v,
                 Err(e) => {
                     tracing::debug!(
                         index,
@@ -1283,11 +1519,23 @@ impl Fleet {
             crate::retry_admission::before_retry().await?;
             // Capture the send instant for the per-backend TTFT measurement.
             let started = std::time::Instant::now();
+            let supports_verbatim = self
+                .resolve_verbatim_for_attempt(Some(index), &verified, payload.raw_body.is_some())
+                .await;
+            let (attempt_headers, attempt_body) = payload.headers_and_body(supports_verbatim, None);
             let response = match self
-                .send_streaming_request(&url, headers.clone(), params, Some(&client))
+                .send_streaming_chat_request(
+                    &url,
+                    attempt_headers,
+                    attempt_body,
+                    Some(&verified.client),
+                )
                 .await
             {
-                Ok(r) => r,
+                Ok(r) => {
+                    self.observe_index_verbatim(index, response_supports_verbatim_request(&r));
+                    r
+                }
                 Err(e) => match &e {
                     // 4xx other than 408/429 is a real client error (bad
                     // request, invalid params) — every backend would reject
@@ -1354,7 +1602,7 @@ impl Fleet {
                 stream,
                 self.backend_stats.clone(),
                 index,
-                params.placement.prompt_tokens,
+                payload.params.placement.prompt_tokens,
                 started,
                 Some(route_lease),
             ));
@@ -1568,7 +1816,7 @@ impl InferenceProvider for Fleet {
             let attempt = async {
                 let (client, url) = match index {
                     Some(index) => (
-                        self.get_or_verify_index_client(index).await?,
+                        self.get_or_verify_index_client(index).await?.client,
                         self.rotation_url(index as u64, "/v1/systemone")
                             .expect("rotation lease requires a rotation URL"),
                     ),
@@ -1670,7 +1918,7 @@ impl InferenceProvider for Fleet {
                     // connection as the completion). Lazy-create + verify it if
                     // it was cleared (e.g. a count change reset the slot).
                     match self.get_or_verify_index_client(index as usize).await {
-                        Ok(client) => Some((index, url, client)),
+                        Ok(verified) => Some((index, url, verified.client)),
                         Err(e) => {
                             tracing::debug!(
                                 index,
@@ -1922,7 +2170,7 @@ impl InferenceProvider for Fleet {
         let rotation_count = self.rotation_count();
         let mut requests = Vec::with_capacity(rotation_count + 1);
         requests.push((
-            false,
+            None,
             ModelsRequest {
                 client: client.clone(),
                 headers: headers.clone(),
@@ -1934,7 +2182,7 @@ impl InferenceProvider for Fleet {
         requests.extend((0..rotation_count).filter_map(|index| {
             self.rotation_url(index as u64, "/v1/models").map(|url| {
                 (
-                    true,
+                    Some(index),
                     ModelsRequest {
                         client: client.clone(),
                         headers: headers.clone(),
@@ -1945,19 +2193,24 @@ impl InferenceProvider for Fleet {
             })
         }));
 
-        let results =
-            futures_util::future::join_all(requests.into_iter().map(
-                |(is_rotation, request)| async move {
-                    (is_rotation, send_models_request(request).await)
-                },
-            ))
-            .await;
+        let results = futures_util::future::join_all(requests.into_iter().map(
+            |(rotation_index, request)| async move {
+                (rotation_index, send_models_request(request).await)
+            },
+        ))
+        .await;
 
         let mut responses = Vec::with_capacity(results.len());
         let mut first_error = None;
-        for (is_rotation, result) in results {
+        for (rotation_index, result) in results {
             match result {
-                Ok(response) => responses.push(response),
+                Ok((response, verbatim)) => {
+                    match rotation_index {
+                        Some(index) => self.observe_index_verbatim(index, verbatim),
+                        None => self.observe_fallback_verbatim(verbatim),
+                    }
+                    responses.push(response);
+                }
                 Err(error) => {
                     let error_kind = match &error {
                         ListModelsError::FetchError(_) => "fetch",
@@ -1965,7 +2218,7 @@ impl InferenceProvider for Fleet {
                         ListModelsError::Unknown => "unknown",
                     };
                     tracing::warn!(
-                        is_rotation,
+                        is_rotation = rotation_index.is_some(),
                         error_kind,
                         "Failed to list models from backend"
                     );
@@ -1989,23 +2242,27 @@ impl InferenceProvider for Fleet {
         params: ChatCompletionParams,
         request_hash: String,
     ) -> Result<StreamingResult, CompletionError> {
-        // Ensure streaming and token usage are enabled
         let mut streaming_params = params;
+        let raw_body = streaming_params.raw_body.take();
+        let cache_salt_header = streaming_params
+            .upstream_cache_salt
+            .as_ref()
+            .and_then(|salt| HeaderValue::from_str(salt.as_str()).ok());
+        // Ensure streaming and token usage are enabled on the legacy serialized
+        // payload (used for un-upgraded backends or gateway-mutated bodies).
         // #666: self-hosted vLLM serves a verbatim copy of `ChatMessage.content`,
         // so drop Anthropic prompt-caching breakpoints before routing and
-        // serialization — vLLM may 400 on an unknown `cache_control` content-part
-        // field (the breakpoint only matters on the Anthropic upstream).
+        // serialization.
         crate::strip_cache_control(&mut streaming_params.messages);
         streaming_params.set_stream_fields(Some(true));
 
-        let mut headers = self
+        let mut base_headers = self
             .build_headers()
             .map_err(CompletionError::CompletionError)?;
-        let request_hash_value = HeaderValue::from_str(&request_hash)
+        let request_hash_header = HeaderValue::from_str(&request_hash)
             .map_err(|e| CompletionError::CompletionError(format!("Invalid request hash: {e}")))?;
-        headers.insert("X-Request-Hash", request_hash_value);
 
-        Self::prepare_priority_header(&mut headers, &mut streaming_params);
+        Self::prepare_priority_header(&mut base_headers, &mut streaming_params);
         streaming_params.apply_upstream_cache_salt();
         // The replica hint and its host are placement's choice alone: a
         // client-supplied key of either name never reaches the upstream body.
@@ -2015,33 +2272,56 @@ impl InferenceProvider for Fleet {
         // Read placement inputs before the helpers below strip them.
         let placement_request = PlacementRequest::from_params(&streaming_params);
         // Prepare tracing headers (request_id, org_id, workspace_id)
-        self.prepare_tracing_headers(&mut headers, &mut streaming_params.extra);
+        self.prepare_tracing_headers(&mut base_headers, &mut streaming_params.extra);
         // Prepare encryption headers
         let pinned_pub_key =
-            self.prepare_encryption_headers(&mut headers, &mut streaming_params.extra);
+            self.prepare_encryption_headers(&mut base_headers, &mut streaming_params.extra);
+
+        let payload = PreparedChatPayload {
+            base_headers,
+            request_hash_header,
+            params: streaming_params,
+            raw_body,
+            cache_salt_header,
+            is_stream: true,
+        };
 
         // Reserve a backend rotation index: deterministic prefix affinity keeps
         // initial requests cache-hot, established conversations stay on a
         // stable home, and TTFT steering excludes pathological backends.
         // `None` means rotation is unavailable (cold-start before discovery's
-        // first count, or a non-rotation URL like `localhost`) — serve via the
+        // first count, or a non-rotation URL like `localhost`) - serve via the
         // canonical fallback path (no index, no per-backend measurement) so
         // those paths keep working unchanged.
         let route_lease = match self.acquire_index_placed(
-            &streaming_params.messages,
+            &payload.params.messages,
             pinned_pub_key.as_deref(),
             &placement_request,
         ) {
             None => {
                 let url = format!("{}/v1/chat/completions", self.config.base_url);
+                let fallback_target = crate::VerifiedBackendClient {
+                    client: self.fallback_client.clone(),
+                    verbatim_request: self.fallback_verbatim_support(),
+                };
+                let supports_verbatim = self
+                    .resolve_verbatim_for_attempt(
+                        None,
+                        &fallback_target,
+                        payload.raw_body.is_some(),
+                    )
+                    .await;
+                let (attempt_headers, attempt_body) =
+                    payload.headers_and_body(supports_verbatim, None);
                 let response = self
-                    .send_streaming_request(
+                    .send_streaming_chat_request(
                         &url,
-                        headers.clone(),
-                        &streaming_params,
+                        attempt_headers,
+                        attempt_body,
                         Some(&self.fallback_client),
                     )
                     .await?;
+                self.observe_fallback_verbatim(response_supports_verbatim_request(&response));
                 let sse_stream = new_sse_parser(response.bytes_stream(), true);
                 return Ok(Box::pin(sse_stream));
             }
@@ -2051,39 +2331,59 @@ impl InferenceProvider for Fleet {
         let route_key = route_lease.route_key();
 
         // The index client maintains a persistent H2 connection to a verified
-        // backend (`<canonical>-i<index>.<base>`) via L4 passthrough → prefix
+        // backend (`<canonical>-i<index>.<base>`) via L4 passthrough -> prefix
         // cache hits. Index clients are lazily filled: on first use, inline
         // verification connects to the index's backend, verifies attestation,
         // and pins the client. Only this request carries the replica hint
         // (never the canonical URL or a fallback index).
         let rotation_url = self.rotation_url(index as u64, "/v1/chat/completions");
-        let primary_headers = match rotation_url {
-            Some(_) => Self::with_replica_hint(&headers, &route_lease),
-            None => headers.clone(),
-        };
+        let replica_lease = rotation_url.as_ref().map(|_| &route_lease);
         let url =
             rotation_url.unwrap_or_else(|| format!("{}/v1/chat/completions", self.config.base_url));
-        let index_client = self.get_or_verify_index_client(index).await?;
+        let verified = self.get_or_verify_index_client(index).await?;
+        let primary_verbatim = self
+            .resolve_verbatim_for_attempt(Some(index), &verified, payload.raw_body.is_some())
+            .await;
+        let (primary_headers, primary_body) =
+            payload.headers_and_body(primary_verbatim, replica_lease);
         // Capture the send instant for the per-backend TTFT measurement.
         let started = std::time::Instant::now();
         let primary_send = match self
-            .send_streaming_request(
+            .send_streaming_chat_request(
                 &url,
-                primary_headers.clone(),
-                &streaming_params,
-                Some(&index_client),
+                primary_headers,
+                primary_body,
+                Some(&verified.client),
             )
             .await
         {
-            Ok(r) => Ok(r),
+            Ok(r) => {
+                self.observe_index_verbatim(index, response_supports_verbatim_request(&r));
+                Ok(r)
+            }
             Err(ref e) if Fleet::is_connection_error(e) => {
-                // Connection dropped or fingerprint mismatch on reconnect —
+                // Connection dropped or fingerprint mismatch on reconnect:
                 // clear the index client and re-verify with a fresh attestation.
                 self.clear_index(index);
                 let fresh = self.get_or_verify_index_client(index).await?;
                 crate::retry_admission::before_retry().await?;
-                self.send_streaming_request(&url, primary_headers, &streaming_params, Some(&fresh))
-                    .await
+                let retry_verbatim = self
+                    .resolve_verbatim_for_attempt(Some(index), &fresh, payload.raw_body.is_some())
+                    .await;
+                let (retry_headers, retry_body) =
+                    payload.headers_and_body(retry_verbatim, replica_lease);
+                let retry_res = self
+                    .send_streaming_chat_request(
+                        &url,
+                        retry_headers,
+                        retry_body,
+                        Some(&fresh.client),
+                    )
+                    .await;
+                if let Ok(ref r) = retry_res {
+                    self.observe_index_verbatim(index, response_supports_verbatim_request(r));
+                }
+                retry_res
             }
             Err(e) => Err(e),
         };
@@ -2100,7 +2400,7 @@ impl InferenceProvider for Fleet {
         //
         // Rotation is always possible on this path (we have an index), so we
         // always peek: the peek blocks until the first SSE chunk arrives, so on
-        // the happy path it adds first-byte latency to the streaming request —
+        // the happy path it adds first-byte latency to the streaming request -
         // the cost of being able to reroute off a first-chunk error frame.
         match primary_send {
             Ok(response) => {
@@ -2117,7 +2417,7 @@ impl InferenceProvider for Fleet {
                             stream,
                             self.backend_stats.clone(),
                             index,
-                            streaming_params.placement.prompt_tokens,
+                            payload.params.placement.prompt_tokens,
                             started,
                             Some(route_lease),
                         ));
@@ -2129,8 +2429,7 @@ impl InferenceProvider for Fleet {
                         self.try_stream_fallback_indices(
                             &self.fallback_indices_for(index, pinned_pub_key.as_deref()),
                             route_key,
-                            &streaming_params,
-                            &headers,
+                            &payload,
                             &request_hash,
                             CompletionError::HttpError {
                                 status_code,
@@ -2150,8 +2449,7 @@ impl InferenceProvider for Fleet {
                     self.try_stream_fallback_indices(
                         &self.fallback_indices_for(index, pinned_pub_key.as_deref()),
                         route_key,
-                        &streaming_params,
-                        &headers,
+                        &payload,
                         &request_hash,
                         canonical_err,
                     )
@@ -2169,18 +2467,22 @@ impl InferenceProvider for Fleet {
         request_hash: String,
     ) -> Result<ChatCompletionResponseWithBytes, CompletionError> {
         let mut non_streaming_params = params;
+        let raw_body = non_streaming_params.raw_body.take();
+        let cache_salt_header = non_streaming_params
+            .upstream_cache_salt
+            .as_ref()
+            .and_then(|salt| HeaderValue::from_str(salt.as_str()).ok());
         // #666: drop Anthropic prompt-caching breakpoints before forwarding to
         // self-hosted vLLM (see the streaming path for the rationale).
         crate::strip_cache_control(&mut non_streaming_params.messages);
 
-        let mut headers = self
+        let mut base_headers = self
             .build_headers()
             .map_err(CompletionError::CompletionError)?;
-        let request_hash_value = HeaderValue::from_str(&request_hash)
+        let request_hash_header = HeaderValue::from_str(&request_hash)
             .map_err(|e| CompletionError::CompletionError(format!("Invalid request hash: {e}")))?;
-        headers.insert("X-Request-Hash", request_hash_value);
 
-        Self::prepare_priority_header(&mut headers, &mut non_streaming_params);
+        Self::prepare_priority_header(&mut base_headers, &mut non_streaming_params);
         non_streaming_params.apply_upstream_cache_salt();
         // The replica hint and its host are placement's choice alone: a
         // client-supplied key of either name never reaches the upstream body.
@@ -2190,10 +2492,19 @@ impl InferenceProvider for Fleet {
         // Read placement inputs before the helpers below strip them.
         let placement_request = PlacementRequest::from_params(&non_streaming_params);
         // Prepare tracing headers (request_id, org_id, workspace_id)
-        self.prepare_tracing_headers(&mut headers, &mut non_streaming_params.extra);
+        self.prepare_tracing_headers(&mut base_headers, &mut non_streaming_params.extra);
         // Prepare encryption headers
         let pinned_pub_key =
-            self.prepare_encryption_headers(&mut headers, &mut non_streaming_params.extra);
+            self.prepare_encryption_headers(&mut base_headers, &mut non_streaming_params.extra);
+
+        let payload = PreparedChatPayload {
+            base_headers,
+            request_hash_header,
+            params: non_streaming_params,
+            raw_body,
+            cache_salt_header,
+            is_stream: false,
+        };
 
         let timeout_secs = self.config.completion_timeout_seconds.max(0) as u64;
         let timeout = Duration::from_secs(timeout_secs);
@@ -2215,24 +2526,35 @@ impl InferenceProvider for Fleet {
 
         // Reserve the backend rotation index (deterministic first-turn prefix
         // affinity, stable conversation homes, and latency steering). `None`
-        // → canonical fallback path (cold-start / non-rotation URL): one shot
+        // -> canonical fallback path (cold-start / non-rotation URL): one shot
         // via the non-pinned fallback client, no index recorded.
         let route_lease = match self.acquire_index_placed(
-            &non_streaming_params.messages,
+            &payload.params.messages,
             pinned_pub_key.as_deref(),
             &placement_request,
         ) {
             None => {
                 let url = format!("{}/v1/chat/completions", self.config.base_url);
-                let response = self
-                    .fallback_client
-                    .post(&url)
-                    .headers(headers.clone())
-                    .json(&non_streaming_params)
+                let fallback_target = crate::VerifiedBackendClient {
+                    client: self.fallback_client.clone(),
+                    verbatim_request: self.fallback_verbatim_support(),
+                };
+                let supports_verbatim = self
+                    .resolve_verbatim_for_attempt(
+                        None,
+                        &fallback_target,
+                        payload.raw_body.is_some(),
+                    )
+                    .await;
+                let (attempt_headers, attempt_body) =
+                    payload.headers_and_body(supports_verbatim, None);
+                let response = attempt_body
+                    .apply(self.fallback_client.post(&url).headers(attempt_headers))
                     .timeout(timeout)
                     .send_with_admission()
                     .await
                     .map_err(map_send_err)?;
+                self.observe_fallback_verbatim(response_supports_verbatim_request(&response));
                 if !response.status().is_success() {
                     let status_code = response.status().as_u16();
                     let error_text = response
@@ -2266,26 +2588,27 @@ impl InferenceProvider for Fleet {
         // request carries the replica hint (never the canonical URL or a
         // fallback index).
         let rotation_url = self.rotation_url(index as u64, "/v1/chat/completions");
-        let primary_headers = match rotation_url {
-            Some(_) => Self::with_replica_hint(&headers, &route_lease),
-            None => headers.clone(),
-        };
+        let replica_lease = rotation_url.as_ref().map(|_| &route_lease);
         let url =
             rotation_url.unwrap_or_else(|| format!("{}/v1/chat/completions", self.config.base_url));
-        let index_client = self.get_or_verify_index_client(index).await?;
+        let verified = self.get_or_verify_index_client(index).await?;
+        let primary_verbatim = self
+            .resolve_verbatim_for_attempt(Some(index), &verified, payload.raw_body.is_some())
+            .await;
 
-        let send = |client: &Client, hdrs: reqwest::header::HeaderMap| {
-            client
-                .post(&url)
-                .headers(hdrs)
-                .json(&non_streaming_params)
+        let send = |target: &crate::VerifiedBackendClient, supports_verbatim: bool| {
+            let (hdrs, body) = payload.headers_and_body(supports_verbatim, replica_lease);
+            body.apply(target.client.post(&url).headers(hdrs))
                 .timeout(timeout)
                 .send_with_admission()
         };
 
-        let response = match send(&index_client, primary_headers.clone()).await {
-            Ok(r) => r,
-            // Connection dropped or fingerprint mismatch on reconnect — clear
+        let response = match send(&verified, primary_verbatim).await {
+            Ok(r) => {
+                self.observe_index_verbatim(index, response_supports_verbatim_request(&r));
+                r
+            }
+            // Connection dropped or fingerprint mismatch on reconnect: clear
             // the index client and re-verify with a fresh attestation. Two
             // subtleties:
             // - Read/request timeouts must NOT enter this branch: in reqwest
@@ -2294,7 +2617,7 @@ impl InferenceProvider for Fleet {
             //   substring check; without `!is_timeout() || is_connect()` we'd
             //   burn another full timeout cycle on a doomed retry.
             // - Connect timeouts (`is_timeout && is_connect`) DO enter, since
-            //   they're worth retrying — likely network blip, fresh backend.
+            //   they're worth retrying - likely network blip, fresh backend.
             Err(e)
                 if (!e.is_timeout() || e.is_connect())
                     && (e.is_connect()
@@ -2305,7 +2628,12 @@ impl InferenceProvider for Fleet {
                 self.clear_index(index);
                 let fresh = self.get_or_verify_index_client(index).await?;
                 crate::retry_admission::before_retry().await?;
-                send(&fresh, primary_headers).await.map_err(map_send_err)?
+                let retry_verbatim = self
+                    .resolve_verbatim_for_attempt(Some(index), &fresh, payload.raw_body.is_some())
+                    .await;
+                let r = send(&fresh, retry_verbatim).await.map_err(map_send_err)?;
+                self.observe_index_verbatim(index, response_supports_verbatim_request(&r));
+                r
             }
             Err(e) => return Err(map_send_err(e)),
         };
@@ -2333,8 +2661,7 @@ impl InferenceProvider for Fleet {
                     .try_chat_completion_fallback_indices(
                         &self.fallback_indices_for(index, pinned_pub_key.as_deref()),
                         route_key,
-                        &non_streaming_params,
-                        &headers,
+                        &payload,
                         timeout,
                         canonical_err,
                     )
@@ -4491,6 +4818,7 @@ mod tests {
             modalities: None,
             original_request: None,
             upstream_cache_salt: None,
+            raw_body: None,
             extra: std::collections::HashMap::new(),
         };
 
@@ -5816,7 +6144,10 @@ mod tests {
             Arc::new(NoopVerifier),
         );
         provider.set_backend_count(4);
-        *provider.fleet.index_clients[0].lock().unwrap() = Some(reqwest::Client::new());
+        *provider.fleet.index_clients[0].lock().unwrap() = Some(crate::VerifiedBackendClient {
+            client: reqwest::Client::new(),
+            verbatim_request: crate::VerbatimRequestSupport::Legacy,
+        });
         for _ in 0..super::fleet::TTFT_WARMUP_SAMPLES {
             provider.fleet.record_ttft(0, 123.0);
         }
@@ -5874,7 +6205,10 @@ mod tests {
         let provider = verifier_rotation_provider(4);
         let map = HashMap::from([("key-a".to_string(), vec![0, 2])]);
         provider.fleet.set_backend_keys(map.clone());
-        *provider.fleet.index_clients[0].lock().unwrap() = Some(reqwest::Client::new());
+        *provider.fleet.index_clients[0].lock().unwrap() = Some(crate::VerifiedBackendClient {
+            client: reqwest::Client::new(),
+            verbatim_request: crate::VerbatimRequestSupport::Legacy,
+        });
         provider.fleet.record_ttft(0, 123.0);
 
         // When: discovery publishes equal map content again.
@@ -5894,7 +6228,10 @@ mod tests {
         provider
             .fleet
             .set_backend_keys(HashMap::from([("key-a".to_string(), vec![0, 2])]));
-        *provider.fleet.index_clients[0].lock().unwrap() = Some(reqwest::Client::new());
+        *provider.fleet.index_clients[0].lock().unwrap() = Some(crate::VerifiedBackendClient {
+            client: reqwest::Client::new(),
+            verbatim_request: crate::VerbatimRequestSupport::Legacy,
+        });
         provider.fleet.record_ttft(0, 123.0);
 
         // When: the key map changes while backend count stays fixed.

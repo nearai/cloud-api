@@ -290,11 +290,12 @@ pub(super) struct Fleet {
     /// prefix primaries and established-conversation homes.
     pub(super) prefix_router: Arc<PrefixRouter>,
     /// Lazily-filled (or eagerly pre-created in legacy mode) per-backend-index
-    /// clients, each pinning a persistent H2 connection to one verified
-    /// backend. Slot `i` pins `<canonical>-i<i>.<base>` (backend i). Sized to
-    /// `rotation::MAX_FANOUT`. The provider fills/clears these slots via inline
-    /// attestation; Fleet just owns the storage.
-    pub(super) index_clients: Vec<Mutex<Option<Client>>>,
+    /// verified clients, each pinning a persistent H2 connection and its
+    /// observed capabilities to one verified backend. Slot `i` pins
+    /// `<canonical>-i<i>.<base>` (backend i). Sized to `rotation::MAX_FANOUT`.
+    /// The provider fills/clears these slots via inline attestation; Fleet just
+    /// owns the storage.
+    pub(super) index_clients: Vec<Mutex<Option<crate::VerifiedBackendClient>>>,
     /// Per-index time of the last inline verification that failed the TLS
     /// channel-binding check. Such a failure repeats for the same backend, so
     /// the index is not verified again until the backoff has passed (see
@@ -346,6 +347,34 @@ pub(super) struct Fleet {
     pub(super) fingerprint_state: Arc<RwLock<FingerprintState>>,
     /// Builds verified clients for lazy index init (None in legacy/test mode).
     pub(super) backend_verifier: Option<Arc<dyn BackendVerifier>>,
+    /// Verbatim-request capability observed on a single non-rotation backend
+    /// (`rotation_parts.is_none()`): 0 = Unknown, 1 = Legacy, 2 = Supported.
+    /// Never set for multi-backend load-balanced canonical URLs so mixed fleets
+    /// cannot send verbatim headers to old nodes.
+    pub(super) fallback_verbatim: std::sync::atomic::AtomicU8,
+    /// Per-rotation-index verbatim-request capability observed from `/v1/models`,
+    /// inline verification, or chat responses: 0 = Unknown, 1 = Legacy, 2 = Supported.
+    pub(super) index_verbatim: Vec<std::sync::atomic::AtomicU8>,
+}
+
+const VERBATIM_UNKNOWN: u8 = 0;
+const VERBATIM_LEGACY: u8 = 1;
+const VERBATIM_SUPPORTED: u8 = 2;
+
+fn decode_verbatim_support(raw: u8) -> crate::VerbatimRequestSupport {
+    match raw {
+        VERBATIM_LEGACY => crate::VerbatimRequestSupport::Legacy,
+        VERBATIM_SUPPORTED => crate::VerbatimRequestSupport::Supported,
+        _ => crate::VerbatimRequestSupport::Unknown,
+    }
+}
+
+fn encode_verbatim_support(supported: bool) -> u8 {
+    if supported {
+        VERBATIM_SUPPORTED
+    } else {
+        VERBATIM_LEGACY
+    }
 }
 
 impl Fleet {
@@ -353,7 +382,7 @@ impl Fleet {
     pub(super) fn new(
         rotation_parts: Option<rotation::UrlParts>,
         prefix_router: Arc<PrefixRouter>,
-        index_clients: Vec<Mutex<Option<Client>>>,
+        index_clients: Vec<Mutex<Option<crate::VerifiedBackendClient>>>,
         config: Config,
         client: Client,
         tls_roots: SharedTlsRoots,
@@ -363,6 +392,10 @@ impl Fleet {
         backend_verifier: Option<Arc<dyn BackendVerifier>>,
     ) -> Self {
         let channel_binding_failed_at = index_clients.iter().map(|_| Mutex::new(None)).collect();
+        let index_verbatim = index_clients
+            .iter()
+            .map(|_| std::sync::atomic::AtomicU8::new(VERBATIM_UNKNOWN))
+            .collect();
         Self {
             pending_rotation: Mutex::new(HashMap::new()),
             signature_rotation: Mutex::new(HashMap::new()),
@@ -390,6 +423,56 @@ impl Fleet {
             verification_semaphore,
             fingerprint_state,
             backend_verifier,
+            fallback_verbatim: std::sync::atomic::AtomicU8::new(VERBATIM_UNKNOWN),
+            index_verbatim,
+        }
+    }
+
+    pub(super) fn fallback_verbatim_support(&self) -> crate::VerbatimRequestSupport {
+        if self.rotation_parts.is_none() {
+            return decode_verbatim_support(self.fallback_verbatim.load(Ordering::Acquire));
+        }
+        let count = self.rotation_count();
+        if count == 0 {
+            return crate::VerbatimRequestSupport::Unknown;
+        }
+        let all_supported = (0..count).all(|i| {
+            self.index_clients.get(i).is_some_and(|slot| {
+                lock(slot)
+                    .as_ref()
+                    .is_some_and(crate::VerifiedBackendClient::supports_verbatim_request)
+            }) || self.index_verbatim(i).is_supported()
+        });
+        if all_supported {
+            crate::VerbatimRequestSupport::Supported
+        } else {
+            crate::VerbatimRequestSupport::Unknown
+        }
+    }
+
+    pub(super) fn observe_fallback_verbatim(&self, supported: bool) {
+        if self.rotation_parts.is_none() {
+            self.fallback_verbatim
+                .store(encode_verbatim_support(supported), Ordering::Release);
+        }
+    }
+
+    pub(super) fn index_verbatim(&self, index: usize) -> crate::VerbatimRequestSupport {
+        self.index_verbatim
+            .get(index)
+            .map(|slot| decode_verbatim_support(slot.load(Ordering::Acquire)))
+            .unwrap_or(crate::VerbatimRequestSupport::Unknown)
+    }
+
+    pub(super) fn observe_index_verbatim(&self, index: usize, supported: bool) {
+        if let Some(slot) = self.index_verbatim.get(index) {
+            slot.store(encode_verbatim_support(supported), Ordering::Release);
+        }
+    }
+
+    pub(super) fn clear_index_verbatim(&self, index: usize) {
+        if let Some(slot) = self.index_verbatim.get(index) {
+            slot.store(VERBATIM_UNKNOWN, Ordering::Release);
         }
     }
 
@@ -763,6 +846,9 @@ impl Fleet {
             for failed_at in &self.channel_binding_failed_at {
                 *lock(failed_at) = None;
             }
+            for slot in &self.index_verbatim {
+                slot.store(VERBATIM_UNKNOWN, Ordering::Release);
+            }
             let mut stats = lock(&self.backend_stats);
             for s in stats.iter_mut() {
                 *s = BackendStat::default();
@@ -790,6 +876,9 @@ impl Fleet {
             for slot in &self.index_clients {
                 *lock(slot) = None;
             }
+        }
+        for slot in &self.index_verbatim {
+            slot.store(VERBATIM_UNKNOWN, Ordering::Release);
         }
         let mut stats = lock(&self.backend_stats);
         for stat in stats.iter_mut() {

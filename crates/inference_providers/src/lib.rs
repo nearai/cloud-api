@@ -293,6 +293,51 @@ impl ProviderTier {
     }
 }
 
+/// Whether an attested NEAR backend advertised verbatim request support
+/// (`X-NearAI-Verbatim-Request: 1`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VerbatimRequestSupport {
+    /// Capability has not been observed yet (for example, fallback client
+    /// after inline verification failure or during channel-binding backoff).
+    #[default]
+    Unknown,
+    /// Confirmed legacy backend (probe succeeded without the capability header).
+    Legacy,
+    /// Confirmed upgraded backend (`X-NearAI-Verbatim-Request: 1` observed).
+    Supported,
+}
+
+impl VerbatimRequestSupport {
+    pub fn from_header(supported: bool) -> Self {
+        if supported {
+            Self::Supported
+        } else {
+            Self::Legacy
+        }
+    }
+
+    pub fn is_supported(self) -> bool {
+        matches!(self, Self::Supported)
+    }
+}
+
+/// Verified backend HTTP client and protocol capabilities observed on the
+/// verification probe (`GET /v1/models` or `GET /v1/attestation/report`).
+#[derive(Clone, Debug)]
+pub struct VerifiedBackendClient {
+    pub client: Client,
+    /// Observed `X-NearAI-Verbatim-Request` capability for this backend.
+    /// `Unknown` is kept distinct from `Legacy` so fallback/backoff clients
+    /// can probe before falling back to serialized JSON + `X-Request-Hash`.
+    pub verbatim_request: VerbatimRequestSupport,
+}
+
+impl VerifiedBackendClient {
+    pub fn supports_verbatim_request(&self) -> bool {
+        self.verbatim_request.is_supported()
+    }
+}
+
 /// Creates a verified `reqwest::Client` with an H2 connection to a specific backend.
 ///
 /// Used by `nearai::Provider` for inline backend verification: when a bucket needs a new
@@ -304,6 +349,21 @@ pub trait BackendVerifier: Send + Sync {
     /// Connect to `base_url`, verify the backend's attestation, and return a client
     /// whose H2 connection is pinned to that verified backend.
     async fn create_verified_client(&self, base_url: &str) -> Result<Client, BackendVerifyError>;
+
+    /// Connect to `base_url`, verify the backend's attestation, and return the
+    /// verified client together with response-header capabilities observed on
+    /// the probe. Defaults to [`Self::create_verified_client`] with
+    /// [`VerbatimRequestSupport::Unknown`].
+    async fn create_verified_client_with_capabilities(
+        &self,
+        base_url: &str,
+    ) -> Result<VerifiedBackendClient, BackendVerifyError> {
+        let client = self.create_verified_client(base_url).await?;
+        Ok(VerifiedBackendClient {
+            client,
+            verbatim_request: VerbatimRequestSupport::Unknown,
+        })
+    }
 }
 
 /// Why [`BackendVerifier::create_verified_client`] failed.

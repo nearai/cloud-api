@@ -1126,6 +1126,7 @@ impl CompletionServiceImpl {
             modalities: None,
             original_request: None,
             upstream_cache_salt: None,
+            raw_body: None,
             extra,
         };
         self.long_context_routing(request.organization_id, &params)
@@ -1313,18 +1314,52 @@ impl CompletionServiceImpl {
         changed
     }
 
+    /// Returns true if `tool_results::match_call_order` will reorder any
+    /// parallel tool-result batch in `messages`.
+    pub fn will_reorder_tool_results(messages: &[ports::CompletionMessage]) -> bool {
+        tool_results::will_reorder_completion_messages(messages)
+    }
+
+    /// Returns true if `apply_deepseek_v4_flash_thinking_compat` will rewrite
+    /// `chat_template_kwargs` on this request body.
+    pub fn will_disable_deepseek_v4_flash_thinking(
+        model_name: &str,
+        extra: &std::collections::HashMap<String, serde_json::Value>,
+    ) -> bool {
+        if model_name != DEEPSEEK_V4_FLASH_MODEL {
+            return false;
+        }
+        let has_json_object = Self::is_json_object_response_format(extra);
+        let has_forced_tool_choice = extra
+            .get("tool_choice")
+            .cloned()
+            .and_then(|raw| serde_json::from_value::<inference_providers::ToolChoice>(raw).ok())
+            .is_some_and(|tc| matches!(tc, inference_providers::ToolChoice::Function { .. }));
+        if !has_json_object && !has_forced_tool_choice {
+            return false;
+        }
+        extra
+            .get("chat_template_kwargs")
+            .and_then(|value| value.as_object())
+            .is_some_and(|kwargs| {
+                ["thinking", "enable_thinking"]
+                    .iter()
+                    .any(|key| kwargs.get(*key).and_then(|value| value.as_bool()) == Some(true))
+            })
+    }
+
     fn apply_deepseek_v4_flash_thinking_compat(
         model_name: &str,
         params: &mut inference_providers::ChatCompletionParams,
-    ) {
+    ) -> bool {
         if model_name != DEEPSEEK_V4_FLASH_MODEL {
-            return;
+            return false;
         }
 
         let has_json_object = Self::is_json_object_response_format(&params.extra);
         let has_forced_tool_choice = Self::has_forced_function_tool_choice(&params.tool_choice);
         if !has_json_object && !has_forced_tool_choice {
-            return;
+            return false;
         }
 
         if Self::disable_chat_template_thinking(&mut params.extra) {
@@ -1339,7 +1374,9 @@ impl CompletionServiceImpl {
                 reason,
                 "Disabled DeepSeek-V4-Flash SGLang thinking for OpenAI-compatible response contract"
             );
+            return true;
         }
+        false
     }
 
     /// Get the concurrent request limit for an organization (cached)
@@ -2128,6 +2165,7 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
             modalities: None,
             original_request: request.original_request.clone(),
             upstream_cache_salt: None,
+            raw_body: request.raw_body.clone(),
             extra,
         };
         chat_params.strip_client_priority();
@@ -2156,8 +2194,19 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
             .map_err(|message| ports::CompletionError::InvalidParams(message.into()))?;
         let canonical_name = &model.model_name;
         let cache_write_cost_per_token = Self::anthropic_cache_write_rate(&model)?;
+        let initial_service_tier = chat_params.service_tier;
         let requested_service_tier =
             Self::normalize_profiled_service_tier(&model, &mut chat_params)?;
+        if chat_params.service_tier != initial_service_tier {
+            chat_params.raw_body = None;
+        }
+        if matches!(
+            chat_params.tool_choice,
+            Some(inference_providers::ToolChoice::String(ref s)) if s == "none"
+        ) && request.extra.contains_key("tools")
+        {
+            chat_params.raw_body = None;
+        }
 
         // Update params with canonical name if it's different
         if canonical_name != &request.model {
@@ -2167,9 +2216,14 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
                 "Resolved alias to canonical model name"
             );
             chat_params.model = canonical_name.clone();
+            chat_params.raw_body = None;
         }
-        Self::apply_deepseek_v4_flash_thinking_compat(canonical_name, &mut chat_params);
-        tool_results::match_call_order(&mut chat_params.messages);
+        if Self::apply_deepseek_v4_flash_thinking_compat(canonical_name, &mut chat_params) {
+            chat_params.raw_body = None;
+        }
+        if tool_results::match_call_order(&mut chat_params.messages) {
+            chat_params.raw_body = None;
+        }
         let long_context_allowed = self
             .long_context_routing(organization_id, &chat_params)
             .await?;
@@ -2356,6 +2410,7 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
             modalities: None,
             original_request: request.original_request.clone(),
             upstream_cache_salt: None,
+            raw_body: request.raw_body.clone(),
             extra,
         };
         chat_params.strip_client_priority();
@@ -2384,8 +2439,19 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
             .map_err(|message| ports::CompletionError::InvalidParams(message.into()))?;
         let canonical_name = &model.model_name;
         let cache_write_cost_per_token = Self::anthropic_cache_write_rate(&model)?;
+        let initial_service_tier = chat_params.service_tier;
         let requested_service_tier =
             Self::normalize_profiled_service_tier(&model, &mut chat_params)?;
+        if chat_params.service_tier != initial_service_tier {
+            chat_params.raw_body = None;
+        }
+        if matches!(
+            chat_params.tool_choice,
+            Some(inference_providers::ToolChoice::String(ref s)) if s == "none"
+        ) && request.extra.contains_key("tools")
+        {
+            chat_params.raw_body = None;
+        }
 
         let api_key_id = match uuid::Uuid::parse_str(&request.api_key_id) {
             Ok(id) => id,
@@ -2404,9 +2470,14 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
                 "Resolved alias to canonical model name"
             );
             chat_params.model = canonical_name.clone();
+            chat_params.raw_body = None;
         }
-        Self::apply_deepseek_v4_flash_thinking_compat(canonical_name, &mut chat_params);
-        tool_results::match_call_order(&mut chat_params.messages);
+        if Self::apply_deepseek_v4_flash_thinking_compat(canonical_name, &mut chat_params) {
+            chat_params.raw_body = None;
+        }
+        if tool_results::match_call_order(&mut chat_params.messages) {
+            chat_params.raw_body = None;
+        }
 
         let organization_id = request.organization_id;
         let long_context_allowed = self
@@ -5393,6 +5464,7 @@ mod tests {
             modalities: None,
             original_request: None,
             upstream_cache_salt: None,
+            raw_body: None,
             extra: std::collections::HashMap::new(),
         }
     }
@@ -5481,12 +5553,71 @@ mod tests {
             result("b")
         ]);
         let mut messages: Vec<ChatMessage> = serde_json::from_value(history.clone()).unwrap();
-        tool_results::match_call_order(&mut messages);
+        let completion_messages: Vec<ports::CompletionMessage> = messages
+            .iter()
+            .map(|msg| ports::CompletionMessage {
+                role: match msg.role {
+                    inference_providers::MessageRole::System => "system",
+                    inference_providers::MessageRole::User => "user",
+                    inference_providers::MessageRole::Assistant => "assistant",
+                    inference_providers::MessageRole::Tool => "tool",
+                }
+                .to_string(),
+                content: msg.content.clone().unwrap_or(serde_json::Value::Null),
+                tool_call_id: msg.tool_call_id.clone(),
+                tool_calls: msg.tool_calls.as_ref().map(|calls| {
+                    calls
+                        .iter()
+                        .map(|tc| ports::CompletionToolCall {
+                            id: tc.id.clone().unwrap_or_default(),
+                            name: tc.function.name.clone().unwrap_or_default(),
+                            arguments: tc.function.arguments.clone().unwrap_or_default(),
+                            thought_signature: tc.thought_signature.clone(),
+                        })
+                        .collect()
+                }),
+                reasoning_content: msg.reasoning_content.clone(),
+            })
+            .collect();
+        assert!(CompletionServiceImpl::will_reorder_tool_results(
+            &completion_messages
+        ));
+        assert!(tool_results::match_call_order(&mut messages));
         let mut expected = history.as_array().unwrap().clone();
         expected.swap(1, 2);
         let last = expected.len() - 1;
         expected.swap(last - 1, last);
         assert_eq!(serde_json::to_value(&messages).unwrap(), json!(expected));
+        assert!(!tool_results::match_call_order(&mut messages));
+        let ordered_completion_messages: Vec<ports::CompletionMessage> = messages
+            .iter()
+            .map(|msg| ports::CompletionMessage {
+                role: match msg.role {
+                    inference_providers::MessageRole::System => "system",
+                    inference_providers::MessageRole::User => "user",
+                    inference_providers::MessageRole::Assistant => "assistant",
+                    inference_providers::MessageRole::Tool => "tool",
+                }
+                .to_string(),
+                content: msg.content.clone().unwrap_or(serde_json::Value::Null),
+                tool_call_id: msg.tool_call_id.clone(),
+                tool_calls: msg.tool_calls.as_ref().map(|calls| {
+                    calls
+                        .iter()
+                        .map(|tc| ports::CompletionToolCall {
+                            id: tc.id.clone().unwrap_or_default(),
+                            name: tc.function.name.clone().unwrap_or_default(),
+                            arguments: tc.function.arguments.clone().unwrap_or_default(),
+                            thought_signature: tc.thought_signature.clone(),
+                        })
+                        .collect()
+                }),
+                reasoning_content: msg.reasoning_content.clone(),
+            })
+            .collect();
+        assert!(!CompletionServiceImpl::will_reorder_tool_results(
+            &ordered_completion_messages
+        ));
     }
 
     #[test]

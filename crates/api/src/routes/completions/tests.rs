@@ -1603,3 +1603,178 @@ fn prompt_array_shapes_deserialize_without_422() {
     let token_batches = parse_completion_request(r#"{"model":"m","prompt":[[1,2],[3,4]]}"#);
     assert!(token_batches.prompt.single_text().is_err());
 }
+
+#[test]
+fn gateway_body_mutation_detectors_match_stripped_fields() {
+    use serde_json::json;
+
+    let clean_req: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "deepseek-ai/DeepSeek-V3.1",
+        "messages": [{"role": "user", "content": [{"type": "text", "text": "hello"}]}],
+        "tools": [{"type": "function", "function": {"name": "get_weather"}}],
+        "tool_choice": "auto"
+    }))
+    .unwrap();
+    assert!(!chat::messages_have_cache_control(&clean_req.messages));
+    assert!(!chat::messages_have_input_audio(&clean_req.messages));
+    assert!(!chat::messages_have_reasoning_alias(&clean_req.messages));
+    assert!(!chat::messages_have_developer_role(&clean_req.messages));
+    assert!(!chat::tool_choice_none_strips_tools(&clean_req.extra));
+    assert!(
+        !inference_providers::attested::nearai::contains_stripped_internal_keys(&clean_req.extra)
+    );
+
+    let reasoning_alias_req: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "deepseek-ai/DeepSeek-V3.1",
+        "messages": [
+            {"role": "assistant", "content": "answer", "reasoning": "step by step"},
+            {"role": "user", "content": "next"}
+        ]
+    }))
+    .unwrap();
+    assert!(chat::messages_have_reasoning_alias(
+        &reasoning_alias_req.messages
+    ));
+
+    let developer_req: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "deepseek-ai/DeepSeek-V3.1",
+        "messages": [
+            {"role": "developer", "content": "be concise"},
+            {"role": "user", "content": "hi"}
+        ]
+    }))
+    .unwrap();
+    assert!(chat::messages_have_developer_role(&developer_req.messages));
+
+    let cached_req: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "deepseek-ai/DeepSeek-V3.1",
+        "messages": [{
+            "role": "user",
+            "content": [{"type": "text", "text": "hello", "cache_control": {"type": "ephemeral"}}]
+        }]
+    }))
+    .unwrap();
+    assert!(chat::messages_have_cache_control(&cached_req.messages));
+
+    let audio_req: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "deepseek-ai/DeepSeek-V3.1",
+        "messages": [{
+            "role": "user",
+            "content": [{"type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}}]
+        }]
+    }))
+    .unwrap();
+    assert!(chat::messages_have_input_audio(&audio_req.messages));
+
+    let tool_none_req: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "deepseek-ai/DeepSeek-V3.1",
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [{"type": "function", "function": {"name": "get_weather"}}],
+        "tool_choice": "none"
+    }))
+    .unwrap();
+    assert!(chat::tool_choice_none_strips_tools(&tool_none_req.extra));
+
+    for key in [
+        "x_placement_affinity",
+        "rid",
+        "request_id",
+        "priority",
+        "request_priority",
+        "x_signing_algo",
+    ] {
+        let mut body = json!({
+            "model": "deepseek-ai/DeepSeek-V3.1",
+            "messages": [{"role": "user", "content": "hi"}],
+        });
+        body.as_object_mut()
+            .unwrap()
+            .insert(key.to_string(), json!("spoofed"));
+        let spoofed_req: ChatCompletionRequest = serde_json::from_value(body).unwrap();
+        assert!(
+            inference_providers::attested::nearai::contains_stripped_internal_keys(
+                &spoofed_req.extra
+            ),
+            "expected key {key} to trigger gateway body mutation"
+        );
+    }
+}
+
+#[test]
+fn insert_encryption_headers_clears_client_body_markers() {
+    use serde_json::json;
+
+    let mut extra = std::collections::HashMap::from([
+        ("x_signing_algo".to_string(), json!("ecdsa")),
+        ("x_client_pub_key".to_string(), json!("04".repeat(65))),
+        ("x_model_pub_key".to_string(), json!("04".repeat(65))),
+        ("x_encryption_version".to_string(), json!("1")),
+        ("x_encrypt_all_fields".to_string(), json!("true")),
+        ("temperature".to_string(), json!(0.2)),
+    ]);
+
+    let empty = crate::routes::common::EncryptionHeaders {
+        signing_algo: None,
+        client_pub_key: None,
+        model_pub_key: None,
+        encryption_version: None,
+        encrypt_all_fields: None,
+    };
+    insert_encryption_headers(&empty, &mut extra);
+
+    assert!(!extra.contains_key("x_signing_algo"));
+    assert!(!extra.contains_key("x_client_pub_key"));
+    assert!(!extra.contains_key("x_model_pub_key"));
+    assert!(!extra.contains_key("x_encryption_version"));
+    assert!(!extra.contains_key("x_encrypt_all_fields"));
+    assert_eq!(extra.get("temperature"), Some(&json!(0.2)));
+}
+
+#[test]
+fn text_completions_conversion_strips_internal_encryption_markers() {
+    use serde_json::json;
+
+    let req: CompletionRequest = serde_json::from_value(json!({
+        "model": "deepseek-ai/DeepSeek-V3.1",
+        "prompt": "hello",
+        "presence_penalty": 0.5,
+        "seed": 42,
+        "x_signing_algo": "ecdsa",
+        "x_client_pub_key": "04".repeat(65),
+        "x_model_pub_key": "04".repeat(65),
+        "x_encryption_version": "1",
+        "x_encrypt_all_fields": "true"
+    }))
+    .unwrap();
+
+    let service_req = text::convert_text_request_to_service(
+        &req,
+        "hello".to_string(),
+        Uuid::new_v4(),
+        Uuid::new_v4().to_string(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        true,
+        0,
+        RequestBodyHash {
+            hash: "0".repeat(64),
+            body_bytes: bytes::Bytes::from_static(b"{}"),
+        },
+        Uuid::new_v4(),
+    );
+
+    for key in [
+        "x_signing_algo",
+        "x_client_pub_key",
+        "x_model_pub_key",
+        "x_encryption_version",
+        "x_encrypt_all_fields",
+    ] {
+        assert!(
+            !service_req.extra.contains_key(key),
+            "text completions must strip reserved marker {key}"
+        );
+    }
+    assert_eq!(service_req.extra.get("presence_penalty"), Some(&json!(0.5)));
+    assert_eq!(service_req.extra.get("seed"), Some(&json!(42)));
+}

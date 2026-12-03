@@ -381,6 +381,19 @@ pub struct EncryptionHeaders {
 pub fn validate_encryption_headers(
     headers: &HeaderMap,
 ) -> Result<EncryptionHeaders, (StatusCode, ResponseJson<ErrorResponse>)> {
+    validate_encryption_headers_with_policy(headers, config::DEFAULT_MIN_E2EE_VERSION, None)
+}
+
+/// Validate E2EE headers, enforce `min_e2ee_version` for active encryption
+/// requests, and record a closed-cardinality E2EE version metric.
+///
+/// `X-Model-Pub-Key` alone selects plaintext routing without enabling E2EE and
+/// is not subject to `min_e2ee_version`.
+pub fn validate_encryption_headers_with_policy(
+    headers: &HeaderMap,
+    min_e2ee_version: u8,
+    metrics: Option<&dyn services::metrics::MetricsServiceTrait>,
+) -> Result<EncryptionHeaders, (StatusCode, ResponseJson<ErrorResponse>)> {
     // Extract headers (case-insensitive)
     let signing_algo = headers
         .get("x-signing-algo")
@@ -414,8 +427,12 @@ pub fn validate_encryption_headers(
         .map(|s| s.to_string());
 
     // Validate encryption version if provided
-    if let Some(ref version) = encryption_version {
-        if !matches!(version.as_str(), "1" | "2" | "3") {
+    let parsed_version: u8 = match encryption_version.as_deref() {
+        None => 1,
+        Some("1") => 1,
+        Some("2") => 2,
+        Some("3") => 3,
+        Some(version) => {
             return Err((
                 StatusCode::BAD_REQUEST,
                 ResponseJson(ErrorResponse::new(
@@ -427,7 +444,7 @@ pub fn validate_encryption_headers(
                 )),
             ));
         }
-    }
+    };
 
     // Validate signing algorithm if provided
     if let Some(ref algo) = signing_algo {
@@ -531,6 +548,53 @@ pub fn validate_encryption_headers(
                     "invalid_parameter".to_string(),
                 )),
             ));
+        }
+    }
+
+    let encryption_active = signing_algo.is_some()
+        || client_pub_key.is_some()
+        || encryption_version.is_some()
+        || encrypt_all_fields.is_some();
+    if encryption_active {
+        let version_tag = match parsed_version {
+            1 => "version:1",
+            2 => "version:2",
+            3 => "version:3",
+            _ => "version:other",
+        };
+        let algo_tag = match signing_algo
+            .as_deref()
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("ecdsa") => "algo:ecdsa",
+            Some("ed25519") => "algo:ed25519",
+            _ => "algo:unknown",
+        };
+        if parsed_version < min_e2ee_version {
+            if let Some(metrics) = metrics {
+                metrics.record_count(
+                    services::metrics::consts::METRIC_E2EE_REQUESTS,
+                    1,
+                    &[version_tag, algo_tag, "outcome:rejected_min_version"],
+                );
+            }
+            return Err((
+                StatusCode::BAD_REQUEST,
+                ResponseJson(ErrorResponse::new(
+                    format!(
+                        "E2EE version {parsed_version} is below minimum supported version {min_e2ee_version}; upgrade to E2EE v{min_e2ee_version} or higher"
+                    ),
+                    "invalid_parameter".to_string(),
+                )),
+            ));
+        }
+        if let Some(metrics) = metrics {
+            metrics.record_count(
+                services::metrics::consts::METRIC_E2EE_REQUESTS,
+                1,
+                &[version_tag, algo_tag, "outcome:accepted"],
+            );
         }
     }
 
@@ -993,6 +1057,55 @@ mod tests {
         let headers = HeaderMap::new();
         let result = validate_encryption_headers(&headers).unwrap();
         assert_eq!(result.encryption_version, None);
+    }
+
+    #[test]
+    fn test_validate_encryption_headers_enforces_min_version_and_records_metrics() {
+        let metrics = services::metrics::capturing::CapturingMetricsService::new();
+        let pub_key = "11".repeat(32);
+
+        // Plaintext routing with X-Model-Pub-Key alone is unaffected by min_e2ee_version.
+        let mut routing_only = HeaderMap::new();
+        routing_only.insert("x-model-pub-key", pub_key.parse().unwrap());
+        assert!(validate_encryption_headers_with_policy(&routing_only, 3, Some(&metrics)).is_ok());
+
+        // Unversioned E2EE (defaults to v1) is allowed at min=1, rejected at min=3.
+        let mut unversioned = HeaderMap::new();
+        unversioned.insert("x-signing-algo", "ed25519".parse().unwrap());
+        unversioned.insert("x-client-pub-key", pub_key.parse().unwrap());
+        assert!(validate_encryption_headers_with_policy(&unversioned, 1, Some(&metrics)).is_ok());
+        let err =
+            validate_encryption_headers_with_policy(&unversioned, 3, Some(&metrics)).unwrap_err();
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+        assert!(err
+            .1
+             .0
+            .error
+            .message
+            .contains("below minimum supported version 3"));
+
+        // Explicit v3 is accepted at min=3.
+        let mut v3 = unversioned.clone();
+        v3.insert("x-encryption-version", "3".parse().unwrap());
+        assert!(validate_encryption_headers_with_policy(&v3, 3, Some(&metrics)).is_ok());
+
+        let recorded = metrics.get_metrics();
+        assert_eq!(recorded.len(), 3);
+        assert!(
+            recorded[0].tags.iter().any(|t| t == "version:1")
+                && recorded[0].tags.iter().any(|t| t == "outcome:accepted")
+        );
+        assert!(
+            recorded[1].tags.iter().any(|t| t == "version:1")
+                && recorded[1]
+                    .tags
+                    .iter()
+                    .any(|t| t == "outcome:rejected_min_version")
+        );
+        assert!(
+            recorded[2].tags.iter().any(|t| t == "version:3")
+                && recorded[2].tags.iter().any(|t| t == "outcome:accepted")
+        );
     }
 
     #[test]

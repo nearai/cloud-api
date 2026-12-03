@@ -109,10 +109,23 @@ pub struct StatelessCreateResponseRequestSchema {
     pub service_tier: Option<inference_providers::ChatServiceTier>,
 }
 
+#[cfg(test)]
 fn validate_legacy_encryption_headers(
     headers: &HeaderMap,
 ) -> Result<crate::routes::common::EncryptionHeaders, (StatusCode, ResponseJson<ErrorResponse>)> {
-    let encryption = crate::routes::common::validate_encryption_headers(headers)?;
+    validate_legacy_encryption_headers_with_policy(headers, config::DEFAULT_MIN_E2EE_VERSION, None)
+}
+
+fn validate_legacy_encryption_headers_with_policy(
+    headers: &HeaderMap,
+    min_e2ee_version: u8,
+    metrics: Option<&dyn services::metrics::MetricsServiceTrait>,
+) -> Result<crate::routes::common::EncryptionHeaders, (StatusCode, ResponseJson<ErrorResponse>)> {
+    let encryption = crate::routes::common::validate_encryption_headers_with_policy(
+        headers,
+        min_e2ee_version,
+        metrics,
+    )?;
     if encryption.encryption_version.as_deref() == Some("3") {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -359,6 +372,7 @@ pub struct ResponseRouteState {
     /// request/response digests, never raw response or item records.
     pub attestation_service: Arc<dyn AttestationServiceTrait>,
     pub metrics_service: Arc<dyn MetricsServiceTrait>,
+    pub min_e2ee_version: u8,
 }
 
 /// Request-local state used to sign the exact SSE bytes returned to a client.
@@ -1127,7 +1141,11 @@ async fn create_legacy_response(
     }
 
     // Extract and validate encryption headers if present
-    let encryption_headers = match validate_legacy_encryption_headers(&headers) {
+    let encryption_headers = match validate_legacy_encryption_headers_with_policy(
+        &headers,
+        state.min_e2ee_version,
+        Some(state.metrics_service.as_ref()),
+    ) {
         Ok(headers) => headers,
         Err(err) => return err.into_response(),
     };

@@ -78,16 +78,24 @@ struct PreparedChatPayload {
 }
 
 impl PreparedChatPayload {
+    fn is_e2ee_v4(&self) -> bool {
+        self.base_headers
+            .get("X-Encryption-Version")
+            .and_then(|v| v.to_str().ok())
+            == Some("4")
+    }
+
     fn headers_and_body(
         &self,
         supports_verbatim: bool,
         replica_lease: Option<&fleet::RouteLease>,
-    ) -> (reqwest::header::HeaderMap, ChatRequestBody<'_>) {
+    ) -> Result<(reqwest::header::HeaderMap, ChatRequestBody<'_>), CompletionError> {
         let mut headers = match replica_lease {
             Some(lease) => Fleet::with_replica_hint(&self.base_headers, lease),
             None => self.base_headers.clone(),
         };
-        if supports_verbatim {
+        let is_e2ee_v4 = self.is_e2ee_v4();
+        if supports_verbatim || is_e2ee_v4 {
             if let Some(raw) = &self.raw_body {
                 if let Some(salt) = &self.cache_salt_header {
                     headers.insert(CACHE_SALT_HEADER, salt.clone());
@@ -95,12 +103,17 @@ impl PreparedChatPayload {
                 if self.is_stream {
                     headers.insert(INCLUDE_USAGE_HEADER, HeaderValue::from_static("true"));
                 }
-                return (headers, ChatRequestBody::Raw(raw.clone()));
+                return Ok((headers, ChatRequestBody::Raw(raw.clone())));
             }
-            return (headers, ChatRequestBody::Json(&self.params));
+            if is_e2ee_v4 {
+                return Err(CompletionError::CompletionError(
+                    "E2EE v4 requires unmodified raw request bytes".to_string(),
+                ));
+            }
+            return Ok((headers, ChatRequestBody::Json(&self.params)));
         }
         headers.insert("X-Request-Hash", self.request_hash_header.clone());
-        (headers, ChatRequestBody::Json(&self.params))
+        Ok((headers, ChatRequestBody::Json(&self.params)))
     }
 }
 
@@ -169,8 +182,65 @@ fn completion_error_kind(error: &CompletionError) -> &'static str {
         CompletionError::Unknown(_) => "unknown",
         CompletionError::ClientMediaError(_) => "client_media_error",
         CompletionError::NoPubKeyProvider(_) => "no_pub_key_provider",
+        CompletionError::E2eeReplay(_) => "e2ee_replay",
         CompletionError::Timeout { .. } => "timeout",
     }
+}
+
+/// Build a typed `CompletionError` from an upstream HTTP non-2xx response,
+/// classifying `400` + `error.code == "e2ee_replay"` as `CompletionError::E2eeReplay`
+/// so retry and fallback logic never relies on error-message substring matching.
+fn classify_upstream_http_error(status_code: u16, error_text: &str) -> CompletionError {
+    let message = crate::extract_error_message(error_text);
+    if status_code == 400 && crate::extract_error_code(error_text).as_deref() == Some("e2ee_replay")
+    {
+        return CompletionError::E2eeReplay(message);
+    }
+    CompletionError::HttpError {
+        status_code,
+        message,
+        is_external: false,
+    }
+}
+
+fn map_non_chat_dispatch_error<E>(
+    err: CompletionError,
+    http_err: fn(u16, String) -> E,
+    replay_err: fn(String) -> E,
+    other_err: fn(String) -> E,
+) -> E {
+    match err {
+        CompletionError::HttpError {
+            status_code,
+            message,
+            ..
+        } => http_err(status_code, message),
+        CompletionError::E2eeReplay(message) => replay_err(message),
+        CompletionError::NoPubKeyProvider(message) => http_err(421, message),
+        CompletionError::Admission {
+            status_code,
+            message,
+        } => http_err(status_code, message),
+        other => other_err(other.to_string()),
+    }
+}
+
+/// True when a `reqwest::Error` is a guaranteed pre-execution connect or TLS
+/// SPKI-fingerprint rejection (safe to clear stale index client and retry once
+/// even for E2EE v4). Read timeouts and post-write resets return `false`.
+fn is_reqwest_pre_execution_connect_error(e: &reqwest::Error) -> bool {
+    let msg = e.to_string();
+    (!e.is_timeout() || e.is_connect())
+        && (e.is_connect()
+            || msg.contains("does not match any attested fingerprint")
+            || msg.contains("TLS connections blocked"))
+}
+
+fn headers_are_e2ee_v4(headers: &reqwest::header::HeaderMap) -> bool {
+    headers
+        .get("X-Encryption-Version")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim() == "4")
 }
 
 fn format_error_chain<E: std::error::Error>(e: &E) -> String {
@@ -529,6 +599,21 @@ impl Fleet {
                     || msg.contains("broken pipe")
                     || msg.contains("does not match any attested fingerprint")
                     || msg.contains("TLS connections blocked")
+            }
+            _ => false,
+        }
+    }
+
+    /// True for errors that guarantee the upstream never received the HTTP
+    /// request (connect failure or SPKI-fingerprint mismatch before TLS
+    /// handshake completed). Safe to clear and retry once for E2EE v4.
+    pub(super) fn is_v4_pre_execution_connect_error(err: &CompletionError) -> bool {
+        match err {
+            CompletionError::CompletionError(msg) => {
+                msg.contains("does not match any attested fingerprint")
+                    || msg.contains("TLS connections blocked")
+                    || msg.contains("tcp connect error")
+                    || msg.contains("Connection refused")
             }
             _ => false,
         }
@@ -1107,6 +1192,215 @@ impl Provider {
 /// Network/IO helpers (rotation-SNI fallback + request header prep), owned by
 /// Fleet. Moved off Provider in step 4c.
 impl Fleet {
+    /// Dispatch a non-chat request (images, score, rerank, embeddings) with
+    /// model-key pinning, stale TLS client eviction + single re-verify retry,
+    /// and pre-execution 429/503 sibling failover.
+    ///
+    /// Returns `(response, served_backend_index)` where `served_backend_index`
+    /// is `Some(index)` whenever the request ran on a pinned rotation backend
+    /// (allowing callers like `image_generation` to record `signature_rotation`).
+    #[allow(clippy::too_many_arguments)]
+    async fn send_non_chat_pinned(
+        &self,
+        path: &str,
+        headers: &reqwest::header::HeaderMap,
+        body: bytes::Bytes,
+        pinned_pub_key: Option<&str>,
+        routing_seed: &str,
+        timeout: Duration,
+        use_admission: bool,
+    ) -> Result<(reqwest::Response, Option<usize>), CompletionError> {
+        let is_v4 = headers_are_e2ee_v4(headers);
+        if is_v4 {
+            self.ensure_strict_v4_pin(pinned_pub_key)?;
+        }
+
+        let send_once = |client: &reqwest::Client, url: &str| {
+            let req = client
+                .post(url)
+                .headers(headers.clone())
+                .body(body.clone())
+                .timeout(timeout);
+            async move {
+                if use_admission {
+                    req.send_with_admission().await
+                } else {
+                    req.send().await
+                }
+            }
+        };
+
+        // Non-pinned or single-endpoint (non-rotation) path.
+        if pinned_pub_key.is_none() || self.rotation_count() == 0 {
+            let url = format!("{}{}", self.config.base_url, path);
+            let response = send_once(&self.client, &url).await.map_err(|e| {
+                if e.is_timeout() && !e.is_connect() {
+                    CompletionError::Timeout {
+                        operation: path.to_string(),
+                        timeout_seconds: timeout.as_secs(),
+                    }
+                } else {
+                    CompletionError::CompletionError(format_error_chain(&e))
+                }
+            })?;
+            let status = response.status();
+            if status.is_success() {
+                return Ok((response, None));
+            }
+            let status_code = status.as_u16();
+            let error_text = response
+                .text()
+                .await
+                .unwrap_or_else(|_| "Unknown error".to_string());
+            return Err(classify_upstream_http_error(status_code, &error_text));
+        }
+
+        let primary_lease = self
+            .acquire_systemone_index(routing_seed, pinned_pub_key)
+            .ok_or_else(|| CompletionError::HttpError {
+                status_code: 503,
+                message: "No rotation backend currently available".to_string(),
+                is_external: false,
+            })?;
+        let primary_index = primary_lease.index();
+        let route_key = primary_lease.route_key();
+        let mut candidates = vec![primary_index];
+        candidates.extend(self.fallback_indices_for_with_policy(
+            primary_index,
+            pinned_pub_key,
+            is_v4,
+        ));
+        drop(primary_lease);
+
+        let mut last_error: Option<CompletionError> = None;
+        for (pos, index) in candidates.into_iter().enumerate() {
+            let _lease = self.reserve_index(route_key, index);
+            let url = self
+                .rotation_url(index as u64, path)
+                .unwrap_or_else(|| format!("{}{}", self.config.base_url, path));
+            if pos > 0 {
+                crate::retry_admission::before_retry().await?;
+            }
+            let verified = match self.get_or_verify_index_client(index).await {
+                Ok(v) => v,
+                Err(e) => {
+                    tracing::debug!(
+                        index,
+                        path,
+                        error_kind = completion_error_kind(&e),
+                        "Non-chat pinned index client verification failed, trying next sibling"
+                    );
+                    last_error = Some(e);
+                    continue;
+                }
+            };
+
+            let send_res = match send_once(&verified.client, &url).await {
+                Ok(resp) => Ok(resp),
+                Err(e) if is_reqwest_pre_execution_connect_error(&e) => {
+                    // Stale TLS SPKI fingerprint or dropped connection before
+                    // sending: evict the cached per-index client, re-verify,
+                    // and retry once on the same index.
+                    let orig_err = CompletionError::CompletionError(format_error_chain(&e));
+                    self.clear_index(index);
+                    match self.get_or_verify_index_client(index).await {
+                        Ok(fresh) => {
+                            crate::retry_admission::before_retry().await?;
+                            match send_once(&fresh.client, &url).await {
+                                Ok(resp) => Ok(resp),
+                                Err(e2) if is_reqwest_pre_execution_connect_error(&e2) => {
+                                    last_error = Some(CompletionError::CompletionError(
+                                        format_error_chain(&e2),
+                                    ));
+                                    continue;
+                                }
+                                Err(e2) => {
+                                    return Err(if e2.is_timeout() && !e2.is_connect() {
+                                        CompletionError::Timeout {
+                                            operation: path.to_string(),
+                                            timeout_seconds: timeout.as_secs(),
+                                        }
+                                    } else {
+                                        CompletionError::CompletionError(format_error_chain(&e2))
+                                    });
+                                }
+                            }
+                        }
+                        Err(verify_err) => {
+                            tracing::debug!(
+                                index,
+                                path,
+                                error_kind = completion_error_kind(&verify_err),
+                                "Non-chat index re-verification failed after connect/TLS error"
+                            );
+                            last_error = Some(orig_err);
+                            continue;
+                        }
+                    }
+                }
+                Err(e) => Err(if e.is_timeout() && !e.is_connect() {
+                    CompletionError::Timeout {
+                        operation: path.to_string(),
+                        timeout_seconds: timeout.as_secs(),
+                    }
+                } else {
+                    CompletionError::CompletionError(format_error_chain(&e))
+                }),
+            };
+
+            let response = match send_res {
+                Ok(r) => r,
+                Err(err) => {
+                    // For E2EE v4, do NOT blindly retry across replicas after an
+                    // ambiguous post-dispatch transport error (nonce may already
+                    // have been executed).
+                    if is_v4 {
+                        return Err(err);
+                    }
+                    last_error = Some(err);
+                    continue;
+                }
+            };
+
+            let status = response.status();
+            if status.is_success() {
+                return Ok((response, Some(index)));
+            }
+
+            let status_code = status.as_u16();
+            let error_text = response
+                .text()
+                .await
+                .unwrap_or_else(|_| "Unknown error".to_string());
+            let err = classify_upstream_http_error(status_code, &error_text);
+
+            // If an internal retry hit `e2ee_replay` after an earlier retryable
+            // error, return the earlier error instead of a misleading 400.
+            if matches!(err, CompletionError::E2eeReplay(_)) {
+                return Err(last_error.unwrap_or(err));
+            }
+
+            // On guaranteed pre-execution backpressure (429/503), fail over to
+            // the next same-key sibling; on non-v4, also allow 5xx failover.
+            let should_failover = if is_v4 {
+                status_code == 429 || status_code == 503
+            } else {
+                Fleet::is_rotation_retryable_status(status_code)
+            };
+            if should_failover {
+                last_error = Some(err);
+                continue;
+            }
+            return Err(err);
+        }
+
+        Err(last_error.unwrap_or_else(|| CompletionError::HttpError {
+            status_code: 503,
+            message: "All matching backends unavailable".to_string(),
+            is_external: false,
+        }))
+    }
+
     /// Move encryption values out of `extra` and onto HTTP headers, returning the
     /// `x_model_pub_key` pin that was removed.
     ///
@@ -1266,11 +1560,7 @@ impl Fleet {
                 .text()
                 .await
                 .unwrap_or_else(|e| format!("Failed to read error response body: {e}"));
-            return Err(CompletionError::HttpError {
-                status_code,
-                message: crate::extract_error_message(&error_text),
-                is_external: false,
-            });
+            return Err(classify_upstream_http_error(status_code, &error_text));
         }
 
         Ok(response)
@@ -1312,11 +1602,7 @@ impl Fleet {
                 .text()
                 .await
                 .unwrap_or_else(|e| format!("Failed to read error response body: {e}"));
-            return Err(CompletionError::HttpError {
-                status_code,
-                message: crate::extract_error_message(&error_text),
-                is_external: false,
-            });
+            return Err(classify_upstream_http_error(status_code, &error_text));
         }
 
         Ok(response)
@@ -1332,6 +1618,18 @@ impl Fleet {
     /// where the pool would retry on 408 but rotation wouldn't.
     fn is_rotation_retryable_status(status_code: u16) -> bool {
         status_code == 408 || status_code == 429 || (500..=599).contains(&status_code)
+    }
+
+    /// For E2EE v4, restrict cross-replica retries strictly to guaranteed
+    /// pre-execution backpressure (`429`/`503`) so an ambiguous post-dispatch
+    /// failure (such as a post-inference signing 500 or read timeout) never
+    /// causes a second replica sharing the model key to execute the request again.
+    fn is_rotation_retryable_status_for(status_code: u16, is_e2ee_v4: bool) -> bool {
+        if is_e2ee_v4 {
+            status_code == 429 || status_code == 503
+        } else {
+            Self::is_rotation_retryable_status(status_code)
+        }
     }
 
     /// Walk the fallback indices (ordered fastest-EMA first) until one returns
@@ -1362,6 +1660,7 @@ impl Fleet {
         // 429 by call-site construction) instead of returning a misleading
         // `CompletionError(...)` that would classify as
         // `retryable_connection_keyword`.
+        let is_v4 = payload.is_e2ee_v4();
         let mut last_error = canonical_err;
         for &index in indices {
             let url = match self.rotation_url(index as u64, "/v1/chat/completions") {
@@ -1382,9 +1681,14 @@ impl Fleet {
             };
             crate::retry_admission::before_retry().await?;
             let supports_verbatim = self
-                .resolve_verbatim_for_attempt(Some(index), &verified, payload.raw_body.is_some())
+                .resolve_verbatim_for_attempt(
+                    Some(index),
+                    &verified,
+                    !is_v4 && payload.raw_body.is_some(),
+                )
                 .await;
-            let (attempt_headers, attempt_body) = payload.headers_and_body(supports_verbatim, None);
+            let (attempt_headers, attempt_body) =
+                payload.headers_and_body(supports_verbatim, None)?;
             let send_res = attempt_body
                 .apply(verified.client.post(&url).headers(attempt_headers))
                 .timeout(timeout)
@@ -1396,19 +1700,25 @@ impl Fleet {
                     r
                 }
                 Err(e) => {
-                    // Connect / network / TTFB-timeout errors against this
-                    // index — try the next backend. The rotation listener
-                    // pins to one backend by design (model-proxy PR #27),
-                    // so failure at index N tells us nothing about N+1.
-                    // We log the error but DON'T overwrite `last_error`:
-                    // see the field comment above.
                     tracing::debug!(
                         index,
                         error_kind = "transport",
                         is_timeout = e.is_timeout(),
                         is_connect = e.is_connect(),
-                        "Fallback index chat_completion attempt errored, trying next backend"
+                        "Fallback index chat_completion attempt errored"
                     );
+                    // For E2EE v4, only try another sibling if this attempt
+                    // failed before sending request bytes (connect/TLS).
+                    if is_v4 && !is_reqwest_pre_execution_connect_error(&e) {
+                        return Err(if e.is_timeout() && !e.is_connect() {
+                            CompletionError::Timeout {
+                                operation: "chat_completion".to_string(),
+                                timeout_seconds: timeout.as_secs(),
+                            }
+                        } else {
+                            CompletionError::CompletionError(format_error_chain(&e))
+                        });
+                    }
                     continue;
                 }
             };
@@ -1418,23 +1728,22 @@ impl Fleet {
                     .text()
                     .await
                     .unwrap_or_else(|e| format!("Failed to read error response body: {e}"));
-                let err = CompletionError::HttpError {
-                    status_code,
-                    message: crate::extract_error_message(&error_text),
-                    is_external: false,
-                };
-                if Fleet::is_rotation_retryable_status(status_code) {
+                let err = classify_upstream_http_error(status_code, &error_text);
+                if matches!(err, CompletionError::E2eeReplay(_)) {
+                    // Internal fallback hit replay cache: preserve the earlier
+                    // retryable error instead of surfacing a client 400.
+                    return Err(last_error);
+                }
+                if Fleet::is_rotation_retryable_status_for(status_code, is_v4) {
                     tracing::debug!(
                         index,
                         status_code,
-                        "Fallback index chat_completion backend still 5xx/429/408, trying next"
+                        "Fallback index chat_completion backend still retryable, trying next"
                     );
                     last_error = err;
                     continue;
                 }
-                // 4xx (other than 408/429) means the request itself is bad —
-                // surface immediately rather than burn the rest of the
-                // fallback set on the same client error.
+                // Non-retryable error (4xx, or ambiguous 5xx under v4): surface immediately.
                 return Err(err);
             }
 
@@ -1443,10 +1752,14 @@ impl Fleet {
                 .await
                 .map_err(|e| CompletionError::CompletionError(format_error_chain(&e)))?
                 .to_vec();
-            let chat_completion_response: ChatCompletionResponse =
+            let chat_completion_response: ChatCompletionResponse = if is_v4 {
+                crate::parse_v4_chat_completion_response(&raw_bytes)
+                    .map_err(CompletionError::InvalidResponse)?
+            } else {
                 serde_json::from_slice(&raw_bytes).map_err(|e| {
                     CompletionError::CompletionError(format!("Failed to parse response: {e}"))
-                })?;
+                })?
+            };
 
             let chat_id = chat_completion_response.id.clone();
             self.signature_rotation
@@ -1466,22 +1779,11 @@ impl Fleet {
         Err(last_error)
     }
 
-    /// Streaming sibling of `try_chat_completion_fallback_indices`. Two failure
-    /// modes land here:
-    ///   - The sticky index's send returned HTTP 5xx/429 outright (e.g. nginx
-    ///     502 when the inference-proxy container is restarting).
-    ///   - The sticky index's send returned HTTP 200 but the first SSE chunk was
-    ///     a `{"error":{"code":...}}` frame, which the parser now surfaces as
-    ///     a typed `HttpError` (the SGLang queue-full path that inference-
-    ///     proxy's SseTransformer forwards verbatim).
+    /// Streaming sibling of `try_chat_completion_fallback_indices`.
     ///
-    /// We walk `indices` (ordered fastest-EMA first by the caller) until one
-    /// returns a 200 whose first SSE chunk is a real content event. Each index
-    /// uses its pooled, attestation-verified client, so a served stream is
-    /// always from a verified backend; the served index is recorded in
-    /// `pending_rotation` and the returned stream is wrapped in a TTFT probe.
-    /// Bytes already sent to the client are zero (peek happens before any chunk
-    /// forwarding), so retrying the whole stream is safe.
+    /// A first-frame E2EE v4 `encrypted_abort` is returned directly to the
+    /// caller without failing over, because execution may already have started
+    /// on the backend that emitted the abort.
     async fn try_stream_fallback_indices(
         &self,
         indices: &[usize],
@@ -1490,14 +1792,7 @@ impl Fleet {
         request_hash: &str,
         canonical_err: CompletionError,
     ) -> Result<StreamingResult, CompletionError> {
-        // See the non-streaming sibling for the design: `last_error` only
-        // tracks HttpError-shaped failures from fallback indices, so the
-        // pool's `classify_retry_decision` sees the right `retryable_http_*`
-        // label at the end. Transport-level failures (Timeout, generic
-        // CompletionError) are logged but never overwrite `last_error`;
-        // if the fallback produces only transport errors, we fall back to
-        // `canonical_err` (always HttpError 5xx/429 by call-site
-        // construction).
+        let is_v4 = payload.is_e2ee_v4();
         let mut last_error = canonical_err;
         for &index in indices {
             let url = match self.rotation_url(index as u64, "/v1/chat/completions") {
@@ -1520,9 +1815,14 @@ impl Fleet {
             // Capture the send instant for the per-backend TTFT measurement.
             let started = std::time::Instant::now();
             let supports_verbatim = self
-                .resolve_verbatim_for_attempt(Some(index), &verified, payload.raw_body.is_some())
+                .resolve_verbatim_for_attempt(
+                    Some(index),
+                    &verified,
+                    !is_v4 && payload.raw_body.is_some(),
+                )
                 .await;
-            let (attempt_headers, attempt_body) = payload.headers_and_body(supports_verbatim, None);
+            let (attempt_headers, attempt_body) =
+                payload.headers_and_body(supports_verbatim, None)?;
             let response = match self
                 .send_streaming_chat_request(
                     &url,
@@ -1537,32 +1837,26 @@ impl Fleet {
                     r
                 }
                 Err(e) => match &e {
-                    // 4xx other than 408/429 is a real client error (bad
-                    // request, invalid params) — every backend would reject
-                    // it the same way, so surface immediately rather than
-                    // burn the remaining indices on a doomed request.
+                    CompletionError::E2eeReplay(_) => {
+                        return Err(last_error);
+                    }
                     CompletionError::HttpError { status_code, .. }
-                        if !Fleet::is_rotation_retryable_status(*status_code) =>
+                        if !Fleet::is_rotation_retryable_status_for(*status_code, is_v4) =>
                     {
                         return Err(e);
                     }
-                    // Retryable HttpError (5xx/429/408) — update last_error
-                    // so the trace label stays accurate at end-of-fallback.
                     CompletionError::HttpError { status_code, .. } => {
                         tracing::debug!(
                             index,
                             status = *status_code,
-                            "Fallback index stream attempt returned 5xx/429/408, trying next backend"
+                            "Fallback index stream attempt returned retryable status, trying next backend"
                         );
                         last_error = e;
                         continue;
                     }
-                    // Transport-level failures (`Timeout` from
-                    // `send_streaming_request`'s TTFB guard, generic
-                    // `CompletionError` for TLS/TCP). Per-backend by
-                    // construction: model-proxy PR #27 pins each `-iN` SNI
-                    // to one backend, so failure at index N tells us nothing
-                    // about index N+1. Log but DON'T overwrite last_error.
+                    _ if is_v4 && !Fleet::is_v4_pre_execution_connect_error(&e) => {
+                        return Err(e);
+                    }
                     _ => {
                         tracing::debug!(
                             index,
@@ -1573,10 +1867,14 @@ impl Fleet {
                     }
                 },
             };
-            let parser = new_sse_parser(response.bytes_stream(), true);
-            let stream: StreamingResult = Box::pin(parser);
-            let (first_chunk_status, stream) = Self::peek_first_payload_status(stream).await;
-            if let Some(status_code) = first_chunk_status {
+            let stream: StreamingResult = if is_v4 {
+                Box::pin(crate::new_v4_sse_parser(response.bytes_stream(), true))
+            } else {
+                Box::pin(new_sse_parser(response.bytes_stream(), true))
+            };
+            let (first_err_status, stream) =
+                Self::peek_first_payload_status_for(stream, is_v4).await;
+            if let Some(status_code) = first_err_status {
                 tracing::debug!(
                     index,
                     status_code,
@@ -1611,19 +1909,10 @@ impl Fleet {
         Err(last_error)
     }
 
-    /// Peek past any leading control events (chunk-less `SSEEvent`s — e.g. a
-    /// keepalive comment or blank line surfaced by the lossless passthrough
-    /// parser, issue #701) to classify the first real SSE payload. Returns
-    /// the upstream status code when that first payload is an in-stream
-    /// `HttpError` eligible for rotation fallback, together with the stream
-    /// with all consumed control events re-attached in order (they are part
-    /// of the signed byte stream and must still reach the client). Without
-    /// the skip, a leading control event would mask a first-chunk error frame
-    /// (e.g. SGLang queue-full) and bypass rotation.
-    async fn peek_first_payload_status(stream: StreamingResult) -> (Option<u16>, StreamingResult) {
-        // Cap the control-event skip so a keepalive-only upstream can't stall
-        // first-chunk classification or grow the stash unbounded; past the cap
-        // we stop skipping and classify whatever we've reached.
+    async fn peek_first_payload_status_for(
+        stream: StreamingResult,
+        is_e2ee_v4: bool,
+    ) -> (Option<u16>, StreamingResult) {
         const MAX_LEADING_CONTROL_EVENTS: usize = 32;
         let mut peekable = StreamingResultExt::peekable(stream);
         let mut leading_control: Vec<Result<SSEEvent, CompletionError>> = Vec::new();
@@ -1635,16 +1924,13 @@ impl Fleet {
             }
         }
 
-        let status = if let Some(Err(CompletionError::HttpError { status_code, .. })) =
-            peekable.peek().await
-        {
-            if Fleet::is_rotation_retryable_status(*status_code) {
+        let err_status = match peekable.peek().await {
+            Some(Err(CompletionError::HttpError { status_code, .. }))
+                if Fleet::is_rotation_retryable_status_for(*status_code, is_e2ee_v4) =>
+            {
                 Some(*status_code)
-            } else {
-                None
             }
-        } else {
-            None
+            _ => None,
         };
 
         let stream: StreamingResult = if leading_control.is_empty() {
@@ -1655,7 +1941,12 @@ impl Fleet {
                 peekable,
             ))
         };
-        (status, stream)
+        (err_status, stream)
+    }
+
+    #[cfg(test)]
+    async fn peek_first_payload_status(stream: StreamingResult) -> (Option<u16>, StreamingResult) {
+        Self::peek_first_payload_status_for(stream, false).await
     }
 }
 
@@ -2286,6 +2577,11 @@ impl InferenceProvider for Fleet {
             is_stream: true,
         };
 
+        let is_v4 = payload.is_e2ee_v4();
+        if is_v4 {
+            self.ensure_strict_v4_pin(pinned_pub_key.as_deref())?;
+        }
+
         // Reserve a backend rotation index: deterministic prefix affinity keeps
         // initial requests cache-hot, established conversations stay on a
         // stable home, and TTFT steering excludes pathological backends.
@@ -2293,10 +2589,11 @@ impl InferenceProvider for Fleet {
         // first count, or a non-rotation URL like `localhost`) - serve via the
         // canonical fallback path (no index, no per-backend measurement) so
         // those paths keep working unchanged.
-        let route_lease = match self.acquire_index_placed(
+        let route_lease = match self.acquire_index_placed_with_hash(
             &payload.params.messages,
             pinned_pub_key.as_deref(),
             &placement_request,
+            is_v4.then_some(request_hash.as_str()),
         ) {
             None => {
                 let url = format!("{}/v1/chat/completions", self.config.base_url);
@@ -2308,11 +2605,11 @@ impl InferenceProvider for Fleet {
                     .resolve_verbatim_for_attempt(
                         None,
                         &fallback_target,
-                        payload.raw_body.is_some(),
+                        !is_v4 && payload.raw_body.is_some(),
                     )
                     .await;
                 let (attempt_headers, attempt_body) =
-                    payload.headers_and_body(supports_verbatim, None);
+                    payload.headers_and_body(supports_verbatim, None)?;
                 let response = self
                     .send_streaming_chat_request(
                         &url,
@@ -2322,8 +2619,12 @@ impl InferenceProvider for Fleet {
                     )
                     .await?;
                 self.observe_fallback_verbatim(response_supports_verbatim_request(&response));
-                let sse_stream = new_sse_parser(response.bytes_stream(), true);
-                return Ok(Box::pin(sse_stream));
+                let sse_stream: StreamingResult = if is_v4 {
+                    Box::pin(crate::new_v4_sse_parser(response.bytes_stream(), true))
+                } else {
+                    Box::pin(new_sse_parser(response.bytes_stream(), true))
+                };
+                return Ok(sse_stream);
             }
             Some(lease) => lease,
         };
@@ -2342,10 +2643,14 @@ impl InferenceProvider for Fleet {
             rotation_url.unwrap_or_else(|| format!("{}/v1/chat/completions", self.config.base_url));
         let verified = self.get_or_verify_index_client(index).await?;
         let primary_verbatim = self
-            .resolve_verbatim_for_attempt(Some(index), &verified, payload.raw_body.is_some())
+            .resolve_verbatim_for_attempt(
+                Some(index),
+                &verified,
+                !is_v4 && payload.raw_body.is_some(),
+            )
             .await;
         let (primary_headers, primary_body) =
-            payload.headers_and_body(primary_verbatim, replica_lease);
+            payload.headers_and_body(primary_verbatim, replica_lease)?;
         // Capture the send instant for the per-backend TTFT measurement.
         let started = std::time::Instant::now();
         let primary_send = match self
@@ -2361,25 +2666,39 @@ impl InferenceProvider for Fleet {
                 self.observe_index_verbatim(index, response_supports_verbatim_request(&r));
                 Ok(r)
             }
-            Err(ref e) if Fleet::is_connection_error(e) => {
+            Err(orig_err)
+                if if is_v4 {
+                    Fleet::is_v4_pre_execution_connect_error(&orig_err)
+                } else {
+                    Fleet::is_connection_error(&orig_err)
+                } =>
+            {
                 // Connection dropped or fingerprint mismatch on reconnect:
                 // clear the index client and re-verify with a fresh attestation.
                 self.clear_index(index);
                 let fresh = self.get_or_verify_index_client(index).await?;
                 crate::retry_admission::before_retry().await?;
                 let retry_verbatim = self
-                    .resolve_verbatim_for_attempt(Some(index), &fresh, payload.raw_body.is_some())
+                    .resolve_verbatim_for_attempt(
+                        Some(index),
+                        &fresh,
+                        !is_v4 && payload.raw_body.is_some(),
+                    )
                     .await;
                 let (retry_headers, retry_body) =
-                    payload.headers_and_body(retry_verbatim, replica_lease);
-                let retry_res = self
+                    payload.headers_and_body(retry_verbatim, replica_lease)?;
+                let retry_res = match self
                     .send_streaming_chat_request(
                         &url,
                         retry_headers,
                         retry_body,
                         Some(&fresh.client),
                     )
-                    .await;
+                    .await
+                {
+                    Err(CompletionError::E2eeReplay(_)) => Err(orig_err),
+                    other => other,
+                };
                 if let Ok(ref r) = retry_res {
                     self.observe_index_verbatim(index, response_supports_verbatim_request(r));
                 }
@@ -2389,65 +2708,68 @@ impl InferenceProvider for Fleet {
         };
 
         // Decision tree before exposing the stream:
-        //   - HTTP-level 5xx/429 (status arrived in response headers): walk the
-        //     other backend indices ordered by EMA.
-        //   - HTTP 200 + first SSE chunk is `{"error":{"code":N,...}}`
-        //     (SGLang queue-full path, which inference-proxy's SseTransformer
-        //     forwards verbatim): peek catches it via the parser's typed
-        //     `HttpError` and we route to the same fallback.
+        //   - HTTP-level retryable rejection (5xx/429, or 429/503 for v4): walk
+        //     the other matching backend indices ordered by EMA.
+        //   - HTTP 200 + first SSE chunk is a retryable error frame: walk
+        //     matching siblings. A v4 first-frame `encrypted_abort` is returned
+        //     directly to the caller because execution may already have started.
         //   - Otherwise: record the index, wrap the stream in a TTFT probe, and
         //     return it as the live stream.
-        //
-        // Rotation is always possible on this path (we have an index), so we
-        // always peek: the peek blocks until the first SSE chunk arrives, so on
-        // the happy path it adds first-byte latency to the streaming request -
-        // the cost of being able to reroute off a first-chunk error frame.
         match primary_send {
             Ok(response) => {
-                let parser = new_sse_parser(response.bytes_stream(), true);
-                let stream: StreamingResult = Box::pin(parser);
-                let (first_chunk_status, stream) = Self::peek_first_payload_status(stream).await;
-                match first_chunk_status {
-                    None => {
-                        self.pending_rotation
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .insert(request_hash, index as u64);
-                        let probed: StreamingResult = Box::pin(TtftProbe::new(
-                            stream,
-                            self.backend_stats.clone(),
+                let stream: StreamingResult = if is_v4 {
+                    Box::pin(crate::new_v4_sse_parser(response.bytes_stream(), true))
+                } else {
+                    Box::pin(new_sse_parser(response.bytes_stream(), true))
+                };
+                let (first_err_status, stream) =
+                    Self::peek_first_payload_status_for(stream, is_v4).await;
+                if let Some(status_code) = first_err_status {
+                    drop(stream);
+                    drop(route_lease);
+                    self.try_stream_fallback_indices(
+                        &self.fallback_indices_for_with_policy(
                             index,
-                            payload.params.placement.prompt_tokens,
-                            started,
-                            Some(route_lease),
-                        ));
-                        Ok(probed)
-                    }
-                    Some(status_code) => {
-                        drop(stream);
-                        drop(route_lease);
-                        self.try_stream_fallback_indices(
-                            &self.fallback_indices_for(index, pinned_pub_key.as_deref()),
-                            route_key,
-                            &payload,
-                            &request_hash,
-                            CompletionError::HttpError {
-                                status_code,
-                                message: "Upstream stream emitted an error event".to_string(),
-                                is_external: false,
-                            },
-                        )
-                        .await
-                    }
+                            pinned_pub_key.as_deref(),
+                            is_v4,
+                        ),
+                        route_key,
+                        &payload,
+                        &request_hash,
+                        CompletionError::HttpError {
+                            status_code,
+                            message: "Upstream stream emitted an error event".to_string(),
+                            is_external: false,
+                        },
+                    )
+                    .await
+                } else {
+                    self.pending_rotation
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(request_hash, index as u64);
+                    let probed: StreamingResult = Box::pin(TtftProbe::new(
+                        stream,
+                        self.backend_stats.clone(),
+                        index,
+                        payload.params.placement.prompt_tokens,
+                        started,
+                        Some(route_lease),
+                    ));
+                    Ok(probed)
                 }
             }
             Err(canonical_err) => match &canonical_err {
                 CompletionError::HttpError { status_code, .. }
-                    if Fleet::is_rotation_retryable_status(*status_code) =>
+                    if Fleet::is_rotation_retryable_status_for(*status_code, is_v4) =>
                 {
                     drop(route_lease);
                     self.try_stream_fallback_indices(
-                        &self.fallback_indices_for(index, pinned_pub_key.as_deref()),
+                        &self.fallback_indices_for_with_policy(
+                            index,
+                            pinned_pub_key.as_deref(),
+                            is_v4,
+                        ),
                         route_key,
                         &payload,
                         &request_hash,
@@ -2524,14 +2846,20 @@ impl InferenceProvider for Fleet {
             }
         };
 
+        let is_v4 = payload.is_e2ee_v4();
+        if is_v4 {
+            self.ensure_strict_v4_pin(pinned_pub_key.as_deref())?;
+        }
+
         // Reserve the backend rotation index (deterministic first-turn prefix
         // affinity, stable conversation homes, and latency steering). `None`
         // -> canonical fallback path (cold-start / non-rotation URL): one shot
         // via the non-pinned fallback client, no index recorded.
-        let route_lease = match self.acquire_index_placed(
+        let route_lease = match self.acquire_index_placed_with_hash(
             &payload.params.messages,
             pinned_pub_key.as_deref(),
             &placement_request,
+            is_v4.then_some(request_hash.as_str()),
         ) {
             None => {
                 let url = format!("{}/v1/chat/completions", self.config.base_url);
@@ -2543,11 +2871,11 @@ impl InferenceProvider for Fleet {
                     .resolve_verbatim_for_attempt(
                         None,
                         &fallback_target,
-                        payload.raw_body.is_some(),
+                        !is_v4 && payload.raw_body.is_some(),
                     )
                     .await;
                 let (attempt_headers, attempt_body) =
-                    payload.headers_and_body(supports_verbatim, None);
+                    payload.headers_and_body(supports_verbatim, None)?;
                 let response = attempt_body
                     .apply(self.fallback_client.post(&url).headers(attempt_headers))
                     .timeout(timeout)
@@ -2561,17 +2889,17 @@ impl InferenceProvider for Fleet {
                         .text()
                         .await
                         .unwrap_or_else(|e| format!("Failed to read error response body: {e}"));
-                    return Err(CompletionError::HttpError {
-                        status_code,
-                        message: crate::extract_error_message(&error_text),
-                        is_external: false,
-                    });
+                    return Err(classify_upstream_http_error(status_code, &error_text));
                 }
                 let raw_bytes = response.bytes().await.map_err(map_send_err)?.to_vec();
-                let chat_completion_response: ChatCompletionResponse =
+                let chat_completion_response: ChatCompletionResponse = if is_v4 {
+                    crate::parse_v4_chat_completion_response(&raw_bytes)
+                        .map_err(CompletionError::InvalidResponse)?
+                } else {
                     serde_json::from_slice(&raw_bytes).map_err(|e| {
                         CompletionError::CompletionError(format!("Failed to parse response: {e}"))
-                    })?;
+                    })?
+                };
                 return Ok(ChatCompletionResponseWithBytes {
                     response: chat_completion_response,
                     raw_bytes,
@@ -2593,45 +2921,55 @@ impl InferenceProvider for Fleet {
             rotation_url.unwrap_or_else(|| format!("{}/v1/chat/completions", self.config.base_url));
         let verified = self.get_or_verify_index_client(index).await?;
         let primary_verbatim = self
-            .resolve_verbatim_for_attempt(Some(index), &verified, payload.raw_body.is_some())
+            .resolve_verbatim_for_attempt(
+                Some(index),
+                &verified,
+                !is_v4 && payload.raw_body.is_some(),
+            )
             .await;
 
         let send = |target: &crate::VerifiedBackendClient, supports_verbatim: bool| {
-            let (hdrs, body) = payload.headers_and_body(supports_verbatim, replica_lease);
-            body.apply(target.client.post(&url).headers(hdrs))
-                .timeout(timeout)
-                .send_with_admission()
+            let (hdrs, body) = payload.headers_and_body(supports_verbatim, replica_lease)?;
+            Ok::<_, CompletionError>(
+                body.apply(target.client.post(&url).headers(hdrs))
+                    .timeout(timeout)
+                    .send_with_admission(),
+            )
         };
 
-        let response = match send(&verified, primary_verbatim).await {
+        let mut reconnect_orig_err: Option<CompletionError> = None;
+        let response = match send(&verified, primary_verbatim)?.await {
             Ok(r) => {
                 self.observe_index_verbatim(index, response_supports_verbatim_request(&r));
                 r
             }
             // Connection dropped or fingerprint mismatch on reconnect: clear
-            // the index client and re-verify with a fresh attestation. Two
-            // subtleties:
-            // - Read/request timeouts must NOT enter this branch: in reqwest
-            //   0.12 a per-request timeout stringifies as "error sending
-            //   request for url (...): operation timed out", which matches the
-            //   substring check; without `!is_timeout() || is_connect()` we'd
-            //   burn another full timeout cycle on a doomed retry.
-            // - Connect timeouts (`is_timeout && is_connect`) DO enter, since
-            //   they're worth retrying - likely network blip, fresh backend.
+            // the index client and re-verify with a fresh attestation. For
+            // E2EE v4, restrict this retry strictly to pre-execution connect/TLS
+            // failures and preserve `orig_err` if the retry collides with replay.
             Err(e)
-                if (!e.is_timeout() || e.is_connect())
-                    && (e.is_connect()
-                        || e.to_string()
-                            .contains("does not match any attested fingerprint")
-                        || e.to_string().contains("error sending request")) =>
+                if if is_v4 {
+                    is_reqwest_pre_execution_connect_error(&e)
+                } else {
+                    (!e.is_timeout() || e.is_connect())
+                        && (e.is_connect()
+                            || e.to_string()
+                                .contains("does not match any attested fingerprint")
+                            || e.to_string().contains("error sending request"))
+                } =>
             {
+                reconnect_orig_err = Some(map_send_err(e));
                 self.clear_index(index);
                 let fresh = self.get_or_verify_index_client(index).await?;
                 crate::retry_admission::before_retry().await?;
                 let retry_verbatim = self
-                    .resolve_verbatim_for_attempt(Some(index), &fresh, payload.raw_body.is_some())
+                    .resolve_verbatim_for_attempt(
+                        Some(index),
+                        &fresh,
+                        !is_v4 && payload.raw_body.is_some(),
+                    )
                     .await;
-                let r = send(&fresh, retry_verbatim).await.map_err(map_send_err)?;
+                let r = send(&fresh, retry_verbatim)?.await.map_err(map_send_err)?;
                 self.observe_index_verbatim(index, response_supports_verbatim_request(&r));
                 r
             }
@@ -2645,21 +2983,21 @@ impl InferenceProvider for Fleet {
                 .text()
                 .await
                 .unwrap_or_else(|e| format!("Failed to read error response body: {e}"));
-            let canonical_err = CompletionError::HttpError {
-                status_code,
-                message: crate::extract_error_message(&error_text),
-                is_external: false,
-            };
-            // The sticky index landed on a backend whose queue is full (or is
-            // otherwise reporting 5xx/429). Walk the other backends ordered by
-            // EMA via their pooled, verified index clients. If one is healthy,
-            // the request succeeds and we record the index for signature
-            // retrieval.
-            if Fleet::is_rotation_retryable_status(status_code) {
+            let canonical_err = classify_upstream_http_error(status_code, &error_text);
+            if matches!(canonical_err, CompletionError::E2eeReplay(_)) {
+                if let Some(orig) = reconnect_orig_err {
+                    return Err(orig);
+                }
+            }
+            if Fleet::is_rotation_retryable_status_for(status_code, is_v4) {
                 drop(route_lease);
                 return self
                     .try_chat_completion_fallback_indices(
-                        &self.fallback_indices_for(index, pinned_pub_key.as_deref()),
+                        &self.fallback_indices_for_with_policy(
+                            index,
+                            pinned_pub_key.as_deref(),
+                            is_v4,
+                        ),
                         route_key,
                         &payload,
                         timeout,
@@ -2674,10 +3012,14 @@ impl InferenceProvider for Fleet {
         let raw_bytes = response.bytes().await.map_err(map_send_err)?.to_vec();
 
         // Parse the response from the raw bytes
-        let chat_completion_response: ChatCompletionResponse = serde_json::from_slice(&raw_bytes)
-            .map_err(|e| {
-            CompletionError::CompletionError(format!("Failed to parse response: {e}"))
-        })?;
+        let chat_completion_response: ChatCompletionResponse = if is_v4 {
+            crate::parse_v4_chat_completion_response(&raw_bytes)
+                .map_err(CompletionError::InvalidResponse)?
+        } else {
+            serde_json::from_slice(&raw_bytes).map_err(|e| {
+                CompletionError::CompletionError(format!("Failed to parse response: {e}"))
+            })?
+        };
 
         // Store the effective backend index for signature fetching.
         // For non-streaming, we know the chat_id immediately.
@@ -2729,47 +3071,66 @@ impl InferenceProvider for Fleet {
         mut params: ImageGenerationParams,
         request_hash: String,
     ) -> Result<ImageGenerationResponseWithBytes, ImageGenerationError> {
-        let url = format!("{}/v1/images/generations", self.config.base_url);
-
         let mut headers = self.build_headers().map_err(to_image_gen_error)?;
-
-        headers.insert(
-            "X-Request-Hash",
-            HeaderValue::from_str(&request_hash).map_err(to_image_gen_error)?,
-        );
 
         // Forward tracing and encryption headers from extra to HTTP headers
         self.prepare_tracing_headers(&mut headers, &mut params.extra);
-        self.prepare_encryption_headers(&mut headers, &mut params.extra);
-
-        let response = self
-            .client
-            .post(&url)
-            .headers(headers)
-            .json(&params)
-            .timeout(Duration::from_secs(180))
-            .send_with_admission()
-            .await
-            .map_err(to_image_gen_error)?;
-
-        if !response.status().is_success() {
-            let status_code = response.status().as_u16();
-            let message = response
-                .text()
-                .await
-                .unwrap_or_else(|_| "Unknown error".to_string());
-            return Err(ImageGenerationError::HttpError {
-                status_code,
-                message,
-            });
+        let pinned_pub_key = self.prepare_encryption_headers(&mut headers, &mut params.extra);
+        let is_v4 = headers_are_e2ee_v4(&headers);
+        if !is_v4 {
+            headers.insert(
+                "X-Request-Hash",
+                HeaderValue::from_str(&request_hash).map_err(to_image_gen_error)?,
+            );
         }
+
+        let body_bytes = match params.raw_body.take() {
+            Some(raw) => raw,
+            None => bytes::Bytes::from(serde_json::to_vec(&params).map_err(to_image_gen_error)?),
+        };
+        let (response, served_index) = self
+            .send_non_chat_pinned(
+                "/v1/images/generations",
+                &headers,
+                body_bytes,
+                pinned_pub_key.as_deref(),
+                &request_hash,
+                Duration::from_secs(180),
+                true,
+            )
+            .await
+            .map_err(|err| {
+                map_non_chat_dispatch_error(
+                    err,
+                    |status_code, message| ImageGenerationError::HttpError {
+                        status_code,
+                        message,
+                    },
+                    ImageGenerationError::E2eeReplay,
+                    ImageGenerationError::GenerationError,
+                )
+            })?;
 
         // Get raw bytes first for exact hash verification (same pattern as chat_completion)
         let raw_bytes = response.bytes().await.map_err(to_image_gen_error)?.to_vec();
 
         // Parse the response from the raw bytes
-        let image_response: ImageGenerationResponse =
-            serde_json::from_slice(&raw_bytes).map_err(to_image_gen_error)?;
+        let image_response: ImageGenerationResponse = if is_v4 {
+            crate::parse_v4_image_generation_response(&raw_bytes).map_err(to_image_gen_error)?
+        } else {
+            serde_json::from_slice(&raw_bytes).map_err(to_image_gen_error)?
+        };
+
+        // Record the serving backend index so signature lookup hits the exact
+        // replica that signed this image response.
+        if let Some(index) = served_index {
+            if !image_response.id.is_empty() {
+                self.signature_rotation
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(image_response.id.clone(), index as u64);
+            }
+        }
 
         Ok(ImageGenerationResponseWithBytes {
             response: image_response,
@@ -2988,78 +3349,103 @@ impl InferenceProvider for Fleet {
         })
     }
 
-    /// Performs a document reranking request
+    /// Performs a document scoring request
     async fn score(
         &self,
         mut params: ScoreParams,
         request_hash: String,
     ) -> Result<ScoreResponse, ScoreError> {
-        let url = format!("{}/v1/score", self.config.base_url);
-
         let mut headers = self.build_headers().map_err(to_score_error)?;
         self.prepare_tracing_headers(&mut headers, &mut params.extra);
-        self.prepare_encryption_headers(&mut headers, &mut params.extra);
-        headers.insert(
-            "X-Request-Hash",
-            reqwest::header::HeaderValue::from_str(&request_hash).map_err(to_score_error)?,
-        );
-
-        let response = self
-            .client
-            .post(&url)
-            .headers(headers)
-            .json(&params)
-            .timeout(self.config.completion_timeout())
-            .send()
-            .await
-            .map_err(to_score_error)?;
-
-        if !response.status().is_success() {
-            let status_code = response.status().as_u16();
-            let message = response
-                .text()
-                .await
-                .unwrap_or_else(|_| "Unknown error".to_string());
-            return Err(ScoreError::HttpError {
-                status_code,
-                message,
-            });
+        let pinned_pub_key = self.prepare_encryption_headers(&mut headers, &mut params.extra);
+        let is_v4 = headers_are_e2ee_v4(&headers);
+        if !is_v4 {
+            headers.insert(
+                "X-Request-Hash",
+                reqwest::header::HeaderValue::from_str(&request_hash).map_err(to_score_error)?,
+            );
         }
+        let body_bytes = match params.raw_body.take() {
+            Some(raw) => raw,
+            None => bytes::Bytes::from(serde_json::to_vec(&params).map_err(to_score_error)?),
+        };
+        let (response, _) = self
+            .send_non_chat_pinned(
+                "/v1/score",
+                &headers,
+                body_bytes,
+                pinned_pub_key.as_deref(),
+                &request_hash,
+                self.config.completion_timeout(),
+                false,
+            )
+            .await
+            .map_err(|err| {
+                map_non_chat_dispatch_error(
+                    err,
+                    |status_code, message| ScoreError::HttpError {
+                        status_code,
+                        message,
+                    },
+                    ScoreError::E2eeReplay,
+                    ScoreError::GenerationError,
+                )
+            })?;
 
-        let score_response: ScoreResponse = response.json().await.map_err(to_score_error)?;
+        let raw_bytes = response.bytes().await.map_err(to_score_error)?.to_vec();
+        let mut score_response: ScoreResponse = if is_v4 {
+            crate::parse_v4_score_response(&raw_bytes).map_err(to_score_error)?
+        } else {
+            serde_json::from_slice(&raw_bytes).map_err(to_score_error)?
+        };
+        score_response.raw_bytes = Some(raw_bytes);
         Ok(score_response)
     }
 
     async fn rerank(&self, mut params: RerankParams) -> Result<RerankResponse, RerankError> {
-        let url = format!("{}/v1/rerank", self.config.base_url);
-
         let mut headers = self.build_headers().map_err(to_rerank_error)?;
         self.prepare_tracing_headers(&mut headers, &mut params.extra);
-        self.prepare_encryption_headers(&mut headers, &mut params.extra);
-
-        let response = self
-            .client
-            .post(&url)
-            .headers(headers)
-            .json(&params)
-            .timeout(self.config.completion_timeout())
-            .send()
+        let pinned_pub_key = self.prepare_encryption_headers(&mut headers, &mut params.extra);
+        let is_v4 = headers_are_e2ee_v4(&headers);
+        let routing_seed = params
+            .raw_body
+            .as_ref()
+            .map(|b| hex::encode(<sha2::Sha256 as sha2::Digest>::digest(b)))
+            .unwrap_or_else(|| params.model.clone());
+        let body_bytes = match params.raw_body.take() {
+            Some(raw) => raw,
+            None => bytes::Bytes::from(serde_json::to_vec(&params).map_err(to_rerank_error)?),
+        };
+        let (response, _) = self
+            .send_non_chat_pinned(
+                "/v1/rerank",
+                &headers,
+                body_bytes,
+                pinned_pub_key.as_deref(),
+                &routing_seed,
+                self.config.completion_timeout(),
+                false,
+            )
             .await
-            .map_err(to_rerank_error)?;
+            .map_err(|err| {
+                map_non_chat_dispatch_error(
+                    err,
+                    |status_code, message| RerankError::HttpError {
+                        status_code,
+                        message,
+                    },
+                    RerankError::E2eeReplay,
+                    RerankError::GenerationError,
+                )
+            })?;
 
-        if !response.status().is_success() {
-            let status_code = response.status().as_u16();
-            let message = response
-                .text()
-                .await
-                .unwrap_or_else(|_| "Unknown error".to_string());
-            return Err(RerankError::HttpError {
-                status_code,
-                message,
-            });
-        }
-
-        let rerank_response: RerankResponse = response.json().await.map_err(to_rerank_error)?;
+        let raw_bytes = response.bytes().await.map_err(to_rerank_error)?.to_vec();
+        let mut rerank_response: RerankResponse = if is_v4 {
+            crate::parse_v4_rerank_response(&raw_bytes).map_err(to_rerank_error)?
+        } else {
+            serde_json::from_slice(&raw_bytes).map_err(to_rerank_error)?
+        };
+        rerank_response.raw_bytes = Some(raw_bytes);
         Ok(rerank_response)
     }
 
@@ -3068,36 +3454,38 @@ impl InferenceProvider for Fleet {
         body: bytes::Bytes,
         mut extra: std::collections::HashMap<String, serde_json::Value>,
     ) -> Result<bytes::Bytes, EmbeddingError> {
-        let url = format!("{}/v1/embeddings", self.config.base_url);
-
         let mut headers = self.build_headers().map_err(to_embedding_error)?;
         self.prepare_tracing_headers(&mut headers, &mut extra);
-        self.prepare_encryption_headers(&mut headers, &mut extra);
-
-        let response = self
-            .client
-            .post(&url)
-            .headers(headers)
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(body)
-            .timeout(self.config.completion_timeout())
-            .send()
+        let pinned_pub_key = self.prepare_encryption_headers(&mut headers, &mut extra);
+        let is_v4 = headers_are_e2ee_v4(&headers);
+        let routing_seed = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&body));
+        let (response, _) = self
+            .send_non_chat_pinned(
+                "/v1/embeddings",
+                &headers,
+                body,
+                pinned_pub_key.as_deref(),
+                &routing_seed,
+                self.config.completion_timeout(),
+                false,
+            )
             .await
-            .map_err(to_embedding_error)?;
-
-        if !response.status().is_success() {
-            let status_code = response.status().as_u16();
-            let error_text = response
-                .text()
-                .await
-                .unwrap_or_else(|_| "Unknown error".to_string());
-            return Err(EmbeddingError::HttpError {
-                status_code,
-                message: crate::extract_error_message(&error_text),
-            });
-        }
+            .map_err(|err| {
+                map_non_chat_dispatch_error(
+                    err,
+                    |status_code, message| EmbeddingError::HttpError {
+                        status_code,
+                        message,
+                    },
+                    EmbeddingError::E2eeReplay,
+                    EmbeddingError::RequestFailed,
+                )
+            })?;
 
         let raw_bytes = response.bytes().await.map_err(to_embedding_error)?;
+        if is_v4 {
+            crate::validate_v4_json_envelope(&raw_bytes).map_err(to_embedding_error)?;
+        }
         Ok(raw_bytes)
     }
 
@@ -3358,6 +3746,7 @@ mod tests {
                 prompt_token_ids: None,
                 system_fingerprint: None,
                 modality: None,
+                v4_frame_kind: None,
                 extra: Default::default(),
             })),
             raw_passthrough: true,
@@ -4078,6 +4467,7 @@ mod tests {
             quality: None,
             style: None,
             extra,
+            raw_body: None,
         };
 
         let json = serde_json::to_string(&params).unwrap();
@@ -4133,6 +4523,7 @@ mod tests {
             quality: None,
             style: None,
             extra,
+            raw_body: None,
         };
 
         let json = serde_json::to_string(&params).unwrap();
@@ -8816,6 +9207,157 @@ mod tests {
                 counts[0] > 0 && counts[1] > 0,
                 "placements herded onto one host: {counts:?}"
             );
+        }
+    }
+
+    #[test]
+    fn v4_strict_pin_rejects_cold_discovery_and_unknown_key() {
+        // Direct non-rotation URL does not enforce rotation pinning.
+        let direct = Provider::new(Config {
+            base_url: "http://127.0.0.1:8080".into(),
+            api_key: None,
+            completion_timeout_seconds: 5,
+            control_timeout_seconds: 5,
+        });
+        assert!(direct.fleet.ensure_strict_v4_pin(Some("any-key")).is_ok());
+
+        // Rotation-enabled URL with cold discovery (count == 0) returns 503.
+        let rot = Provider::new(Config {
+            base_url: "https://my-model.completions.near.ai".into(),
+            api_key: None,
+            completion_timeout_seconds: 5,
+            control_timeout_seconds: 5,
+        });
+        match rot.fleet.ensure_strict_v4_pin(Some("key-a")) {
+            Err(CompletionError::HttpError { status_code, .. }) => assert_eq!(status_code, 503),
+            other => panic!("expected 503 on cold discovery, got {other:?}"),
+        }
+
+        // Backends discovered, but key map still empty -> 503.
+        rot.set_backend_count(3);
+        match rot.fleet.ensure_strict_v4_pin(Some("key-a")) {
+            Err(CompletionError::HttpError { status_code, .. }) => assert_eq!(status_code, 503),
+            other => panic!("expected 503 on empty key map, got {other:?}"),
+        }
+
+        // Populated key map: matching key succeeds, unknown key returns NoPubKeyProvider.
+        rot.set_backend_keys(HashMap::from([("key-a".to_string(), vec![0, 2])]));
+        assert!(rot.fleet.ensure_strict_v4_pin(Some("KEY-A")).is_ok());
+        assert!(matches!(
+            rot.fleet.ensure_strict_v4_pin(Some("key-missing")),
+            Err(CompletionError::NoPubKeyProvider(_))
+        ));
+
+        // Strict fallback policy never widens to unrestricted indices on unknown key.
+        assert!(rot
+            .fleet
+            .fallback_indices_for_with_policy(0, Some("key-missing"), true)
+            .is_empty());
+        assert_eq!(
+            rot.fleet
+                .fallback_indices_for_with_policy(0, Some("key-a"), true),
+            vec![2]
+        );
+    }
+
+    #[test]
+    fn v4_replay_error_classification_and_retry_status_policy() {
+        let replay = classify_upstream_http_error(
+            400,
+            r#"{"error":{"message":"Duplicate nonce","type":"invalid_request_error","code":"e2ee_replay"}}"#,
+        );
+        assert!(matches!(replay, CompletionError::E2eeReplay(_)));
+
+        let bad_req = classify_upstream_http_error(
+            400,
+            r#"{"error":{"message":"Invalid encrypted request","type":"invalid_request_error","code":"invalid_request"}}"#,
+        );
+        assert!(matches!(
+            bad_req,
+            CompletionError::HttpError {
+                status_code: 400,
+                ..
+            }
+        ));
+
+        // Under E2EE v4, only explicit pre-execution overload statuses (429/503) are retryable.
+        assert!(Fleet::is_rotation_retryable_status_for(429, true));
+        assert!(Fleet::is_rotation_retryable_status_for(503, true));
+        assert!(!Fleet::is_rotation_retryable_status_for(500, true));
+        assert!(!Fleet::is_rotation_retryable_status_for(502, true));
+        assert!(!Fleet::is_rotation_retryable_status_for(504, true));
+        assert!(Fleet::is_rotation_retryable_status_for(500, false));
+        assert!(Fleet::is_rotation_retryable_status_for(502, false));
+    }
+
+    #[tokio::test]
+    async fn send_non_chat_pinned_classifies_http_errors_on_non_pinned_path() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn spawn_status_server(status_line: &'static str, body: &'static str) -> String {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind test listener");
+            let addr = listener.local_addr().expect("local addr");
+            tokio::spawn(async move {
+                if let Ok((mut socket, _)) = listener.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let _ = socket.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                }
+            });
+            format!("http://{addr}")
+        }
+
+        let cases = [
+            (
+                "400 Bad Request",
+                r#"{"error":{"message":"Duplicate nonce","type":"invalid_request_error","code":"e2ee_replay"}}"#,
+                None,
+            ),
+            (
+                "429 Too Many Requests",
+                r#"{"error":{"message":"Queue full","type":"rate_limit_error"}}"#,
+                Some(429u16),
+            ),
+            (
+                "503 Service Unavailable",
+                r#"{"error":{"message":"Busy","type":"server_error"}}"#,
+                Some(503u16),
+            ),
+        ];
+
+        for (status_line, body, expected_http_status) in cases {
+            let base_url = spawn_status_server(status_line, body).await;
+            let provider = Provider::new(Config {
+                base_url,
+                api_key: None,
+                completion_timeout_seconds: 5,
+                control_timeout_seconds: 5,
+            });
+            let res = provider
+                .fleet
+                .send_non_chat_pinned(
+                    "/v1/score",
+                    &reqwest::header::HeaderMap::new(),
+                    bytes::Bytes::from_static(b"{}"),
+                    None,
+                    "seed",
+                    Duration::from_secs(5),
+                    false,
+                )
+                .await;
+            match (expected_http_status, res) {
+                (None, Err(CompletionError::E2eeReplay(_))) => {}
+                (Some(expected), Err(CompletionError::HttpError { status_code, .. })) => {
+                    assert_eq!(status_code, expected);
+                }
+                (_, other) => panic!("unexpected result for {status_line}: {other:?}"),
+            }
         }
     }
 }

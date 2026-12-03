@@ -187,25 +187,42 @@ async fn reject_if_aliased(
     headers: &header::HeaderMap,
     requested_model: &str,
 ) -> Result<(), Response> {
-    if !no_aliasing_requested(headers) {
+    reject_if_aliased_with_force(models_service, caller, headers, requested_model, false).await
+}
+
+async fn reject_if_aliased_with_force(
+    models_service: &Arc<dyn services::models::ModelsServiceTrait>,
+    caller: ModelCaller,
+    headers: &header::HeaderMap,
+    requested_model: &str,
+    force_for_e2ee_v4: bool,
+) -> Result<(), Response> {
+    if !force_for_e2ee_v4 && !no_aliasing_requested(headers) {
         return Ok(());
     }
     match models_service
         .resolve_and_get_model(requested_model, caller)
         .await
     {
-        Ok(m) if m.model_name != requested_model => Err((
-            StatusCode::BAD_REQUEST,
-            ResponseJson(ErrorResponse::new(
+        Ok(m) if m.model_name != requested_model => {
+            let msg = if force_for_e2ee_v4 && !no_aliasing_requested(headers) {
+                format!(
+                    "Model '{requested_model}' is an alias of '{}'. Model aliases are not supported with E2EE v4; use the canonical model name '{}'.",
+                    m.model_name, m.model_name
+                )
+            } else {
                 format!(
                     "Model '{requested_model}' is an alias of '{}' and the request set \
                      {HEADER_NO_ALIASING}. Use the canonical model name '{}'.",
                     m.model_name, m.model_name
-                ),
-                "model_alias_rejected".to_string(),
-            )),
-        )
-            .into_response()),
+                )
+            };
+            Err((
+                StatusCode::BAD_REQUEST,
+                ResponseJson(ErrorResponse::new(msg, "model_alias_rejected".to_string())),
+            )
+                .into_response())
+        }
         Ok(_) => Ok(()),
         Err(services::models::ModelsError::NotFound(_)) => Ok(()),
         Err(_) => {
@@ -214,7 +231,7 @@ async fn reject_if_aliased(
             Err((
                 StatusCode::INTERNAL_SERVER_ERROR,
                 ResponseJson(ErrorResponse::new(
-                    "Failed to resolve model for x-no-aliasing check".to_string(),
+                    "Failed to resolve model for alias check".to_string(),
                     "internal_server_error".to_string(),
                 )),
             )

@@ -93,20 +93,23 @@ pub use mock::MockProvider;
 pub use models::strip_cache_control;
 pub use models::strip_reasoning_content;
 pub use models::{
-    is_client_audio_input_status, AudioOutput, AudioTranscriptionError, AudioTranscriptionParams,
-    AudioTranscriptionResponse, ChatCompletionParams, ChatCompletionResponse,
-    ChatCompletionResponseChoice, ChatCompletionResponseWithBytes, ChatDelta, ChatMessage,
-    ChatResponseMessage, ChatServiceTier, ChatSignature, CompletionError, CompletionParams,
-    EmbeddingError, FinishReason, FunctionChoice, FunctionDefinition, ImageData, ImageEditError,
-    ImageEditParams, ImageEditResponse, ImageEditResponseWithBytes, ImageGenerationError,
-    ImageGenerationParams, ImageGenerationResponse, ImageGenerationResponseWithBytes, MessageRole,
-    ModelInfo, PlacementContext, PrivacyClassifyError, RerankError, RerankParams, RerankResponse,
+    is_client_audio_input_status, parse_v4_chat_completion_response,
+    parse_v4_image_generation_response, parse_v4_rerank_response, parse_v4_score_response,
+    AudioOutput, AudioTranscriptionError, AudioTranscriptionParams, AudioTranscriptionResponse,
+    ChatCompletionParams, ChatCompletionResponse, ChatCompletionResponseChoice,
+    ChatCompletionResponseWithBytes, ChatDelta, ChatMessage, ChatResponseMessage, ChatServiceTier,
+    ChatSignature, CompletionError, CompletionParams, EmbeddingError, FinishReason, FunctionChoice,
+    FunctionDefinition, ImageData, ImageEditError, ImageEditParams, ImageEditResponse,
+    ImageEditResponseWithBytes, ImageGenerationError, ImageGenerationParams,
+    ImageGenerationResponse, ImageGenerationResponseWithBytes, MessageRole, ModelInfo,
+    PlacementContext, PrivacyClassifyError, RerankError, RerankParams, RerankResponse,
     RerankResult, RerankScore, RerankUsage, ScoreError, ScoreParams, ScoreResponse, ScoreResult,
     ScoreUsage, StreamChunk, StreamOptions, TokenUsage, ToolChoice, ToolDefinition,
-    TranscriptionSegment, TranscriptionWord, UpstreamCacheSalt, CACHE_SALT_FIELD,
+    TranscriptionSegment, TranscriptionWord, UpstreamCacheSalt, V4SseFrameKind, CACHE_SALT_FIELD,
 };
 pub use sse_parser::{
-    new_external_sse_parser, new_sse_parser, BufferedSSEParser, SSEEvent, SSEEventParser, SSEParser,
+    new_external_sse_parser, new_sse_parser, new_v4_sse_parser, BufferedSSEParser, SSEEvent,
+    SSEEventParser, SSEParser,
 };
 pub use systemone::{SystemOneRequest, SystemOneResponse, SystemOneResponseWithBytes};
 // Chunk builder for external provider parsers
@@ -417,6 +420,120 @@ pub fn extract_error_message(body: &str) -> String {
         }
     }
     body.to_string()
+}
+
+/// Extract a structured string `error.code` (or top-level `code`) from an
+/// upstream JSON error response body (for example `"e2ee_replay"`).
+pub fn extract_error_code(body: &str) -> Option<String> {
+    let json = serde_json::from_str::<serde_json::Value>(body).ok()?;
+    json.get("error")
+        .and_then(|e| e.get("code"))
+        .and_then(|c| c.as_str())
+        .or_else(|| json.get("code").and_then(|c| c.as_str()))
+        .map(str::to_string)
+}
+
+/// True iff `s` is a non-empty, even-length ASCII hex string.
+pub fn is_valid_non_empty_hex(s: &str) -> bool {
+    !s.is_empty() && s.len().is_multiple_of(2) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn validate_v4_outer_metadata_field(key: &str, value: &serde_json::Value) -> Result<(), String> {
+    match key {
+        "id" | "object" | "model" => {
+            if value.is_string() {
+                Ok(())
+            } else {
+                Err(format!("E2EE v4 outer field '{key}' must be a JSON string"))
+            }
+        }
+        "service_tier" => {
+            if value.is_string() || value.is_null() {
+                Ok(())
+            } else {
+                Err("E2EE v4 outer field 'service_tier' must be a string or null".to_string())
+            }
+        }
+        "created" => {
+            if value.is_i64() || value.is_u64() {
+                Ok(())
+            } else {
+                Err("E2EE v4 outer field 'created' must be an integer".to_string())
+            }
+        }
+        "usage" => {
+            if value.is_object() || value.is_null() {
+                Ok(())
+            } else {
+                Err("E2EE v4 outer field 'usage' must be an object or null".to_string())
+            }
+        }
+        other => Err(format!(
+            "Unexpected outer field '{other}' in E2EE v4 response envelope"
+        )),
+    }
+}
+
+/// Validate an E2EE v4 non-streaming JSON response envelope against the outer
+/// field allowlist and require a non-empty hex `encrypted_response`.
+pub fn validate_v4_json_envelope(
+    raw_bytes: &[u8],
+) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    let val: serde_json::Value =
+        serde_json::from_slice(raw_bytes).map_err(|_| "Response is not valid JSON".to_string())?;
+    let obj = val
+        .as_object()
+        .ok_or_else(|| "E2EE v4 response must be a JSON object".to_string())?;
+    let mut saw_ciphertext = false;
+    for (key, value) in obj {
+        if key == "encrypted_response" {
+            if value.as_str().is_none_or(|s| !is_valid_non_empty_hex(s)) {
+                return Err(
+                    "E2EE v4 'encrypted_response' must be a non-empty hex string".to_string(),
+                );
+            }
+            saw_ciphertext = true;
+        } else {
+            validate_v4_outer_metadata_field(key, value)?;
+        }
+    }
+    if !saw_ciphertext {
+        return Err("Upstream did not return an E2EE v4 encrypted_response envelope".to_string());
+    }
+    Ok(obj.clone())
+}
+
+/// Validate an E2EE v4 SSE JSON event against the outer field allowlist,
+/// requiring exactly one non-empty hex ciphertext marker (`encrypted_event`,
+/// `encrypted_end`, or `encrypted_abort`).
+pub fn validate_v4_sse_event_object(
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> Result<V4SseFrameKind, String> {
+    let mut kind: Option<V4SseFrameKind> = None;
+    for (key, value) in obj {
+        let marker = match key.as_str() {
+            "encrypted_event" => Some(V4SseFrameKind::Event),
+            "encrypted_end" => Some(V4SseFrameKind::End),
+            "encrypted_abort" => Some(V4SseFrameKind::Abort),
+            _ => None,
+        };
+        if let Some(frame_kind) = marker {
+            if kind.is_some() {
+                return Err(
+                    "E2EE v4 SSE frame must contain at most one ciphertext marker".to_string(),
+                );
+            }
+            if value.as_str().is_none_or(|s| !is_valid_non_empty_hex(s)) {
+                return Err(format!(
+                    "E2EE v4 SSE '{key}' must be a non-empty hex string"
+                ));
+            }
+            kind = Some(frame_kind);
+        } else {
+            validate_v4_outer_metadata_field(key, value)?;
+        }
+    }
+    kind.ok_or_else(|| "E2EE v4 SSE frame missing required ciphertext marker".to_string())
 }
 
 /// Type alias for streaming completion results

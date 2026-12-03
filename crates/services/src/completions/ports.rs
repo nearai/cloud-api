@@ -69,6 +69,9 @@ pub enum CompletionError {
     #[error("{}", crate::inference_provider_pool::long_context_limit_message(*limit))]
     ContextLengthExceeded { limit: u32 },
 
+    #[error("E2EE replay nonce rejected: {0}")]
+    E2eeReplay(String),
+
     #[error("Provider error (HTTP {status_code}): {message}")]
     ProviderError { status_code: u16, message: String },
 

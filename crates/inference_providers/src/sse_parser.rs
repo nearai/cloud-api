@@ -1,4 +1,4 @@
-use crate::{ChatCompletionChunk, CompletionChunk, CompletionError, StreamChunk};
+use crate::{ChatCompletionChunk, CompletionChunk, CompletionError, StreamChunk, V4SseFrameKind};
 use bytes::Bytes;
 use futures_util::Stream;
 use std::collections::VecDeque;
@@ -41,6 +41,15 @@ impl SSEEvent {
         line.trim()
             .strip_prefix("data:")
             .is_some_and(|d| d.trim() == "[DONE]")
+    }
+
+    /// Returns the validated E2EE v4 frame kind if this event was parsed by a
+    /// negotiated v4 SSE parser.
+    pub fn v4_frame_kind(&self) -> Option<V4SseFrameKind> {
+        match &self.chunk {
+            Some(StreamChunk::Chat(chunk)) => chunk.v4_frame_kind,
+            _ => None,
+        }
     }
 }
 
@@ -157,9 +166,10 @@ where
                 continue;
             }
 
-            // Look for data: lines or handle raw JSON if supported
-            let data = if let Some(d) = line.strip_prefix("data: ") {
-                Some(d)
+            // Look for data: lines (with or without a space after the colon)
+            // or handle raw JSON if supported.
+            let data = if let Some(d) = line.strip_prefix("data:") {
+                Some(d.strip_prefix(' ').unwrap_or(d))
             } else if P::handles_raw_json() {
                 Some(line)
             } else {
@@ -289,6 +299,9 @@ pub struct OpenAIParserState {
     /// — e.g. a 404 from a third-party provider is a `ProviderError 502`,
     /// while a 404 from our own vLLM is `InvalidModel`.
     pub(crate) is_external: bool,
+    /// True when the request negotiated E2EE v4 (`X-Encryption-Version: 4`),
+    /// enforcing strict outer allowlist validation with no plaintext fallback.
+    pub(crate) is_e2ee_v4: bool,
 }
 
 impl OpenAIParserState {
@@ -296,6 +309,15 @@ impl OpenAIParserState {
         Self {
             is_chat,
             is_external: false,
+            is_e2ee_v4: false,
+        }
+    }
+
+    pub fn new_e2ee_v4(is_chat: bool) -> Self {
+        Self {
+            is_chat,
+            is_external: false,
+            is_e2ee_v4: true,
         }
     }
 
@@ -303,6 +325,7 @@ impl OpenAIParserState {
         Self {
             is_chat,
             is_external,
+            is_e2ee_v4: false,
         }
     }
 }
@@ -335,6 +358,77 @@ impl SSEEventParser for OpenAIEventParser {
         // Parse JSON data
         match serde_json::from_str::<serde_json::Value>(data) {
             Ok(json) => {
+                // Negotiated E2EE v4 streams reject plaintext chunks and errors.
+                if state.is_e2ee_v4 {
+                    if !state.is_chat {
+                        return Err(CompletionError::InvalidResponse(
+                            "E2EE v4 SSE is only supported on chat completions".to_string(),
+                        ));
+                    }
+                    let obj = json.as_object().ok_or_else(|| {
+                        CompletionError::InvalidResponse(
+                            "E2EE v4 SSE event must be a JSON object".to_string(),
+                        )
+                    })?;
+                    let frame_kind = crate::validate_v4_sse_event_object(obj)
+                        .map_err(CompletionError::InvalidResponse)?;
+                    let id = obj
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    let object = obj
+                        .get("object")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    let created = obj.get("created").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let model = obj
+                        .get("model")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    let service_tier = obj
+                        .get("service_tier")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                    let usage = match obj.get("usage") {
+                        Some(v) if !v.is_null() => Some(
+                            serde_json::from_value::<crate::TokenUsage>(v.clone()).map_err(
+                                |_| {
+                                    CompletionError::InvalidResponse(
+                                        "Invalid usage metadata in E2EE v4 SSE event".to_string(),
+                                    )
+                                },
+                            )?,
+                        ),
+                        _ => None,
+                    };
+                    let marker_key = match frame_kind {
+                        V4SseFrameKind::Event => "encrypted_event",
+                        V4SseFrameKind::End => "encrypted_end",
+                        V4SseFrameKind::Abort => "encrypted_abort",
+                    };
+                    let mut extra = std::collections::HashMap::new();
+                    if let Some(val) = obj.get(marker_key) {
+                        extra.insert(marker_key.to_string(), val.clone());
+                    }
+                    return Ok(Some(StreamChunk::Chat(ChatCompletionChunk {
+                        id,
+                        object,
+                        created,
+                        model,
+                        system_fingerprint: None,
+                        choices: Vec::new(),
+                        usage,
+                        service_tier,
+                        prompt_token_ids: None,
+                        modality: None,
+                        v4_frame_kind: Some(frame_kind),
+                        extra,
+                    })));
+                }
+
                 // SGLang / vLLM emit an in-stream error frame when an abort
                 // fires AFTER the HTTP 200 headers were sent (queue-full,
                 // priority-disabled, waiting timeout, etc.):
@@ -410,6 +504,15 @@ where
     S: Stream<Item = Result<Bytes, reqwest::Error>> + Unpin,
 {
     BufferedSSEParser::new(stream, OpenAIParserState::new(is_chat))
+}
+
+/// Create a new SSE parser for negotiated E2EE v4 streams (`X-Encryption-Version: 4`),
+/// tagging each validated event with [`V4SseFrameKind`].
+pub fn new_v4_sse_parser<S>(stream: S, is_chat: bool) -> SSEParser<S>
+where
+    S: Stream<Item = Result<Bytes, reqwest::Error>> + Unpin,
+{
+    BufferedSSEParser::new(stream, OpenAIParserState::new_e2ee_v4(is_chat))
 }
 
 /// Create a new SSE parser for a third-party OpenAI-compatible upstream
@@ -992,5 +1095,87 @@ mod tests {
             raw_passthrough: true,
         };
         assert!(!blank.is_done_marker());
+    }
+
+    #[tokio::test]
+    async fn test_v4_sse_parser_tags_event_end_abort_and_handles_no_space_data() {
+        let packet = concat!(
+            "data:{\"id\":\"chatcmpl-v4\",\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"model\":\"m\",\"encrypted_event\":\"aabb\"}\n\n",
+            "data: {\"id\":\"chatcmpl-v4\",\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"model\":\"m\",\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2,\"total_tokens\":5},\"encrypted_end\":\"ccdd\"}\n\n",
+            "data:{\"id\":\"chatcmpl-v4\",\"encrypted_abort\":\"eeff\"}\n\n",
+            "data:[DONE]\n\n",
+        );
+        let mock_stream =
+            futures_util::stream::iter(vec![Ok::<_, reqwest::Error>(bytes::Bytes::from(packet))]);
+        let parser = new_v4_sse_parser(mock_stream, true);
+        let events: Vec<SSEEvent> = parser
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .map(|r| r.expect("valid v4 SSE event"))
+            .collect();
+
+        let kinds: Vec<V4SseFrameKind> =
+            events.iter().filter_map(SSEEvent::v4_frame_kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                V4SseFrameKind::Event,
+                V4SseFrameKind::End,
+                V4SseFrameKind::Abort,
+            ]
+        );
+        assert_eq!(
+            events.iter().filter(|e| e.is_done_marker()).count(),
+            1,
+            "data:[DONE] without space must be recognized"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_v4_sse_parser_rejects_plaintext_mixed_invalid_and_unknown_fields() {
+        let bad_frames = [
+            // Plaintext chat chunk must be rejected under v4.
+            "data: {\"id\":\"1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n",
+            // Plaintext error chunk must be rejected under v4.
+            "data: {\"error\":{\"message\":\"boom\",\"code\":503}}\n\n",
+            // Mixed v4 ciphertext fields.
+            "data: {\"id\":\"1\",\"encrypted_event\":\"aa\",\"encrypted_end\":\"bb\"}\n\n",
+            // Empty ciphertext.
+            "data: {\"id\":\"1\",\"encrypted_event\":\"\"}\n\n",
+            // Odd-length / non-hex ciphertext.
+            "data: {\"id\":\"1\",\"encrypted_end\":\"abc\"}\n\n",
+            "data: {\"id\":\"1\",\"encrypted_abort\":\"zzzz\"}\n\n",
+            // Unknown outer field.
+            "data: {\"id\":\"1\",\"encrypted_event\":\"aabb\",\"extra_leak\":true}\n\n",
+        ];
+
+        for frame in bad_frames {
+            let mock_stream = futures_util::stream::iter(vec![Ok::<_, reqwest::Error>(
+                bytes::Bytes::from(frame),
+            )]);
+            let parser = new_v4_sse_parser(mock_stream, true);
+            let events: Vec<_> = parser.collect().await;
+            assert!(
+                matches!(events.first(), Some(Err(CompletionError::InvalidResponse(_)))),
+                "v4 parser must fail closed with InvalidResponse for frame {frame:?}, got {events:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_non_v4_sse_parser_rejects_missing_choices_even_with_v4_field() {
+        let packet = "data: {\"id\":\"1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"encrypted_event\":\"aabb\"}\n\n";
+        let mock_stream =
+            futures_util::stream::iter(vec![Ok::<_, reqwest::Error>(bytes::Bytes::from(packet))]);
+        let parser = new_sse_parser(mock_stream, true);
+        let events: Vec<_> = parser.collect().await;
+        assert!(
+            matches!(
+                events.first(),
+                Some(Err(CompletionError::InvalidResponse(_)))
+            ),
+            "non-v4 parser must reject chunk missing choices: got {events:?}"
+        );
     }
 }

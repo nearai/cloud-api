@@ -193,19 +193,61 @@ pub async fn chat_completions(
     requested_model: RequestedModel,
     OpenAiJson(mut request): OpenAiJson<ChatCompletionRequest>,
 ) -> axum::response::Response {
-    // A provider the request names makes it a request for that provider's
-    // catalog entry, before anything reads or records the model.
-    let named_provider = match apply_provider_choice(
-        &app_state,
-        ModelCaller::Organization(api_key.organization.id.0),
-        &mut request,
-    )
-    .await
-    {
-        Ok(named) => named,
-        Err(response) => return response,
+    // Extract and validate encryption headers, enforce min_e2ee_version, and record metrics
+    // before body validation so E2EE v4 envelopes without plaintext `messages` are accepted
+    // and disallowed outer fields (such as `provider`) fail closed immediately.
+    let encryption_headers = match crate::routes::common::validate_encryption_headers_with_policy(
+        &headers,
+        app_state.config.min_e2ee_version,
+        Some(app_state.metrics_service.as_ref()),
+    ) {
+        Ok(headers) => headers,
+        Err(err) => return err.into_response(),
     };
-    requested_model.set(&request.model);
+
+    let named_provider = if encryption_headers.is_e2ee_v4() {
+        if let Err(err) =
+            crate::routes::common::validate_e2ee_v4_outer_envelope(&body_hash.body_bytes, true)
+        {
+            return err.into_response();
+        }
+        let auto_redact_headers: Vec<&str> = headers
+            .get_all(auto_redact::AUTO_REDACT_HEADER)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect();
+        if auto_redact::is_enabled(auto_redact_headers.iter().copied(), None) {
+            return (
+                StatusCode::BAD_REQUEST,
+                ResponseJson(ErrorResponse::new(
+                    "Auto-redact is not supported with E2EE v4".to_string(),
+                    "unsupported_parameter".to_string(),
+                )),
+            )
+                .into_response();
+        }
+        requested_model.set(&request.model);
+        None
+    } else {
+        // A provider the request names makes it a request for that provider's
+        // catalog entry, before anything reads or records the model.
+        let named_provider = match apply_provider_choice(
+            &app_state,
+            ModelCaller::Organization(api_key.organization.id.0),
+            &mut request,
+        )
+        .await
+        {
+            Ok(named) => named,
+            Err(response) => return response,
+        };
+        requested_model.set(&request.model);
+        // Validate the request
+        if let Err(error) = request.validate_request() {
+            return (StatusCode::BAD_REQUEST, ResponseJson(error)).into_response();
+        }
+        named_provider
+    };
     debug!(
         "Chat completions request from api key: {:?}",
         api_key.api_key.id
@@ -214,10 +256,6 @@ pub async fn chat_completions(
         "Request model: {}, stream: {:?}, org: {}, workspace: {}",
         request.model, request.stream, api_key.organization.id, api_key.workspace.id.0
     );
-    // Validate the request
-    if let Err(error) = request.validate_request() {
-        return (StatusCode::BAD_REQUEST, ResponseJson(error)).into_response();
-    }
 
     let request_id = correlation.request_id;
 
@@ -249,6 +287,7 @@ pub async fn chat_completions(
         request,
         request_id,
         named_provider,
+        encryption_headers,
     )
     .instrument(span)
     .await
@@ -267,6 +306,7 @@ pub(super) async fn chat_completions_inner(
     request: ChatCompletionRequest,
     request_id: Uuid,
     named_provider: Option<NamedProvider>,
+    encryption_headers: crate::routes::common::EncryptionHeaders,
 ) -> axum::response::Response {
     let request_hash = body_hash.hash.clone();
     let raw_request_body_bytes = body_hash.body_bytes.clone();
@@ -300,16 +340,6 @@ pub(super) async fn chat_completions_inner(
     );
     service_request.session_hint = session_hint_from_headers(&headers);
 
-    // Extract and validate encryption headers, enforce min_e2ee_version, and record metrics.
-    let encryption_headers = match crate::routes::common::validate_encryption_headers_with_policy(
-        &headers,
-        app_state.config.min_e2ee_version,
-        Some(app_state.metrics_service.as_ref()),
-    ) {
-        Ok(headers) => headers,
-        Err(err) => return err.into_response(),
-    };
-
     // Add validated headers to service_request.extra
     insert_encryption_headers(&encryption_headers, &mut service_request.extra);
     let e2ee_active = e2ee_requested(&encryption_headers);
@@ -323,9 +353,15 @@ pub(super) async fn chat_completions_inner(
     let caller = ModelCaller::Organization(api_key.organization.id.0);
 
     // Strict alias mode: refuse to serve through an alias before any
-    // inference happens (issue #573).
-    if let Err(resp) =
-        reject_if_aliased(&app_state.models_service, caller, &headers, &request.model).await
+    // inference happens (issue #573). Always enforced authoritatively for E2EE v4.
+    if let Err(resp) = reject_if_aliased_with_force(
+        &app_state.models_service,
+        caller,
+        &headers,
+        &request.model,
+        encryption_headers.is_e2ee_v4(),
+    )
+    .await
     {
         return resp;
     }
@@ -1159,8 +1195,12 @@ pub(super) async fn chat_completions_inner(
                                     );
                                 }
 
-                                let synthesized_done = !upstream_done_for_chain
-                                    .load(std::sync::atomic::Ordering::Relaxed);
+                                // Never synthesize `[DONE]` on a truncated E2EE v4
+                                // stream: v4 clients must see truncation rather
+                                // than a gateway-manufactured terminator.
+                                let synthesized_done = !encryption_headers.is_e2ee_v4()
+                                    && !upstream_done_for_chain
+                                        .load(std::sync::atomic::Ordering::Relaxed);
                                 if synthesized_done {
                                     combined.extend_from_slice(b"data: [DONE]\n\n");
                                 } else if error_count_final == 0
@@ -1409,6 +1449,13 @@ pub(super) async fn chat_completions_inner(
                         }
                     }
                 } else {
+                    if encryption_headers.is_e2ee_v4() {
+                        if let Err(err) = crate::routes::common::require_v4_encrypted_response_bytes(
+                            &response_with_bytes.raw_bytes,
+                        ) {
+                            return err.into_response();
+                        }
+                    }
                     // Return the exact bytes from the provider for hash verification.
                     // This ensures clients can hash the response and compare with
                     // attestation endpoints.

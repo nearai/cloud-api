@@ -47,6 +47,7 @@ impl ChunkContext {
             service_tier: None,
             prompt_token_ids: None,
             modality: None,
+            v4_frame_kind: None,
             extra: Default::default(),
         }
     }

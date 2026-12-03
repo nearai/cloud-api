@@ -198,6 +198,16 @@ pub async fn audio_transcriptions(
         Ok(headers) => headers,
         Err(err) => return err.into_response(),
     };
+    if encryption_headers.is_e2ee_v4() {
+        return (
+            StatusCode::BAD_REQUEST,
+            ResponseJson(ErrorResponse::new(
+                "E2EE v4 is not supported for multipart /v1/audio/transcriptions".to_string(),
+                "unsupported_encryption_version".to_string(),
+            )),
+        )
+            .into_response();
+    }
 
     // Convert API request to provider params
     let mut extra = std::collections::HashMap::new();

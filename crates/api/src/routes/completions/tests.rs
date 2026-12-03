@@ -329,6 +329,7 @@ fn make_chat_chunk(id: &str) -> inference_providers::StreamChunk {
         service_tier: None,
         prompt_token_ids: None,
         modality: None,
+        v4_frame_kind: None,
         extra: Default::default(),
     })
 }
@@ -372,6 +373,7 @@ fn chat_stream_chunk_with_usage(
         service_tier: None,
         prompt_token_ids: None,
         modality: None,
+        v4_frame_kind: None,
         extra: Default::default(),
     }
 }
@@ -1039,6 +1041,7 @@ fn make_chat_chunk_with_choice(
         service_tier: None,
         prompt_token_ids: None,
         modality: None,
+        v4_frame_kind: None,
         extra: Default::default(),
     })
 }
@@ -1245,6 +1248,52 @@ fn test_classify_provider_error_5xx_masked() {
 }
 
 #[test]
+fn test_classify_rerank_or_score_provider_error_preserves_pre_v4_contract() {
+    // Pre-v4 exhausted providers surface as 502 server_error with generic copy.
+    let (status, error_type, message) = super::embeddings::classify_rerank_or_score_provider_error(
+        false,
+        502,
+        "HTTP 404: backend detail".to_string(),
+        "Reranking failed. Please try again later.",
+    );
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_eq!(error_type, "server_error");
+    assert_eq!(message, "Reranking failed. Please try again later.");
+
+    // Pre-v4 stale X-Model-Pub-Key pinning preserves 421.
+    let (status, error_type, message) = super::embeddings::classify_rerank_or_score_provider_error(
+        false,
+        421,
+        "The encryption key is no longer valid.".to_string(),
+        "Reranking failed. Please try again later.",
+    );
+    assert_eq!(status, StatusCode::MISDIRECTED_REQUEST);
+    assert_eq!(error_type, "invalid_request_error");
+    assert_eq!(message, "The encryption key is no longer valid.");
+
+    // E2EE v4 surfaces client 4xx and keeps generic 502 for upstream server failures.
+    let (status, error_type, message) = super::embeddings::classify_rerank_or_score_provider_error(
+        true,
+        400,
+        "Invalid encrypted request".to_string(),
+        "Scoring failed. Please try again later.",
+    );
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error_type, "invalid_request_error");
+    assert_eq!(message, "Invalid encrypted request");
+
+    let (status, error_type, message) = super::embeddings::classify_rerank_or_score_provider_error(
+        true,
+        502,
+        "upstream stack trace".to_string(),
+        "Scoring failed. Please try again later.",
+    );
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_eq!(error_type, "server_error");
+    assert_eq!(message, "Scoring failed. Please try again later.");
+}
+
+#[test]
 fn test_stream_chunk_serialization_preserves_field_order() {
     // Verify that StreamChunk::Chat serializes with struct field order
     // (not alphabetical), matching what serde_json::to_string produces.
@@ -1260,6 +1309,7 @@ fn test_stream_chunk_serialization_preserves_field_order() {
         service_tier: None,
         prompt_token_ids: None,
         modality: None,
+        v4_frame_kind: None,
         extra: Default::default(),
     };
 

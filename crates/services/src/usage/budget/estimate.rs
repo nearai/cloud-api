@@ -90,6 +90,19 @@ impl UsageFeatures {
                 "best_of":params.extra.get("best_of"), "max_output_tokens":params.extra.get("max_output_tokens"),
             }),
         )?;
+        if params.messages.is_empty() {
+            if let Some(enc_hex) = params
+                .extra
+                .get("encrypted_request")
+                .and_then(Value::as_str)
+            {
+                let approx_bytes = (enc_hex.len() / 2).saturating_sub(128) as u64;
+                features.text_bytes = features
+                    .text_bytes
+                    .checked_add(approx_bytes)
+                    .ok_or_else(overflow)?;
+            }
+        }
         for message in &params.messages {
             if let Some(content) = &message.content {
                 features.count(content, true)?;

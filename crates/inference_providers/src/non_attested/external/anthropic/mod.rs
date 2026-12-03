@@ -1228,6 +1228,7 @@ mod tests {
             quality: None,
             style: None,
             extra: std::collections::HashMap::new(),
+            raw_body: None,
         };
 
         let result = backend

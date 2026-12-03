@@ -160,6 +160,19 @@ pub(crate) fn estimate_input_with(
     if let Some(tool_choice) = &params.tool_choice {
         bytes += serialized_len(tool_choice);
     }
+    // E2EE v4 carries the full encrypted JSON payload in `extra["encrypted_request"]`
+    // with no plaintext `messages`; approximate payload bytes from the decoded hex
+    // ciphertext length (minus framing/AEAD overhead) so long-context tier routing
+    // and org limits still operate on opaque envelopes.
+    if params.messages.is_empty() {
+        if let Some(encrypted_request) = params
+            .extra
+            .get("encrypted_request")
+            .and_then(|v| v.as_str())
+        {
+            bytes += (encrypted_request.len() / 2).saturating_sub(128);
+        }
+    }
     InputEstimate {
         countable_tokens: (bytes / 4) as u64,
         uncounted_tokens: media_parts * media_part_tokens() + params.messages.len() as u64 * 4,
@@ -639,5 +652,19 @@ mod tests {
         // caller must keep the undeclared-capacity candidate.
         let candidates = [(true, Some(262_144)), (true, None)];
         assert_eq!(pin_near_tier_for_low_priority(&candidates, 2_000_000), None);
+    }
+
+    #[test]
+    fn estimate_input_uses_encrypted_request_length_for_e2ee_v4() {
+        // 40,128 decoded bytes (80,256 hex chars) -> minus 128 overhead = 40,000 bytes -> 10,000 tokens.
+        let params: ChatCompletionParams = serde_json::from_value(serde_json::json!({
+            "model": "m",
+            "messages": [],
+            "encrypted_request": "aa".repeat(40_128)
+        }))
+        .unwrap();
+        let est = estimate_input(&params);
+        assert_eq!(est.countable_tokens, 10_000);
+        assert_eq!(est.uncounted_tokens, 0);
     }
 }

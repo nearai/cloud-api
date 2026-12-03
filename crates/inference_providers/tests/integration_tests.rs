@@ -746,6 +746,7 @@ async fn test_image_generation_real() {
         quality: None,
         style: None,
         extra: std::collections::HashMap::new(),
+        raw_body: None,
     };
 
     println!("Starting image generation request...");
@@ -809,6 +810,7 @@ async fn test_image_generation_mock() {
         quality: None,
         style: None,
         extra: std::collections::HashMap::new(),
+        raw_body: None,
     };
 
     let result = provider

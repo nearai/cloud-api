@@ -902,6 +902,7 @@ mod tests {
             quality: Some("hd".to_string()),
             style: Some("vivid".to_string()),
             extra: std::collections::HashMap::new(),
+            raw_body: None,
         };
 
         let json = serde_json::to_string(&params).unwrap();

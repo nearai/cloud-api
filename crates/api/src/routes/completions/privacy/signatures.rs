@@ -59,7 +59,7 @@ pub(super) async fn finalize(
     tokens: i64,
     served: PrivacyResponse,
 ) -> Response {
-    tokio::spawn(async move {
+    services::detached::spawn_tracked(async move {
         // With a usage queue the receipt is stored first: it leaves in the usage message
         // of this response.
         let receipts_first = services::usage_sink::carries_signatures();

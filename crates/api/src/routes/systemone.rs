@@ -195,7 +195,7 @@ pub async fn systemone(
     // Once inference succeeds, finalize billing and signature pins even if the
     // client disconnects while waiting for persistence.
     let signature_owner = api_key.signature_owner();
-    let finalize = tokio::spawn(without_tracing_context(async move {
+    let finalize = services::detached::spawn_tracked(without_tracing_context(async move {
         let _slot = slot;
         let decision_id = &served.decision_id;
         let minted_inference_id = services::usage_sink::mint();

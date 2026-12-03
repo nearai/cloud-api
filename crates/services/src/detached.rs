@@ -30,6 +30,16 @@ pub fn track<F: Future>(fut: F) -> impl Future<Output = F::Output> {
     }
 }
 
+/// `tokio::spawn` of `fut`, counted from this call (before the task is polled) until it
+/// ends: for finalization that must complete once inference has, whatever the client does.
+pub fn spawn_tracked<F>(fut: F) -> tokio::task::JoinHandle<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    tokio::spawn(track(fut))
+}
+
 /// Counts as a running tracked task until dropped. For work handed to another thread: take it
 /// before the hand-off, so a drain started in between still waits.
 pub struct Hold(#[allow(dead_code)] Live);
@@ -61,6 +71,24 @@ pub async fn join() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_spawned_finalizer_is_counted_before_it_runs_and_until_it_ends() {
+        let (release, wait) = tokio::sync::oneshot::channel::<()>();
+        let before = live();
+        let task = spawn_tracked(async move {
+            let _ = wait.await;
+        });
+        // Counted at once, even though the task has not been polled.
+        assert!(live() > before);
+        let joiner = tokio::spawn(async { join().await });
+        tokio::task::yield_now().await;
+        assert!(!joiner.is_finished());
+        release.send(()).unwrap();
+        task.await.unwrap();
+        joiner.await.unwrap();
+        assert_eq!(live(), 0);
+    }
 
     #[tokio::test]
     async fn join_waits_for_a_tracked_task_that_has_not_finished() {

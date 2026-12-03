@@ -1195,7 +1195,7 @@ impl inference_providers::BackendVerifier for PoolBackendVerifier {
                 Ok(verified) => {
                     tracing::debug!(
                         pinned_count,
-                        supports_verbatim_request = verified.supports_verbatim_request,
+                        verbatim_request = ?verified.verbatim_request,
                         "Fast-path TLS probe succeeded, skipping attestation"
                     );
                     return Ok(verified);
@@ -1350,7 +1350,9 @@ impl inference_providers::BackendVerifier for PoolBackendVerifier {
         //    disabled).
         Ok(inference_providers::VerifiedBackendClient {
             client,
-            supports_verbatim_request,
+            verbatim_request: inference_providers::VerbatimRequestSupport::from_header(
+                supports_verbatim_request,
+            ),
         })
     }
 }
@@ -1471,7 +1473,9 @@ impl PoolBackendVerifier {
         // `shared.add_fingerprint` after a fresh attestation.
         Ok(inference_providers::VerifiedBackendClient {
             client,
-            supports_verbatim_request,
+            verbatim_request: inference_providers::VerbatimRequestSupport::from_header(
+                supports_verbatim_request,
+            ),
         })
     }
 }

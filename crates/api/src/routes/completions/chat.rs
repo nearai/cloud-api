@@ -139,6 +139,18 @@ pub(super) fn messages_have_input_audio(messages: &[Message]) -> bool {
     })
 }
 
+/// True when any message carries the `reasoning` alias field that the
+/// serialized path normalizes into `reasoning_content`.
+pub(super) fn messages_have_reasoning_alias(messages: &[Message]) -> bool {
+    messages.iter().any(|msg| msg.reasoning.is_some())
+}
+
+/// True when any message uses the `developer` role that `prepare_chat_messages`
+/// maps to `system` for backend templates.
+pub(super) fn messages_have_developer_role(messages: &[Message]) -> bool {
+    messages.iter().any(|msg| msg.role == "developer")
+}
+
 /// True when `tool_choice == "none"` causes `CompletionServiceImpl` to strip
 /// `tools` from the request body before forwarding.
 pub(super) fn tool_choice_none_strips_tools(
@@ -535,6 +547,11 @@ pub(super) async fn chat_completions_inner(
         || auto_redact_body_field_present
         || messages_have_cache_control(&request.messages)
         || messages_have_input_audio(&request.messages)
+        || messages_have_reasoning_alias(&request.messages)
+        || messages_have_developer_role(&request.messages)
+        || services::completions::CompletionServiceImpl::will_reorder_tool_results(
+            &service_request.messages,
+        )
         || tool_choice_none_strips_tools(&request.extra)
         || inference_providers::attested::nearai::contains_stripped_internal_keys(&request.extra)
         || services::completions::CompletionServiceImpl::will_disable_deepseek_v4_flash_thinking(

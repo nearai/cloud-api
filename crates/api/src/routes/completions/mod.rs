@@ -94,14 +94,12 @@ const MAX_LEADING_CONTROL_EVENTS: usize = 32;
 // lossless parser emits it separately, its blank SSE separator.
 const MAX_HELD_PROVIDER_TERMINAL_BYTES: usize = MAX_PROVIDER_DONE_EVENT_BYTES;
 
-/// Insert validated E2EE headers into a provider `extra` HashMap.
-fn insert_encryption_headers(
-    encryption_headers: &crate::routes::common::EncryptionHeaders,
+/// Remove internal E2EE marker keys from a provider `extra` HashMap so
+/// client-supplied JSON fields can never enable encryption or bypass
+/// `CLOUD_API_MIN_E2EE_VERSION`.
+pub(super) fn strip_encryption_headers(
     extra: &mut std::collections::HashMap<String, serde_json::Value>,
 ) {
-    // Always clear client-supplied JSON keys with the same internal names before
-    // inserting validated HTTP-header values so body markers can never enable
-    // encryption or bypass CLOUD_API_MIN_E2EE_VERSION.
     for key in [
         service_encryption_headers::SIGNING_ALGO,
         service_encryption_headers::CLIENT_PUB_KEY,
@@ -111,6 +109,14 @@ fn insert_encryption_headers(
     ] {
         extra.remove(key);
     }
+}
+
+/// Insert validated E2EE headers into a provider `extra` HashMap.
+fn insert_encryption_headers(
+    encryption_headers: &crate::routes::common::EncryptionHeaders,
+    extra: &mut std::collections::HashMap<String, serde_json::Value>,
+) {
+    strip_encryption_headers(extra);
 
     if let Some(ref signing_algo) = encryption_headers.signing_algo {
         extra.insert(

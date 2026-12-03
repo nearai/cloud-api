@@ -206,7 +206,9 @@ async fn mixed_fleet_sends_verbatim_to_upgraded_index_and_legacy_to_old_index() 
             let supports_verbatim_request = host.contains("-i0.");
             Ok(crate::VerifiedBackendClient {
                 client,
-                supports_verbatim_request,
+                verbatim_request: crate::VerbatimRequestSupport::from_header(
+                    supports_verbatim_request,
+                ),
             })
         }
     }
@@ -730,7 +732,7 @@ async fn v4_first_frame_encrypted_abort_returns_original_stream_without_sibling_
             let client = Client::builder().resolve(&host, self.addr).build().unwrap();
             Ok(crate::VerifiedBackendClient {
                 client,
-                supports_verbatim_request: true,
+                verbatim_request: crate::VerbatimRequestSupport::Supported,
             })
         }
     }
@@ -807,4 +809,121 @@ async fn v4_first_frame_encrypted_abort_returns_original_stream_without_sibling_
     // Crucially, only ONE backend must have received the request (no sibling failover).
     let received = upstream.received_requests().await.unwrap();
     assert_eq!(received.len(), 1);
+}
+
+#[tokio::test]
+async fn fallback_and_backoff_keep_unknown_capability_distinct_and_discover_verbatim() {
+    let upstream = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header(VERBATIM_REQUEST_HEADER, "1")
+                .set_body_json(json!({
+                    "object": "list",
+                    "data": [{
+                        "id": "synthetic-model",
+                        "object": "model",
+                        "created": 0,
+                        "owned_by": "nearai"
+                    }]
+                })),
+        )
+        .expect(2)
+        .mount(&upstream)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header(VERBATIM_REQUEST_HEADER, "1")
+                .set_body_json(json!({
+                    "id": "chatcmpl-cold-verbatim",
+                    "object": "chat.completion",
+                    "created": 1,
+                    "model": "synthetic-model",
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3}
+                })),
+        )
+        .expect(1)
+        .mount(&upstream)
+        .await;
+
+    struct ChannelBindingFailVerifier;
+
+    #[async_trait]
+    impl crate::BackendVerifier for ChannelBindingFailVerifier {
+        async fn create_verified_client(
+            &self,
+            _base_url: &str,
+        ) -> Result<Client, crate::BackendVerifyError> {
+            Err(crate::BackendVerifyError::ChannelBinding(
+                "simulated channel binding mismatch".to_string(),
+            ))
+        }
+    }
+
+    let provider = Provider::new_with_verifier(
+        Config {
+            base_url: upstream.uri(),
+            api_key: Some("synthetic-backend-token".into()),
+            completion_timeout_seconds: 5,
+            control_timeout_seconds: 5,
+        },
+        Arc::new(std::sync::RwLock::new(FingerprintState::Bootstrap)),
+        Arc::new(ChannelBindingFailVerifier),
+    );
+    provider.add_verified_fingerprint("deadbeef".to_string());
+
+    // Initial channel-binding failure returns fallback client with Unknown (not Legacy).
+    let fallback_first = provider.fleet.get_or_verify_index_client(0).await.unwrap();
+    assert_eq!(
+        fallback_first.verbatim_request,
+        crate::VerbatimRequestSupport::Unknown
+    );
+    // Subsequent call during channel-binding backoff also keeps Unknown until discovered.
+    let fallback_backoff = provider.fleet.get_or_verify_index_client(0).await.unwrap();
+    assert_eq!(
+        fallback_backoff.verbatim_request,
+        crate::VerbatimRequestSupport::Unknown
+    );
+
+    // Resolving capability on the attempt probes /v1/models once and caches Supported on index 0.
+    assert!(
+        provider
+            .fleet
+            .resolve_verbatim_for_attempt(Some(0), &fallback_backoff, true)
+            .await
+    );
+    let fallback_cached = provider.fleet.get_or_verify_index_client(0).await.unwrap();
+    assert_eq!(
+        fallback_cached.verbatim_request,
+        crate::VerbatimRequestSupport::Supported
+    );
+
+    // Cold single-backend chat_completion (without prior models()) discovers verbatim before POST.
+    let raw = br#"{  "temperature": 0.1 , "model": "synthetic-model", "messages": [{"role": "user", "content": "hi"}] }"#;
+    let res = provider
+        .chat_completion(verbatim_params(raw, false), "client-hash-cold".into())
+        .await
+        .unwrap();
+    assert_eq!(res.response.id, "chatcmpl-cold-verbatim");
+
+    let chat_reqs: Vec<_> = upstream
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.url.path() == "/v1/chat/completions")
+        .collect();
+    assert_eq!(chat_reqs.len(), 1);
+    assert_eq!(chat_reqs[0].body.as_slice(), raw);
+    assert!(!chat_reqs[0].headers.contains_key("x-request-hash"));
+    assert_eq!(
+        chat_reqs[0].headers[CACHE_SALT_HEADER],
+        "org-derived-salt-0123"
+    );
 }

@@ -625,6 +625,71 @@ impl Fleet {
         *self.index_clients[index]
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
+        self.clear_index_verbatim(index);
+    }
+
+    fn models_url_for(&self, index: Option<usize>) -> String {
+        index
+            .and_then(|i| self.rotation_url(i as u64, "/v1/models"))
+            .unwrap_or_else(|| format!("{}/v1/models", self.config.base_url))
+    }
+
+    /// Resolve whether `target` supports verbatim request forwarding before
+    /// sending a chat request. When capability is `Unknown` (for example on the
+    /// fallback client after an inline verification failure or during
+    /// channel-binding backoff) and `has_raw_body` is true, probe `GET /v1/models`
+    /// once on `target.client` so an upgraded backend receives verbatim bytes
+    /// rather than serialized JSON + `X-Request-Hash`.
+    async fn resolve_verbatim_for_attempt(
+        &self,
+        index: Option<usize>,
+        target: &crate::VerifiedBackendClient,
+        has_raw_body: bool,
+    ) -> bool {
+        let state = match target.verbatim_request {
+            crate::VerbatimRequestSupport::Supported => return true,
+            crate::VerbatimRequestSupport::Legacy => return false,
+            crate::VerbatimRequestSupport::Unknown => match index {
+                Some(i) => self.index_verbatim(i),
+                None => self.fallback_verbatim_support(),
+            },
+        };
+        match state {
+            crate::VerbatimRequestSupport::Supported => return true,
+            crate::VerbatimRequestSupport::Legacy => return false,
+            crate::VerbatimRequestSupport::Unknown => {}
+        }
+        if !has_raw_body {
+            return false;
+        }
+        // Only probe a concrete backend (specific rotation index or single
+        // non-rotation backend), never a multi-backend canonical URL.
+        if index.is_none() && self.rotation_url(0, "").is_some() {
+            return false;
+        }
+        let Ok(headers) = self.build_headers() else {
+            return false;
+        };
+        let probe_url = self.models_url_for(index);
+        let probe_timeout = Duration::from_secs(2).min(self.config.control_timeout());
+        if let Ok(resp) = target
+            .client
+            .get(&probe_url)
+            .headers(headers)
+            .timeout(probe_timeout)
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                let supported = response_supports_verbatim_request(&resp);
+                match index {
+                    Some(i) => self.observe_index_verbatim(i, supported),
+                    None => self.observe_fallback_verbatim(supported),
+                }
+                return supported;
+            }
+        }
+        false
     }
 
     /// Build base HTTP request headers (Content-Type + bearer auth).
@@ -795,6 +860,9 @@ impl Fleet {
                 .await
             {
                 Ok(verified) => {
+                    if verified.verbatim_request != crate::VerbatimRequestSupport::Unknown {
+                        self.observe_index_verbatim(index, verified.supports_verbatim_request());
+                    }
                     let mut guard = self.index_clients[index]
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
@@ -864,7 +932,7 @@ impl Fleet {
             );
             Ok(crate::VerifiedBackendClient {
                 client: self.fallback_client.clone(),
-                supports_verbatim_request: false,
+                verbatim_request: self.index_verbatim(index),
             })
         } else {
             tracing::warn!(
@@ -899,7 +967,7 @@ impl Fleet {
             );
             Ok(crate::VerifiedBackendClient {
                 client: self.fallback_client.clone(),
-                supports_verbatim_request: false,
+                verbatim_request: self.index_verbatim(index),
             })
         } else {
             tracing::debug!(
@@ -1051,7 +1119,7 @@ impl Provider {
                             .expect("Failed to create index HTTP client");
                         std::sync::Mutex::new(Some(crate::VerifiedBackendClient {
                             client: c,
-                            supports_verbatim_request: false,
+                            verbatim_request: crate::VerbatimRequestSupport::Legacy,
                         }))
                     })
                     .collect()
@@ -1612,15 +1680,25 @@ impl Fleet {
                 }
             };
             crate::retry_admission::before_retry().await?;
+            let supports_verbatim = self
+                .resolve_verbatim_for_attempt(
+                    Some(index),
+                    &verified,
+                    !is_v4 && payload.raw_body.is_some(),
+                )
+                .await;
             let (attempt_headers, attempt_body) =
-                payload.headers_and_body(verified.supports_verbatim_request, None)?;
+                payload.headers_and_body(supports_verbatim, None)?;
             let send_res = attempt_body
                 .apply(verified.client.post(&url).headers(attempt_headers))
                 .timeout(timeout)
                 .send_with_admission()
                 .await;
             let response = match send_res {
-                Ok(r) => r,
+                Ok(r) => {
+                    self.observe_index_verbatim(index, response_supports_verbatim_request(&r));
+                    r
+                }
                 Err(e) => {
                     tracing::debug!(
                         index,
@@ -1736,8 +1814,15 @@ impl Fleet {
             crate::retry_admission::before_retry().await?;
             // Capture the send instant for the per-backend TTFT measurement.
             let started = std::time::Instant::now();
+            let supports_verbatim = self
+                .resolve_verbatim_for_attempt(
+                    Some(index),
+                    &verified,
+                    !is_v4 && payload.raw_body.is_some(),
+                )
+                .await;
             let (attempt_headers, attempt_body) =
-                payload.headers_and_body(verified.supports_verbatim_request, None)?;
+                payload.headers_and_body(supports_verbatim, None)?;
             let response = match self
                 .send_streaming_chat_request(
                     &url,
@@ -1747,7 +1832,10 @@ impl Fleet {
                 )
                 .await
             {
-                Ok(r) => r,
+                Ok(r) => {
+                    self.observe_index_verbatim(index, response_supports_verbatim_request(&r));
+                    r
+                }
                 Err(e) => match &e {
                     CompletionError::E2eeReplay(_) => {
                         return Err(last_error);
@@ -2373,7 +2461,7 @@ impl InferenceProvider for Fleet {
         let rotation_count = self.rotation_count();
         let mut requests = Vec::with_capacity(rotation_count + 1);
         requests.push((
-            false,
+            None,
             ModelsRequest {
                 client: client.clone(),
                 headers: headers.clone(),
@@ -2385,7 +2473,7 @@ impl InferenceProvider for Fleet {
         requests.extend((0..rotation_count).filter_map(|index| {
             self.rotation_url(index as u64, "/v1/models").map(|url| {
                 (
-                    true,
+                    Some(index),
                     ModelsRequest {
                         client: client.clone(),
                         headers: headers.clone(),
@@ -2396,21 +2484,21 @@ impl InferenceProvider for Fleet {
             })
         }));
 
-        let results =
-            futures_util::future::join_all(requests.into_iter().map(
-                |(is_rotation, request)| async move {
-                    (is_rotation, send_models_request(request).await)
-                },
-            ))
-            .await;
+        let results = futures_util::future::join_all(requests.into_iter().map(
+            |(rotation_index, request)| async move {
+                (rotation_index, send_models_request(request).await)
+            },
+        ))
+        .await;
 
         let mut responses = Vec::with_capacity(results.len());
         let mut first_error = None;
-        for (is_rotation, result) in results {
+        for (rotation_index, result) in results {
             match result {
                 Ok((response, verbatim)) => {
-                    if !is_rotation {
-                        self.observe_fallback_verbatim(verbatim);
+                    match rotation_index {
+                        Some(index) => self.observe_index_verbatim(index, verbatim),
+                        None => self.observe_fallback_verbatim(verbatim),
                     }
                     responses.push(response);
                 }
@@ -2421,7 +2509,7 @@ impl InferenceProvider for Fleet {
                         ListModelsError::Unknown => "unknown",
                     };
                     tracing::warn!(
-                        is_rotation,
+                        is_rotation = rotation_index.is_some(),
                         error_kind,
                         "Failed to list models from backend"
                     );
@@ -2509,8 +2597,19 @@ impl InferenceProvider for Fleet {
         ) {
             None => {
                 let url = format!("{}/v1/chat/completions", self.config.base_url);
+                let fallback_target = crate::VerifiedBackendClient {
+                    client: self.fallback_client.clone(),
+                    verbatim_request: self.fallback_verbatim_support(),
+                };
+                let supports_verbatim = self
+                    .resolve_verbatim_for_attempt(
+                        None,
+                        &fallback_target,
+                        !is_v4 && payload.raw_body.is_some(),
+                    )
+                    .await;
                 let (attempt_headers, attempt_body) =
-                    payload.headers_and_body(self.supports_verbatim_fallback(), None)?;
+                    payload.headers_and_body(supports_verbatim, None)?;
                 let response = self
                     .send_streaming_chat_request(
                         &url,
@@ -2543,8 +2642,15 @@ impl InferenceProvider for Fleet {
         let url =
             rotation_url.unwrap_or_else(|| format!("{}/v1/chat/completions", self.config.base_url));
         let verified = self.get_or_verify_index_client(index).await?;
+        let primary_verbatim = self
+            .resolve_verbatim_for_attempt(
+                Some(index),
+                &verified,
+                !is_v4 && payload.raw_body.is_some(),
+            )
+            .await;
         let (primary_headers, primary_body) =
-            payload.headers_and_body(verified.supports_verbatim_request, replica_lease)?;
+            payload.headers_and_body(primary_verbatim, replica_lease)?;
         // Capture the send instant for the per-backend TTFT measurement.
         let started = std::time::Instant::now();
         let primary_send = match self
@@ -2556,7 +2662,10 @@ impl InferenceProvider for Fleet {
             )
             .await
         {
-            Ok(r) => Ok(r),
+            Ok(r) => {
+                self.observe_index_verbatim(index, response_supports_verbatim_request(&r));
+                Ok(r)
+            }
             Err(orig_err)
                 if if is_v4 {
                     Fleet::is_v4_pre_execution_connect_error(&orig_err)
@@ -2569,9 +2678,16 @@ impl InferenceProvider for Fleet {
                 self.clear_index(index);
                 let fresh = self.get_or_verify_index_client(index).await?;
                 crate::retry_admission::before_retry().await?;
+                let retry_verbatim = self
+                    .resolve_verbatim_for_attempt(
+                        Some(index),
+                        &fresh,
+                        !is_v4 && payload.raw_body.is_some(),
+                    )
+                    .await;
                 let (retry_headers, retry_body) =
-                    payload.headers_and_body(fresh.supports_verbatim_request, replica_lease)?;
-                match self
+                    payload.headers_and_body(retry_verbatim, replica_lease)?;
+                let retry_res = match self
                     .send_streaming_chat_request(
                         &url,
                         retry_headers,
@@ -2582,7 +2698,11 @@ impl InferenceProvider for Fleet {
                 {
                     Err(CompletionError::E2eeReplay(_)) => Err(orig_err),
                     other => other,
+                };
+                if let Ok(ref r) = retry_res {
+                    self.observe_index_verbatim(index, response_supports_verbatim_request(r));
                 }
+                retry_res
             }
             Err(e) => Err(e),
         };
@@ -2743,8 +2863,19 @@ impl InferenceProvider for Fleet {
         ) {
             None => {
                 let url = format!("{}/v1/chat/completions", self.config.base_url);
+                let fallback_target = crate::VerifiedBackendClient {
+                    client: self.fallback_client.clone(),
+                    verbatim_request: self.fallback_verbatim_support(),
+                };
+                let supports_verbatim = self
+                    .resolve_verbatim_for_attempt(
+                        None,
+                        &fallback_target,
+                        !is_v4 && payload.raw_body.is_some(),
+                    )
+                    .await;
                 let (attempt_headers, attempt_body) =
-                    payload.headers_and_body(self.supports_verbatim_fallback(), None)?;
+                    payload.headers_and_body(supports_verbatim, None)?;
                 let response = attempt_body
                     .apply(self.fallback_client.post(&url).headers(attempt_headers))
                     .timeout(timeout)
@@ -2789,10 +2920,16 @@ impl InferenceProvider for Fleet {
         let url =
             rotation_url.unwrap_or_else(|| format!("{}/v1/chat/completions", self.config.base_url));
         let verified = self.get_or_verify_index_client(index).await?;
+        let primary_verbatim = self
+            .resolve_verbatim_for_attempt(
+                Some(index),
+                &verified,
+                !is_v4 && payload.raw_body.is_some(),
+            )
+            .await;
 
-        let send = |target: &crate::VerifiedBackendClient| {
-            let (hdrs, body) =
-                payload.headers_and_body(target.supports_verbatim_request, replica_lease)?;
+        let send = |target: &crate::VerifiedBackendClient, supports_verbatim: bool| {
+            let (hdrs, body) = payload.headers_and_body(supports_verbatim, replica_lease)?;
             Ok::<_, CompletionError>(
                 body.apply(target.client.post(&url).headers(hdrs))
                     .timeout(timeout)
@@ -2801,8 +2938,11 @@ impl InferenceProvider for Fleet {
         };
 
         let mut reconnect_orig_err: Option<CompletionError> = None;
-        let response = match send(&verified)?.await {
-            Ok(r) => r,
+        let response = match send(&verified, primary_verbatim)?.await {
+            Ok(r) => {
+                self.observe_index_verbatim(index, response_supports_verbatim_request(&r));
+                r
+            }
             // Connection dropped or fingerprint mismatch on reconnect: clear
             // the index client and re-verify with a fresh attestation. For
             // E2EE v4, restrict this retry strictly to pre-execution connect/TLS
@@ -2822,7 +2962,16 @@ impl InferenceProvider for Fleet {
                 self.clear_index(index);
                 let fresh = self.get_or_verify_index_client(index).await?;
                 crate::retry_admission::before_retry().await?;
-                send(&fresh)?.await.map_err(map_send_err)?
+                let retry_verbatim = self
+                    .resolve_verbatim_for_attempt(
+                        Some(index),
+                        &fresh,
+                        !is_v4 && payload.raw_body.is_some(),
+                    )
+                    .await;
+                let r = send(&fresh, retry_verbatim)?.await.map_err(map_send_err)?;
+                self.observe_index_verbatim(index, response_supports_verbatim_request(&r));
+                r
             }
             Err(e) => return Err(map_send_err(e)),
         };
@@ -6388,7 +6537,7 @@ mod tests {
         provider.set_backend_count(4);
         *provider.fleet.index_clients[0].lock().unwrap() = Some(crate::VerifiedBackendClient {
             client: reqwest::Client::new(),
-            supports_verbatim_request: false,
+            verbatim_request: crate::VerbatimRequestSupport::Legacy,
         });
         for _ in 0..super::fleet::TTFT_WARMUP_SAMPLES {
             provider.fleet.record_ttft(0, 123.0);
@@ -6449,7 +6598,7 @@ mod tests {
         provider.fleet.set_backend_keys(map.clone());
         *provider.fleet.index_clients[0].lock().unwrap() = Some(crate::VerifiedBackendClient {
             client: reqwest::Client::new(),
-            supports_verbatim_request: false,
+            verbatim_request: crate::VerbatimRequestSupport::Legacy,
         });
         provider.fleet.record_ttft(0, 123.0);
 
@@ -6472,7 +6621,7 @@ mod tests {
             .set_backend_keys(HashMap::from([("key-a".to_string(), vec![0, 2])]));
         *provider.fleet.index_clients[0].lock().unwrap() = Some(crate::VerifiedBackendClient {
             client: reqwest::Client::new(),
-            supports_verbatim_request: false,
+            verbatim_request: crate::VerbatimRequestSupport::Legacy,
         });
         provider.fleet.record_ttft(0, 123.0);
 

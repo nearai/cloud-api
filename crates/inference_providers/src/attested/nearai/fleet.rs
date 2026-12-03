@@ -312,6 +312,10 @@ pub(super) struct Fleet {
     /// last discovery cycle. Empty means no restriction. A backend-count
     /// change clears this because the index-to-backend binding is then stale.
     backend_keys: Arc<RwLock<HashMap<String, Vec<usize>>>>,
+    /// Lowercased signing public keys verified during discovery for the
+    /// current backend count (populated for both homogeneous and divergent
+    /// fleets). Cleared on backend-count change alongside `backend_keys`.
+    known_backend_keys: Arc<RwLock<HashSet<String>>>,
     /// Verified host map from the last discovery cycle (host_id -> backend
     /// index, plus attested keys); empty until the first cycle. Rebuilt
     /// wholesale each cycle. The placement hook maps a placed host to its
@@ -412,6 +416,7 @@ impl Fleet {
             ])),
             prefix_loads: Arc::new(Mutex::new(HashMap::new())),
             backend_keys: Arc::new(RwLock::new(HashMap::new())),
+            known_backend_keys: Arc::new(RwLock::new(HashSet::new())),
             backend_hosts: Arc::new(ArcSwap::from_pointee(BackendHosts::default())),
             placement: ArcSwapOption::empty(),
             placement_ledger: Mutex::new(HashMap::new()),
@@ -737,8 +742,9 @@ impl Fleet {
     /// `400 "Decryption failed"`. An exhausted group yields an empty list, and
     /// the caller then surfaces the original 5xx.
     /// Like [`Self::fallback_indices_for`], but when `strict_v4_pin` is true
-    /// and a `pinned_pub_key` was supplied, NEVER falls back to unrestricted
-    /// indices if the key group is unknown/empty.
+    /// and a `pinned_pub_key` was supplied, never falls back to unrestricted
+    /// indices unless the fleet is a verified homogeneous fleet holding that
+    /// exact key.
     pub(super) fn fallback_indices_for_with_policy(
         &self,
         tried: usize,
@@ -746,17 +752,41 @@ impl Fleet {
         strict_v4_pin: bool,
     ) -> Vec<usize> {
         let count = self.rotation_count();
-        let key_group = self.resolve_key_group(pinned_pub_key, count);
-        let stats = lock(&self.backend_stats);
-        let mut idxs: Vec<usize> = match key_group.indices() {
-            Some(indices) => indices
-                .iter()
-                .copied()
+        let key_group = if strict_v4_pin {
+            match pinned_pub_key {
+                Some(pub_key) => self.key_group(pub_key, count),
+                None => KeyGroup::Unrestricted,
+            }
+        } else {
+            self.resolve_key_group(pinned_pub_key, count)
+        };
+        let mut idxs: Vec<usize> = match key_group {
+            KeyGroup::Indices(indices) => indices
+                .into_iter()
                 .filter(|&index| index != tried)
                 .collect(),
-            None if strict_v4_pin && pinned_pub_key.is_some() => Vec::new(),
-            None => (0..count).filter(|&index| index != tried).collect(),
+            KeyGroup::UnknownKey if strict_v4_pin => Vec::new(),
+            KeyGroup::Unrestricted if strict_v4_pin => match pinned_pub_key {
+                Some(pub_key) => {
+                    let normalized = pub_key.to_lowercase();
+                    let known = self
+                        .known_backend_keys
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .contains(&normalized);
+                    if known {
+                        (0..count).filter(|&index| index != tried).collect()
+                    } else {
+                        Vec::new()
+                    }
+                }
+                None => (0..count).filter(|&index| index != tried).collect(),
+            },
+            KeyGroup::Unrestricted | KeyGroup::UnknownKey => {
+                (0..count).filter(|&index| index != tried).collect()
+            }
         };
+        let stats = lock(&self.backend_stats);
         idxs.sort_by(|&a, &b| {
             let key = |i: usize| {
                 let s = stats[i];
@@ -785,9 +815,14 @@ impl Fleet {
     /// fleets. Returns `Ok(())` when rotation is disabled (single-endpoint URL)
     /// or when at least one live backend matches `pinned_pub_key`.
     ///
-    /// - Cold discovery (`rotation_count() == 0` or empty key map): returns
-    ///   retryable 503 instead of falling back to the unpinned load balancer.
-    /// - Unknown key against a populated key map: returns `NoPubKeyProvider`.
+    /// - Cold discovery (`rotation_count() == 0`, or both `backend_keys` and
+    ///   `known_backend_keys` are empty): returns retryable 503 instead of
+    ///   falling back to the unpinned load balancer.
+    /// - Divergent fleet (`backend_keys` non-empty): requires a live index
+    ///   `< count` for `pinned_pub_key`, else returns `NoPubKeyProvider`.
+    /// - Homogeneous fleet (`backend_keys` empty, `known_backend_keys`
+    ///   non-empty): requires `pinned_pub_key` in `known_backend_keys`, else
+    ///   returns `NoPubKeyProvider`.
     pub(super) fn ensure_strict_v4_pin(
         &self,
         pinned_pub_key: Option<&str>,
@@ -807,8 +842,26 @@ impl Fleet {
                 is_external: false,
             });
         }
+        let normalized = pub_key.to_lowercase();
         let backend_keys = self.backend_keys.read().unwrap_or_else(|e| e.into_inner());
-        if backend_keys.is_empty() {
+        if !backend_keys.is_empty() {
+            let has_live_match = backend_keys
+                .get(&normalized)
+                .is_some_and(|indices| indices.iter().any(|&idx| idx < count));
+            if !has_live_match {
+                return Err(crate::CompletionError::NoPubKeyProvider(
+                    "No live backend holds the requested E2EE v4 model key".to_string(),
+                ));
+            }
+            return Ok(());
+        }
+        drop(backend_keys);
+
+        let known_keys = self
+            .known_backend_keys
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if known_keys.is_empty() {
             return Err(crate::CompletionError::HttpError {
                 status_code: 503,
                 message: "Backend encryption key mapping not yet available; retry shortly"
@@ -816,11 +869,7 @@ impl Fleet {
                 is_external: false,
             });
         }
-        let normalized = pub_key.to_lowercase();
-        let has_live_match = backend_keys
-            .get(&normalized)
-            .is_some_and(|indices| indices.iter().any(|&idx| idx < count));
-        if !has_live_match {
+        if !known_keys.contains(&normalized) {
             return Err(crate::CompletionError::NoPubKeyProvider(
                 "No live backend holds the requested E2EE v4 model key".to_string(),
             ));
@@ -917,6 +966,33 @@ impl Fleet {
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
                 .clear();
+            self.known_backend_keys
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+        }
+    }
+
+    pub(super) fn set_known_backend_keys(&self, keys: HashSet<String>) {
+        let normalized: HashSet<String> = keys.into_iter().map(|k| k.to_lowercase()).collect();
+        *self
+            .known_backend_keys
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = normalized;
+    }
+
+    fn update_known_backend_keys(&self, keys: HashSet<String>, count: usize, complete: bool) {
+        let normalized: HashSet<String> = keys.into_iter().map(|k| k.to_lowercase()).collect();
+        let mut known = self
+            .known_backend_keys
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if count == 0 {
+            known.clear();
+        } else if complete {
+            *known = normalized;
+        } else if !normalized.is_empty() {
+            known.extend(normalized);
         }
     }
 
@@ -1309,7 +1385,10 @@ impl Fleet {
     /// See `InferenceProvider::apply_discovery`. A cycle that was not
     /// complete and saw no replica-report key keeps the last non-empty key
     /// registry, so a publishing model does not go silent over a discovery
-    /// hiccup; a complete cycle that saw none clears it.
+    /// hiccup; a complete cycle that saw none clears it. Likewise, an
+    /// incomplete cycle with an empty `keys` map preserves an existing
+    /// divergent key-group map at the same backend count rather than silently
+    /// widening routing over a single missed probe.
     pub(super) fn apply_discovery_push(&self, push: crate::DiscoveryPush) -> bool {
         let mut generation = lock(&self.count_generation);
         if push.generation != *generation {
@@ -1317,7 +1396,10 @@ impl Fleet {
         }
         *generation += 1;
         self.store_backend_count(push.count);
-        self.set_backend_keys(push.keys);
+        if !push.keys.is_empty() || push.complete || push.count == 0 {
+            self.set_backend_keys(push.keys);
+        }
+        self.update_known_backend_keys(push.known_keys, push.count, push.complete);
         let mut hosts = push.hosts;
         if hosts.keys.by_host.is_empty() && !push.complete {
             hosts.keys = self.backend_hosts.load().keys.clone();

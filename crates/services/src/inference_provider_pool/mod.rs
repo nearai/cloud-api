@@ -638,6 +638,15 @@ impl DiscoveryOutcome {
             .collect()
     }
 
+    /// All lowercased signing public keys verified across backend probes in
+    /// this cycle, populated for both homogeneous and divergent fleets.
+    fn known_pubkeys(&self) -> HashSet<String> {
+        self.backend_probes
+            .iter()
+            .map(|probe| probe.pubkey.to_lowercase())
+            .collect()
+    }
+
     /// All distinct TEE identities observed this cycle, preserving probe order.
     fn distinct_identities(&self) -> Vec<TeeIdentity> {
         let mut seen = HashSet::new();
@@ -6572,6 +6581,7 @@ impl InferenceProviderPool {
                     // before any refresh cycle would skip rotation entirely.
                     serving_provider.set_backend_count(outcome.backend_count);
                     serving_provider.set_backend_keys(outcome.key_index_map());
+                    serving_provider.set_known_backend_keys(outcome.known_pubkeys());
                     serving_provider.set_backend_hosts(outcome.backend_hosts());
                     if let Some(handles) = placement {
                         let tier = handles.placer.tier();
@@ -6949,6 +6959,7 @@ impl InferenceProviderPool {
                     generation,
                     count: outcome.backend_count,
                     keys: outcome.key_index_map(),
+                    known_keys: outcome.known_pubkeys(),
                     hosts: outcome.backend_hosts(),
                     complete: outcome.replaced_state,
                 });
@@ -8200,6 +8211,33 @@ mod tests {
         assert_eq!(key_index_map.get("abcd"), Some(&vec![0, 2]));
         assert_eq!(key_index_map.get("efgh"), Some(&vec![1, 3]));
         assert_eq!(key_index_map.len(), 2);
+    }
+
+    #[test]
+    fn known_pubkeys_populated_for_homogeneous_fleet_while_key_index_map_stays_empty() {
+        // Given: a single-replica homogeneous fleet answering both ecdsa and
+        // ed25519 probes with mixed-case pubkeys.
+        let identity = Some(("root-1", "app"));
+        let outcome = discovery_outcome_with_probes(
+            1,
+            vec![
+                backend_probe(0, "ecdsa", "0xAbCd", identity),
+                backend_probe(0, "ed25519", "EfGh", identity),
+            ],
+        );
+
+        // When: key_index_map and known_pubkeys are derived.
+        let key_index_map = outcome.key_index_map();
+        let known_pubkeys = outcome.known_pubkeys();
+
+        // Then: key_index_map stays empty (unrestricted homogeneous routing),
+        // while known_pubkeys carries every lowercased verified signing key so
+        // strict E2EE v4 pinning accepts them instead of treating the fleet as cold.
+        assert!(key_index_map.is_empty());
+        assert_eq!(
+            known_pubkeys,
+            HashSet::from(["0xabcd".to_string(), "efgh".to_string()])
+        );
     }
 
     #[test]

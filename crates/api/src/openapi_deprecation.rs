@@ -41,8 +41,6 @@ type Routes = &'static [(&'static str, &'static str)];
 //
 // Not listed: `/v1/auth/*`, which moves too but has no `#[utoipa::path]`
 // annotation, so it is not in the generated spec for the hook to mark.
-// `GET /v1/organizations/{org_id}/usage/balance` and `POST /v1/billing/costs`
-// stay in this API and are not deprecated.
 
 /// Keeps the original wording: its removal is not scheduled.
 pub const UNDATED: Routes = &[("post", "/v1/check_api_key")];
@@ -79,6 +77,12 @@ pub const MOVED_WRITES: Routes = &[
     ),
 ];
 
+/// Moved like the reads above, removed on the write operations' date.
+pub const MOVED_LATER: Routes = &[
+    ("get", "/v1/organizations/{org_id}/usage/balance"),
+    ("post", "/v1/billing/costs"),
+];
+
 pub const RETIRED: Routes = &[
     ("get", "/v1/files"),
     ("get", "/v1/files/{file_id}"),
@@ -88,10 +92,11 @@ pub const RETIRED: Routes = &[
 
 /// Every deprecated operation with the note it gets.
 pub fn deprecations() -> Vec<(&'static str, &'static str, String)> {
-    let groups: [(Routes, String); 4] = [
+    let groups: [(Routes, String); 5] = [
         (UNDATED, DEPRECATION_NOTE.to_string()),
         (MOVED_READS, moved_note(READ_REMOVAL_DATE)),
         (MOVED_WRITES, moved_note(WRITE_REMOVAL_DATE)),
+        (MOVED_LATER, moved_note(WRITE_REMOVAL_DATE)),
         (RETIRED, retired_note(READ_REMOVAL_DATE)),
     ];
     groups
@@ -236,6 +241,14 @@ mod tests {
         assert!(
             write.contains("https://cloud-platform.near.ai") && write.contains("on 2026-12-07.")
         );
+        for (method, path) in MOVED_LATER {
+            assert!(
+                description(method, path).starts_with(
+                    "**Deprecated:** this endpoint has moved to https://cloud-platform.near.ai at the same path. It will be removed from this API on 2026-12-07."
+                ),
+                "{method} {path}"
+            );
+        }
         let file = description("delete", "/v1/files/{file_id}");
         assert!(
             file.contains("retired")
@@ -245,20 +258,6 @@ mod tests {
         assert!(!file.contains("cloud-platform"));
         let check = description("post", "/v1/check_api_key");
         assert!(check.starts_with(DEPRECATION_NOTE));
-    }
-
-    #[test]
-    fn kept_operations_are_not_deprecated() {
-        let doc = spec();
-        for (method, path) in [
-            ("get", "/v1/organizations/{org_id}/usage/balance"),
-            ("post", "/v1/billing/costs"),
-        ] {
-            assert_ne!(
-                doc["paths"][path][method]["deprecated"], true,
-                "{method} {path}"
-            );
-        }
     }
 
     #[test]

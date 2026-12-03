@@ -290,11 +290,12 @@ pub(super) struct Fleet {
     /// prefix primaries and established-conversation homes.
     pub(super) prefix_router: Arc<PrefixRouter>,
     /// Lazily-filled (or eagerly pre-created in legacy mode) per-backend-index
-    /// clients, each pinning a persistent H2 connection to one verified
-    /// backend. Slot `i` pins `<canonical>-i<i>.<base>` (backend i). Sized to
-    /// `rotation::MAX_FANOUT`. The provider fills/clears these slots via inline
-    /// attestation; Fleet just owns the storage.
-    pub(super) index_clients: Vec<Mutex<Option<Client>>>,
+    /// verified clients, each pinning a persistent H2 connection and its
+    /// observed capabilities to one verified backend. Slot `i` pins
+    /// `<canonical>-i<i>.<base>` (backend i). Sized to `rotation::MAX_FANOUT`.
+    /// The provider fills/clears these slots via inline attestation; Fleet just
+    /// owns the storage.
+    pub(super) index_clients: Vec<Mutex<Option<crate::VerifiedBackendClient>>>,
     /// Per-index time of the last inline verification that failed the TLS
     /// channel-binding check. Such a failure repeats for the same backend, so
     /// the index is not verified again until the backoff has passed (see
@@ -311,6 +312,10 @@ pub(super) struct Fleet {
     /// last discovery cycle. Empty means no restriction. A backend-count
     /// change clears this because the index-to-backend binding is then stale.
     backend_keys: Arc<RwLock<HashMap<String, Vec<usize>>>>,
+    /// Lowercased signing public keys confirmed across every live backend of a
+    /// complete homogeneous discovery cycle. Empty until a complete cycle
+    /// proves homogeneity, cleared on backend-count change or divergence.
+    known_backend_keys: Arc<RwLock<HashSet<String>>>,
     /// Verified host map from the last discovery cycle (host_id -> backend
     /// index, plus attested keys); empty until the first cycle. Rebuilt
     /// wholesale each cycle. The placement hook maps a placed host to its
@@ -346,6 +351,34 @@ pub(super) struct Fleet {
     pub(super) fingerprint_state: Arc<RwLock<FingerprintState>>,
     /// Builds verified clients for lazy index init (None in legacy/test mode).
     pub(super) backend_verifier: Option<Arc<dyn BackendVerifier>>,
+    /// Verbatim-request capability observed on a single non-rotation backend
+    /// (`rotation_parts.is_none()`): 0 = Unknown, 1 = Legacy, 2 = Supported.
+    /// Never set for multi-backend load-balanced canonical URLs so mixed fleets
+    /// cannot send verbatim headers to old nodes.
+    pub(super) fallback_verbatim: std::sync::atomic::AtomicU8,
+    /// Per-rotation-index verbatim-request capability observed from `/v1/models`,
+    /// inline verification, or chat responses: 0 = Unknown, 1 = Legacy, 2 = Supported.
+    pub(super) index_verbatim: Vec<std::sync::atomic::AtomicU8>,
+}
+
+const VERBATIM_UNKNOWN: u8 = 0;
+const VERBATIM_LEGACY: u8 = 1;
+const VERBATIM_SUPPORTED: u8 = 2;
+
+fn decode_verbatim_support(raw: u8) -> crate::VerbatimRequestSupport {
+    match raw {
+        VERBATIM_LEGACY => crate::VerbatimRequestSupport::Legacy,
+        VERBATIM_SUPPORTED => crate::VerbatimRequestSupport::Supported,
+        _ => crate::VerbatimRequestSupport::Unknown,
+    }
+}
+
+fn encode_verbatim_support(supported: bool) -> u8 {
+    if supported {
+        VERBATIM_SUPPORTED
+    } else {
+        VERBATIM_LEGACY
+    }
 }
 
 impl Fleet {
@@ -353,7 +386,7 @@ impl Fleet {
     pub(super) fn new(
         rotation_parts: Option<rotation::UrlParts>,
         prefix_router: Arc<PrefixRouter>,
-        index_clients: Vec<Mutex<Option<Client>>>,
+        index_clients: Vec<Mutex<Option<crate::VerifiedBackendClient>>>,
         config: Config,
         client: Client,
         tls_roots: SharedTlsRoots,
@@ -363,6 +396,10 @@ impl Fleet {
         backend_verifier: Option<Arc<dyn BackendVerifier>>,
     ) -> Self {
         let channel_binding_failed_at = index_clients.iter().map(|_| Mutex::new(None)).collect();
+        let index_verbatim = index_clients
+            .iter()
+            .map(|_| std::sync::atomic::AtomicU8::new(VERBATIM_UNKNOWN))
+            .collect();
         Self {
             pending_rotation: Mutex::new(HashMap::new()),
             signature_rotation: Mutex::new(HashMap::new()),
@@ -379,6 +416,7 @@ impl Fleet {
             ])),
             prefix_loads: Arc::new(Mutex::new(HashMap::new())),
             backend_keys: Arc::new(RwLock::new(HashMap::new())),
+            known_backend_keys: Arc::new(RwLock::new(HashSet::new())),
             backend_hosts: Arc::new(ArcSwap::from_pointee(BackendHosts::default())),
             placement: ArcSwapOption::empty(),
             placement_ledger: Mutex::new(HashMap::new()),
@@ -390,6 +428,56 @@ impl Fleet {
             verification_semaphore,
             fingerprint_state,
             backend_verifier,
+            fallback_verbatim: std::sync::atomic::AtomicU8::new(VERBATIM_UNKNOWN),
+            index_verbatim,
+        }
+    }
+
+    pub(super) fn fallback_verbatim_support(&self) -> crate::VerbatimRequestSupport {
+        if self.rotation_parts.is_none() {
+            return decode_verbatim_support(self.fallback_verbatim.load(Ordering::Acquire));
+        }
+        let count = self.rotation_count();
+        if count == 0 {
+            return crate::VerbatimRequestSupport::Unknown;
+        }
+        let all_supported = (0..count).all(|i| {
+            self.index_clients.get(i).is_some_and(|slot| {
+                lock(slot)
+                    .as_ref()
+                    .is_some_and(crate::VerifiedBackendClient::supports_verbatim_request)
+            }) || self.index_verbatim(i).is_supported()
+        });
+        if all_supported {
+            crate::VerbatimRequestSupport::Supported
+        } else {
+            crate::VerbatimRequestSupport::Unknown
+        }
+    }
+
+    pub(super) fn observe_fallback_verbatim(&self, supported: bool) {
+        if self.rotation_parts.is_none() {
+            self.fallback_verbatim
+                .store(encode_verbatim_support(supported), Ordering::Release);
+        }
+    }
+
+    pub(super) fn index_verbatim(&self, index: usize) -> crate::VerbatimRequestSupport {
+        self.index_verbatim
+            .get(index)
+            .map(|slot| decode_verbatim_support(slot.load(Ordering::Acquire)))
+            .unwrap_or(crate::VerbatimRequestSupport::Unknown)
+    }
+
+    pub(super) fn observe_index_verbatim(&self, index: usize, supported: bool) {
+        if let Some(slot) = self.index_verbatim.get(index) {
+            slot.store(encode_verbatim_support(supported), Ordering::Release);
+        }
+    }
+
+    pub(super) fn clear_index_verbatim(&self, index: usize) {
+        if let Some(slot) = self.index_verbatim.get(index) {
+            slot.store(VERBATIM_UNKNOWN, Ordering::Release);
         }
     }
 
@@ -653,22 +741,52 @@ impl Fleet {
     /// fail to decrypt, turning a retryable 5xx into a misleading
     /// `400 "Decryption failed"`. An exhausted group yields an empty list, and
     /// the caller then surfaces the original 5xx.
-    pub(super) fn fallback_indices_for(
+    /// Like [`Self::fallback_indices_for`], but when `strict_v4_pin` is true
+    /// and a `pinned_pub_key` was supplied, never falls back to unrestricted
+    /// indices unless the fleet is a verified homogeneous fleet holding that
+    /// exact key.
+    pub(super) fn fallback_indices_for_with_policy(
         &self,
         tried: usize,
         pinned_pub_key: Option<&str>,
+        strict_v4_pin: bool,
     ) -> Vec<usize> {
         let count = self.rotation_count();
-        let key_group = self.resolve_key_group(pinned_pub_key, count);
-        let stats = lock(&self.backend_stats);
-        let mut idxs: Vec<usize> = match key_group.indices() {
-            Some(indices) => indices
-                .iter()
-                .copied()
+        let key_group = if strict_v4_pin {
+            match pinned_pub_key {
+                Some(pub_key) => self.key_group(pub_key, count),
+                None => KeyGroup::Unrestricted,
+            }
+        } else {
+            self.resolve_key_group(pinned_pub_key, count)
+        };
+        let mut idxs: Vec<usize> = match key_group {
+            KeyGroup::Indices(indices) => indices
+                .into_iter()
                 .filter(|&index| index != tried)
                 .collect(),
-            None => (0..count).filter(|&index| index != tried).collect(),
+            KeyGroup::UnknownKey if strict_v4_pin => Vec::new(),
+            KeyGroup::Unrestricted if strict_v4_pin => match pinned_pub_key {
+                Some(pub_key) => {
+                    let normalized = pub_key.to_lowercase();
+                    let known = self
+                        .known_backend_keys
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .contains(&normalized);
+                    if known {
+                        (0..count).filter(|&index| index != tried).collect()
+                    } else {
+                        Vec::new()
+                    }
+                }
+                None => (0..count).filter(|&index| index != tried).collect(),
+            },
+            KeyGroup::Unrestricted | KeyGroup::UnknownKey => {
+                (0..count).filter(|&index| index != tried).collect()
+            }
         };
+        let stats = lock(&self.backend_stats);
         idxs.sort_by(|&a, &b| {
             let key = |i: usize| {
                 let s = stats[i];
@@ -683,6 +801,80 @@ impl Fleet {
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
         idxs
+    }
+
+    pub(super) fn fallback_indices_for(
+        &self,
+        tried: usize,
+        pinned_pub_key: Option<&str>,
+    ) -> Vec<usize> {
+        self.fallback_indices_for_with_policy(tried, pinned_pub_key, false)
+    }
+
+    /// Enforce strict model-key pinning for E2EE v4 requests on rotation-enabled
+    /// fleets. Returns `Ok(())` when rotation is disabled (single-endpoint URL)
+    /// or when at least one live backend matches `pinned_pub_key`.
+    ///
+    /// - Cold discovery (`rotation_count() == 0`, or both `backend_keys` and
+    ///   `known_backend_keys` are empty): returns retryable 503 instead of
+    ///   falling back to the unpinned load balancer.
+    /// - Divergent fleet (`backend_keys` non-empty): requires a live index
+    ///   `< count` for `pinned_pub_key`, else returns `NoPubKeyProvider`.
+    /// - Homogeneous fleet (`backend_keys` empty, `known_backend_keys`
+    ///   non-empty): requires `pinned_pub_key` in `known_backend_keys`, else
+    ///   returns `NoPubKeyProvider`.
+    pub(super) fn ensure_strict_v4_pin(
+        &self,
+        pinned_pub_key: Option<&str>,
+    ) -> Result<(), crate::CompletionError> {
+        if self.rotation_parts.is_none() {
+            return Ok(());
+        }
+        let Some(pub_key) = pinned_pub_key else {
+            return Ok(());
+        };
+        let count = self.rotation_count();
+        if count == 0 {
+            return Err(crate::CompletionError::HttpError {
+                status_code: 503,
+                message: "Backend encryption key mapping not yet available; retry shortly"
+                    .to_string(),
+                is_external: false,
+            });
+        }
+        let normalized = pub_key.to_lowercase();
+        let backend_keys = self.backend_keys.read().unwrap_or_else(|e| e.into_inner());
+        if !backend_keys.is_empty() {
+            let has_live_match = backend_keys
+                .get(&normalized)
+                .is_some_and(|indices| indices.iter().any(|&idx| idx < count));
+            if !has_live_match {
+                return Err(crate::CompletionError::NoPubKeyProvider(
+                    "No live backend holds the requested E2EE v4 model key".to_string(),
+                ));
+            }
+            return Ok(());
+        }
+        drop(backend_keys);
+
+        let known_keys = self
+            .known_backend_keys
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if known_keys.is_empty() {
+            return Err(crate::CompletionError::HttpError {
+                status_code: 503,
+                message: "Backend encryption key mapping not yet available; retry shortly"
+                    .to_string(),
+                is_external: false,
+            });
+        }
+        if !known_keys.contains(&normalized) {
+            return Err(crate::CompletionError::NoPubKeyProvider(
+                "No live backend holds the requested E2EE v4 model key".to_string(),
+            ));
+        }
+        Ok(())
     }
 
     /// Number of rotation-SNI indices to fan out across, clamped to the
@@ -763,6 +955,9 @@ impl Fleet {
             for failed_at in &self.channel_binding_failed_at {
                 *lock(failed_at) = None;
             }
+            for slot in &self.index_verbatim {
+                slot.store(VERBATIM_UNKNOWN, Ordering::Release);
+            }
             let mut stats = lock(&self.backend_stats);
             for s in stats.iter_mut() {
                 *s = BackendStat::default();
@@ -771,7 +966,19 @@ impl Fleet {
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
                 .clear();
+            self.known_backend_keys
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
         }
+    }
+
+    pub(super) fn set_known_backend_keys(&self, keys: HashSet<String>) {
+        let normalized: HashSet<String> = keys.into_iter().map(|k| k.to_lowercase()).collect();
+        *self
+            .known_backend_keys
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = normalized;
     }
 
     pub(super) fn set_backend_keys(&self, map: HashMap<String, Vec<usize>>) {
@@ -790,6 +997,9 @@ impl Fleet {
             for slot in &self.index_clients {
                 *lock(slot) = None;
             }
+        }
+        for slot in &self.index_verbatim {
+            slot.store(VERBATIM_UNKNOWN, Ordering::Release);
         }
         let mut stats = lock(&self.backend_stats);
         for stat in stats.iter_mut() {
@@ -863,16 +1073,38 @@ impl Fleet {
     /// (`no_state`). A `Legacy` decision, an incomplete host map or
     /// snapshot, an unmapped host, or a host outside the pinned E2EE key
     /// group all run the existing path.
+    #[cfg(test)]
     pub(super) fn acquire_index_placed(
         &self,
         messages: &[crate::ChatMessage],
         pinned_pub_key: Option<&str>,
         request: &PlacementRequest,
     ) -> Option<RouteLease> {
+        self.acquire_index_placed_with_hash(messages, pinned_pub_key, request, None)
+    }
+
+    /// Like [`Self::acquire_index_placed`], but accepts an optional request-hash
+    /// routing key used when `messages` is empty (such as E2EE v4 requests whose
+    /// prompt is inside `encrypted_request`) so non-placement traffic spreads
+    /// across the key group instead of piling onto index 0.
+    pub(super) fn acquire_index_placed_with_hash(
+        &self,
+        messages: &[crate::ChatMessage],
+        pinned_pub_key: Option<&str>,
+        request: &PlacementRequest,
+        empty_messages_hash: Option<&str>,
+    ) -> Option<RouteLease> {
         if let Some(lease) = self.try_place(messages, pinned_pub_key, request) {
             return Some(lease);
         }
-        let mut lease = self.acquire_index(messages, pinned_pub_key);
+        let mut lease = if messages.is_empty() {
+            match empty_messages_hash {
+                Some(hash) => self.acquire_systemone_index(hash, pinned_pub_key),
+                None => self.acquire_index(messages, pinned_pub_key),
+            }
+        } else {
+            self.acquire_index(messages, pinned_pub_key)
+        };
         // A request placement did not place on a Fleet whose hosts
         // have published: its latency is still recorded, as
         // `legacy`, so the two paths compare. A Fleet no host of
@@ -991,6 +1223,18 @@ impl Fleet {
                         if key_group
                             .indices()
                             .is_some_and(|group| !group.contains(&index)) =>
+                    {
+                        demote(&mut record, LegacyReason::KeyGroup);
+                        Err(record)
+                    }
+                    Some(_index)
+                        if pinned_pub_key.is_some()
+                            && !matches!(key_group, KeyGroup::Indices(_))
+                            && !self
+                                .backend_keys
+                                .read()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .is_empty() =>
                     {
                         demote(&mut record, LegacyReason::KeyGroup);
                         Err(record)
@@ -1126,7 +1370,11 @@ impl Fleet {
     /// See `InferenceProvider::apply_discovery`. A cycle that was not
     /// complete and saw no replica-report key keeps the last non-empty key
     /// registry, so a publishing model does not go silent over a discovery
-    /// hiccup; a complete cycle that saw none clears it.
+    /// hiccup; a complete cycle that saw none clears it. Likewise, an
+    /// incomplete cycle without observed divergence neither establishes
+    /// homogeneous coverage (leaving cold or post-count-change fleets
+    /// fail-closed) nor clears previously verified routing state at an
+    /// unchanged backend count.
     pub(super) fn apply_discovery_push(&self, push: crate::DiscoveryPush) -> bool {
         let mut generation = lock(&self.count_generation);
         if push.generation != *generation {
@@ -1134,7 +1382,16 @@ impl Fleet {
         }
         *generation += 1;
         self.store_backend_count(push.count);
-        self.set_backend_keys(push.keys);
+        if !push.keys.is_empty() {
+            self.set_backend_keys(push.keys);
+            self.set_known_backend_keys(HashSet::new());
+        } else if push.count == 0 {
+            self.set_backend_keys(HashMap::new());
+            self.set_known_backend_keys(HashSet::new());
+        } else if push.complete {
+            self.set_backend_keys(HashMap::new());
+            self.set_known_backend_keys(push.known_keys);
+        }
         let mut hosts = push.hosts;
         if hosts.keys.by_host.is_empty() && !push.complete {
             hosts.keys = self.backend_hosts.load().keys.clone();

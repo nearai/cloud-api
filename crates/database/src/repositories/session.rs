@@ -17,6 +17,11 @@ pub struct SessionRepository {
 // Covers the UI's 30-second upstream timeout plus network jitter.
 const REFRESH_REUSE_WINDOW_SECONDS: i64 = 60;
 
+// Admin-client rows (`client = 'admin'`) are managed outside cloud-api. Every query on existing
+// rows skips them, so to cloud-api such a row does not exist: refreshing it and access tokens
+// bound to it answer 401. The filter reads `client` through `to_jsonb`, so the queries also run
+// on a schema without that column, where no row is an admin-client row.
+
 impl SessionRepository {
     pub fn new(pool: DbPool) -> Self {
         Self { pool }
@@ -154,6 +159,7 @@ impl SessionRepository {
             WHERE expires_at > $2
               AND (token_hash = $1 OR
                    (previous_token_hash = $1 AND rotated_at > $3))
+              AND (to_jsonb(refresh_tokens) ->> 'client') IS DISTINCT FROM 'admin'
             "#,
                     &[
                         &token_hash,
@@ -191,7 +197,10 @@ impl SessionRepository {
                 .map_err(RepositoryError::PoolError)?;
 
             client
-                .query_opt("SELECT * FROM refresh_tokens WHERE id = $1", &[&id])
+                .query_opt(
+                    "SELECT * FROM refresh_tokens WHERE id = $1 AND (to_jsonb(refresh_tokens) ->> 'client') IS DISTINCT FROM 'admin'",
+                    &[&id],
+                )
                 .await
                 .map_err(map_db_error)
         })?;
@@ -214,8 +223,9 @@ impl SessionRepository {
             client
                 .query(
                     r#"
-            SELECT * FROM refresh_tokens 
+            SELECT * FROM refresh_tokens
             WHERE user_id = $1 AND expires_at > $2
+              AND (to_jsonb(refresh_tokens) ->> 'client') IS DISTINCT FROM 'admin'
             ORDER BY created_at DESC
             "#,
                     &[&user_id, &Timestamp::now()],
@@ -248,7 +258,7 @@ impl SessionRepository {
 
             client
                 .execute(
-                    "UPDATE refresh_tokens SET expires_at = $1 WHERE id = $2",
+                    "UPDATE refresh_tokens SET expires_at = $1 WHERE id = $2 AND (to_jsonb(refresh_tokens) ->> 'client') IS DISTINCT FROM 'admin'",
                     &[&new_expiry, &session_id],
                 )
                 .await
@@ -296,7 +306,7 @@ impl SessionRepository {
             let tx = client.transaction().await.map_err(map_db_error)?;
             let row = tx
                 .query_opt(
-                    "SELECT * FROM refresh_tokens WHERE id = $1 AND expires_at > $2 FOR UPDATE",
+                    "SELECT * FROM refresh_tokens WHERE id = $1 AND expires_at > $2 AND (to_jsonb(refresh_tokens) ->> 'client') IS DISTINCT FROM 'admin' FOR UPDATE",
                     &[&session_id, &Timestamp::now()],
                 )
                 .await
@@ -364,7 +374,10 @@ impl SessionRepository {
                 .map_err(RepositoryError::PoolError)?;
 
             client
-                .execute("DELETE FROM refresh_tokens WHERE id = $1", &[&session_id])
+                .execute(
+                    "DELETE FROM refresh_tokens WHERE id = $1 AND (to_jsonb(refresh_tokens) ->> 'client') IS DISTINCT FROM 'admin'",
+                    &[&session_id],
+                )
                 .await
                 .map_err(map_db_error)
         })?;

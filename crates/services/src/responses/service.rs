@@ -1096,6 +1096,7 @@ impl ResponseServiceImpl {
             inference_id: minted_inference_id,
             skip_provider_chat_signature: false,
             original_request: None,
+            raw_body: None,
             n: None,
             service_tier: Some(inference_providers::ChatServiceTier::Default),
             extra,

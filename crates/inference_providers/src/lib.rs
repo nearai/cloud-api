@@ -93,20 +93,23 @@ pub use mock::MockProvider;
 pub use models::strip_cache_control;
 pub use models::strip_reasoning_content;
 pub use models::{
-    is_client_audio_input_status, AudioOutput, AudioTranscriptionError, AudioTranscriptionParams,
-    AudioTranscriptionResponse, ChatCompletionParams, ChatCompletionResponse,
-    ChatCompletionResponseChoice, ChatCompletionResponseWithBytes, ChatDelta, ChatMessage,
-    ChatResponseMessage, ChatServiceTier, ChatSignature, CompletionError, CompletionParams,
-    EmbeddingError, FinishReason, FunctionChoice, FunctionDefinition, ImageData, ImageEditError,
-    ImageEditParams, ImageEditResponse, ImageEditResponseWithBytes, ImageGenerationError,
-    ImageGenerationParams, ImageGenerationResponse, ImageGenerationResponseWithBytes, MessageRole,
-    ModelInfo, PlacementContext, PrivacyClassifyError, RerankError, RerankParams, RerankResponse,
+    is_client_audio_input_status, parse_v4_chat_completion_response,
+    parse_v4_image_generation_response, parse_v4_rerank_response, parse_v4_score_response,
+    AudioOutput, AudioTranscriptionError, AudioTranscriptionParams, AudioTranscriptionResponse,
+    ChatCompletionParams, ChatCompletionResponse, ChatCompletionResponseChoice,
+    ChatCompletionResponseWithBytes, ChatDelta, ChatMessage, ChatResponseMessage, ChatServiceTier,
+    ChatSignature, CompletionError, CompletionParams, EmbeddingError, FinishReason, FunctionChoice,
+    FunctionDefinition, ImageData, ImageEditError, ImageEditParams, ImageEditResponse,
+    ImageEditResponseWithBytes, ImageGenerationError, ImageGenerationParams,
+    ImageGenerationResponse, ImageGenerationResponseWithBytes, MessageRole, ModelInfo,
+    PlacementContext, PrivacyClassifyError, RerankError, RerankParams, RerankResponse,
     RerankResult, RerankScore, RerankUsage, ScoreError, ScoreParams, ScoreResponse, ScoreResult,
     ScoreUsage, StreamChunk, StreamOptions, TokenUsage, ToolChoice, ToolDefinition,
-    TranscriptionSegment, TranscriptionWord, UpstreamCacheSalt, CACHE_SALT_FIELD,
+    TranscriptionSegment, TranscriptionWord, UpstreamCacheSalt, V4SseFrameKind, CACHE_SALT_FIELD,
 };
 pub use sse_parser::{
-    new_external_sse_parser, new_sse_parser, BufferedSSEParser, SSEEvent, SSEEventParser, SSEParser,
+    new_external_sse_parser, new_sse_parser, new_v4_sse_parser, BufferedSSEParser, SSEEvent,
+    SSEEventParser, SSEParser,
 };
 pub use systemone::{SystemOneRequest, SystemOneResponse, SystemOneResponseWithBytes};
 // Chunk builder for external provider parsers
@@ -293,6 +296,51 @@ impl ProviderTier {
     }
 }
 
+/// Whether an attested NEAR backend advertised verbatim request support
+/// (`X-NearAI-Verbatim-Request: 1`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VerbatimRequestSupport {
+    /// Capability has not been observed yet (for example, fallback client
+    /// after inline verification failure or during channel-binding backoff).
+    #[default]
+    Unknown,
+    /// Confirmed legacy backend (probe succeeded without the capability header).
+    Legacy,
+    /// Confirmed upgraded backend (`X-NearAI-Verbatim-Request: 1` observed).
+    Supported,
+}
+
+impl VerbatimRequestSupport {
+    pub fn from_header(supported: bool) -> Self {
+        if supported {
+            Self::Supported
+        } else {
+            Self::Legacy
+        }
+    }
+
+    pub fn is_supported(self) -> bool {
+        matches!(self, Self::Supported)
+    }
+}
+
+/// Verified backend HTTP client and protocol capabilities observed on the
+/// verification probe (`GET /v1/models` or `GET /v1/attestation/report`).
+#[derive(Clone, Debug)]
+pub struct VerifiedBackendClient {
+    pub client: Client,
+    /// Observed `X-NearAI-Verbatim-Request` capability for this backend.
+    /// `Unknown` is kept distinct from `Legacy` so fallback/backoff clients
+    /// can probe before falling back to serialized JSON + `X-Request-Hash`.
+    pub verbatim_request: VerbatimRequestSupport,
+}
+
+impl VerifiedBackendClient {
+    pub fn supports_verbatim_request(&self) -> bool {
+        self.verbatim_request.is_supported()
+    }
+}
+
 /// Creates a verified `reqwest::Client` with an H2 connection to a specific backend.
 ///
 /// Used by `nearai::Provider` for inline backend verification: when a bucket needs a new
@@ -304,6 +352,21 @@ pub trait BackendVerifier: Send + Sync {
     /// Connect to `base_url`, verify the backend's attestation, and return a client
     /// whose H2 connection is pinned to that verified backend.
     async fn create_verified_client(&self, base_url: &str) -> Result<Client, BackendVerifyError>;
+
+    /// Connect to `base_url`, verify the backend's attestation, and return the
+    /// verified client together with response-header capabilities observed on
+    /// the probe. Defaults to [`Self::create_verified_client`] with
+    /// [`VerbatimRequestSupport::Unknown`].
+    async fn create_verified_client_with_capabilities(
+        &self,
+        base_url: &str,
+    ) -> Result<VerifiedBackendClient, BackendVerifyError> {
+        let client = self.create_verified_client(base_url).await?;
+        Ok(VerifiedBackendClient {
+            client,
+            verbatim_request: VerbatimRequestSupport::Unknown,
+        })
+    }
 }
 
 /// Why [`BackendVerifier::create_verified_client`] failed.
@@ -357,6 +420,120 @@ pub fn extract_error_message(body: &str) -> String {
         }
     }
     body.to_string()
+}
+
+/// Extract a structured string `error.code` (or top-level `code`) from an
+/// upstream JSON error response body (for example `"e2ee_replay"`).
+pub fn extract_error_code(body: &str) -> Option<String> {
+    let json = serde_json::from_str::<serde_json::Value>(body).ok()?;
+    json.get("error")
+        .and_then(|e| e.get("code"))
+        .and_then(|c| c.as_str())
+        .or_else(|| json.get("code").and_then(|c| c.as_str()))
+        .map(str::to_string)
+}
+
+/// True iff `s` is a non-empty, even-length ASCII hex string.
+pub fn is_valid_non_empty_hex(s: &str) -> bool {
+    !s.is_empty() && s.len().is_multiple_of(2) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn validate_v4_outer_metadata_field(key: &str, value: &serde_json::Value) -> Result<(), String> {
+    match key {
+        "id" | "object" | "model" => {
+            if value.is_string() {
+                Ok(())
+            } else {
+                Err(format!("E2EE v4 outer field '{key}' must be a JSON string"))
+            }
+        }
+        "service_tier" => {
+            if value.is_string() || value.is_null() {
+                Ok(())
+            } else {
+                Err("E2EE v4 outer field 'service_tier' must be a string or null".to_string())
+            }
+        }
+        "created" => {
+            if value.is_i64() || value.is_u64() {
+                Ok(())
+            } else {
+                Err("E2EE v4 outer field 'created' must be an integer".to_string())
+            }
+        }
+        "usage" => {
+            if value.is_object() || value.is_null() {
+                Ok(())
+            } else {
+                Err("E2EE v4 outer field 'usage' must be an object or null".to_string())
+            }
+        }
+        other => Err(format!(
+            "Unexpected outer field '{other}' in E2EE v4 response envelope"
+        )),
+    }
+}
+
+/// Validate an E2EE v4 non-streaming JSON response envelope against the outer
+/// field allowlist and require a non-empty hex `encrypted_response`.
+pub fn validate_v4_json_envelope(
+    raw_bytes: &[u8],
+) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    let val: serde_json::Value =
+        serde_json::from_slice(raw_bytes).map_err(|_| "Response is not valid JSON".to_string())?;
+    let obj = val
+        .as_object()
+        .ok_or_else(|| "E2EE v4 response must be a JSON object".to_string())?;
+    let mut saw_ciphertext = false;
+    for (key, value) in obj {
+        if key == "encrypted_response" {
+            if value.as_str().is_none_or(|s| !is_valid_non_empty_hex(s)) {
+                return Err(
+                    "E2EE v4 'encrypted_response' must be a non-empty hex string".to_string(),
+                );
+            }
+            saw_ciphertext = true;
+        } else {
+            validate_v4_outer_metadata_field(key, value)?;
+        }
+    }
+    if !saw_ciphertext {
+        return Err("Upstream did not return an E2EE v4 encrypted_response envelope".to_string());
+    }
+    Ok(obj.clone())
+}
+
+/// Validate an E2EE v4 SSE JSON event against the outer field allowlist,
+/// requiring exactly one non-empty hex ciphertext marker (`encrypted_event`,
+/// `encrypted_end`, or `encrypted_abort`).
+pub fn validate_v4_sse_event_object(
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> Result<V4SseFrameKind, String> {
+    let mut kind: Option<V4SseFrameKind> = None;
+    for (key, value) in obj {
+        let marker = match key.as_str() {
+            "encrypted_event" => Some(V4SseFrameKind::Event),
+            "encrypted_end" => Some(V4SseFrameKind::End),
+            "encrypted_abort" => Some(V4SseFrameKind::Abort),
+            _ => None,
+        };
+        if let Some(frame_kind) = marker {
+            if kind.is_some() {
+                return Err(
+                    "E2EE v4 SSE frame must contain at most one ciphertext marker".to_string(),
+                );
+            }
+            if value.as_str().is_none_or(|s| !is_valid_non_empty_hex(s)) {
+                return Err(format!(
+                    "E2EE v4 SSE '{key}' must be a non-empty hex string"
+                ));
+            }
+            kind = Some(frame_kind);
+        } else {
+            validate_v4_outer_metadata_field(key, value)?;
+        }
+    }
+    kind.ok_or_else(|| "E2EE v4 SSE frame missing required ciphertext marker".to_string())
 }
 
 /// Type alias for streaming completion results
@@ -418,6 +595,11 @@ pub struct DiscoveryPush {
     pub generation: u64,
     pub count: usize,
     pub keys: std::collections::HashMap<String, Vec<usize>>,
+    /// Lowercased signing public keys verified across every live backend on a
+    /// complete homogeneous discovery cycle. Empty on incomplete or divergent
+    /// cycles so strict E2EE v4 pinning never assumes homogeneity from partial
+    /// coverage.
+    pub known_keys: std::collections::HashSet<String>,
     pub hosts: BackendHosts,
     /// The cycle covered every healthy backend. A cycle that did not, and
     /// saw no replica-report key, keeps the provider's last key registry.
@@ -653,6 +835,13 @@ pub trait InferenceProvider {
     /// override this default no-op.
     fn set_backend_keys(&self, _map: std::collections::HashMap<String, Vec<usize>>) {}
 
+    /// Update the set of signing public keys confirmed across every live
+    /// backend of a complete homogeneous discovery cycle. Used by strict E2EE
+    /// v4 pinning to distinguish a verified homogeneous fleet from cold or
+    /// incomplete discovery and to reject unknown keys. Call this after
+    /// `set_backend_count`.
+    fn set_known_backend_keys(&self, _keys: std::collections::HashSet<String>) {}
+
     /// Update the provider's verified host map from discovery: which backend
     /// index each attested host holds this cycle, and the attested keys for
     /// those hosts. Default is a no-op — only providers that participate in
@@ -688,6 +877,7 @@ pub trait InferenceProvider {
     fn apply_discovery(&self, push: DiscoveryPush) -> bool {
         self.set_backend_count(push.count);
         self.set_backend_keys(push.keys);
+        self.set_known_backend_keys(push.known_keys);
         self.set_backend_hosts(push.hosts);
         true
     }

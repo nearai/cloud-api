@@ -1,6 +1,7 @@
 pub mod affinity;
 pub mod cache_salt;
 pub mod ports;
+mod tool_results;
 
 use crate::attestation::ports::AttestationServiceTrait;
 use crate::attestation::STREAM_SIGNATURE_STORE_TIMEOUT;
@@ -166,6 +167,13 @@ where
     /// the API route may append one and the provider signature does not cover
     /// the complete public stream.
     saw_upstream_done_marker: bool,
+    /// Whether this stream is a negotiated E2EE v4 stream (requires a validated
+    /// `encrypted_end` frame before fetching a provider receipt).
+    is_e2ee_v4: bool,
+    /// Whether a validated E2EE v4 `encrypted_end` frame was observed.
+    v4_saw_end: bool,
+    /// Whether a validated E2EE v4 `encrypted_abort` frame was observed.
+    v4_saw_abort: bool,
     /// Response ID when called from Responses API (for usage tracking FK)
     response_id: Option<ResponseId>,
     /// Id minted for this usage record when it goes to the queue sink; `None` keeps the
@@ -245,11 +253,14 @@ where
         }
 
         // A provider signature only verifies the exact upstream stream. Do
-        // not publish one if the stream reported an error or if the route
-        // will synthesize its terminator. The route may create a Gateway
-        // signature for a clean synthesized terminator; either way this
-        // releases the routing pin.
-        if self.last_error.is_some() || !self.saw_upstream_done_marker {
+        // not publish one if the stream reported an error, emitted an E2EE v4
+        // `encrypted_abort`, omitted the v4 `encrypted_end` terminal frame on a
+        // negotiated v4 stream, or did not carry an upstream `[DONE]` marker.
+        if self.last_error.is_some()
+            || self.v4_saw_abort
+            || !self.saw_upstream_done_marker
+            || (self.is_e2ee_v4 && !self.v4_saw_end)
+        {
             return Box::pin(async move {
                 attestation_service
                     .release_chat_signature_pin(&chat_id)
@@ -447,6 +458,8 @@ where
         let e2e_ttft =
             first_token_time.map(|first_token| first_token.duration_since(self.service_start_time));
         let stream_completed = self.stream_completed;
+        let v4_saw_end = self.v4_saw_end;
+        let v4_saw_abort = self.v4_saw_abort;
         let provider_attribution = self.provider_attribution;
         let cache_write = self
             .cache_write_cost_per_token
@@ -508,7 +521,11 @@ where
 
             handle_clone.block_on(
                 async move {
-                    let stop_reason = Some(if estimated_usage && stream_completed {
+                    let stop_reason = Some(if v4_saw_abort {
+                        crate::usage::StopReason::ProviderError
+                    } else if v4_saw_end && stream_completed && last_error.is_none() {
+                        crate::usage::StopReason::Stop
+                    } else if estimated_usage && stream_completed {
                         crate::usage::StopReason::Incomplete
                     } else {
                         crate::usage::StopReason::for_stream_outcome(
@@ -692,6 +709,15 @@ where
                         }
 
                         if let Some(StreamChunk::Chat(ref chat_chunk)) = event.chunk {
+                            match chat_chunk.v4_frame_kind {
+                                Some(inference_providers::V4SseFrameKind::End) => {
+                                    self.v4_saw_end = true;
+                                }
+                                Some(inference_providers::V4SseFrameKind::Abort) => {
+                                    self.v4_saw_abort = true;
+                                }
+                                Some(inference_providers::V4SseFrameKind::Event) | None => {}
+                            }
                             // Track chat_id for attestation (updated on each chunk).
                             if !chat_chunk.id.is_empty() {
                                 self.last_chat_id = Some(chat_chunk.id.clone());
@@ -1167,6 +1193,7 @@ impl CompletionServiceImpl {
             modalities: None,
             original_request: None,
             upstream_cache_salt: None,
+            raw_body: None,
             extra,
         };
         self.long_context_routing(request.organization_id, &params)
@@ -1354,18 +1381,52 @@ impl CompletionServiceImpl {
         changed
     }
 
+    /// Returns true if `tool_results::match_call_order` will reorder any
+    /// parallel tool-result batch in `messages`.
+    pub fn will_reorder_tool_results(messages: &[ports::CompletionMessage]) -> bool {
+        tool_results::will_reorder_completion_messages(messages)
+    }
+
+    /// Returns true if `apply_deepseek_v4_flash_thinking_compat` will rewrite
+    /// `chat_template_kwargs` on this request body.
+    pub fn will_disable_deepseek_v4_flash_thinking(
+        model_name: &str,
+        extra: &std::collections::HashMap<String, serde_json::Value>,
+    ) -> bool {
+        if model_name != DEEPSEEK_V4_FLASH_MODEL {
+            return false;
+        }
+        let has_json_object = Self::is_json_object_response_format(extra);
+        let has_forced_tool_choice = extra
+            .get("tool_choice")
+            .cloned()
+            .and_then(|raw| serde_json::from_value::<inference_providers::ToolChoice>(raw).ok())
+            .is_some_and(|tc| matches!(tc, inference_providers::ToolChoice::Function { .. }));
+        if !has_json_object && !has_forced_tool_choice {
+            return false;
+        }
+        extra
+            .get("chat_template_kwargs")
+            .and_then(|value| value.as_object())
+            .is_some_and(|kwargs| {
+                ["thinking", "enable_thinking"]
+                    .iter()
+                    .any(|key| kwargs.get(*key).and_then(|value| value.as_bool()) == Some(true))
+            })
+    }
+
     fn apply_deepseek_v4_flash_thinking_compat(
         model_name: &str,
         params: &mut inference_providers::ChatCompletionParams,
-    ) {
+    ) -> bool {
         if model_name != DEEPSEEK_V4_FLASH_MODEL {
-            return;
+            return false;
         }
 
         let has_json_object = Self::is_json_object_response_format(&params.extra);
         let has_forced_tool_choice = Self::has_forced_function_tool_choice(&params.tool_choice);
         if !has_json_object && !has_forced_tool_choice {
-            return;
+            return false;
         }
 
         if Self::disable_chat_template_thinking(&mut params.extra) {
@@ -1380,7 +1441,9 @@ impl CompletionServiceImpl {
                 reason,
                 "Disabled DeepSeek-V4-Flash SGLang thinking for OpenAI-compatible response contract"
             );
+            return true;
         }
+        false
     }
 
     /// Get the concurrent request limit for an organization (cached)
@@ -1431,14 +1494,23 @@ impl CompletionServiceImpl {
         model_name: &str,
     ) -> Result<(), ports::CompletionError> {
         if !attestation_supported {
-            if let Some(pub_key) = extra.get(crate::common::encryption_headers::MODEL_PUB_KEY) {
-                if pub_key.as_str().is_some() {
-                    return Err(ports::CompletionError::InvalidModel(format!(
-                        "Model '{}' does not support encryption. \
-                         External providers run outside of our Trusted Execution Environment.",
-                        model_name
-                    )));
-                }
+            let has_e2ee = [
+                crate::common::encryption_headers::MODEL_PUB_KEY,
+                crate::common::encryption_headers::CLIENT_PUB_KEY,
+                crate::common::encryption_headers::SIGNING_ALGO,
+            ]
+            .iter()
+            .any(|key| extra.get(*key).and_then(|v| v.as_str()).is_some())
+                || extra
+                    .get(crate::common::encryption_headers::ENCRYPTION_VERSION)
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|v| v.trim() == "4");
+            if has_e2ee {
+                return Err(ports::CompletionError::InvalidModel(format!(
+                    "Model '{}' does not support encryption. \
+                     External providers run outside of our Trusted Execution Environment.",
+                    model_name
+                )));
             }
         }
         Ok(())
@@ -1796,6 +1868,15 @@ impl CompletionServiceImpl {
                     message: "The encryption key is no longer valid. Please refresh your attestation report and retry.".to_string(),
                 }
             }
+            inference_providers::CompletionError::E2eeReplay(msg) => {
+                tracing::warn!(
+                    %organization_id,
+                    model,
+                    "E2EE v4 replay nonce rejected during {}",
+                    operation
+                );
+                ports::CompletionError::E2eeReplay(msg.clone())
+            }
             inference_providers::CompletionError::CompletionError(msg) => {
                 if msg.contains("not found in any configured provider") {
                     ports::CompletionError::InvalidModel(msg.clone())
@@ -1869,6 +1950,7 @@ impl CompletionServiceImpl {
         let error_type = match error {
             ports::CompletionError::InvalidModel(_) => ERROR_TYPE_INVALID_MODEL,
             ports::CompletionError::InvalidParams(_)
+            | ports::CompletionError::E2eeReplay(_)
             | ports::CompletionError::ContextLengthExceeded { .. } => ERROR_TYPE_INVALID_PARAMS,
             ports::CompletionError::RateLimitExceeded(_) => ERROR_TYPE_RATE_LIMIT,
             ports::CompletionError::Admission { .. } => "admission",
@@ -2038,6 +2120,7 @@ impl CompletionServiceImpl {
         cache_write_cost_per_token: Option<i64>,
         requested_service_tier: Option<TextServiceTier>,
         latency_reporter: Option<super::inference_provider_pool::ProviderLatencyReporter>,
+        is_e2ee_v4: bool,
     ) -> StreamingResult {
         // Create low-cardinality metric tags (no org/workspace/key - those go to database)
         let metric_tags = Self::create_metric_tags(&model_name);
@@ -2083,6 +2166,9 @@ impl CompletionServiceImpl {
             last_chat_id: None,
             stream_completed: false,
             saw_upstream_done_marker: false,
+            is_e2ee_v4,
+            v4_saw_end: false,
+            v4_saw_abort: false,
             response_id,
             minted_inference_id,
             model_name,
@@ -2197,6 +2283,7 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
             modalities: None,
             original_request: request.original_request.clone(),
             upstream_cache_salt: None,
+            raw_body: request.raw_body.clone(),
             extra,
         };
         chat_params.strip_client_priority();
@@ -2225,8 +2312,19 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
             .map_err(|message| ports::CompletionError::InvalidParams(message.into()))?;
         let canonical_name = &model.model_name;
         let cache_write_cost_per_token = Self::anthropic_cache_write_rate(&model)?;
+        let initial_service_tier = chat_params.service_tier;
         let requested_service_tier =
             Self::normalize_profiled_service_tier(&model, &mut chat_params)?;
+        if chat_params.service_tier != initial_service_tier {
+            chat_params.raw_body = None;
+        }
+        if matches!(
+            chat_params.tool_choice,
+            Some(inference_providers::ToolChoice::String(ref s)) if s == "none"
+        ) && request.extra.contains_key("tools")
+        {
+            chat_params.raw_body = None;
+        }
 
         // Update params with canonical name if it's different
         if canonical_name != &request.model {
@@ -2236,8 +2334,14 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
                 "Resolved alias to canonical model name"
             );
             chat_params.model = canonical_name.clone();
+            chat_params.raw_body = None;
         }
-        Self::apply_deepseek_v4_flash_thinking_compat(canonical_name, &mut chat_params);
+        if Self::apply_deepseek_v4_flash_thinking_compat(canonical_name, &mut chat_params) {
+            chat_params.raw_body = None;
+        }
+        if tool_results::match_call_order(&mut chat_params.messages) {
+            chat_params.raw_body = None;
+        }
         let long_context_allowed = self
             .long_context_routing(organization_id, &chat_params)
             .await?;
@@ -2283,6 +2387,11 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
         // Compute routing hints from the request messages for adaptive load balancing.
         let estimated_input_tokens = estimate_input_tokens(&chat_params);
         let client_encryption = Self::extra_has_client_encryption(&chat_params.extra);
+        let is_e2ee_v4 = chat_params
+            .extra
+            .get(crate::common::encryption_headers::ENCRYPTION_VERSION)
+            .and_then(|v| v.as_str())
+            .is_some_and(|v| v.trim() == "4");
         let routing_hints = super::inference_provider_pool::ChatRoutingHints {
             prefix_hash: Some(compute_prefix_hash(&chat_params.messages)),
             estimated_tokens: Some(estimate_text_input_tokens(&chat_params)),
@@ -2363,6 +2472,7 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
                 cache_write_cost_per_token,
                 requested_service_tier,
                 Some(latency_reporter),
+                is_e2ee_v4,
             )
             .await;
 
@@ -2428,6 +2538,7 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
             modalities: None,
             original_request: request.original_request.clone(),
             upstream_cache_salt: None,
+            raw_body: request.raw_body.clone(),
             extra,
         };
         chat_params.strip_client_priority();
@@ -2456,8 +2567,19 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
             .map_err(|message| ports::CompletionError::InvalidParams(message.into()))?;
         let canonical_name = &model.model_name;
         let cache_write_cost_per_token = Self::anthropic_cache_write_rate(&model)?;
+        let initial_service_tier = chat_params.service_tier;
         let requested_service_tier =
             Self::normalize_profiled_service_tier(&model, &mut chat_params)?;
+        if chat_params.service_tier != initial_service_tier {
+            chat_params.raw_body = None;
+        }
+        if matches!(
+            chat_params.tool_choice,
+            Some(inference_providers::ToolChoice::String(ref s)) if s == "none"
+        ) && request.extra.contains_key("tools")
+        {
+            chat_params.raw_body = None;
+        }
 
         let api_key_id = match uuid::Uuid::parse_str(&request.api_key_id) {
             Ok(id) => id,
@@ -2476,8 +2598,14 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
                 "Resolved alias to canonical model name"
             );
             chat_params.model = canonical_name.clone();
+            chat_params.raw_body = None;
         }
-        Self::apply_deepseek_v4_flash_thinking_compat(canonical_name, &mut chat_params);
+        if Self::apply_deepseek_v4_flash_thinking_compat(canonical_name, &mut chat_params) {
+            chat_params.raw_body = None;
+        }
+        if tool_results::match_call_order(&mut chat_params.messages) {
+            chat_params.raw_body = None;
+        }
 
         let organization_id = request.organization_id;
         let long_context_allowed = self
@@ -2646,29 +2774,48 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
         let input_tokens = response_with_bytes.response.usage.prompt_tokens;
         let output_tokens = response_with_bytes.response.usage.completion_tokens;
         let cache_read_tokens = response_with_bytes.response.usage.cached_tokens();
-        // Hash the full chat ID to UUID for storage
+        // Hash the full chat ID to UUID for storage, falling back to a fresh
+        // UUID if a provider returned an empty ID so billing records cannot collide.
         let provider_request_id = response_with_bytes.response.id.clone();
         // Minted at request start for the queue sink (never for a stored response); the
         // database write keeps the id derived from the provider's.
         let minted_inference_id = request
             .inference_id
             .filter(|_| request.response_id.is_none());
-        let inference_id =
-            minted_inference_id.unwrap_or_else(|| hash_inference_id_to_uuid(&provider_request_id));
+        let inference_id = minted_inference_id.unwrap_or_else(|| {
+            if provider_request_id.trim().is_empty() {
+                Uuid::new_v4()
+            } else {
+                hash_inference_id_to_uuid(&provider_request_id)
+            }
+        });
         let budget_id = budget
             .id()
             .await
             .map_err(crate::usage::budget::service_error)?;
         let response_id = request.response_id;
 
-        // Extract finish_reason from provider response
+        // For validated E2EE v4 responses, choices are encrypted inside
+        // `encrypted_response`, so a completed envelope maps to `Stop`.
+        let is_v4_encrypted = response_with_bytes
+            .response
+            .extra
+            .get("encrypted_response")
+            .and_then(|v| v.as_str())
+            .is_some_and(inference_providers::is_valid_non_empty_hex);
         let stop_reason = response_with_bytes
             .response
             .choices
             .first()
             .and_then(|c| c.finish_reason.as_ref())
             .map(|reason| crate::usage::StopReason::from_finish_reason(reason))
-            .unwrap_or(crate::usage::StopReason::Incomplete);
+            .unwrap_or_else(|| {
+                if is_v4_encrypted {
+                    crate::usage::StopReason::Stop
+                } else {
+                    crate::usage::StopReason::Incomplete
+                }
+            });
 
         crate::usage_sink::record(
             usage_service.as_ref(),
@@ -2826,6 +2973,9 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
                     message: msg,
                 }
             }
+            inference_providers::RerankError::E2eeReplay(msg) => {
+                ports::CompletionError::E2eeReplay(msg)
+            }
             inference_providers::RerankError::HttpError {
                 status_code,
                 message,
@@ -2873,6 +3023,9 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
                         status_code: 502,
                         message: msg,
                     }
+                }
+                inference_providers::EmbeddingError::E2eeReplay(msg) => {
+                    ports::CompletionError::E2eeReplay(msg)
                 }
                 inference_providers::EmbeddingError::HttpError {
                     status_code,
@@ -2987,6 +3140,9 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
                     status_code: 502,
                     message: msg,
                 }
+            }
+            inference_providers::ScoreError::E2eeReplay(msg) => {
+                ports::CompletionError::E2eeReplay(msg)
             }
             inference_providers::ScoreError::HttpError {
                 status_code,
@@ -3137,6 +3293,9 @@ mod tests {
             last_chat_id: None,
             stream_completed: false,
             saw_upstream_done_marker: false,
+            is_e2ee_v4: false,
+            v4_saw_end: false,
+            v4_saw_abort: false,
             response_id: None,
             minted_inference_id: None,
             model_name: "test-model".to_string(),
@@ -3193,6 +3352,7 @@ mod tests {
                 prompt_token_ids: None,
                 system_fingerprint: None,
                 modality: None,
+                v4_frame_kind: None,
                 extra: Default::default(),
             })),
         }
@@ -4252,6 +4412,7 @@ mod tests {
                 prompt_token_ids: None,
                 system_fingerprint: None,
                 modality: None,
+                v4_frame_kind: None,
                 extra: Default::default(),
             })),
         };
@@ -4286,6 +4447,7 @@ mod tests {
                 prompt_token_ids: None,
                 system_fingerprint: None,
                 modality: None,
+                v4_frame_kind: None,
                 extra: Default::default(),
             })),
         };
@@ -4326,6 +4488,9 @@ mod tests {
             last_chat_id: None,
             stream_completed: false,
             saw_upstream_done_marker: false,
+            is_e2ee_v4: false,
+            v4_saw_end: false,
+            v4_saw_abort: false,
             response_id: None,
             minted_inference_id: None,
             model_name: "test-model".to_string(),
@@ -4474,6 +4639,7 @@ mod tests {
                 prompt_token_ids: None,
                 system_fingerprint: None,
                 modality: None,
+                v4_frame_kind: None,
                 extra: Default::default(),
             })),
         };
@@ -4509,6 +4675,9 @@ mod tests {
             last_chat_id: None,
             stream_completed: false,
             saw_upstream_done_marker: false,
+            is_e2ee_v4: false,
+            v4_saw_end: false,
+            v4_saw_abort: false,
             response_id: None,
             minted_inference_id: None,
             model_name: "test-model".to_string(),
@@ -4580,6 +4749,7 @@ mod tests {
                 prompt_token_ids: None,
                 system_fingerprint: None,
                 modality: None,
+                v4_frame_kind: None,
                 extra: Default::default(),
             })),
         };
@@ -4598,6 +4768,7 @@ mod tests {
                 prompt_token_ids: None,
                 system_fingerprint: None,
                 modality: None,
+                v4_frame_kind: None,
                 extra: Default::default(),
             })),
         };
@@ -4628,6 +4799,7 @@ mod tests {
                 service_tier: None,
                 prompt_token_ids: None,
                 modality: None,
+                v4_frame_kind: None,
                 system_fingerprint: None,
                 extra: Default::default(),
             })),
@@ -4673,6 +4845,9 @@ mod tests {
             last_chat_id: None,
             stream_completed: false,
             saw_upstream_done_marker: false,
+            is_e2ee_v4: false,
+            v4_saw_end: false,
+            v4_saw_abort: false,
             response_id: None,
             minted_inference_id: None,
             model_name: "test-model".to_string(),
@@ -4771,6 +4946,7 @@ mod tests {
                 service_tier: None,
                 prompt_token_ids: None,
                 modality: None,
+                v4_frame_kind: None,
                 system_fingerprint: None,
                 extra: Default::default(),
             })),
@@ -4811,6 +4987,9 @@ mod tests {
             last_chat_id: None,
             stream_completed: false,
             saw_upstream_done_marker: false,
+            is_e2ee_v4: false,
+            v4_saw_end: false,
+            v4_saw_abort: false,
             response_id: None,
             minted_inference_id: None,
             model_name: "test-model".to_string(),
@@ -5030,6 +5209,9 @@ mod tests {
                 last_chat_id: None,
                 stream_completed: false,
                 saw_upstream_done_marker: false,
+                is_e2ee_v4: false,
+                v4_saw_end: false,
+                v4_saw_abort: false,
                 response_id: None,
                 minted_inference_id: None,
                 model_name: "test-model".to_string(),
@@ -5577,6 +5759,7 @@ mod tests {
             modalities: None,
             original_request: None,
             upstream_cache_salt: None,
+            raw_body: None,
             extra: std::collections::HashMap::new(),
         }
     }
@@ -5628,6 +5811,108 @@ mod tests {
             is_listed: true,
             created_at: jiff::Timestamp::now(),
         }
+    }
+
+    #[test]
+    fn only_complete_unambiguous_tool_results_follow_call_order() {
+        use serde_json::json;
+        let assistant = |ids: &[&str]| {
+            json!({"role":"assistant","tool_calls":ids.iter().map(|id|
+            json!({"id":id,"type":"function","function":{"name":"read","arguments":"{}"}})
+        ).collect::<Vec<_>>()})
+        };
+        let result = |id| json!({"role":"tool","tool_call_id":id,"content":id});
+        let user = json!({"role":"user","content":"continue"});
+        let history = json!([
+            assistant(&["a", "b"]),
+            result("b"),
+            result("a"),
+            assistant(&["a", "b"]),
+            result("b"),
+            result("b"),
+            assistant(&["a", "b"]),
+            result("b"),
+            result("unknown"),
+            assistant(&["a", "a"]),
+            result("a"),
+            result("b"),
+            assistant(&["", "b"]),
+            result("b"),
+            result(""),
+            assistant(&["a", "b"]),
+            result("b"),
+            user,
+            result("a"),
+            assistant(&["b", "a"]),
+            result("a"),
+            result("b")
+        ]);
+        let mut messages: Vec<ChatMessage> = serde_json::from_value(history.clone()).unwrap();
+        let completion_messages: Vec<ports::CompletionMessage> = messages
+            .iter()
+            .map(|msg| ports::CompletionMessage {
+                role: match msg.role {
+                    inference_providers::MessageRole::System => "system",
+                    inference_providers::MessageRole::User => "user",
+                    inference_providers::MessageRole::Assistant => "assistant",
+                    inference_providers::MessageRole::Tool => "tool",
+                }
+                .to_string(),
+                content: msg.content.clone().unwrap_or(serde_json::Value::Null),
+                tool_call_id: msg.tool_call_id.clone(),
+                tool_calls: msg.tool_calls.as_ref().map(|calls| {
+                    calls
+                        .iter()
+                        .map(|tc| ports::CompletionToolCall {
+                            id: tc.id.clone().unwrap_or_default(),
+                            name: tc.function.name.clone().unwrap_or_default(),
+                            arguments: tc.function.arguments.clone().unwrap_or_default(),
+                            thought_signature: tc.thought_signature.clone(),
+                        })
+                        .collect()
+                }),
+                reasoning_content: msg.reasoning_content.clone(),
+            })
+            .collect();
+        assert!(CompletionServiceImpl::will_reorder_tool_results(
+            &completion_messages
+        ));
+        assert!(tool_results::match_call_order(&mut messages));
+        let mut expected = history.as_array().unwrap().clone();
+        expected.swap(1, 2);
+        let last = expected.len() - 1;
+        expected.swap(last - 1, last);
+        assert_eq!(serde_json::to_value(&messages).unwrap(), json!(expected));
+        assert!(!tool_results::match_call_order(&mut messages));
+        let ordered_completion_messages: Vec<ports::CompletionMessage> = messages
+            .iter()
+            .map(|msg| ports::CompletionMessage {
+                role: match msg.role {
+                    inference_providers::MessageRole::System => "system",
+                    inference_providers::MessageRole::User => "user",
+                    inference_providers::MessageRole::Assistant => "assistant",
+                    inference_providers::MessageRole::Tool => "tool",
+                }
+                .to_string(),
+                content: msg.content.clone().unwrap_or(serde_json::Value::Null),
+                tool_call_id: msg.tool_call_id.clone(),
+                tool_calls: msg.tool_calls.as_ref().map(|calls| {
+                    calls
+                        .iter()
+                        .map(|tc| ports::CompletionToolCall {
+                            id: tc.id.clone().unwrap_or_default(),
+                            name: tc.function.name.clone().unwrap_or_default(),
+                            arguments: tc.function.arguments.clone().unwrap_or_default(),
+                            thought_signature: tc.thought_signature.clone(),
+                        })
+                        .collect()
+                }),
+                reasoning_content: msg.reasoning_content.clone(),
+            })
+            .collect();
+        assert!(!CompletionServiceImpl::will_reorder_tool_results(
+            &ordered_completion_messages
+        ));
     }
 
     #[test]
@@ -6227,6 +6512,254 @@ mod tests {
 
         let empty = std::collections::HashMap::new();
         assert!(!CompletionServiceImpl::extra_is_e2ee(&empty));
+    }
+
+    struct SpyAttestationService {
+        stored_stream_ids: std::sync::Mutex<Vec<String>>,
+        released_pin_ids: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl SpyAttestationService {
+        fn new() -> Self {
+            Self {
+                stored_stream_ids: std::sync::Mutex::new(Vec::new()),
+                released_pin_ids: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::attestation::ports::AttestationServiceTrait for SpyAttestationService {
+        async fn get_chat_signature(
+            &self,
+            _owner: crate::attestation::SignatureOwner,
+            _chat_id: &str,
+            _signing_algo: Option<String>,
+        ) -> Result<crate::attestation::SignatureLookupResult, crate::attestation::AttestationError>
+        {
+            Err(crate::attestation::AttestationError::InternalError(
+                "unused".to_string(),
+            ))
+        }
+
+        async fn store_chat_signature_from_provider(
+            &self,
+            _owner: crate::attestation::SignatureOwner,
+            chat_id: &str,
+        ) -> Result<(), crate::attestation::AttestationError> {
+            self.stored_stream_ids
+                .lock()
+                .unwrap()
+                .push(chat_id.to_string());
+            Ok(())
+        }
+
+        async fn release_chat_signature_pin(&self, chat_id: &str) {
+            self.released_pin_ids
+                .lock()
+                .unwrap()
+                .push(chat_id.to_string());
+        }
+
+        async fn store_chat_signature(
+            &self,
+            _owner: crate::attestation::SignatureOwner,
+            _chat_id: &str,
+            _request_hash: String,
+            _response_hash: String,
+        ) -> Result<(), crate::attestation::AttestationError> {
+            Ok(())
+        }
+
+        async fn store_response_signature(
+            &self,
+            _owner: crate::attestation::SignatureOwner,
+            _response_id: &str,
+            _request_hash: String,
+            _response_hash: String,
+        ) -> Result<(), crate::attestation::AttestationError> {
+            Ok(())
+        }
+
+        async fn get_attestation_report(
+            &self,
+            _model: Option<String>,
+            _signing_algo: Option<String>,
+            _nonce: Option<String>,
+            _signing_address: Option<String>,
+            _include_tls_fingerprint: bool,
+            _provider_filter: Option<inference_providers::ProviderFilter>,
+            _caller: crate::models::ModelCaller,
+        ) -> Result<
+            crate::attestation::models::AttestationReport,
+            crate::attestation::AttestationError,
+        > {
+            Err(crate::attestation::AttestationError::InternalError(
+                "unused".to_string(),
+            ))
+        }
+
+        async fn get_ita_attestation_token(
+            &self,
+            _query: crate::attestation::ita::ItaTokenQuery,
+        ) -> Result<crate::attestation::ita::ItaTokenResponse, crate::attestation::AttestationError>
+        {
+            Err(crate::attestation::AttestationError::InternalError(
+                "unused".to_string(),
+            ))
+        }
+    }
+
+    fn v4_sse_chunk(
+        id: &str,
+        kind: inference_providers::V4SseFrameKind,
+        usage: Option<TokenUsage>,
+    ) -> SSEEvent {
+        let mut extra = std::collections::HashMap::new();
+        let field = match kind {
+            inference_providers::V4SseFrameKind::Event => "encrypted_event",
+            inference_providers::V4SseFrameKind::End => "encrypted_end",
+            inference_providers::V4SseFrameKind::Abort => "encrypted_abort",
+        };
+        extra.insert(field.to_string(), serde_json::json!("aabb"));
+        SSEEvent {
+            raw_bytes: Bytes::from_static(b"data: {}\n"),
+            raw_passthrough: true,
+            chunk: Some(StreamChunk::Chat(ChatCompletionChunk {
+                id: id.to_string(),
+                object: "chat.completion.chunk".to_string(),
+                created: 1,
+                model: "test-model".to_string(),
+                choices: vec![],
+                usage,
+                service_tier: None,
+                prompt_token_ids: None,
+                system_fingerprint: None,
+                modality: None,
+                v4_frame_kind: Some(kind),
+                extra,
+            })),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_intercept_stream_v4_end_stores_signature_and_records_stop() {
+        let usage_service = Arc::new(crate::test_utils::CapturingUsageService::new());
+        let attestation = Arc::new(SpyAttestationService::new());
+        let mut stream = terminal_test_stream(vec![
+            Ok(v4_sse_chunk(
+                "chat-v4-ok",
+                inference_providers::V4SseFrameKind::Event,
+                None,
+            )),
+            Ok(v4_sse_chunk(
+                "chat-v4-ok",
+                inference_providers::V4SseFrameKind::End,
+                Some(TokenUsage::new(5, 3)),
+            )),
+            Ok(terminal_control_event(b"data: [DONE]\n")),
+            Ok(terminal_control_event(b"\n")),
+        ]);
+        stream.usage_service = usage_service.clone();
+        stream.attestation_service = attestation.clone();
+        stream.attestation_supported = true;
+        stream.is_e2ee_v4 = true;
+
+        let items: Vec<_> = stream.collect().await;
+        assert!(items.iter().all(Result::is_ok));
+
+        let recorded = recorded_usage(&usage_service).await;
+        assert_eq!(
+            recorded[0].stop_reason,
+            Some(crate::usage::StopReason::Stop)
+        );
+        assert_eq!(
+            attestation.stored_stream_ids.lock().unwrap().as_slice(),
+            &["chat-v4-ok".to_string()]
+        );
+        assert!(attestation.released_pin_ids.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_intercept_stream_v4_abort_skips_signature_and_records_provider_error() {
+        let usage_service = Arc::new(crate::test_utils::CapturingUsageService::new());
+        let attestation = Arc::new(SpyAttestationService::new());
+        let mut stream = terminal_test_stream(vec![
+            Ok(v4_sse_chunk(
+                "chat-v4-abort",
+                inference_providers::V4SseFrameKind::Event,
+                None,
+            )),
+            Ok(v4_sse_chunk(
+                "chat-v4-abort",
+                inference_providers::V4SseFrameKind::Abort,
+                Some(TokenUsage::new(5, 1)),
+            )),
+            Ok(terminal_control_event(b"data: [DONE]\n")),
+            Ok(terminal_control_event(b"\n")),
+        ]);
+        stream.usage_service = usage_service.clone();
+        stream.attestation_service = attestation.clone();
+        stream.attestation_supported = true;
+        stream.is_e2ee_v4 = true;
+
+        let items: Vec<_> = stream.collect().await;
+        assert!(items.iter().all(Result::is_ok));
+
+        let recorded = recorded_usage(&usage_service).await;
+        assert_eq!(
+            recorded[0].stop_reason,
+            Some(crate::usage::StopReason::ProviderError)
+        );
+        assert!(
+            attestation.stored_stream_ids.lock().unwrap().is_empty(),
+            "aborted v4 stream must not fetch/store provider signature"
+        );
+        assert_eq!(
+            attestation.released_pin_ids.lock().unwrap().as_slice(),
+            &["chat-v4-abort".to_string()],
+            "aborted v4 stream must release signature routing pin"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_intercept_stream_v4_done_without_encrypted_end_releases_pin_and_keeps_usage() {
+        let usage_service = Arc::new(crate::test_utils::CapturingUsageService::new());
+        let attestation = Arc::new(SpyAttestationService::new());
+        let mut stream = terminal_test_stream(vec![
+            Ok(v4_sse_chunk(
+                "chat-v4-missing-end",
+                inference_providers::V4SseFrameKind::Event,
+                Some(TokenUsage::new(11, 4)),
+            )),
+            Ok(terminal_control_event(b"data: [DONE]\n")),
+            Ok(terminal_control_event(b"\n")),
+        ]);
+        stream.usage_service = usage_service.clone();
+        stream.attestation_service = attestation.clone();
+        stream.attestation_supported = true;
+        stream.is_e2ee_v4 = true;
+
+        let items: Vec<_> = stream.collect().await;
+        assert!(items.iter().all(Result::is_ok));
+
+        let recorded = recorded_usage(&usage_service).await;
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].input_tokens, 11);
+        assert_eq!(recorded[0].output_tokens, 4);
+        assert_eq!(
+            recorded[0].stop_reason,
+            Some(crate::usage::StopReason::Incomplete)
+        );
+        assert!(
+            attestation.stored_stream_ids.lock().unwrap().is_empty(),
+            "v4 stream ending with bare [DONE] without encrypted_end must not fetch receipt"
+        );
+        assert_eq!(
+            attestation.released_pin_ids.lock().unwrap().as_slice(),
+            &["chat-v4-missing-end".to_string()],
+            "v4 stream ending without encrypted_end must release signature routing pin"
+        );
     }
 }
 

@@ -18,6 +18,11 @@ pub const METRIC_VERIFICATION_SUCCESS: &str = "cloud_api.verification.success";
 pub const METRIC_VERIFICATION_FAILURE: &str = "cloud_api.verification.failure";
 pub const METRIC_VERIFICATION_DURATION: &str = "cloud_api.verification.duration";
 
+// E2EE protocol version usage & minimum-version enforcement counter.
+// Closed-cardinality tags only: `version` (1|2|3), `algo` (ecdsa|ed25519|unknown),
+// `outcome` (accepted|rejected_min_version).
+pub const METRIC_E2EE_REQUESTS: &str = "cloud_api.e2ee.requests";
+
 // Gateway signature creation metrics
 pub const METRIC_SIGNATURE_CREATION_SUCCESS: &str = "cloud_api.signature.creation.success";
 pub const METRIC_SIGNATURE_CREATION_DURATION: &str = "cloud_api.signature.creation.duration";

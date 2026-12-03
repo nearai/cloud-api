@@ -190,10 +190,24 @@ pub async fn audio_transcriptions(
     let organization_id = api_key.organization.id.0;
 
     // Extract and validate encryption headers if present
-    let encryption_headers = match crate::routes::common::validate_encryption_headers(&headers) {
+    let encryption_headers = match crate::routes::common::validate_encryption_headers_with_policy(
+        &headers,
+        app_state.config.min_e2ee_version,
+        Some(app_state.metrics_service.as_ref()),
+    ) {
         Ok(headers) => headers,
         Err(err) => return err.into_response(),
     };
+    if encryption_headers.is_e2ee_v4() {
+        return (
+            StatusCode::BAD_REQUEST,
+            ResponseJson(ErrorResponse::new(
+                "E2EE v4 is not supported for multipart /v1/audio/transcriptions".to_string(),
+                "unsupported_encryption_version".to_string(),
+            )),
+        )
+            .into_response();
+    }
 
     // Convert API request to provider params
     let mut extra = std::collections::HashMap::new();

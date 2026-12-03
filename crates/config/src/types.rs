@@ -99,6 +99,9 @@ pub struct ApiConfig {
     /// below `(1 - ceiling)` of the list price, however a reporter is
     /// configured; `0` refuses every non-zero discount.
     pub internal_usage_max_discount: f64,
+    /// Minimum E2EE protocol version accepted (`CLOUD_API_MIN_E2EE_VERSION`,
+    /// 1..=3, default [`DEFAULT_MIN_E2EE_VERSION`]).
+    pub min_e2ee_version: u8,
     pub logging: LoggingConfig,
     pub dstack_client: DstackClientConfig,
     pub auth: AuthConfig,
@@ -139,6 +142,7 @@ impl std::fmt::Debug for ApiConfig {
             inference_api_key,
             internal_usage_token,
             internal_usage_max_discount,
+            min_e2ee_version,
             logging,
             dstack_client,
             auth,
@@ -165,6 +169,7 @@ impl std::fmt::Debug for ApiConfig {
             .field("inference_api_key", &redact_opt(inference_api_key))
             .field("internal_usage_token", &redact_opt(internal_usage_token))
             .field("internal_usage_max_discount", internal_usage_max_discount)
+            .field("min_e2ee_version", min_e2ee_version)
             .field("logging", logging)
             .field("dstack_client", dstack_client)
             .field("auth", auth)
@@ -254,6 +259,9 @@ impl ApiConfig {
                 .filter(|s| !s.is_empty()),
             internal_usage_max_discount: parse_internal_usage_max_discount(
                 non_empty_env(INTERNAL_USAGE_MAX_DISCOUNT_ENV).as_deref(),
+            )?,
+            min_e2ee_version: parse_min_e2ee_version(
+                non_empty_env(MIN_E2EE_VERSION_ENV).as_deref(),
             )?,
             logging: LoggingConfig::from_env()?,
             dstack_client: DstackClientConfig::from_env()?,
@@ -762,6 +770,26 @@ pub const INTERNAL_USAGE_MAX_DISCOUNT_ENV: &str = "INTERNAL_USAGE_MAX_DISCOUNT";
 
 /// Default ceiling for reporter-supplied usage discounts (50% off).
 pub const DEFAULT_INTERNAL_USAGE_MAX_DISCOUNT: f64 = 0.5;
+
+/// Environment variable setting the minimum E2EE protocol version accepted.
+pub const MIN_E2EE_VERSION_ENV: &str = "CLOUD_API_MIN_E2EE_VERSION";
+
+/// Default minimum E2EE protocol version accepted.
+pub const DEFAULT_MIN_E2EE_VERSION: u8 = 1;
+
+/// Parse `CLOUD_API_MIN_E2EE_VERSION`: unset means the default (1); a set value
+/// must be 1, 2, 3, or 4.
+fn parse_min_e2ee_version(raw: Option<&str>) -> Result<u8, String> {
+    let Some(raw) = raw else {
+        return Ok(DEFAULT_MIN_E2EE_VERSION);
+    };
+    let invalid = || format!("{MIN_E2EE_VERSION_ENV} must be 1, 2, 3, or 4");
+    let value = raw.trim().parse::<u8>().map_err(|_| invalid())?;
+    if !matches!(value, 1..=4) {
+        return Err(invalid());
+    }
+    Ok(value)
+}
 
 /// Parse `INTERNAL_USAGE_MAX_DISCOUNT`: unset means the default; a set value
 /// must be a finite number in `[0, 1)`.
@@ -2662,6 +2690,7 @@ mod tests {
             inference_api_key: Some("sentinel-inference-api-key".to_string()),
             internal_usage_token: Some("sentinel-internal-usage-token".to_string()),
             internal_usage_max_discount: DEFAULT_INTERNAL_USAGE_MAX_DISCOUNT,
+            min_e2ee_version: DEFAULT_MIN_E2EE_VERSION,
             logging: LoggingConfig::default(),
             dstack_client: DstackClientConfig {
                 url: "http://localhost:8000".to_string(),
@@ -3998,6 +4027,34 @@ mod internal_usage_max_discount_tests {
                 parse_internal_usage_max_discount(Some(bad)).is_err(),
                 "{bad}"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod min_e2ee_version_tests {
+    use super::{parse_min_e2ee_version, DEFAULT_MIN_E2EE_VERSION};
+
+    #[test]
+    fn unset_uses_the_default() {
+        assert_eq!(
+            parse_min_e2ee_version(None).unwrap(),
+            DEFAULT_MIN_E2EE_VERSION
+        );
+    }
+
+    #[test]
+    fn accepts_supported_versions() {
+        assert_eq!(parse_min_e2ee_version(Some("1")).unwrap(), 1);
+        assert_eq!(parse_min_e2ee_version(Some(" 2 ")).unwrap(), 2);
+        assert_eq!(parse_min_e2ee_version(Some("3")).unwrap(), 3);
+        assert_eq!(parse_min_e2ee_version(Some("4")).unwrap(), 4);
+    }
+
+    #[test]
+    fn rejects_out_of_range_and_non_numeric() {
+        for bad in ["0", "5", "-1", "v3", "abc", ""] {
+            assert!(parse_min_e2ee_version(Some(bad)).is_err(), "{bad}");
         }
     }
 }

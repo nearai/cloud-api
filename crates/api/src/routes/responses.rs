@@ -109,15 +109,30 @@ pub struct StatelessCreateResponseRequestSchema {
     pub service_tier: Option<inference_providers::ChatServiceTier>,
 }
 
+#[cfg(test)]
 fn validate_legacy_encryption_headers(
     headers: &HeaderMap,
 ) -> Result<crate::routes::common::EncryptionHeaders, (StatusCode, ResponseJson<ErrorResponse>)> {
-    let encryption = crate::routes::common::validate_encryption_headers(headers)?;
-    if encryption.encryption_version.as_deref() == Some("3") {
+    validate_legacy_encryption_headers_with_policy(headers, config::DEFAULT_MIN_E2EE_VERSION, None)
+}
+
+fn validate_legacy_encryption_headers_with_policy(
+    headers: &HeaderMap,
+    min_e2ee_version: u8,
+    metrics: Option<&dyn services::metrics::MetricsServiceTrait>,
+) -> Result<crate::routes::common::EncryptionHeaders, (StatusCode, ResponseJson<ErrorResponse>)> {
+    let encryption = crate::routes::common::validate_encryption_headers_with_policy(
+        headers,
+        min_e2ee_version,
+        metrics,
+    )?;
+    if let Some(version @ ("3" | "4")) = encryption.encryption_version.as_deref() {
         return Err((
             StatusCode::BAD_REQUEST,
             ResponseJson(ErrorResponse::new(
-                "E2EE v3 is supported on /v1/chat/completions. The legacy /v1/responses tool flow does not support it.".to_string(),
+                format!(
+                    "E2EE v{version} is supported on /v1/chat/completions. The legacy /v1/responses tool flow does not support it."
+                ),
                 "unsupported_encryption_version".to_string(),
             )),
         ));
@@ -359,6 +374,7 @@ pub struct ResponseRouteState {
     /// request/response digests, never raw response or item records.
     pub attestation_service: Arc<dyn AttestationServiceTrait>,
     pub metrics_service: Arc<dyn MetricsServiceTrait>,
+    pub min_e2ee_version: u8,
 }
 
 /// Request-local state used to sign the exact SSE bytes returned to a client.
@@ -1183,7 +1199,11 @@ async fn create_legacy_response(
     }
 
     // Extract and validate encryption headers if present
-    let encryption_headers = match validate_legacy_encryption_headers(&headers) {
+    let encryption_headers = match validate_legacy_encryption_headers_with_policy(
+        &headers,
+        state.min_e2ee_version,
+        Some(state.metrics_service.as_ref()),
+    ) {
         Ok(headers) => headers,
         Err(err) => return err.into_response(),
     };
@@ -1371,15 +1391,18 @@ mod tests {
     use std::sync::Mutex;
 
     #[test]
-    fn legacy_responses_rejects_v3_and_preserves_older_versions() {
-        for version in [None, Some("1"), Some("2"), Some("3")] {
+    fn legacy_responses_rejects_v3_and_v4_and_preserves_older_versions() {
+        let pub_key = "11".repeat(32);
+        for version in [None, Some("1"), Some("2"), Some("3"), Some("4")] {
             let mut headers = axum::http::HeaderMap::new();
+            headers.insert("x-signing-algo", "ed25519".parse().unwrap());
+            headers.insert("x-client-pub-key", pub_key.parse().unwrap());
             if let Some(version) = version {
                 headers.insert("x-encryption-version", version.parse().unwrap());
             }
             let result = validate_legacy_encryption_headers(&headers);
-            if version == Some("3") {
-                let (status, _) = result.expect_err("v3 must be rejected at the route");
+            if matches!(version, Some("3" | "4")) {
+                let (status, _) = result.expect_err("v3/v4 must be rejected at the route");
                 assert_eq!(status, StatusCode::BAD_REQUEST);
             } else {
                 assert!(result.is_ok());

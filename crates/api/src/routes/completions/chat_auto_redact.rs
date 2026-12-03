@@ -526,6 +526,7 @@ pub(super) fn build_flush_chunks(
             service_tier: None,
             prompt_token_ids: None,
             modality: None,
+            v4_frame_kind: None,
             extra: Default::default(),
         };
         if let Ok(s) = serde_json::to_string(&chunk) {
@@ -590,6 +591,7 @@ pub(super) fn build_flush_chunks(
             service_tier: None,
             prompt_token_ids: None,
             modality: None,
+            v4_frame_kind: None,
             extra: Default::default(),
         };
         if let Ok(s) = serde_json::to_string(&chunk) {

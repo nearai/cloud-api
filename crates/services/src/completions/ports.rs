@@ -69,6 +69,9 @@ pub enum CompletionError {
     #[error("{}", crate::inference_provider_pool::long_context_limit_message(*limit))]
     ContextLengthExceeded { limit: u32 },
 
+    #[error("E2EE replay nonce rejected: {0}")]
+    E2eeReplay(String),
+
     #[error("Provider error (HTTP {status_code}): {message}")]
     ProviderError { status_code: u16, message: String },
 
@@ -133,6 +136,12 @@ pub struct CompletionRequest {
     /// provider-specific wire adapter. It is never logged or persisted.
     #[serde(default, skip_serializing, skip_deserializing)]
     pub original_request: Option<serde_json::Value>,
+
+    /// Exact unmodified client wire body bytes for verbatim forwarding to an
+    /// attested NEAR backend when the gateway has not rewritten the request
+    /// body. Never logged, serialized, or persisted.
+    #[serde(skip)]
+    pub raw_body: Option<bytes::Bytes>,
 
     pub extra: std::collections::HashMap<String, serde_json::Value>,
 }

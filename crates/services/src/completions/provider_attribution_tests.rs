@@ -115,6 +115,7 @@ pub(super) fn completion_request(model: &str) -> ports::CompletionRequest {
         inference_id: None,
         skip_provider_chat_signature: true,
         original_request: None,
+        raw_body: None,
         extra: std::collections::HashMap::new(),
     }
 }

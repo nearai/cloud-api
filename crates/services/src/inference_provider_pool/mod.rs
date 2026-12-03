@@ -638,6 +638,45 @@ impl DiscoveryOutcome {
             .collect()
     }
 
+    /// All lowercased signing public keys verified across every live backend
+    /// on a complete homogeneous discovery cycle.
+    ///
+    /// Returns empty unless `replaced_state` is true, `divergent_algos()` is
+    /// empty, and every `(index, algo)` pair in `0..backend_count` x `ALGOS`
+    /// produced an accepted signing-key probe (which also enforces
+    /// `ChannelBinding::Match`). This ensures strict E2EE v4 pinning never
+    /// assumes homogeneity when a backend's signing key was rejected or missed.
+    fn homogeneous_pubkeys(&self) -> HashSet<String> {
+        if !self.replaced_state || self.backend_count == 0 || !self.divergent_algos().is_empty() {
+            return HashSet::new();
+        }
+        let mut covered_by_algo: HashMap<&str, HashSet<usize>> = HashMap::new();
+        let mut keys = HashSet::new();
+        for probe in &self.backend_probes {
+            if probe.index >= self.backend_count || !ALGOS.contains(&probe.algo.as_str()) {
+                continue;
+            }
+            let normalized = probe.pubkey.trim().to_lowercase();
+            if normalized.is_empty() {
+                continue;
+            }
+            covered_by_algo
+                .entry(probe.algo.as_str())
+                .or_default()
+                .insert(probe.index);
+            keys.insert(normalized);
+        }
+        let full_probe_coverage = ALGOS.iter().all(|algo| {
+            covered_by_algo
+                .get(algo)
+                .is_some_and(|indices| indices.len() == self.backend_count)
+        });
+        if !full_probe_coverage {
+            return HashSet::new();
+        }
+        keys
+    }
+
     /// All distinct TEE identities observed this cycle, preserving probe order.
     fn distinct_identities(&self) -> Vec<TeeIdentity> {
         let mut seen = HashSet::new();
@@ -1161,6 +1200,16 @@ impl inference_providers::BackendVerifier for PoolBackendVerifier {
         &self,
         base_url: &str,
     ) -> Result<reqwest::Client, inference_providers::BackendVerifyError> {
+        self.create_verified_client_with_capabilities(base_url)
+            .await
+            .map(|verified| verified.client)
+    }
+
+    async fn create_verified_client_with_capabilities(
+        &self,
+        base_url: &str,
+    ) -> Result<inference_providers::VerifiedBackendClient, inference_providers::BackendVerifyError>
+    {
         // Fast path: if discovery has already pinned fingerprints for this
         // model's backends, skip the per-bucket attestation round-trip. The
         // shared `fingerprint_state` is updated every discovery cycle (~5 min)
@@ -1182,12 +1231,13 @@ impl inference_providers::BackendVerifier for PoolBackendVerifier {
         let pinned_count = pinned_snapshot.pinned_count();
         if pinned_count > 0 {
             match self.try_pinned_fast_path(base_url, pinned_snapshot).await {
-                Ok(client) => {
+                Ok(verified) => {
                     tracing::debug!(
                         pinned_count,
+                        verbatim_request = ?verified.verbatim_request,
                         "Fast-path TLS probe succeeded, skipping attestation"
                     );
-                    return Ok(client);
+                    return Ok(verified);
                 }
                 Err(reason) => {
                     tracing::debug!(
@@ -1239,9 +1289,11 @@ impl inference_providers::BackendVerifier for PoolBackendVerifier {
             return Err(format!("Attestation HTTP {status}: {body}").into());
         }
 
-        // The certificate the server presented on this connection. Read it
-        // before `.json()` consumes the response.
+        // Read peer certificate and proxy capability header before `.json()`
+        // consumes the response.
         let observed_fingerprint = peer_spki_fingerprint(&response);
+        let supports_verbatim_request =
+            inference_providers::attested::nearai::response_supports_verbatim_request(&response);
 
         let report: serde_json::Map<String, serde_json::Value> = response
             .json()
@@ -1330,11 +1382,17 @@ impl inference_providers::BackendVerifier for PoolBackendVerifier {
                 .add_fingerprint(fp.clone());
         }
 
-        // 6. Return the client. Its pooled connection is the one that carried
-        //    the report, and step 4 checked that it presented the attested key.
-        //    A reconnect must present that same key (client state is now
-        //    Pinned({fp}) and TLS session resumption is disabled).
-        Ok(client)
+        // 6. Return the client and observed capabilities. Its pooled connection
+        //    is the one that carried the report, and step 4 checked that it
+        //    presented the attested key. A reconnect must present that same key
+        //    (client state is now Pinned({fp}) and TLS session resumption is
+        //    disabled).
+        Ok(inference_providers::VerifiedBackendClient {
+            client,
+            verbatim_request: inference_providers::VerbatimRequestSupport::from_header(
+                supports_verbatim_request,
+            ),
+        })
     }
 }
 
@@ -1400,7 +1458,7 @@ impl PoolBackendVerifier {
         &self,
         base_url: &str,
         pinned_snapshot: FingerprintState,
-    ) -> Result<reqwest::Client, String> {
+    ) -> Result<inference_providers::VerifiedBackendClient, String> {
         let client_state = Arc::new(std::sync::RwLock::new(pinned_snapshot));
         let client = self
             .build_bucket_client(client_state)
@@ -1425,7 +1483,7 @@ impl PoolBackendVerifier {
         // connection pool for the subsequent inference request. /v1/models
         // returns a tiny static payload (~1 KB) so this completes instantly
         // in practice.
-        tokio::time::timeout(Duration::from_secs(5), async {
+        let supports_verbatim_request = tokio::time::timeout(Duration::from_secs(5), async {
             let response = request
                 .send()
                 .await
@@ -1434,11 +1492,15 @@ impl PoolBackendVerifier {
                 let status = response.status();
                 return Err(format!("Fast-path probe HTTP {status}"));
             }
+            let verbatim =
+                inference_providers::attested::nearai::response_supports_verbatim_request(
+                    &response,
+                );
             response
                 .bytes()
                 .await
                 .map_err(|e| format!("Failed to drain probe body: {e}"))?;
-            Ok(())
+            Ok(verbatim)
         })
         .await
         .map_err(|_| "Fast-path probe timed out".to_string())??;
@@ -1448,7 +1510,12 @@ impl PoolBackendVerifier {
         // to pin. Discovery (every ~5 min) remains the sole writer of the
         // shared state; contrast with the slow path's lines above that call
         // `shared.add_fingerprint` after a fresh attestation.
-        Ok(client)
+        Ok(inference_providers::VerifiedBackendClient {
+            client,
+            verbatim_request: inference_providers::VerbatimRequestSupport::from_header(
+                supports_verbatim_request,
+            ),
+        })
     }
 }
 
@@ -3138,6 +3205,9 @@ impl InferenceProviderPool {
             CompletionError::NoPubKeyProvider(msg) => {
                 CompletionError::NoPubKeyProvider(sanitize_and_format(&msg))
             }
+            CompletionError::E2eeReplay(msg) => {
+                CompletionError::E2eeReplay(sanitize_and_format(&msg))
+            }
             // Timeout carries no caller-controlled string, so there's nothing to
             // sanitize. Keep the structured fields intact so the route handler can
             // surface a precise message.
@@ -3168,6 +3238,7 @@ impl InferenceProviderPool {
             CompletionError::Unknown(_) => "unknown",
             CompletionError::ClientMediaError(_) => "client_media_error",
             CompletionError::NoPubKeyProvider(_) => "no_pubkey_provider",
+            CompletionError::E2eeReplay(_) => "e2ee_replay",
             CompletionError::Timeout { .. } => "timeout",
         }
     }
@@ -3368,6 +3439,7 @@ impl InferenceProviderPool {
             CompletionError::Timeout { .. } => "non_retryable_explicit_timeout",
             CompletionError::ClientMediaError(_) => "non_retryable_client_media_error",
             CompletionError::NoPubKeyProvider(_) => "non_retryable_no_pubkey_provider",
+            CompletionError::E2eeReplay(_) => "non_retryable_e2ee_replay",
             CompletionError::InvalidResponse(_) => "non_retryable_invalid_response",
             CompletionError::Unknown(_) => "non_retryable_unknown",
         }
@@ -3454,7 +3526,8 @@ impl InferenceProviderPool {
             | CompletionError::InvalidResponse(message)
             | CompletionError::Unknown(message)
             | CompletionError::ClientMediaError(message)
-            | CompletionError::NoPubKeyProvider(message) => message.len(),
+            | CompletionError::NoPubKeyProvider(message)
+            | CompletionError::E2eeReplay(message) => message.len(),
             CompletionError::Timeout { .. } => 0,
         }
     }
@@ -3690,6 +3763,33 @@ impl InferenceProviderPool {
         operation: impl Into<BudgetOperation>,
         model_pub_key: Option<&str>,
         needs_client_e2ee: bool,
+        hints: &ChatRoutingHints,
+        provider_fn: F,
+    ) -> Result<ServedProviderResult<T>, CompletionError>
+    where
+        F: Fn(Arc<InferenceProviderTrait>) -> Fut,
+        Fut: std::future::Future<Output = Result<T, CompletionError>>,
+    {
+        self.retry_with_fallback_inner(
+            model_id,
+            operation,
+            model_pub_key,
+            needs_client_e2ee,
+            false,
+            hints,
+            provider_fn,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn retry_with_fallback_inner<T, F, Fut>(
+        &self,
+        model_id: &str,
+        operation: impl Into<BudgetOperation>,
+        model_pub_key: Option<&str>,
+        needs_client_e2ee: bool,
+        is_e2ee_v4: bool,
         hints: &ChatRoutingHints,
         provider_fn: F,
     ) -> Result<ServedProviderResult<T>, CompletionError>
@@ -4055,6 +4155,15 @@ impl InferenceProviderPool {
                         });
                     }
                     Err(e @ CompletionError::Admission { .. }) => return Err(e),
+                    Err(e @ CompletionError::E2eeReplay(_)) => {
+                        // If an E2EE v4 retry collided with a backend's replay
+                        // cache after an earlier retryable refusal, surface the
+                        // prior retryable error instead of a client 400.
+                        if let Some(prior) = last_error.take() {
+                            return Err(prior);
+                        }
+                        return Err(Self::sanitize_completion_error(e, model_id));
+                    }
                     Err(e) => {
                         let tier = provider.tier();
                         let provider_source = provider.provider_source();
@@ -4158,6 +4267,43 @@ impl InferenceProviderPool {
                             if is_pinned_tier_provider {
                                 allow_larger_near |= context_400_fell_through;
                                 allow_any_near |= !context_400_fell_through && !is_retryable_error;
+                            }
+                        }
+
+                        // For E2EE v4 requests, only retry across providers/rounds
+                        // on positive pre-execution refusals (429, 503, or
+                        // pre-dispatch connect/TLS failure) so ambiguous 5xx
+                        // (such as a post-inference signing 500 or read timeout)
+                        // never re-executes on another replica sharing the model key.
+                        if is_e2ee_v4 {
+                            let safe_v4_retry = match &e {
+                                CompletionError::HttpError { status_code, .. } => {
+                                    *status_code == 429 || *status_code == 503
+                                }
+                                CompletionError::CompletionError(msg) => {
+                                    msg.contains("does not match any attested fingerprint")
+                                        || msg.contains("TLS connections blocked")
+                                        || msg.contains("tcp connect error")
+                                        || msg.contains("Connection refused")
+                                }
+                                _ => false,
+                            };
+                            if !safe_v4_retry {
+                                record_provider_attempt(
+                                    self.metrics_service.get(),
+                                    ProviderAttemptMetric {
+                                        model_id,
+                                        provider_tier: tier,
+                                        provider_source,
+                                        is_fallback,
+                                        operation_name,
+                                        attempt_result: ProviderAttemptResult::ShortCircuited,
+                                        retry_decision,
+                                        retry_round: retry_count,
+                                        attempt_index: attempt + 1,
+                                    },
+                                );
+                                return Err(Self::sanitize_completion_error(e, model_id));
                             }
                         }
 
@@ -4767,9 +4913,15 @@ impl InferenceProviderPool {
 
         // Client-facing E2EE intent: keep such requests on a capable (NEAR) provider
         // so a retryable NEAR failure doesn't fall through to Chutes' hard rejection.
-        let needs_client_e2ee = params
+        let is_e2ee_v4 = params
             .extra
-            .contains_key(encryption_headers::CLIENT_PUB_KEY);
+            .get(encryption_headers::ENCRYPTION_VERSION)
+            .and_then(|v| v.as_str())
+            .is_some_and(|v| v.trim() == "4");
+        let needs_client_e2ee = is_e2ee_v4
+            || params
+                .extra
+                .contains_key(encryption_headers::CLIENT_PUB_KEY);
 
         // Turn the rough input estimate into the prompt-size requirement
         // (no-op for single-capacity models), and give placement its typed
@@ -4787,11 +4939,12 @@ impl InferenceProviderPool {
         );
 
         let served = self
-            .retry_with_fallback_caps(
+            .retry_with_fallback_inner(
                 &model_id,
                 BudgetOperation::Stream,
                 model_pub_key,
                 needs_client_e2ee,
+                is_e2ee_v4,
                 &hints,
                 |provider| {
                     let params = params_for_provider.clone();
@@ -4985,15 +5138,21 @@ impl InferenceProviderPool {
 
         // Carry the pin only in the dispatched clone so pool-side context refinement
         // continues to see params with the routing-only field removed.
+        let is_e2ee_v4 = params
+            .extra
+            .get(encryption_headers::ENCRYPTION_VERSION)
+            .and_then(|v| v.as_str())
+            .is_some_and(|v| v.trim() == "4");
         let mut params_for_provider = params.clone();
         reinsert_pubkey_pin(&mut params_for_provider, model_pub_key_str.as_deref());
 
         let served = self
-            .retry_with_fallback_caps(
+            .retry_with_fallback_inner(
                 &model_id,
                 BudgetOperation::Chat,
                 model_pub_key,
-                needs_client_e2ee,
+                needs_client_e2ee || is_e2ee_v4,
+                is_e2ee_v4,
                 &hints,
                 |provider| {
                     let params = params_for_provider.clone();
@@ -5117,30 +5276,45 @@ impl InferenceProviderPool {
     ) -> Result<AttributedImageGeneration, ImageGenerationError> {
         let model_id = params.model.clone();
 
-        // Extract model_pub_key from params.extra for routing before any cloning.
-        // This ensures the key is removed from params.extra so it won't be passed to the provider,
-        // and we have a stable reference for routing even if retries occur.
+        // Extract model_pub_key from params.extra for provider-pool selection,
+        // then re-insert it into the dispatched clone so the NEAR fleet adapter
+        // pins the exact backend holding that key (matching chat completions).
         let model_pub_key_str = params
             .extra
             .remove(encryption_headers::MODEL_PUB_KEY)
             .and_then(|v| v.as_str().map(|s| s.to_string()));
         let model_pub_key = model_pub_key_str.as_deref();
+        let is_e2ee_v4 = params
+            .extra
+            .get(encryption_headers::ENCRYPTION_VERSION)
+            .and_then(|v| v.as_str())
+            .is_some_and(|v| v.trim() == "4");
+        let needs_client_e2ee = is_e2ee_v4
+            || params
+                .extra
+                .contains_key(encryption_headers::CLIENT_PUB_KEY);
 
         tracing::debug!(
             model = %model_id,
             "Starting image generation request"
         );
 
-        // Clone params once before retry loop to minimize memory operations with large image data.
-        // The provider interface requires ImageEditParams by value, so we must clone when calling
-        // the provider. We clone once here and reuse across retries rather than cloning on each attempt.
-        let cloned_params = params.clone();
+        let mut cloned_params = params.clone();
+        if let Some(pin) = model_pub_key_str.as_deref() {
+            cloned_params.extra.insert(
+                encryption_headers::MODEL_PUB_KEY.to_string(),
+                serde_json::Value::String(pin.to_string()),
+            );
+        }
 
         let served = self
-            .retry_with_fallback(
+            .retry_with_fallback_inner(
                 &model_id,
                 BudgetOperation::Image,
                 model_pub_key,
+                needs_client_e2ee,
+                is_e2ee_v4,
+                &ChatRoutingHints::default(),
                 |provider| {
                     let params = cloned_params.clone();
                     let request_hash = request_hash.clone();
@@ -5148,7 +5322,35 @@ impl InferenceProviderPool {
                         provider
                             .image_generation(params, request_hash)
                             .await
-                            .map_err(|e| CompletionError::CompletionError(e.to_string()))
+                            .map_err(|e| match e {
+                                ImageGenerationError::E2eeReplay(message) => {
+                                    CompletionError::E2eeReplay(message)
+                                }
+                                ImageGenerationError::HttpError {
+                                    status_code: 400,
+                                    message,
+                                } if inference_providers::extract_error_code(&message)
+                                    .as_deref()
+                                    == Some("e2ee_replay") =>
+                                {
+                                    CompletionError::E2eeReplay(message)
+                                }
+                                ImageGenerationError::HttpError {
+                                    status_code: 421,
+                                    message,
+                                } => CompletionError::NoPubKeyProvider(message),
+                                ImageGenerationError::HttpError {
+                                    status_code,
+                                    message,
+                                } => CompletionError::HttpError {
+                                    status_code,
+                                    message,
+                                    is_external: false,
+                                },
+                                ImageGenerationError::GenerationError(msg) => {
+                                    CompletionError::CompletionError(msg)
+                                }
+                            })
                     }
                 },
             )
@@ -5157,16 +5359,18 @@ impl InferenceProviderPool {
                 CompletionError::Admission {
                     status_code,
                     message,
-                } => ImageGenerationError::HttpError {
-                    status_code,
-                    message,
-                },
-                CompletionError::HttpError {
+                }
+                | CompletionError::HttpError {
                     status_code,
                     message,
                     ..
                 } => ImageGenerationError::HttpError {
                     status_code,
+                    message,
+                },
+                CompletionError::E2eeReplay(message) => ImageGenerationError::E2eeReplay(message),
+                CompletionError::NoPubKeyProvider(message) => ImageGenerationError::HttpError {
+                    status_code: 421,
                     message,
                 },
                 other => ImageGenerationError::GenerationError(other.to_string()),
@@ -5376,6 +5580,15 @@ impl InferenceProviderPool {
 
     pub async fn rerank(&self, params: RerankParams) -> Result<RerankResponse, RerankError> {
         let model_id = params.model.clone();
+        let model_pub_key = params
+            .extra
+            .get(encryption_headers::MODEL_PUB_KEY)
+            .and_then(|v| v.as_str());
+        let is_e2ee_v4 = params
+            .extra
+            .get(encryption_headers::ENCRYPTION_VERSION)
+            .and_then(|v| v.as_str())
+            .is_some_and(|v| v.trim() == "4");
 
         tracing::debug!(
             model = %model_id,
@@ -5384,11 +5597,17 @@ impl InferenceProviderPool {
         );
 
         let providers = match self
-            .get_providers_with_fallback(&model_id, None, &ChatRoutingHints::default())
+            .get_providers_with_fallback(&model_id, model_pub_key, &ChatRoutingHints::default())
             .await
         {
             Some(p) => p,
             None => {
+                if model_pub_key.is_some() {
+                    return Err(RerankError::HttpError {
+                        status_code: 421,
+                        message: "The encryption key is no longer valid. Please refresh your attestation report and retry.".to_string(),
+                    });
+                }
                 return Err(RerankError::GenerationError(format!(
                     "Model '{}' not found in provider pool",
                     model_id
@@ -5397,7 +5616,7 @@ impl InferenceProviderPool {
         };
 
         // Try reranking with each provider (with fallback)
-        let mut last_error = None;
+        let mut last_error: Option<RerankError> = None;
         for provider in providers {
             match provider.rerank(params.clone()).await {
                 Ok(response) => {
@@ -5409,31 +5628,113 @@ impl InferenceProviderPool {
                     return Ok(response);
                 }
                 Err(e) => {
+                    let replay_message = match &e {
+                        RerankError::E2eeReplay(message) => Some(message.as_str()),
+                        RerankError::HttpError {
+                            status_code: 400,
+                            message,
+                        } if inference_providers::extract_error_code(message).as_deref()
+                            == Some("e2ee_replay") =>
+                        {
+                            Some(message.as_str())
+                        }
+                        _ => None,
+                    };
+                    if let Some(replay_msg) = replay_message {
+                        if let Some(prior) = last_error.take() {
+                            if !is_e2ee_v4 {
+                                return Err(RerankError::GenerationError(
+                                    Self::sanitize_error_message(&prior.to_string()),
+                                ));
+                            }
+                            return Err(match prior {
+                                RerankError::HttpError {
+                                    status_code,
+                                    message,
+                                } => RerankError::HttpError {
+                                    status_code,
+                                    message: Self::sanitize_error_message(&message),
+                                },
+                                RerankError::E2eeReplay(msg) => {
+                                    RerankError::E2eeReplay(Self::sanitize_error_message(&msg))
+                                }
+                                RerankError::GenerationError(msg) => {
+                                    RerankError::GenerationError(Self::sanitize_error_message(&msg))
+                                }
+                            });
+                        }
+                        return Err(RerankError::E2eeReplay(Self::sanitize_error_message(
+                            replay_msg,
+                        )));
+                    }
                     let (status_code, message) = match &e {
                         RerankError::HttpError {
                             status_code,
                             message,
-                        } => (Some(*status_code), message),
-                        RerankError::GenerationError(message) => (None, message),
+                        } => (Some(*status_code), message.as_str()),
+                        RerankError::E2eeReplay(message) => (Some(400), message.as_str()),
+                        RerankError::GenerationError(message) => (None, message.as_str()),
                     };
                     tracing::warn!(
                         model = %model_id,
                         status_code,
                         error_category = Self::provider_error_category(status_code),
                         error_message_len = message.len(),
-                        "Rerank failed with provider, trying next"
+                        "Rerank failed with provider"
                     );
+                    // Under E2EE v4, only fail over across providers on
+                    // guaranteed pre-execution 429/503. Preserve legacy
+                    // multi-provider fallback for plaintext and v1-v3 requests.
+                    if is_e2ee_v4 && !matches!(status_code, Some(429) | Some(503)) {
+                        return Err(match e {
+                            RerankError::HttpError {
+                                status_code,
+                                message,
+                            } => RerankError::HttpError {
+                                status_code,
+                                message: Self::sanitize_error_message(&message),
+                            },
+                            RerankError::E2eeReplay(msg) => {
+                                RerankError::E2eeReplay(Self::sanitize_error_message(&msg))
+                            }
+                            RerankError::GenerationError(msg) => {
+                                RerankError::GenerationError(Self::sanitize_error_message(&msg))
+                            }
+                        });
+                    }
                     last_error = Some(e);
                 }
             }
         }
 
-        // All providers failed
-        let error_msg = last_error
-            .map(|e| Self::sanitize_error_message(&e.to_string()))
-            .unwrap_or_else(|| "No providers available for reranking".to_string());
+        if !is_e2ee_v4 {
+            // Preserve the legacy pre-v4 contract: exhausted provider attempts
+            // return GenerationError (surfaced as a generic HTTP 502).
+            let error_msg = last_error
+                .map(|e| Self::sanitize_error_message(&e.to_string()))
+                .unwrap_or_else(|| "No providers available for reranking".to_string());
+            return Err(RerankError::GenerationError(error_msg));
+        }
 
-        Err(RerankError::GenerationError(error_msg))
+        // Under E2EE v4, preserve HttpError status code instead of masking as 502.
+        Err(match last_error {
+            Some(RerankError::HttpError {
+                status_code,
+                message,
+            }) => RerankError::HttpError {
+                status_code,
+                message: Self::sanitize_error_message(&message),
+            },
+            Some(RerankError::E2eeReplay(msg)) => {
+                RerankError::E2eeReplay(Self::sanitize_error_message(&msg))
+            }
+            Some(RerankError::GenerationError(msg)) => {
+                RerankError::GenerationError(Self::sanitize_error_message(&msg))
+            }
+            None => {
+                RerankError::GenerationError("No providers available for reranking".to_string())
+            }
+        })
     }
 
     pub async fn embeddings(
@@ -5442,14 +5743,27 @@ impl InferenceProviderPool {
         body: bytes::Bytes,
         extra: std::collections::HashMap<String, serde_json::Value>,
     ) -> Result<bytes::Bytes, inference_providers::EmbeddingError> {
+        let model_pub_key = extra
+            .get(encryption_headers::MODEL_PUB_KEY)
+            .and_then(|v| v.as_str());
+        let is_e2ee_v4 = extra
+            .get(encryption_headers::ENCRYPTION_VERSION)
+            .and_then(|v| v.as_str())
+            .is_some_and(|v| v.trim() == "4");
         tracing::debug!(model = %model, "Starting embeddings request");
 
         let providers = match self
-            .get_providers_with_fallback(model, None, &ChatRoutingHints::default())
+            .get_providers_with_fallback(model, model_pub_key, &ChatRoutingHints::default())
             .await
         {
             Some(p) => p,
             None => {
+                if model_pub_key.is_some() {
+                    return Err(inference_providers::EmbeddingError::HttpError {
+                        status_code: 421,
+                        message: "The encryption key is no longer valid. Please refresh your attestation report and retry.".to_string(),
+                    });
+                }
                 return Err(inference_providers::EmbeddingError::RequestFailed(format!(
                     "Model '{}' not found in provider pool",
                     model
@@ -5458,7 +5772,7 @@ impl InferenceProviderPool {
         };
 
         // Try with each provider (with fallback)
-        let mut last_error = None;
+        let mut last_error: Option<inference_providers::EmbeddingError> = None;
         for provider in providers {
             match provider.embeddings_raw(body.clone(), extra.clone()).await {
                 Ok(response) => {
@@ -5466,13 +5780,56 @@ impl InferenceProviderPool {
                     return Ok(response);
                 }
                 Err(e) => {
+                    let replay_message = match &e {
+                        inference_providers::EmbeddingError::E2eeReplay(message) => {
+                            Some(message.as_str())
+                        }
+                        inference_providers::EmbeddingError::HttpError {
+                            status_code: 400,
+                            message,
+                        } if inference_providers::extract_error_code(message).as_deref()
+                            == Some("e2ee_replay") =>
+                        {
+                            Some(message.as_str())
+                        }
+                        _ => None,
+                    };
+                    if let Some(replay_msg) = replay_message {
+                        if let Some(prior) = last_error.take() {
+                            return Err(match prior {
+                                inference_providers::EmbeddingError::HttpError {
+                                    status_code,
+                                    message,
+                                } => inference_providers::EmbeddingError::HttpError {
+                                    status_code,
+                                    message: Self::sanitize_error_message(&message),
+                                },
+                                inference_providers::EmbeddingError::E2eeReplay(msg) => {
+                                    inference_providers::EmbeddingError::E2eeReplay(
+                                        Self::sanitize_error_message(&msg),
+                                    )
+                                }
+                                inference_providers::EmbeddingError::RequestFailed(msg) => {
+                                    inference_providers::EmbeddingError::RequestFailed(
+                                        Self::sanitize_error_message(&msg),
+                                    )
+                                }
+                            });
+                        }
+                        return Err(inference_providers::EmbeddingError::E2eeReplay(
+                            Self::sanitize_error_message(replay_msg),
+                        ));
+                    }
                     let (status_code, message) = match &e {
                         inference_providers::EmbeddingError::HttpError {
                             status_code,
                             message,
-                        } => (Some(*status_code), message),
+                        } => (Some(*status_code), message.as_str()),
+                        inference_providers::EmbeddingError::E2eeReplay(message) => {
+                            (Some(400), message.as_str())
+                        }
                         inference_providers::EmbeddingError::RequestFailed(message) => {
-                            (None, message)
+                            (None, message.as_str())
                         }
                     };
                     tracing::warn!(
@@ -5480,8 +5837,32 @@ impl InferenceProviderPool {
                         status_code,
                         error_category = Self::provider_error_category(status_code),
                         error_message_len = message.len(),
-                        "Embeddings failed with provider, trying next"
+                        "Embeddings failed with provider"
                     );
+                    // Under E2EE v4, only fail over across providers on
+                    // guaranteed pre-execution 429/503. Preserve legacy
+                    // multi-provider fallback for plaintext and v1-v3 requests.
+                    if is_e2ee_v4 && !matches!(status_code, Some(429) | Some(503)) {
+                        return Err(match e {
+                            inference_providers::EmbeddingError::HttpError {
+                                status_code,
+                                message,
+                            } => inference_providers::EmbeddingError::HttpError {
+                                status_code,
+                                message: Self::sanitize_error_message(&message),
+                            },
+                            inference_providers::EmbeddingError::E2eeReplay(msg) => {
+                                inference_providers::EmbeddingError::E2eeReplay(
+                                    Self::sanitize_error_message(&msg),
+                                )
+                            }
+                            inference_providers::EmbeddingError::RequestFailed(msg) => {
+                                inference_providers::EmbeddingError::RequestFailed(
+                                    Self::sanitize_error_message(&msg),
+                                )
+                            }
+                        });
+                    }
                     last_error = Some(e);
                 }
             }
@@ -5499,6 +5880,9 @@ impl InferenceProviderPool {
                 status_code,
                 message: Self::sanitize_error_message(&message),
             },
+            Some(inference_providers::EmbeddingError::E2eeReplay(msg)) => {
+                inference_providers::EmbeddingError::E2eeReplay(Self::sanitize_error_message(&msg))
+            }
             Some(inference_providers::EmbeddingError::RequestFailed(msg)) => {
                 inference_providers::EmbeddingError::RequestFailed(Self::sanitize_error_message(
                     &msg,
@@ -5707,15 +6091,30 @@ impl InferenceProviderPool {
         request_hash: String,
     ) -> Result<inference_providers::ScoreResponse, inference_providers::ScoreError> {
         let model_id = params.model.clone();
+        let model_pub_key = params
+            .extra
+            .get(encryption_headers::MODEL_PUB_KEY)
+            .and_then(|v| v.as_str());
+        let is_e2ee_v4 = params
+            .extra
+            .get(encryption_headers::ENCRYPTION_VERSION)
+            .and_then(|v| v.as_str())
+            .is_some_and(|v| v.trim() == "4");
 
         tracing::debug!(model = %model_id, "Starting score request");
 
         let providers = match self
-            .get_providers_with_fallback(&model_id, None, &ChatRoutingHints::default())
+            .get_providers_with_fallback(&model_id, model_pub_key, &ChatRoutingHints::default())
             .await
         {
             Some(p) => p,
             None => {
+                if model_pub_key.is_some() {
+                    return Err(inference_providers::ScoreError::HttpError {
+                        status_code: 421,
+                        message: "The encryption key is no longer valid. Please refresh your attestation report and retry.".to_string(),
+                    });
+                }
                 return Err(inference_providers::ScoreError::GenerationError(format!(
                     "Model '{}' not found in provider pool",
                     model_id
@@ -5724,7 +6123,7 @@ impl InferenceProviderPool {
         };
 
         // Try scoring with each provider (with fallback)
-        let mut last_error = None;
+        let mut last_error: Option<inference_providers::ScoreError> = None;
         for provider in providers {
             match provider.score(params.clone(), request_hash.clone()).await {
                 Ok(response) => {
@@ -5735,13 +6134,61 @@ impl InferenceProviderPool {
                     return Ok(response);
                 }
                 Err(e) => {
+                    let replay_message = match &e {
+                        inference_providers::ScoreError::E2eeReplay(message) => {
+                            Some(message.as_str())
+                        }
+                        inference_providers::ScoreError::HttpError {
+                            status_code: 400,
+                            message,
+                        } if inference_providers::extract_error_code(message).as_deref()
+                            == Some("e2ee_replay") =>
+                        {
+                            Some(message.as_str())
+                        }
+                        _ => None,
+                    };
+                    if let Some(replay_msg) = replay_message {
+                        if let Some(prior) = last_error.take() {
+                            if !is_e2ee_v4 {
+                                return Err(inference_providers::ScoreError::GenerationError(
+                                    Self::sanitize_error_message(&prior.to_string()),
+                                ));
+                            }
+                            return Err(match prior {
+                                inference_providers::ScoreError::HttpError {
+                                    status_code,
+                                    message,
+                                } => inference_providers::ScoreError::HttpError {
+                                    status_code,
+                                    message: Self::sanitize_error_message(&message),
+                                },
+                                inference_providers::ScoreError::E2eeReplay(msg) => {
+                                    inference_providers::ScoreError::E2eeReplay(
+                                        Self::sanitize_error_message(&msg),
+                                    )
+                                }
+                                inference_providers::ScoreError::GenerationError(msg) => {
+                                    inference_providers::ScoreError::GenerationError(
+                                        Self::sanitize_error_message(&msg),
+                                    )
+                                }
+                            });
+                        }
+                        return Err(inference_providers::ScoreError::E2eeReplay(
+                            Self::sanitize_error_message(replay_msg),
+                        ));
+                    }
                     let (status_code, message) = match &e {
                         inference_providers::ScoreError::HttpError {
                             status_code,
                             message,
-                        } => (Some(*status_code), message),
+                        } => (Some(*status_code), message.as_str()),
+                        inference_providers::ScoreError::E2eeReplay(message) => {
+                            (Some(400), message.as_str())
+                        }
                         inference_providers::ScoreError::GenerationError(message) => {
-                            (None, message)
+                            (None, message.as_str())
                         }
                     };
                     tracing::warn!(
@@ -5749,19 +6196,65 @@ impl InferenceProviderPool {
                         status_code,
                         error_category = Self::provider_error_category(status_code),
                         error_message_len = message.len(),
-                        "Score failed with provider, trying next"
+                        "Score failed with provider"
                     );
+                    // Under E2EE v4, only fail over across providers on
+                    // guaranteed pre-execution 429/503. Preserve legacy
+                    // multi-provider fallback for plaintext and v1-v3 requests.
+                    if is_e2ee_v4 && !matches!(status_code, Some(429) | Some(503)) {
+                        return Err(match e {
+                            inference_providers::ScoreError::HttpError {
+                                status_code,
+                                message,
+                            } => inference_providers::ScoreError::HttpError {
+                                status_code,
+                                message: Self::sanitize_error_message(&message),
+                            },
+                            inference_providers::ScoreError::E2eeReplay(msg) => {
+                                inference_providers::ScoreError::E2eeReplay(
+                                    Self::sanitize_error_message(&msg),
+                                )
+                            }
+                            inference_providers::ScoreError::GenerationError(msg) => {
+                                inference_providers::ScoreError::GenerationError(
+                                    Self::sanitize_error_message(&msg),
+                                )
+                            }
+                        });
+                    }
                     last_error = Some(e);
                 }
             }
         }
 
-        // All providers failed
-        let error_msg = last_error
-            .map(|e| Self::sanitize_error_message(&e.to_string()))
-            .unwrap_or_else(|| "No providers available for scoring".to_string());
+        if !is_e2ee_v4 {
+            // Preserve the legacy pre-v4 contract: exhausted provider attempts
+            // return GenerationError (surfaced as a generic HTTP 502).
+            let error_msg = last_error
+                .map(|e| Self::sanitize_error_message(&e.to_string()))
+                .unwrap_or_else(|| "No providers available for scoring".to_string());
+            return Err(inference_providers::ScoreError::GenerationError(error_msg));
+        }
 
-        Err(inference_providers::ScoreError::GenerationError(error_msg))
+        // Under E2EE v4, preserve HttpError status code instead of masking as 502.
+        Err(match last_error {
+            Some(inference_providers::ScoreError::HttpError {
+                status_code,
+                message,
+            }) => inference_providers::ScoreError::HttpError {
+                status_code,
+                message: Self::sanitize_error_message(&message),
+            },
+            Some(inference_providers::ScoreError::E2eeReplay(msg)) => {
+                inference_providers::ScoreError::E2eeReplay(Self::sanitize_error_message(&msg))
+            }
+            Some(inference_providers::ScoreError::GenerationError(msg)) => {
+                inference_providers::ScoreError::GenerationError(Self::sanitize_error_message(&msg))
+            }
+            None => inference_providers::ScoreError::GenerationError(
+                "No providers available for scoring".to_string(),
+            ),
+        })
     }
 
     /// Create an external provider from a model name and provider config JSON.
@@ -6118,6 +6611,7 @@ impl InferenceProviderPool {
                     // before any refresh cycle would skip rotation entirely.
                     serving_provider.set_backend_count(outcome.backend_count);
                     serving_provider.set_backend_keys(outcome.key_index_map());
+                    serving_provider.set_known_backend_keys(outcome.homogeneous_pubkeys());
                     serving_provider.set_backend_hosts(outcome.backend_hosts());
                     if let Some(handles) = placement {
                         let tier = handles.placer.tier();
@@ -6495,6 +6989,7 @@ impl InferenceProviderPool {
                     generation,
                     count: outcome.backend_count,
                     keys: outcome.key_index_map(),
+                    known_keys: outcome.homogeneous_pubkeys(),
                     hosts: outcome.backend_hosts(),
                     complete: outcome.replaced_state,
                 });
@@ -7749,6 +8244,81 @@ mod tests {
     }
 
     #[test]
+    fn homogeneous_pubkeys_requires_complete_discovery_and_no_divergence() {
+        let identity = Some(("root-1", "app"));
+
+        // Incomplete discovery (e.g. only one root probed on a multi-replica
+        // fleet): homogeneous_pubkeys MUST stay empty so strict v4 fails closed.
+        let incomplete = discovery_outcome_with_probes(
+            2,
+            vec![
+                backend_probe(0, "ecdsa", "0xAbCd", identity),
+                backend_probe(0, "ed25519", "EfGh", identity),
+            ],
+        );
+        assert!(incomplete.key_index_map().is_empty());
+        assert!(incomplete.homogeneous_pubkeys().is_empty());
+
+        // Even if replaced_state is true (e.g. backend 1's fingerprint verified
+        // while its TLS channel binding mismatched so backend_probe() dropped
+        // its signing key), missing per-backend probe coverage MUST stay empty.
+        let mut channel_binding_gap = discovery_outcome_with_probes(
+            2,
+            vec![
+                backend_probe(0, "ecdsa", "0xAbCd", identity),
+                backend_probe(0, "ed25519", "EfGh", identity),
+            ],
+        );
+        channel_binding_gap.replaced_state = true;
+        assert!(channel_binding_gap.key_index_map().is_empty());
+        assert!(channel_binding_gap.homogeneous_pubkeys().is_empty());
+
+        // Missing one algorithm on a backend also fails closed even with replaced_state = true.
+        let mut missing_algo = discovery_outcome_with_probes(
+            2,
+            vec![
+                backend_probe(0, "ecdsa", "0xAbCd", identity),
+                backend_probe(0, "ed25519", "EfGh", identity),
+                backend_probe(1, "ecdsa", "0xabcd", identity),
+            ],
+        );
+        missing_algo.replaced_state = true;
+        assert!(missing_algo.key_index_map().is_empty());
+        assert!(missing_algo.homogeneous_pubkeys().is_empty());
+
+        // Complete homogeneous discovery: key_index_map stays empty while
+        // homogeneous_pubkeys carries every lowercased verified signing key.
+        let mut complete = discovery_outcome_with_probes(
+            2,
+            vec![
+                backend_probe(0, "ecdsa", "0xAbCd", identity),
+                backend_probe(0, "ed25519", "EfGh", identity),
+                backend_probe(1, "ecdsa", "0xabcd", identity),
+                backend_probe(1, "ed25519", "efgh", identity),
+            ],
+        );
+        complete.replaced_state = true;
+        assert!(complete.key_index_map().is_empty());
+        assert_eq!(
+            complete.homogeneous_pubkeys(),
+            HashSet::from(["0xabcd".to_string(), "efgh".to_string()])
+        );
+
+        // Complete divergent discovery: key_index_map is populated and
+        // homogeneous_pubkeys stays empty.
+        let mut divergent = discovery_outcome_with_probes(
+            2,
+            vec![
+                backend_probe(0, "ecdsa", "key-a", Some(("root-1", "app"))),
+                backend_probe(1, "ecdsa", "key-b", Some(("root-2", "app"))),
+            ],
+        );
+        divergent.replaced_state = true;
+        assert!(!divergent.key_index_map().is_empty());
+        assert!(divergent.homogeneous_pubkeys().is_empty());
+    }
+
+    #[test]
     fn discovery_outcome_maps_host_to_index() {
         // Given: two verified hosts, each probed under both algos (same key
         // both times), plus one index with no verified key.
@@ -8797,6 +9367,7 @@ mod tests {
             modalities: None,
             original_request: None,
             upstream_cache_salt: None,
+            raw_body: None,
             extra: std::collections::HashMap::new(),
         };
 
@@ -8874,6 +9445,7 @@ mod tests {
             modalities: None,
             original_request: None,
             upstream_cache_salt: None,
+            raw_body: None,
             extra: std::collections::HashMap::new(),
         };
 
@@ -11682,6 +12254,7 @@ mod tests {
             modalities: None,
             original_request: None,
             upstream_cache_salt: None,
+            raw_body: None,
             extra: std::collections::HashMap::new(),
         }
     }
@@ -14785,5 +15358,705 @@ mod tests {
                 "new URL fingerprint state must be created after a URL change"
             );
         }
+    }
+
+    struct V4NonChatProbeProvider {
+        calls: std::sync::atomic::AtomicUsize,
+        saw_model_pub_key: std::sync::Mutex<Vec<Option<String>>>,
+        http_status: u16,
+        replay: bool,
+    }
+
+    impl V4NonChatProbeProvider {
+        fn new(http_status: u16) -> Self {
+            Self {
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                saw_model_pub_key: std::sync::Mutex::new(Vec::new()),
+                http_status,
+                replay: false,
+            }
+        }
+
+        fn new_replay() -> Self {
+            Self {
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                saw_model_pub_key: std::sync::Mutex::new(Vec::new()),
+                http_status: 400,
+                replay: true,
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl inference_providers::InferenceProvider for V4NonChatProbeProvider {
+        async fn models(
+            &self,
+        ) -> Result<
+            inference_providers::models::ModelsResponse,
+            inference_providers::models::ListModelsError,
+        > {
+            Ok(inference_providers::models::ModelsResponse {
+                object: "list".to_string(),
+                data: vec![],
+            })
+        }
+
+        async fn chat_completion_stream(
+            &self,
+            _params: ChatCompletionParams,
+            _request_hash: String,
+        ) -> Result<StreamingResult, CompletionError> {
+            unreachable!()
+        }
+
+        async fn chat_completion(
+            &self,
+            _params: ChatCompletionParams,
+            _request_hash: String,
+        ) -> Result<inference_providers::ChatCompletionResponseWithBytes, CompletionError> {
+            unreachable!()
+        }
+
+        async fn text_completion_stream(
+            &self,
+            _params: inference_providers::CompletionParams,
+        ) -> Result<StreamingResult, CompletionError> {
+            unreachable!()
+        }
+
+        async fn image_generation(
+            &self,
+            params: ImageGenerationParams,
+            _request_hash: String,
+        ) -> Result<ImageGenerationResponseWithBytes, ImageGenerationError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let pin = params
+                .extra
+                .get(crate::common::encryption_headers::MODEL_PUB_KEY)
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            self.saw_model_pub_key.lock().unwrap().push(pin);
+            if self.replay {
+                return Err(ImageGenerationError::E2eeReplay(
+                    "Duplicate encrypted request nonce".to_string(),
+                ));
+            }
+            Err(ImageGenerationError::HttpError {
+                status_code: self.http_status,
+                message: "Invalid encrypted request".to_string(),
+            })
+        }
+
+        async fn image_edit(
+            &self,
+            _params: Arc<ImageEditParams>,
+            _request_hash: String,
+        ) -> Result<ImageEditResponseWithBytes, ImageEditError> {
+            unreachable!()
+        }
+
+        async fn score(
+            &self,
+            _params: inference_providers::ScoreParams,
+            _request_hash: String,
+        ) -> Result<inference_providers::ScoreResponse, inference_providers::ScoreError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.replay {
+                return Err(inference_providers::ScoreError::E2eeReplay(
+                    "Duplicate encrypted request nonce".to_string(),
+                ));
+            }
+            Err(inference_providers::ScoreError::HttpError {
+                status_code: self.http_status,
+                message: "Invalid encrypted request".to_string(),
+            })
+        }
+
+        async fn rerank(&self, _params: RerankParams) -> Result<RerankResponse, RerankError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.replay {
+                return Err(RerankError::E2eeReplay(
+                    "Duplicate encrypted request nonce".to_string(),
+                ));
+            }
+            Err(RerankError::HttpError {
+                status_code: self.http_status,
+                message: "Invalid encrypted request".to_string(),
+            })
+        }
+
+        async fn embeddings_raw(
+            &self,
+            _body: bytes::Bytes,
+            _extra: std::collections::HashMap<String, serde_json::Value>,
+        ) -> Result<bytes::Bytes, inference_providers::EmbeddingError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.replay {
+                return Err(inference_providers::EmbeddingError::E2eeReplay(
+                    "Duplicate encrypted request nonce".to_string(),
+                ));
+            }
+            Err(inference_providers::EmbeddingError::HttpError {
+                status_code: self.http_status,
+                message: "Invalid encrypted request".to_string(),
+            })
+        }
+
+        async fn privacy_classify_raw(
+            &self,
+            _body: bytes::Bytes,
+            _extra: std::collections::HashMap<String, serde_json::Value>,
+        ) -> Result<bytes::Bytes, inference_providers::PrivacyClassifyError> {
+            unreachable!()
+        }
+
+        async fn get_signature(
+            &self,
+            _chat_id: &str,
+            _signing_algo: Option<String>,
+        ) -> Result<inference_providers::ChatSignature, CompletionError> {
+            unreachable!()
+        }
+
+        async fn get_attestation_report(
+            &self,
+            _model: String,
+            _signing_algo: Option<String>,
+            _nonce: Option<String>,
+            _signing_address: Option<String>,
+            _include_tls_fingerprint: bool,
+        ) -> Result<
+            serde_json::Map<String, serde_json::Value>,
+            inference_providers::models::AttestationError,
+        > {
+            unreachable!()
+        }
+
+        async fn audio_transcription(
+            &self,
+            _params: inference_providers::AudioTranscriptionParams,
+            _request_hash: String,
+        ) -> Result<
+            inference_providers::AudioTranscriptionResponse,
+            inference_providers::AudioTranscriptionError,
+        > {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn test_pool_v4_non_chat_preserves_pin_and_stops_on_http_400() {
+        let pool = InferenceProviderPool::new(None, ExternalProvidersConfig::default());
+        let p1 = Arc::new(V4NonChatProbeProvider::new(400));
+        let p2 = Arc::new(V4NonChatProbeProvider::new(400));
+        let model = "v4-nonchat-model".to_string();
+        let pub_key = "aa".repeat(32);
+
+        {
+            let mut mappings = pool.provider_mappings.write().await;
+            mappings.model_to_providers.insert(
+                model.clone(),
+                vec![
+                    p1.clone() as Arc<InferenceProviderTrait>,
+                    p2.clone() as Arc<InferenceProviderTrait>,
+                ],
+            );
+            mappings.pubkey_to_providers.insert(
+                pub_key.clone(),
+                vec![p1.clone() as Arc<InferenceProviderTrait>],
+            );
+        }
+
+        let v4_extra = || {
+            let mut extra = std::collections::HashMap::new();
+            extra.insert(
+                crate::common::encryption_headers::ENCRYPTION_VERSION.to_string(),
+                serde_json::json!("4"),
+            );
+            extra.insert(
+                crate::common::encryption_headers::MODEL_PUB_KEY.to_string(),
+                serde_json::json!(pub_key),
+            );
+            extra
+        };
+
+        // 1. Image generation preserves MODEL_PUB_KEY pin and surfaces HTTP 400 (not 500).
+        let img_err = match with_test_budget(pool.image_generation_with_attribution(
+            ImageGenerationParams {
+                model: model.clone(),
+                prompt: String::new(),
+                n: None,
+                size: None,
+                response_format: None,
+                quality: None,
+                style: None,
+                extra: v4_extra(),
+                raw_body: Some(bytes::Bytes::from_static(
+                    br#"{"model":"v4-nonchat-model","encrypted_request":"aabb"}"#,
+                )),
+            },
+            "img-hash".to_string(),
+        ))
+        .await
+        {
+            Ok(_) => panic!("expected image_generation_with_attribution to return HttpError 400"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(
+                img_err,
+                ImageGenerationError::HttpError {
+                    status_code: 400,
+                    ..
+                }
+            ),
+            "expected HttpError 400, got {img_err:?}"
+        );
+        assert_eq!(
+            p1.saw_model_pub_key.lock().unwrap().as_slice(),
+            &[Some(pub_key.clone())],
+            "image_generation_with_attribution must forward MODEL_PUB_KEY pin to provider"
+        );
+        assert_eq!(p1.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(p2.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // 2. Rerank stops on HTTP 400 without retrying p2 or masking as GenerationError(502).
+        let rerank_err = pool
+            .rerank(RerankParams {
+                model: model.clone(),
+                query: String::new(),
+                documents: vec![],
+                extra: v4_extra(),
+                raw_body: Some(bytes::Bytes::from_static(
+                    br#"{"model":"v4-nonchat-model","encrypted_request":"aabb"}"#,
+                )),
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                rerank_err,
+                RerankError::HttpError {
+                    status_code: 400,
+                    ..
+                }
+            ),
+            "expected RerankError::HttpError 400, got {rerank_err:?}"
+        );
+        assert_eq!(p1.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(p2.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // 3. Score stops on HTTP 400 without retrying p2 or masking as GenerationError(502).
+        let score_err = pool
+            .score(
+                inference_providers::ScoreParams {
+                    model: model.clone(),
+                    text_1: String::new(),
+                    text_2: String::new(),
+                    extra: v4_extra(),
+                    raw_body: Some(bytes::Bytes::from_static(
+                        br#"{"model":"v4-nonchat-model","encrypted_request":"aabb"}"#,
+                    )),
+                },
+                "score-hash".to_string(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                score_err,
+                inference_providers::ScoreError::HttpError {
+                    status_code: 400,
+                    ..
+                }
+            ),
+            "expected ScoreError::HttpError 400, got {score_err:?}"
+        );
+        assert_eq!(p1.calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert_eq!(p2.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn test_pre_v4_non_chat_preserves_provider_fallback_on_404() {
+        use inference_providers::mock::MockProvider;
+
+        let model = "legacy-fallback-model".to_string();
+        let make_pool = || {
+            let model = model.clone();
+            async move {
+                let pool = InferenceProviderPool::new(None, ExternalProvidersConfig::default());
+                let p1 = Arc::new(V4NonChatProbeProvider::new(404));
+                let p2 = Arc::new(MockProvider::new_accept_all());
+                {
+                    let mut mappings = pool.provider_mappings.write().await;
+                    mappings.model_to_providers.insert(
+                        model,
+                        vec![
+                            p1.clone() as Arc<InferenceProviderTrait>,
+                            p2.clone() as Arc<InferenceProviderTrait>,
+                        ],
+                    );
+                }
+                (pool, p1)
+            }
+        };
+
+        let legacy_modes = [
+            std::collections::HashMap::new(),
+            std::collections::HashMap::from([(
+                crate::common::encryption_headers::ENCRYPTION_VERSION.to_string(),
+                serde_json::json!("3"),
+            )]),
+        ];
+
+        // Plaintext and v1-v3 requests must fall back to p2 when p1 returns 404.
+        for extra in legacy_modes {
+            let (pool, p1) = make_pool().await;
+            assert!(pool
+                .embeddings(
+                    &model,
+                    bytes::Bytes::from_static(br#"{"model":"legacy-fallback-model","input":"hi"}"#),
+                    extra.clone(),
+                )
+                .await
+                .is_ok());
+
+            let (pool, p1_rerank) = make_pool().await;
+            assert!(pool
+                .rerank(RerankParams {
+                    model: model.clone(),
+                    query: "q".to_string(),
+                    documents: vec!["d".to_string()],
+                    extra: extra.clone(),
+                    raw_body: None,
+                })
+                .await
+                .is_ok());
+
+            let (pool, p1_score) = make_pool().await;
+            assert!(pool
+                .score(
+                    inference_providers::ScoreParams {
+                        model: model.clone(),
+                        text_1: "a".to_string(),
+                        text_2: "b".to_string(),
+                        extra,
+                        raw_body: None,
+                    },
+                    "score-hash".to_string(),
+                )
+                .await
+                .is_ok());
+
+            assert_eq!(p1.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert_eq!(p1_rerank.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert_eq!(p1_score.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
+
+        // Under E2EE v4, HTTP 404 on p1 stops immediately without falling back to p2.
+        let v4_extra = std::collections::HashMap::from([(
+            crate::common::encryption_headers::ENCRYPTION_VERSION.to_string(),
+            serde_json::json!("4"),
+        )]);
+        let (pool, p1) = make_pool().await;
+        assert!(matches!(
+            pool.embeddings(
+                &model,
+                bytes::Bytes::from_static(
+                    br#"{"model":"legacy-fallback-model","encrypted_request":"aabb"}"#
+                ),
+                v4_extra.clone(),
+            )
+            .await,
+            Err(inference_providers::EmbeddingError::HttpError {
+                status_code: 404,
+                ..
+            })
+        ));
+        assert_eq!(p1.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let (pool, p1) = make_pool().await;
+        assert!(matches!(
+            pool.rerank(RerankParams {
+                model: model.clone(),
+                query: String::new(),
+                documents: vec![],
+                extra: v4_extra.clone(),
+                raw_body: Some(bytes::Bytes::from_static(
+                    br#"{"model":"legacy-fallback-model","encrypted_request":"aabb"}"#
+                )),
+            })
+            .await,
+            Err(RerankError::HttpError {
+                status_code: 404,
+                ..
+            })
+        ));
+        assert_eq!(p1.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let (pool, p1) = make_pool().await;
+        assert!(matches!(
+            pool.score(
+                inference_providers::ScoreParams {
+                    model: model.clone(),
+                    text_1: String::new(),
+                    text_2: String::new(),
+                    extra: v4_extra,
+                    raw_body: Some(bytes::Bytes::from_static(
+                        br#"{"model":"legacy-fallback-model","encrypted_request":"aabb"}"#
+                    )),
+                },
+                "score-hash".to_string(),
+            )
+            .await,
+            Err(inference_providers::ScoreError::HttpError {
+                status_code: 404,
+                ..
+            })
+        ));
+        assert_eq!(p1.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn test_pre_v4_rerank_and_score_all_providers_failed_returns_generation_error() {
+        let model = "legacy-all-failed-model".to_string();
+        let make_pool = || {
+            let model = model.clone();
+            async move {
+                let pool = InferenceProviderPool::new(None, ExternalProvidersConfig::default());
+                let p1 = Arc::new(V4NonChatProbeProvider::new(404));
+                let p2 = Arc::new(V4NonChatProbeProvider::new(404));
+                {
+                    let mut mappings = pool.provider_mappings.write().await;
+                    mappings.model_to_providers.insert(
+                        model,
+                        vec![
+                            p1.clone() as Arc<InferenceProviderTrait>,
+                            p2.clone() as Arc<InferenceProviderTrait>,
+                        ],
+                    );
+                }
+                (pool, p1, p2)
+            }
+        };
+
+        let legacy_modes = [
+            std::collections::HashMap::new(),
+            std::collections::HashMap::from([(
+                crate::common::encryption_headers::ENCRYPTION_VERSION.to_string(),
+                serde_json::json!("3"),
+            )]),
+        ];
+
+        for extra in legacy_modes {
+            let (pool, p1, p2) = make_pool().await;
+            let rerank_err = pool
+                .rerank(RerankParams {
+                    model: model.clone(),
+                    query: "q".to_string(),
+                    documents: vec!["d".to_string()],
+                    extra: extra.clone(),
+                    raw_body: None,
+                })
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(rerank_err, RerankError::GenerationError(_)),
+                "pre-v4 all-providers-failed rerank must return GenerationError, got {rerank_err:?}"
+            );
+            assert_eq!(p1.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert_eq!(p2.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+            let (pool, p1, p2) = make_pool().await;
+            let score_err = pool
+                .score(
+                    inference_providers::ScoreParams {
+                        model: model.clone(),
+                        text_1: "a".to_string(),
+                        text_2: "b".to_string(),
+                        extra,
+                        raw_body: None,
+                    },
+                    "score-hash".to_string(),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    score_err,
+                    inference_providers::ScoreError::GenerationError(_)
+                ),
+                "pre-v4 all-providers-failed score must return GenerationError, got {score_err:?}"
+            );
+            assert_eq!(p1.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert_eq!(p2.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_v4_native_endpoints_preserve_typed_e2ee_replay_and_prior_retry_error() {
+        let model = "v4-replay-native-model".to_string();
+        let v4_extra = || {
+            std::collections::HashMap::from([(
+                crate::common::encryption_headers::ENCRYPTION_VERSION.to_string(),
+                serde_json::json!("4"),
+            )])
+        };
+        let make_pool = |p1: Arc<V4NonChatProbeProvider>, p2: Arc<V4NonChatProbeProvider>| {
+            let model = model.clone();
+            async move {
+                let pool = InferenceProviderPool::new(None, ExternalProvidersConfig::default());
+                {
+                    let mut mappings = pool.provider_mappings.write().await;
+                    mappings.model_to_providers.insert(
+                        model,
+                        vec![
+                            p1 as Arc<InferenceProviderTrait>,
+                            p2 as Arc<InferenceProviderTrait>,
+                        ],
+                    );
+                }
+                pool
+            }
+        };
+
+        // First-attempt replay preserves typed E2eeReplay without falling over to p2.
+        let p2 = Arc::new(V4NonChatProbeProvider::new(500));
+        let pool = make_pool(Arc::new(V4NonChatProbeProvider::new_replay()), p2.clone()).await;
+        assert!(matches!(
+            pool.embeddings(
+                &model,
+                bytes::Bytes::from_static(
+                    br#"{"model":"v4-replay-native-model","encrypted_request":"aabb"}"#
+                ),
+                v4_extra(),
+            )
+            .await,
+            Err(inference_providers::EmbeddingError::E2eeReplay(_))
+        ));
+
+        let pool = make_pool(Arc::new(V4NonChatProbeProvider::new_replay()), p2.clone()).await;
+        assert!(matches!(
+            pool.rerank(RerankParams {
+                model: model.clone(),
+                query: String::new(),
+                documents: vec![],
+                extra: v4_extra(),
+                raw_body: Some(bytes::Bytes::from_static(
+                    br#"{"model":"v4-replay-native-model","encrypted_request":"aabb"}"#
+                )),
+            })
+            .await,
+            Err(RerankError::E2eeReplay(_))
+        ));
+
+        let pool = make_pool(Arc::new(V4NonChatProbeProvider::new_replay()), p2.clone()).await;
+        assert!(matches!(
+            pool.score(
+                inference_providers::ScoreParams {
+                    model: model.clone(),
+                    text_1: String::new(),
+                    text_2: String::new(),
+                    extra: v4_extra(),
+                    raw_body: Some(bytes::Bytes::from_static(
+                        br#"{"model":"v4-replay-native-model","encrypted_request":"aabb"}"#
+                    )),
+                },
+                "score-hash".to_string(),
+            )
+            .await,
+            Err(inference_providers::ScoreError::E2eeReplay(_))
+        ));
+
+        let pool = make_pool(Arc::new(V4NonChatProbeProvider::new_replay()), p2.clone()).await;
+        assert!(matches!(
+            with_test_budget(pool.image_generation_with_attribution(
+                ImageGenerationParams {
+                    model: model.clone(),
+                    prompt: String::new(),
+                    n: None,
+                    size: None,
+                    quality: None,
+                    style: None,
+                    response_format: None,
+                    extra: v4_extra(),
+                    raw_body: Some(bytes::Bytes::from_static(
+                        br#"{"model":"v4-replay-native-model","encrypted_request":"aabb"}"#
+                    )),
+                },
+                "img-hash".to_string(),
+            ))
+            .await,
+            Err(ImageGenerationError::E2eeReplay(_))
+        ));
+        assert_eq!(p2.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // Replay after an earlier retryable 503 surfaces the prior 503 instead of E2eeReplay.
+        let pool = make_pool(
+            Arc::new(V4NonChatProbeProvider::new(503)),
+            Arc::new(V4NonChatProbeProvider::new_replay()),
+        )
+        .await;
+        assert!(matches!(
+            pool.embeddings(
+                &model,
+                bytes::Bytes::from_static(
+                    br#"{"model":"v4-replay-native-model","encrypted_request":"aabb"}"#
+                ),
+                v4_extra(),
+            )
+            .await,
+            Err(inference_providers::EmbeddingError::HttpError {
+                status_code: 503,
+                ..
+            })
+        ));
+
+        let pool = make_pool(
+            Arc::new(V4NonChatProbeProvider::new(503)),
+            Arc::new(V4NonChatProbeProvider::new_replay()),
+        )
+        .await;
+        assert!(matches!(
+            pool.rerank(RerankParams {
+                model: model.clone(),
+                query: String::new(),
+                documents: vec![],
+                extra: v4_extra(),
+                raw_body: Some(bytes::Bytes::from_static(
+                    br#"{"model":"v4-replay-native-model","encrypted_request":"aabb"}"#
+                )),
+            })
+            .await,
+            Err(RerankError::HttpError {
+                status_code: 503,
+                ..
+            })
+        ));
+
+        let pool = make_pool(
+            Arc::new(V4NonChatProbeProvider::new(503)),
+            Arc::new(V4NonChatProbeProvider::new_replay()),
+        )
+        .await;
+        assert!(matches!(
+            pool.score(
+                inference_providers::ScoreParams {
+                    model: model.clone(),
+                    text_1: String::new(),
+                    text_2: String::new(),
+                    extra: v4_extra(),
+                    raw_body: Some(bytes::Bytes::from_static(
+                        br#"{"model":"v4-replay-native-model","encrypted_request":"aabb"}"#
+                    )),
+                },
+                "score-hash".to_string(),
+            )
+            .await,
+            Err(inference_providers::ScoreError::HttpError {
+                status_code: 503,
+                ..
+            })
+        ));
     }
 }

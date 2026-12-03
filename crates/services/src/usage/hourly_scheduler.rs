@@ -13,7 +13,9 @@ use crate::metrics::{
 };
 
 pub const REREAD_HOURS: i64 = 3;
-pub const CATCH_UP_DAYS: i64 = 3;
+/// Longest catch-up window. It matches a regular tick, so a backlog never makes one recompute
+/// larger than the ones that normally succeed.
+pub const CATCH_UP_HOURS: i64 = 3;
 pub const NIGHTLY_PARITY_HOUR: u32 = 3;
 pub const TICK_MINUTE: u32 = 5;
 
@@ -39,13 +41,15 @@ pub fn trunc_day(t: Timestamp) -> Timestamp {
 
 /// One data-derived cursor (spec §5.3). `from` resumes at the next raw hour after the last
 /// computed hour (jumping empty spans), never later than the 3-hour re-read boundary.
-/// Catch-up windows end on UTC midnight so every historical day ends inside exactly one window.
+/// Catch-up windows never cross UTC midnight, so each day ends exactly one window.
 pub fn plan_window(progress: HourlyProgress, now: Timestamp) -> (Timestamp, Timestamp) {
     let target = trunc_hour(now);
     let reread = target - SignedDuration::from_hours(REREAD_HOURS);
     let from = progress.next_raw_hour.unwrap_or(target).min(reread);
     let to = if from < reread {
-        (trunc_day(from) + SignedDuration::from_hours(CATCH_UP_DAYS * 24)).min(reread)
+        (from + SignedDuration::from_hours(CATCH_UP_HOURS))
+            .min(trunc_day(from) + SignedDuration::from_hours(24))
+            .min(reread)
     } else {
         target
     };
@@ -92,8 +96,10 @@ pub fn initial_delay(now: Timestamp) -> std::time::Duration {
         .expect("next tick is in the future")
 }
 
-/// Tick spacing while catching up after deploy (spec §5.2): one 3-day window per minute.
+/// Tick spacing while catching up (spec §5.2): one window per minute.
 pub const CATCH_UP_TICK_SECS: u64 = 60;
+/// Longest wait between catch-up ticks while recomputes keep failing.
+pub const CATCH_UP_MAX_DELAY_SECS: u64 = 1800;
 
 /// Delay until the next regular tick: the next HH:05 UTC when the interval is the default
 /// hourly cadence, otherwise the plain interval.
@@ -102,6 +108,50 @@ pub fn next_regular_delay(now: Timestamp, interval_secs: u64) -> std::time::Dura
         initial_delay(now)
     } else {
         std::time::Duration::from_secs(interval_secs)
+    }
+}
+
+/// Chooses the wait before the next tick. While behind, ticks run every `CATCH_UP_TICK_SECS`.
+/// Each failure in a row doubles that wait, up to `CATCH_UP_MAX_DELAY_SECS`, so a recompute that
+/// cannot finish does not load the database continuously. Once caught up, the regular cadence
+/// applies.
+#[derive(Debug)]
+pub struct TickPacing {
+    catching_up: bool,
+    failures: u32,
+}
+
+impl Default for TickPacing {
+    /// The first tick runs shortly after start.
+    fn default() -> Self {
+        Self {
+            catching_up: true,
+            failures: 0,
+        }
+    }
+}
+
+impl TickPacing {
+    pub fn succeeded(&mut self, outcome: &TickOutcome) {
+        self.catching_up = !outcome.caught_up;
+        // A skipped tick lost the lock to another replica, so it did not test a recompute.
+        if !outcome.skipped {
+            self.failures = 0;
+        }
+    }
+
+    /// Returns the number of failures in a row.
+    pub fn failed(&mut self) -> u32 {
+        self.failures = self.failures.saturating_add(1);
+        self.failures
+    }
+
+    pub fn next_delay(&self, now: Timestamp, interval_secs: u64) -> std::time::Duration {
+        if !self.catching_up {
+            return next_regular_delay(now, interval_secs);
+        }
+        let secs = CATCH_UP_TICK_SECS.saturating_mul(2_u64.saturating_pow(self.failures));
+        std::time::Duration::from_secs(secs.min(CATCH_UP_MAX_DELAY_SECS))
     }
 }
 
@@ -135,9 +185,10 @@ impl UsageHourlyScheduler {
         }
     }
 
-    /// First tick shortly after start. While catching up (after deploy), ticks every
-    /// CATCH_UP_TICK_SECS; once caught up, at HH:05 UTC (outside the :17-:24 and :01 IO burst
-    /// windows) every `interval_secs`. 0 disables (test servers drive `run_once` directly).
+    /// First tick shortly after start. While catching up, ticks every CATCH_UP_TICK_SECS and
+    /// slower after failures (`TickPacing`); once caught up, at HH:05 UTC (outside the :17-:24
+    /// and :01 IO burst windows) every `interval_secs`. 0 disables (test servers drive
+    /// `run_once` directly).
     pub async fn start(self: Arc<Self>, interval_secs: u64) {
         if interval_secs == 0 {
             info!("usage_hourly scheduler disabled (interval is 0)");
@@ -146,21 +197,16 @@ impl UsageHourlyScheduler {
         let handle = tokio::spawn({
             let scheduler = self.clone();
             async move {
-                // Fast catch-up: while behind, retry after CATCH_UP_TICK_SECS, including after a
-                // failed tick. Once caught up, wait for the regular cadence.
-                let mut delay = std::time::Duration::from_secs(CATCH_UP_TICK_SECS);
-                let mut catching_up = true;
+                let mut pacing = TickPacing::default();
                 loop {
-                    tokio::time::sleep(delay).await;
+                    tokio::time::sleep(pacing.next_delay(Timestamp::now(), interval_secs)).await;
                     match scheduler.run_once(Timestamp::now()).await {
-                        Ok(outcome) => catching_up = !outcome.caught_up,
-                        Err(e) => error!(error = %e, "usage_hourly tick failed"),
+                        Ok(outcome) => pacing.succeeded(&outcome),
+                        Err(_) => {
+                            let consecutive_failures = pacing.failed();
+                            error!(consecutive_failures, "usage_hourly tick failed");
+                        }
                     }
-                    delay = if catching_up {
-                        std::time::Duration::from_secs(CATCH_UP_TICK_SECS)
-                    } else {
-                        next_regular_delay(Timestamp::now(), interval_secs)
-                    };
                 }
             }
         });
@@ -287,13 +333,13 @@ mod tests {
     }
 
     #[test]
-    fn first_run_starts_at_oldest_raw_hour_and_ends_on_a_utc_midnight() {
+    fn first_run_starts_at_oldest_raw_hour_with_one_bounded_window() {
         let (from, to) = plan_window(
             p(None, Some("2026-05-01T14:00:00Z")),
             t("2026-09-24T10:07:00Z"),
         );
         assert_eq!(from, t("2026-05-01T14:00:00Z"));
-        assert_eq!(to, t("2026-05-04T00:00:00Z"));
+        assert_eq!(to, t("2026-05-01T17:00:00Z"));
     }
 
     #[test]
@@ -304,17 +350,98 @@ mod tests {
             t("2026-09-24T10:07:00Z"),
         );
         assert_eq!(from, t("2026-05-13T07:00:00Z"));
-        assert_eq!(to, t("2026-05-16T00:00:00Z"));
+        assert_eq!(to, t("2026-05-13T10:00:00Z"));
     }
 
     #[test]
     fn catch_up_never_passes_the_reread_boundary() {
         let (from, to) = plan_window(
-            p(Some("2026-09-23T10:00:00Z"), Some("2026-09-23T11:00:00Z")),
+            p(Some("2026-09-24T04:00:00Z"), Some("2026-09-24T05:00:00Z")),
             t("2026-09-24T10:07:00Z"),
         );
-        assert_eq!(from, t("2026-09-23T11:00:00Z"));
+        assert_eq!(from, t("2026-09-24T05:00:00Z"));
         assert_eq!(to, t("2026-09-24T07:00:00Z")); // target (10:00) - 3h
+    }
+
+    #[test]
+    fn catch_up_stops_at_utc_midnight() {
+        let (from, to) = plan_window(
+            p(Some("2026-09-22T21:00:00Z"), Some("2026-09-22T22:00:00Z")),
+            t("2026-09-24T10:07:00Z"),
+        );
+        assert_eq!(
+            (from, to),
+            (t("2026-09-22T22:00:00Z"), t("2026-09-23T00:00:00Z"))
+        );
+    }
+
+    #[test]
+    fn a_long_backlog_is_worked_off_in_bounded_windows_that_check_each_day_once() {
+        let now = t("2026-05-04T10:05:00Z");
+        let reread = t("2026-05-04T07:00:00Z");
+        let mut next = t("2026-05-01T11:00:00Z");
+        let mut checked = Vec::new();
+        while next < reread {
+            let progress = HourlyProgress {
+                max_hour: Some(next - SignedDuration::from_hours(1)),
+                next_raw_hour: Some(next),
+            };
+            let (from, to) = plan_window(progress, now);
+            assert_eq!(from, next, "no hour is skipped");
+            assert!(from < to && to <= reread);
+            assert!(to.duration_since(from) <= SignedDuration::from_hours(CATCH_UP_HOURS));
+            checked.extend(parity_days(from, to, now));
+            next = to;
+        }
+        assert_eq!(next, reread);
+        assert_eq!(
+            checked,
+            vec![d("2026-05-01"), d("2026-05-02"), d("2026-05-03")]
+        );
+    }
+
+    fn outcome(caught_up: bool, skipped: bool) -> TickOutcome {
+        TickOutcome {
+            from: t("2026-05-01T11:00:00Z"),
+            to: t("2026-05-01T14:00:00Z"),
+            caught_up,
+            skipped,
+            rows_written: 0,
+            parity: vec![],
+        }
+    }
+
+    #[test]
+    fn repeated_failures_slow_catch_up_down_to_a_limit_and_success_resets_it() {
+        let now = t("2026-05-04T10:07:00Z");
+        let mut pacing = TickPacing::default();
+        let mut secs = vec![pacing.next_delay(now, 3600).as_secs()];
+        for failure in 1..=7 {
+            assert_eq!(pacing.failed(), failure);
+            secs.push(pacing.next_delay(now, 3600).as_secs());
+        }
+        assert_eq!(secs, vec![60, 120, 240, 480, 960, 1800, 1800, 1800]);
+        pacing.succeeded(&outcome(false, false));
+        assert_eq!(pacing.next_delay(now, 3600).as_secs(), 60);
+    }
+
+    #[test]
+    fn a_skipped_tick_keeps_the_slower_pace() {
+        let now = t("2026-05-04T10:07:00Z");
+        let mut pacing = TickPacing::default();
+        pacing.failed();
+        pacing.failed();
+        pacing.succeeded(&outcome(false, true));
+        assert_eq!(pacing.next_delay(now, 3600).as_secs(), 240);
+    }
+
+    #[test]
+    fn a_caught_up_scheduler_waits_for_the_regular_tick() {
+        let now = t("2026-05-04T10:07:00Z");
+        let mut pacing = TickPacing::default();
+        pacing.succeeded(&outcome(true, false));
+        pacing.failed();
+        assert_eq!(pacing.next_delay(now, 3600), next_regular_delay(now, 3600));
     }
 
     #[test]
@@ -359,7 +486,7 @@ mod tests {
         );
         assert_eq!(
             (from, to),
-            (t("2026-09-23T05:00:00Z"), t("2026-09-24T07:00:00Z"))
+            (t("2026-09-23T05:00:00Z"), t("2026-09-23T08:00:00Z"))
         );
     }
 
@@ -383,7 +510,7 @@ mod tests {
     #[test]
     fn parity_days_cover_each_catch_up_day_exactly_once() {
         let now = t("2026-09-24T10:05:00Z");
-        // First run window [D0 14:00, D3 00:00): D0, D1, D2 end inside it.
+        // Window [D0 14:00, D3 00:00): D0, D1, D2 end inside it.
         assert_eq!(
             parity_days(t("2026-05-01T14:00:00Z"), t("2026-05-04T00:00:00Z"), now),
             vec![d("2026-05-01"), d("2026-05-02"), d("2026-05-03")]
@@ -529,7 +656,7 @@ mod tests {
     #[tokio::test]
     async fn tick_recomputes_planned_window_then_checks_parity_days() {
         let repo = Arc::new(FakeRepo::default());
-        *repo.progress.lock().unwrap() = Some(p(None, Some("2026-05-01T14:00:00Z")));
+        *repo.progress.lock().unwrap() = Some(p(None, Some("2026-05-01T21:00:00Z")));
         let scheduler =
             UsageHourlyScheduler::new(repo.clone(), Arc::new(crate::metrics::MockMetricsService));
         let outcome = scheduler.run_once(t("2026-09-24T10:05:00Z")).await.unwrap();
@@ -537,12 +664,9 @@ mod tests {
         assert_eq!(outcome.rows_written, 7);
         assert_eq!(
             *repo.recomputes.lock().unwrap(),
-            vec![(t("2026-05-01T14:00:00Z"), t("2026-05-04T00:00:00Z"))]
+            vec![(t("2026-05-01T21:00:00Z"), t("2026-05-02T00:00:00Z"))]
         );
-        assert_eq!(
-            *repo.parity_calls.lock().unwrap(),
-            vec![d("2026-05-01"), d("2026-05-02"), d("2026-05-03")]
-        );
+        assert_eq!(*repo.parity_calls.lock().unwrap(), vec![d("2026-05-01")]);
     }
 
     #[tokio::test]
@@ -551,13 +675,13 @@ mod tests {
             parity_mismatch: true,
             ..Default::default()
         });
-        *repo.progress.lock().unwrap() = Some(p(None, Some("2026-05-01T14:00:00Z")));
+        *repo.progress.lock().unwrap() = Some(p(None, Some("2026-05-01T21:00:00Z")));
         let outcome =
             UsageHourlyScheduler::new(repo.clone(), Arc::new(crate::metrics::MockMetricsService))
                 .run_once(t("2026-09-24T10:05:00Z"))
                 .await
                 .unwrap();
-        assert_eq!(outcome.parity.len(), 3);
+        assert_eq!(outcome.parity.len(), 1);
         assert!(outcome.parity.iter().all(|day| !day.is_ok()));
     }
 

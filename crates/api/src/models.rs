@@ -2945,6 +2945,7 @@ pub struct ModelMetadata {
     #[serde(rename = "providerType")]
     pub provider_type: String,
     /// JSON config for external providers (backend, base_url, etc.)
+    /// Omitted from public model list and detail responses.
     #[serde(rename = "providerConfig", skip_serializing_if = "Option::is_none")]
     pub provider_config: Option<serde_json::Value>,
     /// Whether this model supports TEE attestation

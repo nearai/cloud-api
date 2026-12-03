@@ -1256,7 +1256,8 @@ pub fn build_app_with_config_and_options(
         domain_services.cloud_platform_check_api_key.clone(),
     );
 
-    let internal_routes = build_internal_routes(app_state.clone());
+    let internal_routes =
+        build_internal_routes(app_state.clone(), domain_services.admission.clone());
 
     let response_routes = build_response_routes(
         app_state.clone(),
@@ -1987,7 +1988,10 @@ pub fn build_gateway_routes(
 /// `GET /internal/model-access` (which organizations may use each unlisted
 /// model, for a gateway lane that enforces access itself). Further internal
 /// endpoints can be added here without touching the sk-auth stack.
-pub fn build_internal_routes(app_state: AppState) -> Router {
+pub fn build_internal_routes(
+    app_state: AppState,
+    admission: Option<Arc<middleware::authorize::Admission>>,
+) -> Router {
     Router::new()
         .route(
             "/internal/usage",
@@ -2013,6 +2017,9 @@ pub fn build_internal_routes(app_state: AppState) -> Router {
             "/internal/model-access",
             get(crate::routes::completions::model_access_internal),
         )
+        .layer(axum::Extension(routes::internal_usage::InternalAdmission(
+            admission,
+        )))
         .with_state(app_state)
 }
 

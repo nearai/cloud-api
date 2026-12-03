@@ -406,8 +406,13 @@ struct ReserveUsageRequest {
     features: services::usage::budget::UsageFeatures,
 }
 
+/// The platform decision, when the platform API decides the credit of every request.
+#[derive(Clone)]
+pub struct InternalAdmission(pub Option<std::sync::Arc<crate::middleware::authorize::Admission>>);
+
 pub async fn reserve_usage_internal(
     State(state): State<AppState>,
+    axum::Extension(InternalAdmission(admission)): axum::Extension<InternalAdmission>,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<ResponseJson<serde_json::Value>, Response> {
@@ -436,6 +441,44 @@ pub async fn reserve_usage_internal(
         )
         .await
         .map_err(|_| failure(StatusCode::BAD_REQUEST, "Model unavailable"))?;
+    // With the platform deciding credit, admission asks it about the end user's key (sent
+    // as `x-api-key`) exactly as an inference request does: the same refusals and bodies.
+    // No reservation is placed.
+    if let Some(admission) = admission {
+        let key = headers
+            .get("x-api-key")
+            .and_then(|value| value.to_str().ok())
+            .filter(|value| services::common::is_valid_api_key_format(value))
+            .ok_or_else(|| {
+                (
+                    StatusCode::UNAUTHORIZED,
+                    ResponseJson(ErrorResponse::new(
+                        "Invalid or expired API key".to_string(),
+                        "invalid_api_key".to_string(),
+                    )),
+                )
+                    .into_response()
+            })?;
+        let authenticated = admission
+            .authenticate(key)
+            .await
+            .map_err(|(status, body)| (status, body).into_response())?;
+        if authenticated.organization.id.0 != request.organization_id
+            || authenticated.workspace.id.0 != request.workspace_id
+            || authenticated.api_key.id.0 != request.api_key_id.to_string()
+        {
+            return Err(failure(
+                StatusCode::FORBIDDEN,
+                "Billing identity unavailable",
+            ));
+        }
+        return Ok(ResponseJson(serde_json::json!({
+            "id": serde_json::Value::Null,
+            "model": model.model_name,
+            "mode": request.mode,
+            "estimated_amount": serde_json::Value::Null,
+        })));
+    }
     let features = request.features.with_model(&model);
     let admitted = state
         .usage_service

@@ -638,9 +638,16 @@ impl DiscoveryOutcome {
             .collect()
     }
 
-    /// All lowercased signing public keys verified across backend probes in
-    /// this cycle, populated for both homogeneous and divergent fleets.
-    fn known_pubkeys(&self) -> HashSet<String> {
+    /// All lowercased signing public keys verified across every live backend
+    /// on a complete homogeneous discovery cycle.
+    ///
+    /// Returns empty on incomplete (`!replaced_state`) or divergent cycles so
+    /// strict E2EE v4 pinning never treats partial coverage of a potentially
+    /// divergent fleet as homogeneous.
+    fn homogeneous_pubkeys(&self) -> HashSet<String> {
+        if !self.replaced_state || self.backend_count == 0 || !self.divergent_algos().is_empty() {
+            return HashSet::new();
+        }
         self.backend_probes
             .iter()
             .map(|probe| probe.pubkey.to_lowercase())
@@ -6581,7 +6588,7 @@ impl InferenceProviderPool {
                     // before any refresh cycle would skip rotation entirely.
                     serving_provider.set_backend_count(outcome.backend_count);
                     serving_provider.set_backend_keys(outcome.key_index_map());
-                    serving_provider.set_known_backend_keys(outcome.known_pubkeys());
+                    serving_provider.set_known_backend_keys(outcome.homogeneous_pubkeys());
                     serving_provider.set_backend_hosts(outcome.backend_hosts());
                     if let Some(handles) = placement {
                         let tier = handles.placer.tier();
@@ -6959,7 +6966,7 @@ impl InferenceProviderPool {
                     generation,
                     count: outcome.backend_count,
                     keys: outcome.key_index_map(),
-                    known_keys: outcome.known_pubkeys(),
+                    known_keys: outcome.homogeneous_pubkeys(),
                     hosts: outcome.backend_hosts(),
                     complete: outcome.replaced_state,
                 });
@@ -8214,30 +8221,51 @@ mod tests {
     }
 
     #[test]
-    fn known_pubkeys_populated_for_homogeneous_fleet_while_key_index_map_stays_empty() {
-        // Given: a single-replica homogeneous fleet answering both ecdsa and
-        // ed25519 probes with mixed-case pubkeys.
+    fn homogeneous_pubkeys_requires_complete_discovery_and_no_divergence() {
         let identity = Some(("root-1", "app"));
-        let outcome = discovery_outcome_with_probes(
-            1,
+
+        // Incomplete discovery (e.g. only one root probed on a multi-replica
+        // fleet): homogeneous_pubkeys MUST stay empty so strict v4 fails closed.
+        let incomplete = discovery_outcome_with_probes(
+            2,
             vec![
                 backend_probe(0, "ecdsa", "0xAbCd", identity),
                 backend_probe(0, "ed25519", "EfGh", identity),
             ],
         );
+        assert!(incomplete.key_index_map().is_empty());
+        assert!(incomplete.homogeneous_pubkeys().is_empty());
 
-        // When: key_index_map and known_pubkeys are derived.
-        let key_index_map = outcome.key_index_map();
-        let known_pubkeys = outcome.known_pubkeys();
-
-        // Then: key_index_map stays empty (unrestricted homogeneous routing),
-        // while known_pubkeys carries every lowercased verified signing key so
-        // strict E2EE v4 pinning accepts them instead of treating the fleet as cold.
-        assert!(key_index_map.is_empty());
+        // Complete homogeneous discovery: key_index_map stays empty while
+        // homogeneous_pubkeys carries every lowercased verified signing key.
+        let mut complete = discovery_outcome_with_probes(
+            2,
+            vec![
+                backend_probe(0, "ecdsa", "0xAbCd", identity),
+                backend_probe(0, "ed25519", "EfGh", identity),
+                backend_probe(1, "ecdsa", "0xabcd", identity),
+                backend_probe(1, "ed25519", "efgh", identity),
+            ],
+        );
+        complete.replaced_state = true;
+        assert!(complete.key_index_map().is_empty());
         assert_eq!(
-            known_pubkeys,
+            complete.homogeneous_pubkeys(),
             HashSet::from(["0xabcd".to_string(), "efgh".to_string()])
         );
+
+        // Complete divergent discovery: key_index_map is populated and
+        // homogeneous_pubkeys stays empty.
+        let mut divergent = discovery_outcome_with_probes(
+            2,
+            vec![
+                backend_probe(0, "ecdsa", "key-a", Some(("root-1", "app"))),
+                backend_probe(1, "ecdsa", "key-b", Some(("root-2", "app"))),
+            ],
+        );
+        divergent.replaced_state = true;
+        assert!(!divergent.key_index_map().is_empty());
+        assert!(divergent.homogeneous_pubkeys().is_empty());
     }
 
     #[test]

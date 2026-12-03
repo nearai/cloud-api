@@ -312,9 +312,9 @@ pub(super) struct Fleet {
     /// last discovery cycle. Empty means no restriction. A backend-count
     /// change clears this because the index-to-backend binding is then stale.
     backend_keys: Arc<RwLock<HashMap<String, Vec<usize>>>>,
-    /// Lowercased signing public keys verified during discovery for the
-    /// current backend count (populated for both homogeneous and divergent
-    /// fleets). Cleared on backend-count change alongside `backend_keys`.
+    /// Lowercased signing public keys confirmed across every live backend of a
+    /// complete homogeneous discovery cycle. Empty until a complete cycle
+    /// proves homogeneity, cleared on backend-count change or divergence.
     known_backend_keys: Arc<RwLock<HashSet<String>>>,
     /// Verified host map from the last discovery cycle (host_id -> backend
     /// index, plus attested keys); empty until the first cycle. Rebuilt
@@ -981,21 +981,6 @@ impl Fleet {
             .unwrap_or_else(|e| e.into_inner()) = normalized;
     }
 
-    fn update_known_backend_keys(&self, keys: HashSet<String>, count: usize, complete: bool) {
-        let normalized: HashSet<String> = keys.into_iter().map(|k| k.to_lowercase()).collect();
-        let mut known = self
-            .known_backend_keys
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        if count == 0 {
-            known.clear();
-        } else if complete {
-            *known = normalized;
-        } else if !normalized.is_empty() {
-            known.extend(normalized);
-        }
-    }
-
     pub(super) fn set_backend_keys(&self, map: HashMap<String, Vec<usize>>) {
         let mut backend_keys = self.backend_keys.write().unwrap_or_else(|e| e.into_inner());
         if *backend_keys == map {
@@ -1386,9 +1371,10 @@ impl Fleet {
     /// complete and saw no replica-report key keeps the last non-empty key
     /// registry, so a publishing model does not go silent over a discovery
     /// hiccup; a complete cycle that saw none clears it. Likewise, an
-    /// incomplete cycle with an empty `keys` map preserves an existing
-    /// divergent key-group map at the same backend count rather than silently
-    /// widening routing over a single missed probe.
+    /// incomplete cycle without observed divergence neither establishes
+    /// homogeneous coverage (leaving cold or post-count-change fleets
+    /// fail-closed) nor clears previously verified routing state at an
+    /// unchanged backend count.
     pub(super) fn apply_discovery_push(&self, push: crate::DiscoveryPush) -> bool {
         let mut generation = lock(&self.count_generation);
         if push.generation != *generation {
@@ -1396,10 +1382,16 @@ impl Fleet {
         }
         *generation += 1;
         self.store_backend_count(push.count);
-        if !push.keys.is_empty() || push.complete || push.count == 0 {
+        if !push.keys.is_empty() {
             self.set_backend_keys(push.keys);
+            self.set_known_backend_keys(HashSet::new());
+        } else if push.count == 0 {
+            self.set_backend_keys(HashMap::new());
+            self.set_known_backend_keys(HashSet::new());
+        } else if push.complete {
+            self.set_backend_keys(HashMap::new());
+            self.set_known_backend_keys(push.known_keys);
         }
-        self.update_known_backend_keys(push.known_keys, push.count, push.complete);
         let mut hosts = push.hosts;
         if hosts.keys.by_host.is_empty() && !push.complete {
             hosts.keys = self.backend_hosts.load().keys.clone();

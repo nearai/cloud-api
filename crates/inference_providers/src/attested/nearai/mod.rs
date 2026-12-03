@@ -9277,8 +9277,28 @@ mod tests {
             control_timeout_seconds: 5,
         });
 
-        // Homogeneous 3-replica fleet: `key_index_map()` is empty, while
-        // `known_keys` holds all verified signing keys across algos.
+        // Cold start with incomplete discovery must NOT treat the fleet as
+        // homogeneous even if known_keys were supplied: fail closed with 503.
+        let gen_cold = rot.count_generation();
+        assert!(rot.apply_discovery(crate::DiscoveryPush {
+            generation: gen_cold,
+            count: 3,
+            keys: HashMap::new(),
+            known_keys: std::collections::HashSet::from(["key-ecdsa".to_string()]),
+            hosts: crate::BackendHosts::default(),
+            complete: false,
+        }));
+        match rot.fleet.ensure_strict_v4_pin(Some("key-ecdsa")) {
+            Err(CompletionError::HttpError { status_code, .. }) => assert_eq!(status_code, 503),
+            other => panic!("expected 503 on incomplete cold discovery, got {other:?}"),
+        }
+        assert!(rot
+            .fleet
+            .fallback_indices_for_with_policy(0, Some("key-ecdsa"), true)
+            .is_empty());
+
+        // Complete homogeneous 3-replica discovery: `key_index_map()` is empty,
+        // while `known_keys` holds all verified signing keys across algos.
         let gen0 = rot.count_generation();
         assert!(rot.apply_discovery(crate::DiscoveryPush {
             generation: gen0,
@@ -9312,14 +9332,14 @@ mod tests {
             .fallback_indices_for_with_policy(0, Some("key-stale"), true)
             .is_empty());
 
-        // Partial discovery cycle with same count keeps previously known keys
-        // (e.g. one algo timed out transiently).
+        // Partial discovery cycle with same count keeps previously verified
+        // homogeneous keys (e.g. one probe timed out transiently).
         let gen1 = rot.count_generation();
         assert!(rot.apply_discovery(crate::DiscoveryPush {
             generation: gen1,
             count: 3,
             keys: HashMap::new(),
-            known_keys: std::collections::HashSet::from(["key-ecdsa".to_string()]),
+            known_keys: std::collections::HashSet::new(),
             hosts: crate::BackendHosts::default(),
             complete: false,
         }));
@@ -9341,12 +9361,25 @@ mod tests {
             Err(CompletionError::NoPubKeyProvider(_))
         ));
 
-        // Count change clears known keys so requests fail closed with 503 until
-        // rediscovery confirms keys at the new count.
+        // Count change clears known keys, and a subsequent incomplete discovery
+        // cycle stays fail-closed (503) until complete coverage is confirmed.
         rot.set_backend_count(4);
         match rot.fleet.ensure_strict_v4_pin(Some("key-ecdsa")) {
             Err(CompletionError::HttpError { status_code, .. }) => assert_eq!(status_code, 503),
             other => panic!("expected 503 after count change, got {other:?}"),
+        }
+        let gen_after_count = rot.count_generation();
+        assert!(rot.apply_discovery(crate::DiscoveryPush {
+            generation: gen_after_count,
+            count: 4,
+            keys: HashMap::new(),
+            known_keys: std::collections::HashSet::from(["key-ecdsa".to_string()]),
+            hosts: crate::BackendHosts::default(),
+            complete: false,
+        }));
+        match rot.fleet.ensure_strict_v4_pin(Some("key-ecdsa")) {
+            Err(CompletionError::HttpError { status_code, .. }) => assert_eq!(status_code, 503),
+            other => panic!("expected 503 after count change + incomplete cycle, got {other:?}"),
         }
         assert!(rot
             .fleet
@@ -9362,10 +9395,7 @@ mod tests {
                 ("key-old".to_string(), vec![0]),
                 ("key-new".to_string(), vec![1]),
             ]),
-            known_keys: std::collections::HashSet::from([
-                "key-old".to_string(),
-                "key-new".to_string(),
-            ]),
+            known_keys: std::collections::HashSet::new(),
             hosts: crate::BackendHosts::default(),
             complete: true,
         }));
@@ -9378,7 +9408,7 @@ mod tests {
             generation: gen3b,
             count: 2,
             keys: HashMap::new(),
-            known_keys: std::collections::HashSet::from(["key-new".to_string()]),
+            known_keys: std::collections::HashSet::new(),
             hosts: crate::BackendHosts::default(),
             complete: false,
         }));
@@ -9401,6 +9431,26 @@ mod tests {
             rot.fleet.ensure_strict_v4_pin(Some("key-old")),
             Err(CompletionError::NoPubKeyProvider(_))
         ));
+
+        // Homogeneous -> divergent transition on an incomplete cycle clears
+        // known_backend_keys and enforces the newly observed divergent map.
+        let gen5 = rot.count_generation();
+        assert!(rot.apply_discovery(crate::DiscoveryPush {
+            generation: gen5,
+            count: 2,
+            keys: HashMap::from([
+                ("key-new".to_string(), vec![0]),
+                ("key-rotated".to_string(), vec![1]),
+            ]),
+            known_keys: std::collections::HashSet::new(),
+            hosts: crate::BackendHosts::default(),
+            complete: false,
+        }));
+        assert!(rot
+            .fleet
+            .fallback_indices_for_with_policy(0, Some("key-new"), true)
+            .is_empty());
+        assert!(rot.fleet.ensure_strict_v4_pin(Some("key-rotated")).is_ok());
     }
 
     #[test]

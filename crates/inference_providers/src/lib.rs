@@ -595,8 +595,10 @@ pub struct DiscoveryPush {
     pub generation: u64,
     pub count: usize,
     pub keys: std::collections::HashMap<String, Vec<usize>>,
-    /// Lowercased signing public keys verified across backend probes during
-    /// this cycle, populated for both homogeneous and divergent fleets.
+    /// Lowercased signing public keys verified across every live backend on a
+    /// complete homogeneous discovery cycle. Empty on incomplete or divergent
+    /// cycles so strict E2EE v4 pinning never assumes homogeneity from partial
+    /// coverage.
     pub known_keys: std::collections::HashSet<String>,
     pub hosts: BackendHosts,
     /// The cycle covered every healthy backend. A cycle that did not, and
@@ -826,11 +828,11 @@ pub trait InferenceProvider {
     /// override this default no-op.
     fn set_backend_keys(&self, _map: std::collections::HashMap<String, Vec<usize>>) {}
 
-    /// Update the set of signing public keys verified during discovery for the
-    /// current backend set (populated for both homogeneous and divergent
-    /// fleets). Used by strict E2EE v4 pinning to distinguish a verified
-    /// homogeneous fleet from cold discovery and to reject unknown keys.
-    /// Call this after `set_backend_count`.
+    /// Update the set of signing public keys confirmed across every live
+    /// backend of a complete homogeneous discovery cycle. Used by strict E2EE
+    /// v4 pinning to distinguish a verified homogeneous fleet from cold or
+    /// incomplete discovery and to reject unknown keys. Call this after
+    /// `set_backend_count`.
     fn set_known_backend_keys(&self, _keys: std::collections::HashSet<String>) {}
 
     /// Update the provider's verified host map from discovery: which backend

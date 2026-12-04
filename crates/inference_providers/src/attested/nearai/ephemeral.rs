@@ -6,6 +6,11 @@ use std::time::Duration;
 
 pub const STALE_MODEL_KEY: &str = "stale_model_key";
 
+#[derive(serde::Deserialize)]
+struct EphemeralRequestModel {
+    model: String,
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum ReceiptAlgorithm {
     Ed25519,
@@ -104,9 +109,18 @@ impl Fleet {
 
         // A completion can arrive at a different Gateway process than the
         // attestation request. Get the route using a signer-filtered lookup.
+        self.lookup_ephemeral_key(model, key).await
+    }
+
+    async fn lookup_ephemeral_key(&self, model: &str, key: &str) -> Result<bool, CompletionError> {
         let query = ReportQuery::ephemeral_lookup(model.to_owned(), key);
         match self.collect_attestation_reports(query).await {
-            Ok(_) => Ok(self.ephemeral_route(key).is_some()),
+            Ok(reports) => Ok(reports.iter().any(|report| {
+                report
+                    .get("signing_public_key")
+                    .and_then(|value| value.as_str())
+                    .is_some_and(|observed| observed.eq_ignore_ascii_case(key))
+            })),
             Err(
                 AttestationError::SigningAddressNotFound(_) | AttestationError::ProviderNotFound(_),
             ) => Ok(false),
@@ -128,11 +142,9 @@ impl Fleet {
         let pinned = headers
             .get("x-model-pub-key")
             .and_then(|v| v.to_str().ok())
-            .map(str::to_owned);
-        let index = pinned
-            .as_deref()
-            .and_then(|key| self.ephemeral_route(key))
-            .ok_or_else(stale_model_key)?;
+            .ok_or_else(stale_model_key)?
+            .to_owned();
+        let index = self.ephemeral_route(&pinned).ok_or_else(stale_model_key)?;
         let (client, url) = match index {
             Some(index) => {
                 let url = self
@@ -151,28 +163,43 @@ impl Fleet {
         let response = client
             .post(url)
             .headers(headers)
-            .body(body)
+            .body(body.clone())
             .timeout(timeout)
             .send_with_admission()
             .await
             .map_err(|error| CompletionError::CompletionError(error.without_url().to_string()))?;
         let status = response.status();
         if !status.is_success() {
-            let body = response.text().await.unwrap_or_default();
-            if status.as_u16() == 409
-                && crate::extract_error_code(&body).as_deref() == Some(STALE_MODEL_KEY)
-            {
-                if let Some(key) = pinned {
-                    self.ephemeral_routes
-                        .write()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .retain(|observed_index, observed| {
-                            *observed_index != index || !observed.eq_ignore_ascii_case(&key)
-                        });
-                }
+            let error_body = response.text().await.unwrap_or_default();
+            let error_code = crate::extract_error_code(&error_body);
+            let stale = match (status.as_u16(), error_code.as_deref()) {
+                (409, Some(STALE_MODEL_KEY)) => true,
+                // Older v4 proxies can reject the payload with an untyped
+                // 400. Verify the pin with a fresh lookup before evicting it.
+                (400, None) => match serde_json::from_slice::<EphemeralRequestModel>(&body) {
+                    Ok(request) => {
+                        matches!(
+                            self.lookup_ephemeral_key(&request.model, &pinned).await,
+                            Ok(false)
+                        )
+                    }
+                    Err(_) => false,
+                },
+                _ => false,
+            };
+            if stale {
+                self.ephemeral_routes
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .retain(|observed_index, observed| {
+                        *observed_index != index || !observed.eq_ignore_ascii_case(&pinned)
+                    });
                 return Err(stale_model_key());
             }
-            return Err(super::classify_upstream_http_error(status.as_u16(), &body));
+            return Err(super::classify_upstream_http_error(
+                status.as_u16(),
+                &error_body,
+            ));
         }
 
         Ok((response, index))
@@ -273,6 +300,101 @@ mod tests {
             }
         ));
         backend.verify().await;
+    }
+
+    #[tokio::test]
+    async fn a_legacy_rejection_marks_the_pin_stale_only_when_discovery_confirms_it() {
+        let model = "test-model";
+        let key = "ab".repeat(32);
+        let live_report = json!({
+            "key_mode": "ephemeral",
+            "model_name": model,
+            "signing_algo": "ed25519",
+            "signing_public_key": key,
+        });
+        let legacy_report = json!({
+            "model_name": model,
+            "signing_algo": "ed25519",
+            "signing_public_key": "cd".repeat(32),
+        });
+        let cases = [
+            (ResponseTemplate::new(404), true),
+            (
+                ResponseTemplate::new(200).set_body_json(legacy_report),
+                true,
+            ),
+            (
+                ResponseTemplate::new(200).set_body_json(&live_report),
+                false,
+            ),
+            (ResponseTemplate::new(503), false),
+        ];
+
+        for (discovery, expected_stale) in cases {
+            let backend = MockServer::start().await;
+            let provider = Provider::new(Config::new(backend.uri(), None, Some(2)));
+            let fleet = &provider.fleet;
+            assert!(fleet.observe_ephemeral_report(
+                None,
+                live_report.as_object().unwrap(),
+                model,
+                Some("ed25519"),
+            ));
+            Mock::given(method("POST"))
+                .and(path("/v1/chat/completions"))
+                .and(header("x-key-mode", "ephemeral"))
+                .and(header("x-model-pub-key", &key))
+                .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+                    "error": {"type": "bad_request", "message": "Decryption failed"}
+                })))
+                .expect(1)
+                .mount(&backend)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/v1/attestation/report"))
+                .and(query_param("model", model))
+                .and(query_param("key_mode", "ephemeral"))
+                .and(query_param("signing_algo", "ed25519"))
+                .and(query_param("signing_address", &key))
+                .respond_with(discovery)
+                .expect(1)
+                .mount(&backend)
+                .await;
+            let mut headers = HeaderMap::new();
+            headers.insert("x-key-mode", HeaderValue::from_static("ephemeral"));
+            headers.insert("x-signing-algo", HeaderValue::from_static("ed25519"));
+            headers.insert("x-model-pub-key", HeaderValue::from_str(&key).unwrap());
+            let body = bytes::Bytes::from(
+                serde_json::to_vec(&json!({"model": model, "encrypted_request": "ab"})).unwrap(),
+            );
+
+            let error = fleet
+                .send_ephemeral(
+                    "/v1/chat/completions",
+                    headers,
+                    body,
+                    Duration::from_secs(2),
+                )
+                .await
+                .unwrap_err();
+
+            let CompletionError::HttpError {
+                status_code,
+                message,
+                ..
+            } = error
+            else {
+                panic!("unexpected completion error: {error:?}");
+            };
+            let expected_error = if expected_stale {
+                (409, STALE_MODEL_KEY)
+            } else {
+                (400, "Decryption failed")
+            };
+            assert_eq!((status_code, message.as_str()), expected_error);
+            assert_eq!(fleet.ephemeral_route(&key).is_none(), expected_stale);
+            backend.verify().await;
+        }
     }
 
     #[tokio::test]

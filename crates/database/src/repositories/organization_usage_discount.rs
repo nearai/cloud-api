@@ -7,20 +7,11 @@ use jiff::Timestamp;
 use serde::Serialize;
 use services::common::RepositoryError;
 use services::usage::ports::UsageDiscount;
-use std::time::Duration;
 use tokio_postgres::{Row, Transaction};
 use uuid::Uuid;
 
 pub const BATCH_SIZE: i64 = 500;
-// Longer than the bounded operation plus an in-flight statement's cancellation.
-const WORK_TIMEOUT: Duration = Duration::from_secs(270);
 const VERIFICATION_LOCK_NAMESPACE: i64 = 0x555344495343; // "USDISC"
-
-#[derive(Debug, Clone)]
-pub struct DiscountWorkClaim {
-    pub organization_id: Uuid,
-    token: Uuid,
-}
 
 #[derive(Debug, thiserror::Error)]
 enum WorkerError {
@@ -28,8 +19,6 @@ enum WorkerError {
     Accounting,
     #[error("Reporting verification failed. Repair the hourly aggregate before retry.")]
     Reporting,
-    #[error("Correction timed out and will retry automatically.")]
-    Timeout,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -249,7 +238,7 @@ impl OrganizationUsageDiscountRepository {
         Ok(OrganizationUsageDiscount::from_row(&row))
     }
 
-    /// One bounded transaction. A skipped organization is retried on the next worker tick.
+    /// One bounded transaction. A skipped organization has no batch committed.
     /// Returns true if a batch was committed (including the final active transition).
     pub async fn apply_batch(&self, organization_id: Uuid) -> Result<bool> {
         self.apply_batch_with_claim(organization_id, None).await
@@ -516,77 +505,6 @@ impl OrganizationUsageDiscountRepository {
         let updated = tx.execute("UPDATE organization_usage_discounts SET status='active', last_error=NULL, attempts=0 WHERE id=$1 AND status='applying' AND ($2::UUID IS NULL OR worker_token=$2)", &[&rule_id, &token]).await?;
         tx.commit().await?;
         Ok(updated == 1)
-    }
-
-    /// Claim one due organization, rotating successful batches behind older due work.
-    /// A crashed worker's claim can be reclaimed after ten minutes.
-    pub async fn claim_next(&self) -> Result<Option<DiscountWorkClaim>> {
-        let client = self.pool.get().await?;
-        let token = Uuid::new_v4();
-        let row = client
-            .query_opt(
-                r#"
-            UPDATE organization_usage_discounts SET worker_token=$1,
-                lease_until=clock_timestamp()+INTERVAL '10 minutes'
-            WHERE id=(SELECT id FROM organization_usage_discounts
-                WHERE status='applying' AND next_attempt_at<=CURRENT_TIMESTAMP
-                  AND (lease_until IS NULL OR lease_until<=CURRENT_TIMESTAMP)
-                ORDER BY next_attempt_at, saved_at, id FOR UPDATE SKIP LOCKED LIMIT 1)
-            RETURNING organization_id
-            "#,
-                &[&token],
-            )
-            .await?;
-        Ok(row.map(|row| DiscountWorkClaim {
-            organization_id: row.get(0),
-            token,
-        }))
-    }
-
-    /// Run only our durable claim. Completion/failure updates are token-fenced, so
-    /// an expired worker cannot clear a replacement claim or overwrite its diagnostics.
-    pub async fn run_claimed(&self, claim: DiscountWorkClaim) -> Result<bool> {
-        let result = match tokio::time::timeout(
-            WORK_TIMEOUT,
-            self.apply_batch_with_claim(claim.organization_id, Some(claim.token)),
-        )
-        .await
-        {
-            Ok(result) => result,
-            Err(_) => Err(WorkerError::Timeout.into()),
-        };
-        let client = self.pool.get().await?;
-        match &result {
-            Ok(progress) => {
-                client
-                    .execute(
-                        r#"UPDATE organization_usage_discounts
-                    SET worker_token=NULL, lease_until=NULL,
-                        next_attempt_at=clock_timestamp()+INTERVAL '1 second',
-                        last_error=CASE WHEN $3 THEN NULL ELSE last_error END,
-                        attempts=CASE WHEN $3 THEN 0 ELSE attempts END
-                    WHERE organization_id=$1 AND worker_token=$2"#,
-                        &[&claim.organization_id, &claim.token, progress],
-                    )
-                    .await?;
-            }
-            Err(error) => {
-                // Never persist raw database errors or row payloads in an admin response.
-                let message = error
-                    .downcast_ref::<WorkerError>()
-                    .map(ToString::to_string)
-                    .unwrap_or_else(|| {
-                        "Correction could not complete. It will retry automatically.".into()
-                    });
-                client.execute(r#"UPDATE organization_usage_discounts
-                    SET worker_token=NULL, lease_until=NULL, last_error=$3,
-                        next_attempt_at=clock_timestamp()+INTERVAL '1 second' * LEAST(1800, 30 * POWER(2, LEAST(attempts, 6))),
-                        attempts=LEAST(attempts+1, 16)
-                    WHERE organization_id=$1 AND worker_token=$2"#,
-                    &[&claim.organization_id, &claim.token, &message]).await?;
-            }
-        }
-        result
     }
 }
 

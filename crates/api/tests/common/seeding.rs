@@ -928,22 +928,6 @@ pub async fn seed_pricing_change_raw_text_pricing(change_id: Uuid, profile: &ser
     }
 }
 
-/// Make a pending scheduled pricing change due, so the next scheduler pass applies it.
-pub async fn seed_pricing_change_due(change_id: Uuid) {
-    let database = seed_database().await;
-    let client = database.pool().get().await.expect("database connection");
-    let updated = client
-        .execute(
-            "UPDATE scheduled_model_pricing_changes
-             SET effective_at = NOW() - interval '1 minute'
-             WHERE id = $1 AND status = 'pending'",
-            &[&change_id],
-        )
-        .await
-        .expect("Failed to make pricing change due");
-    assert_eq!(updated, 1, "pending pricing change {change_id} not found");
-}
-
 /// Set an organization's scheduler request priority (`organizations.request_priority`,
 /// -1000..=1000, default 0), as the admin priority update did. The API key's organization is
 /// read when the key is first used and cached for 30 s by the real auth service, so call it

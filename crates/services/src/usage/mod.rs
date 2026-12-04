@@ -1,5 +1,4 @@
 pub mod budget;
-pub mod hourly_scheduler;
 pub mod ports;
 mod pricing;
 pub mod provider_attribution;
@@ -17,7 +16,6 @@ use crate::metrics::{
     },
     MetricsServiceTrait,
 };
-pub use hourly_scheduler::*;
 pub use ports::*;
 pub use provider_attribution::*;
 pub use reporting::*;

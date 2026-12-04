@@ -67,7 +67,6 @@ pub use organization_usage::OrganizationUsageRepository;
 pub use service::ServiceRepository;
 pub use service_usage_repository_impl::ServiceUsageRepositoryImpl;
 pub use session::SessionRepository;
-pub use usage_hourly::UsageHourlyRepositoryImpl;
 pub use user::UserRepository;
 pub use workspace::WorkspaceRepository;
 

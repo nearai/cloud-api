@@ -20,8 +20,6 @@ pub struct AppState {
     pub usage_service: Arc<dyn services::usage::UsageServiceTrait + Send + Sync>,
     /// Validates and prices a usage report that is published instead of stored.
     pub internal_usage_pricing: Arc<dyn services::usage::UsageServiceTrait + Send + Sync>,
-    pub service_usage_service:
-        Arc<dyn services::service_usage::ServiceUsageServiceTrait + Send + Sync>,
     pub files_service: Arc<dyn FileServiceTrait + Send + Sync>,
     pub inference_provider_pool: Arc<services::inference_provider_pool::InferenceProviderPool>,
     pub metrics_service: Arc<dyn services::metrics::MetricsServiceTrait>,

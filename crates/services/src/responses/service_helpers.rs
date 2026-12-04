@@ -741,15 +741,6 @@ pub struct ClientManagedFunctionCall {
     pub thought_signature: Option<String>,
 }
 
-/// A declared hosted search call plus the parsed model arguments used in the
-/// in-memory Chat transcript. Client-managed tool arguments never enter this parser.
-#[derive(Debug, Clone)]
-pub struct HostedSearchCall {
-    pub call: ToolCallInfo,
-    pub name: String,
-    pub arguments: String,
-}
-
 /// Result of processing a completion stream
 ///
 /// Contains the accumulated text, detected tool calls, and stream status.
@@ -757,12 +748,8 @@ pub struct HostedSearchCall {
 pub struct ProcessStreamResult {
     /// The accumulated text content from the stream
     pub text: String,
-    /// Model reasoning required when continuing this inference with tool results.
-    pub reasoning: Option<String>,
     /// Tool calls detected in the stream
     pub tool_calls: Vec<ClientManagedFunctionCall>,
-    /// Cloud-managed search calls, kept separate from client-executed functions.
-    pub search_calls: Vec<HostedSearchCall>,
     /// Whether the stream terminated with an error (client disconnect, network error, etc.)
     /// When true, the response may be incomplete and the agent loop should stop.
     pub stream_error: bool,

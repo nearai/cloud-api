@@ -1,6 +1,6 @@
 //! Native hosted search is executed upstream, with raw protocol and replay preserved.
 
-use super::responses_hosted_search::assert_no_history;
+use super::responses_common::assert_no_history;
 use crate::common::*;
 use bytes::Bytes;
 use inference_providers::{mock::MockProvider, responses_raw::ResponsesRawResponse};

@@ -16,7 +16,6 @@ pub mod routes;
 pub mod telemetry;
 
 use crate::ohttp_gateway::{OhttpAttestation, OhttpGateway};
-use crate::routes::mcp_server::{handle_mcp_request, McpRouteState};
 use crate::routes::ohttp::{ohttp_config, ohttp_relay};
 use crate::{
     middleware::{auth::auth_middleware_with_api_key, auth_middleware, AuthState},
@@ -56,7 +55,6 @@ use database::{
 use services::{
     auth::{AuthService, AuthServiceTrait, MockAuthService, OAuthManager},
     models::ModelsServiceTrait,
-    web_search::WebSearchService,
 };
 use std::sync::Arc;
 use tower_http::{
@@ -120,9 +118,6 @@ pub struct DomainServices {
     pub metrics_service: Arc<dyn services::metrics::MetricsServiceTrait>,
     pub staking_farm_service: Arc<services::staking_farm::StakingFarmService>,
     pub aml_service: Arc<services::aml::AmlService>,
-    pub web_search_provider: Arc<dyn services::responses::tools::WebSearchProviderTrait>,
-    pub service_usage_service:
-        Arc<dyn services::service_usage::ServiceUsageServiceTrait + Send + Sync>,
     pub admin_settings_service: Arc<services::admin_settings::AdminSettingsService>,
     /// The gateway key-check verdicts, present when cloud-platform is configured.
     pub cloud_platform_check_api_key: Option<Arc<database::cp_client::ApiKeyVerdicts>>,
@@ -613,14 +608,6 @@ pub async fn init_domain_services_with_pool(
     }
     let completion_service = Arc::new(completion_service);
 
-    let brave_search_provider =
-        Arc::new(services::responses::tools::brave::BraveWebSearchProvider::new());
-    let web_search_provider: Arc<dyn services::responses::tools::WebSearchProviderTrait> =
-        brave_search_provider.clone();
-    let web_context_search_provider: Arc<
-        dyn services::responses::tools::WebContextSearchProviderTrait,
-    > = brave_search_provider;
-
     // Create S3 storage and FileService for temporary authenticated read views
     // and retained per-file delete operations.
     let object_key_ring = object_storage::resolve_object_ring(&config.s3)
@@ -662,29 +649,7 @@ pub async fn init_domain_services_with_pool(
         s3_storage,
     )) as Arc<dyn services::files::FileServiceTrait + Send + Sync>;
 
-    let response_service = Arc::new(services::ResponseService::new(
-        completion_service.clone(),
-        Some(web_search_provider.clone()),
-        Some(web_context_search_provider),
-    ));
-
-    let service_repo = Arc::new(database::repositories::ServiceRepository::new(
-        database.pool().clone(),
-    ));
-    let org_service_usage_repo = Arc::new(
-        database::repositories::OrganizationServiceUsageRepository::with_accounting_config(
-            database.pool().clone(),
-            &config.credit_allocation,
-        ),
-    );
-    let service_usage_repo = Arc::new(database::repositories::ServiceUsageRepositoryImpl::new(
-        service_repo,
-        org_service_usage_repo,
-    ))
-        as Arc<dyn services::service_usage::ports::ServiceUsageRepositoryTrait>;
-    let service_usage_service = Arc::new(services::service_usage::ServiceUsageService::new(
-        service_usage_repo,
-    ));
+    let response_service = Arc::new(services::ResponseService::new(completion_service.clone()));
 
     let aml_repository = Arc::new(database::repositories::PostgresAmlRepository::new(
         database.pool().clone(),
@@ -737,65 +702,9 @@ pub async fn init_domain_services_with_pool(
         metrics_service,
         staking_farm_service,
         aml_service,
-        web_search_provider,
-        service_usage_service,
         admin_settings_service,
         usage_repository,
     }
-}
-
-/// Inject a web search provider into the standalone MCP route and hosted Responses search.
-pub async fn init_domain_services_with_pool_and_web_search_provider(
-    database: Arc<Database>,
-    config: &ApiConfig,
-    organization_service: Arc<dyn services::organization::OrganizationServiceTrait + Send + Sync>,
-    inference_provider_pool: Arc<services::inference_provider_pool::InferenceProviderPool>,
-    metrics_service: Arc<dyn services::metrics::MetricsServiceTrait>,
-    web_search_provider: Arc<dyn services::responses::tools::WebSearchProviderTrait>,
-) -> DomainServices {
-    init_domain_services_with_pool_and_search_providers(
-        database,
-        config,
-        organization_service,
-        inference_provider_pool,
-        metrics_service,
-        web_search_provider,
-        None,
-    )
-    .await
-}
-
-/// Inject both hosted search providers into the request-scoped Responses service.
-pub async fn init_domain_services_with_pool_and_search_providers(
-    database: Arc<Database>,
-    config: &ApiConfig,
-    organization_service: Arc<dyn services::organization::OrganizationServiceTrait + Send + Sync>,
-    inference_provider_pool: Arc<services::inference_provider_pool::InferenceProviderPool>,
-    metrics_service: Arc<dyn services::metrics::MetricsServiceTrait>,
-    web_search_provider: Arc<dyn services::responses::tools::WebSearchProviderTrait>,
-    web_context_search_provider: Option<
-        Arc<dyn services::responses::tools::WebContextSearchProviderTrait>,
-    >,
-) -> DomainServices {
-    let mut domain_services = init_domain_services_with_pool(
-        database,
-        config,
-        organization_service.clone(),
-        inference_provider_pool,
-        metrics_service,
-        None,
-    )
-    .await;
-
-    let response_service = Arc::new(services::ResponseService::new(
-        domain_services.completion_service.clone(),
-        Some(web_search_provider.clone()),
-        web_context_search_provider,
-    ));
-
-    domain_services.web_search_provider = web_search_provider;
-    domain_services.response_service = response_service;
-    domain_services
 }
 
 /// Enables smart placement on `pool` when `PLACEMENT_REDIS_PASSWORD` and a
@@ -1211,7 +1120,6 @@ pub fn build_app_with_config_and_options(
         attestation_service: domain_services.attestation_service.clone(),
         usage_service: domain_services.usage_service.clone(),
         internal_usage_pricing: domain_services.internal_usage_pricing.clone(),
-        service_usage_service: domain_services.service_usage_service.clone(),
         files_service: domain_services.files_service.clone(),
         inference_provider_pool: domain_services.inference_provider_pool.clone(),
         metrics_service: domain_services.metrics_service.clone(),
@@ -1269,14 +1177,6 @@ pub fn build_app_with_config_and_options(
     );
     let unsupported_openai_routes = build_unsupported_openai_routes(
         &auth_components.auth_state_middleware,
-        rate_limit_state.clone(),
-    );
-
-    let mcp_routes = build_mcp_routes(
-        domain_services.web_search_provider.clone(),
-        domain_services.service_usage_service.clone(),
-        &auth_components.auth_state_middleware,
-        usage_state.clone(),
         rate_limit_state.clone(),
     );
 
@@ -1376,7 +1276,6 @@ pub fn build_app_with_config_and_options(
                 ),
         )
         .merge(openapi_routes)
-        .merge(mcp_routes)
         .merge(ohttp_root_routes);
 
     with_app_fallbacks_and_layers(router, metrics_state, cors)
@@ -1745,31 +1644,6 @@ pub fn build_unsupported_openai_routes(
         ))
         .layer(from_fn_with_state(
             auth_state_middleware.identity_only(),
-            middleware::auth::auth_middleware_with_workspace_context,
-        ))
-}
-
-pub fn build_mcp_routes(
-    web_search_provider: Arc<dyn services::responses::tools::WebSearchProviderTrait>,
-    service_usage_service: Arc<dyn services::service_usage::ServiceUsageServiceTrait + Send + Sync>,
-    auth_state_middleware: &AuthState,
-    usage_state: middleware::UsageState,
-    rate_limit_state: middleware::RateLimitState,
-) -> Router {
-    let route_state = McpRouteState {
-        web_search_service: Arc::new(WebSearchService::new(
-            web_search_provider,
-            service_usage_service,
-        )),
-        usage_state: usage_state.clone(),
-        rate_limit_state: rate_limit_state.clone(),
-    };
-
-    Router::new()
-        .route("/mcp", post(handle_mcp_request))
-        .with_state(route_state)
-        .layer(from_fn_with_state(
-            auth_state_middleware.clone(),
             middleware::auth::auth_middleware_with_workspace_context,
         ))
 }
@@ -2543,7 +2417,7 @@ mod tests {
     }
 
     #[test]
-    fn test_openapi_responses_advertises_client_tools_and_hosted_search() {
+    fn test_openapi_responses_advertises_client_tools_only() {
         let spec = serde_json::to_value(ApiDoc::openapi()).unwrap();
         let request_tools_schema = &spec["components"]["schemas"]
             ["StatelessCreateResponseRequestSchema"]["properties"]["tools"];
@@ -2561,16 +2435,16 @@ mod tests {
         );
 
         let serialized_tool_schema = serde_json::to_string(response_tool_schema).unwrap();
-        for supported_tool in [
-            "function",
-            "custom",
-            "namespace",
-            "web_search",
-            "web_context_search",
-        ] {
+        for supported_tool in ["function", "custom", "namespace"] {
             assert!(
                 serialized_tool_schema.contains(supported_tool),
                 "typed Responses OpenAPI schema must advertise {supported_tool}"
+            );
+        }
+        for removed_tool in ["\"web_search\"", "\"web_context_search\""] {
+            assert!(
+                !serialized_tool_schema.contains(removed_tool),
+                "typed Responses OpenAPI schema must not advertise {removed_tool}"
             );
         }
         let input_schema = serde_json::to_string(

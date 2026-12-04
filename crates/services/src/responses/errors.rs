@@ -6,9 +6,9 @@ pub enum ResponseError {
     InternalError(String),
     #[error(transparent)]
     Completion(#[from] crate::completions::CompletionError),
-    #[error("Unknown tool: {0}. Available tools are: web_search, web_context_search, file_search. Please use one of these valid tool names")]
+    #[error("Unknown tool: {0}. Please use one of the declared tool names")]
     UnknownTool(String),
-    #[error("Tool call is missing a tool name. Please ensure all tool calls include a valid 'name' field. Available tools: web_search, web_context_search, file_search")]
+    #[error("Tool call is missing a tool name. Please ensure all tool calls include a valid 'name' field.")]
     EmptyToolName,
     #[error("Stream interrupted")]
     StreamInterrupted,

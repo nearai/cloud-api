@@ -468,44 +468,15 @@ fn unsupported_hosted_tools_remain_rejected_on_both_transports() {
 }
 
 #[test]
-fn typed_search_preserves_configuration_alongside_namespaced_client_tools() {
-    for count in [None, Some(0), Some(5), Some(20)] {
-        let mut search = json!({
-            "type": "web_search", "filters": {"allowed_domains": ["example.com"]},
-            "search_context_size": "small", "user_location": {"type": "approximate", "country": "US"}
-        });
-        if let Some(count) = count {
-            search["count"] = json!(count);
-        }
-        let tools = vec![
-            search.clone(),
-            namespace("client", vec![custom("exec")]),
-            json!({"type": "web_context_search"}),
-        ];
-        let (normalized, adapter) = normalize_request(request(tools.clone())).unwrap();
-        assert_eq!(normalized["tools"][0], search);
-        assert_eq!(
-            normalized["tools"][2],
-            json!({"type": "web_context_search"})
-        );
-        assert_eq!(normalized["tools"][1]["type"], "function");
-        let typed: crate::responses::models::CreateResponseRequest =
-            serde_json::from_value(normalized.clone()).unwrap();
-        assert!(typed.validate().is_ok());
-        assert!(typed.validate_stateless().is_ok());
-        let restored = adapter
-            .response(json!({"output": [], "tools": normalized["tools"]}))
-            .unwrap();
-        assert_eq!(restored["tools"], json!(tools));
-        assert!(normalize_native_request(request(tools)).is_err());
-    }
-}
-
-#[test]
-fn search_is_not_allowed_inside_client_namespaces() {
+fn hosted_search_is_rejected_on_the_typed_path_and_not_in_namespaces() {
     for kind in ["web_search", "web_context_search"] {
         let search = json!({"type": kind});
-        assert!(normalize_request(request(vec![search.clone()])).is_ok());
+        assert!(contains_hosted_search_tool(&request(vec![search.clone()])));
+        assert!(contains_hosted_search_tool(&request(vec![
+            function("lookup"),
+            search.clone()
+        ])));
+        assert!(normalize_request(request(vec![search.clone()])).is_err());
         let tools = vec![namespace("client", vec![search])];
         assert!(normalize_request(request(tools.clone())).is_err());
         assert!(normalize_native_request(request(tools.clone())).is_err());
@@ -514,6 +485,13 @@ fn search_is_not_allowed_inside_client_namespaces() {
         ]}))
         .is_err());
     }
+    assert!(!contains_hosted_search_tool(&request(vec![
+        function("web_search"),
+        custom("web_context_search")
+    ])));
+    assert!(!contains_hosted_search_tool(
+        &json!({"model": "test", "tools": null})
+    ));
 }
 
 #[test]
@@ -551,50 +529,6 @@ fn native_search_accepts_only_web_search_without_relaxing_client_tool_validation
             {"type":"additional_tools", "role":"developer", "tools":tools}
         ]}))
         .is_err());
-    }
-}
-
-#[test]
-fn search_name_collisions_are_rejected_without_reserving_client_names() {
-    for kind in ["web_search", "web_context_search"] {
-        let search = json!({"type": kind});
-        for tools in [
-            vec![search.clone(), function(kind)],
-            vec![function(kind), search.clone()],
-        ] {
-            assert!(normalize_request(request(tools))
-                .unwrap_err()
-                .contains("conflicts"));
-        }
-        let (client_only, _) = normalize_request(request(vec![function(kind)])).unwrap();
-        assert_eq!(client_only["tools"][0], function(kind));
-        let (namespaced, _) = normalize_request(request(vec![
-            search.clone(),
-            namespace("client", vec![function(kind)]),
-        ]))
-        .unwrap();
-        assert_ne!(namespaced["tools"][1]["name"], kind);
-        let (custom_tool, _) =
-            normalize_request(request(vec![search.clone(), custom(kind)])).unwrap();
-        assert_ne!(custom_tool["tools"][1]["name"], kind);
-    }
-}
-
-#[test]
-fn named_function_choice_can_select_a_declared_cloud_search() {
-    for kind in ["web_search", "web_context_search"] {
-        for choice in [
-            json!({"type": "function", "name": kind}),
-            json!({"type": "function", "function": {"name": kind}}),
-        ] {
-            let mut body = request(vec![json!({"type": kind})]);
-            body["tool_choice"] = choice;
-            let (normalized, _) = normalize_request(body).unwrap();
-            assert_eq!(
-                normalized["tool_choice"],
-                json!({"type": "function", "function": {"name": kind}})
-            );
-        }
     }
 }
 

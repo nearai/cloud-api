@@ -90,11 +90,6 @@ pub enum ToolOutput {
     /// Plain text response (tool results, errors, etc.)
     Text(String),
 
-    /// Web search results with structured source data
-    WebSearch {
-        sources: Vec<super::ports::WebSearchResult>,
-    },
-
     /// File search results with structured data
     FileSearch {
         /// Raw search results
@@ -507,13 +502,6 @@ mod tests {
         match text_output {
             ToolOutput::Text(s) => assert_eq!(s, "hello"),
             _ => panic!("Expected Text"),
-        }
-
-        // WebSearch variant - just sources, no formatted
-        let web_output = ToolOutput::WebSearch { sources: vec![] };
-        match web_output {
-            ToolOutput::WebSearch { sources } => assert!(sources.is_empty()),
-            _ => panic!("Expected WebSearch"),
         }
 
         // FileSearch variant - just results, no formatted

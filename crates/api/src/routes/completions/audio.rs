@@ -324,7 +324,7 @@ pub async fn audio_transcriptions(
                 )
             };
 
-            // Record usage synchronously - fail the request if usage recording fails
+            // Publish usage synchronously - fail the request if publishing fails
             if services::usage_sink::record(
                 app_state.usage_service.as_ref(),
                 usage_request,
@@ -337,7 +337,7 @@ pub async fn audio_transcriptions(
                 tracing::error!(
                     %organization_id,
                     %workspace_id,
-                    "Failed to record audio transcription usage"
+                    "Failed to publish audio transcription usage"
                 );
                 return (
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -354,7 +354,7 @@ pub async fn audio_transcriptions(
                 %organization_id,
                 %workspace_id,
                 duration_seconds,
-                "Audio transcription completed and usage recorded successfully"
+                "Audio transcription completed and usage published"
             );
 
             let response = if requested_response_format.as_deref() == Some("text") {

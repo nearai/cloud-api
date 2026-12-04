@@ -57,7 +57,7 @@ services:
   # checks that. The DB secret is a file mounted read-only (dev credentials, the same values as
   # POSTGRES_PASSWORD above); the password is not passed in the environment or on argv.
   schema:
-    image: ${CLOUD_PLATFORM_IMAGE:-ghcr.io/nearai/cloud-platform@sha256:6a0fd80c193fadb48294804e56ecafa20d27b71319ef71455279fcb16b82544c}
+    image: ${CLOUD_PLATFORM_IMAGE:-ghcr.io/nearai/cloud-platform@sha256:3a334203e75be07174fe12b1f55b5de1a3d5a491cce47c7ba519ee59bd984b68}
     command: ["migrate"]
     restart: "no"
     environment:

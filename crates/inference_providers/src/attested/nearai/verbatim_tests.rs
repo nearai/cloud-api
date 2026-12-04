@@ -1305,3 +1305,141 @@ async fn chat_response_without_header_downgrades_observed_verbatim() {
     assert_ne!(chat_reqs[1].body.as_slice(), raw);
     assert_eq!(chat_reqs[1].headers["x-request-hash"], "hash-2");
 }
+
+#[tokio::test]
+async fn headerless_error_does_not_downgrade_supported_indexed_backend() {
+    let upstream = MockServer::start().await;
+    let port = upstream.address().port();
+
+    // First non-streaming call hits a headerless 503 (e.g. front proxy error),
+    // second call succeeds with the verbatim capability header.
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(503).set_body_string("service unavailable"))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(chat_ok_template(true))
+        .expect(1)
+        .mount(&upstream)
+        .await;
+
+    struct SupportedAtVerifyVerifier {
+        addr: std::net::SocketAddr,
+    }
+
+    #[async_trait]
+    impl crate::BackendVerifier for SupportedAtVerifyVerifier {
+        async fn create_verified_client(
+            &self,
+            _base_url: &str,
+        ) -> Result<Client, crate::BackendVerifyError> {
+            unreachable!("Fleet calls create_verified_client_with_capabilities")
+        }
+
+        async fn create_verified_client_with_capabilities(
+            &self,
+            base_url: &str,
+        ) -> Result<crate::VerifiedBackendClient, crate::BackendVerifyError> {
+            let host = reqwest::Url::parse(base_url)
+                .unwrap()
+                .host_str()
+                .unwrap()
+                .to_string();
+            let client = Client::builder().resolve(&host, self.addr).build().unwrap();
+            Ok(crate::VerifiedBackendClient {
+                client,
+                verbatim_request: crate::VerbatimRequestSupport::Supported,
+            })
+        }
+    }
+
+    let provider = Provider::new_with_verifier(
+        Config {
+            base_url: format!("{}://model.fleet.test:{port}", "http"),
+            api_key: Some("synthetic-backend-token".into()),
+            completion_timeout_seconds: 5,
+            control_timeout_seconds: 5,
+        },
+        Arc::new(std::sync::RwLock::new(FingerprintState::Bootstrap)),
+        Arc::new(SupportedAtVerifyVerifier {
+            addr: *upstream.address(),
+        }),
+    );
+    provider.set_backend_count(2);
+    provider
+        .fleet
+        .set_backend_keys(HashMap::from([("key-i0".to_string(), vec![0])]));
+
+    let raw =
+        br#"{  "temperature": 0.25 , "model": "synthetic-model", "messages": [{"role": "user", "content": "hello"}] }"#;
+
+    let mut p1 = verbatim_params(raw, false);
+    p1.extra
+        .insert("x_model_pub_key".to_string(), json!("key-i0"));
+    assert!(provider.chat_completion(p1, "hash-1".into()).await.is_err());
+    assert_eq!(
+        provider.fleet.index_verbatim(0),
+        crate::VerbatimRequestSupport::Supported
+    );
+
+    let mut p2 = verbatim_params(raw, false);
+    p2.extra
+        .insert("x_model_pub_key".to_string(), json!("key-i0"));
+    provider.chat_completion(p2, "hash-2".into()).await.unwrap();
+
+    let requests = upstream.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 2);
+    for request in &requests {
+        assert_eq!(request.body.as_slice(), raw);
+        assert!(!request.headers.contains_key("x-request-hash"));
+        assert_eq!(request.headers[CACHE_SALT_HEADER], "org-derived-salt-0123");
+    }
+}
+
+#[tokio::test]
+async fn headerless_error_does_not_downgrade_supported_fallback_backend() {
+    let upstream = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(429).set_body_string("rate limited"))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(chat_ok_template(true))
+        .expect(1)
+        .mount(&upstream)
+        .await;
+
+    let provider = snapshot_provider(upstream.uri());
+    provider.fleet.observe_fallback_verbatim(true);
+
+    let raw = br#"{  "temperature": 0.1 , "model": "synthetic-model", "messages": [{"role": "user", "content": "hi"}] }"#;
+    assert!(provider
+        .chat_completion(verbatim_params(raw, false), "hash-1".into())
+        .await
+        .is_err());
+    assert_eq!(
+        provider.fleet.fallback_verbatim_support(),
+        crate::VerbatimRequestSupport::Supported
+    );
+
+    provider
+        .chat_completion(verbatim_params(raw, false), "hash-2".into())
+        .await
+        .unwrap();
+
+    let requests = upstream.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 2);
+    for request in &requests {
+        assert_eq!(request.body.as_slice(), raw);
+        assert!(!request.headers.contains_key("x-request-hash"));
+    }
+}

@@ -1,8 +1,8 @@
 //! Cloud-platform wiring. The connection settings are the only switch: with
 //! `CLOUD_PLATFORM_URL` and `CLOUD_PLATFORM_API_KEY_FILE` both unset, nothing
 //! here is constructed and every service keeps its local implementation. With
-//! both set, the catalog, the chat-signature read and `/v1/check_api_key` are
-//! served by the cloud-platform adapters. The chat-signature read falls back
+//! both set, the catalog, the chat-signature read, `/v1/check_api_key` and web
+//! search pricing and usage are served by the cloud-platform adapters. The chat-signature read falls back
 //! to the local read when cloud-platform cannot answer or no caller key is in
 //! scope (see `database::cp_client::signature`).
 
@@ -16,11 +16,12 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use database::cp_client::{
     ApiKeyVerdicts, CatalogModels, ChatSignatureReads, CpClient, CpClientConfig,
-    InvalidatesCatalog, Verdict,
+    InvalidatesCatalog, PlatformServiceUsage, Verdict,
 };
 use services::attestation::ports::AttestationRepository;
 use services::metrics::MetricsServiceTrait;
 use services::models::{ModelsRepository, ModelsServiceImpl, ModelsServiceTrait};
+use services::service_usage::ServiceUsageServiceTrait;
 
 use crate::models::ErrorResponse;
 
@@ -109,6 +110,17 @@ pub fn check_api_key_verdicts(
     cloud_platform: Option<&CloudPlatform>,
 ) -> Option<Arc<ApiKeyVerdicts>> {
     cloud_platform.map(|cp| Arc::new(ApiKeyVerdicts::new(cp.client.clone(), cp.check_api_key_ttl)))
+}
+
+/// Web search pricing and usage: the platform API when configured, else the local service.
+pub fn service_usage_service(
+    local: Arc<dyn ServiceUsageServiceTrait + Send + Sync>,
+    cloud_platform: Option<&CloudPlatform>,
+) -> Arc<dyn ServiceUsageServiceTrait + Send + Sync> {
+    match cloud_platform {
+        Some(cp) => Arc::new(PlatformServiceUsage::new(cp.client.clone())),
+        None => local,
+    }
 }
 
 enum BearerError {

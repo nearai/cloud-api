@@ -682,9 +682,12 @@ pub async fn init_domain_services_with_pool(
         org_service_usage_repo,
     ))
         as Arc<dyn services::service_usage::ports::ServiceUsageRepositoryTrait>;
-    let service_usage_service = Arc::new(services::service_usage::ServiceUsageService::new(
-        service_usage_repo,
-    ));
+    let service_usage_service = cloud_platform::service_usage_service(
+        Arc::new(services::service_usage::ServiceUsageService::new(
+            service_usage_repo,
+        )),
+        cloud_platform.as_ref(),
+    );
 
     let aml_repository = Arc::new(database::repositories::PostgresAmlRepository::new(
         database.pool().clone(),

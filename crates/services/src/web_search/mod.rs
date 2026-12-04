@@ -162,7 +162,8 @@ impl WebSearchService {
                 service_id,
                 cost_per_unit,
                 quantity: 1,
-                inference_id: None,
+                // One id per search: a repeated record of it is not charged twice.
+                inference_id: Some(Uuid::new_v4()),
             })
             .await
             .map_err(|err| match err {
@@ -186,5 +187,89 @@ impl WebSearchService {
                 })
                 .collect(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::responses::tools::WebSearchResult;
+    use std::sync::Mutex;
+
+    struct Provider;
+
+    #[async_trait::async_trait]
+    impl WebSearchProviderTrait for Provider {
+        async fn search(
+            &self,
+            _params: WebSearchParams,
+        ) -> Result<Vec<WebSearchResult>, WebSearchError> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[derive(Default)]
+    struct Usage {
+        recorded: Mutex<Vec<Option<Uuid>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ServiceUsageServiceTrait for Usage {
+        async fn get_active_service_pricing(
+            &self,
+            _service_name: &str,
+        ) -> anyhow::Result<Option<(Uuid, i64)>> {
+            Ok(Some((Uuid::new_v4(), 5)))
+        }
+
+        async fn record_service_usage_with_pricing(
+            &self,
+            params: &RecordServiceUsageWithPricingParams,
+        ) -> Result<(), ServiceUsageError> {
+            self.recorded.lock().unwrap().push(params.inference_id);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn each_search_records_usage_under_its_own_inference_id() {
+        let usage = Arc::new(Usage::default());
+        let service = WebSearchService::new(Arc::new(Provider), usage.clone());
+        for _ in 0..2 {
+            service
+                .execute(
+                    WebSearchRequest {
+                        query: "q".to_string(),
+                        country: None,
+                        search_lang: None,
+                        ui_lang: None,
+                        count: None,
+                        offset: None,
+                        safesearch: None,
+                        freshness: None,
+                        text_decorations: None,
+                        spellcheck: None,
+                        units: None,
+                        extra_snippets: None,
+                        summary: None,
+                        result_filter: None,
+                        goggles: None,
+                        enable_rich_callback: None,
+                        include_fetch_metadata: None,
+                        operators: None,
+                    },
+                    WebSearchUsageContext {
+                        organization_id: Uuid::new_v4(),
+                        workspace_id: Uuid::new_v4(),
+                        api_key_id: Uuid::new_v4(),
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        let recorded = usage.recorded.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert!(recorded[0].is_some() && recorded[1].is_some());
+        assert_ne!(recorded[0], recorded[1]);
     }
 }

@@ -53,16 +53,22 @@ pub enum CallType {
     /// The per-request key and credit decision. Its own breaker, so a slow or
     /// failing decision call never opens the breaker of the key-check route.
     Authorize,
+    /// Reads the price of a platform service (`GET /v1/internal/service-pricing/{name}`).
+    ServicePricingRead,
+    /// Records usage of a platform service for the caller (`POST /v1/internal/service-usage`).
+    ServiceUsage,
 }
 
 impl CallType {
-    const ALL: [CallType; 6] = [
+    const ALL: [CallType; 8] = [
         CallType::CatalogRead,
         CallType::ModelAccessRead,
         CallType::SignatureRead,
         CallType::SignatureWrite,
         CallType::CheckApiKey,
         CallType::Authorize,
+        CallType::ServicePricingRead,
+        CallType::ServiceUsage,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -73,6 +79,8 @@ impl CallType {
             Self::SignatureWrite => "signature_write",
             Self::CheckApiKey => "check_api_key",
             Self::Authorize => "authorize",
+            Self::ServicePricingRead => "service_pricing_read",
+            Self::ServiceUsage => "service_usage",
         }
     }
 
@@ -89,12 +97,14 @@ impl CallType {
             | Self::SignatureRead
             | Self::SignatureWrite
             | Self::CheckApiKey
-            | Self::Authorize => 1024 * 1024,
+            | Self::Authorize
+            | Self::ServicePricingRead
+            | Self::ServiceUsage => 1024 * 1024,
         }
     }
 
     fn is_write(self) -> bool {
-        matches!(self, Self::SignatureWrite)
+        matches!(self, Self::SignatureWrite | Self::ServiceUsage)
     }
 }
 
@@ -294,7 +304,7 @@ pub struct CpClient {
     service_key: Option<String>,
     read_timeout: Duration,
     write_timeout: Duration,
-    breakers: [Breaker; 6],
+    breakers: [Breaker; 8],
     metrics: Option<Arc<dyn MetricsServiceTrait>>,
 }
 
@@ -338,6 +348,8 @@ impl CpClient {
             read_timeout: config.read_timeout,
             write_timeout: config.write_timeout,
             breakers: [
+                breaker(),
+                breaker(),
                 breaker(),
                 breaker(),
                 breaker(),

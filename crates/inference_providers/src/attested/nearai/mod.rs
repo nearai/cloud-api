@@ -1,5 +1,6 @@
 use crate::retry_admission::RequestAdmissionExt;
 mod attestation;
+pub mod ephemeral;
 mod fleet;
 mod placement_report;
 mod prefix_router;
@@ -326,6 +327,7 @@ pub(crate) mod encryption_headers {
     pub const MODEL_PUB_KEY: &str = "x_model_pub_key";
     /// Key for encryption version (x-encryption-version header)
     pub const ENCRYPTION_VERSION: &str = "x_encryption_version";
+    pub const KEY_MODE: &str = "x_key_mode";
     /// Key for full field encryption opt-in (x-encrypt-all-fields header)
     pub const ENCRYPT_ALL_FIELDS: &str = "x_encrypt_all_fields";
 }
@@ -362,6 +364,7 @@ pub fn contains_stripped_internal_keys(
                 encryption_headers::CLIENT_PUB_KEY,
                 encryption_headers::MODEL_PUB_KEY,
                 encryption_headers::ENCRYPTION_VERSION,
+                encryption_headers::KEY_MODE,
                 encryption_headers::ENCRYPT_ALL_FIELDS,
             ]
             .iter(),
@@ -1210,6 +1213,11 @@ impl Fleet {
         timeout: Duration,
         use_admission: bool,
     ) -> Result<(reqwest::Response, Option<usize>), CompletionError> {
+        if ephemeral::requested(headers) {
+            return self
+                .send_ephemeral(path, headers.clone(), body, timeout)
+                .await;
+        }
         let is_v4 = headers_are_e2ee_v4(headers);
         if is_v4 {
             self.ensure_strict_v4_pin(pinned_pub_key)?;
@@ -1467,6 +1475,21 @@ impl Fleet {
         {
             if let Ok(value) = HeaderValue::from_str(val) {
                 headers.insert("X-Encrypt-All-Fields", value);
+            }
+        }
+
+        if extra
+            .remove(encryption_headers::KEY_MODE)
+            .as_ref()
+            .and_then(|mode| mode.as_str())
+            == Some("ephemeral")
+        {
+            headers.insert("X-Key-Mode", HeaderValue::from_static("ephemeral"));
+            if let Some(key) = pinned_pub_key
+                .as_deref()
+                .and_then(|key| HeaderValue::from_str(key).ok())
+            {
+                headers.insert("X-Model-Pub-Key", key);
             }
         }
 
@@ -2414,6 +2437,41 @@ impl InferenceProvider for Fleet {
         self.apply_discovery_push(push)
     }
 
+    fn chat_signature_algorithms(&self, chat_id: &str) -> &'static [&'static str] {
+        if self
+            .ephemeral_receipts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(chat_id)
+        {
+            &["ed25519"]
+        } else {
+            &["ecdsa", "ed25519"]
+        }
+    }
+
+    async fn resolve_ephemeral_model_key(
+        &self,
+        model: &str,
+        key: &str,
+    ) -> Result<bool, CompletionError> {
+        self.resolve_ephemeral_route(model, key).await
+    }
+
+    async fn get_ephemeral_attestation_reports(
+        &self,
+        model: String,
+        nonce: String,
+        signing_address: Option<String>,
+    ) -> Result<Vec<serde_json::Map<String, serde_json::Value>>, AttestationError> {
+        self.collect_attestation_reports(attestation::ReportQuery::ephemeral(
+            model,
+            nonce,
+            signing_address,
+        ))
+        .await
+    }
+
     async fn get_attestation_report(
         &self,
         model: String,
@@ -2580,6 +2638,37 @@ impl InferenceProvider for Fleet {
             cache_salt_header,
             is_stream: true,
         };
+
+        if ephemeral::requested(&payload.base_headers) {
+            let raw = payload.raw_body.clone().ok_or_else(|| {
+                CompletionError::CompletionError(
+                    "Ephemeral encryption requires a verbatim request".into(),
+                )
+            })?;
+            let (headers, _) = payload.headers_and_body(true, None)?;
+            let (response, index) = self
+                .send_ephemeral(
+                    "/v1/chat/completions",
+                    headers,
+                    raw,
+                    self.config.completion_timeout(),
+                )
+                .await?;
+            self.pending_ephemeral_receipts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(request_hash.clone());
+            if let Some(index) = index {
+                self.pending_rotation
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(request_hash, index as u64);
+            }
+            return Ok(Box::pin(crate::new_v4_sse_parser(
+                response.bytes_stream(),
+                true,
+            )));
+        }
 
         let is_v4 = payload.is_e2ee_v4();
         if is_v4 {
@@ -2849,6 +2938,36 @@ impl InferenceProvider for Fleet {
                 CompletionError::CompletionError(format_error_chain(&e))
             }
         };
+
+        if ephemeral::requested(&payload.base_headers) {
+            let raw = payload.raw_body.clone().ok_or_else(|| {
+                CompletionError::CompletionError(
+                    "Ephemeral encryption requires a verbatim request".into(),
+                )
+            })?;
+            let (headers, _) = payload.headers_and_body(true, None)?;
+            let (response, index) = self
+                .send_ephemeral("/v1/chat/completions", headers, raw, timeout)
+                .await?;
+            let raw_bytes = response.bytes().await.map_err(map_send_err)?.to_vec();
+            let response = crate::parse_v4_chat_completion_response(&raw_bytes)
+                .map_err(CompletionError::InvalidResponse)?;
+            self.ephemeral_receipts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(response.id.clone());
+            if let Some(index) = index {
+                self.signature_rotation
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(response.id.clone(), index as u64);
+            }
+            return Ok(ChatCompletionResponseWithBytes {
+                response,
+                raw_bytes,
+                serving: crate::ServingProvider::of(self),
+            });
+        }
 
         let is_v4 = payload.is_e2ee_v4();
         if is_v4 {
@@ -3679,6 +3798,29 @@ impl InferenceProvider for Provider {
     fn placement_tier(&self) -> Option<placement::policy::Tier> {
         self.fleet.placement_tier()
     }
+    fn chat_signature_algorithms(&self, chat_id: &str) -> &'static [&'static str] {
+        self.fleet.chat_signature_algorithms(chat_id)
+    }
+
+    async fn resolve_ephemeral_model_key(
+        &self,
+        model: &str,
+        key: &str,
+    ) -> Result<bool, CompletionError> {
+        self.fleet.resolve_ephemeral_route(model, key).await
+    }
+
+    async fn get_ephemeral_attestation_reports(
+        &self,
+        model: String,
+        nonce: String,
+        signing_address: Option<String>,
+    ) -> Result<Vec<serde_json::Map<String, serde_json::Value>>, AttestationError> {
+        self.fleet
+            .get_ephemeral_attestation_reports(model, nonce, signing_address)
+            .await
+    }
+
     async fn get_attestation_report(
         &self,
         model: String,

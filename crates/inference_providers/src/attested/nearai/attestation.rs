@@ -25,6 +25,8 @@ pub(super) struct ReportQuery {
     signing_address: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     include_tls_fingerprint: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key_mode: Option<&'static str>,
 }
 
 impl ReportQuery {
@@ -41,7 +43,34 @@ impl ReportQuery {
             nonce,
             signing_address,
             include_tls_fingerprint: include_tls_fingerprint.then_some(true),
+            key_mode: None,
         }
+    }
+
+    pub(super) fn ephemeral_lookup(model: String, signing_address: String) -> Self {
+        let mut query = Self::new(
+            model,
+            Some("ed25519".into()),
+            None,
+            Some(signing_address),
+            false,
+        );
+        query.key_mode = Some("ephemeral");
+
+        query
+    }
+
+    pub(super) fn ephemeral(model: String, nonce: String, signing_address: Option<String>) -> Self {
+        let mut query = Self::new(
+            model,
+            Some("ed25519".into()),
+            Some(nonce),
+            signing_address,
+            false,
+        );
+        query.key_mode = Some("ephemeral");
+
+        query
     }
 }
 
@@ -67,6 +96,18 @@ impl Fleet {
             .await
             .map_err(|e| AttestationError::FetchError(e.without_url().to_string()))?;
 
+        if query.key_mode.is_some() && response.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE
+        {
+            let body: Value = response.json().await.unwrap_or_default();
+            if body.pointer("/error/type").and_then(Value::as_str)
+                == Some("ephemeral_model_key_unavailable")
+            {
+                return Err(AttestationError::ProviderNotFound(query.model.clone()));
+            }
+            return Err(AttestationError::FetchError(
+                "Backend attestation is temporarily unavailable (HTTP 503)".into(),
+            ));
+        }
         if response.status() == reqwest::StatusCode::NOT_FOUND {
             if query.signing_address.is_none() {
                 return Err(AttestationError::FetchError(format!(
@@ -99,10 +140,15 @@ impl Fleet {
         query: ReportQuery,
     ) -> Result<Vec<Map<String, Value>>, AttestationError> {
         let Some(parts) = self.attestation_rotation_parts() else {
-            return self
+            let report = self
                 .fetch_attestation_at(&self.client, &self.config.base_url, &query)
-                .await
-                .map(|report| vec![report]);
+                .await?;
+            if query.key_mode.is_some()
+                && !self.observe_ephemeral_report(None, &report, &query.model)
+            {
+                return Err(AttestationError::ProviderNotFound(query.model));
+            }
+            return Ok(vec![report]);
         };
 
         // The registry's base-domain certificate is not a model CVM's SPKI.
@@ -165,7 +211,7 @@ impl Fleet {
             )));
         }
 
-        let reports: Vec<Option<Map<String, Value>>> = stream::iter(0..count)
+        let found: Vec<Option<Map<String, Value>>> = stream::iter(0..count)
             .map(|index| async move {
                 let url = rotation::rotation_base_url(parts, index as u64).ok_or_else(|| {
                     AttestationError::FetchError("Cannot build backend attestation URL".into())
@@ -175,6 +221,9 @@ impl Fleet {
                     .await
                 {
                     Ok(report) => Ok(Some(report)),
+                    Err(AttestationError::ProviderNotFound(_)) if query.key_mode.is_some() => {
+                        Ok(None)
+                    }
                     Err(AttestationError::SigningAddressNotFound(_))
                         if query.signing_address.is_some() =>
                     {
@@ -205,7 +254,16 @@ impl Fleet {
                 "Backend count changed during attestation collection".into(),
             ));
         }
-        let reports: Vec<_> = reports.into_iter().flatten().collect();
+        let reports: Vec<_> = found
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, report)| {
+                report.filter(|report| {
+                    query.key_mode.is_none()
+                        || self.observe_ephemeral_report(Some(index), report, &query.model)
+                })
+            })
+            .collect();
         if reports.is_empty() {
             return Err(AttestationError::SigningAddressNotFound(
                 query.signing_address.clone().unwrap_or_default(),

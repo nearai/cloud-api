@@ -196,7 +196,7 @@ pub async fn chat_completions(
     // Extract and validate encryption headers, enforce min_e2ee_version, and record metrics
     // before body validation so E2EE v4 envelopes without plaintext `messages` are accepted
     // and disallowed outer fields (such as `provider`) fail closed immediately.
-    let encryption_headers = match crate::routes::common::validate_encryption_headers_with_policy(
+    let encryption_headers = match crate::routes::common::validate_chat_encryption_headers(
         &headers,
         app_state.config.min_e2ee_version,
         Some(app_state.metrics_service.as_ref()),
@@ -341,6 +341,7 @@ pub(super) async fn chat_completions_inner(
     service_request.session_hint = session_hint_from_headers(&headers);
 
     // Add validated headers to service_request.extra
+    let ephemeral_keys = encryption_headers.key_mode.is_some();
     insert_encryption_headers(&encryption_headers, &mut service_request.extra);
     let e2ee_active = e2ee_requested(&encryption_headers);
     let include_stream_usage_in_response = chat_stream_include_usage_requested(&request);
@@ -1389,14 +1390,7 @@ pub(super) async fn chat_completions_inner(
                     .body(Body::from_stream(byte_stream))
                     .unwrap()
             }
-            Err(domain_error) => {
-                let status_code = map_domain_error_to_status(&domain_error);
-                (
-                    status_code,
-                    ResponseJson::<ErrorResponse>(domain_error.into()),
-                )
-                    .into_response()
-            }
+            Err(domain_error) => chat_completion_error_response(domain_error, ephemeral_keys),
         }
     } else {
         // Call the non-streaming completion service
@@ -1567,14 +1561,23 @@ pub(super) async fn chat_completions_inner(
 
                 response_builder.body(Body::from(body_bytes)).unwrap()
             }
-            Err(domain_error) => {
-                let status_code = map_domain_error_to_status(&domain_error);
-                (
-                    status_code,
-                    ResponseJson::<ErrorResponse>(domain_error.into()),
-                )
-                    .into_response()
-            }
+            Err(domain_error) => chat_completion_error_response(domain_error, ephemeral_keys),
         }
     }
+}
+
+fn chat_completion_error_response(
+    error: services::completions::CompletionError,
+    ephemeral: bool,
+) -> Response {
+    let status = map_domain_error_to_status(&error);
+    let mut response = (status, ResponseJson::<ErrorResponse>(error.into())).into_response();
+    if ephemeral {
+        response.headers_mut().insert(
+            crate::routes::common::HEADER_SHOULD_RETRY,
+            header::HeaderValue::from_static(crate::routes::common::SHOULD_RETRY_FALSE),
+        );
+    }
+
+    response
 }

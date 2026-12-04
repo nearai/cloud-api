@@ -235,6 +235,15 @@ impl From<CompletionError> for crate::models::ErrorResponse {
                 status_code,
                 message,
             } => {
+                if status_code == 409
+                    && message == inference_providers::attested::nearai::ephemeral::STALE_MODEL_KEY
+                {
+                    return ErrorResponse::with_code(
+                        "The model key is no longer available. Refresh attestation before retrying.".into(),
+                        "invalid_request_error".into(),
+                        message,
+                    );
+                }
                 let error_type = match status_code {
                     502 => "bad_gateway",
                     503 => "service_overloaded",

@@ -35,6 +35,8 @@ pub struct AttestationQuery {
     pub signing_algo: Option<String>,
     pub nonce: Option<String>,
     pub signing_address: Option<String>,
+    /// Request a process-scoped model key (NEAR Ed25519 only).
+    pub key_mode: Option<String>,
     /// Include the TLS certificate SPKI fingerprint in the report-data binding.
     /// Defaults to false; when true, report_data[..32] = SHA256(signing_address || tls_cert_fingerprint).
     pub include_tls_fingerprint: Option<bool>,
@@ -235,9 +237,25 @@ pub async fn get_attestation_report(
         }
     };
 
-    let report = state
-        .attestation_service
-        .get_attestation_report(
+    let report = if let Some(mode) = params.key_mode.as_deref() {
+        let valid = mode == "ephemeral"
+            && params.signing_algo.as_deref().is_none_or(|algo| algo.eq_ignore_ascii_case("ed25519"))
+            && matches!(provider_filter, None | Some(ProviderFilter::Near))
+            && !params.include_tls_fingerprint.unwrap_or(false);
+        let (Some(model), Some(nonce), true) = (params.model, params.nonce, valid) else {
+            return Err(error_response(
+                StatusCode::BAD_REQUEST,
+                "Ephemeral attestation requires a model, a caller nonce, and the NEAR Ed25519 profile".to_string(),
+                "invalid_request_error",
+                Some("key_mode"),
+            ));
+        };
+
+        state.attestation_service
+            .get_ephemeral_attestation_report(model, nonce, params.signing_address, caller)
+            .await
+    } else {
+        state.attestation_service.get_attestation_report(
             params.model,
             params.signing_algo,
             params.nonce,
@@ -245,9 +263,9 @@ pub async fn get_attestation_report(
             params.include_tls_fingerprint.unwrap_or(false),
             provider_filter,
             caller,
-        )
-        .await
-        .map_err(attestation_report_error_response)?;
+        ).await
+    }
+    .map_err(attestation_report_error_response)?;
 
     let mut response: AttestationResponse = report.into();
     if let Some(ohttp) = &state.ohttp_attestation {

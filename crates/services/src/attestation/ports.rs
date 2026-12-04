@@ -105,6 +105,16 @@ pub trait AttestationServiceTrait: Send + Sync {
         caller: ModelCaller,
     ) -> Result<AttestationReport, AttestationError>;
 
+    async fn get_ephemeral_attestation_report(
+        &self,
+        model: String,
+        _nonce: String,
+        _signing_address: Option<String>,
+        _caller: ModelCaller,
+    ) -> Result<AttestationReport, AttestationError> {
+        Err(AttestationError::UnknownModel(model))
+    }
+
     /// Intel Trust Authority tokens for the gateway and, when the query names
     /// one, a model. Served to the public: the model is resolved for an
     /// anonymous caller, so an unlisted model is reported as `UnknownModel`.

@@ -3776,6 +3776,7 @@ impl InferenceProviderPool {
             model_pub_key,
             needs_client_e2ee,
             false,
+            false,
             hints,
             provider_fn,
         )
@@ -3790,6 +3791,7 @@ impl InferenceProviderPool {
         model_pub_key: Option<&str>,
         needs_client_e2ee: bool,
         is_e2ee_v4: bool,
+        ephemeral: bool,
         hints: &ChatRoutingHints,
         provider_fn: F,
     ) -> Result<ServedProviderResult<T>, CompletionError>
@@ -3799,6 +3801,59 @@ impl InferenceProviderPool {
     {
         let operation = operation.into();
         let operation_name = operation.name();
+        if ephemeral {
+            let pin = model_pub_key.ok_or_else(|| {
+                CompletionError::NoPubKeyProvider("Missing ephemeral model key".into())
+            })?;
+            let providers = self
+                .get_providers_with_fallback(model_id, None, hints)
+                .await
+                .unwrap_or_default();
+            let mut discovery_error = None;
+            for provider in providers
+                .into_iter()
+                .filter(|provider| provider.tier() == inference_providers::ProviderTier::Near)
+            {
+                match provider.resolve_ephemeral_model_key(model_id, pin).await {
+                    Ok(true) => {
+                        let provider_attribution =
+                            served_provider_attribution(provider.as_ref(), false);
+                        let dispatch = || provider_fn(provider.clone());
+                        let result = if operation.requires_admission() {
+                            crate::usage::budget::run_provider_attempt(
+                                provider.provider_source(),
+                                dispatch,
+                            )
+                            .await
+                            .map_err(crate::usage::budget::completion_error)?
+                        } else {
+                            dispatch().await
+                        };
+                        if result.is_err() {
+                            inference_providers::retry_admission::attempt_failed().await;
+                        }
+
+                        let value = result?;
+                        return Ok(ServedProviderResult {
+                            value,
+                            provider,
+                            provider_attribution,
+                        });
+                    }
+                    Ok(false) => {}
+                    Err(error) => discovery_error = Some(error),
+                }
+            }
+            return Err(
+                discovery_error.unwrap_or_else(|| CompletionError::HttpError {
+                    status_code: 409,
+                    message: inference_providers::attested::nearai::ephemeral::STALE_MODEL_KEY
+                        .to_string(),
+                    is_external: false,
+                }),
+            );
+        }
+
         let providers = match self
             .get_providers_with_fallback(model_id, model_pub_key, hints)
             .await
@@ -4622,6 +4677,53 @@ impl InferenceProviderPool {
             .unwrap_or_else(|| AttestationError::ProviderNotFound(model)))
     }
 
+    pub async fn get_ephemeral_attestation_reports(
+        &self,
+        model: String,
+        nonce: String,
+        signing_address: Option<String>,
+        long_context_allowed: bool,
+    ) -> Result<Vec<serde_json::Map<String, serde_json::Value>>, AttestationError> {
+        let providers = self
+            .get_providers_for_model(&model)
+            .await
+            .ok_or_else(|| AttestationError::ProviderNotFound(model.clone()))?;
+        let providers = if long_context_allowed {
+            providers
+        } else {
+            self.drop_long_context_tier(&model, providers)
+        };
+        let collections = futures::future::join_all(
+            providers
+                .iter()
+                .filter(|provider| provider.tier() == inference_providers::ProviderTier::Near)
+                .map(|provider| {
+                    provider.get_ephemeral_attestation_reports(
+                        model.clone(),
+                        nonce.clone(),
+                        signing_address.clone(),
+                    )
+                }),
+        )
+        .await;
+        let mut reports = Vec::new();
+        let mut last_error = None;
+        for result in collections {
+            match result {
+                Ok(batch) => reports.extend(batch.into_iter().map(|mut report| {
+                    report.remove("all_attestations");
+                    report
+                })),
+                Err(error) => last_error = Some(error),
+            }
+        }
+
+        if reports.is_empty() {
+            return Err(last_error.unwrap_or(AttestationError::ProviderNotFound(model)));
+        }
+        Ok(reports)
+    }
+
     /// `provider_filter`: when `Some`, only providers matching the filter (NEAR tier,
     /// or attested 3P of the given source) are tried. NEAR reports cover every
     /// registered NEAR fleet for the model; other sources retain first-success
@@ -4945,6 +5047,7 @@ impl InferenceProviderPool {
                 model_pub_key,
                 needs_client_e2ee,
                 is_e2ee_v4,
+                params.extra.get(encryption_headers::KEY_MODE).and_then(|mode| mode.as_str()) == Some("ephemeral"),
                 &hints,
                 |provider| {
                     let params = params_for_provider.clone();
@@ -5153,6 +5256,11 @@ impl InferenceProviderPool {
                 model_pub_key,
                 needs_client_e2ee || is_e2ee_v4,
                 is_e2ee_v4,
+                params
+                    .extra
+                    .get(encryption_headers::KEY_MODE)
+                    .and_then(|mode| mode.as_str())
+                    == Some("ephemeral"),
                 &hints,
                 |provider| {
                     let params = params_for_provider.clone();
@@ -5314,6 +5422,7 @@ impl InferenceProviderPool {
                 model_pub_key,
                 needs_client_e2ee,
                 is_e2ee_v4,
+                false,
                 &ChatRoutingHints::default(),
                 |provider| {
                     let params = cloned_params.clone();

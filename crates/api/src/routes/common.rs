@@ -362,6 +362,7 @@ pub struct EncryptionHeaders {
     pub client_pub_key: Option<String>,
     pub model_pub_key: Option<String>,
     pub encryption_version: Option<String>,
+    pub key_mode: Option<String>,
     pub encrypt_all_fields: Option<String>,
 }
 
@@ -516,6 +517,25 @@ pub fn validate_encryption_headers(
 /// `X-Model-Pub-Key` alone selects plaintext routing without enabling E2EE and
 /// is not subject to `min_e2ee_version`.
 pub fn validate_encryption_headers_with_policy(
+    headers: &HeaderMap,
+    min_e2ee_version: u8,
+    metrics: Option<&dyn services::metrics::MetricsServiceTrait>,
+) -> Result<EncryptionHeaders, (StatusCode, ResponseJson<ErrorResponse>)> {
+    if headers.contains_key("x-key-mode") {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            ResponseJson(ErrorResponse::with_param(
+                "Ephemeral model keys are available only on Chat Completions".to_string(),
+                "invalid_parameter".to_string(),
+                "X-Key-Mode".to_string(),
+            )),
+        ));
+    }
+
+    validate_chat_encryption_headers(headers, min_e2ee_version, metrics)
+}
+
+pub(super) fn validate_chat_encryption_headers(
     headers: &HeaderMap,
     min_e2ee_version: u8,
     metrics: Option<&dyn services::metrics::MetricsServiceTrait>,
@@ -691,6 +711,37 @@ pub fn validate_encryption_headers_with_policy(
         }
     }
 
+    let mode_headers = headers.get_all("x-key-mode");
+    let mut modes = mode_headers.iter();
+    let key_mode = match modes.next() {
+        None => None,
+        Some(value)
+            if value == "ephemeral"
+                && modes.next().is_none()
+                && parsed_version == 4
+                && signing_algo
+                    .as_deref()
+                    .is_some_and(|algo| algo.eq_ignore_ascii_case("ed25519"))
+                && headers.get_all("x-model-pub-key").iter().count() == 1
+                && model_pub_key.as_deref().is_some_and(|key| {
+                    key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit())
+                }) =>
+        {
+            Some("ephemeral".to_string())
+        }
+        Some(_) => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                ResponseJson(ErrorResponse::with_param(
+                    "X-Key-Mode: ephemeral requires E2EE v4, Ed25519 and one valid model key"
+                        .to_string(),
+                    "invalid_parameter".to_string(),
+                    "X-Key-Mode".to_string(),
+                )),
+            ));
+        }
+    };
+
     let encryption_active = signing_algo.is_some()
         || client_pub_key.is_some()
         || encryption_version.is_some()
@@ -744,6 +795,7 @@ pub fn validate_encryption_headers_with_policy(
         client_pub_key,
         model_pub_key,
         encryption_version,
+        key_mode,
         encrypt_all_fields,
     })
 }
@@ -905,6 +957,41 @@ pub(crate) fn usage_execution(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn ephemeral_mode_is_only_accepted_for_pinned_ed25519_chat_v4() {
+        use axum::http::{HeaderMap, HeaderValue, StatusCode};
+
+        let mut headers = HeaderMap::new();
+        headers.insert("x-key-mode", HeaderValue::from_static("ephemeral"));
+        headers.insert("x-encryption-version", HeaderValue::from_static("4"));
+        headers.insert("x-signing-algo", HeaderValue::from_static("ed25519"));
+        headers.insert(
+            "x-model-pub-key",
+            HeaderValue::from_str(&"ab".repeat(32)).unwrap(),
+        );
+        headers.insert(
+            "x-client-pub-key",
+            HeaderValue::from_str(&"cd".repeat(32)).unwrap(),
+        );
+
+        let parsed = super::validate_chat_encryption_headers(&headers, 1, None).unwrap();
+        assert_eq!(parsed.key_mode.as_deref(), Some("ephemeral"));
+        assert_eq!(
+            super::validate_encryption_headers(&headers).unwrap_err().0,
+            StatusCode::BAD_REQUEST
+        );
+
+        let mut missing = headers.clone();
+        missing.remove("x-model-pub-key");
+        assert!(super::validate_chat_encryption_headers(&missing, 1, None).is_err());
+        let mut legacy = headers.clone();
+        legacy.insert("x-encryption-version", HeaderValue::from_static("3"));
+        assert!(super::validate_chat_encryption_headers(&legacy, 1, None).is_err());
+        headers.append("x-key-mode", HeaderValue::from_static("ephemeral"));
+        assert!(super::validate_chat_encryption_headers(&headers, 1, None).is_err());
+    }
+
     use super::*;
 
     #[test]

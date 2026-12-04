@@ -811,6 +811,19 @@ pub trait InferenceProvider {
         false
     }
 
+    /// Look up a process-scoped model key before any inference is dispatched.
+    async fn resolve_ephemeral_model_key(
+        &self,
+        _model: &str,
+        _key: &str,
+    ) -> Result<bool, CompletionError> {
+        Ok(false)
+    }
+
+    fn chat_signature_algorithms(&self, _chat_id: &str) -> &'static [&'static str] {
+        &["ecdsa", "ed25519"]
+    }
+
     /// Clean up the dedicated client for a chat_id after signature fetching.
     fn unpin_chat_connection(&self, _chat_id: &str) {}
 
@@ -919,6 +932,16 @@ pub trait InferenceProvider {
         )
         .await
         .map(|report| vec![report])
+    }
+
+    /// Discover process-scoped model keys. Only NEAR providers implement this.
+    async fn get_ephemeral_attestation_reports(
+        &self,
+        model: String,
+        _nonce: String,
+        _signing_address: Option<String>,
+    ) -> Result<Vec<serde_json::Map<String, serde_json::Value>>, AttestationError> {
+        Err(AttestationError::ProviderNotFound(model))
     }
 
     /// Performs an audio transcription request

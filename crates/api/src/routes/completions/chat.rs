@@ -198,7 +198,7 @@ pub async fn chat_completions(
     // Extract and validate encryption headers, enforce min_e2ee_version, and record metrics
     // before body validation so E2EE v4 envelopes without plaintext `messages` are accepted
     // and disallowed outer fields (such as `provider`) fail closed immediately.
-    let encryption_headers = match crate::routes::common::validate_encryption_headers_with_policy(
+    let encryption_headers = match crate::routes::common::validate_chat_encryption_headers(
         &headers,
         app_state.config.min_e2ee_version,
         Some(app_state.metrics_service.as_ref()),
@@ -1423,14 +1423,7 @@ pub(super) async fn chat_completions_inner(
                     .body(Body::from_stream(byte_stream))
                     .unwrap()
             }
-            Err(domain_error) => {
-                let status_code = map_domain_error_to_status(&domain_error);
-                (
-                    status_code,
-                    ResponseJson::<ErrorResponse>(domain_error.into()),
-                )
-                    .into_response()
-            }
+            Err(domain_error) => chat_completion_error_response(domain_error, &encryption_headers),
         }
     } else {
         // Call the non-streaming completion service. Its usage record is held until the
@@ -1617,14 +1610,92 @@ pub(super) async fn chat_completions_inner(
 
                 response_builder.body(Body::from(body_bytes)).unwrap()
             }
-            Err(domain_error) => {
-                let status_code = map_domain_error_to_status(&domain_error);
-                (
-                    status_code,
-                    ResponseJson::<ErrorResponse>(domain_error.into()),
-                )
-                    .into_response()
-            }
+            Err(domain_error) => chat_completion_error_response(domain_error, &encryption_headers),
         }
+    }
+}
+
+fn chat_completion_error_response(
+    error: services::completions::CompletionError,
+    encryption: &crate::routes::common::EncryptionHeaders,
+) -> Response {
+    let status = map_domain_error_to_status(&error);
+    let ephemeral = encryption.key_mode.is_some();
+    let mut body: ErrorResponse = error.into();
+    let stale_pin = encryption.model_pub_key.as_deref().filter(|_| {
+        ephemeral
+            && body.error.code.as_deref()
+                == Some(inference_providers::attested::nearai::ephemeral::STALE_MODEL_KEY)
+    });
+    let mut response = if let Some(pin) = stale_pin.and_then(|pin| hex::decode(pin).ok()) {
+        #[derive(serde::Serialize)]
+        struct StaleKeyDetail {
+            #[serde(flatten)]
+            detail: crate::models::ErrorDetail,
+            key_fingerprint: String,
+        }
+
+        #[derive(serde::Serialize)]
+        struct StaleKeyResponse {
+            error: StaleKeyDetail,
+        }
+
+        body.error.param = Some("X-Model-Pub-Key".to_string());
+        let body = StaleKeyResponse {
+            error: StaleKeyDetail {
+                detail: body.error,
+                key_fingerprint: hex::encode(Sha256::digest(pin)),
+            },
+        };
+        (status, ResponseJson(body)).into_response()
+    } else {
+        (status, ResponseJson(body)).into_response()
+    };
+
+    if ephemeral {
+        response.headers_mut().insert(
+            crate::routes::common::HEADER_SHOULD_RETRY,
+            header::HeaderValue::from_static(crate::routes::common::SHOULD_RETRY_FALSE),
+        );
+    }
+
+    response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::routes::common::{EncryptionHeaders, HEADER_SHOULD_RETRY};
+    use inference_providers::attested::nearai::ephemeral::STALE_MODEL_KEY;
+
+    #[tokio::test]
+    async fn ephemeral_stale_key_response_identifies_the_submitted_pin() {
+        let encryption = EncryptionHeaders {
+            signing_algo: Some("ed25519".to_string()),
+            client_pub_key: None,
+            model_pub_key: Some("ab".repeat(32)),
+            encryption_version: Some("4".to_string()),
+            key_mode: Some("ephemeral".to_string()),
+            encrypt_all_fields: None,
+        };
+        let error = services::completions::CompletionError::ProviderError {
+            status_code: 409,
+            message: STALE_MODEL_KEY.to_string(),
+        };
+
+        let response = chat_completion_error_response(error, &encryption);
+
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(response.headers()[HEADER_SHOULD_RETRY], "false");
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"]["code"], STALE_MODEL_KEY);
+        assert_eq!(body["error"]["param"], "X-Model-Pub-Key");
+        assert_eq!(
+            body["error"]["key_fingerprint"],
+            "9a2db2e23f1504cd056606553ac049c5e718e8f9ce9233876df1a7a1821af885"
+        );
     }
 }

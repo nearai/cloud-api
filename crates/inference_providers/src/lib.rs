@@ -938,6 +938,7 @@ pub trait InferenceProvider {
     async fn get_ephemeral_attestation_reports(
         &self,
         model: String,
+        _signing_algo: String,
         _nonce: String,
         _signing_address: Option<String>,
     ) -> Result<Vec<serde_json::Map<String, serde_json::Value>>, AttestationError> {

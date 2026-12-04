@@ -238,32 +238,48 @@ pub async fn get_attestation_report(
     };
 
     let report = if let Some(mode) = params.key_mode.as_deref() {
+        let signing_algo = params
+            .signing_algo
+            .as_deref()
+            .unwrap_or("ed25519")
+            .to_ascii_lowercase();
         let valid = mode == "ephemeral"
-            && params.signing_algo.as_deref().is_none_or(|algo| algo.eq_ignore_ascii_case("ed25519"))
+            && matches!(signing_algo.as_str(), "ed25519" | "ecdsa")
             && matches!(provider_filter, None | Some(ProviderFilter::Near))
             && !params.include_tls_fingerprint.unwrap_or(false);
         let (Some(model), Some(nonce), true) = (params.model, params.nonce, valid) else {
             return Err(error_response(
                 StatusCode::BAD_REQUEST,
-                "Ephemeral attestation requires a model, a caller nonce, and the NEAR Ed25519 profile".to_string(),
+                "Ephemeral attestation requires a model, a caller nonce, and the NEAR provider"
+                    .to_string(),
                 "invalid_request_error",
                 Some("key_mode"),
             ));
         };
 
-        state.attestation_service
-            .get_ephemeral_attestation_report(model, nonce, params.signing_address, caller)
+        state
+            .attestation_service
+            .get_ephemeral_attestation_report(
+                model,
+                signing_algo,
+                nonce,
+                params.signing_address,
+                caller,
+            )
             .await
     } else {
-        state.attestation_service.get_attestation_report(
-            params.model,
-            params.signing_algo,
-            params.nonce,
-            params.signing_address,
-            params.include_tls_fingerprint.unwrap_or(false),
-            provider_filter,
-            caller,
-        ).await
+        state
+            .attestation_service
+            .get_attestation_report(
+                params.model,
+                params.signing_algo,
+                params.nonce,
+                params.signing_address,
+                params.include_tls_fingerprint.unwrap_or(false),
+                provider_filter,
+                caller,
+            )
+            .await
     }
     .map_err(attestation_report_error_response)?;
 

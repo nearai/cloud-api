@@ -271,6 +271,7 @@ impl AttestationService {
                             return pool
                                 .get_ephemeral_attestation_reports(
                                     canonical,
+                                    signing_algo.unwrap_or_else(|| "ed25519".to_string()),
                                     nonce_for_ephemeral.ok_or_else(|| {
                                         AttestationError::InvalidParameter(
                                             "Ephemeral attestation requires a caller nonce"

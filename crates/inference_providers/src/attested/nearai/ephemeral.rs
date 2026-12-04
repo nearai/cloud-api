@@ -6,6 +6,34 @@ use std::time::Duration;
 
 pub const STALE_MODEL_KEY: &str = "stale_model_key";
 
+#[derive(Clone, Copy)]
+pub(super) enum ReceiptAlgorithm {
+    Ed25519,
+    Ecdsa,
+}
+
+impl ReceiptAlgorithm {
+    pub(super) fn from_headers(headers: &HeaderMap) -> Result<Self, CompletionError> {
+        match headers
+            .get("x-signing-algo")
+            .and_then(|value| value.to_str().ok())
+        {
+            Some(algo) if algo.eq_ignore_ascii_case("ed25519") => Ok(Self::Ed25519),
+            Some(algo) if algo.eq_ignore_ascii_case("ecdsa") => Ok(Self::Ecdsa),
+            _ => Err(CompletionError::CompletionError(
+                "Missing ephemeral signing algorithm".into(),
+            )),
+        }
+    }
+
+    pub(super) fn as_slice(self) -> &'static [&'static str] {
+        match self {
+            Self::Ed25519 => &["ed25519"],
+            Self::Ecdsa => &["ecdsa"],
+        }
+    }
+}
+
 pub(super) fn requested(headers: &HeaderMap) -> bool {
     headers
         .get("x-key-mode")
@@ -26,17 +54,23 @@ impl Fleet {
         index: Option<usize>,
         report: &serde_json::Map<String, serde_json::Value>,
         model: &str,
+        requested_algo: Option<&str>,
     ) -> bool {
+        let length = match requested_algo {
+            Some("ed25519") => 64,
+            Some("ecdsa") => 128,
+            _ => return false,
+        };
         if report.get("key_mode").and_then(|v| v.as_str()) != Some("ephemeral")
             || report.get("model_name").and_then(|v| v.as_str()) != Some(model)
-            || report.get("signing_algo").and_then(|v| v.as_str()) != Some("ed25519")
+            || report.get("signing_algo").and_then(|v| v.as_str()) != requested_algo
         {
             return false;
         }
         let Some(key) = report.get("signing_public_key").and_then(|v| v.as_str()) else {
             return false;
         };
-        if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if key.len() != length || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
             return false;
         }
 
@@ -70,7 +104,7 @@ impl Fleet {
 
         // A completion can arrive at a different Gateway process than the
         // attestation request. Get the route using a signer-filtered lookup.
-        let query = ReportQuery::ephemeral_lookup(model.to_owned(), key.to_owned());
+        let query = ReportQuery::ephemeral_lookup(model.to_owned(), key);
         match self.collect_attestation_reports(query).await {
             Ok(_) => Ok(self.ephemeral_route(key).is_some()),
             Err(
@@ -167,8 +201,8 @@ mod tests {
         report.insert("signing_public_key".into(), json!(key));
         fleet.store_backend_count(4);
 
-        assert!(fleet.observe_ephemeral_report(Some(3), &report, "test-model"));
-        assert!(fleet.observe_ephemeral_report(Some(0), &report, "test-model"));
+        assert!(fleet.observe_ephemeral_report(Some(3), &report, "test-model", Some("ed25519")));
+        assert!(fleet.observe_ephemeral_report(Some(0), &report, "test-model", Some("ed25519")));
 
         assert_eq!(fleet.ephemeral_route(&key), Some(Some(0)));
         assert_eq!(fleet.ephemeral_routes.read().unwrap().len(), 1);
@@ -179,14 +213,14 @@ mod tests {
     }
 
     #[test]
-    fn ephemeral_stream_receipt_uses_only_ed25519_until_unpinned() {
+    fn ephemeral_stream_receipt_uses_only_its_signing_algorithm_until_unpinned() {
         let provider = Provider::new(Config::new("https://example.test".to_string(), None, None));
         let fleet = &provider.fleet;
         fleet
             .pending_ephemeral_receipts
             .lock()
             .unwrap()
-            .insert("request-hash".to_string());
+            .insert("request-hash".to_string(), ReceiptAlgorithm::Ed25519);
 
         fleet.pin_chat("request-hash", "chat-id");
 
@@ -202,6 +236,15 @@ mod tests {
             fleet.chat_signature_algorithms("chat-id"),
             &["ecdsa", "ed25519"]
         );
+
+        fleet
+            .pending_ephemeral_receipts
+            .lock()
+            .unwrap()
+            .insert("ecdsa-hash".to_owned(), ReceiptAlgorithm::Ecdsa);
+        fleet.pin_chat("ecdsa-hash", "ecdsa-id");
+
+        assert_eq!(fleet.chat_signature_algorithms("ecdsa-id"), &["ecdsa"]);
     }
 
     #[tokio::test]
@@ -234,18 +277,23 @@ mod tests {
 
     #[tokio::test]
     async fn a_new_gateway_discovers_the_pin_and_forwards_only_the_exact_envelope() {
+        assert_cold_pin_routes("ed25519", "signing_address", "ab".repeat(32)).await;
+        assert_cold_pin_routes("ecdsa", "signing_public_key", "ab".repeat(64)).await;
+    }
+
+    async fn assert_cold_pin_routes(algo: &str, filter: &str, key: String) {
         let backend = MockServer::start().await;
         let provider = Provider::new(Config::new(backend.uri(), None, Some(2)));
-        let key = "ab".repeat(32);
         let model = "test-model";
         Mock::given(method("GET"))
             .and(path("/v1/attestation/report"))
             .and(query_param("key_mode", "ephemeral"))
-            .and(query_param("signing_address", &key))
+            .and(query_param("signing_algo", algo))
+            .and(query_param(filter, &key))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "key_mode": "ephemeral",
                 "model_name": model,
-                "signing_algo": "ed25519",
+                "signing_algo": algo,
                 "signing_public_key": key,
             })))
             .expect(1)
@@ -256,6 +304,7 @@ mod tests {
             .and(path("/v1/chat/completions"))
             .and(header("x-model-pub-key", &key))
             .and(header("x-key-mode", "ephemeral"))
+            .and(header("x-signing-algo", algo))
             .and(body_string("exact request bytes"))
             .respond_with(ResponseTemplate::new(409).set_body_json(json!({
                 "error": {"code": STALE_MODEL_KEY}
@@ -265,6 +314,7 @@ mod tests {
             .await;
         let mut headers = HeaderMap::new();
         headers.insert("x-key-mode", HeaderValue::from_static("ephemeral"));
+        headers.insert("x-signing-algo", HeaderValue::from_str(algo).unwrap());
         headers.insert("x-model-pub-key", HeaderValue::from_str(&key).unwrap());
 
         assert!(provider

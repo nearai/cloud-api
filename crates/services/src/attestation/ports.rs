@@ -108,6 +108,7 @@ pub trait AttestationServiceTrait: Send + Sync {
     async fn get_ephemeral_attestation_report(
         &self,
         model: String,
+        _signing_algo: String,
         _nonce: String,
         _signing_address: Option<String>,
         _caller: ModelCaller,

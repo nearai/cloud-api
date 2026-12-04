@@ -4690,6 +4690,7 @@ impl InferenceProviderPool {
     pub async fn get_ephemeral_attestation_reports(
         &self,
         model: String,
+        signing_algo: String,
         nonce: String,
         signing_address: Option<String>,
         long_context_allowed: bool,
@@ -4710,6 +4711,7 @@ impl InferenceProviderPool {
                 .map(|provider| {
                     provider.get_ephemeral_attestation_reports(
                         model.clone(),
+                        signing_algo.clone(),
                         nonce.clone(),
                         signing_address.clone(),
                     )

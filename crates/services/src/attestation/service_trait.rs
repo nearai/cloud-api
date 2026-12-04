@@ -106,13 +106,14 @@ impl ports::AttestationServiceTrait for AttestationService {
     async fn get_ephemeral_attestation_report(
         &self,
         model: String,
+        signing_algo: String,
         nonce: String,
         signing_address: Option<String>,
         caller: ModelCaller,
     ) -> Result<AttestationReport, AttestationError> {
         self.get_attestation_report_impl(
             Some(model),
-            Some("ed25519".to_string()),
+            Some(signing_algo),
             Some(nonce),
             signing_address,
             false,

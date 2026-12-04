@@ -267,8 +267,9 @@ pub(super) struct Fleet {
     /// request_hash → rotation index during streaming (before the chat_id is
     /// known). Universal completion→signature index map for the streaming path.
     pub(super) pending_rotation: Mutex<HashMap<String, u64>>,
-    pub(super) pending_ephemeral_receipts: Mutex<HashSet<String>>,
-    pub(super) ephemeral_receipts: Mutex<HashSet<String>>,
+    pub(super) pending_ephemeral_receipts:
+        Mutex<HashMap<String, super::ephemeral::ReceiptAlgorithm>>,
+    pub(super) ephemeral_receipts: Mutex<HashMap<String, super::ephemeral::ReceiptAlgorithm>>,
     /// chat_id → rotation index for the signature fetch path, so the signature
     /// is fetched from the same backend that served the completion.
     pub(super) signature_rotation: Mutex<HashMap<String, u64>>,
@@ -408,8 +409,8 @@ impl Fleet {
             .collect();
         Self {
             pending_rotation: Mutex::new(HashMap::new()),
-            pending_ephemeral_receipts: Mutex::new(HashSet::new()),
-            ephemeral_receipts: Mutex::new(HashSet::new()),
+            pending_ephemeral_receipts: Mutex::new(HashMap::new()),
+            ephemeral_receipts: Mutex::new(HashMap::new()),
             signature_rotation: Mutex::new(HashMap::new()),
             last_backend_count: AtomicUsize::new(0),
             count_generation: Mutex::new(0),
@@ -968,8 +969,10 @@ impl Fleet {
     // and rule out the accidental-self-recursion footgun that a same-named
     // inherent/trait pair invites (cf. the get_attestation_report fix).
     pub(super) fn pin_chat(&self, request_hash: &str, chat_id: &str) {
-        if lock(&self.pending_ephemeral_receipts).remove(request_hash) && !chat_id.is_empty() {
-            lock(&self.ephemeral_receipts).insert(chat_id.to_string());
+        if let Some(algorithm) = lock(&self.pending_ephemeral_receipts).remove(request_hash) {
+            if !chat_id.is_empty() {
+                lock(&self.ephemeral_receipts).insert(chat_id.to_string(), algorithm);
+            }
         }
         if let Some(index) = lock(&self.pending_rotation).remove(request_hash) {
             if !chat_id.is_empty() {

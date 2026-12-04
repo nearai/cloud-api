@@ -2479,16 +2479,11 @@ impl InferenceProvider for Fleet {
     }
 
     fn chat_signature_algorithms(&self, chat_id: &str) -> &'static [&'static str] {
-        if self
-            .ephemeral_receipts
+        self.ephemeral_receipts
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .contains(chat_id)
-        {
-            &["ed25519"]
-        } else {
-            &["ecdsa", "ed25519"]
-        }
+            .get(chat_id)
+            .map_or(&["ecdsa", "ed25519"], |algorithm| algorithm.as_slice())
     }
 
     async fn resolve_ephemeral_model_key(
@@ -2502,11 +2497,13 @@ impl InferenceProvider for Fleet {
     async fn get_ephemeral_attestation_reports(
         &self,
         model: String,
+        signing_algo: String,
         nonce: String,
         signing_address: Option<String>,
     ) -> Result<Vec<serde_json::Map<String, serde_json::Value>>, AttestationError> {
         self.collect_attestation_reports(attestation::ReportQuery::ephemeral(
             model,
+            signing_algo,
             nonce,
             signing_address,
         ))
@@ -2682,6 +2679,7 @@ impl InferenceProvider for Fleet {
         };
 
         if ephemeral::requested(&payload.base_headers) {
+            let algorithm = ephemeral::ReceiptAlgorithm::from_headers(&payload.base_headers)?;
             let raw = payload.raw_body.clone().ok_or_else(|| {
                 CompletionError::CompletionError(
                     "Ephemeral encryption requires a verbatim request".into(),
@@ -2699,7 +2697,7 @@ impl InferenceProvider for Fleet {
             self.pending_ephemeral_receipts
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(request_hash.clone());
+                .insert(request_hash.clone(), algorithm);
             if let Some(index) = index {
                 self.pending_rotation
                     .lock()
@@ -2982,6 +2980,7 @@ impl InferenceProvider for Fleet {
         };
 
         if ephemeral::requested(&payload.base_headers) {
+            let algorithm = ephemeral::ReceiptAlgorithm::from_headers(&payload.base_headers)?;
             let raw = payload.raw_body.clone().ok_or_else(|| {
                 CompletionError::CompletionError(
                     "Ephemeral encryption requires a verbatim request".into(),
@@ -2997,7 +2996,7 @@ impl InferenceProvider for Fleet {
             self.ephemeral_receipts
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(response.id.clone());
+                .insert(response.id.clone(), algorithm);
             if let Some(index) = index {
                 self.signature_rotation
                     .lock()
@@ -3855,11 +3854,12 @@ impl InferenceProvider for Provider {
     async fn get_ephemeral_attestation_reports(
         &self,
         model: String,
+        signing_algo: String,
         nonce: String,
         signing_address: Option<String>,
     ) -> Result<Vec<serde_json::Map<String, serde_json::Value>>, AttestationError> {
         self.fleet
-            .get_ephemeral_attestation_reports(model, nonce, signing_address)
+            .get_ephemeral_attestation_reports(model, signing_algo, nonce, signing_address)
             .await
     }
 

@@ -719,12 +719,14 @@ pub(super) fn validate_chat_encryption_headers(
             if value == "ephemeral"
                 && modes.next().is_none()
                 && parsed_version == 4
-                && signing_algo
-                    .as_deref()
-                    .is_some_and(|algo| algo.eq_ignore_ascii_case("ed25519"))
                 && headers.get_all("x-model-pub-key").iter().count() == 1
                 && model_pub_key.as_deref().is_some_and(|key| {
-                    key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit())
+                    let length = match signing_algo.as_deref() {
+                        Some(algo) if algo.eq_ignore_ascii_case("ed25519") => 64,
+                        Some(algo) if algo.eq_ignore_ascii_case("ecdsa") => 128,
+                        _ => return false,
+                    };
+                    key.len() == length && key.bytes().all(|b| b.is_ascii_hexdigit())
                 }) =>
         {
             Some("ephemeral".to_string())
@@ -733,7 +735,7 @@ pub(super) fn validate_chat_encryption_headers(
             return Err((
                 StatusCode::BAD_REQUEST,
                 ResponseJson(ErrorResponse::with_param(
-                    "X-Key-Mode: ephemeral requires E2EE v4, Ed25519 and one valid model key"
+                    "X-Key-Mode: ephemeral requires E2EE v4 and one model key matching the signing algorithm"
                         .to_string(),
                     "invalid_parameter".to_string(),
                     "X-Key-Mode".to_string(),
@@ -959,7 +961,7 @@ pub(crate) fn usage_execution(
 mod tests {
 
     #[test]
-    fn ephemeral_mode_is_only_accepted_for_pinned_ed25519_chat_v4() {
+    fn ephemeral_mode_requires_chat_v4_and_a_pin_for_the_signing_algorithm() {
         use axum::http::{HeaderMap, HeaderValue, StatusCode};
 
         let mut headers = HeaderMap::new();
@@ -988,6 +990,22 @@ mod tests {
         let mut legacy = headers.clone();
         legacy.insert("x-encryption-version", HeaderValue::from_static("3"));
         assert!(super::validate_chat_encryption_headers(&legacy, 1, None).is_err());
+
+        let mut ecdsa = headers.clone();
+        ecdsa.insert("x-signing-algo", HeaderValue::from_static("ecdsa"));
+        ecdsa.insert(
+            "x-client-pub-key",
+            HeaderValue::from_str(&"cd".repeat(64)).unwrap(),
+        );
+        assert!(super::validate_chat_encryption_headers(&ecdsa, 1, None).is_err());
+
+        ecdsa.insert(
+            "x-model-pub-key",
+            HeaderValue::from_str(&"ab".repeat(64)).unwrap(),
+        );
+        let parsed = super::validate_chat_encryption_headers(&ecdsa, 1, None).unwrap();
+        assert_eq!(parsed.key_mode.as_deref(), Some("ephemeral"));
+
         headers.append("x-key-mode", HeaderValue::from_static("ephemeral"));
         assert!(super::validate_chat_encryption_headers(&headers, 1, None).is_err());
     }

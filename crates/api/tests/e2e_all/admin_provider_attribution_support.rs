@@ -27,7 +27,7 @@ pub(super) struct ProviderUsageSeedRow<'a> {
 
 pub(super) async fn setup_platform_provider_usage_fixture() -> PlatformProviderUsageFixture {
     ensure_platform_provider_usage_harness_env();
-    let (server, database) = setup_test_server_with_mock_web_search().await;
+    let (server, database) = setup_test_server_with_database().await;
     let org = create_org(&server).await;
     let workspaces = list_workspaces(&server, org.id.clone()).await;
     let workspace = workspaces
@@ -79,7 +79,6 @@ pub(super) async fn setup_platform_provider_usage_fixture() -> PlatformProviderU
 pub(super) fn ensure_platform_provider_usage_harness_env() {
     HARNESS_ENV.get_or_init(|| {
         std::env::set_var("DEV", "1");
-        std::env::set_var("BRAVE_SEARCH_PRO_API_KEY", "test");
     });
 }
 

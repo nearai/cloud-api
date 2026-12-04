@@ -5,7 +5,6 @@ use inference_providers::{
     mock::{RequestMatcher, ResponseTemplate, ToolCall},
     MessageRole,
 };
-use std::sync::Arc;
 
 #[tokio::test]
 async fn stateless_function_call_is_replayed_by_the_client_without_server_history() {
@@ -440,15 +439,8 @@ async fn stateless_response_without_tools_completes_after_one_completion() {
 }
 
 #[tokio::test]
-async fn stateless_custom_web_search_function_is_not_executed_as_a_builtin_tool() {
-    // Install a working built-in web-search provider. If the custom function
-    // below were accidentally claimed by the built-in executor, this response
-    // would continue after server-side search rather than return the call to the client.
-    let (server, _database, mock) = setup_test_server_with_search_providers(
-        Arc::new(MockWebSearchProvider::default_results()),
-        None,
-    )
-    .await;
+async fn stateless_custom_web_search_function_is_returned_to_the_client() {
+    let (server, _pool, mock, _database) = setup_test_server_with_pool().await;
     let model = setup_qwen_model(&server).await;
     let org = setup_org_with_credits(&server, 10_000_000_000i64).await;
     let api_key = get_api_key_for_org(&server, org.id).await;

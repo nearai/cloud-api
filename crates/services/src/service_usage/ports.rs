@@ -1,10 +1,5 @@
-use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
-use uuid::Uuid;
-
-/// Known platform service names. Use these constants instead of string literals.
-pub const SERVICE_NAME_WEB_SEARCH: &str = "web_search";
 
 /// Billing unit for platform services.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -29,59 +24,4 @@ impl TryFrom<&str> for ServiceUnit {
             _ => Err(format!("Unknown service unit: {}", s)),
         }
     }
-}
-
-/// Parameters for recording usage with pre-fetched pricing (avoids duplicate DB lookup).
-#[derive(Debug, Clone)]
-pub struct RecordServiceUsageWithPricingParams {
-    pub organization_id: Uuid,
-    pub workspace_id: Uuid,
-    pub api_key_id: Uuid,
-    pub service_id: Uuid,
-    pub cost_per_unit: i64,
-    pub quantity: i32,
-    pub inference_id: Option<Uuid>,
-}
-
-/// Parameters for recording one service usage row (and updating org balance).
-#[derive(Debug, Clone)]
-pub struct RecordServiceUsageParams {
-    pub organization_id: Uuid,
-    pub workspace_id: Uuid,
-    pub api_key_id: Uuid,
-    pub service_id: Uuid,
-    pub quantity: i32,
-    pub total_cost: i64,
-    pub inference_id: Option<Uuid>,
-}
-
-/// Port for the service usage service. Implemented by ServiceUsageService.
-#[async_trait]
-pub trait ServiceUsageServiceTrait: Send + Sync {
-    /// Check if a service is configured and active (for pricing). Returns Some((id, cost_per_unit)) or None.
-    async fn get_active_service_pricing(
-        &self,
-        service_name: &str,
-    ) -> anyhow::Result<Option<(Uuid, i64)>>;
-
-    /// Record usage using pre-fetched (service_id, cost_per_unit). Caller must obtain pricing
-    /// from get_active_service_pricing to avoid duplicate DB lookups and TOCTOU.
-    async fn record_service_usage_with_pricing(
-        &self,
-        params: &RecordServiceUsageWithPricingParams,
-    ) -> Result<(), super::ServiceUsageError>;
-}
-
-/// Port for recording platform service usage (e.g. web_search).
-/// Implemented by database layer; used by ServiceUsageService.
-#[async_trait]
-pub trait ServiceUsageRepositoryTrait: Send + Sync {
-    /// Returns (service_id, cost_per_unit) for active service or None if not found.
-    async fn get_active_service_pricing(
-        &self,
-        service_name: &str,
-    ) -> anyhow::Result<Option<(Uuid, i64)>>;
-
-    /// Insert usage row and update organization_balance. Idempotent when inference_id is set.
-    async fn record_service_usage(&self, params: &RecordServiceUsageParams) -> anyhow::Result<()>;
 }

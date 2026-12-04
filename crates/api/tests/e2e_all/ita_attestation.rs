@@ -246,7 +246,6 @@ async fn setup_alias_ita_server(fake_ita: &FakeIta, canonical: &str) -> axum_tes
     static DEV_ENV: OnceLock<()> = OnceLock::new();
     DEV_ENV.get_or_init(|| {
         std::env::set_var("DEV", "1");
-        std::env::set_var("BRAVE_SEARCH_PRO_API_KEY", "ita-attestation-e2e");
     });
 
     crate::common::ita_evidence::setup_test_server_with_config_and_ita_model_evidence_for_model(

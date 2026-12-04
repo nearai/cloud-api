@@ -927,3 +927,381 @@ async fn fallback_and_backoff_keep_unknown_capability_distinct_and_discover_verb
         "org-derived-salt-0123"
     );
 }
+
+struct PlainVerifier;
+
+#[async_trait]
+impl crate::BackendVerifier for PlainVerifier {
+    async fn create_verified_client(
+        &self,
+        _base_url: &str,
+    ) -> Result<Client, crate::BackendVerifyError> {
+        Ok(Client::new())
+    }
+}
+
+fn snapshot_provider(base_url: String) -> Provider {
+    Provider::new_with_verifier(
+        Config {
+            base_url,
+            api_key: Some("synthetic-backend-token".into()),
+            completion_timeout_seconds: 5,
+            control_timeout_seconds: 5,
+        },
+        Arc::new(std::sync::RwLock::new(FingerprintState::Bootstrap)),
+        Arc::new(PlainVerifier),
+    )
+}
+
+fn snapshot_target(snapshot: crate::VerbatimRequestSupport) -> crate::VerifiedBackendClient {
+    crate::VerifiedBackendClient {
+        client: Client::new(),
+        verbatim_request: snapshot,
+    }
+}
+
+#[tokio::test]
+async fn observed_supported_overrides_legacy_snapshot() {
+    let provider = snapshot_provider("https://model.snapshot.test".to_string());
+    provider.set_backend_count(2);
+    let target = snapshot_target(crate::VerbatimRequestSupport::Legacy);
+    provider.fleet.observe_index_verbatim(0, true);
+    assert!(
+        provider
+            .fleet
+            .resolve_verbatim_for_attempt(Some(0), &target, true)
+            .await
+    );
+}
+
+#[tokio::test]
+async fn observed_legacy_overrides_supported_snapshot() {
+    let provider = snapshot_provider("https://model.snapshot.test".to_string());
+    provider.set_backend_count(2);
+    let target = snapshot_target(crate::VerbatimRequestSupport::Supported);
+    provider.fleet.observe_index_verbatim(0, false);
+    assert!(
+        !provider
+            .fleet
+            .resolve_verbatim_for_attempt(Some(0), &target, true)
+            .await
+    );
+}
+
+#[tokio::test]
+async fn unknown_observation_keeps_legacy_snapshot() {
+    let provider = snapshot_provider("https://model.snapshot.test".to_string());
+    provider.set_backend_count(2);
+    let target = snapshot_target(crate::VerbatimRequestSupport::Legacy);
+    assert_eq!(
+        provider.fleet.index_verbatim(0),
+        crate::VerbatimRequestSupport::Unknown
+    );
+    assert!(
+        !provider
+            .fleet
+            .resolve_verbatim_for_attempt(Some(0), &target, true)
+            .await
+    );
+}
+
+#[tokio::test]
+async fn fallback_support_prefers_observed_legacy_over_supported_snapshots() {
+    let provider = snapshot_provider("https://model.snapshot.test".to_string());
+    provider.set_backend_count(2);
+    for index in 0..2 {
+        *provider.fleet.index_clients[index].lock().unwrap() =
+            Some(snapshot_target(crate::VerbatimRequestSupport::Supported));
+    }
+    assert_eq!(
+        provider.fleet.fallback_verbatim_support(),
+        crate::VerbatimRequestSupport::Supported
+    );
+    // Backend 1 is rolled back to an old proxy: the observation must win.
+    provider.fleet.observe_index_verbatim(1, false);
+    assert_ne!(
+        provider.fleet.fallback_verbatim_support(),
+        crate::VerbatimRequestSupport::Supported
+    );
+}
+
+#[tokio::test]
+async fn in_place_upgraded_backend_switches_to_verbatim_after_first_response() {
+    let upstream = MockServer::start().await;
+    let port = upstream.address().port();
+
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header(VERBATIM_REQUEST_HEADER, "1")
+                .set_body_json(json!({
+                    "id": "chatcmpl-upgraded-in-place",
+                    "object": "chat.completion",
+                    "created": 1,
+                    "model": "synthetic-model",
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3}
+                })),
+        )
+        .expect(2)
+        .mount(&upstream)
+        .await;
+
+    // Verified while the backend still ran an old proxy: Legacy snapshot.
+    struct LegacyAtVerifyVerifier {
+        addr: std::net::SocketAddr,
+    }
+
+    #[async_trait]
+    impl crate::BackendVerifier for LegacyAtVerifyVerifier {
+        async fn create_verified_client(
+            &self,
+            _base_url: &str,
+        ) -> Result<Client, crate::BackendVerifyError> {
+            unreachable!("Fleet calls create_verified_client_with_capabilities")
+        }
+
+        async fn create_verified_client_with_capabilities(
+            &self,
+            base_url: &str,
+        ) -> Result<crate::VerifiedBackendClient, crate::BackendVerifyError> {
+            let host = reqwest::Url::parse(base_url)
+                .unwrap()
+                .host_str()
+                .unwrap()
+                .to_string();
+            let client = Client::builder().resolve(&host, self.addr).build().unwrap();
+            Ok(crate::VerifiedBackendClient {
+                client,
+                verbatim_request: crate::VerbatimRequestSupport::Legacy,
+            })
+        }
+    }
+
+    let provider = Provider::new_with_verifier(
+        Config {
+            base_url: format!("{}://model.fleet.test:{port}", "http"),
+            api_key: Some("synthetic-backend-token".into()),
+            completion_timeout_seconds: 5,
+            control_timeout_seconds: 5,
+        },
+        Arc::new(std::sync::RwLock::new(FingerprintState::Bootstrap)),
+        Arc::new(LegacyAtVerifyVerifier {
+            addr: *upstream.address(),
+        }),
+    );
+    provider.set_backend_count(2);
+    provider
+        .fleet
+        .set_backend_keys(HashMap::from([("key-i0".to_string(), vec![0])]));
+
+    let raw =
+        br#"{  "temperature": 0.25 , "model": "synthetic-model", "messages": [{"role": "user", "content": "hello"}] }"#;
+    for hash in ["hash-1", "hash-2"] {
+        let mut params = verbatim_params(raw, false);
+        params
+            .extra
+            .insert("x_model_pub_key".to_string(), json!("key-i0"));
+        provider.chat_completion(params, hash.into()).await.unwrap();
+    }
+
+    let requests = upstream.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 2);
+
+    // Request 1: stale Legacy snapshot, re-serialized JSON plus X-Request-Hash.
+    assert_ne!(requests[0].body.as_slice(), raw);
+    assert_eq!(requests[0].headers["x-request-hash"], "hash-1");
+    assert!(!requests[0].headers.contains_key(CACHE_SALT_HEADER));
+
+    // Request 2: the first response advertised verbatim support.
+    assert_eq!(requests[1].body.as_slice(), raw);
+    assert!(!requests[1].headers.contains_key("x-request-hash"));
+    assert_eq!(
+        requests[1].headers[CACHE_SALT_HEADER],
+        "org-derived-salt-0123"
+    );
+}
+
+fn chat_ok_template(with_header: bool) -> ResponseTemplate {
+    let template = ResponseTemplate::new(200).set_body_json(json!({
+        "id": "chatcmpl-hint",
+        "object": "chat.completion",
+        "created": 1,
+        "model": "synthetic-model",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3}
+    }));
+    if with_header {
+        template.insert_header(VERBATIM_REQUEST_HEADER, "1")
+    } else {
+        template
+    }
+}
+
+fn models_template_without_header() -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_json(json!({
+        "object": "list",
+        "data": [{"id": "synthetic-model", "object": "model", "created": 0, "owned_by": "nearai"}]
+    }))
+}
+
+#[tokio::test]
+async fn models_listing_without_header_does_not_downgrade_observed_verbatim() {
+    let upstream = MockServer::start().await;
+    // A front proxy answers /v1/models statically, without the header.
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(models_template_without_header())
+        .mount(&upstream)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(chat_ok_template(true))
+        .mount(&upstream)
+        .await;
+
+    let provider = snapshot_provider(upstream.uri());
+    let raw = br#"{  "temperature": 0.1 , "model": "synthetic-model", "messages": [{"role": "user", "content": "hi"}] }"#;
+
+    // The first request is sent before anything is known; its response
+    // advertises verbatim support.
+    provider
+        .chat_completion(verbatim_params(raw, false), "hash-1".into())
+        .await
+        .unwrap();
+    provider
+        .chat_completion(verbatim_params(raw, false), "hash-2".into())
+        .await
+        .unwrap();
+    // A models listing without the header runs in between.
+    provider.models().await.unwrap();
+    provider
+        .chat_completion(verbatim_params(raw, false), "hash-3".into())
+        .await
+        .unwrap();
+
+    let chat_reqs: Vec<_> = upstream
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.url.path() == "/v1/chat/completions")
+        .collect();
+    assert_eq!(chat_reqs.len(), 3);
+    for request in &chat_reqs[1..] {
+        assert_eq!(request.body.as_slice(), raw);
+        assert!(!request.headers.contains_key("x-request-hash"));
+    }
+}
+
+#[tokio::test]
+async fn verbatim_hint_never_downgrades_an_observation() {
+    let provider = snapshot_provider("https://model.snapshot.test".to_string());
+    provider.set_backend_count(2);
+    let fleet = &provider.fleet;
+
+    // Unknown + absent header: Legacy.
+    fleet.observe_index_verbatim_hint(0, false);
+    assert_eq!(
+        fleet.index_verbatim(0),
+        crate::VerbatimRequestSupport::Legacy
+    );
+    // Header present: Supported, and a later hint without it keeps Supported.
+    fleet.observe_index_verbatim_hint(0, true);
+    assert_eq!(
+        fleet.index_verbatim(0),
+        crate::VerbatimRequestSupport::Supported
+    );
+    fleet.observe_index_verbatim_hint(0, false);
+    assert_eq!(
+        fleet.index_verbatim(0),
+        crate::VerbatimRequestSupport::Supported
+    );
+
+    // A supported observation from a response survives a hint as well.
+    fleet.observe_index_verbatim(1, true);
+    fleet.observe_index_verbatim_hint(1, false);
+    assert_eq!(
+        fleet.index_verbatim(1),
+        crate::VerbatimRequestSupport::Supported
+    );
+
+    // Resetting to Unknown makes the hint effective again.
+    fleet.clear_index_verbatim(1);
+    fleet.observe_index_verbatim_hint(1, false);
+    assert_eq!(
+        fleet.index_verbatim(1),
+        crate::VerbatimRequestSupport::Legacy
+    );
+}
+
+#[tokio::test]
+async fn fallback_verbatim_hint_never_downgrades_an_observation() {
+    let provider = snapshot_provider(format!("{}://127.0.0.1:1", "http"));
+    let fleet = &provider.fleet;
+    assert_eq!(
+        fleet.fallback_verbatim_support(),
+        crate::VerbatimRequestSupport::Unknown
+    );
+    fleet.observe_fallback_verbatim_hint(false);
+    assert_eq!(
+        fleet.fallback_verbatim_support(),
+        crate::VerbatimRequestSupport::Legacy
+    );
+    fleet.observe_fallback_verbatim_hint(true);
+    assert_eq!(
+        fleet.fallback_verbatim_support(),
+        crate::VerbatimRequestSupport::Supported
+    );
+    fleet.observe_fallback_verbatim_hint(false);
+    assert_eq!(
+        fleet.fallback_verbatim_support(),
+        crate::VerbatimRequestSupport::Supported
+    );
+}
+
+#[tokio::test]
+async fn chat_response_without_header_downgrades_observed_verbatim() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(models_template_without_header())
+        .mount(&upstream)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(chat_ok_template(false))
+        .mount(&upstream)
+        .await;
+
+    let provider = snapshot_provider(upstream.uri());
+    // Previously observed as supported; the proxy was then rolled back.
+    provider.fleet.observe_fallback_verbatim(true);
+    let raw = br#"{  "temperature": 0.1 , "model": "synthetic-model", "messages": [{"role": "user", "content": "hi"}] }"#;
+
+    provider
+        .chat_completion(verbatim_params(raw, false), "hash-1".into())
+        .await
+        .unwrap();
+    assert_eq!(
+        provider.fleet.fallback_verbatim_support(),
+        crate::VerbatimRequestSupport::Legacy
+    );
+    provider
+        .chat_completion(verbatim_params(raw, false), "hash-2".into())
+        .await
+        .unwrap();
+
+    let chat_reqs: Vec<_> = upstream
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.url.path() == "/v1/chat/completions")
+        .collect();
+    assert_eq!(chat_reqs.len(), 2);
+    assert_eq!(chat_reqs[0].body.as_slice(), raw);
+    assert_ne!(chat_reqs[1].body.as_slice(), raw);
+    assert_eq!(chat_reqs[1].headers["x-request-hash"], "hash-2");
+}

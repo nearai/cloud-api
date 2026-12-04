@@ -441,12 +441,17 @@ impl Fleet {
         if count == 0 {
             return crate::VerbatimRequestSupport::Unknown;
         }
-        let all_supported = (0..count).all(|i| {
-            self.index_clients.get(i).is_some_and(|slot| {
-                lock(slot)
-                    .as_ref()
-                    .is_some_and(crate::VerifiedBackendClient::supports_verbatim_request)
-            }) || self.index_verbatim(i).is_supported()
+        // Per index, the per-response observation wins; the verification
+        // snapshot is consulted only while nothing has been observed.
+        let all_supported = (0..count).all(|i| match self.index_verbatim(i) {
+            crate::VerbatimRequestSupport::Unknown => {
+                self.index_clients.get(i).is_some_and(|slot| {
+                    lock(slot)
+                        .as_ref()
+                        .is_some_and(crate::VerifiedBackendClient::supports_verbatim_request)
+                })
+            }
+            observed => observed.is_supported(),
         });
         if all_supported {
             crate::VerbatimRequestSupport::Supported
@@ -459,6 +464,36 @@ impl Fleet {
         if self.rotation_parts.is_none() {
             self.fallback_verbatim
                 .store(encode_verbatim_support(supported), Ordering::Release);
+        }
+    }
+
+    /// Hint from a response that may not come from the proxy that handles
+    /// inference (for example `GET /v1/models` served statically by a front
+    /// proxy). The header present means `Supported`; absent means `Legacy` only
+    /// while nothing has been observed, so an observed `Supported` is never
+    /// downgraded by it. Inference responses use `observe_*_verbatim`.
+    fn hint_slot(slot: &std::sync::atomic::AtomicU8, supported: bool) {
+        if supported {
+            slot.store(VERBATIM_SUPPORTED, Ordering::Release);
+        } else {
+            let _ = slot.compare_exchange(
+                VERBATIM_UNKNOWN,
+                VERBATIM_LEGACY,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
+    }
+
+    pub(super) fn observe_fallback_verbatim_hint(&self, supported: bool) {
+        if self.rotation_parts.is_none() {
+            Self::hint_slot(&self.fallback_verbatim, supported);
+        }
+    }
+
+    pub(super) fn observe_index_verbatim_hint(&self, index: usize, supported: bool) {
+        if let Some(slot) = self.index_verbatim.get(index) {
+            Self::hint_slot(slot, supported);
         }
     }
 

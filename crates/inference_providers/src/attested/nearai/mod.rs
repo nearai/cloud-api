@@ -635,7 +635,11 @@ impl Fleet {
     }
 
     /// Resolve whether `target` supports verbatim request forwarding before
-    /// sending a chat request. When capability is `Unknown` (for example on the
+    /// sending a chat request. The per-response observation (refreshed by every
+    /// chat response) takes precedence over the snapshot taken at verification
+    /// time, so a backend whose proxy was upgraded or rolled back in place is
+    /// followed without clearing its client. The snapshot is used only while the
+    /// observed state is `Unknown`. When capability is `Unknown` (for example on the
     /// fallback client after an inline verification failure or during
     /// channel-binding backoff) and `has_raw_body` is true, probe `GET /v1/models`
     /// once on `target.client` so an upgraded backend receives verbatim bytes
@@ -646,13 +650,13 @@ impl Fleet {
         target: &crate::VerifiedBackendClient,
         has_raw_body: bool,
     ) -> bool {
-        let state = match target.verbatim_request {
-            crate::VerbatimRequestSupport::Supported => return true,
-            crate::VerbatimRequestSupport::Legacy => return false,
-            crate::VerbatimRequestSupport::Unknown => match index {
-                Some(i) => self.index_verbatim(i),
-                None => self.fallback_verbatim_support(),
-            },
+        let observed = match index {
+            Some(i) => self.index_verbatim(i),
+            None => self.fallback_verbatim_support(),
+        };
+        let state = match observed {
+            crate::VerbatimRequestSupport::Unknown => target.verbatim_request,
+            known => known,
         };
         match state {
             crate::VerbatimRequestSupport::Supported => return true,
@@ -682,11 +686,21 @@ impl Fleet {
         {
             if resp.status().is_success() {
                 let supported = response_supports_verbatim_request(&resp);
-                match index {
-                    Some(i) => self.observe_index_verbatim(i, supported),
-                    None => self.observe_fallback_verbatim(supported),
-                }
-                return supported;
+                // `/v1/models` may be answered by a front proxy that never sets
+                // the header, so it is only a hint. Return the resulting
+                // observed state: a concurrent inference response that already
+                // observed `Supported` must not be contradicted by the probe.
+                let observed = match index {
+                    Some(i) => {
+                        self.observe_index_verbatim_hint(i, supported);
+                        self.index_verbatim(i)
+                    }
+                    None => {
+                        self.observe_fallback_verbatim_hint(supported);
+                        self.fallback_verbatim_support()
+                    }
+                };
+                return supported || observed.is_supported();
             }
         }
         false
@@ -861,7 +875,11 @@ impl Fleet {
             {
                 Ok(verified) => {
                     if verified.verbatim_request != crate::VerbatimRequestSupport::Unknown {
-                        self.observe_index_verbatim(index, verified.supports_verbatim_request());
+                        // The snapshot comes from a `/v1/models` probe: a hint.
+                        self.observe_index_verbatim_hint(
+                            index,
+                            verified.supports_verbatim_request(),
+                        );
                     }
                     let mut guard = self.index_clients[index]
                         .lock()
@@ -2501,8 +2519,9 @@ impl InferenceProvider for Fleet {
             match result {
                 Ok((response, verbatim)) => {
                     match rotation_index {
-                        Some(index) => self.observe_index_verbatim(index, verbatim),
-                        None => self.observe_fallback_verbatim(verbatim),
+                        // Models listings may come from a front proxy: a hint.
+                        Some(index) => self.observe_index_verbatim_hint(index, verbatim),
+                        None => self.observe_fallback_verbatim_hint(verbatim),
                     }
                     responses.push(response);
                 }

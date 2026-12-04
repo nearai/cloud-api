@@ -66,7 +66,8 @@ async fn privacy_classify_preserves_passthrough_versions() {
             .post("/v1/privacy/classify")
             .add_header("Authorization", format!("Bearer {api_key}"))
             .add_header("X-Signing-Algo", "ed25519")
-            .add_header("X-Client-Pub-Key", "ab".repeat(32));
+            .add_header("X-Client-Pub-Key", "ab".repeat(32))
+            .add_header("X-Model-Pub-Key", "cd".repeat(32));
         if let Some(version) = version {
             request = request.add_header("X-Encryption-Version", version);
         }

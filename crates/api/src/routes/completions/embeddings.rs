@@ -81,6 +81,41 @@ pub(super) fn classify_provider_error_with(
     }
 }
 
+/// Classify a provider error for `/v1/rerank` and `/v1/score`.
+///
+/// Pre-v4 requests preserve the legacy contract (generic `server_error`
+/// keeping `status_code`, e.g. HTTP 502 when all providers fail, without
+/// exposing upstream provider text), except HTTP 421 for stale `X-Model-Pub-Key`
+/// pinning. E2EE v4 requests surface sanitized 4xx client errors while keeping
+/// generic 502/500 responses for upstream server failures.
+pub(super) fn classify_rerank_or_score_provider_error(
+    is_e2ee_v4: bool,
+    upstream_status: u16,
+    upstream_message: String,
+    failure_message: &'static str,
+) -> (StatusCode, &'static str, String) {
+    if !is_e2ee_v4 {
+        if upstream_status == StatusCode::MISDIRECTED_REQUEST.as_u16() {
+            return (
+                StatusCode::MISDIRECTED_REQUEST,
+                "invalid_request_error",
+                upstream_message,
+            );
+        }
+        let http_status =
+            StatusCode::from_u16(upstream_status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        return (http_status, "server_error", failure_message.to_string());
+    }
+    if upstream_status == StatusCode::BAD_GATEWAY.as_u16() {
+        return (
+            StatusCode::BAD_GATEWAY,
+            "server_error",
+            failure_message.to_string(),
+        );
+    }
+    classify_provider_error_with(upstream_status, upstream_message, failure_message)
+}
+
 #[utoipa::path(
     post,
     path = "/v1/embeddings",
@@ -168,10 +203,28 @@ pub async fn embeddings(
     let organization_id = api_key.organization.id.0;
 
     // Extract and validate encryption headers if present
-    let encryption_headers = match crate::routes::common::validate_encryption_headers(&headers) {
+    let encryption_headers = match crate::routes::common::validate_encryption_headers_with_policy(
+        &headers,
+        app_state.config.min_e2ee_version,
+        Some(app_state.metrics_service.as_ref()),
+    ) {
         Ok(headers) => headers,
         Err(err) => return err.into_response(),
     };
+    if encryption_headers.is_e2ee_v4() {
+        if let Err(err) = crate::routes::common::reject_auto_redact_for_v4(&headers) {
+            return err.into_response();
+        }
+        if let Err(err) = crate::routes::common::require_attestation_for_v4(
+            model.attestation_supported,
+            &model_name,
+        ) {
+            return err.into_response();
+        }
+        if let Err(err) = crate::routes::common::validate_e2ee_v4_outer_envelope(&body, false) {
+            return err.into_response();
+        }
+    }
     let mut extra = std::collections::HashMap::new();
     insert_encryption_headers(&encryption_headers, &mut extra);
 
@@ -181,6 +234,13 @@ pub async fn embeddings(
         .await
     {
         Ok(response_bytes) => {
+            if encryption_headers.is_e2ee_v4() {
+                if let Err(err) =
+                    crate::routes::common::require_v4_encrypted_response_bytes(&response_bytes)
+                {
+                    return err.into_response();
+                }
+            }
             // Minimal deserialization: extract only usage for billing
             #[derive(serde::Deserialize)]
             struct UsageExtract {
@@ -264,6 +324,18 @@ pub async fn embeddings(
             with_billing_inference_id(response, inference_id)
         }
         Err(e) => {
+            if let services::completions::ports::CompletionError::E2eeReplay(msg) = e {
+                tracing::warn!(model = %model_name, "Embeddings E2EE replay rejected");
+                return (
+                    StatusCode::BAD_REQUEST,
+                    ResponseJson(ErrorResponse::with_code(
+                        msg,
+                        "invalid_request_error".to_string(),
+                        "e2ee_replay".to_string(),
+                    )),
+                )
+                    .into_response();
+            }
             let (status_code, error_type, message) = match e {
                 services::completions::ports::CompletionError::RateLimitExceeded(msg) => {
                     tracing::warn!("Concurrent request limit exceeded for embeddings");

@@ -103,8 +103,64 @@ pub(crate) fn convert_chat_request_to_service(
         response_id: None, // Direct chat completions API calls don't have a response_id
         skip_provider_chat_signature: false,
         original_request,
+        raw_body: None,
         extra,
     }
+}
+
+/// True when any message content part carries an Anthropic `cache_control`
+/// breakpoint that `NearAIProvider` must strip before forwarding to vLLM.
+pub(super) fn messages_have_cache_control(messages: &[Message]) -> bool {
+    messages.iter().any(|msg| match &msg.content {
+        Some(MessageContent::Parts(parts)) => parts.iter().any(|part| {
+            matches!(
+                part,
+                MessageContentPart::Text {
+                    cache_control: Some(_),
+                    ..
+                } | MessageContentPart::ImageUrl {
+                    cache_control: Some(_),
+                    ..
+                }
+            )
+        }),
+        _ => false,
+    })
+}
+
+/// True when any message content part uses OpenAI `input_audio`, which
+/// `convert_content_to_vllm` converts to a vLLM `audio_url` data URL.
+pub(super) fn messages_have_input_audio(messages: &[Message]) -> bool {
+    messages.iter().any(|msg| match &msg.content {
+        Some(MessageContent::Parts(parts)) => parts
+            .iter()
+            .any(|part| matches!(part, MessageContentPart::InputAudio { .. })),
+        _ => false,
+    })
+}
+
+/// True when any message carries the `reasoning` alias field that the
+/// serialized path normalizes into `reasoning_content`.
+pub(super) fn messages_have_reasoning_alias(messages: &[Message]) -> bool {
+    messages.iter().any(|msg| msg.reasoning.is_some())
+}
+
+/// True when any message uses the `developer` role that `prepare_chat_messages`
+/// maps to `system` for backend templates.
+pub(super) fn messages_have_developer_role(messages: &[Message]) -> bool {
+    messages.iter().any(|msg| msg.role == "developer")
+}
+
+/// True when `tool_choice == "none"` causes `CompletionServiceImpl` to strip
+/// `tools` from the request body before forwarding.
+pub(super) fn tool_choice_none_strips_tools(
+    extra: &std::collections::HashMap<String, serde_json::Value>,
+) -> bool {
+    extra.contains_key("tools")
+        && extra
+            .get("tool_choice")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s == "none")
 }
 
 /// Create chat completion
@@ -137,19 +193,61 @@ pub async fn chat_completions(
     requested_model: RequestedModel,
     OpenAiJson(mut request): OpenAiJson<ChatCompletionRequest>,
 ) -> axum::response::Response {
-    // A provider the request names makes it a request for that provider's
-    // catalog entry, before anything reads or records the model.
-    let named_provider = match apply_provider_choice(
-        &app_state,
-        ModelCaller::Organization(api_key.organization.id.0),
-        &mut request,
-    )
-    .await
-    {
-        Ok(named) => named,
-        Err(response) => return response,
+    // Extract and validate encryption headers, enforce min_e2ee_version, and record metrics
+    // before body validation so E2EE v4 envelopes without plaintext `messages` are accepted
+    // and disallowed outer fields (such as `provider`) fail closed immediately.
+    let encryption_headers = match crate::routes::common::validate_encryption_headers_with_policy(
+        &headers,
+        app_state.config.min_e2ee_version,
+        Some(app_state.metrics_service.as_ref()),
+    ) {
+        Ok(headers) => headers,
+        Err(err) => return err.into_response(),
     };
-    requested_model.set(&request.model);
+
+    let named_provider = if encryption_headers.is_e2ee_v4() {
+        if let Err(err) =
+            crate::routes::common::validate_e2ee_v4_outer_envelope(&body_hash.body_bytes, true)
+        {
+            return err.into_response();
+        }
+        let auto_redact_headers: Vec<&str> = headers
+            .get_all(auto_redact::AUTO_REDACT_HEADER)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect();
+        if auto_redact::is_enabled(auto_redact_headers.iter().copied(), None) {
+            return (
+                StatusCode::BAD_REQUEST,
+                ResponseJson(ErrorResponse::new(
+                    "Auto-redact is not supported with E2EE v4".to_string(),
+                    "unsupported_parameter".to_string(),
+                )),
+            )
+                .into_response();
+        }
+        requested_model.set(&request.model);
+        None
+    } else {
+        // A provider the request names makes it a request for that provider's
+        // catalog entry, before anything reads or records the model.
+        let named_provider = match apply_provider_choice(
+            &app_state,
+            ModelCaller::Organization(api_key.organization.id.0),
+            &mut request,
+        )
+        .await
+        {
+            Ok(named) => named,
+            Err(response) => return response,
+        };
+        requested_model.set(&request.model);
+        // Validate the request
+        if let Err(error) = request.validate_request() {
+            return (StatusCode::BAD_REQUEST, ResponseJson(error)).into_response();
+        }
+        named_provider
+    };
     debug!(
         "Chat completions request from api key: {:?}",
         api_key.api_key.id
@@ -158,10 +256,6 @@ pub async fn chat_completions(
         "Request model: {}, stream: {:?}, org: {}, workspace: {}",
         request.model, request.stream, api_key.organization.id, api_key.workspace.id.0
     );
-    // Validate the request
-    if let Err(error) = request.validate_request() {
-        return (StatusCode::BAD_REQUEST, ResponseJson(error)).into_response();
-    }
 
     let request_id = correlation.request_id;
 
@@ -193,6 +287,7 @@ pub async fn chat_completions(
         request,
         request_id,
         named_provider,
+        encryption_headers,
     )
     .instrument(span)
     .await
@@ -211,8 +306,13 @@ pub(super) async fn chat_completions_inner(
     request: ChatCompletionRequest,
     request_id: Uuid,
     named_provider: Option<NamedProvider>,
+    encryption_headers: crate::routes::common::EncryptionHeaders,
 ) -> axum::response::Response {
     let request_hash = body_hash.hash.clone();
+    let raw_request_body_bytes = body_hash.body_bytes.clone();
+    let auto_redact_body_field_present = request
+        .extra
+        .contains_key(auto_redact::AUTO_REDACT_BODY_FIELD);
 
     // A named provider's rewrite, on the JSON a provider adapter may read.
     let original_request = serde_json::from_slice::<serde_json::Value>(&body_hash.body_bytes)
@@ -240,12 +340,6 @@ pub(super) async fn chat_completions_inner(
     );
     service_request.session_hint = session_hint_from_headers(&headers);
 
-    // Extract and validate encryption headers if present
-    let encryption_headers = match crate::routes::common::validate_encryption_headers(&headers) {
-        Ok(headers) => headers,
-        Err(err) => return err.into_response(),
-    };
-
     // Add validated headers to service_request.extra
     insert_encryption_headers(&encryption_headers, &mut service_request.extra);
     let e2ee_active = e2ee_requested(&encryption_headers);
@@ -259,9 +353,15 @@ pub(super) async fn chat_completions_inner(
     let caller = ModelCaller::Organization(api_key.organization.id.0);
 
     // Strict alias mode: refuse to serve through an alias before any
-    // inference happens (issue #573).
-    if let Err(resp) =
-        reject_if_aliased(&app_state.models_service, caller, &headers, &request.model).await
+    // inference happens (issue #573). Always enforced authoritatively for E2EE v4.
+    if let Err(resp) = reject_if_aliased_with_force(
+        &app_state.models_service,
+        caller,
+        &headers,
+        &request.model,
+        encryption_headers.is_e2ee_v4(),
+    )
+    .await
     {
         return resp;
     }
@@ -438,15 +538,39 @@ pub(super) async fn chat_completions_inner(
     // Sign their public request/response bytes at the Gateway even when neither
     // body was rewritten. Missing catalog metadata is not a non-attested model.
     let non_attested_requires_gateway_signature = model_attestation_supported == Some(false);
-    // Auto-redact and alias handling can change the bytes returned to the
-    // client. A provider signature covers the upstream request and response,
-    // so it cannot verify those public bytes.
-    let alias_requires_gateway_signature =
-        alias_canonical.is_some() && model_attestation_supported.unwrap_or(false);
+    // Any gateway-side request body mutation prevents verbatim byte forwarding
+    // to an attested NEAR backend; sign those requests at the Gateway so every
+    // published receipt matches the exact bytes exchanged with the client.
+    let request_body_mutated_by_gateway = alias_canonical.is_some()
+        || named_provider.is_some()
+        || auto_redact_enabled
+        || auto_redact_body_field_present
+        || messages_have_cache_control(&request.messages)
+        || messages_have_input_audio(&request.messages)
+        || messages_have_reasoning_alias(&request.messages)
+        || messages_have_developer_role(&request.messages)
+        || services::completions::CompletionServiceImpl::will_reorder_tool_results(
+            &service_request.messages,
+        )
+        || tool_choice_none_strips_tools(&request.extra)
+        || inference_providers::attested::nearai::contains_stripped_internal_keys(&request.extra)
+        || services::completions::CompletionServiceImpl::will_disable_deepseek_v4_flash_thinking(
+            resolved_model_name,
+            &request.extra,
+        )
+        || request.service_tier.is_some();
+    if !request_body_mutated_by_gateway {
+        service_request.raw_body = Some(raw_request_body_bytes);
+    }
+    // Auto-redact, alias, and other gateway request mutations change the bytes
+    // forwarded to or returned from the provider. A provider signature covers
+    // the exact upstream wire bytes, so issue a Gateway signature instead.
+    let request_mutation_requires_gateway_signature =
+        request_body_mutated_by_gateway && model_attestation_supported.unwrap_or(false);
     let gateway_signature_enabled = non_attested_requires_gateway_signature
         || usage_mode.gateway_signature_enabled
         || auto_redact_requires_gateway_signature(auto_redact_enabled, model_attestation_supported)
-        || alias_requires_gateway_signature;
+        || request_mutation_requires_gateway_signature;
     let public_response_rewritten = auto_redact_enabled || alias_canonical.is_some();
     // A raw stream may also require a Gateway signature at EOF: if its provider
     // omitted `[DONE]`, the route appends one for the client.
@@ -1071,8 +1195,12 @@ pub(super) async fn chat_completions_inner(
                                     );
                                 }
 
-                                let synthesized_done = !upstream_done_for_chain
-                                    .load(std::sync::atomic::Ordering::Relaxed);
+                                // Never synthesize `[DONE]` on a truncated E2EE v4
+                                // stream: v4 clients must see truncation rather
+                                // than a gateway-manufactured terminator.
+                                let synthesized_done = !encryption_headers.is_e2ee_v4()
+                                    && !upstream_done_for_chain
+                                        .load(std::sync::atomic::Ordering::Relaxed);
                                 if synthesized_done {
                                     combined.extend_from_slice(b"data: [DONE]\n\n");
                                 } else if error_count_final == 0
@@ -1321,6 +1449,13 @@ pub(super) async fn chat_completions_inner(
                         }
                     }
                 } else {
+                    if encryption_headers.is_e2ee_v4() {
+                        if let Err(err) = crate::routes::common::require_v4_encrypted_response_bytes(
+                            &response_with_bytes.raw_bytes,
+                        ) {
+                            return err.into_response();
+                        }
+                    }
                     // Return the exact bytes from the provider for hash verification.
                     // This ensures clients can hash the response and compare with
                     // attestation endpoints.

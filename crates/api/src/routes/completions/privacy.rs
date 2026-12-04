@@ -409,11 +409,24 @@ pub async fn privacy_classify(
     let model_id = model.id;
     let organization_id = api_key.organization.id.0;
 
-    let encryption_headers =
-        match crate::routes::common::validate_passthrough_encryption_headers(&headers) {
-            Ok(headers) => headers,
-            Err(err) => return err.into_response(),
-        };
+    let encryption_headers = match crate::routes::common::validate_passthrough_encryption_headers(
+        &headers,
+        app_state.config.min_e2ee_version,
+        Some(app_state.metrics_service.as_ref()),
+    ) {
+        Ok(headers) => headers,
+        Err(err) => return err.into_response(),
+    };
+    if encryption_headers.is_e2ee_v4() {
+        return (
+            StatusCode::BAD_REQUEST,
+            ResponseJson(ErrorResponse::new(
+                "E2EE v4 is not supported on privacy endpoints".to_string(),
+                "unsupported_encryption_version".to_string(),
+            )),
+        )
+            .into_response();
+    }
     let mut extra = std::collections::HashMap::new();
     insert_encryption_headers(&encryption_headers, &mut extra);
 
@@ -661,10 +674,24 @@ pub async fn privacy_redact(
     let model_id = model.id;
     let organization_id = api_key.organization.id.0;
 
-    let encryption_headers = match crate::routes::common::validate_encryption_headers(&headers) {
+    let encryption_headers = match crate::routes::common::validate_encryption_headers_with_policy(
+        &headers,
+        app_state.config.min_e2ee_version,
+        Some(app_state.metrics_service.as_ref()),
+    ) {
         Ok(headers) => headers,
         Err(err) => return err.into_response(),
     };
+    if encryption_headers.is_e2ee_v4() {
+        return (
+            StatusCode::BAD_REQUEST,
+            ResponseJson(ErrorResponse::new(
+                "E2EE v4 is not supported on privacy endpoints".to_string(),
+                "unsupported_encryption_version".to_string(),
+            )),
+        )
+            .into_response();
+    }
     let mut extra = std::collections::HashMap::new();
     insert_encryption_headers(&encryption_headers, &mut extra);
 

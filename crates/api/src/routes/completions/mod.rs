@@ -94,38 +94,59 @@ const MAX_LEADING_CONTROL_EVENTS: usize = 32;
 // lossless parser emits it separately, its blank SSE separator.
 const MAX_HELD_PROVIDER_TERMINAL_BYTES: usize = MAX_PROVIDER_DONE_EVENT_BYTES;
 
+/// Remove internal E2EE marker keys from a provider `extra` HashMap so
+/// client-supplied JSON fields can never enable encryption or bypass
+/// `CLOUD_API_MIN_E2EE_VERSION`.
+pub(super) fn strip_encryption_headers(
+    extra: &mut std::collections::HashMap<String, serde_json::Value>,
+) {
+    for key in [
+        service_encryption_headers::SIGNING_ALGO,
+        service_encryption_headers::CLIENT_PUB_KEY,
+        service_encryption_headers::MODEL_PUB_KEY,
+        service_encryption_headers::ENCRYPTION_VERSION,
+        service_encryption_headers::ENCRYPT_ALL_FIELDS,
+    ] {
+        extra.remove(key);
+    }
+}
+
 /// Insert validated E2EE headers into a provider `extra` HashMap.
 fn insert_encryption_headers(
     encryption_headers: &crate::routes::common::EncryptionHeaders,
     extra: &mut std::collections::HashMap<String, serde_json::Value>,
 ) {
-    for (key, header) in [
-        (
-            service_encryption_headers::SIGNING_ALGO,
-            &encryption_headers.signing_algo,
-        ),
-        (
-            service_encryption_headers::CLIENT_PUB_KEY,
-            &encryption_headers.client_pub_key,
-        ),
-        (
-            service_encryption_headers::MODEL_PUB_KEY,
-            &encryption_headers.model_pub_key,
-        ),
-        (
-            service_encryption_headers::ENCRYPTION_VERSION,
-            &encryption_headers.encryption_version,
-        ),
-        (
-            service_encryption_headers::ENCRYPT_ALL_FIELDS,
-            &encryption_headers.encrypt_all_fields,
-        ),
-    ] {
-        if let Some(value) = header {
-            extra.insert(key.to_string(), serde_json::Value::String(value.clone()));
-        } else {
-            extra.remove(key);
-        }
+    strip_encryption_headers(extra);
+
+    if let Some(ref signing_algo) = encryption_headers.signing_algo {
+        extra.insert(
+            service_encryption_headers::SIGNING_ALGO.to_string(),
+            serde_json::Value::String(signing_algo.clone()),
+        );
+    }
+    if let Some(ref client_pub_key) = encryption_headers.client_pub_key {
+        extra.insert(
+            service_encryption_headers::CLIENT_PUB_KEY.to_string(),
+            serde_json::Value::String(client_pub_key.clone()),
+        );
+    }
+    if let Some(ref model_pub_key) = encryption_headers.model_pub_key {
+        extra.insert(
+            service_encryption_headers::MODEL_PUB_KEY.to_string(),
+            serde_json::Value::String(model_pub_key.clone()),
+        );
+    }
+    if let Some(ref encryption_version) = encryption_headers.encryption_version {
+        extra.insert(
+            service_encryption_headers::ENCRYPTION_VERSION.to_string(),
+            serde_json::Value::String(encryption_version.clone()),
+        );
+    }
+    if let Some(ref encrypt_all_fields) = encryption_headers.encrypt_all_fields {
+        extra.insert(
+            service_encryption_headers::ENCRYPT_ALL_FIELDS.to_string(),
+            serde_json::Value::String(encrypt_all_fields.clone()),
+        );
     }
 }
 
@@ -166,25 +187,42 @@ async fn reject_if_aliased(
     headers: &header::HeaderMap,
     requested_model: &str,
 ) -> Result<(), Response> {
-    if !no_aliasing_requested(headers) {
+    reject_if_aliased_with_force(models_service, caller, headers, requested_model, false).await
+}
+
+async fn reject_if_aliased_with_force(
+    models_service: &Arc<dyn services::models::ModelsServiceTrait>,
+    caller: ModelCaller,
+    headers: &header::HeaderMap,
+    requested_model: &str,
+    force_for_e2ee_v4: bool,
+) -> Result<(), Response> {
+    if !force_for_e2ee_v4 && !no_aliasing_requested(headers) {
         return Ok(());
     }
     match models_service
         .resolve_and_get_model(requested_model, caller)
         .await
     {
-        Ok(m) if m.model_name != requested_model => Err((
-            StatusCode::BAD_REQUEST,
-            ResponseJson(ErrorResponse::new(
+        Ok(m) if m.model_name != requested_model => {
+            let msg = if force_for_e2ee_v4 && !no_aliasing_requested(headers) {
+                format!(
+                    "Model '{requested_model}' is an alias of '{}'. Model aliases are not supported with E2EE v4; use the canonical model name '{}'.",
+                    m.model_name, m.model_name
+                )
+            } else {
                 format!(
                     "Model '{requested_model}' is an alias of '{}' and the request set \
                      {HEADER_NO_ALIASING}. Use the canonical model name '{}'.",
                     m.model_name, m.model_name
-                ),
-                "model_alias_rejected".to_string(),
-            )),
-        )
-            .into_response()),
+                )
+            };
+            Err((
+                StatusCode::BAD_REQUEST,
+                ResponseJson(ErrorResponse::new(msg, "model_alias_rejected".to_string())),
+            )
+                .into_response())
+        }
         Ok(_) => Ok(()),
         Err(services::models::ModelsError::NotFound(_)) => Ok(()),
         Err(_) => {
@@ -193,7 +231,7 @@ async fn reject_if_aliased(
             Err((
                 StatusCode::INTERNAL_SERVER_ERROR,
                 ResponseJson(ErrorResponse::new(
-                    "Failed to resolve model for x-no-aliasing check".to_string(),
+                    "Failed to resolve model for alias check".to_string(),
                     "internal_server_error".to_string(),
                 )),
             )

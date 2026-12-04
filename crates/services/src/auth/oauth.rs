@@ -194,14 +194,23 @@ impl OAuthManager {
         // Get user info from GitHub
         let user_info = self.fetch_github_user(access_token).await?;
 
+        // Accounts are created and updated from this address, so it must be one
+        // GitHub reports as verified.
+        let email = match user_info.email {
+            Some(email) if user_info.email_verified => email,
+            _ => {
+                return Err(AuthError::AuthFailed(
+                    "GitHub account has no verified email address".to_string(),
+                ))
+            }
+        };
+
         let oauth_info = OAuthUserInfo {
-            email_verified: user_info.email_verified,
-            email_authoritative: user_info.email_verified,
+            email_verified: true,
+            email_authoritative: true,
             provider: "github".to_string(),
             provider_user_id: user_info.id.to_string(),
-            email: user_info.email.ok_or_else(|| {
-                AuthError::AuthFailed("GitHub user has no public email".to_string())
-            })?,
+            email,
             username: user_info.login,
             display_name: user_info.name,
             avatar_url: user_info.avatar_url,
@@ -284,40 +293,42 @@ impl OAuthManager {
             .await
             .map_err(|e| AuthError::AuthFailed(format!("Failed to parse GitHub user: {e}")))?;
 
-        // The public profile has no email verification flag. Read /user/emails
-        // even for a public email before accepting it for account linking.
-        {
-            let emails_response = self
-                .http_client
-                .get(&self.github_emails_url)
-                .header("Authorization", format!("Bearer {access_token}"))
-                .header("User-Agent", "cloud-api")
-                .send()
-                .await
-                .map_err(|e| {
-                    AuthError::NetworkError(format!("Failed to fetch GitHub emails: {e}"))
-                })?;
+        // The public profile has no email verification flag, so the address is
+        // always looked up in /user/emails. Without that list nothing is verified.
+        let emails_response = self
+            .http_client
+            .get(&self.github_emails_url)
+            .header("Authorization", format!("Bearer {access_token}"))
+            .header("User-Agent", "cloud-api")
+            .send()
+            .await
+            .map_err(|e| AuthError::NetworkError(format!("Failed to fetch GitHub emails: {e}")))?;
 
-            if emails_response.status().is_success() {
-                let emails: Vec<GitHubEmail> = emails_response.json().await.map_err(|e| {
-                    AuthError::AuthFailed(format!("Failed to parse GitHub emails: {e}"))
-                })?;
+        if !emails_response.status().is_success() {
+            return Err(AuthError::AuthFailed(format!(
+                "GitHub emails API returned status: {}",
+                emails_response.status()
+            )));
+        }
 
-                let selected = if let Some(public_email) = user.email.as_ref() {
-                    emails.iter().find(|entry| &entry.email == public_email)
-                } else {
-                    emails
-                        .iter()
-                        .find(|e| e.primary && e.verified)
-                        .or_else(|| emails.iter().find(|e| e.verified))
-                        .or_else(|| emails.iter().find(|e| e.primary))
-                        .or_else(|| emails.first())
-                };
-                if let Some(selected) = selected {
-                    user.email = Some(selected.email.clone());
-                    user.email_verified = selected.verified;
-                }
-            }
+        let emails: Vec<GitHubEmail> = emails_response
+            .json()
+            .await
+            .map_err(|e| AuthError::AuthFailed(format!("Failed to parse GitHub emails: {e}")))?;
+
+        // A public email keeps its own entry's verification. Without one, only a
+        // verified address is a candidate, the primary first.
+        let selected = if let Some(public_email) = user.email.as_ref() {
+            emails.iter().find(|entry| &entry.email == public_email)
+        } else {
+            emails
+                .iter()
+                .find(|e| e.primary && e.verified)
+                .or_else(|| emails.iter().find(|e| e.verified))
+        };
+        if let Some(selected) = selected {
+            user.email = Some(selected.email.clone());
+            user.email_verified = selected.verified;
         }
 
         Ok(user)

@@ -398,7 +398,9 @@ async fn chat_rejects_retired_encryption_versions() {
             .json(&serde_json::json!({"model": harness.model, "messages": [{"role": "user", "content": "hello"}]}))
             .await;
         assert_eq!(response.status_code(), 400);
-        assert!(response.text().contains("unsupported_encryption_version"));
+        assert!(response
+            .text()
+            .contains("below minimum supported version 3"));
     }
 }
 

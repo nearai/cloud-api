@@ -2088,3 +2088,155 @@ async fn test_streaming_chat_default_stream_signature_stored_before_done_emitted
         "the completion layer must release the provider pin before gateway signing"
     );
 }
+
+#[tokio::test]
+async fn test_gateway_mutated_chat_uses_gateway_signatures_and_normalizes_upstream_params() {
+    let (server, _pool, mock, _db) = setup_test_server_with_pool().await;
+    let model = setup_qwen_model(&server).await;
+    let org = setup_org_with_credits(&server, 10_000_000_000i64).await;
+    let api_key = get_api_key_for_org(&server, org.id).await;
+
+    // 1. Out-of-order parallel tool results (both non-streaming and streaming)
+    //    must reorder upstream messages, clear raw_body, and issue Gateway receipts
+    //    over the original client bytes.
+    for stream in [false, true] {
+        let mut request_body = serde_json::json!({
+            "model": model,
+            "stream": stream,
+            "messages": [
+                {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [
+                        {"id": "call_1", "type": "function", "function": {"name": "a", "arguments": "{}"}},
+                        {"id": "call_2", "type": "function", "function": {"name": "b", "arguments": "{}"}}
+                    ]
+                },
+                {"role": "tool", "tool_call_id": "call_2", "content": "second"},
+                {"role": "tool", "tool_call_id": "call_1", "content": "first"}
+            ]
+        });
+        if stream {
+            request_body["stream_options"] = serde_json::json!({ "continuous_usage_stats": true });
+        }
+        let request_text = serde_json::to_string(&request_body).unwrap();
+        let response = server
+            .post("/v1/chat/completions")
+            .add_header("Authorization", format!("Bearer {api_key}"))
+            .content_type("application/json")
+            .bytes(Bytes::from(request_text.clone()))
+            .await;
+        assert_eq!(response.status_code(), 200, "stream={stream}");
+        let response_text = response.text();
+        let chat_id = if stream {
+            first_stream_chat_id(&response_text)
+        } else {
+            serde_json::from_str::<serde_json::Value>(&response_text).unwrap()["id"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+
+        let params = mock.last_chat_params().await.expect("provider called");
+        assert!(
+            params.raw_body.is_none(),
+            "reordered request clears raw_body"
+        );
+        let tool_ids: Vec<_> = params
+            .messages
+            .iter()
+            .filter_map(|m| m.tool_call_id.as_deref())
+            .collect();
+        assert_eq!(tool_ids, vec!["call_1", "call_2"]);
+        assert_gateway_signatures(&server, &api_key, &chat_id, &request_text, &response_text).await;
+    }
+
+    // 2. Prior-turn `reasoning` alias must normalize to `reasoning_content` and gateway-sign.
+    let reasoning_body = serde_json::json!({
+        "model": model,
+        "stream": false,
+        "messages": [
+            {"role": "assistant", "content": "done", "reasoning": "prior thought"},
+            {"role": "user", "content": "follow up"}
+        ]
+    });
+    let reasoning_text = serde_json::to_string(&reasoning_body).unwrap();
+    let response = server
+        .post("/v1/chat/completions")
+        .add_header("Authorization", format!("Bearer {api_key}"))
+        .content_type("application/json")
+        .bytes(Bytes::from(reasoning_text.clone()))
+        .await;
+    assert_eq!(response.status_code(), 200);
+    let response_text = response.text();
+    let chat_id = serde_json::from_str::<serde_json::Value>(&response_text).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let params = mock.last_chat_params().await.expect("provider called");
+    assert!(params.raw_body.is_none());
+    assert_eq!(
+        params.messages[0].reasoning_content.as_deref(),
+        Some("prior thought")
+    );
+    assert_gateway_signatures(&server, &api_key, &chat_id, &reasoning_text, &response_text).await;
+
+    // 3. `developer` role must normalize to `system` upstream and gateway-sign.
+    let developer_body = serde_json::json!({
+        "model": model,
+        "stream": false,
+        "messages": [
+            {"role": "developer", "content": "system prompt"},
+            {"role": "user", "content": "hi"}
+        ]
+    });
+    let developer_text = serde_json::to_string(&developer_body).unwrap();
+    let response = server
+        .post("/v1/chat/completions")
+        .add_header("Authorization", format!("Bearer {api_key}"))
+        .content_type("application/json")
+        .bytes(Bytes::from(developer_text.clone()))
+        .await;
+    assert_eq!(response.status_code(), 200);
+    let response_text = response.text();
+    let chat_id = serde_json::from_str::<serde_json::Value>(&response_text).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let params = mock.last_chat_params().await.expect("provider called");
+    assert!(params.raw_body.is_none());
+    assert_eq!(
+        params.messages[0].role,
+        inference_providers::MessageRole::System
+    );
+    assert_gateway_signatures(&server, &api_key, &chat_id, &developer_text, &response_text).await;
+
+    // 4. Legacy `/v1/completions` must strip reserved internal encryption marker keys from body JSON.
+    let text_response = server
+        .post("/v1/completions")
+        .add_header("Authorization", format!("Bearer {api_key}"))
+        .json(&serde_json::json!({
+            "model": model,
+            "prompt": "hello",
+            "x_signing_algo": "ecdsa",
+            "x_client_pub_key": "04".repeat(65),
+            "x_model_pub_key": "04".repeat(65),
+            "x_encryption_version": "1",
+            "x_encrypt_all_fields": "true"
+        }))
+        .await;
+    assert_eq!(text_response.status_code(), 200);
+    let params = mock.last_chat_params().await.expect("provider called");
+    for key in [
+        "x_signing_algo",
+        "x_client_pub_key",
+        "x_model_pub_key",
+        "x_encryption_version",
+        "x_encrypt_all_fields",
+    ] {
+        assert!(
+            !params.extra.contains_key(key),
+            "/v1/completions must strip {key} before dispatching upstream"
+        );
+    }
+}

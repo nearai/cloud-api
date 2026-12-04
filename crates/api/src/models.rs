@@ -19,6 +19,7 @@ pub struct Delta {
 #[derive(Debug, Deserialize, Serialize, ToSchema)]
 pub struct ChatCompletionRequest {
     pub model: String,
+    #[serde(default)]
     pub messages: Vec<Message>,
     /// Completion token limit, including reasoning tokens. Takes precedence over `max_tokens`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -408,8 +409,12 @@ fn validate_image_size(size: &str) -> Result<(), String> {
 pub struct ImageGenerationRequest {
     /// Model ID to use for generation
     pub model: String,
-    /// Text prompt describing the image to generate
+    /// Text prompt describing the image to generate (omitted in E2EE v4 envelopes)
+    #[serde(default)]
     pub prompt: String,
+    /// E2EE v4 encrypted request envelope
+    #[serde(default)]
+    pub encrypted_request: Option<String>,
     /// Number of images to generate (1-10, default: 1)
     #[serde(default = "default_n_images")]
     pub n: Option<i32>,
@@ -940,10 +945,15 @@ fn is_supported_audio_transcription_language(language: &str) -> bool {
 pub struct RerankRequest {
     /// Model ID to use for reranking
     pub model: String,
-    /// Query to rerank documents against
+    /// Query to rerank documents against (omitted in E2EE v4 envelopes)
+    #[serde(default)]
     pub query: String,
-    /// Documents to rerank
+    /// Documents to rerank (omitted in E2EE v4 envelopes)
+    #[serde(default)]
     pub documents: Vec<String>,
+    /// E2EE v4 encrypted request envelope
+    #[serde(default)]
+    pub encrypted_request: Option<String>,
     /// Maximum number of ranked results to return
     #[serde(skip_serializing_if = "Option::is_none")]
     pub top_n: Option<usize>,
@@ -1737,6 +1747,17 @@ impl ErrorResponse {
                 r#type: error_type,
                 param: Some(param),
                 code: None,
+            },
+        }
+    }
+
+    pub fn with_code(message: String, error_type: String, code: String) -> Self {
+        Self {
+            error: ErrorDetail {
+                message,
+                r#type: error_type,
+                param: None,
+                code: Some(code),
             },
         }
     }
@@ -4450,6 +4471,7 @@ mod tests {
         ImageGenerationRequest {
             model: "black-forest-labs/FLUX.2-klein-4B".to_string(),
             prompt: "x".to_string(),
+            encrypted_request: None,
             n: Some(1),
             size: size.map(str::to_string),
             response_format: None,
@@ -4602,10 +4624,15 @@ const MAX_SCORE_TEXT_LENGTH: usize = 100_000;
 pub struct ScoreRequest {
     /// Model ID to use for scoring
     pub model: String,
-    /// First text to compare
+    /// First text to compare (omitted in E2EE v4 envelopes)
+    #[serde(default)]
     pub text_1: String,
-    /// Second text to compare
+    /// Second text to compare (omitted in E2EE v4 envelopes)
+    #[serde(default)]
     pub text_2: String,
+    /// E2EE v4 encrypted request envelope
+    #[serde(default)]
+    pub encrypted_request: Option<String>,
 }
 
 impl ScoreRequest {

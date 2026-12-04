@@ -47,15 +47,22 @@ pub enum CallType {
     CatalogRead,
     ModelAccessRead,
     SignatureRead,
+    /// Stores the signatures of a response for the caller (`PUT /v1/internal/chat-signatures`).
+    SignatureWrite,
     CheckApiKey,
+    /// The per-request key and credit decision. Its own breaker, so a slow or
+    /// failing decision call never opens the breaker of the key-check route.
+    Authorize,
 }
 
 impl CallType {
-    const ALL: [CallType; 4] = [
+    const ALL: [CallType; 6] = [
         CallType::CatalogRead,
         CallType::ModelAccessRead,
         CallType::SignatureRead,
+        CallType::SignatureWrite,
         CallType::CheckApiKey,
+        CallType::Authorize,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -63,7 +70,9 @@ impl CallType {
             Self::CatalogRead => "catalog_read",
             Self::ModelAccessRead => "model_access_read",
             Self::SignatureRead => "signature_read",
+            Self::SignatureWrite => "signature_write",
             Self::CheckApiKey => "check_api_key",
+            Self::Authorize => "authorize",
         }
     }
 
@@ -76,13 +85,16 @@ impl CallType {
     fn body_limit(self) -> usize {
         match self {
             Self::CatalogRead => 4 * 1024 * 1024,
-            Self::ModelAccessRead | Self::SignatureRead | Self::CheckApiKey => 1024 * 1024,
+            Self::ModelAccessRead
+            | Self::SignatureRead
+            | Self::SignatureWrite
+            | Self::CheckApiKey
+            | Self::Authorize => 1024 * 1024,
         }
     }
 
     fn is_write(self) -> bool {
-        // Increment 1 has reads only; writes get `write_timeout` when added.
-        false
+        matches!(self, Self::SignatureWrite)
     }
 }
 
@@ -282,7 +294,7 @@ pub struct CpClient {
     service_key: Option<String>,
     read_timeout: Duration,
     write_timeout: Duration,
-    breakers: [Breaker; 4],
+    breakers: [Breaker; 6],
     metrics: Option<Arc<dyn MetricsServiceTrait>>,
 }
 
@@ -325,7 +337,14 @@ impl CpClient {
             service_key,
             read_timeout: config.read_timeout,
             write_timeout: config.write_timeout,
-            breakers: [breaker(), breaker(), breaker(), breaker()],
+            breakers: [
+                breaker(),
+                breaker(),
+                breaker(),
+                breaker(),
+                breaker(),
+                breaker(),
+            ],
             metrics,
         })
     }
@@ -359,14 +378,32 @@ impl CpClient {
         credential: Credential<'_>,
         body: Option<&serde_json::Value>,
     ) -> Result<CpResponse, CpError> {
+        self.send_with_deadline(call, method, segments, query, credential, body, None)
+            .await
+    }
+
+    /// [`Self::send`] with the request deadline set by the caller instead of
+    /// the configured read or write timeout.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_with_deadline(
+        &self,
+        call: CallType,
+        method: Method,
+        segments: &[&str],
+        query: &[(&str, &str)],
+        credential: Credential<'_>,
+        body: Option<&serde_json::Value>,
+        deadline: Option<Duration>,
+    ) -> Result<CpResponse, CpError> {
         let started = Instant::now();
         let result = self
-            .send_inner(call, method, segments, query, credential, body)
+            .send_inner(call, method, segments, query, credential, body, deadline)
             .await;
         self.observe(call, started.elapsed(), &result);
         result
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn send_inner(
         &self,
         call: CallType,
@@ -375,6 +412,7 @@ impl CpClient {
         query: &[(&str, &str)],
         credential: Credential<'_>,
         body: Option<&serde_json::Value>,
+        deadline: Option<Duration>,
     ) -> Result<CpResponse, CpError> {
         let bearer = match credential {
             Credential::Caller(token) => token,
@@ -391,11 +429,11 @@ impl CpClient {
             ticket,
             armed: ticket.probe,
         };
-        let timeout = if call.is_write() {
+        let timeout = deadline.unwrap_or(if call.is_write() {
             self.write_timeout
         } else {
             self.read_timeout
-        };
+        });
         let mut request = self
             .http
             .request(method, url)
@@ -634,14 +672,15 @@ pub(crate) mod tests {
         assert!(matches!(result, Err(CpError::NoCredential)));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn read_deadline_is_enforced() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_millis(3000)))
             .mount(&server)
             .await;
-        let started = Instant::now();
+        // The clock is paused: the answer is due at 3 s and the read deadline comes first,
+        // so no wall-clock bound is involved.
         let result = client(&server)
             .send(
                 CallType::CatalogRead,
@@ -653,7 +692,6 @@ pub(crate) mod tests {
             )
             .await;
         assert!(matches!(result, Err(CpError::Timeout)));
-        assert!(started.elapsed() < Duration::from_millis(2000));
     }
 
     #[tokio::test]

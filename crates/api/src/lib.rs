@@ -113,6 +113,8 @@ pub struct DomainServices {
         Arc<dyn services::organization::OrganizationServiceTrait + Send + Sync>,
     pub workspace_service: Arc<dyn services::workspace::WorkspaceServiceTrait + Send + Sync>,
     pub usage_service: Arc<dyn services::usage::UsageServiceTrait + Send + Sync>,
+    /// Validates and prices a usage report that is published instead of stored.
+    pub internal_usage_pricing: Arc<dyn services::usage::UsageServiceTrait + Send + Sync>,
     pub files_service: Arc<dyn services::files::FileServiceTrait + Send + Sync>,
     pub object_encryption_state: object_encryption::ObjectEncryptionState,
     pub metrics_service: Arc<dyn services::metrics::MetricsServiceTrait>,
@@ -124,12 +126,13 @@ pub struct DomainServices {
     pub admin_settings_service: Arc<services::admin_settings::AdminSettingsService>,
     /// The gateway key-check verdicts, present when cloud-platform is configured.
     pub cloud_platform_check_api_key: Option<Arc<database::cp_client::ApiKeyVerdicts>>,
+    /// The platform key and credit decision, present when cloud-platform is configured.
+    pub admission: Option<Arc<middleware::authorize::Admission>>,
     /// The catalog adapter behind `models_service`, present when cloud-platform
     /// is configured. Invalidated with the models cache.
     pub cloud_platform_catalog: Option<Arc<database::cp_client::CatalogModels>>,
-    /// The lookup behind the API-key spend-limit check. Its recorder wraps the
-    /// usage repository of `usage_service` when the local budget is on.
-    pub spend_cache: services::api_key_spend::ApiKeySpendCache,
+    /// The usage repository behind the local spend-limit check.
+    pub usage_repository: Arc<dyn services::usage::UsageRepository>,
 }
 
 /// Controls process-level background work started while the application router
@@ -221,6 +224,8 @@ pub fn init_auth_services(database: Arc<Database>, config: &ApiConfig) -> AuthCo
             workspace_repository_for_auth,
             organization_service.clone(),
             &config.auth,
+            // API keys are authenticated by the platform API when it is configured.
+            !matches!(database::cp_client::CpClientConfig::from_env(), Ok(Some(_))),
         ))
     };
 
@@ -305,6 +310,22 @@ pub fn create_oauth_manager(config: &ApiConfig) -> OAuthManager {
 }
 
 /// Initialize domain services
+/// Connects the usage queue from the environment and installs it as the process's usage
+/// destination. The server refuses to start when the queue settings are missing or invalid.
+/// The errors name settings, never values.
+pub fn install_usage_queue(
+    metrics: Arc<dyn services::metrics::MetricsServiceTrait>,
+) -> Result<(), String> {
+    let config = services::usage_sink::UsageSinkConfig::from_env()?;
+    let sink = services::usage_sink::SqsSink::connect(
+        &config.queue_url,
+        &config.credentials_url,
+        &config.region,
+    )?;
+    services::usage_sink::install_from_config(config, Arc::new(sink), metrics);
+    Ok(())
+}
+
 pub async fn init_domain_services(
     database: Arc<Database>,
     config: &ApiConfig,
@@ -408,12 +429,23 @@ pub async fn init_domain_services_with_pool(
         models_repo.clone() as Arc<dyn services::models::ModelsRepository>,
         cloud_platform_catalog.as_ref(),
     );
-    let signature_repo = cloud_platform::signature_repository(
-        attestation_repo.clone() as Arc<dyn services::attestation::ports::AttestationRepository>,
-        cloud_platform.as_ref(),
-    );
+    // A signature waits for the usage message of its chat when a usage queue is installed.
+    let signature_repo = Arc::new(services::usage_sink::SignatureQueueRepository::new(
+        cloud_platform::signature_repository(
+            attestation_repo.clone()
+                as Arc<dyn services::attestation::ports::AttestationRepository>,
+            cloud_platform.as_ref(),
+        ),
+    )) as Arc<dyn services::attestation::ports::AttestationRepository>;
     let cloud_platform_check_api_key =
         cloud_platform::check_api_key_verdicts(cloud_platform.as_ref());
+    let authorize_config = middleware::authorize::AuthorizeConfig::from_env()
+        .unwrap_or_else(|error| panic!("authorize configuration: {error}"));
+    let admission = middleware::authorize::Admission::build(
+        &authorize_config,
+        cloud_platform.as_ref(),
+        metrics_service.clone(),
+    );
 
     // Note: inference_url models and external providers are loaded in init_inference_providers.
     // Periodic refresh is also started there.
@@ -428,41 +460,54 @@ pub async fn init_domain_services_with_pool(
     // attestation and completion services below share, so its invalidation
     // reaches all three. The filter source is attached before the cache is
     // handed out.
-    let models_service = Arc::new(
-        services::models::ModelsServiceImpl::new(
-            inference_provider_pool.clone(),
-            catalog_models.clone(),
-        )
-        .with_organization_model_filter(Arc::new(
+    //
+    // With the platform API deciding every request, the organization's model filter,
+    // concurrency limit and long-context policy come from its answer alone: the database
+    // sources below are wired only when no platform API is configured (tests), and a
+    // request with no platform decision in scope fails and is counted.
+    let platform_decides = admission.is_some();
+    if platform_decides {
+        services::request_policy::require_policy(metrics_service.clone());
+    }
+    let mut models_service = services::models::ModelsServiceImpl::new(
+        inference_provider_pool.clone(),
+        catalog_models.clone(),
+    );
+    if !platform_decides {
+        models_service = models_service.with_organization_model_filter(Arc::new(
             services::organization_model_filter::OrganizationSettingsModelFilter(Arc::new(
                 database::repositories::PgOrganizationRepository::new(database.pool().clone()),
             )),
-        )),
-    );
+        ));
+    }
+    let models_service = Arc::new(models_service);
 
     // Per-organization access to long-context tiers, shared by the
     // completion and attestation services below.
-    let long_context_access = Arc::new(services::long_context_access::LongContextAccess::new(
-        Arc::new(database::repositories::PgLongContextAccessRepository::new(
-            database.pool().clone(),
-        )),
-    ));
+    let long_context_access = (!platform_decides).then(|| {
+        Arc::new(services::long_context_access::LongContextAccess::new(
+            Arc::new(database::repositories::PgLongContextAccessRepository::new(
+                database.pool().clone(),
+            )),
+        ))
+    });
 
     // Create attestation service
-    let attestation_service = Arc::new(
-        services::attestation::AttestationService::init(
-            signature_repo,
-            inference_provider_pool.clone(),
-            catalog_models.clone(),
-            models_service.model_resolve_cache(),
-            metrics_service.clone(),
-            usage_repository_for_attestation,
-            config.ita.clone(),
-        )
-        .await
-        .unwrap()
-        .with_long_context_access(long_context_access.clone()),
-    );
+    let attestation_service = services::attestation::AttestationService::init(
+        signature_repo,
+        inference_provider_pool.clone(),
+        catalog_models.clone(),
+        models_service.model_resolve_cache(),
+        metrics_service.clone(),
+        usage_repository_for_attestation,
+        config.ita.clone(),
+    )
+    .await
+    .unwrap();
+    let attestation_service = Arc::new(match &long_context_access {
+        Some(access) => attestation_service.with_long_context_access(access.clone()),
+        None => attestation_service,
+    });
 
     // Prepare repositories for usage service (will be created after workspace service)
     let usage_repository = Arc::new(
@@ -513,43 +558,40 @@ pub async fn init_domain_services_with_pool(
         }
     };
 
-    // The spend-limit check reads spend through the unwrapped repository; in
-    // local budget mode the usage service records through a wrapper that
-    // counts each new cost for the check.
     let usage_repository = usage_repository as Arc<dyn services::usage::UsageRepository>;
-    let spend_cache = build_api_key_spend_cache(
-        usage_repository.clone(),
-        &config.api_key_spend_cache,
-        metrics_service.clone(),
-    );
-    let usage_repository = if config.api_key_spend_cache.budget_enabled() {
-        Arc::new(
-            services::api_key_spend::recorder::BudgetUsageRepository::new(
-                usage_repository,
-                spend_cache.clone(),
-            ),
-        ) as Arc<dyn services::usage::UsageRepository>
-    } else {
-        usage_repository
-    };
 
     // Now create usage service with workspace_service
-    let usage_service = Arc::new(
-        services::usage::UsageServiceImpl::new(
-            usage_repository,
-            models_repo.clone() as Arc<dyn services::usage::ModelRepository>,
-            limits_repository_for_usage as Arc<dyn services::usage::OrganizationLimitsRepository>,
-            workspace_service.clone(),
-            metrics_service.clone(),
-        )
-        .with_admission_settings(admin_settings_service.clone()),
-    ) as Arc<dyn services::usage::UsageServiceTrait + Send + Sync>;
+    let usage_service = Arc::new(services::usage::UsageServiceImpl::new(
+        usage_repository.clone(),
+        models_repo.clone() as Arc<dyn services::usage::ModelRepository>,
+        limits_repository_for_usage.clone()
+            as Arc<dyn services::usage::OrganizationLimitsRepository>,
+        workspace_service.clone(),
+        metrics_service.clone(),
+    )) as Arc<dyn services::usage::UsageServiceTrait + Send + Sync>;
+    // Reports from trusted infrastructure are priced like stored usage but published.
+    let internal_usage_pricing = services::usage_sink::report_pricing_service(
+        models_repo.clone() as Arc<dyn services::usage::ModelRepository>,
+        limits_repository_for_usage as Arc<dyn services::usage::OrganizationLimitsRepository>,
+        workspace_service.clone(),
+        metrics_service.clone(),
+    );
+    // Inference requests place no monetary hold.
+    let usage_service = Arc::new(services::usage_holds_off::NoHoldUsageService::new(
+        usage_service,
+    )) as Arc<dyn services::usage::UsageServiceTrait + Send + Sync>;
 
     // Create organization limit repository for completion service rate limiting
-    let org_limit_repository = Arc::new(database::repositories::PgOrganizationRepository::new(
-        database.pool().clone(),
-    ))
-        as Arc<dyn services::completions::ports::OrganizationConcurrentLimitRepository>;
+    // With the platform API deciding, the limit comes from its answer: no database source.
+    let org_limit_repository: Arc<
+        dyn services::completions::ports::OrganizationConcurrentLimitRepository,
+    > = if platform_decides {
+        Arc::new(services::completions::ports::NoLimitSource)
+    } else {
+        Arc::new(database::repositories::PgOrganizationRepository::new(
+            database.pool().clone(),
+        ))
+    };
 
     // Create completion service with usage tracking (needs usage_service)
     let mut completion_service = services::CompletionServiceImpl::new(
@@ -561,9 +603,11 @@ pub async fn init_domain_services_with_pool(
         org_limit_repository,
     )
     .with_model_resolve_cache(models_service.model_resolve_cache())
-    .with_long_context_access(long_context_access)
     .with_usage_estimate_incomplete_streams(config.usage_estimate_incomplete_streams);
     // Affinity keys only matter to a pool that places requests.
+    if let Some(access) = long_context_access {
+        completion_service = completion_service.with_long_context_access(access);
+    }
     if let Some(affinity_secret) = inference_provider_pool.affinity_secret() {
         completion_service = completion_service.with_affinity_secret(affinity_secret);
     }
@@ -620,7 +664,6 @@ pub async fn init_domain_services_with_pool(
 
     let response_service = Arc::new(services::ResponseService::new(
         completion_service.clone(),
-        organization_service.clone(),
         Some(web_search_provider.clone()),
         Some(web_context_search_provider),
     ));
@@ -678,6 +721,7 @@ pub async fn init_domain_services_with_pool(
 
     DomainServices {
         cloud_platform_check_api_key,
+        admission,
         cloud_platform_catalog,
         response_service,
         completion_service,
@@ -687,6 +731,7 @@ pub async fn init_domain_services_with_pool(
         organization_service,
         workspace_service,
         usage_service,
+        internal_usage_pricing,
         files_service,
         object_encryption_state,
         metrics_service,
@@ -695,7 +740,7 @@ pub async fn init_domain_services_with_pool(
         web_search_provider,
         service_usage_service,
         admin_settings_service,
-        spend_cache,
+        usage_repository,
     }
 }
 
@@ -744,7 +789,6 @@ pub async fn init_domain_services_with_pool_and_search_providers(
 
     let response_service = Arc::new(services::ResponseService::new(
         domain_services.completion_service.clone(),
-        organization_service,
         Some(web_search_provider.clone()),
         web_context_search_provider,
     ));
@@ -804,25 +848,6 @@ pub fn install_placement(
     // Valkey is unreachable) the snapshot stays empty and every request
     // still routes legacy.
     tracing::info!("Smart placement configured");
-}
-
-/// Builds the per-request API-key spend check. With
-/// `API_KEY_SPEND_BUDGET_MODE=off` every check reads the database.
-pub fn build_api_key_spend_cache(
-    usage_repository: Arc<dyn services::usage::UsageRepository>,
-    spend_config: &config::ApiKeySpendCacheConfig,
-    metrics: Arc<dyn services::metrics::MetricsServiceTrait>,
-) -> services::api_key_spend::ApiKeySpendCache {
-    use services::api_key_spend::{adapters, ApiKeySpendCache};
-
-    ApiKeySpendCache::new(
-        Arc::new(adapters::UsageRepositorySpendSource(usage_repository)),
-        metrics,
-        Arc::new(services::api_key_spend::ports::SystemClock),
-        spend_config
-            .budget_enabled()
-            .then_some(spend_config.budget_max_age_secs),
-    )
 }
 
 /// Initialize inference provider pool
@@ -1102,11 +1127,16 @@ pub fn build_app_with_config(
 /// Build the complete application router with explicit process-level behavior.
 pub fn build_app_with_config_and_options(
     database: Arc<Database>,
-    auth_components: AuthComponents,
+    mut auth_components: AuthComponents,
     domain_services: DomainServices,
     config: Arc<ApiConfig>,
     build_options: AppBuildOptions,
 ) -> Router {
+    // API keys are authenticated by the platform API when it is configured.
+    auth_components.auth_state_middleware = auth_components
+        .auth_state_middleware
+        .clone()
+        .with_platform(domain_services.admission.clone());
     if build_options.start_usage_budget_expiry {
         // Release expired holds even when no new request arrives for their organization.
         let budget_service = domain_services.usage_service.clone();
@@ -1180,6 +1210,7 @@ pub fn build_app_with_config_and_options(
         auth_service: auth_components.auth_service.clone(),
         attestation_service: domain_services.attestation_service.clone(),
         usage_service: domain_services.usage_service.clone(),
+        internal_usage_pricing: domain_services.internal_usage_pricing.clone(),
         service_usage_service: domain_services.service_usage_service.clone(),
         files_service: domain_services.files_service.clone(),
         inference_provider_pool: domain_services.inference_provider_pool.clone(),
@@ -1196,13 +1227,14 @@ pub fn build_app_with_config_and_options(
     let api_key_repository = Arc::new(database::repositories::ApiKeyRepository::new(
         database.pool().clone(),
     ));
-    let spend_cache = domain_services.spend_cache.clone();
+    let usage_repository = domain_services.usage_repository.clone();
 
     let usage_state = middleware::UsageState {
         usage_service: domain_services.usage_service.clone(),
         staking_farm_service: domain_services.staking_farm_service.clone(),
-        spend_cache,
+        usage_repository,
         api_key_repository,
+        admission: domain_services.admission.clone(),
     };
 
     let rate_limit_state = middleware::RateLimitState::default();
@@ -1224,7 +1256,8 @@ pub fn build_app_with_config_and_options(
         domain_services.cloud_platform_check_api_key.clone(),
     );
 
-    let internal_routes = build_internal_routes(app_state.clone());
+    let internal_routes =
+        build_internal_routes(app_state.clone(), domain_services.admission.clone());
 
     let response_routes = build_response_routes(
         app_state.clone(),
@@ -1489,7 +1522,7 @@ pub fn build_completion_routes(
                 middleware::rate_limit::anthropic_count_tokens_rate_limit_middleware,
             ))
             .layer(from_fn_with_state(
-                auth_state_middleware.clone(),
+                auth_state_middleware.identity_only(),
                 middleware::auth::anthropic_auth_middleware_with_workspace_context,
             ));
 
@@ -1594,7 +1627,7 @@ pub fn build_completion_routes(
             "public, max-age=30, stale-while-revalidate=120",
         ))
         .layer(from_fn_with_state(
-            auth_state_middleware.clone(),
+            auth_state_middleware.identity_only(),
             middleware::auth::filtered_catalog_middleware,
         ));
 
@@ -1683,7 +1716,7 @@ pub fn build_response_routes(
             middleware::api_key_rate_limit_middleware,
         ))
         .layer(from_fn_with_state(
-            auth_state_middleware.clone(),
+            auth_state_middleware.identity_only(),
             middleware::auth::auth_middleware_with_workspace_context,
         ));
 
@@ -1711,7 +1744,7 @@ pub fn build_unsupported_openai_routes(
             middleware::api_key_rate_limit_middleware,
         ))
         .layer(from_fn_with_state(
-            auth_state_middleware.clone(),
+            auth_state_middleware.identity_only(),
             middleware::auth::auth_middleware_with_workspace_context,
         ))
 }
@@ -1768,14 +1801,14 @@ pub fn build_attestation_routes(
         .route("/signature/{chat_id}", get(get_signature))
         .with_state(attestation_route_state.clone())
         .layer(from_fn_with_state(
-            auth_state_middleware.clone(),
+            auth_state_middleware.identity_only(),
             middleware::auth::auth_middleware_with_workspace_context,
         ));
     let optional_key_routes = Router::new()
         .route("/attestation/report", get(get_attestation_report))
         .with_state(attestation_route_state.clone())
         .layer(from_fn_with_state(
-            auth_state_middleware.clone(),
+            auth_state_middleware.identity_only(),
             middleware::auth::optional_auth_middleware_with_workspace_context,
         ));
 
@@ -1848,7 +1881,7 @@ pub fn build_files_routes(app_state: AppState, auth_state_middleware: &AuthState
     )
     .with_state(app_state)
     .layer(from_fn_with_state(
-        auth_state_middleware.clone(),
+        auth_state_middleware.identity_only(),
         auth_middleware_with_api_key,
     ))
     // File metadata and content are confidential. Keep both the temporary
@@ -1898,7 +1931,7 @@ pub fn build_billing_routes(
         .route("/billing/costs", post(get_billing_costs))
         .with_state(billing_state)
         .layer(from_fn_with_state(
-            auth_state_middleware.clone(),
+            auth_state_middleware.identity_only(),
             middleware::auth::auth_middleware_with_workspace_context,
         ))
 }
@@ -1955,7 +1988,10 @@ pub fn build_gateway_routes(
 /// `GET /internal/model-access` (which organizations may use each unlisted
 /// model, for a gateway lane that enforces access itself). Further internal
 /// endpoints can be added here without touching the sk-auth stack.
-pub fn build_internal_routes(app_state: AppState) -> Router {
+pub fn build_internal_routes(
+    app_state: AppState,
+    admission: Option<Arc<middleware::authorize::Admission>>,
+) -> Router {
     Router::new()
         .route(
             "/internal/usage",
@@ -1981,6 +2017,9 @@ pub fn build_internal_routes(app_state: AppState) -> Router {
             "/internal/model-access",
             get(crate::routes::completions::model_access_internal),
         )
+        .layer(axum::Extension(routes::internal_usage::InternalAdmission(
+            admission,
+        )))
         .with_state(app_state)
 }
 
@@ -2867,7 +2906,6 @@ mod tests {
             credit_allocation: config::CreditAllocationConfig::default(),
             ita: config::ItaAttestationConfig::default(),
             placement: config::PlacementConfig::default(),
-            api_key_spend_cache: config::ApiKeySpendCacheConfig::default(),
         };
 
         // Initialize services
@@ -2998,7 +3036,6 @@ mod tests {
             credit_allocation: config::CreditAllocationConfig::default(),
             ita: config::ItaAttestationConfig::default(),
             placement: config::PlacementConfig::default(),
-            api_key_spend_cache: config::ApiKeySpendCacheConfig::default(),
         };
 
         let auth_components = init_auth_services(database.clone(), &config);

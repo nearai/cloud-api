@@ -83,6 +83,9 @@ async fn main() {
     let metrics_service =
         Arc::new(OtlpMetricsService::new(&meter_provider)) as Arc<dyn MetricsServiceTrait>;
 
+    api::install_usage_queue(metrics_service.clone())
+        .unwrap_or_else(|error| panic!("usage queue configuration: {error}"));
+
     let domain_services = init_domain_services(
         database.clone(),
         &config,
@@ -90,6 +93,12 @@ async fn main() {
         metrics_service,
     )
     .await;
+
+    // Every request's key and credit decision comes from the platform API.
+    assert!(
+        domain_services.admission.is_some(),
+        "CLOUD_PLATFORM_URL and CLOUD_PLATFORM_API_KEY_FILE are required"
+    );
 
     let config = Arc::new(config);
 
@@ -221,6 +230,11 @@ async fn start_server(
     let server = axum::serve(listener, app).with_graceful_shutdown(shutdown_signal());
 
     let result = server.await;
+    // Requests are done: wait for the usage messages still being published. Nothing is
+    // waited for with the default database sink.
+    if services::usage_sink::installed().is_some() {
+        services::detached::join().await;
+    }
     discount_worker.abort();
     let _ = discount_worker.await;
     match result {

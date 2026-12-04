@@ -172,13 +172,6 @@ pub fn test_config() -> ApiConfig {
         credit_allocation: config::CreditAllocationConfig::default(),
         ita: config::ItaAttestationConfig::default(),
         placement: config::PlacementConfig::default(),
-        // Spend-limit e2e tests assert on exact, immediately visible spend, so
-        // every check reads the database.
-        api_key_spend_cache: config::ApiKeySpendCacheConfig::new(
-            config::SpendBudgetMode::Off,
-            config::ApiKeySpendCacheConfig::DEFAULT_BUDGET_MAX_AGE_SECS,
-        )
-        .expect("the default max age is valid"),
     }
 }
 
@@ -532,6 +525,52 @@ where
         E2E_APP_BUILD_OPTIONS,
     );
     (axum_test::TestServer::new(app), infra.database)
+}
+
+/// [`setup_test_server_with_domain_services`] with a config mutator, also returning the
+/// mock inference provider.
+pub async fn setup_test_server_with_config_domain_services_and_mock<C, F>(
+    mutate_config: C,
+    mutate: F,
+) -> (
+    axum_test::TestServer,
+    Arc<Database>,
+    Arc<inference_providers::mock::MockProvider>,
+)
+where
+    C: FnOnce(&mut config::ApiConfig),
+    F: FnOnce(&mut api::DomainServices, &Arc<Database>),
+{
+    let mut infra = setup_test_infrastructure().await;
+    mutate_config(&mut infra.config);
+    assert_mock_user_in_db(&infra.database).await;
+
+    let auth_components = init_auth_services(infra.database.clone(), &infra.config);
+    let (inference_provider_pool, mock_provider) =
+        api::init_inference_providers_with_mocks(&infra.config).await;
+    let mut domain_services = api::init_domain_services_with_pool(
+        infra.database.clone(),
+        &infra.config,
+        auth_components.organization_service.clone(),
+        inference_provider_pool,
+        Arc::new(services::metrics::MockMetricsService),
+        None,
+    )
+    .await;
+    mutate(&mut domain_services, &infra.database);
+
+    let app = build_app_with_config_and_options(
+        infra.database.clone(),
+        auth_components,
+        domain_services,
+        Arc::new(infra.config),
+        E2E_APP_BUILD_OPTIONS,
+    );
+    (
+        axum_test::TestServer::new(app),
+        infra.database,
+        mock_provider,
+    )
 }
 
 pub async fn setup_test_server_with_database() -> (axum_test::TestServer, Arc<Database>) {

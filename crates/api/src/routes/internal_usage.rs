@@ -316,15 +316,27 @@ pub async fn record_usage_internal(
         app_state.config.internal_usage_max_discount,
     )?;
 
-    let entry = app_state
-        .usage_service
+    // With a usage queue installed the report is validated and priced as before but
+    // published instead of stored, and the answer carries the same fields. No hold
+    // exists to settle, so an `admission_id` is ignored.
+    let published = services::usage_sink::reports_are_published();
+    let service = if published {
+        &app_state.internal_usage_pricing
+    } else {
+        &app_state.usage_service
+    };
+    let entry = service
         .record_usage_from_api(
             organization_id,
             workspace_id,
             api_key_id,
             request.usage,
             discount,
-            request.admission_id,
+            if published {
+                None
+            } else {
+                request.admission_id
+            },
         )
         .await
         .map_err(|e| match &e {
@@ -356,6 +368,26 @@ pub async fn record_usage_internal(
             }
         })?;
 
+    if published {
+        services::usage_sink::publish_report(&body)
+            .await
+            .map_err(|_| {
+                tracing::error!(
+                    %organization_id,
+                    %workspace_id,
+                    %api_key_id,
+                    "Failed to publish internal usage"
+                );
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    ResponseJson(ErrorResponse::new(
+                        "Failed to record usage".to_string(),
+                        "internal_server_error".to_string(),
+                    )),
+                )
+            })?;
+    }
+
     Ok(ResponseJson(build_record_usage_response(entry)))
 }
 
@@ -374,8 +406,13 @@ struct ReserveUsageRequest {
     features: services::usage::budget::UsageFeatures,
 }
 
+/// The platform decision, when the platform API decides the credit of every request.
+#[derive(Clone)]
+pub struct InternalAdmission(pub Option<std::sync::Arc<crate::middleware::authorize::Admission>>);
+
 pub async fn reserve_usage_internal(
     State(state): State<AppState>,
+    axum::Extension(InternalAdmission(admission)): axum::Extension<InternalAdmission>,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<ResponseJson<serde_json::Value>, Response> {
@@ -404,6 +441,44 @@ pub async fn reserve_usage_internal(
         )
         .await
         .map_err(|_| failure(StatusCode::BAD_REQUEST, "Model unavailable"))?;
+    // With the platform deciding credit, admission asks it about the end user's key (sent
+    // as `x-api-key`) exactly as an inference request does: the same refusals and bodies.
+    // No reservation is placed.
+    if let Some(admission) = admission {
+        let key = headers
+            .get("x-api-key")
+            .and_then(|value| value.to_str().ok())
+            .filter(|value| services::common::is_valid_api_key_format(value))
+            .ok_or_else(|| {
+                (
+                    StatusCode::UNAUTHORIZED,
+                    ResponseJson(ErrorResponse::new(
+                        "Invalid or expired API key".to_string(),
+                        "invalid_api_key".to_string(),
+                    )),
+                )
+                    .into_response()
+            })?;
+        let authenticated = admission
+            .authenticate(key)
+            .await
+            .map_err(|(status, body)| (status, body).into_response())?;
+        if authenticated.organization.id.0 != request.organization_id
+            || authenticated.workspace.id.0 != request.workspace_id
+            || authenticated.api_key.id.0 != request.api_key_id.to_string()
+        {
+            return Err(failure(
+                StatusCode::FORBIDDEN,
+                "Billing identity unavailable",
+            ));
+        }
+        return Ok(ResponseJson(serde_json::json!({
+            "id": serde_json::Value::Null,
+            "model": model.model_name,
+            "mode": request.mode,
+            "estimated_amount": serde_json::Value::Null,
+        })));
+    }
     let features = request.features.with_model(&model);
     let admitted = state
         .usage_service
@@ -462,8 +537,13 @@ pub async fn reserve_usage_internal(
     ))
 }
 
+/// The notice body is validated and otherwise unused: there is no reservation to settle.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+#[allow(
+    dead_code,
+    reason = "validated for its shape only; no reservation exists"
+)]
 struct ReleaseUsageRequest {
     organization_id: Uuid,
     id: Uuid,
@@ -503,23 +583,9 @@ async fn finish_budget_internal(
     };
     let request: ReleaseUsageRequest = serde_json::from_slice(&body)
         .map_err(|_| failure(StatusCode::BAD_REQUEST, "Invalid release metadata"))?;
-    let result = if unknown {
-        state
-            .usage_service
-            .mark_budget_unknown(request.organization_id, request.id)
-            .await
-    } else {
-        state
-            .usage_service
-            .release_budget(request.organization_id, request.id)
-            .await
-    };
-    result.map_err(|_| {
-        failure(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Budget release unavailable",
-        )
-    })?;
+    // Inference requests place no hold, so there is no reservation to mark or release:
+    // the notice is accepted and nothing is done, as for a reservation already settled.
+    let _ = (request, unknown);
     Ok(StatusCode::NO_CONTENT)
 }
 

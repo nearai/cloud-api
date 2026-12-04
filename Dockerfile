@@ -46,6 +46,19 @@ COPY .cargo/ ./.cargo/
 RUN cargo build --release --locked --bin api
 
 
+# Credential helper stage: AWS's published IAM Roles Anywhere signing helper (Apache-2.0),
+# pinned by version and SHA-256. The build fails if the download does not match.
+FROM builder-base AS signing-helper
+ARG AWS_SIGNING_HELPER_VERSION=1.8.5
+ARG AWS_SIGNING_HELPER_SHA256=beec9ed1c492d93db809890f16713e3556353294b823c2184ad4e891f1b2b54d
+RUN set -e; \
+    curl --proto '=https' --tlsv1.2 -fsSL \
+        -o /aws_signing_helper \
+        "https://rolesanywhere.amazonaws.com/releases/${AWS_SIGNING_HELPER_VERSION}/X86_64/Linux/Amzn2023/aws_signing_helper"; \
+    echo "${AWS_SIGNING_HELPER_SHA256}  /aws_signing_helper" | sha256sum -c -; \
+    chmod 0755 /aws_signing_helper
+
+
 # Runtime stage
 FROM debian:bookworm-slim@sha256:78d2f66e0fec9e5a39fb2c72ea5e052b548df75602b5215ed01a17171529f706 AS runtime
 
@@ -92,6 +105,9 @@ WORKDIR /app
 
 # Copy the built binary
 COPY --from=builder /app/target/release/api /app/api
+
+# The signing helper, for a sidecar that runs this image with it as the entrypoint
+COPY --from=signing-helper --chown=root:root --chmod=0755 /aws_signing_helper /usr/local/bin/aws_signing_helper
 
 # Copy the pinned package list from builder stage
 COPY --from=builder --chmod=0664 /app/pinned-packages-builder.txt /app/pinned-packages-builder.txt

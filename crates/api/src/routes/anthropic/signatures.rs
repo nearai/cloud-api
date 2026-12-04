@@ -76,6 +76,15 @@ struct SignedStream {
     eligible: bool,
     passthrough: bool,
     done: bool,
+    awaited: Option<(uuid::Uuid, String)>,
+}
+
+impl Drop for SignedStream {
+    fn drop(&mut self) {
+        if let Some((organization_id, id)) = self.awaited.take() {
+            services::usage_sink::settle_signature(organization_id, &id);
+        }
+    }
 }
 
 impl SignedStream {
@@ -93,6 +102,7 @@ impl SignedStream {
             eligible: true,
             passthrough: false,
             done: false,
+            awaited: None,
         }
     }
 
@@ -153,6 +163,12 @@ impl SignedStream {
                                     // schedule a receipt.
                                     if tokio::spawn(signing.store(id, hash)).await.is_err() {
                                         tracing::error!("Native Anthropic signature task failed");
+                                    }
+                                    if let Some((organization_id, id)) = self.awaited.take() {
+                                        services::usage_sink::settle_signature(
+                                            organization_id,
+                                            &id,
+                                        );
                                     }
                                 }
                             }
@@ -219,6 +235,17 @@ impl SignedStream {
                     self.eligible = false;
                 } else {
                     self.message_id = id.map(str::to_string);
+                    // The usage record of this message waits for its receipt, stored at
+                    // the end of the stream.
+                    if let (Some(id), Some(signing)) = (id, self.signing.as_ref()) {
+                        let organization_id = signing.owner.organization_id;
+                        if let Some(ticket) =
+                            services::usage_sink::expect_signature(organization_id, id)
+                        {
+                            ticket.leave_open();
+                            self.awaited = Some((organization_id, id.to_string()));
+                        }
+                    }
                 }
             }
             Some("error") => self.eligible = false,

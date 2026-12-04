@@ -57,9 +57,6 @@ pub(super) async fn handle(
         workspace_id: api_key.workspace.id.0,
         api_key_id,
         fallback_enabled: api_key.organization.fallback_enabled(),
-        system_prompt: api_key.organization.settings["system_prompt"]
-            .as_str()
-            .map(str::to_owned),
     };
     match service.execute(model, body, context).await {
         Ok(result) => response(

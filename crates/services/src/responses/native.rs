@@ -60,7 +60,6 @@ pub struct NativeResponsesContext {
     pub workspace_id: Uuid,
     pub api_key_id: Uuid,
     pub fallback_enabled: bool,
-    pub system_prompt: Option<String>,
 }
 
 #[derive(Debug)]
@@ -169,14 +168,6 @@ impl NativeResponsesService {
                 .unwrap_or(i64::from(limit));
             body["max_output_tokens"] = json!(requested.min(i64::from(limit)));
         }
-        if let Some(prompt) = context.system_prompt.as_deref().filter(|s| !s.is_empty()) {
-            let instructions = body["instructions"].as_str().unwrap_or("");
-            body["instructions"] = json!(if instructions.is_empty() {
-                prompt.to_string()
-            } else {
-                format!("{prompt}\n\n{instructions}")
-            });
-        }
         let budget = crate::usage::budget::BudgetExecution::new(
             self.usage_service.clone(),
             crate::usage::BillingIdentity {
@@ -205,6 +196,7 @@ impl NativeResponsesService {
                 }
                 _ => NativeResponsesError::Provider("Native OpenAI Responses request failed"),
             })?;
+        let minted = crate::usage_sink::mint();
         let billing = Billing {
             budget_id: budget
                 .id()
@@ -212,7 +204,8 @@ impl NativeResponsesService {
                 .map_err(|_| NativeResponsesError::Internal("Missing budget reservation"))?,
             usage_service: self.usage_service.clone(),
             attestation_service: self.attestation_service.clone(),
-            inference_id: Uuid::new_v4(),
+            inference_id: minted.unwrap_or_else(Uuid::new_v4),
+            minted,
             request_hash: context.request_hash,
             organization_id: context.organization_id,
             workspace_id: context.workspace_id,
@@ -275,6 +268,8 @@ struct Billing {
     attestation_service: Arc<dyn AttestationServiceTrait>,
     /// Generated per request; the usage row is written under exactly this id.
     inference_id: Uuid,
+    /// The id when the record goes to the queue sink (then equal to `inference_id`).
+    minted: Option<Uuid>,
     request_hash: String,
     organization_id: Uuid,
     workspace_id: Uuid,
@@ -490,14 +485,31 @@ impl Billing {
             self.budget_id,
         );
         let (verdict, recorded) = oneshot::channel();
-        let done = runtime.spawn(async move {
+        // The spawned task leaves the request's scope; its signature write needs the key.
+        let caller = crate::caller_credential::current_caller_credential();
+        let done = runtime.spawn(crate::detached::track(async move {
+            // The signature joins the usage message, so it is stored first. A response with
+            // no usage to record has no message to join and is stored by the platform.
+            if usage.tokens.is_some() {
+                self.store_signature(usage.id.clone(), digest).await;
+            } else {
+                // Stored by the platform, with the caller's key.
+                let store = crate::usage_sink::store_signatures_directly(
+                    self.store_signature(usage.id.clone(), digest),
+                );
+                match caller {
+                    Some(token) => {
+                        crate::caller_credential::with_caller_credential(token, store).await
+                    }
+                    None => store.await,
+                }
+            }
             let outcome = self.record(&usage, reason).await;
             let _ = verdict.send(outcome);
             if outcome == BillingVerdict::Recorded {
                 reservation_outcome.disarm();
-                self.store_signature(usage.id, digest).await;
             }
-        });
+        }));
         BillingTask { recorded, done }
     }
 
@@ -538,8 +550,15 @@ impl Billing {
                 self.inference_type,
             )
         };
-        match self.usage_service.record_usage(request).await {
-            Ok(_) => BillingVerdict::Recorded,
+        match crate::usage_sink::record(
+            self.usage_service.as_ref(),
+            request,
+            self.minted,
+            &self.model_name,
+        )
+        .await
+        {
+            Ok(()) => BillingVerdict::Recorded,
             Err(e) => {
                 let verdict = BillingVerdict::of_error(&e);
                 tracing::error!(
@@ -553,7 +572,7 @@ impl Billing {
         }
     }
 
-    async fn store_signature(self, id: Option<String>, digest: Option<String>) {
+    async fn store_signature(&self, id: Option<String>, digest: Option<String>) {
         let (Some(id), Some(digest)) = (id, digest) else {
             return;
         };
@@ -567,7 +586,7 @@ impl Billing {
             self.attestation_service.store_response_signature(
                 owner,
                 &id,
-                self.request_hash,
+                self.request_hash.clone(),
                 digest,
             ),
         )

@@ -205,7 +205,13 @@ pub async fn image_generations(
             let attestation_service = app_state.attestation_service.clone();
             let image_id_for_sig = response_with_bytes.response.id.clone();
             let signature_owner = api_key.signature_owner();
+            // The usage record of this image waits for the signature.
+            let signature_ticket = services::usage_sink::expect_signature(
+                signature_owner.organization_id,
+                &image_id_for_sig,
+            );
             inference_providers::tracing_context::spawn_with_tracing_context(async move {
+                let _signature_ticket = signature_ticket;
                 if attestation_service
                     .store_chat_signature_from_provider(signature_owner, &image_id_for_sig)
                     .await
@@ -268,11 +274,14 @@ pub async fn image_generations(
                 }
             };
 
-            let inference_id = if provider_request_id.trim().is_empty() {
-                Uuid::new_v4()
-            } else {
-                hash_inference_id_to_uuid(&provider_request_id)
-            };
+            let minted_inference_id = services::usage_sink::mint();
+            let inference_id = minted_inference_id.unwrap_or_else(|| {
+                if provider_request_id.trim().is_empty() {
+                    Uuid::new_v4()
+                } else {
+                    hash_inference_id_to_uuid(&provider_request_id)
+                }
+            });
 
             let mut usage_request = build_image_usage_request(ImageUsageRecord {
                 organization_id,
@@ -284,9 +293,16 @@ pub async fn image_generations(
                 provider_attribution,
                 inference_type: services::usage::InferenceType::ImageGeneration,
             });
+            usage_request.inference_id = Some(inference_id);
             usage_request.budget_id = budget.id().await.ok().flatten();
-            if let Err(response) =
-                record_usage_before_response(usage_service, usage_request, "Image generation").await
+            if let Err(response) = record_usage_before_response(
+                usage_service,
+                usage_request,
+                "Image generation",
+                minted_inference_id,
+                &model.model_name,
+            )
+            .await
             {
                 return response;
             }
@@ -721,7 +737,13 @@ pub async fn image_edits(
             let attestation_service = app_state.attestation_service.clone();
             let image_id_for_sig = response_with_bytes.response.id.clone();
             let signature_owner = api_key.signature_owner();
+            // The usage record of this image waits for the signature.
+            let signature_ticket = services::usage_sink::expect_signature(
+                signature_owner.organization_id,
+                &image_id_for_sig,
+            );
             inference_providers::tracing_context::spawn_with_tracing_context(async move {
+                let _signature_ticket = signature_ticket;
                 if attestation_service
                     .store_chat_signature_from_provider(signature_owner, &image_id_for_sig)
                     .await
@@ -784,11 +806,14 @@ pub async fn image_edits(
                 }
             };
 
-            let inference_id = if provider_request_id.trim().is_empty() {
-                Uuid::new_v4()
-            } else {
-                hash_inference_id_to_uuid(&provider_request_id)
-            };
+            let minted_inference_id = services::usage_sink::mint();
+            let inference_id = minted_inference_id.unwrap_or_else(|| {
+                if provider_request_id.trim().is_empty() {
+                    Uuid::new_v4()
+                } else {
+                    hash_inference_id_to_uuid(&provider_request_id)
+                }
+            });
 
             let mut usage_request = build_image_usage_request(ImageUsageRecord {
                 organization_id,
@@ -800,9 +825,16 @@ pub async fn image_edits(
                 provider_attribution,
                 inference_type: services::usage::InferenceType::ImageEdit,
             });
+            usage_request.inference_id = Some(inference_id);
             usage_request.budget_id = budget.id().await.ok().flatten();
-            if let Err(response) =
-                record_usage_before_response(usage_service, usage_request, "Image edit").await
+            if let Err(response) = record_usage_before_response(
+                usage_service,
+                usage_request,
+                "Image edit",
+                minted_inference_id,
+                &model.model_name,
+            )
+            .await
             {
                 return response;
             }

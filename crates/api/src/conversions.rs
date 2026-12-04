@@ -214,6 +214,7 @@ impl From<CompletionError> for crate::models::ErrorResponse {
                     r#type: "invalid_request_error".to_string(),
                     param: None,
                     code: Some("context_length_exceeded".to_string()),
+                    key_fingerprint: None,
                 },
             },
             CompletionError::RateLimitExceeded(msg) => {

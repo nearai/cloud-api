@@ -341,7 +341,6 @@ pub(super) async fn chat_completions_inner(
     service_request.session_hint = session_hint_from_headers(&headers);
 
     // Add validated headers to service_request.extra
-    let ephemeral_keys = encryption_headers.key_mode.is_some();
     insert_encryption_headers(&encryption_headers, &mut service_request.extra);
     let e2ee_active = e2ee_requested(&encryption_headers);
     let include_stream_usage_in_response = chat_stream_include_usage_requested(&request);
@@ -1390,7 +1389,7 @@ pub(super) async fn chat_completions_inner(
                     .body(Body::from_stream(byte_stream))
                     .unwrap()
             }
-            Err(domain_error) => chat_completion_error_response(domain_error, ephemeral_keys),
+            Err(domain_error) => chat_completion_error_response(domain_error, &encryption_headers),
         }
     } else {
         // Call the non-streaming completion service
@@ -1561,17 +1560,31 @@ pub(super) async fn chat_completions_inner(
 
                 response_builder.body(Body::from(body_bytes)).unwrap()
             }
-            Err(domain_error) => chat_completion_error_response(domain_error, ephemeral_keys),
+            Err(domain_error) => chat_completion_error_response(domain_error, &encryption_headers),
         }
     }
 }
 
 fn chat_completion_error_response(
     error: services::completions::CompletionError,
-    ephemeral: bool,
+    encryption: &crate::routes::common::EncryptionHeaders,
 ) -> Response {
     let status = map_domain_error_to_status(&error);
-    let mut response = (status, ResponseJson::<ErrorResponse>(error.into())).into_response();
+    let ephemeral = encryption.key_mode.is_some();
+    let mut body: ErrorResponse = error.into();
+    if ephemeral
+        && body.error.code.as_deref()
+            == Some(inference_providers::attested::nearai::ephemeral::STALE_MODEL_KEY)
+    {
+        body.error.param = Some("X-Model-Pub-Key".to_string());
+        body.error.key_fingerprint = encryption
+            .model_pub_key
+            .as_deref()
+            .and_then(|key| hex::decode(key).ok())
+            .map(|key| hex::encode(Sha256::digest(key)));
+    }
+
+    let mut response = (status, ResponseJson(body)).into_response();
     if ephemeral {
         response.headers_mut().insert(
             crate::routes::common::HEADER_SHOULD_RETRY,
@@ -1580,4 +1593,42 @@ fn chat_completion_error_response(
     }
 
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::routes::common::{EncryptionHeaders, HEADER_SHOULD_RETRY};
+    use inference_providers::attested::nearai::ephemeral::STALE_MODEL_KEY;
+
+    #[tokio::test]
+    async fn ephemeral_stale_key_response_identifies_the_submitted_pin() {
+        let encryption = EncryptionHeaders {
+            signing_algo: Some("ed25519".to_string()),
+            client_pub_key: None,
+            model_pub_key: Some("ab".repeat(32)),
+            encryption_version: Some("4".to_string()),
+            key_mode: Some("ephemeral".to_string()),
+            encrypt_all_fields: None,
+        };
+        let error = services::completions::CompletionError::ProviderError {
+            status_code: 409,
+            message: STALE_MODEL_KEY.to_string(),
+        };
+
+        let response = chat_completion_error_response(error, &encryption);
+
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(response.headers()[HEADER_SHOULD_RETRY], "false");
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: ErrorResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body.error.code.as_deref(), Some(STALE_MODEL_KEY));
+        assert_eq!(body.error.param.as_deref(), Some("X-Model-Pub-Key"));
+        assert_eq!(
+            body.error.key_fingerprint.as_deref(),
+            Some("9a2db2e23f1504cd056606553ac049c5e718e8f9ce9233876df1a7a1821af885")
+        );
+    }
 }

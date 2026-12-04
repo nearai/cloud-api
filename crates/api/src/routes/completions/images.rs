@@ -37,8 +37,24 @@ pub async fn image_generations(
         request.model, api_key.organization.id, api_key.workspace.id.0
     );
 
-    // Validate the request
-    if let Err(error) = request.validate() {
+    // Extract and validate encryption headers before body validation so E2EE v4
+    // outer envelopes without plaintext prompt are validated strictly.
+    let encryption_headers = match crate::routes::common::validate_encryption_headers_with_policy(
+        &headers,
+        app_state.config.min_e2ee_version,
+        Some(app_state.metrics_service.as_ref()),
+    ) {
+        Ok(headers) => headers,
+        Err(err) => return err.into_response(),
+    };
+
+    if encryption_headers.is_e2ee_v4() {
+        if let Err(err) =
+            crate::routes::common::validate_e2ee_v4_outer_envelope(&body_hash.body_bytes, false)
+        {
+            return err.into_response();
+        }
+    } else if let Err(error) = request.validate() {
         return (
             StatusCode::BAD_REQUEST,
             ResponseJson(ErrorResponse::new(
@@ -48,12 +64,6 @@ pub async fn image_generations(
         )
             .into_response();
     }
-
-    // Extract and validate encryption headers if present
-    let encryption_headers = match crate::routes::common::validate_encryption_headers(&headers) {
-        Ok(headers) => headers,
-        Err(err) => return err.into_response(),
-    };
 
     // Resolve model to get UUID for usage tracking
     let model = match app_state
@@ -88,6 +98,18 @@ pub async fn image_generations(
         }
     };
 
+    if encryption_headers.is_e2ee_v4() {
+        if let Err(err) = crate::routes::common::reject_auto_redact_for_v4(&headers) {
+            return err.into_response();
+        }
+        if let Err(err) = crate::routes::common::require_attestation_for_v4(
+            model.attestation_supported,
+            &request.model,
+        ) {
+            return err.into_response();
+        }
+    }
+
     // Validate and enforce response_format for verifiable models
     // Verifiable models (attestation_supported = true) only support "b64_json" format
     // Default to "b64_json" if not specified to prevent downstream server from applying "url" default
@@ -113,9 +135,16 @@ pub async fn image_generations(
         request.response_format.clone()
     };
 
+    // For E2EE v4 the inner `n` (1..=10) is encrypted, so reserve the maximum
+    // allowed count conservatively and settle against actual `usage.images`.
+    let reservation_n = if encryption_headers.is_e2ee_v4() {
+        Some(10)
+    } else {
+        request.n
+    };
     let features = services::usage::budget::UsageFeatures::measure_json(
         services::usage::InferenceType::ImageGeneration,
-        &serde_json::json!({"n": request.n}),
+        &serde_json::json!({"n": reservation_n}),
     );
     let budget = match crate::routes::common::usage_execution(
         &app_state,
@@ -140,6 +169,9 @@ pub async fn image_generations(
         quality: request.quality.clone(),
         style: request.style.clone(),
         extra,
+        raw_body: encryption_headers
+            .is_e2ee_v4()
+            .then(|| body_hash.body_bytes.clone()),
     };
 
     // Call the inference provider pool
@@ -154,6 +186,21 @@ pub async fn image_generations(
         Ok(attributed_response) => {
             let response_with_bytes = attributed_response.response;
             let provider_attribution = attributed_response.provider_attribution;
+
+            if encryption_headers.is_e2ee_v4() {
+                if let Err(err) = crate::routes::common::require_v4_encrypted_response_bytes(
+                    &response_with_bytes.raw_bytes,
+                ) {
+                    services::usage::budget::unknown_outcome(
+                        app_state.usage_service.as_ref(),
+                        api_key.organization.id.0,
+                        budget.id().await.ok().flatten(),
+                    )
+                    .await;
+                    return err.into_response();
+                }
+            }
+
             // Store attestation signature for image generation (same pattern as chat completions)
             let attestation_service = app_state.attestation_service.clone();
             let image_id_for_sig = response_with_bytes.response.id.clone();
@@ -175,18 +222,29 @@ pub async fn image_generations(
             let workspace_id = api_key.workspace.id.0;
             let api_key_id_str = api_key.api_key.id.0.clone();
             let model_id = model.id;
-            let image_count = match i32::try_from(response_with_bytes.response.data.len()) {
-                Ok(count) => count,
-                Err(_) => {
-                    tracing::error!("Too many images in provider response, cannot fit in i32 for usage tracking");
-                    return (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        ResponseJson(ErrorResponse::new(
-                            "Internal error: too many images in provider response".to_string(),
-                            "server_error".to_string(),
-                        )),
-                    )
-                        .into_response();
+            let image_count = if response_with_bytes.response.data.is_empty()
+                && response_with_bytes.response.encrypted_response.is_some()
+            {
+                response_with_bytes
+                    .response
+                    .usage
+                    .as_ref()
+                    .and_then(|u| u.images)
+                    .unwrap_or(0)
+            } else {
+                match i32::try_from(response_with_bytes.response.data.len()) {
+                    Ok(count) => count,
+                    Err(_) => {
+                        tracing::error!("Too many images in provider response, cannot fit in i32 for usage tracking");
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            ResponseJson(ErrorResponse::new(
+                                "Internal error: too many images in provider response".to_string(),
+                                "server_error".to_string(),
+                            )),
+                        )
+                            .into_response();
+                    }
                 }
             };
             if let Err(response) = billing::require_positive_units(image_count) {
@@ -210,7 +268,11 @@ pub async fn image_generations(
                 }
             };
 
-            let inference_id = hash_inference_id_to_uuid(&provider_request_id);
+            let inference_id = if provider_request_id.trim().is_empty() {
+                Uuid::new_v4()
+            } else {
+                hash_inference_id_to_uuid(&provider_request_id)
+            };
 
             let mut usage_request = build_image_usage_request(ImageUsageRecord {
                 organization_id,
@@ -241,43 +303,94 @@ pub async fn image_generations(
             )
         }
         Err(e) => {
+            if let inference_providers::ImageGenerationError::E2eeReplay(msg) = &e {
+                tracing::warn!(model = %request.model, "Image generation E2EE replay rejected");
+                let message = if msg.is_empty() {
+                    "Duplicate encrypted request nonce".to_string()
+                } else {
+                    msg.clone()
+                };
+                return (
+                    StatusCode::BAD_REQUEST,
+                    ResponseJson(ErrorResponse::with_code(
+                        message,
+                        "invalid_request_error".to_string(),
+                        "e2ee_replay".to_string(),
+                    )),
+                )
+                    .into_response();
+            }
             // Map error to appropriate status code and sanitized message
-            let (status_code, message) = match &e {
+            let (status_code, error_type, message) = match &e {
+                inference_providers::ImageGenerationError::E2eeReplay(_) => unreachable!(),
                 inference_providers::ImageGenerationError::GenerationError(msg) => {
                     // Check if it's a model not found error
                     if msg.contains("not found") || msg.contains("does not exist") {
-                        (StatusCode::NOT_FOUND, "Model not found".to_string())
+                        (
+                            StatusCode::NOT_FOUND,
+                            "not_found_error",
+                            "Model not found".to_string(),
+                        )
                     } else {
                         tracing::warn!("Image generation error: service unavailable");
                         (
                             StatusCode::INTERNAL_SERVER_ERROR,
+                            "server_error",
                             "Image generation failed".to_string(),
                         )
                     }
                 }
-                inference_providers::ImageGenerationError::HttpError { status_code, .. } => {
+                inference_providers::ImageGenerationError::HttpError {
+                    status_code,
+                    message,
+                } => {
                     // Map HTTP status codes appropriately
                     let code = StatusCode::from_u16(*status_code)
                         .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-                    let msg = match code {
-                        StatusCode::NOT_FOUND => "Model not found".to_string(),
-                        StatusCode::BAD_REQUEST => "Invalid request".to_string(),
-                        StatusCode::TOO_MANY_REQUESTS => "Rate limit exceeded".to_string(),
+                    match code {
+                        StatusCode::NOT_FOUND => (
+                            StatusCode::NOT_FOUND,
+                            "not_found_error",
+                            "Model not found".to_string(),
+                        ),
+                        StatusCode::BAD_REQUEST => (
+                            StatusCode::BAD_REQUEST,
+                            "invalid_request_error",
+                            "Invalid request".to_string(),
+                        ),
+                        StatusCode::MISDIRECTED_REQUEST => (
+                            StatusCode::MISDIRECTED_REQUEST,
+                            "invalid_request_error",
+                            if message.is_empty() {
+                                "No backend matches the requested model public key. Fetch a fresh attestation report and retry.".to_string()
+                            } else {
+                                message.clone()
+                            },
+                        ),
+                        StatusCode::TOO_MANY_REQUESTS => (
+                            StatusCode::TOO_MANY_REQUESTS,
+                            "rate_limit_error",
+                            "Rate limit exceeded".to_string(),
+                        ),
+                        StatusCode::SERVICE_UNAVAILABLE => (
+                            crate::routes::common::status_overloaded(),
+                            "service_overloaded",
+                            "All inference backends are overloaded. Please retry with exponential backoff.".to_string(),
+                        ),
                         _ => {
                             tracing::warn!(
                                 http_status = *status_code,
                                 "Image generation HTTP error"
                             );
-                            "Image generation failed".to_string()
+                            (code, "server_error", "Image generation failed".to_string())
                         }
-                    };
-                    (code, msg)
+                    }
                 }
             };
 
             (
                 status_code,
-                ResponseJson(ErrorResponse::new(message, "server_error".to_string())),
+                ResponseJson(ErrorResponse::new(message, error_type.to_string())),
             )
                 .into_response()
         }
@@ -315,10 +428,30 @@ pub async fn image_edits(
     State(app_state): State<AppState>,
     Extension(api_key): Extension<AuthenticatedApiKey>,
     Extension(body_hash): Extension<RequestBodyHash>,
+    headers: header::HeaderMap,
     requested_model: RequestedModel,
     mut multipart: axum::extract::Multipart,
 ) -> axum::response::Response {
     debug!("Image edit request from api key: {:?}", api_key.api_key.id);
+
+    let encryption_headers = match crate::routes::common::validate_encryption_headers_with_policy(
+        &headers,
+        app_state.config.min_e2ee_version,
+        Some(app_state.metrics_service.as_ref()),
+    ) {
+        Ok(headers) => headers,
+        Err(err) => return err.into_response(),
+    };
+    if encryption_headers.is_e2ee_v4() {
+        return (
+            StatusCode::BAD_REQUEST,
+            ResponseJson(ErrorResponse::new(
+                "E2EE v4 is not supported for multipart /v1/images/edits".to_string(),
+                "unsupported_encryption_version".to_string(),
+            )),
+        )
+            .into_response();
+    }
 
     let mut model = String::new();
     let mut prompt = String::new();
@@ -605,18 +738,29 @@ pub async fn image_edits(
             let workspace_id = api_key.workspace.id.0;
             let api_key_id_str = api_key.api_key.id.0.clone();
             let model_id = model.id;
-            let image_count = match i32::try_from(response_with_bytes.response.data.len()) {
-                Ok(count) => count,
-                Err(_) => {
-                    tracing::error!("Too many images in provider response, cannot fit in i32 for usage tracking");
-                    return (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        ResponseJson(ErrorResponse::new(
-                            "Internal error: too many images in provider response".to_string(),
-                            "server_error".to_string(),
-                        )),
-                    )
-                        .into_response();
+            let image_count = if response_with_bytes.response.data.is_empty()
+                && response_with_bytes.response.encrypted_response.is_some()
+            {
+                response_with_bytes
+                    .response
+                    .usage
+                    .as_ref()
+                    .and_then(|u| u.images)
+                    .unwrap_or(0)
+            } else {
+                match i32::try_from(response_with_bytes.response.data.len()) {
+                    Ok(count) => count,
+                    Err(_) => {
+                        tracing::error!("Too many images in provider response, cannot fit in i32 for usage tracking");
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            ResponseJson(ErrorResponse::new(
+                                "Internal error: too many images in provider response".to_string(),
+                                "server_error".to_string(),
+                            )),
+                        )
+                            .into_response();
+                    }
                 }
             };
             if let Err(response) = billing::require_positive_units(image_count) {
@@ -640,7 +784,11 @@ pub async fn image_edits(
                 }
             };
 
-            let inference_id = hash_inference_id_to_uuid(&provider_request_id);
+            let inference_id = if provider_request_id.trim().is_empty() {
+                Uuid::new_v4()
+            } else {
+                hash_inference_id_to_uuid(&provider_request_id)
+            };
 
             let mut usage_request = build_image_usage_request(ImageUsageRecord {
                 organization_id,

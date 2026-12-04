@@ -8,9 +8,14 @@ use wiremock::{
 
 const UA: &str = "Mozilla/5.0 LocalLinkTest/1.0";
 
+/// A numeric GitHub user id, unique per call.
+fn github_id() -> String {
+    (uuid::Uuid::new_v4().as_u128() as u64 & ((1 << 52) - 1)).to_string()
+}
+
 fn info(provider: &str, email: &str) -> OAuthUserInfo {
     let id = if provider == "github" {
-        (uuid::Uuid::new_v4().as_u128() as u64 & ((1 << 52) - 1)).to_string()
+        github_id()
     } else {
         uuid::Uuid::new_v4().to_string()
     };
@@ -232,6 +237,11 @@ async fn oauth_verified_email_callback_auto_links_and_signs_into_original_accoun
                     .await
                     .unwrap();
                 assert_eq!(signed_in.user.id, user.id);
+            } else if incoming == "github" {
+                // An unverified GitHub address is refused before any account lookup.
+                assert_eq!(response.status_code(), 401);
+                assert_eq!(body["error"], "access_denied");
+                assert!(body.get("access_token").is_none());
             } else {
                 assert_eq!(response.status_code(), 409);
                 assert_eq!(body["error"], "oauth_provider_conflict");
@@ -371,21 +381,31 @@ async fn login_email_domains_admit_only_authoritative_listed_addresses() {
         &format!("consumer-{}@{listed}", uuid::Uuid::new_v4()),
     );
     consumer.email_authoritative = false; // No hosted domain: Google is not authoritative.
-    let mut unverified = info(
-        "github",
-        &format!("unverified-{}@{listed}", uuid::Uuid::new_v4()),
-    );
-    unverified.email_verified = false;
-    refused.extend([
-        ("google, no hosted domain", consumer),
-        ("github, unverified", unverified),
-    ]);
+    refused.push(("google, no hosted domain", consumer));
     for (case, identity) in refused {
         let (response, db) = callback_as(&domains, &identity, None).await;
         assert_eq!(response.status_code(), 403, "{case}");
         assert_eq!(response.json::<serde_json::Value>(), refused_body, "{case}");
         assert!(!has_identity(&db, &identity).await, "{case}: user row");
     }
+
+    // An unverified GitHub address is refused at the provider step, before the domain list.
+    let mut unverified = info(
+        "github",
+        &format!("unverified-{}@{listed}", uuid::Uuid::new_v4()),
+    );
+    unverified.email_verified = false;
+    let (response, db) = callback_as(&domains, &unverified, None).await;
+    assert_eq!(response.status_code(), 401, "github, unverified");
+    assert_eq!(
+        response.json::<serde_json::Value>()["error"],
+        "access_denied",
+        "github, unverified"
+    );
+    assert!(
+        !has_identity(&db, &unverified).await,
+        "github, unverified: user row"
+    );
 
     // With a frontend callback: 307 to it, the error in the fragment and no tokens.
     let identity = info("google", &format!("x-{}@example.org", uuid::Uuid::new_v4()));
@@ -422,4 +442,169 @@ async fn login_email_domains_admit_only_authoritative_listed_addresses() {
             .is_none(),
         "near: user row"
     );
+}
+
+/// One GitHub callback whose provider answers `/user` with `public_email` and `/user/emails`
+/// with `emails_status` and `emails`. Earlier answers are cleared first.
+async fn github_callback(
+    fixture: &Fixture,
+    id: &str,
+    public_email: Option<&str>,
+    emails_status: u16,
+    emails: serde_json::Value,
+) -> axum_test::TestResponse {
+    let (server, _, _, store, provider) = fixture;
+    provider.reset().await;
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": "local-provider-token", "token_type": "Bearer", "expires_in": 3600,
+        })))
+        .mount(provider)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": id.parse::<i64>().unwrap(), "login": "gh-user", "email": public_email,
+            "name": "GitHub profile",
+        })))
+        .mount(provider)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/emails"))
+        .respond_with(ResponseTemplate::new(emails_status).set_body_json(emails))
+        .mount(provider)
+        .await;
+    let state = uuid::Uuid::new_v4().to_string();
+    store
+        .create(state.clone(), "github".into(), None, None)
+        .await
+        .unwrap();
+    server
+        .get(&format!("/v1/auth/callback?state={state}&code=local-code"))
+        .add_header("User-Agent", UA)
+        .await
+}
+
+async fn github_user(db: &database::Database, id: &str) -> Option<database::User> {
+    database::UserRepository::new(db.pool().clone())
+        .get_by_provider("github", id)
+        .await
+        .unwrap()
+}
+
+async fn refresh_token_count(db: &database::Database, user_id: uuid::Uuid) -> i64 {
+    db.pool()
+        .get()
+        .await
+        .unwrap()
+        .query_one(
+            "SELECT count(*) FROM refresh_tokens WHERE user_id=$1",
+            &[&user_id],
+        )
+        .await
+        .unwrap()
+        .get(0)
+}
+
+#[tokio::test]
+async fn github_callback_signs_in_only_with_a_verified_email() {
+    let fixture = fixture().await;
+    let db = fixture.1.clone();
+    let address = || format!("gh-{}@example.test", uuid::Uuid::new_v4());
+
+    // Refused before any account is created: no user row and no tokens.
+    let unverified = address();
+    let absent = address();
+    let unreadable = address();
+    let refused = [
+        (
+            "public email unverified",
+            Some(unverified.clone()),
+            200,
+            serde_json::json!([{"email": unverified, "primary": true, "verified": false}]),
+        ),
+        (
+            "public email missing from the list",
+            Some(absent),
+            200,
+            serde_json::json!([{"email": address(), "primary": true, "verified": true}]),
+        ),
+        (
+            "email list not readable",
+            Some(unreadable),
+            403,
+            serde_json::json!({"message": "Resource not accessible"}),
+        ),
+        (
+            "no public email and nothing verified",
+            None,
+            200,
+            serde_json::json!([{"email": address(), "primary": true, "verified": false}]),
+        ),
+    ];
+    for (case, public_email, emails_status, emails) in refused {
+        let id = github_id();
+        let response = github_callback(
+            &fixture,
+            &id,
+            public_email.as_deref(),
+            emails_status,
+            emails,
+        )
+        .await;
+        assert_eq!(response.status_code(), 401, "{case}");
+        let body = response.json::<serde_json::Value>();
+        assert_eq!(body["error"], "access_denied", "{case}");
+        assert!(body.get("access_token").is_none(), "{case}");
+        assert!(github_user(&db, &id).await.is_none(), "{case}: user row");
+    }
+
+    // Without a public email, a verified address is chosen over an unverified primary.
+    let id = github_id();
+    let verified = address();
+    let response = github_callback(
+        &fixture,
+        &id,
+        None,
+        200,
+        serde_json::json!([
+            {"email": address(), "primary": true, "verified": false},
+            {"email": verified, "primary": false, "verified": true},
+        ]),
+    )
+    .await;
+    assert_eq!(response.status_code(), 200);
+    let user = github_user(&db, &id).await.unwrap();
+    assert_eq!(user.email, verified);
+
+    // A later login that reports an unverified address is refused and changes nothing.
+    let tokens = refresh_token_count(&db, user.id).await;
+    let changed = address();
+    let response = github_callback(
+        &fixture,
+        &id,
+        Some(&changed),
+        200,
+        serde_json::json!([
+            {"email": changed, "primary": true, "verified": false},
+            {"email": verified, "primary": false, "verified": true},
+        ]),
+    )
+    .await;
+    assert_eq!(response.status_code(), 401);
+    assert_eq!(github_user(&db, &id).await.unwrap().email, verified);
+    assert_eq!(refresh_token_count(&db, user.id).await, tokens);
+
+    // A verified change still updates the account email.
+    let response = github_callback(
+        &fixture,
+        &id,
+        Some(&changed),
+        200,
+        serde_json::json!([{"email": changed, "primary": true, "verified": true}]),
+    )
+    .await;
+    assert_eq!(response.status_code(), 200);
+    assert_eq!(github_user(&db, &id).await.unwrap().email, changed);
 }

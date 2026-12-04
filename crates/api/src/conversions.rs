@@ -126,6 +126,7 @@ impl From<ChatCompletionRequest> for ChatCompletionParams {
             modalities,
             original_request: None,
             upstream_cache_salt: None,
+            raw_body: None,
             extra,
         }
     }
@@ -202,6 +203,11 @@ impl From<CompletionError> for crate::models::ErrorResponse {
             CompletionError::InvalidParams(msg) => {
                 ErrorResponse::new(msg, "invalid_request_error".to_string())
             }
+            CompletionError::E2eeReplay(msg) => ErrorResponse::with_code(
+                msg,
+                "invalid_request_error".to_string(),
+                "e2ee_replay".to_string(),
+            ),
             err @ CompletionError::ContextLengthExceeded { .. } => ErrorResponse {
                 error: crate::models::ErrorDetail {
                     message: err.to_string(),
@@ -536,6 +542,27 @@ mod tests {
                     "type": "invalid_request_error",
                     "param": null,
                     "code": "context_length_exceeded"
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn e2ee_replay_maps_to_400_with_error_code() {
+        let error = CompletionError::E2eeReplay("Duplicate request nonce".to_string());
+        assert_eq!(
+            crate::routes::common::map_domain_error_to_status(&error),
+            axum::http::StatusCode::BAD_REQUEST
+        );
+        let body = serde_json::to_value(ErrorResponse::from(error)).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "error": {
+                    "message": "Duplicate request nonce",
+                    "type": "invalid_request_error",
+                    "param": null,
+                    "code": "e2ee_replay"
                 }
             })
         );

@@ -1,9 +1,12 @@
 //! Where a usage message is sent.
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
+use aws_sdk_sqs::types::SendMessageBatchRequestEntry;
 
 /// Longest one send may take, so a stalled queue cannot hold a request open.
-const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+pub(super) const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("usage sink unavailable")]
@@ -12,6 +15,16 @@ pub struct SinkError;
 #[async_trait]
 pub trait UsageSink: Send + Sync {
     async fn send(&self, body: &str) -> Result<(), SinkError>;
+
+    /// Sends several messages, each succeeding or failing on its own. The result has one
+    /// entry per body, in the same order. The default sends them one by one.
+    async fn send_batch(&self, bodies: &[Arc<str>]) -> Vec<Result<(), SinkError>> {
+        let mut results = Vec::with_capacity(bodies.len());
+        for body in bodies {
+            results.push(self.send(body).await);
+        }
+        results
+    }
 }
 
 /// Sends to an SQS queue. The queue URL is never logged.
@@ -70,6 +83,58 @@ impl UsageSink for SqsSink {
             .await
             .map(|_| ())
             .map_err(|_| SinkError)
+    }
+
+    /// One batch call. Entry ids are positions in `bodies`; an entry the queue reports
+    /// neither as sent nor as failed counts as failed, and so does every entry when the
+    /// call as a whole fails.
+    async fn send_batch(&self, bodies: &[Arc<str>]) -> Vec<Result<(), SinkError>> {
+        let failed_all = || vec![Err(SinkError); bodies.len()];
+        let mut entries = Vec::with_capacity(bodies.len());
+        for (index, body) in bodies.iter().enumerate() {
+            match SendMessageBatchRequestEntry::builder()
+                .id(index.to_string())
+                .message_body(&**body)
+                .build()
+            {
+                Ok(entry) => entries.push(entry),
+                Err(_) => return failed_all(),
+            }
+        }
+        let output = match self
+            .client
+            .send_message_batch()
+            .queue_url(&self.queue_url)
+            .set_entries(Some(entries))
+            .send()
+            .await
+        {
+            Ok(output) => output,
+            Err(_) => return failed_all(),
+        };
+        let mut results = failed_all();
+        for entry in output.successful() {
+            if let Some(slot) = entry
+                .id()
+                .parse::<usize>()
+                .ok()
+                .and_then(|index| results.get_mut(index))
+            {
+                *slot = Ok(());
+            }
+        }
+        // An id that is also listed as failed is not trusted as sent.
+        for entry in output.failed() {
+            if let Some(slot) = entry
+                .id()
+                .parse::<usize>()
+                .ok()
+                .and_then(|index| results.get_mut(index))
+            {
+                *slot = Err(SinkError);
+            }
+        }
+        results
     }
 }
 

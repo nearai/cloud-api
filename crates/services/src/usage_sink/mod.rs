@@ -3,13 +3,15 @@
 //! Each record gets an inference id when its work starts ([`mint`]), and the id is carried
 //! with the record to [`record`]; the `Inference-Id` header and the Responses
 //! `inference_ids` return that id. Publishing is inline and retried by count
-//! (`USAGE_SQS_MAX_ATTEMPTS`) with the same message every time. A record is published
+//! (`USAGE_SQS_MAX_ATTEMPTS`) with the same message every time; each attempt joins a batch
+//! of waiting messages that leaves in one queue call (see `batch`). A record is published
 //! exactly where a row would be written, so each route fails or carries on after an
 //! exhausted publish just as it does after a failed database write.
 //!
 //! A process with no sink installed (unit and integration tests) writes through the usage
 //! service instead; the server binary refuses to start without one.
 
+mod batch;
 mod envelope;
 mod internal_report;
 mod outcomes;
@@ -21,6 +23,7 @@ use std::sync::{Arc, RwLock};
 
 use uuid::Uuid;
 
+use crate::metrics::consts::{get_environment, TAG_ENVIRONMENT};
 use crate::metrics::MetricsServiceTrait;
 
 pub use envelope::{build_envelope, BuildError};
@@ -35,6 +38,8 @@ pub use signatures::{
 pub use sink::{MemorySink, SinkError, SqsSink, UsageSink};
 
 pub const METRIC_PUBLISHED: &str = "cloud_api.usage_sink.published";
+/// Attempts sent directly because the batch queue had no collectors.
+const METRIC_DIRECT_FALLBACK: &str = "cloud_api_usage_sqs_direct_fallback";
 pub const METRIC_PUBLISH_EXHAUSTED: &str = "cloud_api.usage_sink.publish_exhausted";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,6 +123,7 @@ fn check_credentials_url(value: &str) -> Result<(), String> {
 pub struct UsageSinkRouter {
     config: UsageSinkConfig,
     sink: Arc<dyn UsageSink>,
+    batcher: batch::Batcher,
     metrics: Arc<dyn MetricsServiceTrait>,
     outcomes: outcomes::PublishOutcomes,
     signatures: signatures::SignatureOutbox,
@@ -131,6 +137,7 @@ impl UsageSinkRouter {
     ) -> Self {
         Self {
             config,
+            batcher: batch::Batcher::start(sink.clone(), metrics.clone()),
             sink,
             metrics,
             outcomes: outcomes::PublishOutcomes::default(),
@@ -146,12 +153,34 @@ impl UsageSinkRouter {
     /// Sends `body`, retrying by count with the same message. `Err` once every attempt
     /// failed.
     async fn publish(&self, body: &str, attempts: u32) -> Result<(), SinkError> {
+        let body: Arc<str> = Arc::from(body);
         for _ in 0..attempts.min(self.config.max_attempts).max(1) {
-            if self.sink.send(body).await.is_ok() {
+            if self.attempt(&body).await {
                 return Ok(());
             }
         }
         Err(SinkError)
+    }
+
+    /// One attempt: the message waits for a batch and its own result, within the time of
+    /// one wait in line plus one queue call. With no dispatcher running it is sent alone.
+    async fn attempt(&self, body: &Arc<str>) -> bool {
+        let sent = async {
+            match self.batcher.submit(body.clone()).await {
+                Ok(sent) => sent,
+                Err(batch::Closed) => {
+                    self.metrics.record_count(
+                        METRIC_DIRECT_FALLBACK,
+                        1,
+                        &[format!("{}:{}", TAG_ENVIRONMENT, get_environment()).as_str()],
+                    );
+                    self.sink.send(body).await.is_ok()
+                }
+            }
+        };
+        tokio::time::timeout(2 * sink::SEND_TIMEOUT, sent)
+            .await
+            .unwrap_or(false)
     }
 }
 
@@ -216,6 +245,8 @@ pub fn exposed_id(minted: Option<Uuid>, derived: Option<Uuid>) -> Option<Uuid> {
 #[cfg(test)]
 pub(crate) static INSTALL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+#[cfg(test)]
+mod batch_tests;
 #[cfg(test)]
 pub(crate) mod test_support;
 #[cfg(test)]

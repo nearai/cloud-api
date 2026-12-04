@@ -498,7 +498,7 @@ pub fn require_v4_encrypted_response_bytes(
 ///   - ECDSA: 128 hex characters (64 bytes) or 130 hex characters (65 bytes with 0x04 prefix)
 /// - `x-model-pub-key`: NEAR hex key (64-130 characters) or Chutes standard
 ///   base64 ML-KEM-768 key (1184 decoded bytes); routing alone needs no client key
-/// - `x-encryption-version`: Must be "1", "2", "3", or "4" (v3 binds the reply key and
+/// - `x-encryption-version`: Must be "3" or "4" (v3 binds the reply key and
 ///   requires all-field encryption; v4 uses a whole-body Padme-padded authenticated envelope)
 ///
 /// Returns:
@@ -516,6 +516,48 @@ pub fn validate_encryption_headers(
 /// `X-Model-Pub-Key` alone selects plaintext routing without enabling E2EE and
 /// is not subject to `min_e2ee_version`.
 pub fn validate_encryption_headers_with_policy(
+    headers: &HeaderMap,
+    min_e2ee_version: u8,
+    metrics: Option<&dyn services::metrics::MetricsServiceTrait>,
+) -> Result<EncryptionHeaders, (StatusCode, ResponseJson<ErrorResponse>)> {
+    let encryption_requested = [
+        "x-signing-algo",
+        "x-client-pub-key",
+        "x-encryption-version",
+        "x-encrypt-all-fields",
+    ]
+    .iter()
+    .any(|name| headers.contains_key(*name));
+    if encryption_requested {
+        let mut versions = headers.get_all("x-encryption-version").iter();
+        let version = versions.next();
+        if versions.next().is_some() || version.is_some_and(|v| v.to_str().is_err()) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                ResponseJson(ErrorResponse::new(
+                    "Expected a single X-Encryption-Version header".to_string(),
+                    "invalid_parameter".to_string(),
+                )),
+            ));
+        }
+        if !["x-signing-algo", "x-client-pub-key"]
+            .iter()
+            .all(|name| headers.get(*name).is_some_and(|v| v.to_str().is_ok()))
+        {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                ResponseJson(ErrorResponse::new(
+                    "E2EE requires X-Signing-Algo and X-Client-Pub-Key".to_string(),
+                    "invalid_parameter".to_string(),
+                )),
+            ));
+        }
+    }
+    validate_passthrough_encryption_headers(headers, min_e2ee_version.max(3), metrics)
+}
+
+/// Apply the configured version floor to headers forwarded by privacy classify.
+pub(super) fn validate_passthrough_encryption_headers(
     headers: &HeaderMap,
     min_e2ee_version: u8,
     metrics: Option<&dyn services::metrics::MetricsServiceTrait>,
@@ -1154,25 +1196,30 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_encryption_version_valid() {
-        let mut headers = HeaderMap::new();
-        headers.insert("x-encryption-version", "2".parse().unwrap());
-        let result = validate_encryption_headers(&headers).unwrap();
-        assert_eq!(result.encryption_version, Some("2".to_string()));
-    }
-
-    #[test]
-    fn test_validate_encryption_version_v1() {
-        let mut headers = HeaderMap::new();
-        headers.insert("x-encryption-version", "1".parse().unwrap());
-        let result = validate_encryption_headers(&headers).unwrap();
-        assert_eq!(result.encryption_version, Some("1".to_string()));
+    fn rejects_retired_encryption_versions() {
+        for version in [None, Some("1"), Some("2")] {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-signing-algo", "ed25519".parse().unwrap());
+            headers.insert("x-client-pub-key", "12".repeat(32).parse().unwrap());
+            if let Some(version) = version {
+                headers.insert("x-encryption-version", version.parse().unwrap());
+            }
+            let (status, error) = validate_encryption_headers(&headers).unwrap_err();
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert!(error
+                .0
+                .error
+                .message
+                .contains("below minimum supported version 3"));
+        }
     }
 
     #[test]
     fn test_validate_encryption_version_v3() {
         for flag in [None, Some("false"), Some("true")] {
             let mut headers = HeaderMap::new();
+            headers.insert("x-signing-algo", "ed25519".parse().unwrap());
+            headers.insert("x-client-pub-key", "12".repeat(32).parse().unwrap());
             headers.insert("x-encryption-version", "3".parse().unwrap());
             if let Some(flag) = flag {
                 headers.insert("x-encrypt-all-fields", flag.parse().unwrap());
@@ -1182,6 +1229,19 @@ mod tests {
             // The proxy derives mandatory all-field encryption from v3 itself.
             assert_eq!(result.encrypt_all_fields.as_deref(), flag);
         }
+    }
+
+    #[test]
+    fn rejects_ambiguous_encryption_version() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-signing-algo", "ed25519".parse().unwrap());
+        headers.insert("x-client-pub-key", "12".repeat(32).parse().unwrap());
+        headers.append("x-encryption-version", "3".parse().unwrap());
+        headers.append("x-encryption-version", "4".parse().unwrap());
+        assert_eq!(
+            validate_encryption_headers(&headers).unwrap_err().0,
+            StatusCode::BAD_REQUEST
+        );
     }
 
     #[test]
@@ -1210,6 +1270,8 @@ mod tests {
     #[test]
     fn test_validate_encryption_version_invalid() {
         let mut headers = HeaderMap::new();
+        headers.insert("x-signing-algo", "ed25519".parse().unwrap());
+        headers.insert("x-client-pub-key", "12".repeat(32).parse().unwrap());
         headers.insert("x-encryption-version", "5".parse().unwrap());
         let err = validate_encryption_headers(&headers).unwrap_err();
         assert_eq!(err.0, StatusCode::BAD_REQUEST);
@@ -1252,11 +1314,11 @@ mod tests {
         routing_only.insert("x-model-pub-key", pub_key.parse().unwrap());
         assert!(validate_encryption_headers_with_policy(&routing_only, 3, Some(&metrics)).is_ok());
 
-        // Unversioned E2EE (defaults to v1) is allowed at min=1, rejected at min=3.
+        // Unversioned E2EE is retired, even when the configured minimum is 1.
         let mut unversioned = HeaderMap::new();
         unversioned.insert("x-signing-algo", "ed25519".parse().unwrap());
         unversioned.insert("x-client-pub-key", pub_key.parse().unwrap());
-        assert!(validate_encryption_headers_with_policy(&unversioned, 1, Some(&metrics)).is_ok());
+        assert!(validate_encryption_headers_with_policy(&unversioned, 1, Some(&metrics)).is_err());
         let err =
             validate_encryption_headers_with_policy(&unversioned, 3, Some(&metrics)).unwrap_err();
         assert_eq!(err.0, StatusCode::BAD_REQUEST);
@@ -1295,7 +1357,10 @@ mod tests {
         assert_eq!(recorded.len(), 5);
         assert!(
             recorded[0].tags.iter().any(|t| t == "version:1")
-                && recorded[0].tags.iter().any(|t| t == "outcome:accepted")
+                && recorded[0]
+                    .tags
+                    .iter()
+                    .any(|t| t == "outcome:rejected_min_version")
         );
         assert!(
             recorded[1].tags.iter().any(|t| t == "version:1")

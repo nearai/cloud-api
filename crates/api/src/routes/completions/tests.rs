@@ -86,7 +86,7 @@ fn model_public_key_alone_does_not_enable_e2ee() {
 }
 
 #[test]
-fn encryption_parameters_still_enable_e2ee() {
+fn encryption_parameters_enable_e2ee() {
     for field in ["signing_algo", "encryption_version", "encrypt_all_fields"] {
         let mut headers = crate::routes::common::EncryptionHeaders {
             signing_algo: None,
@@ -97,7 +97,7 @@ fn encryption_parameters_still_enable_e2ee() {
         };
         match field {
             "signing_algo" => headers.signing_algo = Some("ed25519".to_string()),
-            "encryption_version" => headers.encryption_version = Some("2".to_string()),
+            "encryption_version" => headers.encryption_version = Some("3".to_string()),
             "encrypt_all_fields" => headers.encrypt_all_fields = Some("true".to_string()),
             _ => unreachable!(),
         }

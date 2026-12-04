@@ -100,7 +100,7 @@ pub struct ApiConfig {
     /// configured; `0` refuses every non-zero discount.
     pub internal_usage_max_discount: f64,
     /// Minimum E2EE protocol version accepted (`CLOUD_API_MIN_E2EE_VERSION`,
-    /// 1..=3, default [`DEFAULT_MIN_E2EE_VERSION`]).
+    /// 1..=4, default [`DEFAULT_MIN_E2EE_VERSION`]). Inference enforces at least v3.
     pub min_e2ee_version: u8,
     pub logging: LoggingConfig,
     pub dstack_client: DstackClientConfig,

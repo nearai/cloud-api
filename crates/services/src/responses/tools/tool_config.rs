@@ -1,79 +1,14 @@
 //! Tool Configuration Helpers
 //!
-//! This module provides functions for converting request tool configurations
-//! to the inference provider format used by the LLM, and parsing tool calls
-//! from LLM responses.
+//! Converts request tool configurations to the inference provider format.
 
 use crate::responses::models::{CreateResponseRequest, ResponseTool, ResponseToolChoice};
 
 /// Tool name for code interpreter
-pub const CODE_INTERPRETER_TOOL_NAME: &str = "code_interpreter";
+const CODE_INTERPRETER_TOOL_NAME: &str = "code_interpreter";
 
 /// Tool name for computer use
-pub const COMPUTER_TOOL_NAME: &str = "computer";
-
-/// Extract tool names from request tools configuration
-///
-/// Returns a list of tool names that can be used to infer tool names when
-/// the model doesn't provide one (e.g., GLM-4.6 intermittently omits function.name).
-pub fn get_tool_names(request: &CreateResponseRequest) -> Vec<String> {
-    let mut names = Vec::new();
-
-    if let Some(tools) = &request.tools {
-        for tool in tools {
-            match tool {
-                ResponseTool::FileSearch {} => {
-                    names.push(super::FILE_SEARCH_TOOL_NAME.to_string());
-                }
-                ResponseTool::Function { name, .. } => {
-                    names.push(name.clone());
-                }
-                ResponseTool::CodeInterpreter {} => {
-                    names.push(CODE_INTERPRETER_TOOL_NAME.to_string());
-                }
-                ResponseTool::Computer {} => {
-                    names.push(COMPUTER_TOOL_NAME.to_string());
-                }
-            }
-        }
-    }
-
-    names
-}
-
-/// Extract client-executed tool names from request tools configuration
-///
-/// Returns names of tools that are executed by the client (not the server):
-/// - Custom function tools (ResponseTool::Function)
-/// - CodeInterpreter tool (no server-side implementation, client must execute)
-/// - Computer tool (no server-side implementation, client must execute)
-///
-/// These tools have their own parameter schemas and don't require a 'query' parameter.
-/// When the LLM calls these tools, the response pauses and returns the tool call
-/// to the client for external execution.
-pub fn get_function_tool_names(request: &CreateResponseRequest) -> Vec<String> {
-    let mut names = Vec::new();
-
-    if let Some(tools) = &request.tools {
-        for tool in tools {
-            match tool {
-                ResponseTool::Function { name, .. } => {
-                    names.push(name.clone());
-                }
-                ResponseTool::CodeInterpreter {} => {
-                    names.push(CODE_INTERPRETER_TOOL_NAME.to_string());
-                }
-                ResponseTool::Computer {} => {
-                    names.push(COMPUTER_TOOL_NAME.to_string());
-                }
-                // Other tools are server-executed, not client-executed
-                _ => {}
-            }
-        }
-    }
-
-    names
-}
+const COMPUTER_TOOL_NAME: &str = "computer";
 
 /// Prepare tools configuration for LLM in OpenAI function calling format
 pub fn prepare_tools(request: &CreateResponseRequest) -> Vec<inference_providers::ToolDefinition> {
@@ -191,58 +126,4 @@ pub fn prepare_tool_choice(
             }
         }
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_get_function_tool_names_includes_code_interpreter_and_computer() {
-        use crate::responses::models::CreateResponseRequest;
-
-        let request = CreateResponseRequest {
-            client_tool_adapter: Default::default(),
-            model: "test".to_string(),
-            input: None,
-            instructions: None,
-            conversation: None,
-            previous_response_id: None,
-            max_output_tokens: None,
-            max_tool_calls: None,
-            temperature: None,
-            top_p: None,
-            stream: None,
-            store: None,
-            background: None,
-            tools: Some(vec![
-                ResponseTool::Function {
-                    name: "custom_fn".to_string(),
-                    description: None,
-                    parameters: Some(serde_json::json!({})),
-                },
-                ResponseTool::CodeInterpreter {},
-                ResponseTool::Computer {},
-                ResponseTool::FileSearch {},
-            ]),
-            tool_choice: None,
-            parallel_tool_calls: None,
-            reasoning: None,
-            include: None,
-            metadata: None,
-            safety_identifier: None,
-            prompt_cache_key: None,
-            service_tier: None,
-        };
-
-        let names = get_function_tool_names(&request);
-
-        // Should include custom function, code_interpreter, and computer
-        assert!(names.contains(&"custom_fn".to_string()));
-        assert!(names.contains(&CODE_INTERPRETER_TOOL_NAME.to_string()));
-        assert!(names.contains(&COMPUTER_TOOL_NAME.to_string()));
-        // Should NOT include file_search (it's server-executed)
-        assert!(!names.contains(&crate::responses::tools::FILE_SEARCH_TOOL_NAME.to_string()));
-        assert_eq!(names.len(), 3);
-    }
 }

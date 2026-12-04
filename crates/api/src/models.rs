@@ -1488,29 +1488,6 @@ impl AnthropicErrorResponse {
     }
 }
 
-// ============================================
-// Web Search (GET /v1/web/search)
-// ============================================
-
-/// GET /v1/web/search response
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct WebSearchResponse {
-    pub query: String,
-    pub result_count: u32,
-    pub results: Vec<WebSearchResultItem>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct WebSearchResultItem {
-    pub title: String,
-    pub url: String,
-    pub description: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub published: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub site_name: Option<String>,
-}
-
 fn default_n() -> Option<i64> {
     Some(1)
 }

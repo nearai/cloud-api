@@ -478,6 +478,12 @@ fn hosted_search_is_rejected_on_the_typed_path_and_not_in_namespaces() {
         ])));
         assert!(normalize_request(request(vec![search.clone()])).is_err());
         let tools = vec![namespace("client", vec![search])];
+        assert!(contains_hosted_search_tool(&request(tools.clone())));
+        assert!(contains_hosted_search_tool(
+            &json!({"model": "test", "input": [
+                {"type": "additional_tools", "role": "developer", "tools": tools.clone()}
+            ]})
+        ));
         assert!(normalize_request(request(tools.clone())).is_err());
         assert!(normalize_native_request(request(tools.clone())).is_err());
         assert!(normalize_native_request(json!({"model": "test", "input": [

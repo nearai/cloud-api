@@ -968,8 +968,6 @@ fn signed_response_sse_stream(
                     if event["type"] == "response.completed" {
                         match usage.confirm().await {
                             Ok(inference_ids) => {
-                                // The first ID is available in the response header;
-                                // later hosted-search rounds are disclosed at completion.
                                 event["inference_ids"] = serde_json::json!(inference_ids);
                             }
                             Err(_) => {
@@ -1052,7 +1050,7 @@ pub async fn response_history_gone() -> axum::response::Response {
     responses(
         (
             status = 200,
-            description = "Polymorphic success response. For non-OpenAI models, the typed adapter returns ResponseObject metadata with client-managed function/custom call items, and optional namespaces as JSON for non-streaming requests. Canonical openai/ models forward the provider-native response shape, including native reasoning, web_search_call items, and search citations or sources returned by the provider. Streaming requests use text/event-stream on either path. Inference-Id is one UUID for POST /v1/billing/costs. Typed non-streaming responses with multiple rounds also expose their ordered usage IDs in Inference-Ids; streaming responses carry the first round's ID. A response whose usage cannot be confirmed is returned as a server error or ends with response.failed.",
+            description = "Polymorphic success response. For non-OpenAI models, the typed adapter returns ResponseObject metadata with client-managed function/custom call items, and optional namespaces as JSON for non-streaming requests. Canonical openai/ models forward the provider-native response shape, including native reasoning, web_search_call items, and search citations or sources returned by the provider. Streaming requests use text/event-stream on either path. Inference-Id is one UUID for POST /v1/billing/costs. A response whose usage cannot be confirmed is returned as a server error or ends with response.failed.",
             content(
                 (serde_json::Value = "application/json"),
                 ("text/event-stream")
@@ -1281,9 +1279,7 @@ async fn create_legacy_response(
             Ok((stream, billing)) => {
                 tracing::debug!("Successfully created streaming response");
 
-                // Headers carry the identifier known when the stream starts:
-                // the first inference round's. Later hosted-search rounds are
-                // billed under their own identifiers.
+                // Headers carry the identifier known when the stream starts.
                 let mut stream = stream.fuse();
                 let (prelude, inference_id) = peek_first_inference_id(&mut stream, &billing).await;
                 let stream: ResponseEventStream =
@@ -2074,7 +2070,7 @@ mod tests {
         services::completions::hash_inference_id_to_uuid(provider_id)
     }
 
-    /// Billing for a hosted-search response: a search round, then an answer.
+    /// Billing for a response served by two inference rounds.
     fn two_round_billing() -> ResponseBilling {
         let billing = ResponseBilling::default();
         billing.begin_round();

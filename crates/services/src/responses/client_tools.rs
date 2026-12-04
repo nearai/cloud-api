@@ -241,7 +241,7 @@ pub const MCP_TOOLS_UNSUPPORTED: &str = "MCP tools are no longer supported.";
 
 /// Returned when a typed Responses request declares a hosted search tool.
 pub const HOSTED_SEARCH_TOOLS_UNSUPPORTED: &str =
-    "The web_search and web_context_search tools are no longer supported on this endpoint.";
+    "The web_search and web_context_search hosted tools are no longer supported for this model.";
 
 const TOOL_SEARCH_REQUIRES_NATIVE: &str =
     "tool_search and its replay items require a native Responses backend";
@@ -269,16 +269,29 @@ pub fn contains_mcp_tool(body: &Value) -> bool {
 }
 
 /// Whether a typed (non-native) Responses request declares a hosted
-/// `web_search` or `web_context_search` tool at the top level of `tools`.
+/// `web_search` or `web_context_search` tool anywhere a tool can be declared:
+/// top-level `tools`, a `namespace`, an `additional_tools` input, or the tools
+/// loaded by a replayed `tool_search_output`.
 pub fn contains_hosted_search_tool(body: &Value) -> bool {
-    body["tools"].as_array().is_some_and(|tools| {
-        tools.iter().any(|tool| {
-            matches!(
-                tool["type"].as_str(),
-                Some("web_search" | "web_context_search")
-            )
+    fn any_search(tools: &Value) -> bool {
+        tools.as_array().is_some_and(|tools| {
+            tools.iter().any(|tool| {
+                matches!(
+                    tool["type"].as_str(),
+                    Some("web_search" | "web_context_search")
+                ) || tool["type"] == "namespace" && any_search(&tool["tools"])
+            })
         })
-    })
+    }
+    any_search(&body["tools"])
+        || body["input"].as_array().is_some_and(|input| {
+            input.iter().any(|item| {
+                matches!(
+                    item["type"].as_str(),
+                    Some("additional_tools" | "tool_search_output")
+                ) && any_search(&item["tools"])
+            })
+        })
 }
 
 fn visit_tools<'a>(

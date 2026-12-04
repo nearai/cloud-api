@@ -623,6 +623,14 @@ async fn undeclared_search_names_return_client_calls() {
             assert_eq!(output[0]["name"], name);
             assert_eq!(output[0]["arguments"], arguments);
             assert_eq!(output[0]["call_id"], "call_0");
+            if stream {
+                assert!(response_events(&result.text())
+                    .iter()
+                    .all(|event| !event["type"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("response.web_search_call.")));
+            }
         }
     }
     assert_eq!(mock.chat_completion_call_count(), 4);
@@ -636,18 +644,40 @@ async fn typed_path_rejects_hosted_search_tools() {
     let api_key = get_api_key_for_org(&server, org.id).await;
 
     for kind in ["web_search", "web_context_search"] {
-        let result = server
-            .post("/v1/responses")
-            .add_header("Authorization", format!("Bearer {api_key}"))
-            .json(&json!({
-                "model": model, "store": false, "input": "Latest news?",
-                "tools": [{"type": kind}]
-            }))
-            .await;
-        assert_eq!(result.status_code(), 400, "{}", result.text());
-        let body = result.json::<Value>();
-        assert_eq!(body["error"]["param"], "tools");
-        assert_eq!(body["error"]["type"], "invalid_request_error");
+        let hosted = json!({"type": kind});
+        let function = json!({"type": "function", "name": "lookup"});
+        let same_name = json!({"type": "function", "name": kind});
+        let bodies = [
+            json!({"tools": [hosted]}),
+            json!({"stream": true, "tools": [hosted]}),
+            json!({"tools": [function, hosted]}),
+            json!({"tools": [function, hosted], "tool_choice": "auto"}),
+            json!({"tools": [same_name, hosted]}),
+            json!({"tools": [{"type": "namespace", "name": "client", "tools": [hosted]}]}),
+            json!({"input": [
+                {"type": "additional_tools", "role": "developer", "tools": [hosted]},
+                {"type": "message", "role": "user", "content": "Latest news?"}
+            ]}),
+        ];
+        for extra in bodies {
+            let mut body = json!({"model": model, "store": false, "input": "Latest news?"});
+            for (key, value) in extra.as_object().unwrap() {
+                body[key] = value.clone();
+            }
+            let result = server
+                .post("/v1/responses")
+                .add_header("Authorization", format!("Bearer {api_key}"))
+                .json(&body)
+                .await;
+            assert_eq!(result.status_code(), 400, "{}", result.text());
+            let body = result.json::<Value>();
+            assert_eq!(body["error"]["param"], "tools");
+            assert_eq!(body["error"]["type"], "invalid_request_error");
+            assert!(body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("hosted tools are no longer supported"));
+        }
     }
     assert_eq!(mock.chat_completion_call_count(), 0);
 }

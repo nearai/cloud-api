@@ -132,6 +132,7 @@ impl ResponseStreamContext {
 
     /// Start a new inference while retaining usage from earlier rounds. Usage
     /// chunks are cumulative within one provider stream, not across rounds.
+    #[cfg(test)]
     pub fn begin_completion(&mut self) {
         self.begin_completion_minted(None);
     }
@@ -543,37 +544,6 @@ impl EventEmitter {
         self.send(event).await
     }
 
-    /// Emit output_text.annotation.added event for a citation
-    pub async fn emit_citation_annotation(
-        &mut self,
-        ctx: &mut ResponseStreamContext,
-        item_id: String,
-        annotation: models::TextAnnotation,
-    ) -> Result<(), errors::ResponseError> {
-        let event = models::ResponseStreamEvent {
-            event_type: "response.output_text.annotation.added".to_string(),
-            sequence_number: Some(ctx.next_sequence()),
-            response: None,
-            output_index: Some(ctx.output_item_index),
-            content_index: Some(0),
-            item: None,
-            item_id: Some(item_id),
-            part: None,
-            arguments: None,
-            delta: None,
-            text: None,
-            error: None,
-            status_code: None,
-            logprobs: None,
-            obfuscation: None,
-            annotation_index: Some(0), // Start with index 0 for first annotation
-            annotation: Some(annotation),
-            conversation_title: None,
-            usage: None,
-        };
-        self.send(event).await
-    }
-
     /// Emit reasoning item.added event
     pub async fn emit_reasoning_started(
         &mut self,
@@ -704,28 +674,6 @@ impl EventEmitter {
             .await
             .map_err(|_e| errors::ResponseError::InternalError("Failed to send event".to_string()))
     }
-
-    /// Send a raw event - useful for custom event types
-    pub async fn send_raw(
-        &mut self,
-        event: models::ResponseStreamEvent,
-    ) -> Result<(), errors::ResponseError> {
-        self.send(event).await
-    }
-}
-
-/// Information about a detected tool call from the LLM
-#[derive(Debug, Clone)]
-pub struct ToolCallInfo {
-    /// The tool call ID from the LLM (e.g., "toolu_xxx" for Anthropic, "call_xxx" for OpenAI)
-    /// Used to match tool results back to the original tool call
-    pub id: Option<String>,
-    pub tool_type: String,
-    pub query: String,
-    /// Additional parameters parsed from the tool call arguments
-    pub params: Option<serde_json::Value>,
-    /// Thought signature for Gemini 3 models (required for tool calls to work correctly)
-    pub thought_signature: Option<String>,
 }
 
 /// A custom function call that Cloud returns verbatim for the client to run.

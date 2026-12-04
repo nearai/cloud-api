@@ -7,7 +7,7 @@ use uuid::Uuid;
 use crate::common::encryption_headers;
 use crate::completions::ports::CompletionServiceTrait;
 use crate::responses::tools;
-use crate::responses::{citation_tracker, errors, models, ports, transient};
+use crate::responses::{errors, models, ports, transient};
 
 #[cfg(test)]
 #[path = "failure_tests.rs"]
@@ -281,7 +281,6 @@ impl ResponseServiceImpl {
         let mut tool_call_accumulator: ToolCallAccumulator = std::collections::HashMap::new();
         let mut message_item_emitted = false;
         let message_item_id = format!("msg_{}", uuid::Uuid::new_v4().simple());
-        let mut tracker = citation_tracker::CitationTracker::new();
 
         // Reasoning tracking state
         let mut reasoning_buffer = String::new();
@@ -369,10 +368,7 @@ impl ResponseServiceImpl {
                             reasoning_item_emitted = false;
                         }
 
-                        // Feed text (without reasoning tags) to citation tracker for real-time processing
-                        // Returns clean text with citation tags also removed, plus any completed citations
-                        let token_result = tracker.add_token(&text_without_reasoning);
-                        let clean_text = token_result.clean_text;
+                        let clean_text = text_without_reasoning;
 
                         // Handle reasoning tag transitions
                         match tag_transition {
@@ -553,7 +549,7 @@ impl ResponseServiceImpl {
                 ctx,
                 &message_item_id,
                 response_items_repository,
-                tracker,
+                current_text.clone(),
             )
             .await?;
         }
@@ -617,10 +613,8 @@ impl ResponseServiceImpl {
         ctx: &mut crate::responses::service_helpers::ResponseStreamContext,
         message_item_id: &str,
         response_items_repository: &Arc<dyn ports::ResponseItemRepositoryTrait>,
-        citation_tracker: citation_tracker::CitationTracker,
+        clean_text: String,
     ) -> Result<(), errors::ResponseError> {
-        // Finalize the tracker to get the clean text.
-        let (clean_text, _) = citation_tracker.finalize();
         let annotations: Vec<models::TextAnnotation> = Vec::new();
 
         // Build the message item to save
@@ -1125,8 +1119,7 @@ impl ResponseServiceImpl {
     /// Convert accumulated provider tool-call chunks into client-managed
     /// function calls without touching their argument bytes.
     ///
-    /// Unlike `tools::convert_tool_calls`, this deliberately does not infer a
-    /// missing name, repair argument JSON, or apply builtin search handling.
+    /// This deliberately does not infer a missing name or repair argument JSON.
     /// Unknown names reach the client so it can return a tool error and continue
     /// its loop. Name/call-ID structure and registered custom-tool input wrappers
     /// are still validated.

@@ -532,7 +532,7 @@ sequenceDiagram
     
     ResponseService-->>Client: SSE: response.completed<br/>{ status: "completed", usage: {...} }
     
-    Note over Client,AttestationService: No responses/response_items row or response history is stored.<br/>Hosted search uses request-scoped context and bounded inference rounds.
+    Note over Client,AttestationService: No responses/response_items row or response history is stored.
 ```
 
 ### 5. Default Typed Client-Managed Function Call Flow (Tool Use)

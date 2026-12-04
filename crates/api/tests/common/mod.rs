@@ -1338,8 +1338,7 @@ pub mod mock_prompts {
     pub const LANGUAGE_INSTRUCTION: &str =
         "Reply in the language of the user's message unless instructed otherwise.";
 
-    /// Flattened prompt for a typed Responses request without hosted search
-    /// tools (those requests also carry the current UTC date).
+    /// Flattened prompt for a typed Responses request.
     pub fn build_prompt(user_content: &str) -> String {
         format!("{LANGUAGE_INSTRUCTION} {user_content}")
     }

@@ -709,6 +709,7 @@ mod tests {
             modalities: None,
             original_request: None,
             upstream_cache_salt: None,
+            raw_body: None,
             extra: std::collections::HashMap::new(),
         }
     }
@@ -1227,6 +1228,7 @@ mod tests {
             quality: None,
             style: None,
             extra: std::collections::HashMap::new(),
+            raw_body: None,
         };
 
         let result = backend

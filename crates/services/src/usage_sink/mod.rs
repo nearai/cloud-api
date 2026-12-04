@@ -23,6 +23,7 @@ use std::sync::{Arc, RwLock};
 
 use uuid::Uuid;
 
+use crate::metrics::consts::{get_environment, TAG_ENVIRONMENT};
 use crate::metrics::MetricsServiceTrait;
 
 pub use envelope::{build_envelope, BuildError};
@@ -37,6 +38,8 @@ pub use signatures::{
 pub use sink::{MemorySink, SinkError, SqsSink, UsageSink};
 
 pub const METRIC_PUBLISHED: &str = "cloud_api.usage_sink.published";
+/// Attempts sent directly because the batch queue had no collectors.
+const METRIC_DIRECT_FALLBACK: &str = "cloud_api_usage_sqs_direct_fallback";
 pub const METRIC_PUBLISH_EXHAUSTED: &str = "cloud_api.usage_sink.publish_exhausted";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -165,7 +168,14 @@ impl UsageSinkRouter {
         let sent = async {
             match self.batcher.submit(body.clone()).await {
                 Ok(sent) => sent,
-                Err(batch::Closed) => self.sink.send(body).await.is_ok(),
+                Err(batch::Closed) => {
+                    self.metrics.record_count(
+                        METRIC_DIRECT_FALLBACK,
+                        1,
+                        &[format!("{}:{}", TAG_ENVIRONMENT, get_environment()).as_str()],
+                    );
+                    self.sink.send(body).await.is_ok()
+                }
             }
         };
         tokio::time::timeout(2 * sink::SEND_TIMEOUT, sent)

@@ -1459,8 +1459,6 @@ pub struct ErrorDetail {
     pub r#type: String,
     pub param: Option<String>,
     pub code: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub key_fingerprint: Option<String>,
 }
 
 /// Anthropic-compatible error envelope used by the native Messages routes.
@@ -1738,7 +1736,6 @@ impl ErrorResponse {
                 r#type: error_type,
                 param: None,
                 code: None,
-                key_fingerprint: None,
             },
         }
     }
@@ -1750,7 +1747,6 @@ impl ErrorResponse {
                 r#type: error_type,
                 param: Some(param),
                 code: None,
-                key_fingerprint: None,
             },
         }
     }
@@ -1762,7 +1758,6 @@ impl ErrorResponse {
                 r#type: error_type,
                 param: None,
                 code: Some(code),
-                key_fingerprint: None,
             },
         }
     }

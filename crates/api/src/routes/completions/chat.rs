@@ -1572,19 +1572,36 @@ fn chat_completion_error_response(
     let status = map_domain_error_to_status(&error);
     let ephemeral = encryption.key_mode.is_some();
     let mut body: ErrorResponse = error.into();
-    if ephemeral
-        && body.error.code.as_deref()
-            == Some(inference_providers::attested::nearai::ephemeral::STALE_MODEL_KEY)
-    {
-        body.error.param = Some("X-Model-Pub-Key".to_string());
-        body.error.key_fingerprint = encryption
-            .model_pub_key
-            .as_deref()
-            .and_then(|key| hex::decode(key).ok())
-            .map(|key| hex::encode(Sha256::digest(key)));
-    }
+    let stale_pin = encryption.model_pub_key.as_deref().filter(|_| {
+        ephemeral
+            && body.error.code.as_deref()
+                == Some(inference_providers::attested::nearai::ephemeral::STALE_MODEL_KEY)
+    });
+    let mut response = if let Some(pin) = stale_pin.and_then(|pin| hex::decode(pin).ok()) {
+        #[derive(serde::Serialize)]
+        struct StaleKeyDetail {
+            #[serde(flatten)]
+            detail: crate::models::ErrorDetail,
+            key_fingerprint: String,
+        }
 
-    let mut response = (status, ResponseJson(body)).into_response();
+        #[derive(serde::Serialize)]
+        struct StaleKeyResponse {
+            error: StaleKeyDetail,
+        }
+
+        body.error.param = Some("X-Model-Pub-Key".to_string());
+        let body = StaleKeyResponse {
+            error: StaleKeyDetail {
+                detail: body.error,
+                key_fingerprint: hex::encode(Sha256::digest(pin)),
+            },
+        };
+        (status, ResponseJson(body)).into_response()
+    } else {
+        (status, ResponseJson(body)).into_response()
+    };
+
     if ephemeral {
         response.headers_mut().insert(
             crate::routes::common::HEADER_SHOULD_RETRY,
@@ -1623,12 +1640,12 @@ mod tests {
         let body = axum::body::to_bytes(response.into_body(), 4096)
             .await
             .unwrap();
-        let body: ErrorResponse = serde_json::from_slice(&body).unwrap();
-        assert_eq!(body.error.code.as_deref(), Some(STALE_MODEL_KEY));
-        assert_eq!(body.error.param.as_deref(), Some("X-Model-Pub-Key"));
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"]["code"], STALE_MODEL_KEY);
+        assert_eq!(body["error"]["param"], "X-Model-Pub-Key");
         assert_eq!(
-            body.error.key_fingerprint.as_deref(),
-            Some("9a2db2e23f1504cd056606553ac049c5e718e8f9ce9233876df1a7a1821af885")
+            body["error"]["key_fingerprint"],
+            "9a2db2e23f1504cd056606553ac049c5e718e8f9ce9233876df1a7a1821af885"
         );
     }
 }

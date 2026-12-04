@@ -200,6 +200,7 @@ impl Fleet {
         model_client: &Client,
         query: &ReportQuery,
     ) -> Result<Vec<Map<String, Value>>, AttestationError> {
+        let generation = query.key_mode.map(|_| self.current_count_generation());
         let count = read_backend_count(count_client, parts).await?;
         if count == 0 {
             return Err(AttestationError::ProviderNotFound(query.model.clone()));
@@ -254,6 +255,16 @@ impl Fleet {
                 "Backend count changed during attestation collection".into(),
             ));
         }
+        let current_generation = generation.map(|_| {
+            self.count_generation
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+        });
+        if current_generation.as_deref().copied() != generation {
+            return Err(AttestationError::FetchError(
+                "Backend discovery changed during attestation collection".into(),
+            ));
+        }
         let reports: Vec<_> = found
             .into_iter()
             .enumerate()
@@ -264,6 +275,7 @@ impl Fleet {
                 })
             })
             .collect();
+        drop(current_generation);
         if reports.is_empty() {
             return Err(AttestationError::SigningAddressNotFound(
                 query.signing_address.clone().unwrap_or_default(),

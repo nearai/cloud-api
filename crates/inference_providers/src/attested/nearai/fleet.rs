@@ -279,7 +279,7 @@ pub(super) struct Fleet {
     /// every applied push and every count change the fast poll stores, and
     /// held while either writes, so a push read before a newer count is
     /// discarded (`apply_discovery_push`).
-    count_generation: Mutex<u64>,
+    pub(super) count_generation: Mutex<u64>,
     /// Pre-parsed rotation parts from the provider's base_url. `None` for URLs
     /// that don't fit the rotation scheme (one-label host, IP literal, …) — then
     /// rotation is a no-op and the canonical-SNI path is used.
@@ -978,6 +978,10 @@ impl Fleet {
                 .unwrap_or_else(|e| e.into_inner())
                 .clear();
             self.known_backend_keys
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+            self.ephemeral_routes
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
                 .clear();

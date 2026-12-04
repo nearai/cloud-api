@@ -3180,6 +3180,13 @@ impl InferenceProviderPool {
         match error {
             CompletionError::Admission { .. } => error,
             CompletionError::HttpError {
+                status_code: 409,
+                ref message,
+                is_external: false,
+            } if message == inference_providers::attested::nearai::ephemeral::STALE_MODEL_KEY => {
+                error
+            }
+            CompletionError::HttpError {
                 status_code,
                 message,
                 is_external,
@@ -3833,7 +3840,8 @@ impl InferenceProviderPool {
                             inference_providers::retry_admission::attempt_failed().await;
                         }
 
-                        let value = result?;
+                        let value = result
+                            .map_err(|error| Self::sanitize_completion_error(error, model_id))?;
                         return Ok(ServedProviderResult {
                             value,
                             provider,
@@ -3841,7 +3849,9 @@ impl InferenceProviderPool {
                         });
                     }
                     Ok(false) => {}
-                    Err(error) => discovery_error = Some(error),
+                    Err(error) => {
+                        discovery_error = Some(Self::sanitize_completion_error(error, model_id))
+                    }
                 }
             }
             return Err(
@@ -9302,6 +9312,44 @@ mod tests {
             )),
             "non_retryable_client_media_error",
         );
+    }
+
+    #[test]
+    fn ephemeral_dispatch_error_sanitization_preserves_only_the_stale_key_code() {
+        let error = CompletionError::HttpError {
+            status_code: 422,
+            message: "Provider rejected https://example.test/resource".to_string(),
+            is_external: false,
+        };
+
+        let sanitized = InferenceProviderPool::sanitize_completion_error(error, "test-model");
+
+        assert!(matches!(
+            sanitized,
+            CompletionError::HttpError {
+                status_code: 422,
+                message,
+                is_external: false,
+            } if message.contains("[URL_REDACTED]") && !message.contains("example.test")
+        ));
+
+        let stale_code = inference_providers::attested::nearai::ephemeral::STALE_MODEL_KEY;
+        let stale = CompletionError::HttpError {
+            status_code: 409,
+            message: stale_code.to_string(),
+            is_external: false,
+        };
+
+        let sanitized = InferenceProviderPool::sanitize_completion_error(stale, "test-model");
+
+        assert!(matches!(
+            sanitized,
+            CompletionError::HttpError {
+                status_code: 409,
+                message,
+                is_external: false,
+            } if message == stale_code
+        ));
     }
 
     #[test]

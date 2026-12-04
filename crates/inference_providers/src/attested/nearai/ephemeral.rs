@@ -40,10 +40,12 @@ impl Fleet {
             return false;
         }
 
-        self.ephemeral_routes
+        let mut routes = self
+            .ephemeral_routes
             .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(index, key.to_ascii_lowercase());
+            .unwrap_or_else(|e| e.into_inner());
+        routes.retain(|_, observed| !observed.eq_ignore_ascii_case(key));
+        routes.insert(index, key.to_ascii_lowercase());
         true
     }
 
@@ -130,7 +132,9 @@ impl Fleet {
                     self.ephemeral_routes
                         .write()
                         .unwrap_or_else(|e| e.into_inner())
-                        .retain(|_, observed| !observed.eq_ignore_ascii_case(&key));
+                        .retain(|observed_index, observed| {
+                            *observed_index != index || !observed.eq_ignore_ascii_case(&key)
+                        });
                 }
                 return Err(stale_model_key());
             }
@@ -150,6 +154,29 @@ mod tests {
     use serde_json::json;
     use wiremock::matchers::{body_string, header, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[test]
+    fn observing_a_moved_ephemeral_key_replaces_its_index() {
+        let provider = Provider::new(Config::new("https://example.test".to_string(), None, None));
+        let fleet = &provider.fleet;
+        let key = "ab".repeat(32);
+        let mut report = serde_json::Map::new();
+        report.insert("key_mode".into(), json!("ephemeral"));
+        report.insert("model_name".into(), json!("test-model"));
+        report.insert("signing_algo".into(), json!("ed25519"));
+        report.insert("signing_public_key".into(), json!(key));
+        fleet.store_backend_count(4);
+
+        assert!(fleet.observe_ephemeral_report(Some(3), &report, "test-model"));
+        assert!(fleet.observe_ephemeral_report(Some(0), &report, "test-model"));
+
+        assert_eq!(fleet.ephemeral_route(&key), Some(Some(0)));
+        assert_eq!(fleet.ephemeral_routes.read().unwrap().len(), 1);
+
+        fleet.store_backend_count(2);
+
+        assert!(fleet.ephemeral_route(&key).is_none());
+    }
 
     #[test]
     fn ephemeral_stream_receipt_uses_only_ed25519_until_unpinned() {

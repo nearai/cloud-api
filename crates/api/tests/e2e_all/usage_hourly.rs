@@ -79,11 +79,10 @@ pub(crate) async fn insert_raw(
     insert_raw_row(f, created_at, row).await;
 }
 
-/// Recompute `usage_hourly` for `[from, to)` so reports see the rows a test seeded. Both
-/// bounds must be whole UTC hours (PR B's recompute rejects anything else). Readers serve
-/// only what `usage_hourly` holds (spec §6); `Wait` serializes with every other
-/// recompute, and replace semantics over append-only raw rows mean a later recompute never
-/// drops another test's rows.
+/// Recompute `usage_hourly` for `[from, to)` so reports see the rows a test seeded, the way
+/// the service that maintains the aggregate does. Both bounds must be whole UTC hours.
+/// The advisory lock serializes with every other recompute, and replace semantics over
+/// append-only raw rows mean a later recompute never drops another test's rows.
 pub(crate) async fn recompute_usage_hours(from: Timestamp, to: Timestamp) {
     let pool = crate::common::db_setup::create_test_pool().await;
     let mut client = pool.get().await.unwrap();

@@ -17,7 +17,8 @@ pub const USAGE_HOURLY_COLUMNS: &str =
     ttft_under_5s_count, ttft_under_10s_count, ttft_under_60s_count";
 
 /// One usage_hourly row per UTC hour and grain from raw rows; callers add FROM, WHERE and
-/// `GROUP BY 1..10`. `usage_rows_cte` uses it for the raw-served hours.
+/// `GROUP BY 1..10`. `usage_rows_cte` uses it for the raw-served hours. It must stay equal
+/// to the select the aggregate job uses, or raw-served and aggregated hours disagree.
 pub const RAW_HOURLY_SELECT: &str = r#"
 SELECT
     date_trunc('hour', created_at, 'UTC'), organization_id, workspace_id, api_key_id, model_id, model_name,

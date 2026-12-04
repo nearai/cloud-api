@@ -38,7 +38,6 @@ async fn setup_ita_server_with_policy(
 fn allow_debug_attestation_keys() {
     DEV_ENV.get_or_init(|| {
         std::env::set_var("DEV", "1");
-        std::env::set_var("BRAVE_SEARCH_PRO_API_KEY", "ita-attestation-e2e");
     });
 }
 

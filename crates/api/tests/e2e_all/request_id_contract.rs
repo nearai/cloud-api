@@ -1,8 +1,7 @@
 use crate::common::{
     get_api_key_for_org, get_session_id, list_workspaces, seed_models, setup_org_with_credits,
-    setup_qwen_model, setup_test_server_with_pool, setup_test_server_with_search_providers,
-    MockWebSearchProvider, E2E_PRIVACY_FILTER_MODEL_NAME, E2E_QWEN_IMAGE_MODEL_NAME,
-    E2E_QWEN_MODEL_NAME, E2E_QWEN_RERANKER_MODEL_NAME, MOCK_USER_AGENT,
+    setup_qwen_model, setup_test_server_with_pool, E2E_PRIVACY_FILTER_MODEL_NAME,
+    E2E_QWEN_IMAGE_MODEL_NAME, E2E_QWEN_MODEL_NAME, E2E_QWEN_RERANKER_MODEL_NAME, MOCK_USER_AGENT,
 };
 use api::models::BatchUpdateModelApiRequest;
 use axum::http::Method;
@@ -21,7 +20,6 @@ static DEV_ENV: OnceLock<()> = OnceLock::new();
 fn allow_debug_attestation_keys() {
     DEV_ENV.get_or_init(|| {
         std::env::set_var("DEV", "1");
-        std::env::set_var("BRAVE_SEARCH_PRO_API_KEY", "request-id-contract-test");
     });
 }
 
@@ -30,11 +28,7 @@ async fn setup_request_id_server() -> (
     Arc<inference_providers::mock::MockProvider>,
 ) {
     allow_debug_attestation_keys();
-    let (server, _, mock_provider) = setup_test_server_with_search_providers(
-        Arc::new(MockWebSearchProvider::default_results()),
-        None,
-    )
-    .await;
+    let (server, _, mock_provider, _) = setup_test_server_with_pool().await;
     (server, mock_provider)
 }
 

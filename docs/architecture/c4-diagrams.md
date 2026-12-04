@@ -313,7 +313,7 @@ graph TB
 | **Auth Service** | Session & API key validation, OAuth integration | User Repo, Session Repo, API Key Repo, OAuth Providers |
 | **Organization Service** | Multi-tenant organization & workspace management | Organization Repo, Workspace Repo |
 | **User Service** | User management, profile updates | User Repo, Session Repo |
-| **Response Service** | Stateless inference: native Responses with upstream web search for canonical `openai/` models; typed Chat Completions with bounded Cloud-managed search rounds for other models | Completion Service, search providers, Usage Service |
+| **Response Service** | Stateless inference: native Responses with upstream web search for canonical `openai/` models; typed Chat Completions for other models | Completion Service, Usage Service |
 | **Completion Service** | Coordinates with inference providers | Provider Pool, Model Service |
 | **Model Service** | Manages model catalog & pricing | Model Repo |
 | **Usage Service** | Tracks token usage, enforces limits | Usage Repo, Organization Repo |
@@ -486,8 +486,7 @@ If a stream delivers chat chunks but no provider usage, the completion service r
 `POST /v1/responses` is a stateless compatibility API. After alias resolution,
 canonical `openai/` models make one native provider Responses request, with
 `web_search` executed upstream and no Cloud tool loop. Other models use the
-typed adapter, including bounded request-scoped inference rounds for Cloud-managed
-`web_search` and `web_context_search`. Both transports normalize omitted or
+typed adapter, which rejects `web_search` and `web_context_search`. Both transports normalize omitted or
 null `store` to `false`, reject `store: true`, and keep no conversation linkage or
 response/item history. Custom tools run in the client. Native replay forwards
 complete `web_search_call` items and `include` unchanged, preserving the
@@ -533,14 +532,14 @@ sequenceDiagram
     
     ResponseService-->>Client: SSE: response.completed<br/>{ status: "completed", usage: {...} }
     
-    Note over Client,AttestationService: No responses/response_items row or response history is stored.<br/>Hosted search uses request-scoped context and bounded inference rounds.
+    Note over Client,AttestationService: No responses/response_items row or response history is stored.
 ```
 
 ### 5. Default Typed Client-Managed Function Call Flow (Tool Use)
 
 Multi-turn flow where the model requests a function and the client executes
 it. Responses also accepts client-managed `custom` tools and namespaces of
-function/custom tools. Hosted web search is executed by the typed adapter. The
+function/custom tools. The
 [compatibility guide](../local-development.md#stateless-responses-and-attestation-retention)
 describes custom formats, Codex tool declarations, and reasoning replay.
 
@@ -722,7 +721,7 @@ stateDiagram-v2
 
     note right of in_progress
         Native transport: one upstream request, including native web search
-        Typed adapter: bounded inference rounds with Cloud-managed search
+        Typed adapter: one inference round, client tool calls returned
         Streaming tokens and tracking usage
     end note
 
@@ -1004,7 +1003,7 @@ POST /v1/completions
 ```
 POST /v1/responses
 ```
-- Native Responses with upstream web search for canonical `openai/` models; typed Chat Completions with Cloud-managed search for other models
+- Native Responses with upstream web search for canonical `openai/` models; typed Chat Completions for other models
 - Client-managed context; no response or conversation-history persistence
 - Responses event shape and richer metadata support
 - **Event Types**:
@@ -1304,15 +1303,15 @@ erDiagram
 > after the migration/export window and account-deletion lifecycle.
 
 **Responses (Platform-specific):**
-- `POST /v1/responses` - Stateless inference; canonical `openai/` models use one native Responses call with upstream web search, other models use the typed adapter with request-scoped Cloud-managed search, and omitted or null `store` defaults to `false`
+- `POST /v1/responses` - Stateless inference; canonical `openai/` models use one native Responses call with upstream web search, other models use the typed adapter, and omitted or null `store` defaults to `false`
 - `GET`/`DELETE /v1/responses/{id}` - Authenticated `410 Gone` (history retired)
 - `POST /v1/responses/{id}/cancel` - Authenticated `410 Gone` (history retired)
 - `GET /v1/responses/{id}/input_items` - Authenticated `410 Gone` (history retired)
 
 > Responses accepts client-managed `function` and `custom` tools, including
 > namespaced tools. Clients keep history and replay the returned call and its
-> matching output in a fresh request. The typed adapter executes hosted web
-> search within the request and returns source citations. Native Responses
+> matching output in a fresh request. The typed adapter does not execute search
+> and returns 400 for `web_search` and `web_context_search`. Native Responses
 > forwards full `web_search_call` replay items and `include`, preserving the
 > provider's returned source/citation fields. Responses, including
 > retired-history responses, use

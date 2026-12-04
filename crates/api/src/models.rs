@@ -1488,29 +1488,6 @@ impl AnthropicErrorResponse {
     }
 }
 
-// ============================================
-// Web Search (GET /v1/web/search)
-// ============================================
-
-/// GET /v1/web/search response
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct WebSearchResponse {
-    pub query: String,
-    pub result_count: u32,
-    pub results: Vec<WebSearchResultItem>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct WebSearchResultItem {
-    pub title: String,
-    pub url: String,
-    pub description: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub published: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub site_name: Option<String>,
-}
-
 fn default_n() -> Option<i64> {
     Some(1)
 }
@@ -1895,15 +1872,6 @@ pub enum ResponseTool {
         #[serde(skip_serializing_if = "Option::is_none")]
         parameters: Option<serde_json::Value>,
     },
-    #[serde(rename = "web_search")]
-    WebSearch {
-        /// Maximum results per search (0–20); zero disables searches. Overrides the model's count when set.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        #[schema(minimum = 0, maximum = 20)]
-        count: Option<u32>,
-    },
-    #[serde(rename = "web_context_search")]
-    WebContextSearch {},
     #[serde(rename = "file_search")]
     FileSearch {},
     #[serde(rename = "code_interpreter")]
@@ -2246,17 +2214,6 @@ impl CreateResponseRequest {
     pub fn validate(&self) -> Result<(), String> {
         if self.model.trim().is_empty() {
             return Err("Model cannot be empty".to_string());
-        }
-
-        for tool in self.tools.iter().flatten() {
-            if let ResponseTool::WebSearch {
-                count: Some(count), ..
-            } = tool
-            {
-                if *count > services::web_search::WEB_SEARCH_MAX_COUNT {
-                    return Err("web_search count must be between 0 and 20".to_string());
-                }
-            }
         }
 
         if let Some(max_tokens) = self.max_output_tokens {
@@ -3457,39 +3414,6 @@ pub struct FileDeleteResponse {
 mod tests {
     use crate::models::*;
     use serde_json::json;
-
-    #[test]
-    fn test_web_search_count_validation_and_round_trip() {
-        for count in [None, Some(1), Some(5), Some(20), Some(0), Some(21)] {
-            let mut tool = serde_json::json!({"type": "web_search"});
-            if let Some(count) = count {
-                tool["count"] = serde_json::json!(count);
-            }
-            let request: CreateResponseRequest = serde_json::from_value(serde_json::json!({
-                "model": "test", "input": "Search the web", "tools": [tool.clone()]
-            }))
-            .unwrap();
-            assert_eq!(
-                request.validate().is_ok(),
-                count.is_none_or(|n| (0..=20).contains(&n))
-            );
-            let serialized = serde_json::to_value(&request.tools).unwrap();
-            assert_eq!(serialized[0], tool);
-        }
-        for count in [
-            serde_json::json!(-1),
-            serde_json::json!(1.5),
-            serde_json::json!("5"),
-            serde_json::json!(4294967296u64),
-        ] {
-            assert!(
-                serde_json::from_value::<CreateResponseRequest>(serde_json::json!({
-                    "model": "test", "tools": [{"type": "web_search", "count": count}]
-                }))
-                .is_err()
-            );
-        }
-    }
 
     #[test]
     fn nano_dollars_zero_renders_as_bare_zero() {

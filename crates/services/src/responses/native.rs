@@ -243,7 +243,7 @@ fn normalize_stateless_request(body: &mut Value) -> Result<(), NativeResponsesEr
     Ok(())
 }
 
-/// Apply the typed route's hosted tool budget to the provider request:
+/// Apply the hosted tool budget to the provider request:
 /// omitted or null uses the default, larger values are clamped, and a present
 /// value must be a positive integer.
 fn normalize_max_tool_calls(body: &mut Value) -> Result<(), &'static str> {

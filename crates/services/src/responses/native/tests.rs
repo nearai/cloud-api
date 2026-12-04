@@ -56,7 +56,7 @@ fn native_requests_reject_stateful_or_invalid_fields_before_dispatch() {
 }
 
 #[test]
-fn native_max_tool_calls_matches_the_typed_hosted_tool_budget() {
+fn native_max_tool_calls_applies_the_hosted_tool_budget() {
     use crate::responses::models::{DEFAULT_MAX_HOSTED_TOOL_CALLS, MAX_HOSTED_TOOL_CALLS};
     let base = json!({"model":"openai/gpt-6-astra", "store":false, "input":"hi",
         "tools":[{"type":"web_search"}], "include":["web_search_call.action.sources"],

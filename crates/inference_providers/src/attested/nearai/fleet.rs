@@ -364,10 +364,12 @@ pub(super) struct Fleet {
 const VERBATIM_UNKNOWN: u8 = 0;
 const VERBATIM_LEGACY: u8 = 1;
 const VERBATIM_SUPPORTED: u8 = 2;
+/// `Legacy` known only from a hint; a later hint with the header may upgrade it.
+const VERBATIM_HINT_LEGACY: u8 = 3;
 
 fn decode_verbatim_support(raw: u8) -> crate::VerbatimRequestSupport {
     match raw {
-        VERBATIM_LEGACY => crate::VerbatimRequestSupport::Legacy,
+        VERBATIM_LEGACY | VERBATIM_HINT_LEGACY => crate::VerbatimRequestSupport::Legacy,
         VERBATIM_SUPPORTED => crate::VerbatimRequestSupport::Supported,
         _ => crate::VerbatimRequestSupport::Unknown,
     }
@@ -469,19 +471,25 @@ impl Fleet {
 
     /// Hint from a response that may not come from the proxy that handles
     /// inference (for example `GET /v1/models` served statically by a front
-    /// proxy). The header present means `Supported`; absent means `Legacy` only
-    /// while nothing has been observed, so an observed `Supported` is never
-    /// downgraded by it. Inference responses use `observe_*_verbatim`.
+    /// proxy). It changes only state no inference response has set: the header
+    /// present upgrades `Unknown` or a hint's `Legacy` to `Supported`; absent sets
+    /// `Unknown` to `Legacy`. Inference responses use `observe_*_verbatim`.
     fn hint_slot(slot: &std::sync::atomic::AtomicU8, supported: bool) {
-        if supported {
-            slot.store(VERBATIM_SUPPORTED, Ordering::Release);
+        let (from, to): (&[u8], u8) = if supported {
+            (
+                &[VERBATIM_UNKNOWN, VERBATIM_HINT_LEGACY],
+                VERBATIM_SUPPORTED,
+            )
         } else {
-            let _ = slot.compare_exchange(
-                VERBATIM_UNKNOWN,
-                VERBATIM_LEGACY,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            );
+            (&[VERBATIM_UNKNOWN], VERBATIM_HINT_LEGACY)
+        };
+        for &current in from {
+            if slot
+                .compare_exchange(current, to, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return;
+            }
         }
     }
 

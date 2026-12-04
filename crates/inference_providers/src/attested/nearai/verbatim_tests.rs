@@ -1081,7 +1081,7 @@ async fn in_place_upgraded_backend_switches_to_verbatim_after_first_response() {
 
     let provider = Provider::new_with_verifier(
         Config {
-            base_url: format!("{}://model.fleet.test:{port}", "http"),
+            base_url: format!("http://model.fleet.test:{port}"),
             api_key: Some("synthetic-backend-token".into()),
             completion_timeout_seconds: 5,
             control_timeout_seconds: 5,
@@ -1234,11 +1234,128 @@ async fn verbatim_hint_never_downgrades_an_observation() {
         fleet.index_verbatim(1),
         crate::VerbatimRequestSupport::Legacy
     );
+
+    // A Legacy observed from an inference response is not upgraded by a hint.
+    fleet.observe_index_verbatim(1, false);
+    fleet.observe_index_verbatim_hint(1, true);
+    assert_eq!(
+        fleet.index_verbatim(1),
+        crate::VerbatimRequestSupport::Legacy
+    );
+}
+
+#[tokio::test]
+async fn error_page_without_header_does_not_downgrade_observed_verbatim() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(models_template_without_header())
+        .mount(&upstream)
+        .await;
+    // Chat 1 succeeds with the header, chat 2 gets a front-proxy 502 without
+    // it, chat 3 succeeds again.
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(chat_ok_template(true))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&upstream)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(502).set_body_string("bad gateway"))
+        .up_to_n_times(1)
+        .with_priority(2)
+        .mount(&upstream)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(chat_ok_template(true))
+        .with_priority(3)
+        .mount(&upstream)
+        .await;
+
+    let provider = snapshot_provider(upstream.uri());
+    let raw = br#"{  "temperature": 0.1 , "model": "synthetic-model", "messages": [{"role": "user", "content": "hi"}] }"#;
+
+    provider
+        .chat_completion(verbatim_params(raw, false), "hash-1".into())
+        .await
+        .unwrap();
+    assert!(provider
+        .chat_completion(verbatim_params(raw, false), "hash-2".into())
+        .await
+        .is_err());
+    assert_eq!(
+        provider.fleet.fallback_verbatim_support(),
+        crate::VerbatimRequestSupport::Supported
+    );
+    provider
+        .chat_completion(verbatim_params(raw, false), "hash-3".into())
+        .await
+        .unwrap();
+
+    let chat_reqs: Vec<_> = upstream
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.url.path() == "/v1/chat/completions")
+        .collect();
+    assert_eq!(chat_reqs.len(), 3);
+    for request in &chat_reqs[1..] {
+        assert_eq!(request.body.as_slice(), raw);
+        assert!(!request.headers.contains_key("x-request-hash"));
+    }
+}
+
+#[tokio::test]
+async fn models_header_does_not_override_legacy_inference_response() {
+    let upstream = MockServer::start().await;
+    // The front proxy advertises the header on /v1/models; the inference
+    // proxy behind it does not.
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(models_template_without_header().insert_header(VERBATIM_REQUEST_HEADER, "1"))
+        .mount(&upstream)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(chat_ok_template(false))
+        .mount(&upstream)
+        .await;
+
+    let provider = snapshot_provider(upstream.uri());
+    let raw = br#"{  "temperature": 0.1 , "model": "synthetic-model", "messages": [{"role": "user", "content": "hi"}] }"#;
+
+    provider
+        .chat_completion(verbatim_params(raw, false), "hash-1".into())
+        .await
+        .unwrap();
+    provider.models().await.unwrap();
+    provider
+        .chat_completion(verbatim_params(raw, false), "hash-2".into())
+        .await
+        .unwrap();
+
+    let chat_reqs: Vec<_> = upstream
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.url.path() == "/v1/chat/completions")
+        .collect();
+    assert_eq!(chat_reqs.len(), 2);
+    // The probe's header made request 1 verbatim; its response said Legacy,
+    // and the models listing afterwards does not undo that.
+    assert_eq!(chat_reqs[0].body.as_slice(), raw);
+    assert_ne!(chat_reqs[1].body.as_slice(), raw);
+    assert_eq!(chat_reqs[1].headers["x-request-hash"], "hash-2");
 }
 
 #[tokio::test]
 async fn fallback_verbatim_hint_never_downgrades_an_observation() {
-    let provider = snapshot_provider(format!("{}://127.0.0.1:1", "http"));
+    let provider = snapshot_provider("http://127.0.0.1:1".to_string());
     let fleet = &provider.fleet;
     assert_eq!(
         fleet.fallback_verbatim_support(),

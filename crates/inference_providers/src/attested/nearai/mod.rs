@@ -710,8 +710,8 @@ impl Fleet {
                 let supported = response_supports_verbatim_request(&resp);
                 // `/v1/models` may be answered by a front proxy that never sets
                 // the header, so it is only a hint. Return the resulting
-                // observed state: a concurrent inference response that already
-                // observed `Supported` must not be contradicted by the probe.
+                // observed state: an inference response observed concurrently
+                // must not be contradicted by the probe.
                 let observed = match index {
                     Some(i) => {
                         self.observe_index_verbatim_hint(i, supported);
@@ -722,7 +722,7 @@ impl Fleet {
                         self.fallback_verbatim_support()
                     }
                 };
-                return supported || observed.is_supported();
+                return observed.is_supported();
             }
         }
         false
@@ -897,7 +897,8 @@ impl Fleet {
             {
                 Ok(verified) => {
                     if verified.verbatim_request != crate::VerbatimRequestSupport::Unknown {
-                        // The snapshot comes from a `/v1/models` probe: a hint.
+                        // The snapshot may come from a `/v1/models` probe (fast
+                        // path), so it is treated as a hint.
                         self.observe_index_verbatim_hint(
                             index,
                             verified.supports_verbatim_request(),

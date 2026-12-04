@@ -439,13 +439,16 @@ async fn persist_response_attestation(
     request_hash: String,
     response_hash: String,
 ) {
+    // No usage record carries this response's own id: the platform stores it.
     match tokio::time::timeout(
         RESPONSE_ATTESTATION_STORE_TIMEOUT,
-        attestation_service.store_response_signature(
-            owner,
-            response_id,
-            request_hash,
-            response_hash,
+        services::usage_sink::store_signatures_directly(
+            attestation_service.store_response_signature(
+                owner,
+                response_id,
+                request_hash,
+                response_hash,
+            ),
         ),
     )
     .await
@@ -574,6 +577,49 @@ impl UsageConfirmation {
             return Err("unreported_usage");
         };
         let deadline = tokio::time::Instant::now() + RESPONSE_USAGE_CONFIRM_TIMEOUT;
+        // Rounds published to the usage queue are confirmed by their in-process publish
+        // result. Only a process with no queue installed (tests) looks rounds up in the
+        // database.
+        let watches: Vec<_> = self
+            .billing
+            .watches()
+            .into_iter()
+            .filter(|watch| inference_ids.contains(&watch.id()))
+            .collect();
+        let published: Vec<Uuid> = watches.iter().map(|watch| watch.id()).collect();
+        for mut watch in watches {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let failure_kind = match watch.wait(remaining).await {
+                Ok(()) => continue,
+                Err(services::usage_sink::WatchError::Failed) => "publish_failed",
+                Err(services::usage_sink::WatchError::TimedOut) => "timeout",
+            };
+            tracing::error!(
+                %organization_id,
+                inference_id = %watch.id(),
+                failure_kind,
+                "Responses usage was not confirmed"
+            );
+            return Err(failure_kind);
+        }
+        let db_ids: Vec<Uuid> = inference_ids
+            .iter()
+            .filter(|id| !published.contains(id))
+            .copied()
+            .collect();
+        if db_ids.is_empty() {
+            return Ok(inference_ids);
+        }
+        if services::usage_sink::installed().is_some() {
+            // With the usage queue installed every round is minted and watched; a round
+            // without a publish result cannot be confirmed.
+            tracing::error!(
+                %organization_id,
+                failure_kind = "unwatched_round",
+                "Responses usage was not confirmed"
+            );
+            return Err("unwatched_round");
+        }
         let mut delay = RESPONSE_USAGE_CONFIRM_FIRST_DELAY;
         let mut found = 0usize;
         let failure_kind = loop {
@@ -581,16 +627,16 @@ impl UsageConfirmation {
             let failure_kind = match tokio::time::timeout(
                 remaining,
                 self.usage_service
-                    .get_costs_by_inference_ids(organization_id, inference_ids.clone()),
+                    .get_costs_by_inference_ids(organization_id, db_ids.clone()),
             )
             .await
             {
                 Ok(Ok(costs)) => {
-                    found = inference_ids
+                    found = db_ids
                         .iter()
                         .filter(|id| costs.iter().any(|cost| cost.inference_id == **id))
                         .count();
-                    if found == inference_ids.len() {
+                    if found == db_ids.len() {
                         return Ok(inference_ids);
                     }
                     "missing_rows"
@@ -606,7 +652,7 @@ impl UsageConfirmation {
         };
         tracing::error!(
             %organization_id,
-            expected = inference_ids.len(),
+            expected = db_ids.len(),
             found,
             failure_kind,
             "Responses usage was not confirmed"
@@ -885,9 +931,13 @@ fn signed_response_sse_stream(
         StreamingResponseAttestation::default(),
         false,
     );
+    // The body is polled outside the request's scope; the platform stores the response
+    // signature with the caller's key, so it is taken here.
+    let caller = services::caller_credential::current_caller_credential();
     Box::pin(futures::stream::unfold(
         state,
         move |(mut stream, mut adapter, mut signature_state, ended)| {
+            let caller = caller.clone();
             let attestation_service = attestation_service.clone();
             let request_hash = request_hash.clone();
             let usage = usage.clone();
@@ -937,14 +987,20 @@ fn signed_response_sse_stream(
                 let signature = signature_state.record_event(&event, sse_bytes.as_bytes());
 
                 if let Some((response_id, response_hash)) = signature {
-                    persist_response_attestation(
+                    let persist = persist_response_attestation(
                         attestation_service.as_ref(),
                         owner,
                         &response_id,
                         request_hash,
                         response_hash,
-                    )
-                    .await;
+                    );
+                    match caller {
+                        Some(token) => {
+                            services::caller_credential::with_caller_credential(token, persist)
+                                .await
+                        }
+                        None => persist.await,
+                    }
                 }
 
                 Some((

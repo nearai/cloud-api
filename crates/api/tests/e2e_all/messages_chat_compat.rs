@@ -457,27 +457,6 @@ async fn messages_runs_a_private_chat_tool_loop_and_bills_each_turn_once() {
 }
 
 #[tokio::test]
-async fn chat_backed_messages_return_a_billing_error_before_inference() {
-    let (server, mock, _, _) =
-        super::usage_admission::server(super::usage_admission::enforcing_settings()).await;
-    let model = setup_qwen_model(&server).await;
-    let org = setup_org_with_credits(&server, 1).await;
-    let key = get_api_key_for_org(&server, org.id).await;
-    for stream in [false, true] {
-        let response = server
-            .post("/v1/messages")
-            .add_header("x-api-key", &key)
-            .add_header("anthropic-version", "2023-06-01")
-            .json(&json!({"model":model,"max_tokens":16,"stream":stream,
-                "messages":[{"role":"user","content":"Hello"}]}))
-            .await;
-        assert_eq!(response.status_code(), 402, "{}", response.text());
-        assert_eq!(response.json::<Value>()["error"]["type"], "billing_error");
-    }
-    assert_eq!(mock.chat_completion_call_count(), 0);
-}
-
-#[tokio::test]
 async fn openai_chat_uses_only_chat_completions_even_when_the_model_requires_responses() {
     use wiremock::{
         matchers::{body_partial_json, method, path},

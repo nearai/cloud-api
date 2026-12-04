@@ -101,6 +101,8 @@ pub(crate) fn convert_chat_request_to_service(
         store: None,
         body_hash,
         response_id: None, // Direct chat completions API calls don't have a response_id
+        // Decided with the id: the queue sink for this record, or the database write.
+        inference_id: services::usage_sink::mint(),
         skip_provider_chat_signature: false,
         original_request,
         raw_body: None,
@@ -510,7 +512,7 @@ pub(super) async fn chat_completions_inner(
     if auto_redact_requested {
         let app_state = app_state.clone();
         let api_key = api_key.clone();
-        tokio::spawn(async move {
+        tokio::spawn(services::detached::track(async move {
             if tokio::time::timeout(
                 AUTO_REDACT_BILL_TIMEOUT,
                 bill_auto_redact_classify(&app_state, &api_key, auto_redact_classify_tokens),
@@ -520,7 +522,7 @@ pub(super) async fn chat_completions_inner(
             {
                 tracing::error!("auto_redact: classify billing timed out; usage not recorded");
             }
-        });
+        }));
     }
     // Treat auto-redact as effectively *enabled* only when the detector
     // actually minted placeholders. A request that opts in but contains no
@@ -583,6 +585,7 @@ pub(super) async fn chat_completions_inner(
     // Never publish a provider signature over bytes that this route rewrites.
     // The actual provider can additionally require Gateway signing once the
     // stream starts, even if no public bytes need rewriting.
+    let minted_inference_id = service_request.inference_id;
     service_request.skip_provider_chat_signature =
         gateway_signature_enabled || public_response_rewritten;
     // Defer an upstream terminator whenever this route would otherwise relay it
@@ -650,6 +653,10 @@ pub(super) async fn chat_completions_inner(
                         }
                     }
                 };
+
+                // A minted id is the header id, known before the first chunk.
+                let inference_id =
+                    services::usage_sink::exposed_id(minted_inference_id, inference_id);
 
                 // The model may have fallen back to Chutes, which attests its
                 // deployment but does not sign individual responses. Decide
@@ -740,6 +747,12 @@ pub(super) async fn chat_completions_inner(
                     Arc::new(tokio::sync::Mutex::new(stream_chat_id.clone()));
                 let public_signature_hasher_for_chain = public_signature_hasher.clone();
                 let public_signature_chat_id_for_chain = public_signature_chat_id.clone();
+                // Held while the tail may still sign; dropped with the stream if it never
+                // gets there, so the usage record never waits on a stream that is gone.
+                let signature_ticket: Arc<
+                    std::sync::Mutex<Option<services::usage_sink::SignatureTicket>>,
+                > = Arc::new(std::sync::Mutex::new(None));
+                let signature_ticket_for_chain = signature_ticket.clone();
                 let attestation_service_for_chain = app_state.attestation_service.clone();
                 let signature_owner = api_key.signature_owner();
 
@@ -767,6 +780,7 @@ pub(super) async fn chat_completions_inner(
                         let hash_client_visible_stream = hash_client_visible_stream;
                         let public_signature_hasher = public_signature_hasher.clone();
                         let public_signature_chat_id = public_signature_chat_id.clone();
+                        let signature_ticket = signature_ticket.clone();
                         let final_stream_usage = final_stream_usage.clone();
                         async move {
                             match result {
@@ -955,6 +969,21 @@ pub(super) async fn chat_completions_inner(
                                         };
                                         let mut chat_id = public_signature_chat_id.lock().await;
                                         if chat_id.is_none() && !candidate.is_empty() {
+                                            // The stream tail may sign the public bytes: the
+                                            // usage record of this chat waits for it.
+                                            if hash_client_visible_stream {
+                                                if let Some(ticket) =
+                                                    services::usage_sink::expect_signature(
+                                                        organization_id,
+                                                        &candidate,
+                                                    )
+                                                {
+                                                    *signature_ticket
+                                                        .lock()
+                                                        .unwrap_or_else(|p| p.into_inner()) =
+                                                        Some(ticket);
+                                                }
+                                            }
                                             *chat_id = Some(candidate);
                                         }
                                     }
@@ -1315,6 +1344,11 @@ pub(super) async fn chat_completions_inner(
                                         );
                                     }
                                 }
+                                // The tail is done with its signature, stored or not.
+                                signature_ticket_for_chain
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .take();
                                 if combined.is_empty() {
                                     // Avoid emitting an empty body frame.
                                     None
@@ -1392,16 +1426,21 @@ pub(super) async fn chat_completions_inner(
             Err(domain_error) => chat_completion_error_response(domain_error, &encryption_headers),
         }
     } else {
-        // Call the non-streaming completion service
-        match app_state
-            .completion_service
-            .create_chat_completion(service_request)
-            .await
-        {
+        // Call the non-streaming completion service. Its usage record is held until the
+        // signature of the final bytes exists, so both leave in one message.
+        let (completion, usage_deferral) = services::usage_sink::defer_usage(
+            app_state
+                .completion_service
+                .create_chat_completion(service_request),
+        )
+        .await;
+        match completion {
             Ok(mut response_with_bytes) => {
                 // Extract inference ID from response ID (reuse same hashing as usage tracking)
-                let inference_id =
-                    Some(hash_inference_id_to_uuid(&response_with_bytes.response.id));
+                let inference_id = services::usage_sink::exposed_id(
+                    minted_inference_id,
+                    Some(hash_inference_id_to_uuid(&response_with_bytes.response.id)),
+                );
 
                 // When auto-redact is enabled, we substitute placeholders back to
                 // originals and re-serialize. The provider's raw_bytes are over the
@@ -1506,6 +1545,17 @@ pub(super) async fn chat_completions_inner(
                         .attestation_service
                         .release_chat_signature_pin(&response_with_bytes.response.id)
                         .await;
+                }
+
+                if let Err(error) = usage_deferral.send_unless_signing().await {
+                    let domain_error = services::completions::ports::CompletionError::InternalError(
+                        format!("Failed to record usage: {error}"),
+                    );
+                    return (
+                        map_domain_error_to_status(&domain_error),
+                        ResponseJson::<ErrorResponse>(domain_error.into()),
+                    )
+                        .into_response();
                 }
 
                 let mut response_builder = Response::builder()

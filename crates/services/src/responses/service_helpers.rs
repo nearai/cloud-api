@@ -133,10 +133,16 @@ impl ResponseStreamContext {
     /// Start a new inference while retaining usage from earlier rounds. Usage
     /// chunks are cumulative within one provider stream, not across rounds.
     pub fn begin_completion(&mut self) {
+        self.begin_completion_minted(None);
+    }
+
+    /// [`Self::begin_completion`] for a round whose usage record was minted for the queue
+    /// sink under `minted`.
+    pub fn begin_completion_minted(&mut self, minted: Option<uuid::Uuid>) {
         self.completed_input_tokens = self.total_input_tokens;
         self.completed_output_tokens = self.total_output_tokens;
         self.completed_cached_tokens = self.total_cached_tokens;
-        self.billing.begin_round();
+        self.billing.begin_round_minted(minted);
     }
 
     /// Replace the current round's usage without counting repeated chunks twice.

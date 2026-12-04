@@ -2831,8 +2831,6 @@ mod tests {
             server: config::ServerConfig {
                 host: "127.0.0.1".to_string(),
                 port: 0, // Use port 0 for testing to get a random available port
-                pricing_change_apply_interval_secs: 0,
-                usage_hourly_interval_secs: 0,
                 ohttp_enabled: false,
             },
             inference_api_key: Some("test-key".to_string()),
@@ -2961,8 +2959,6 @@ mod tests {
             server: config::ServerConfig {
                 host: "127.0.0.1".to_string(),
                 port: 0,
-                pricing_change_apply_interval_secs: 0,
-                usage_hourly_interval_secs: 0,
                 ohttp_enabled: false,
             },
             inference_api_key: Some("test-key".to_string()),

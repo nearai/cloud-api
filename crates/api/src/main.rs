@@ -2,14 +2,12 @@ use api::{
     build_app_with_config, init_auth_services, init_database, init_domain_services, telemetry,
 };
 use config::{ApiConfig, LoggingConfig};
-use database::repositories::AdminCompositeRepository;
 use database::{Database, ShutdownCoordinator, ShutdownStage};
 use opentelemetry::global;
 use opentelemetry::trace::TracerProvider as _;
 use opentelemetry_otlp::{MetricExporter, WithExportConfig};
 use opentelemetry_sdk::metrics::SdkMeterProvider;
 use opentelemetry_sdk::trace::SdkTracerProvider;
-use services::admin::ModelPricingScheduler;
 use services::inference_provider_pool::InferenceProviderPool;
 use services::metrics::{MetricsServiceTrait, OtlpMetricsService};
 use std::sync::Arc;
@@ -110,80 +108,12 @@ async fn main() {
         config.clone(),
     );
 
-    // Start the scheduled-pricing-change apply task. Safe to run on every
-    // instance: due rows are claimed atomically (FOR UPDATE SKIP LOCKED).
-    let pricing_scheduler = Arc::new(ModelPricingScheduler::new(
-        Arc::new(AdminCompositeRepository::new(database.pool().clone())),
-        api::cloud_platform::invalidating_models_service(
-            domain_services.models_service.clone(),
-            domain_services.cloud_platform_catalog.clone(),
-        ),
-    ));
-    pricing_scheduler
-        .clone()
-        .start(config.server.pricing_change_apply_interval_secs)
-        .await;
-
-    // Maintain the usage_hourly aggregate. Safe on every instance: recompute takes a
-    // transaction-scoped try-lock, so one replica writes per tick.
-    let usage_hourly_scheduler = Arc::new(services::usage::UsageHourlyScheduler::new(
-        Arc::new(database::repositories::UsageHourlyRepositoryImpl::new(
-            database.pool().clone(),
-        )),
-        domain_services.metrics_service.clone(),
-    ));
-    usage_hourly_scheduler
-        .clone()
-        .start(config.server.usage_hourly_interval_secs)
-        .await;
-
-    // A durable per-org claim prevents replica duplication. Keep two jobs in
-    // flight so a slow final verification does not stall every other organization.
-    let discount_repository = database::repositories::organization_usage_discount::OrganizationUsageDiscountRepository::new(database.pool().clone());
-    let discount_worker = tokio::spawn(async move {
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut jobs = tokio::task::JoinSet::new();
-        loop {
-            tokio::select! {
-                _ = interval.tick() => {
-                    while jobs.len() < 2 {
-                        match discount_repository.claim_next().await {
-                            Ok(Some(claim)) => {
-                                let repository = discount_repository.clone();
-                                jobs.spawn(async move {
-                                    let organization_id = claim.organization_id;
-                                    if let Err(error) = repository.run_claimed(claim).await {
-                                        tracing::error!(%organization_id, %error, "Usage discount correction deferred for retry");
-                                    }
-                                });
-                            }
-                            Ok(None) => break,
-                            Err(error) => {
-                                tracing::error!(%error, "Failed to claim usage discount work");
-                                break;
-                            }
-                        }
-                    }
-                }
-                result = jobs.join_next(), if !jobs.is_empty() => {
-                    if let Some(Err(error)) = result {
-                        tracing::error!(%error, "Usage discount worker stopped; claim will expire");
-                    }
-                }
-            }
-        }
-    });
-
     // Start server with graceful shutdown handling
     start_server(
         app,
         config,
         database,
         domain_services.inference_provider_pool,
-        pricing_scheduler,
-        usage_hourly_scheduler,
-        discount_worker,
         tracer_provider,
     )
     .await;
@@ -201,15 +131,11 @@ fn load_configuration() -> ApiConfig {
 }
 
 /// Start the HTTP server with graceful shutdown on SIGTERM/SIGINT
-#[allow(clippy::too_many_arguments)]
 async fn start_server(
     app: axum::Router,
     config: Arc<ApiConfig>,
     database: Arc<Database>,
     inference_provider_pool: Arc<InferenceProviderPool>,
-    pricing_scheduler: Arc<ModelPricingScheduler>,
-    usage_hourly_scheduler: Arc<services::usage::UsageHourlyScheduler>,
-    discount_worker: tokio::task::JoinHandle<()>,
     tracer_provider: Option<SdkTracerProvider>,
 ) {
     let bind_address = format!("{}:{}", config.server.host, config.server.port);
@@ -235,29 +161,15 @@ async fn start_server(
     if services::usage_sink::installed().is_some() {
         services::detached::join().await;
     }
-    discount_worker.abort();
-    let _ = discount_worker.await;
     match result {
         Ok(_) => {
             tracing::info!("Server shutdown successfully, initiating coordinated cleanup");
-            perform_coordinated_shutdown(
-                database,
-                inference_provider_pool,
-                pricing_scheduler,
-                usage_hourly_scheduler,
-            )
-            .await;
+            perform_coordinated_shutdown(database, inference_provider_pool).await;
             shutdown_tracer_provider(tracer_provider).await;
         }
         Err(e) => {
             tracing::error!("Server error: {}", e);
-            perform_coordinated_shutdown(
-                database,
-                inference_provider_pool,
-                pricing_scheduler,
-                usage_hourly_scheduler,
-            )
-            .await;
+            perform_coordinated_shutdown(database, inference_provider_pool).await;
             shutdown_tracer_provider(tracer_provider).await;
             std::process::exit(1);
         }
@@ -281,8 +193,6 @@ async fn shutdown_tracer_provider(tracer_provider: Option<SdkTracerProvider>) {
 async fn perform_coordinated_shutdown(
     database: Arc<Database>,
     inference_provider_pool: Arc<InferenceProviderPool>,
-    pricing_scheduler: Arc<ModelPricingScheduler>,
-    usage_hourly_scheduler: Arc<services::usage::UsageHourlyScheduler>,
 ) {
     let mut coordinator = ShutdownCoordinator::new(Duration::from_secs(30));
     coordinator.start();
@@ -300,10 +210,6 @@ async fn perform_coordinated_shutdown(
             || async {
                 tracing::info!("Step 1.1: Cancelling model discovery refresh task");
                 inference_provider_pool.shutdown().await;
-                tracing::info!("Step 1.2: Cancelling pricing change scheduler task");
-                pricing_scheduler.shutdown().await;
-                tracing::info!("Step 1.3: Cancelling usage_hourly scheduler task");
-                usage_hourly_scheduler.shutdown().await;
                 tracing::debug!("All background tasks cancelled");
             },
         )

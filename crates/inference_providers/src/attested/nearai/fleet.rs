@@ -364,10 +364,12 @@ pub(super) struct Fleet {
 const VERBATIM_UNKNOWN: u8 = 0;
 const VERBATIM_LEGACY: u8 = 1;
 const VERBATIM_SUPPORTED: u8 = 2;
+/// `Legacy` known only from a hint; a later hint with the header may upgrade it.
+const VERBATIM_HINT_LEGACY: u8 = 3;
 
 fn decode_verbatim_support(raw: u8) -> crate::VerbatimRequestSupport {
     match raw {
-        VERBATIM_LEGACY => crate::VerbatimRequestSupport::Legacy,
+        VERBATIM_LEGACY | VERBATIM_HINT_LEGACY => crate::VerbatimRequestSupport::Legacy,
         VERBATIM_SUPPORTED => crate::VerbatimRequestSupport::Supported,
         _ => crate::VerbatimRequestSupport::Unknown,
     }
@@ -441,12 +443,17 @@ impl Fleet {
         if count == 0 {
             return crate::VerbatimRequestSupport::Unknown;
         }
-        let all_supported = (0..count).all(|i| {
-            self.index_clients.get(i).is_some_and(|slot| {
-                lock(slot)
-                    .as_ref()
-                    .is_some_and(crate::VerifiedBackendClient::supports_verbatim_request)
-            }) || self.index_verbatim(i).is_supported()
+        // Per index, the per-response observation wins; the verification
+        // snapshot is consulted only while nothing has been observed.
+        let all_supported = (0..count).all(|i| match self.index_verbatim(i) {
+            crate::VerbatimRequestSupport::Unknown => {
+                self.index_clients.get(i).is_some_and(|slot| {
+                    lock(slot)
+                        .as_ref()
+                        .is_some_and(crate::VerifiedBackendClient::supports_verbatim_request)
+                })
+            }
+            observed => observed.is_supported(),
         });
         if all_supported {
             crate::VerbatimRequestSupport::Supported
@@ -459,6 +466,42 @@ impl Fleet {
         if self.rotation_parts.is_none() {
             self.fallback_verbatim
                 .store(encode_verbatim_support(supported), Ordering::Release);
+        }
+    }
+
+    /// Hint from a response that may not come from the proxy that handles
+    /// inference (for example `GET /v1/models` served statically by a front
+    /// proxy). It changes only state no inference response has set: the header
+    /// present upgrades `Unknown` or a hint's `Legacy` to `Supported`; absent sets
+    /// `Unknown` to `Legacy`. Inference responses use `observe_*_verbatim`.
+    fn hint_slot(slot: &std::sync::atomic::AtomicU8, supported: bool) {
+        let (from, to): (&[u8], u8) = if supported {
+            (
+                &[VERBATIM_UNKNOWN, VERBATIM_HINT_LEGACY],
+                VERBATIM_SUPPORTED,
+            )
+        } else {
+            (&[VERBATIM_UNKNOWN], VERBATIM_HINT_LEGACY)
+        };
+        for &current in from {
+            if slot
+                .compare_exchange(current, to, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return;
+            }
+        }
+    }
+
+    pub(super) fn observe_fallback_verbatim_hint(&self, supported: bool) {
+        if self.rotation_parts.is_none() {
+            Self::hint_slot(&self.fallback_verbatim, supported);
+        }
+    }
+
+    pub(super) fn observe_index_verbatim_hint(&self, index: usize, supported: bool) {
+        if let Some(slot) = self.index_verbatim.get(index) {
+            Self::hint_slot(slot, supported);
         }
     }
 

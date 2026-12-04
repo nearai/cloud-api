@@ -304,7 +304,6 @@ Provider refresh runs every 300s by default
 | `POST /v1/chat/completions`                 | API key  | OpenAI-compatible. Add `"stream": true` for SSE             |
 | `POST /v1/responses`                        | API key  | Stateless `store: false` inference; client-managed function/custom tools and namespaces |
 | `GET /v1/files`, `GET /v1/files/{id}`, `GET /v1/files/{id}/content`, `DELETE /v1/files/{id}` | API key | Temporary workspace-scoped migration routes; only per-file deletion remains enabled |
-| `POST /mcp`                                 | API key  | Independent MCP server exposing the `web_search` tool       |
 | `GET  /v1/attestation/report`               | API key  | TEE attestation (503 outside a CVM unless `DEV=true` in debug builds) |
 | `GET  /v1/attestation/ita-token`            | public   | Intel Trust Authority JWT wrapper (requires ITA env vars)   |
 | `GET  /v1/signature/{chat_id}`              | API key  | Per-completion and `resp_*` signature lookup                |
@@ -325,10 +324,9 @@ The `openai_compatible` backend sends `/responses` to its configured base URL,
 including compatible gateways such as OpenRouter. The upstream validates endpoint
 and feature support; its errors are returned without falling back to Chat
 Completions. Cloud does not run a tool loop for that transport. Other models use
-the typed adapter, which executes `web_search` and `web_context_search` in a
-bounded, request-scoped loop.
-Search results are passed back to the model within the same request; messages,
-results, and source citations remain in memory until that request ends.
+the typed adapter, which does not execute search: a request that declares
+`web_search` or `web_context_search` returns 400 (`invalid_request_error`,
+`param: "tools"`).
 
 Custom tools are executed by the client. Both paths accept `function` and `custom`
 tools, either at the top level or inside a `namespace` containing those tool
@@ -379,9 +377,7 @@ adapter combines the leading instruction messages in order, including the
 organization policy and request `instructions`, for models requiring one
 initial system message. User, assistant, and tool history retains its order.
 The organization policy and request `instructions` are forwarded unchanged. The adapter appends one short sentence asking the
-model to reply in the user's language unless instructed otherwise, and adds the
-current UTC date only when the request declares hosted `web_search` or
-`web_context_search`. Server-added instructions, tool definitions, and the
+model to reply in the user's language unless instructed otherwise. Server-added instructions, tool definitions, and the
 provider's chat formatting all count toward provider input usage, so a
 Responses request can report more input tokens than its visible text.
 
@@ -392,14 +388,6 @@ the signature material contains no raw request or response content. A stream
 that disconnects before completion creates no `resp_*` attestation record or
 legacy disconnect fallback.
 
-Hosted search on the typed adapter emits `web_search_call` items, search
-lifecycle events, and URL citations. Optional `web_search.count` accepts 0–20
-and overrides the count selected by the model. A count of zero returns empty
-search results without calling the search provider. Streaming and non-streaming
-responses use the same search execution and cumulative inference usage.
-If a model emits hosted search and client tool calls in the same round, the
-response returns the client tool calls without executing that round's searches.
-After the client supplies its tool results, the model can request search again.
 Completed `web_search_call` output markers may accompany replayed assistant
 messages; the typed adapter ignores those markers and uses the supplied text
 as context instead of repeating the historical search.
@@ -413,12 +401,12 @@ also forwarded unchanged. Supported include values and returned fields depend
 on the upstream provider; Cloud preserves source/citation fields rather than
 stripping them to make different providers return the same shape.
 
-Native hosted tools are limited to `web_search`; `web_context_search` uses the
-typed adapter. File search, code interpreter, computer use, and
+Native hosted tools are limited to `web_search`; `web_context_search` is not
+supported. File search, code interpreter, computer use, and
 image-generation/editing models remain unsupported by Responses. MCP tools are
 no longer supported: a request that declares an `mcp` tool returns 400
-(`invalid_request_error`, `param: "tools"`). The separate `POST /mcp` search
-tool and `/v1/images/*` endpoints remain available.
+(`invalid_request_error`, `param: "tools"`). The `/v1/images/*` endpoints
+remain available.
 
 Responses itself rejects conversation linkage, response history, and file
 input. During the temporary migration/export window, the authenticated,

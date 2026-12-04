@@ -13,7 +13,6 @@ static DEV_ENV: OnceLock<()> = OnceLock::new();
 fn ensure_usage_chat_completions_env() {
     DEV_ENV.get_or_init(|| {
         std::env::set_var("DEV", "1");
-        std::env::set_var("BRAVE_SEARCH_PRO_API_KEY", "request-id-contract-test");
     });
 }
 

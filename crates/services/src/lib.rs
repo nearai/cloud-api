@@ -30,7 +30,6 @@ pub mod timestamps;
 pub mod usage;
 pub mod usage_holds_off;
 pub mod usage_sink;
-pub mod web_search;
 pub mod workspace;
 
 pub use auth::UserId;

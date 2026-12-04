@@ -832,8 +832,6 @@ fn every_registered_route_has_a_model_access_decision() {
         ("ANY", "/responses/{response_id}"),
         ("ANY", "/responses/{response_id}/cancel"),
         ("ANY", "/responses/{response_id}/input_items"),
-        // The MCP endpoint serves web search only.
-        ("POST", "/mcp"),
         // Stage I migration surfaces take no model name on any method.
         // Looked up by chat id. The `model` query parameter is not read.
         ("GET", "/signature/{chat_id}"),

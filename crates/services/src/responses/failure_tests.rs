@@ -100,7 +100,6 @@ async fn interrupted_reasoning_and_custom_arguments_keep_the_original_failure() 
         &items,
         &request,
         Uuid::new_v4(),
-        None,
     )
     .await
     .expect("partial custom arguments must not replace the provider failure");
@@ -230,7 +229,6 @@ async fn completion_rounds_record_billing_identity_and_detect_missing_usage() {
             items,
             request,
             Uuid::new_v4(),
-            None,
         )
         .await
         .unwrap()

@@ -1073,11 +1073,11 @@ pub async fn seed_web_search_service() -> ServiceResponse {
         .get()
         .await
         .expect("Failed to get database connection");
-    let service_name = services::service_usage::ports::SERVICE_NAME_WEB_SEARCH;
+    let service_name = "web_search";
     client
         .execute(
             "INSERT INTO services (service_name, display_name, description, unit, cost_per_unit)
-             VALUES ($1, 'Web Search', 'Brave web search API', 'request', 1000000)
+             VALUES ($1, 'Web Search', 'Web search', 'request', 1000000)
              ON CONFLICT (service_name) DO NOTHING",
             &[&service_name],
         )

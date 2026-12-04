@@ -192,10 +192,6 @@ impl MetricsServiceTrait for OtlpMetricsService {
                     "percent",
                 ),
                 crate::usage::budget::metrics::DURATION => ("Admission stage duration", "s"),
-                consts::METRIC_USAGE_HOURLY_LAG_SECONDS => (
-                    "Seconds from the oldest raw hour not yet in usage_hourly to the scheduler tick",
-                    "s",
-                ),
                 _ => ("Value distribution", ""),
             };
 
@@ -212,7 +208,9 @@ impl MetricsServiceTrait for OtlpMetricsService {
 
             if name == crate::usage::budget::metrics::DURATION {
                 builder
-                    .with_boundaries(vec![0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0])
+                    .with_boundaries(vec![
+                        0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0,
+                    ])
                     .build()
             } else {
                 builder.build()

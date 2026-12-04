@@ -123,9 +123,6 @@ pub struct DomainServices {
     pub cloud_platform_check_api_key: Option<Arc<database::cp_client::ApiKeyVerdicts>>,
     /// The platform key and credit decision, present when cloud-platform is configured.
     pub admission: Option<Arc<middleware::authorize::Admission>>,
-    /// The catalog adapter behind `models_service`, present when cloud-platform
-    /// is configured. Invalidated with the models cache.
-    pub cloud_platform_catalog: Option<Arc<database::cp_client::CatalogModels>>,
     /// The usage repository behind the local spend-limit check.
     pub usage_repository: Arc<dyn services::usage::UsageRepository>,
 }
@@ -687,7 +684,6 @@ pub async fn init_domain_services_with_pool(
     DomainServices {
         cloud_platform_check_api_key,
         admission,
-        cloud_platform_catalog,
         response_service,
         completion_service,
         models_service,
@@ -2705,8 +2701,6 @@ mod tests {
             server: config::ServerConfig {
                 host: "127.0.0.1".to_string(),
                 port: 0, // Use port 0 for testing to get a random available port
-                pricing_change_apply_interval_secs: 0,
-                usage_hourly_interval_secs: 0,
                 ohttp_enabled: false,
             },
             inference_api_key: Some("test-key".to_string()),
@@ -2835,8 +2829,6 @@ mod tests {
             server: config::ServerConfig {
                 host: "127.0.0.1".to_string(),
                 port: 0,
-                pricing_change_apply_interval_secs: 0,
-                usage_hourly_interval_secs: 0,
                 ohttp_enabled: false,
             },
             inference_api_key: Some("test-key".to_string()),

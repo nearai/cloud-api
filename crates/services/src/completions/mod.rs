@@ -2863,11 +2863,11 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
         })?;
 
         tracing::debug!(
-            "Recorded usage for org {}: {} input, {} output tokens (api_key: {})",
-            organization_id,
+            %organization_id,
+            %api_key_id,
             input_tokens,
             output_tokens,
-            api_key_id
+            "Usage published"
         );
 
         outcome.disarm();

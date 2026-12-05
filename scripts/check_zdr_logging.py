@@ -1,20 +1,40 @@
 #!/usr/bin/env python3
 """Static zero-retention guard for logging, run in CI (lint job) and locally.
 
-Flags production code (outside `tests/`, `*_tests.rs`, `#[cfg(test)]` modules) that could
-write customer content to a log:
+This is a tripwire, not a proof. It matches names textually, so it misses a value reached
+through an alias (`let r = &request; info!("{r:?}")`), a macro imported under another name
+(`use tracing::info as log`), a helper that logs on the caller's behalf, and any name it does
+not know. The real guard is the canary test in `crates/api/tests/mock_cp/zdr_canary.rs`, which
+observes what is actually logged and sent. Treat a green run here as "no obvious dump", never
+as "nothing leaks".
 
-  1. a logging macro (`tracing::<level>!`, `debug!`, ... ) that formats a request, body,
-     message, prompt, params, payload or response-like value with Debug (`?name`,
-     `{:?}`, `{name:?}`) or Display (`%name`, `{name}`): a whole-object dump;
-  2. `#[instrument]` / `#[tracing::instrument]` without `skip_all`, which records every
-     argument.
+Flags production code (outside `tests/` directories, `*_tests.rs` files and `#[cfg(test)]`
+modules) that could write customer content to a log:
+
+  1. a logging, printing or span macro (`tracing::<level>!`, `<level>_span!`, `println!`,
+     `eprintln!`, ...) that formats a request, body, message, prompt, params, payload or
+     response-like value with Debug (`?name`, `{:?}`, `{name:?}`) or Display (`%name`,
+     `{name}`), or wraps one in `tracing::field::debug` / `field::display`: a whole-object
+     dump. `dbg!` is always flagged;
+  2. `#[instrument]` / `#[tracing::instrument]` (also inside `cfg_attr`) without `skip_all`,
+     which records every argument (`skip(...)` is not enough: it must skip them all), with
+     `ret` (logs the return value), or with a `fields(...)` entry that records a request,
+     body or content value (`fields(x = ?request)`, `fields(m = %request.messages)`);
+  3. in the handler and provider paths (`ERROR_PATHS`), a raw error value in a log
+     (`?e`, `%err`, `{e}`, `{error:?}`): upstream provider errors can echo the prompt, so log
+     the status code and an error kind instead.
+
+The scan fails closed: a macro or attribute whose brackets do not balance, or a file that
+cannot be read, is a finding (exit 1), never a pass. It covers every Rust source tree in the
+repository (crates, vendored code, build scripts) except `target/`, `tests/` directories and
+`*_tests.rs` files.
 
 Log an id, a count or a length instead. A line that is reviewed and safe goes in
 `scripts/zdr_logging_allowlist.txt` as `path:<trimmed macro text>`; the allowlist should
 only shrink. Usage: `python3 scripts/check_zdr_logging.py [--root DIR]`.
 """
 import argparse
+import bisect
 import pathlib
 import re
 import sys
@@ -32,9 +52,29 @@ FIELDS = (
 NAME = rf"(?:self\.)?(?:(?:{OBJECTS})(?![\w.])|(?:[a-z_]+\.(?:{FIELDS})(?![\w]|\.(?:len|is_empty)\b)))"
 
 LOG_START = re.compile(
-    r"\b(?:tracing::)?(?:trace|debug|info|warn|error|event)!\s*\(", re.MULTILINE
+    r"\b(?:tracing::)?(?:trace|debug|info|warn|error|event|println|eprintln|print|eprint|"
+    r"(?:trace|debug|info|warn|error)_span|span)!\s*[(\[{]",
+    re.MULTILINE,
 )
-INSTRUMENT = re.compile(r"#\[(?:tracing::)?instrument(?:\((?P<args>[^\]]*)\))?\]")
+DBG = re.compile(r"\b(?:std::)?dbg!\s*[(\[{]")
+# `tracing::field::debug(&request)` / `field::display(body)` wrap a value in a span or event field.
+FIELD_WRAP = re.compile(rf"\bfield::(?:debug|display)\(\s*&?{NAME}\b")
+
+# Paths where the repository rule bans upstream error text in logs: handlers and the
+# inference provider code, where an error can echo the request.
+ERROR_PATHS = re.compile(
+    r"^crates/(?:"
+    r"api/src/routes/(?:completions|responses|anthropic)(?:/|\.rs$)|"
+    r"api/src/routes/responses_native\.rs$|"
+    r"inference_providers/src/"
+    r")"
+)
+ERR = r"(?:e|err|error|upstream_error|provider_error)"
+ERR_SIGIL = re.compile(rf"(?<![\w&])[?%]\s*&?{ERR}(?:\.to_string\(\))?(?![\w.(])")
+ERR_INLINE = re.compile(rf"\{{{ERR}(?::[?#]*)?\}}")
+ERR_ARG = re.compile(rf"(?:^|,)\s*&?{ERR}(?:\.to_string\(\))?\s*(?:,|$)")
+INSTRUMENT = re.compile(r"#\[\s*(?:cfg_attr\s*\((?:[^\]]*?,\s*))?(?:tracing::)?instrument\b")
+STRING = re.compile(r'"(?:[^"\\]|\\.)*"')
 # `?name` / `%name` shorthand and `field = ?name` / `field = %name`.
 SIGIL = re.compile(rf"(?<![\w&])[?%]\s*&?{NAME}\b(?!\s*\()")
 # `{:?}` / `{name:?}` / `{name}` inside the format string, with the name in the args.
@@ -42,42 +82,102 @@ INLINE = re.compile(rf"\{{(?P<name>{NAME})(?::[?#]*)?\}}")
 POSITIONAL_DEBUG = re.compile(r"\{:#?\?\}")
 
 
-def strip_comments(text: str) -> str:
-    return re.sub(r"//[^\n]*", lambda m: " " * len(m.group(0)), text)
+UNBALANCED = "brackets do not balance (cannot be parsed); fix the source or review by hand"
+
+
+def skip_literal(text: str, i: int):
+    """The index after the string, raw string or char literal starting at `i`, else `None`.
+
+    An unterminated literal returns `len(text)` so the caller sees an unbalanced body.
+    """
+    ch = text[i]
+    raw = re.compile(r'b?r(#*)"').match(text, i) if ch in "rb" else None
+    if raw:
+        end = text.find('"' + raw.group(1), raw.end())
+        return len(text) if end < 0 else end + 1 + len(raw.group(1))
+    if ch == "b" and text.startswith('b"', i):
+        i += 1
+        ch = '"'
+    if ch == '"':
+        j = i + 1
+        while j < len(text):
+            if text[j] == "\\":
+                j += 2
+                continue
+            if text[j] == '"':
+                return j + 1
+            j += 1
+        return len(text)
+    char = re.compile(r"'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|.)|[^\\'])'").match(text, i) if ch == "'" else None
+    return char.end() if char else None
 
 
 def macro_body(text: str, open_paren: int):
-    depth, in_str, esc = 1, False, False
-    for i in range(open_paren, len(text)):
-        ch = text[i]
-        if in_str:
-            if esc:
-                esc = False
-            elif ch == "\\":
-                esc = True
-            elif ch == '"':
-                in_str = False
+    """The text inside the bracket opened at `open_paren`, or `None` when it never closes."""
+    pairs = {"(": ")", "[": "]", "{": "}"}
+    stack = [pairs[text[open_paren]]]
+    i = open_paren + 1
+    while i < len(text):
+        skipped = skip_literal(text, i)
+        if skipped is not None and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
+            i = skipped
             continue
-        if ch == '"':
-            in_str = True
-        elif ch == "(":
-            depth += 1
-        elif ch == ")":
-            depth -= 1
-            if depth == 0:
-                return text[open_paren:i]
+        ch = text[i]
+        if ch in pairs:
+            stack.append(pairs[ch])
+        elif ch in ")]}":
+            if ch != stack[-1]:
+                return None
+            stack.pop()
+            if not stack:
+                return text[open_paren + 1 : i]
+        i += 1
     return None
 
 
+def lex(text: str):
+    """`text` with comments blanked, and the (start, end) ranges of its literals.
+
+    A macro name inside a string literal (a scanner's own fixtures, a message) is not a call.
+    """
+    out, literals, i = [], [], 0
+    while i < len(text):
+        if text.startswith("//", i):
+            j = text.find("\n", i)
+            j = len(text) if j < 0 else j
+            out.append(" " * (j - i))
+            i = j
+        elif text.startswith("/*", i):
+            depth, j = 1, i + 2
+            while j < len(text) and depth:
+                if text.startswith("/*", j):
+                    depth, j = depth + 1, j + 2
+                elif text.startswith("*/", j):
+                    depth, j = depth - 1, j + 2
+                else:
+                    j += 1
+            out.append(re.sub(r"[^\n]", " ", text[i:j]))
+            i = j
+        else:
+            ident_before = i > 0 and (text[i - 1].isalnum() or text[i - 1] == "_")
+            j = None if ident_before else skip_literal(text, i)
+            if j is None:
+                out.append(text[i])
+                i += 1
+            else:
+                literals.append((i, j))
+                out.append(text[i:j])
+                i = j
+    return "".join(out), literals
+
+
 def is_test_path(path: pathlib.Path) -> bool:
-    parts = path.parts
-    name = path.name
-    return (
-        "tests" in parts
-        or name.endswith("_tests.rs")
-        or name in ("tests.rs", "test_support.rs", "mock.rs")
-        or "/test" in str(path)
-    )
+    """Only `tests/` directories and `*_tests.rs` files are test code.
+
+    Names like `mock.rs`, `test_support.rs` or `test_utils.rs` can be compiled into the
+    production binary, so they are scanned.
+    """
+    return "tests" in path.parts[:-1] or path.name.endswith("_tests.rs")
 
 
 def drop_cfg_test_modules(text: str) -> str:
@@ -95,15 +195,30 @@ def drop_cfg_test_modules(text: str) -> str:
 
 def scan_text(path: str, text: str):
     findings = []
-    text = strip_comments(drop_cfg_test_modules(text))
-    for m in LOG_START.finditer(text):
-        body = macro_body(text, m.end())
-        if body is None:
+    text, literals = lex(drop_cfg_test_modules(text))
+    starts = [a for a, _ in literals]
+
+    def in_literal(pos: int) -> bool:
+        k = bisect.bisect_right(starts, pos) - 1
+        return k >= 0 and literals[k][0] <= pos < literals[k][1]
+
+    check_errors = bool(ERROR_PATHS.match(path))
+    for m in DBG.finditer(text):
+        if in_literal(m.start()):
             continue
         line = text[: m.start()].count("\n") + 1
+        findings.append((path, line, "dbg! prints its argument", m.group(0)))
+    for m in LOG_START.finditer(text):
+        if in_literal(m.start()):
+            continue
+        line = text[: m.start()].count("\n") + 1
+        body = macro_body(text, m.end() - 1)
+        if body is None:
+            findings.append((path, line, UNBALANCED, m.group(0)))
+            continue
         # The format string is the first literal; the rest are arguments.
-        literals = re.findall(r'"(?:[^"\\]|\\.)*"', body)
-        fmt = literals[0] if literals else ""
+        strings = re.findall(r'"(?:[^"\\]|\\.)*"', body)
+        fmt = strings[0] if strings else ""
         args = body.replace(fmt, "", 1) if fmt else body
         args_no_literals = re.sub(r'"(?:[^"\\]|\\.)*"', '""', args)
         reasons = []
@@ -115,12 +230,38 @@ def scan_text(path: str, text: str):
             reasons.append("Debug-prints a request/body/content value")
         if re.search(rf"(?:^|,)\s*&?{NAME}\s*(?:,|$)", args_no_literals.strip()):
             reasons.append("passes a request/body/content value as a format argument")
+        if FIELD_WRAP.search(args_no_literals):
+            reasons.append("wraps a request/body/content value in field::debug or field::display")
+        if check_errors and not m.group(0).rstrip("(").rstrip().endswith("span!"):
+            if (
+                ERR_SIGIL.search(args_no_literals)
+                or ERR_INLINE.search(fmt)
+                or ERR_ARG.search(args_no_literals.strip())
+            ):
+                reasons.append("logs a raw error value; log the status code or an error kind")
         for reason in reasons:
             findings.append((path, line, reason, " ".join(f"{m.group(0)}{body})".split())))
     for m in INSTRUMENT.finditer(text):
-        if "skip_all" not in (m.group("args") or ""):
-            line = text[: m.start()].count("\n") + 1
-            findings.append((path, line, "instrument without skip_all records every argument", m.group(0)))
+        if in_literal(m.start()):
+            continue
+        line = text[: m.start()].count("\n") + 1
+        close = macro_body(text, m.start() + 1)
+        if close is None:
+            findings.append((path, line, UNBALANCED, m.group(0)))
+            continue
+        attr = STRING.sub('""', close)
+        shown = " ".join(f"#[{close}]".split())
+        reasons = []
+        if not re.search(r"\bskip_all\b", attr):
+            reasons.append("instrument without skip_all records every argument")
+        if re.search(r"\bret\b", attr):
+            reasons.append("instrument with ret logs the return value")
+        if check_errors and re.search(r"\berr\b", attr):
+            reasons.append("instrument with err logs the raw error; log the status code or an error kind")
+        if SIGIL.search(attr) or re.search(rf"=\s*&?{NAME}\b(?!\s*\()", attr):
+            reasons.append("instrument fields record a request/body/content value")
+        for reason in reasons:
+            findings.append((path, line, reason, shown))
     return findings
 
 
@@ -135,13 +276,33 @@ def load_allowlist(root: pathlib.Path):
     }
 
 
+SKIP_DIRS = {"target", ".git", "node_modules"}
+
+
+def rust_sources(root: pathlib.Path):
+    """Every Rust file that can ship, anywhere in the repository (crates, vendored code,
+    build scripts), minus build output and test code."""
+    stack = [root]
+    while stack:
+        for entry in sorted(stack.pop().iterdir()):
+            if entry.is_dir():
+                if entry.name not in SKIP_DIRS and not entry.is_symlink():
+                    stack.append(entry)
+            elif entry.suffix == ".rs":
+                if not is_test_path(entry.relative_to(root)):
+                    yield entry
+
+
 def scan_repo(root: pathlib.Path):
     findings = []
-    for path in sorted((root / "crates").glob("*/src/**/*.rs")):
+    for path in sorted(rust_sources(root)):
         rel = path.relative_to(root)
-        if is_test_path(rel):
+        try:
+            text = path.read_text()
+        except (OSError, UnicodeDecodeError):
+            findings.append((str(rel), 1, "file cannot be read; review by hand", "<unreadable>"))
             continue
-        findings += scan_text(str(rel), path.read_text())
+        findings += scan_text(str(rel), text)
     return findings
 
 

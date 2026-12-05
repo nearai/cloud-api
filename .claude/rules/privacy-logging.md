@@ -44,10 +44,16 @@ Allowed on those channels: ids, counts, lengths, model name, status codes, error
 
 Enforced by two checks, so a new field or log line cannot slip through review:
 
-- `scripts/check_zdr_logging.py` (lint job) rejects logging macros that format a request, body, messages, prompt, params, payload or response value, and `#[instrument]` without `skip_all`. Log an id, a count or a length instead.
-- `crates/api/tests/mock_cp/zdr_canary.rs` puts a unique marker in every content field and in the provider's answer, then searches all tracing output and everything the mock cloud-platform and usage queue received. A new outbound call carrying request content fails it; a new outbound call at all fails the per-request allow-list (`TODAY_PER_REQUEST_CALLS` in `tests/mock_cp/cp.rs`), which only shrinks.
+- `scripts/check_zdr_logging.py` (lint job) is a tripwire: it rejects logging, printing and span macros that format a request, body, messages, prompt, params, payload or response value, `dbg!`, `field::debug`/`field::display` on such a value, `#[instrument]` without `skip_all`, with `ret`, or with a `fields(...)` entry that records a request or content value, and a raw error value (`?e`, `%err`, `{e}`) in handler and provider code. It matches names, so an alias or a renamed macro gets past it. A green run does not prove nothing leaks; the canary below is the guard. The check fails closed: a macro or attribute it cannot parse is a finding, and it covers every Rust source tree in the repository. Log an id, a count, a length or an error kind instead.
+- `crates/api/tests/mock_cp/zdr_canary.rs` puts a unique token in every content field, in the provider's answer and error text, in the API key, in user-supplied headers and in the URL query, then searches all tracing output (and `log` records), captured metric names and labels, the usage queue messages and everything the mock cloud-platform received. Every search is case-insensitive and also looks for the constant token prefix, so a truncated copy is caught; a hashed or re-encoded copy is not. The cloud-platform calls of each request are pinned as an exact multiset (a new call, a repeated call or a missing call fails it), so a change to those calls edits the test in the same PR. Standard output and error are not captured (the static check covers `println!`/`eprintln!`).
 
 When a new request field is added, add it to the canary's request body in the same PR.
+
+Routes the canary does not cover yet (a new route that carries request content needs a case in the canary first):
+
+- `/v1/responses` and the other routes that read or write conversations (they need the database and stay in the database tier);
+- embeddings, images, audio, rerank and score;
+- model listing and the chat-signature reads.
 
 ## Hidden leaks to check
 

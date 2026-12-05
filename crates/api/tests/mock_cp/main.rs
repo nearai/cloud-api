@@ -6,8 +6,14 @@
 //! fails the test. Run with `cargo nextest run --test e2e_mock_cp` (one process per test:
 //! the usage queue and the cloud-platform "configured" flag are process-wide).
 
+mod admission;
+// The shared helpers carry re-exports this tier does not use.
+#[allow(unused_imports)]
 #[path = "../common/mod.rs"]
 mod common;
+mod completions;
 mod cp;
+mod signatures;
 mod stack;
+mod usage_events;
 mod zdr_canary;

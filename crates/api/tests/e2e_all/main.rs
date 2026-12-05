@@ -78,6 +78,7 @@ mod responses_stateless;
 mod score;
 mod serving_provider;
 mod signature_verification;
+mod stable_offset_pagination;
 mod systemone;
 mod tinfoil_provider;
 mod unlisted_models;

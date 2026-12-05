@@ -10,7 +10,7 @@ use services::responses::models::ResponseId;
 use std::collections::HashMap;
 use std::time::Duration;
 use tokio_postgres::types::Type;
-use tokio_postgres::{IsolationLevel, Row};
+use tokio_postgres::Row;
 use uuid::Uuid;
 
 #[derive(Debug, Clone)]
@@ -206,102 +206,6 @@ impl OrganizationUsageRepository {
         Ok(row_opt.map(|row| self.row_to_balance(&row)))
     }
 
-    /// Get one page of an organization's usage history, newest first, with the
-    /// organization's total record count.
-    ///
-    /// The total is `organization_balance.total_requests`, which every inference
-    /// usage insert increments in the same transaction, rather than a `COUNT(*)`
-    /// over the organization's rows: that scan grows with the organization's whole
-    /// history and outlasts client timeouts for large organizations. The counter
-    /// can only over-count: the V0045 duplicate cleanup deleted rows without
-    /// decrementing it. The page query runs under the reporting statement timeout,
-    /// so a deep offset cannot keep scanning after the client has given up.
-    pub async fn get_usage_history(
-        &self,
-        organization_id: Uuid,
-        limit: Option<i64>,
-        offset: Option<i64>,
-    ) -> Result<(Vec<OrganizationUsageLog>, i64)> {
-        let limit = limit.unwrap_or(100);
-        let offset = offset.unwrap_or(0);
-        let deadline = crate::repositories::reporting_query::reporting_deadline(
-            self.reporting_statement_timeout,
-            None,
-        )?;
-
-        let (rows, total) = retry_db!("get_organization_usage_history", {
-            let mut client = self
-                .pool
-                .get()
-                .await
-                .context("Failed to get database connection")
-                .map_err(RepositoryError::PoolError)?;
-
-            // One snapshot for the page and the total.
-            let transaction = client
-                .build_transaction()
-                .read_only(true)
-                .isolation_level(IsolationLevel::RepeatableRead)
-                .start()
-                .await
-                .map_err(map_db_error)?;
-            crate::repositories::reporting_query::configure_reporting_transaction(
-                &transaction,
-                crate::repositories::reporting_query::remaining_statement_timeout(deadline)?,
-            )
-            .await?;
-            let rows = transaction
-                .query(
-                    r#"
-                    SELECT ul.*,
-                        CASE WHEN ul.funded_amount IS NULL THEN NULL ELSE
-                            COALESCE((SELECT jsonb_agg(jsonb_build_object(
-                                'type', a.credit_type, 'amount', a.amount, 'source', a.source,
-                                'organization_limit_id', a.organization_limit_id,
-                                'policy_version', a.policy_version
-                            ) ORDER BY a.created_at, a.priority_position, a.id)
-                            FROM effective_usage_credit_allocations a
-                            WHERE a.inference_usage_id = ul.id), '[]'::jsonb)
-                        END AS credit_allocations
-                    FROM organization_usage_log ul
-                    WHERE ul.organization_id = $1
-                    ORDER BY ul.created_at DESC
-                    LIMIT $2 OFFSET $3
-                    "#,
-                    &[&organization_id, &limit, &offset],
-                )
-                .await
-                .map_err(map_db_error)?;
-            // The counter lookup shares the page query's remaining budget.
-            crate::repositories::reporting_query::configure_reporting_transaction(
-                &transaction,
-                crate::repositories::reporting_query::remaining_statement_timeout(deadline)?,
-            )
-            .await?;
-            let total: i64 = transaction
-                .query_one(
-                    r#"
-                    SELECT COALESCE(
-                        (SELECT total_requests FROM organization_balance WHERE organization_id = $1),
-                        0
-                    )::BIGINT
-                    "#,
-                    &[&organization_id],
-                )
-                .await
-                .map_err(map_db_error)?
-                .get(0);
-            transaction.commit().await.map_err(map_db_error)?;
-            Ok::<_, RepositoryError>((rows, total))
-        })?;
-
-        let logs = rows
-            .iter()
-            .map(|row| self.row_to_usage_log(row, true, None))
-            .collect::<Result<Vec<_>>>()?;
-        Ok((logs, total))
-    }
-
     /// Count total usage history records for an API key
     pub async fn count_usage_history_by_api_key(
         &self,
@@ -334,64 +238,6 @@ impl OrganizationUsageRepository {
         })?;
 
         Ok(row.get::<_, i64>("count"))
-    }
-
-    /// Get usage history for a specific API key
-    pub async fn get_usage_history_by_api_key(
-        &self,
-        api_key_id: Uuid,
-        credit_type: Option<&str>,
-        limit: Option<i64>,
-        offset: Option<i64>,
-    ) -> Result<Vec<OrganizationUsageLog>> {
-        let limit = limit.unwrap_or(100);
-        let offset = offset.unwrap_or(0);
-
-        let rows = retry_db!("get_usage_history_by_api_key", {
-            let client = self
-                .pool
-                .get()
-                .await
-                .context("Failed to get database connection")
-                .map_err(RepositoryError::PoolError)?;
-
-            client
-                .query(
-                    r#"
-                    SELECT ul.*,
-                        CASE WHEN $2::TEXT IS NULL THEN ul.total_cost ELSE
-                            (SELECT COALESCE(SUM(a.amount), 0)::BIGINT
-                             FROM effective_usage_credit_allocations a
-                             WHERE a.inference_usage_id = ul.id AND a.credit_type = $2)
-                        END AS filtered_total_cost,
-                        CASE WHEN ul.funded_amount IS NULL THEN NULL ELSE
-                            COALESCE((SELECT jsonb_agg(jsonb_build_object(
-                                'type', a.credit_type, 'amount', a.amount, 'source', a.source,
-                                'organization_limit_id', a.organization_limit_id,
-                                'policy_version', a.policy_version
-                            ) ORDER BY a.created_at, a.priority_position, a.id)
-                            FROM effective_usage_credit_allocations a
-                            WHERE a.inference_usage_id = ul.id
-                              AND ($2::TEXT IS NULL OR a.credit_type = $2)), '[]'::jsonb)
-                        END AS credit_allocations
-                    FROM organization_usage_log ul
-                    WHERE ul.api_key_id = $1
-                      AND ($2::TEXT IS NULL OR EXISTS (
-                          SELECT 1 FROM effective_usage_credit_allocations filter_allocation
-                          WHERE filter_allocation.inference_usage_id = ul.id
-                            AND filter_allocation.credit_type = $2))
-                    ORDER BY ul.created_at DESC
-                    LIMIT $3 OFFSET $4
-                    "#,
-                    &[&api_key_id, &credit_type, &limit, &offset],
-                )
-                .await
-                .map_err(map_db_error)
-        })?;
-
-        rows.iter()
-            .map(|row| self.row_to_usage_log(row, true, None))
-            .collect()
     }
 
     /// Aggregate usage by model for an organization over `[start_date, end_date)`; an absent

@@ -84,13 +84,7 @@ async fn main() {
     api::install_usage_queue(metrics_service.clone())
         .unwrap_or_else(|error| panic!("usage queue configuration: {error}"));
 
-    let domain_services = init_domain_services(
-        database.clone(),
-        &config,
-        auth_components.organization_service.clone(),
-        metrics_service,
-    )
-    .await;
+    let domain_services = init_domain_services(database.clone(), &config, metrics_service).await;
 
     // Every request's key and credit decision comes from the platform API.
     assert!(

@@ -46,7 +46,6 @@ where
     let domain_services = api::init_domain_services_with_pool(
         infra.database.clone(),
         &infra.config,
-        auth_components.organization_service.clone(),
         inference_provider_pool,
         metrics_service,
         None,

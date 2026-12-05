@@ -44,8 +44,8 @@ use axum::{
 use config::ApiConfig;
 use database::{
     repositories::{
-        AdminAccessTokenRepository, ApiKeyRepository, PgOrganizationRepository, SessionRepository,
-        UserRepository, WorkspaceRepository,
+        AdminAccessTokenRepository, ApiKeyRepository, SessionRepository, UserRepository,
+        WorkspaceRepository,
     },
     Database,
 };
@@ -88,8 +88,6 @@ pub const MAX_IMAGE_EDIT_BODY_SIZE: usize = 50 * 1024 * 1024; // 50 MiB
 pub struct AuthComponents {
     pub auth_service: Arc<dyn AuthServiceTrait>,
     pub auth_state_middleware: AuthState,
-    pub organization_service:
-        Arc<dyn services::organization::OrganizationServiceTrait + Send + Sync>,
 }
 
 #[derive(Clone)]
@@ -99,9 +97,6 @@ pub struct DomainServices {
     pub models_service: Arc<services::models::ModelsServiceImpl>,
     pub inference_provider_pool: Arc<services::inference_provider_pool::InferenceProviderPool>,
     pub attestation_service: Arc<services::attestation::AttestationService>,
-    pub organization_service:
-        Arc<dyn services::organization::OrganizationServiceTrait + Send + Sync>,
-    pub workspace_service: Arc<dyn services::workspace::WorkspaceServiceTrait + Send + Sync>,
     pub usage_service: Arc<dyn services::usage::UsageServiceTrait + Send + Sync>,
     /// Validates and prices a usage report that is published instead of stored.
     pub internal_usage_pricing: Arc<dyn services::usage::UsageServiceTrait + Send + Sync>,
@@ -171,16 +166,8 @@ pub async fn init_database(db_config: &config::DatabaseConfig) -> Arc<Database> 
 
 /// Initialize authentication services and middleware
 pub fn init_auth_services(database: Arc<Database>, config: &ApiConfig) -> AuthComponents {
-    // Create the organization repository first (needed for organization_service)
-    let organization_repo = Arc::new(PgOrganizationRepository::new(database.pool().clone()));
     let user_repository = Arc::new(UserRepository::new(database.pool().clone()))
         as Arc<dyn services::auth::UserRepository>;
-
-    // Create the organization service
-    let organization_service = Arc::new(services::organization::OrganizationServiceImpl::new(
-        organization_repo.clone() as Arc<dyn services::organization::ports::OrganizationRepository>,
-    ))
-        as Arc<dyn services::organization::OrganizationServiceTrait + Send + Sync>;
 
     let auth_service: Arc<dyn AuthServiceTrait> = if config.auth.mock {
         // TODO: fix this, it should not use the database pool
@@ -225,7 +212,6 @@ pub fn init_auth_services(database: Arc<Database>, config: &ApiConfig) -> AuthCo
     AuthComponents {
         auth_service,
         auth_state_middleware,
-        organization_service,
     }
 }
 
@@ -249,7 +235,6 @@ pub fn install_usage_queue(
 pub async fn init_domain_services(
     database: Arc<Database>,
     config: &ApiConfig,
-    organization_service: Arc<dyn services::organization::OrganizationServiceTrait + Send + Sync>,
     metrics_service: Arc<dyn services::metrics::MetricsServiceTrait>,
 ) -> DomainServices {
     let (inference_provider_pool, admin_settings) =
@@ -257,7 +242,6 @@ pub async fn init_domain_services(
     init_domain_services_with_pool(
         database,
         config,
-        organization_service,
         inference_provider_pool,
         metrics_service,
         Some(admin_settings),
@@ -275,7 +259,6 @@ pub async fn init_domain_services(
 pub async fn init_domain_services_with_pool(
     database: Arc<Database>,
     config: &ApiConfig,
-    organization_service: Arc<dyn services::organization::OrganizationServiceTrait + Send + Sync>,
     inference_provider_pool: Arc<services::inference_provider_pool::InferenceProviderPool>,
     metrics_service: Arc<dyn services::metrics::MetricsServiceTrait>,
     admin_settings: Option<Arc<services::admin_settings::AdminSettingsService>>,
@@ -291,7 +274,6 @@ pub async fn init_domain_services_with_pool(
     init_domain_services_with_cloud_platform(
         database,
         config,
-        organization_service,
         inference_provider_pool,
         metrics_service,
         admin_settings,
@@ -308,7 +290,6 @@ pub async fn init_domain_services_with_pool(
 pub async fn init_domain_services_with_cloud_platform(
     database: Arc<Database>,
     config: &ApiConfig,
-    organization_service: Arc<dyn services::organization::OrganizationServiceTrait + Send + Sync>,
     inference_provider_pool: Arc<services::inference_provider_pool::InferenceProviderPool>,
     metrics_service: Arc<dyn services::metrics::MetricsServiceTrait>,
     admin_settings: Option<Arc<services::admin_settings::AdminSettingsService>>,
@@ -471,22 +452,6 @@ pub async fn init_domain_services_with_cloud_platform(
         ),
     );
 
-    // Create workspace service with API key management (needs organization_service)
-    let workspace_repository = Arc::new(database::repositories::WorkspaceRepository::new(
-        database.pool().clone(),
-    )) as Arc<dyn services::workspace::WorkspaceRepository>;
-
-    let api_key_repository = Arc::new(database::repositories::ApiKeyRepository::new(
-        database.pool().clone(),
-    )) as Arc<dyn services::workspace::ApiKeyRepository>;
-
-    let workspace_service = Arc::new(services::workspace::WorkspaceServiceImpl::new(
-        workspace_repository,
-        api_key_repository,
-        organization_service.clone(),
-    ))
-        as Arc<dyn services::workspace::WorkspaceServiceTrait + Send + Sync>;
-
     // Admin settings: the production path builds and starts them in
     // `init_inference_providers`, before their consumers register.
     let admin_settings_service = match admin_settings {
@@ -507,20 +472,18 @@ pub async fn init_domain_services_with_cloud_platform(
 
     let usage_repository = usage_repository as Arc<dyn services::usage::UsageRepository>;
 
-    // Now create usage service with workspace_service
+    // Create the usage service
     let usage_service = Arc::new(services::usage::UsageServiceImpl::new(
         usage_repository.clone(),
         models_repo.clone() as Arc<dyn services::usage::ModelRepository>,
         limits_repository_for_usage.clone()
             as Arc<dyn services::usage::OrganizationLimitsRepository>,
-        workspace_service.clone(),
         metrics_service.clone(),
     )) as Arc<dyn services::usage::UsageServiceTrait + Send + Sync>;
     // Reports from trusted infrastructure are priced like stored usage but published.
     let internal_usage_pricing = services::usage_sink::report_pricing_service(
         models_repo.clone() as Arc<dyn services::usage::ModelRepository>,
         limits_repository_for_usage as Arc<dyn services::usage::OrganizationLimitsRepository>,
-        workspace_service.clone(),
         metrics_service.clone(),
     );
     // Inference requests place no monetary hold.
@@ -634,8 +597,6 @@ pub async fn init_domain_services_with_cloud_platform(
         models_service,
         inference_provider_pool,
         attestation_service,
-        organization_service,
-        workspace_service,
         usage_service,
         internal_usage_pricing,
         object_encryption_state,
@@ -2539,13 +2500,8 @@ mod tests {
         let auth_components = init_auth_services(database.clone(), &config);
         let metrics_service = Arc::new(services::metrics::MockMetricsService)
             as Arc<dyn services::metrics::MetricsServiceTrait>;
-        let domain_services = init_domain_services(
-            database.clone(),
-            &config,
-            auth_components.organization_service.clone(),
-            metrics_service,
-        )
-        .await;
+        let domain_services =
+            init_domain_services(database.clone(), &config, metrics_service).await;
 
         // Build the application
         let _app =
@@ -2662,13 +2618,8 @@ mod tests {
         let auth_components = init_auth_services(database.clone(), &config);
         let metrics_service = Arc::new(services::metrics::MockMetricsService)
             as Arc<dyn services::metrics::MetricsServiceTrait>;
-        let domain_services = init_domain_services(
-            database.clone(),
-            &config,
-            auth_components.organization_service.clone(),
-            metrics_service,
-        )
-        .await;
+        let domain_services =
+            init_domain_services(database.clone(), &config, metrics_service).await;
 
         let _app =
             build_app_with_config(database, auth_components, domain_services, Arc::new(config));

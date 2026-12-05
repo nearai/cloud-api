@@ -4,7 +4,6 @@
 use super::*;
 use crate::metrics::capturing::CapturingMetricsService;
 use crate::metrics::consts::METRIC_BILLING_PRICING_FALLBACK;
-use crate::workspace::MockWorkspaceServiceTrait;
 use std::sync::Mutex;
 
 /// Captures the persisted request and echoes it back as an inserted row.
@@ -66,25 +65,6 @@ impl UsageRepository for CapturingUsageRepository {
         unimplemented!()
     }
 
-    async fn get_usage_history(
-        &self,
-        _: Uuid,
-        _: Option<i64>,
-        _: Option<i64>,
-    ) -> anyhow::Result<(Vec<UsageLogEntry>, i64)> {
-        unimplemented!()
-    }
-
-    async fn get_usage_history_by_api_key(
-        &self,
-        _: Uuid,
-        _: Option<&str>,
-        _: Option<i64>,
-        _: Option<i64>,
-    ) -> anyhow::Result<(Vec<UsageLogEntry>, i64)> {
-        unimplemented!()
-    }
-
     async fn get_api_key_spend(&self, _: Uuid) -> anyhow::Result<i64> {
         unimplemented!()
     }
@@ -94,22 +74,6 @@ impl UsageRepository for CapturingUsageRepository {
         _: Uuid,
         _: Vec<Uuid>,
     ) -> anyhow::Result<Vec<InferenceCost>> {
-        unimplemented!()
-    }
-
-    async fn get_usage_by_model(
-        &self,
-        _: Uuid,
-        _: jiff::Timestamp,
-        _: Option<jiff::Timestamp>,
-    ) -> anyhow::Result<Vec<UsageByModelEntry>> {
-        unimplemented!()
-    }
-
-    async fn list_inference_usage_history(
-        &self,
-        _: InferenceUsageHistoryQuery,
-    ) -> anyhow::Result<(Vec<InferenceUsageReportRow>, i64)> {
         unimplemented!()
     }
 }
@@ -132,13 +96,6 @@ struct UnusedLimitsRepository;
 #[async_trait::async_trait]
 impl OrganizationLimitsRepository for UnusedLimitsRepository {
     async fn get_current_limits(&self, _: Uuid) -> anyhow::Result<Option<OrganizationLimit>> {
-        unimplemented!()
-    }
-
-    async fn get_current_limit_breakdown(
-        &self,
-        _: Uuid,
-    ) -> anyhow::Result<Vec<OrganizationCreditLimit>> {
         unimplemented!()
     }
 }
@@ -216,7 +173,6 @@ async fn record(model: ModelPricing, request: RecordUsageServiceRequest) -> Reco
         repo.clone(),
         Arc::new(FixedModelRepository(model)),
         Arc::new(UnusedLimitsRepository),
-        Arc::new(MockWorkspaceServiceTrait::new()),
         metrics.clone(),
     );
     service.record_usage(request).await.expect("record_usage");
@@ -271,7 +227,6 @@ async fn image_cost_overflow_is_an_error() {
         repo.clone(),
         Arc::new(FixedModelRepository(model)),
         Arc::new(UnusedLimitsRepository),
-        Arc::new(MockWorkspaceServiceTrait::new()),
         Arc::new(CapturingMetricsService::new()),
     );
     let result = service
@@ -316,7 +271,6 @@ async fn input_only_overflow_names_the_inference_type() {
         repo,
         Arc::new(FixedModelRepository(model)),
         Arc::new(UnusedLimitsRepository),
-        Arc::new(MockWorkspaceServiceTrait::new()),
         Arc::new(CapturingMetricsService::new()),
     );
     let error = service
@@ -455,7 +409,6 @@ async fn admitted_external_receipt_uses_existing_catalog_pricing() {
         repo.clone(),
         Arc::new(FixedModelRepository(live)),
         Arc::new(UnusedLimitsRepository),
-        Arc::new(MockWorkspaceServiceTrait::new()),
         Arc::new(CapturingMetricsService::new()),
     );
     service
@@ -536,7 +489,6 @@ async fn admission_uses_live_org_policy_and_audit_off_never_create_holds() {
         repo.clone(),
         Arc::new(FixedModelRepository(model())),
         Arc::new(UnusedLimitsRepository),
-        Arc::new(MockWorkspaceServiceTrait::new()),
         metrics.clone(),
     )
     .with_admission_settings(settings);
@@ -692,7 +644,6 @@ async fn admission_reuses_trusted_pricing_without_a_second_model_read() {
         Arc::new(CapturingUsageRepository::default()),
         Arc::new(NoModelReads),
         Arc::new(UnusedLimitsRepository),
-        Arc::new(MockWorkspaceServiceTrait::new()),
         Arc::new(CapturingMetricsService::new()),
     );
     let admission = service

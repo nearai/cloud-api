@@ -191,7 +191,6 @@ async fn build_test_server_components(
     let domain_services = api::init_domain_services_with_pool(
         database.clone(),
         &config,
-        auth_components.organization_service.clone(),
         inference_provider_pool.clone(),
         metrics_service,
         None,
@@ -229,7 +228,6 @@ async fn build_test_server_components_with_real_providers(
     let domain_services = api::init_domain_services_with_pool(
         database.clone(),
         &config,
-        auth_components.organization_service.clone(),
         inference_provider_pool.clone(),
         metrics_service,
         Some(admin_settings),
@@ -301,7 +299,6 @@ where
     let mut domain_services = api::init_domain_services_with_pool(
         infra.database.clone(),
         &infra.config,
-        auth_components.organization_service.clone(),
         inference_provider_pool,
         Arc::new(services::metrics::MockMetricsService),
         None,
@@ -343,7 +340,6 @@ where
     let mut domain_services = api::init_domain_services_with_pool(
         infra.database.clone(),
         &infra.config,
-        auth_components.organization_service.clone(),
         inference_provider_pool,
         Arc::new(services::metrics::MockMetricsService),
         None,

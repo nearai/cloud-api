@@ -30,7 +30,7 @@ pub fn openai_compat_routes() -> Router {
 ///
 /// Returns a stable generic OpenAI-style error envelope instead of Axum's
 /// default empty-body 404, so unmapped paths never surface framework or
-/// infrastructure detail (nearai/infra#192). The body is intentionally
+/// infrastructure detail. The body is intentionally
 /// static: no method/path echo, no version, no implementation hints.
 pub async fn unknown_route() -> (
     StatusCode,

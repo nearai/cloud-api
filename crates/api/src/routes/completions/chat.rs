@@ -11,19 +11,6 @@ pub(super) fn message_content_to_value(content: &Option<MessageContent>) -> serd
     }
 }
 
-/// Header carrying a client-supplied session identifier, used only to derive
-/// a placement affinity key (`services::completions::affinity::derive`).
-/// Never logged, never forwarded to a provider.
-pub(super) const SESSION_ID_HEADER: &str = "x-session-id";
-
-/// Read the `x-session-id` header, if present and valid UTF-8.
-pub(crate) fn session_hint_from_headers(headers: &header::HeaderMap) -> Option<String> {
-    headers
-        .get(SESSION_ID_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string)
-}
-
 // Convert HTTP ChatCompletionRequest to service CompletionRequest
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn convert_chat_request_to_service(
@@ -60,7 +47,6 @@ pub(crate) fn convert_chat_request_to_service(
 
     ServiceCompletionRequest {
         request_priority,
-        session_hint: None,
         request_id,
         model: request.model.clone(),
         messages: request
@@ -340,7 +326,6 @@ pub(super) async fn chat_completions_inner(
         original_request,
         request_id,
     );
-    service_request.session_hint = session_hint_from_headers(&headers);
 
     // Add validated headers to service_request.extra
     insert_encryption_headers(&encryption_headers, &mut service_request.extra);

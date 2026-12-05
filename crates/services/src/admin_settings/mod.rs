@@ -28,13 +28,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
-use inference_providers::DisabledSources;
 use jiff::Timestamp;
-use placement::Tuning;
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
-pub use keys::{Attested3pKey, Attested3pSettings, PlacementKey, PlacementTuning};
+pub use keys::{Attested3pKey, Attested3pSettings};
 pub use ports::{AdminSettingsRepository, StoredSetting};
 pub use registry::{AdminSettingsBuilder, SettingKey, Versioned};
 
@@ -47,7 +45,6 @@ pub const RELOAD_INTERVAL: Duration = Duration::from_secs(10 * 60);
 /// read has not yet succeeded.
 pub const INITIAL_LOAD_RETRY: Duration = Duration::from_secs(30);
 
-pub const KEY_PLACEMENT: &str = PlacementKey::NAME;
 pub const KEY_ATTESTED_3P: &str = Attested3pKey::NAME;
 
 #[derive(Debug, thiserror::Error)]
@@ -142,20 +139,6 @@ impl AdminSettingsService {
         AdminSettingsBuilder::new(repository)
     }
 
-    /// The two built-in keys: `placement` (the handle the placers read,
-    /// `InferenceProviderPool::placement_tuning`) and `attested_3p` (the
-    /// handle the pool reads, `InferenceProviderPool::attested_3p_disabled`).
-    pub fn new(
-        repository: Arc<dyn AdminSettingsRepository>,
-        placement: Arc<ArcSwap<Tuning>>,
-        attested_3p: Arc<ArcSwap<DisabledSources>>,
-    ) -> Self {
-        Self::builder(repository)
-            .register::<PlacementKey>(placement)
-            .register::<Attested3pKey>(attested_3p)
-            .build()
-    }
-
     fn from_parts(
         repository: Arc<dyn AdminSettingsRepository>,
         keys: Vec<Box<dyn ErasedKey>>,
@@ -246,11 +229,6 @@ impl AdminSettingsService {
     /// not registered).
     pub fn version<K: SettingKey>(&self) -> u64 {
         self.key(K::NAME).map_or(0, |k| k.version())
-    }
-
-    /// The effective placement tuning on this instance.
-    pub fn placement(&self) -> PlacementTuning {
-        self.current::<PlacementKey>()
     }
 
     /// Every known setting with its effective value, in registration order.
@@ -377,7 +355,7 @@ mod tests {
     use super::*;
     use anyhow::anyhow;
     use async_trait::async_trait;
-    use inference_providers::ProviderSource;
+    use inference_providers::{DisabledSources, ProviderSource};
     use serde::{Deserialize, Serialize};
     use serde_json::json;
     use std::collections::BTreeMap;
@@ -458,14 +436,16 @@ mod tests {
         }
     }
 
-    fn service() -> (AdminSettingsService, Arc<FakeRepo>, Arc<ArcSwap<Tuning>>) {
+    fn service() -> (
+        AdminSettingsService,
+        Arc<FakeRepo>,
+        Arc<ArcSwap<DisabledSources>>,
+    ) {
         let repo = Arc::new(FakeRepo::default());
-        let handle = Arc::new(ArcSwap::from_pointee(Tuning::default()));
-        let svc = AdminSettingsService::new(
-            repo.clone(),
-            handle.clone(),
-            Arc::new(ArcSwap::from_pointee(DisabledSources::default())),
-        );
+        let handle = Arc::new(ArcSwap::from_pointee(DisabledSources::default()));
+        let svc = AdminSettingsService::builder(repo.clone())
+            .register::<Attested3pKey>(handle.clone())
+            .build();
         (svc, repo, handle)
     }
 
@@ -611,11 +591,9 @@ mod tests {
     async fn stored_row_with_unknown_source_keeps_known_ones_disabled() {
         let repo = Arc::new(FakeRepo::default());
         let handle = Arc::new(ArcSwap::from_pointee(DisabledSources::default()));
-        let svc = AdminSettingsService::new(
-            repo.clone(),
-            Arc::new(ArcSwap::from_pointee(Tuning::default())),
-            handle.clone(),
-        );
+        let svc = AdminSettingsService::builder(repo.clone())
+            .register::<Attested3pKey>(handle.clone())
+            .build();
         repo.put(
             KEY_ATTESTED_3P,
             json!({"disabled_sources": ["tinfoil", "future_x"], "future_field": 1}),
@@ -639,11 +617,9 @@ mod tests {
     async fn attested_3p_update_and_reload_push_to_the_handle() {
         let repo = Arc::new(FakeRepo::default());
         let handle = Arc::new(ArcSwap::from_pointee(DisabledSources::default()));
-        let svc = AdminSettingsService::new(
-            repo.clone(),
-            Arc::new(ArcSwap::from_pointee(Tuning::default())),
-            handle.clone(),
-        );
+        let svc = AdminSettingsService::builder(repo.clone())
+            .register::<Attested3pKey>(handle.clone())
+            .build();
         let v = svc
             .update(
                 KEY_ATTESTED_3P,
@@ -674,16 +650,6 @@ mod tests {
         );
     }
 
-    async fn invalid(svc: &AdminSettingsService, patch: Value) {
-        let r = svc
-            .update(KEY_PLACEMENT, patch.clone(), Uuid::new_v4())
-            .await;
-        assert!(
-            matches!(r, Err(AdminSettingsError::Invalid(_))),
-            "{patch} should be rejected, got {r:?}"
-        );
-    }
-
     #[tokio::test]
     async fn unknown_key_is_rejected() {
         let (svc, repo, _) = service();
@@ -696,272 +662,6 @@ mod tests {
             Err(AdminSettingsError::UnknownKey)
         ));
         assert_eq!(*repo.upserts.lock().unwrap(), 0);
-    }
-
-    #[tokio::test]
-    async fn every_knob_rejects_out_of_range_values() {
-        let (svc, repo, handle) = service();
-        for (knob, bad) in [
-            (
-                "affinity_abs_slack",
-                vec![json!(4.01), json!(-0.01), json!(-1)],
-            ),
-            ("affinity_eps", vec![json!(2.01), json!(-0.01), json!(-1)]),
-            (
-                "kv_max",
-                vec![json!(0.49), json!(1.01), json!(-1), json!(0)],
-            ),
-            (
-                "lane_load_tokens",
-                vec![json!(3_999), json!(1_000_001), json!(0), json!(-1)],
-            ),
-            (
-                "pin_hold_factor",
-                vec![json!(0.49), json!(2.01), json!(0), json!(-1)],
-            ),
-            (
-                "pin_ttl_ms",
-                vec![json!(59_999), json!(3_600_001), json!(0), json!(-1)],
-            ),
-        ] {
-            for v in bad {
-                invalid(&svc, json!({ knob: v })).await;
-            }
-        }
-        // Wrong types and unknown fields are rejected too.
-        invalid(&svc, json!({"kv_max": "high"})).await;
-        invalid(&svc, json!({"lane_load_tokens": 5000.5})).await;
-        invalid(&svc, json!({"enabled": "no"})).await;
-        invalid(&svc, json!({"enabled": 0})).await;
-        invalid(&svc, json!({"not_a_knob": 1})).await;
-        // A null-valued unknown field is rejected too (not silently dropped).
-        invalid(&svc, json!({"not_a_knob": null})).await;
-        invalid(&svc, json!([1])).await;
-        assert_eq!(*repo.upserts.lock().unwrap(), 0, "nothing stored");
-        assert_eq!(**handle.load(), Tuning::default());
-    }
-
-    #[test]
-    fn placement_fields_match_the_struct() {
-        let v = serde_json::to_value(PlacementTuning::default()).unwrap();
-        let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(|k| k.as_str()).collect();
-        keys.sort();
-        let mut want = PlacementKey::FIELDS.to_vec();
-        want.sort();
-        assert_eq!(keys, want);
-    }
-
-    #[tokio::test]
-    async fn update_succeeds_and_applies_when_reads_after_the_write_fail() {
-        let (svc, repo, handle) = service();
-        // Reads fail after the first (the pre-write get): emulate by failing
-        // get_all only; update must not depend on it.
-        *repo.fail_get_all.lock().unwrap() = true;
-        let v = svc
-            .update(KEY_PLACEMENT, json!({"kv_max": 0.9}), Uuid::new_v4())
-            .await
-            .unwrap();
-        assert_eq!(v.value["kv_max"], json!(0.9));
-        assert_eq!(handle.load().kv_max, 0.9);
-    }
-
-    #[test]
-    fn nan_and_infinity_fail_validation() {
-        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            for tuning in [
-                PlacementTuning {
-                    affinity_abs_slack: bad,
-                    ..Default::default()
-                },
-                PlacementTuning {
-                    affinity_eps: bad,
-                    ..Default::default()
-                },
-                PlacementTuning {
-                    kv_max: bad,
-                    ..Default::default()
-                },
-                PlacementTuning {
-                    pin_hold_factor: bad,
-                    ..Default::default()
-                },
-            ] {
-                assert!(tuning.validate().is_err());
-            }
-        }
-    }
-
-    #[test]
-    fn range_bounds_are_inclusive() {
-        let lo = PlacementTuning {
-            affinity_abs_slack: 0.0,
-            affinity_eps: 0.0,
-            kv_max: 0.5,
-            lane_load_tokens: 4_000,
-            pin_hold_factor: 0.5,
-            pin_ttl_ms: 60_000,
-            enabled: false,
-        };
-        let hi = PlacementTuning {
-            affinity_abs_slack: 4.0,
-            affinity_eps: 2.0,
-            kv_max: 1.0,
-            lane_load_tokens: 1_000_000,
-            pin_hold_factor: 2.0,
-            pin_ttl_ms: 3_600_000,
-            enabled: true,
-        };
-        assert!(lo.validate().is_ok());
-        assert!(hi.validate().is_ok());
-        assert!(PlacementTuning::default().validate().is_ok());
-        assert_eq!(PlacementTuning::default().to_tuning(), Tuning::default());
-    }
-
-    #[tokio::test]
-    async fn defaults_when_nothing_is_stored() {
-        let (svc, _, _) = service();
-        let v = svc.get(KEY_PLACEMENT).await.unwrap();
-        assert_eq!(
-            v.value,
-            json!({
-                "affinity_abs_slack": 0.25, "affinity_eps": 0.25, "kv_max": 0.95,
-                "lane_load_tokens": 64_000, "pin_hold_factor": 1.0,
-                "pin_ttl_ms": 600_000, "enabled": true
-            })
-        );
-        assert_eq!(v.updated_at, None);
-        assert_eq!(v.updated_by_user_id, None);
-    }
-
-    #[tokio::test]
-    async fn partial_patches_merge_and_null_resets() {
-        let (svc, repo, handle) = service();
-        let admin = Uuid::new_v4();
-        let d = Tuning::default();
-
-        let v = svc
-            .update(KEY_PLACEMENT, json!({"kv_max": 0.9}), admin)
-            .await
-            .unwrap();
-        assert_eq!(v.value["kv_max"], json!(0.9));
-        assert_eq!(v.updated_by_user_id, Some(admin));
-        // Only the field that was set is stored.
-        assert_eq!(
-            repo.rows.lock().unwrap()[KEY_PLACEMENT].value,
-            json!({"kv_max": 0.9})
-        );
-
-        // A second patch to another field keeps the first.
-        let v = svc
-            .update(
-                KEY_PLACEMENT,
-                json!({"pin_ttl_ms": 120_000, "pin_hold_factor": 1.25}),
-                admin,
-            )
-            .await
-            .unwrap();
-        assert_eq!(v.value["pin_hold_factor"], json!(1.25));
-        assert_eq!(v.value["kv_max"], json!(0.9));
-        assert_eq!(v.value["pin_ttl_ms"], json!(120_000));
-        assert_eq!(v.value["affinity_eps"], json!(0.25));
-        assert_eq!(
-            **handle.load(),
-            Tuning {
-                kv_max: 0.9,
-                pin_hold_factor: 1.25,
-                pin_ttl_ms: 120_000,
-                ..d
-            },
-            "applied to the live handle"
-        );
-        assert_eq!(svc.placement().kv_max, 0.9);
-
-        // null resets one field; the other keeps its value.
-        let v = svc
-            .update(KEY_PLACEMENT, json!({"kv_max": null}), admin)
-            .await
-            .unwrap();
-        assert_eq!(v.value["kv_max"], json!(0.95));
-        assert_eq!(v.value["pin_ttl_ms"], json!(120_000));
-        assert_eq!(
-            repo.rows.lock().unwrap()[KEY_PLACEMENT].value,
-            json!({"pin_ttl_ms": 120_000, "pin_hold_factor": 1.25})
-        );
-        assert_eq!(
-            **handle.load(),
-            Tuning {
-                pin_hold_factor: 1.25,
-                pin_ttl_ms: 120_000,
-                ..d
-            }
-        );
-    }
-
-    #[tokio::test]
-    async fn enabled_round_trips_and_null_resets() {
-        let (svc, _, handle) = service();
-        let admin = Uuid::new_v4();
-        let v = svc
-            .update(KEY_PLACEMENT, json!({"enabled": false}), admin)
-            .await
-            .unwrap();
-        assert_eq!(v.value["enabled"], json!(false));
-        assert!(!handle.load().enabled);
-        assert!(!svc.placement().enabled);
-
-        let v = svc
-            .update(KEY_PLACEMENT, json!({"enabled": null}), admin)
-            .await
-            .unwrap();
-        assert_eq!(v.value["enabled"], json!(true));
-        assert_eq!(**handle.load(), Tuning::default());
-    }
-
-    #[tokio::test]
-    async fn get_all_lists_every_known_key_with_effective_values() {
-        let (svc, _, _) = service();
-        svc.update(KEY_PLACEMENT, json!({"affinity_eps": 0.5}), Uuid::new_v4())
-            .await
-            .unwrap();
-        let all = svc.get_all().await.unwrap();
-        assert_eq!(all.len(), 2);
-        assert!(all.iter().any(|v| v.key == KEY_ATTESTED_3P));
-        assert_eq!(all[0].key, KEY_PLACEMENT);
-        assert_eq!(all[0].value["affinity_eps"], json!(0.5));
-        assert_eq!(all[0].value["kv_max"], json!(0.95));
-        assert!(all[0].updated_at.is_some());
-    }
-
-    #[tokio::test]
-    async fn reload_applies_rows_keeps_last_good_and_survives_bad_rows() {
-        let (svc, repo, handle) = service();
-        // Another instance wrote the row.
-        repo.put(KEY_PLACEMENT, json!({"lane_load_tokens": 10_000}));
-        svc.reload().await;
-        let applied = Tuning {
-            lane_load_tokens: 10_000,
-            ..Tuning::default()
-        };
-        assert_eq!(**handle.load(), applied);
-
-        *repo.fail_reads.lock().unwrap() = true;
-        svc.reload().await;
-        assert_eq!(
-            **handle.load(),
-            applied,
-            "a failed read keeps the last good values"
-        );
-
-        // A stored value that no longer passes its checks uses the defaults,
-        // as does a deleted row; a row for an unknown key is ignored.
-        *repo.fail_reads.lock().unwrap() = false;
-        repo.put(KEY_PLACEMENT, json!({"kv_max": 7}));
-        repo.put("removed_setting", json!({"x": 1}));
-        svc.reload().await;
-        assert_eq!(**handle.load(), Tuning::default());
-        repo.rows.lock().unwrap().remove(KEY_PLACEMENT);
-        svc.reload().await;
-        assert_eq!(**handle.load(), Tuning::default());
     }
 
     // ---- registry behaviour: versions, size cap, cheap reload ----
@@ -1232,5 +932,110 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(repo.rows.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn update_succeeds_and_applies_when_reads_after_the_write_fail() {
+        let (svc, repo, handle) = versioned_service::<VKey>();
+        // Reads fail after the first (the pre-write get): emulate by failing
+        // get_all only; update must not depend on it.
+        *repo.fail_get_all.lock().unwrap() = true;
+        let v = svc
+            .update("vkey", json!({"n": 9}), Uuid::new_v4())
+            .await
+            .unwrap();
+        assert_eq!(v.value["n"], json!(9));
+        assert_eq!(handle.load().value.n, 9);
+    }
+
+    #[tokio::test]
+    async fn defaults_when_nothing_is_stored() {
+        let (svc, _, _) = versioned_service::<VKey>();
+        let v = svc.get("vkey").await.unwrap();
+        assert_eq!(v.value, json!({"n": 0, "s": ""}));
+        assert_eq!(v.updated_at, None);
+        assert_eq!(v.updated_by_user_id, None);
+    }
+
+    #[tokio::test]
+    async fn partial_patches_merge_and_null_resets() {
+        let (svc, repo, handle) = versioned_service::<VKey>();
+        let admin = Uuid::new_v4();
+
+        let v = svc.update("vkey", json!({"n": 4}), admin).await.unwrap();
+        assert_eq!(v.value["n"], json!(4));
+        assert_eq!(v.updated_by_user_id, Some(admin));
+        // Only the field that was set is stored.
+        assert_eq!(repo.rows.lock().unwrap()["vkey"].value, json!({"n": 4}));
+
+        // A second patch to another field keeps the first.
+        let v = svc.update("vkey", json!({"s": "x"}), admin).await.unwrap();
+        assert_eq!(v.value, json!({"n": 4, "s": "x"}));
+        assert_eq!(
+            handle.load().value,
+            TestVal {
+                n: 4,
+                s: "x".to_string()
+            },
+            "applied to the live handle"
+        );
+
+        // null resets one field; the other keeps its value.
+        let v = svc.update("vkey", json!({"n": null}), admin).await.unwrap();
+        assert_eq!(v.value, json!({"n": 0, "s": "x"}));
+        assert_eq!(repo.rows.lock().unwrap()["vkey"].value, json!({"s": "x"}));
+    }
+
+    #[tokio::test]
+    async fn get_all_lists_every_known_key_with_effective_values() {
+        let repo = Arc::new(FakeRepo::default());
+        let svc = AdminSettingsService::builder(repo.clone())
+            .register::<VKey>(Arc::new(ArcSwap::from_pointee(Versioned {
+                version: 0,
+                value: TestVal::default(),
+            })))
+            .register::<Attested3pKey>(Arc::new(ArcSwap::from_pointee(DisabledSources::default())))
+            .build();
+        svc.update("vkey", json!({"n": 5}), Uuid::new_v4())
+            .await
+            .unwrap();
+        let all = svc.get_all().await.unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].key, "vkey");
+        assert_eq!(all[0].value, json!({"n": 5, "s": ""}));
+        assert!(all[0].updated_at.is_some());
+        assert_eq!(all[1].key, KEY_ATTESTED_3P);
+        assert_eq!(all[1].updated_at, None);
+    }
+
+    #[tokio::test]
+    async fn reload_keeps_last_good_and_survives_bad_rows() {
+        let (svc, repo, handle) = versioned_service::<VKey>();
+        // Another instance wrote the row.
+        repo.put("vkey", json!({"n": 10}));
+        svc.reload().await;
+        assert_eq!(handle.load().value.n, 10);
+
+        *repo.fail_reads.lock().unwrap() = true;
+        svc.reload().await;
+        assert_eq!(
+            handle.load().value.n,
+            10,
+            "a failed read keeps the last good values"
+        );
+
+        // A stored value that no longer parses uses the defaults, as does a
+        // deleted row; a row for an unknown key is ignored.
+        *repo.fail_reads.lock().unwrap() = false;
+        repo.put("vkey", json!({"n": "seven"}));
+        repo.put("removed_setting", json!({"x": 1}));
+        svc.reload().await;
+        assert_eq!(handle.load().value, TestVal::default());
+        repo.put("vkey", json!({"n": 3}));
+        svc.reload().await;
+        assert_eq!(handle.load().value.n, 3);
+        repo.rows.lock().unwrap().remove("vkey");
+        svc.reload().await;
+        assert_eq!(handle.load().value, TestVal::default());
     }
 }

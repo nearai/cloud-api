@@ -229,34 +229,14 @@ pub enum ChatServiceTier {
 /// validate writes; request paths carry the value loaded from that column.
 pub type RequestPriority = i32;
 
-/// Routing-only placement inputs: the pool's size estimate and class, and
-/// the completion service's affinity key. Set in process, on
-/// [`ChatCompletionParams::placement`], and never serialized, so a client
+/// Routing-only inputs set in process by the pool, on
+/// [`ChatCompletionParams::routing`], and never serialized, so a client
 /// cannot set any of it and none of it reaches an upstream body.
-#[derive(Clone, Default)]
-pub struct PlacementContext {
-    /// Input tokens only: prefill cost, lane load and the context-window
+#[derive(Clone, Debug, Default)]
+pub struct RoutingContext {
+    /// The pool's input-token estimate: prefill cost and the context-window
     /// requirement. Output length (`max_tokens`) never enters routing.
     pub prompt_tokens: Option<u64>,
-    /// The prompt exceeds the model's base-tier capacity: the lane class
-    /// placement admits on, and the tier class the pool routes on.
-    pub prefill_heavy: bool,
-    /// Derived from customer identity or content: never logged (the
-    /// placement crate's key type has no `Debug`).
-    pub affinity: Option<placement::affinity::AffinityKey>,
-    pub affinity_source: placement::decision::AffinitySource,
-}
-
-impl std::fmt::Debug for PlacementContext {
-    // Manual: prints whether an affinity key is present, never the key.
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PlacementContext")
-            .field("prompt_tokens", &self.prompt_tokens)
-            .field("prefill_heavy", &self.prefill_heavy)
-            .field("affinity", &self.affinity.is_some())
-            .field("affinity_source", &self.affinity_source)
-            .finish()
-    }
 }
 
 /// Request body field that selects an engine's prompt-cache namespace.
@@ -293,7 +273,7 @@ pub struct ChatCompletionParams {
     pub request_priority: RequestPriority,
     /// Routing-only facts from the pool. Never accepted from or sent in JSON.
     #[serde(skip)]
-    pub placement: PlacementContext,
+    pub routing: RoutingContext,
     /// Model ID to use for the completion
     pub model: String,
 
@@ -1854,37 +1834,27 @@ mod tests {
     }
 
     #[test]
-    fn placement_context_is_not_serialized() {
+    fn routing_context_is_not_serialized() {
         let mut params: ChatCompletionParams =
             serde_json::from_value(serde_json::json!({"model": "m", "messages": []})).unwrap();
-        params.placement = PlacementContext {
+        params.routing = RoutingContext {
             prompt_tokens: Some(1),
-            prefill_heavy: true,
-            affinity: Some(placement::affinity::AffinityKey::from_bytes([7; 16])),
-            affinity_source: placement::decision::AffinitySource::Header,
         };
         let body = serde_json::to_value(&params).unwrap();
-        assert!(body.get("placement").is_none());
-        for key in ["prompt_tokens", "prefill_heavy", "affinity"] {
+        for key in ["routing", "prompt_tokens"] {
             assert!(body.get(key).is_none(), "{key} leaked");
         }
-        // The redacting Debug never prints the key.
-        let debug = format!("{:?}", params.placement);
-        assert!(debug.contains("affinity: true"), "{debug}");
-        assert!(!debug.contains("[7"), "{debug}");
     }
 
     #[test]
-    fn client_json_cannot_set_placement_context() {
+    fn client_json_cannot_set_routing_context() {
         let params: ChatCompletionParams = serde_json::from_value(serde_json::json!({
             "model": "m",
             "messages": [],
-            "placement": {"prefill_heavy": true, "prompt_tokens": 5},
+            "routing": {"prompt_tokens": 5},
         }))
         .unwrap();
-        assert!(!params.placement.prefill_heavy);
-        assert_eq!(params.placement.prompt_tokens, None);
-        assert!(params.placement.affinity.is_none());
+        assert_eq!(params.routing.prompt_tokens, None);
     }
 
     #[test]

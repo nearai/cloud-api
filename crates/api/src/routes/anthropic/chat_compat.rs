@@ -4,13 +4,11 @@ use super::{
 };
 use crate::middleware::auth::AuthenticatedApiKey;
 use crate::routes::{
-    api::AppState,
-    common::map_domain_error_to_status,
-    completions::{convert_chat_request_to_service, session_hint_from_headers},
+    api::AppState, common::map_domain_error_to_status, completions::convert_chat_request_to_service,
 };
 use axum::{
     body::Body,
-    http::{header, HeaderMap, HeaderValue, StatusCode},
+    http::{header, HeaderValue, StatusCode},
     response::Response,
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -69,7 +67,6 @@ pub(super) async fn respond(
     model: &services::models::ModelWithPricing,
     request_id: Uuid,
     signing: MessageSigningContext,
-    headers: &HeaderMap,
     alias: Option<String>,
 ) -> RouteResult<Response> {
     let supports_effort = model
@@ -108,7 +105,6 @@ pub(super) async fn respond(
         .unwrap_or_default();
     drop(request);
     completion.skip_provider_chat_signature = true;
-    completion.session_hint = session_hint_from_headers(headers);
     let minted_inference_id = completion.inference_id;
 
     let (mut response, id, serving) = if streaming {

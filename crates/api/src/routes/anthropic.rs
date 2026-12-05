@@ -641,7 +641,6 @@ async fn handle_request(
             &model,
             request_id,
             signing,
-            &headers,
             alias_from,
         )
         .await

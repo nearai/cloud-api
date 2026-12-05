@@ -625,17 +625,10 @@ async fn test_audio_transcription_usage_tracking() {
     assert!(body.get("duration").is_none());
     assert!(body.get("usage").is_none());
 
-    let inference_id = response
-        .headers()
-        .get("Inference-Id")
-        .expect("Missing Inference-Id header")
-        .to_str()
-        .unwrap()
-        .to_string();
+    assert_minted_request_id(&response);
 
     // Audio usage is recorded before the response returns, so no wait.
-    let cost =
-        usage_oracle::billed_cost(&org_id, uuid::Uuid::parse_str(&inference_id).unwrap()).await;
+    let cost = usage_oracle::latest_billed_cost(&org_id).await;
     // 100 KB mock file = 10 s, at 1_000_000 nano-USD per second.
     assert_eq!(cost, 10_000_000);
 }

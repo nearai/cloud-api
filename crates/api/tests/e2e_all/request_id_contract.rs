@@ -50,6 +50,23 @@ fn assert_uuid_response_id(label: &str, response: &axum_test::TestResponse) -> U
     id
 }
 
+/// The response id is server-minted (UUIDv7), is the same value in both
+/// request-id headers, and is never the id the client sent.
+fn assert_minted_id(label: &str, response: &axum_test::TestResponse, client_id: Uuid) -> Uuid {
+    let id = assert_uuid_response_id(label, response);
+    assert_eq!(id.get_version_num(), 7, "{label}: the id is a UUIDv7");
+    assert_eq!(
+        response
+            .headers()
+            .get("inference-id")
+            .and_then(|value| value.to_str().ok()),
+        Some(id.to_string().as_str()),
+        "{label}: Inference-Id is the request id"
+    );
+    assert_ne!(id, client_id, "{label}: the client's id is never echoed");
+    id
+}
+
 fn header_value(response: &axum_test::TestResponse, name: &str) -> String {
     response
         .headers()
@@ -107,10 +124,7 @@ async fn test_request_id_contract_for_public_and_error_surfaces() {
         .await;
 
     // Then
-    assert_eq!(
-        assert_uuid_response_id("success valid reuse", &health),
-        valid_id
-    );
+    assert_minted_id("valid client id ignored", &health, valid_id);
 
     let invalid_id = assert_uuid_response_id("invalid replacement", &invalid);
     assert_ne!(invalid_id.to_string(), "not-a-uuid");
@@ -234,7 +248,8 @@ async fn test_request_id_contract_for_cors_and_streaming_surfaces() {
     }
     let selected_id = assert_uuid_response_id("streaming success", &streaming);
     assert_eq!(streaming.status_code(), 200);
-    assert_eq!(selected_id, inbound_request_id);
+    assert_ne!(selected_id, inbound_request_id);
+    assert_eq!(selected_id.get_version_num(), 7);
     println!(
         "request_id_contract streaming headers observed before body chunks status={} x-request-id={selected_id}",
         streaming.status_code()
@@ -254,6 +269,10 @@ async fn test_request_id_contract_for_cors_and_streaming_surfaces() {
         &["chat_completion_stream"],
         expected,
         inbound_request_id,
+    );
+    assert_eq!(
+        context.request_id, selected_id,
+        "the provider receives the id the response reports"
     );
     assert_ne!(
         context.org_id.to_string(),
@@ -312,10 +331,7 @@ async fn test_request_id_contract_for_non_streaming_chat() {
 
     // Then (1)
     assert_eq!(response.status_code(), 200);
-    assert_eq!(
-        assert_uuid_response_id("non-streaming success", &response),
-        inbound_request_id
-    );
+    let minted_id = assert_minted_id("non-streaming success", &response, inbound_request_id);
     let calls = wait_for_operations(&mock_provider, &["chat_completion"]).await;
     let context = assert_calls_carry_tenant(
         "POST /v1/chat/completions",
@@ -331,6 +347,10 @@ async fn test_request_id_contract_for_non_streaming_chat() {
         .last_chat_params()
         .await
         .expect("non-streaming request should reach mock provider");
+    assert_eq!(
+        context.request_id, minted_id,
+        "the provider receives the id the response reports"
+    );
     assert_no_client_ids_in_extra("POST /v1/chat/completions", &params.extra, context);
 
     // When (2): clean chat body with spoofed HTTP headers only. The unmutated

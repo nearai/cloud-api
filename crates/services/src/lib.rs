@@ -22,6 +22,7 @@ pub mod metrics;
 pub mod models;
 pub mod organization;
 pub mod organization_model_filter;
+pub mod request_id;
 pub mod request_policy;
 pub mod responses;
 pub mod service_usage;

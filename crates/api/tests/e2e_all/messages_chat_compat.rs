@@ -344,10 +344,7 @@ async fn messages_runs_a_private_chat_tool_loop_and_bills_each_turn_once() {
         .collect();
     let second_id = events[0]["message"]["id"].as_str().unwrap().to_owned();
     assert_eq!(second.header("x-serving-provider"), source.as_str());
-    assert_eq!(
-        second.header("inference-id").to_str().unwrap(),
-        services::completions::hash_inference_id_to_uuid(&second_id).to_string()
-    );
+    assert_minted_request_id(&second);
     assert_eq!(events.last().unwrap()["type"], "message_stop");
     let delta = events
         .iter()

@@ -1153,6 +1153,25 @@ pub fn is_valid_jwt_format(token: &str) -> bool {
     })
 }
 
+/// The response carries one server-minted request id (UUIDv7) in both `x-request-id` and
+/// `Inference-Id`. Returns it. The id is the request's correlation id, not the id of a
+/// usage record.
+pub fn assert_minted_request_id(response: &axum_test::TestResponse) -> uuid::Uuid {
+    let header = |name: &str| {
+        response
+            .headers()
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_else(|| panic!("response should carry {name}"))
+            .to_string()
+    };
+    let request_id = header("x-request-id");
+    assert_eq!(header("inference-id"), request_id);
+    let id = uuid::Uuid::parse_str(&request_id).expect("the request id is a UUID");
+    assert_eq!(id.get_version_num(), 7, "the request id is a UUIDv7");
+    id
+}
+
 pub mod mock_prompts {
     /// Default instruction the typed Responses adapter adds to every request.
     pub const LANGUAGE_INSTRUCTION: &str =

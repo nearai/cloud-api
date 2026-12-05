@@ -190,7 +190,8 @@ alias warning is injected into the body:
   new unique ID. Request-tracing headers such as `x-typesafe-request-id` are
   not used. IDs are opaque strings, limited to 1–255 bytes and valid HTTP
   header values. URL-encode the ID as a single path segment for signature lookup.
-- `Inference-Id`: UUID derived from that generation ID, recorded as the `inference_id` of the request's usage.
+- `Inference-Id`: the request id (see `docs/request-id.md`). The request's usage is still
+  recorded under the UUID derived from that generation ID.
 - `X-Serving-Provider`: actual serving tier, using the shared `near` / `chutes` /
   `non-attested` header values (`chutes` is the existing attested-third-party label).
 - `X-Model-Alias-Resolved`: present when a catalog alias resolves. Set

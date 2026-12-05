@@ -180,12 +180,8 @@ async fn systemone_external_catalog_alias_billing_and_gateway_signatures() {
         assert_ne!(Some(&id), previous_id.as_ref());
         previous_id = Some(id.clone());
         assert_signatures(&server, &key, &id, "gateway", &request_text, &raw).await;
-        let inference_id =
-            uuid::Uuid::parse_str(response.header("inference-id").to_str().unwrap()).unwrap();
-        assert_eq!(
-            inference_id,
-            services::completions::hash_inference_id_to_uuid(&id)
-        );
+        assert_minted_request_id(&response);
+        let inference_id = services::completions::hash_inference_id_to_uuid(&id);
         let client = database.pool().get().await.unwrap();
         let row = client.query_one(
             "SELECT input_tokens, output_tokens, total_cost, inference_type, provider_request_id, served_provider_tier
@@ -272,8 +268,8 @@ async fn systemone_openrouter_box_preserves_images_billing_and_receipts() {
         assert_eq!(response.text(), raw);
         assert_eq!(response.header("x-generation-id"), id.as_str());
         assert_signatures(&server, &key, &id, "gateway", &request_text, &raw).await;
-        let inference_id =
-            uuid::Uuid::parse_str(response.header("inference-id").to_str().unwrap()).unwrap();
+        assert_minted_request_id(&response);
+        let inference_id = services::completions::hash_inference_id_to_uuid(&id);
         let client = database.pool().get().await.unwrap();
         let row = client
             .query_one(

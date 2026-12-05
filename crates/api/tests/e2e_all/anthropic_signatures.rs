@@ -117,12 +117,7 @@ async fn verify_message(stream: bool, queued: bool) {
     assert_eq!(response.header("request-id"), "req_fixture");
     assert_eq!(response.header("x-serving-provider"), "non-attested");
     let inference_id = services::completions::hash_inference_id_to_uuid(&id);
-    if !queued {
-        assert_eq!(
-            response.header("Inference-Id"),
-            inference_id.to_string().as_str()
-        );
-    }
+    assert_minted_request_id(&response);
     assert!(!response.headers().contains_key("x-generation-id"));
     assert!(!response.headers().contains_key("x-signature-id"));
 
@@ -138,11 +133,9 @@ async fn verify_message(stream: bool, queued: bool) {
         }
         assert_eq!(sent.len(), 1, "one message");
         let message: Value = serde_json::from_str(&sent[0]).unwrap();
-        // The header names the one published message.
-        assert_eq!(
-            response.header("Inference-Id").to_str().unwrap(),
-            message["usage"]["inference_id"].as_str().unwrap()
-        );
+        // The header is the request id; the message carries the usage record's own id.
+        uuid::Uuid::parse_str(message["usage"]["inference_id"].as_str().unwrap())
+            .expect("the usage message names its record");
         let receipts = message["usage"]["signatures"].as_array().expect("receipts");
         assert_eq!(receipts.len(), 2);
         for receipt in receipts {

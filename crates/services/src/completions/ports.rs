@@ -98,8 +98,8 @@ pub struct CompletionRequest {
     /// accepted from or exposed in the JSON body, and never logged.
     #[serde(skip)]
     pub session_hint: Option<String>,
-    /// UUIDv4 correlation ID generated (or echoed) by the API layer.
-    /// Propagated downstream as `X-Request-Id` so every hop can join on it.
+    /// The request id the API layer minted at ingress (a client value is never
+    /// accepted). Propagated downstream as `X-Request-Id` so every hop can join on it.
     pub request_id: uuid::Uuid,
     pub model: String,
     pub messages: Vec<CompletionMessage>,

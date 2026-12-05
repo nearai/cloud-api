@@ -8,8 +8,11 @@
 //! - Audio, rerank and embeddings fail closed on a refused message. Image generation and
 //!   edit, score, privacy classify and redact and System One retry once before returning a
 //!   billable response; the auto-redact classify charge is best effort.
-//! - A completed provider response that reports no billable unit is a 502 without a billing
-//!   id and nothing is published.
+//! - A completed provider response that reports no billable unit is a 502 and nothing is
+//!   published.
+//!
+//! The `Inference-Id` header of every response is the request id (`request_id.rs`), whether or
+//! not a message was published; the id inside a message is still the one minted for it.
 
 use crate::common::{E2E_QWEN_MODEL_NAME as MODEL, MOCK_USER_AGENT};
 use crate::cp::CatalogModelFixture;
@@ -171,23 +174,6 @@ impl Route {
     }
 }
 
-/// The published message must carry the id the response advertises.
-fn assert_billing_header(response: &axum_test::TestResponse, event: &Value) {
-    assert_eq!(
-        response.header("Inference-Id").to_str().unwrap(),
-        event["usage"]["inference_id"].as_str().unwrap()
-    );
-    let exposed = response.header("Access-Control-Expose-Headers");
-    let exposed = exposed.to_str().expect("a valid CORS exposure header");
-    assert!(
-        exposed == "*"
-            || exposed
-                .split(',')
-                .any(|name| name.trim().eq_ignore_ascii_case("Inference-Id")),
-        "Inference-Id must be readable by browser clients"
-    );
-}
-
 fn inference_id(event: &Value) -> Uuid {
     event["usage"]["inference_id"]
         .as_str()
@@ -226,7 +212,7 @@ async fn each_route_publishes_the_unit_it_bills_with_a_minted_id() {
         .as_str()
         .is_some_and(|id| !id.is_empty()));
     assert_minted(&event);
-    assert_billing_header(&response, &event);
+    crate::request_id::assert_request_id_headers(&response);
 
     let response = ImageEdit.send(&stack, &key).await;
     assert_eq!(response.status_code(), 200, "{}", response.text());
@@ -237,7 +223,7 @@ async fn each_route_publishes_the_unit_it_bills_with_a_minted_id() {
         .as_str()
         .is_some_and(|id| !id.is_empty()));
     assert_minted(&event);
-    assert_billing_header(&response, &event);
+    crate::request_id::assert_request_id_headers(&response);
 
     // The mock provider reports the duration as the file size in KB times 0.1 s: 100 KB is 10 s.
     let response = Audio.send(&stack, &key).await;
@@ -246,7 +232,7 @@ async fn each_route_publishes_the_unit_it_bills_with_a_minted_id() {
     assert_eq!(usage(&event, "inference_type"), "audio_transcription");
     assert_eq!(usage(&event, "duration_seconds"), 10, "{event}");
     assert_random_v4(&event);
-    assert_billing_header(&response, &event);
+    crate::request_id::assert_request_id_headers(&response);
 
     // The mock provider reports a fixed 50 tokens for rerank and 10 for embeddings.
     let response = Rerank.send(&stack, &key).await;
@@ -255,7 +241,7 @@ async fn each_route_publishes_the_unit_it_bills_with_a_minted_id() {
     assert_eq!(usage(&event, "inference_type"), "rerank");
     assert_eq!(usage(&event, "input_tokens"), 50);
     assert_random_v4(&event);
-    assert_billing_header(&response, &event);
+    crate::request_id::assert_request_id_headers(&response);
 
     let response = Embeddings.send(&stack, &key).await;
     assert_eq!(response.status_code(), 200, "{}", response.text());
@@ -263,7 +249,7 @@ async fn each_route_publishes_the_unit_it_bills_with_a_minted_id() {
     assert_eq!(usage(&event, "inference_type"), "embedding");
     assert_eq!(usage(&event, "input_tokens"), 10);
     assert_random_v4(&event);
-    assert_billing_header(&response, &event);
+    crate::request_id::assert_request_id_headers(&response);
 
     // Score bills the tokens the response reports.
     let response = Score.send(&stack, &key).await;
@@ -278,7 +264,7 @@ async fn each_route_publishes_the_unit_it_bills_with_a_minted_id() {
     assert_eq!(usage(&event, "inference_type"), "score");
     assert_eq!(usage(&event, "input_tokens"), reported);
     assert_random_v4(&event);
-    assert_billing_header(&response, &event);
+    crate::request_id::assert_request_id_headers(&response);
 
     // Classify bills the sum of the entries' tokens; redact is billed as a classify.
     let response = PrivacyClassify.send(&stack, &key).await;
@@ -324,8 +310,8 @@ async fn a_refused_message_is_retried_once_or_fails_the_route_closed() {
             response.text()
         );
         published += 1;
-        let events = stack.published(published).await;
-        assert_billing_header(&response, &events[published - 1]);
+        stack.published(published).await;
+        crate::request_id::assert_request_id_headers(&response);
         let now = stack.usage.attempts.load(Ordering::SeqCst);
         assert_eq!(now - attempts, 2, "{route:?}: one refusal, one retry");
         attempts = now;
@@ -339,10 +325,7 @@ async fn a_refused_message_is_retried_once_or_fails_the_route_closed() {
             "{route:?}: {}",
             response.text()
         );
-        assert!(
-            response.maybe_header("Inference-Id").is_none(),
-            "{route:?} must not advertise an unrecorded id"
-        );
+        crate::request_id::assert_request_id_headers(&response);
         let now = stack.usage.attempts.load(Ordering::SeqCst);
         assert_eq!(now - attempts, 1, "{route:?}: no retry");
         attempts = now;
@@ -350,9 +333,9 @@ async fn a_refused_message_is_retried_once_or_fails_the_route_closed() {
     stack.published_exactly(published).await;
 }
 
-/// Two refused messages: the routes that retry once give up with a 500 and no billing id.
+/// Two refused messages: the routes that retry once give up with a 500.
 #[tokio::test]
-async fn a_message_refused_twice_leaves_no_billing_id_on_the_response() {
+async fn a_message_refused_twice_fails_the_route() {
     let stack = stack().await;
     let (key, _) = stack.tenant("refusedtwice").await;
     let mut attempts = 0;
@@ -365,10 +348,7 @@ async fn a_message_refused_twice_leaves_no_billing_id_on_the_response() {
             "{route:?}: {}",
             response.text()
         );
-        assert!(
-            response.maybe_header("Inference-Id").is_none(),
-            "{route:?} must not advertise an unrecorded id"
-        );
+        crate::request_id::assert_request_id_headers(&response);
         let now = stack.usage.attempts.load(Ordering::SeqCst);
         assert_eq!(now - attempts, 2, "{route:?} retries once");
         attempts = now;
@@ -378,7 +358,7 @@ async fn a_message_refused_twice_leaves_no_billing_id_on_the_response() {
 
 /// A completed provider response that reports no billable unit is not a success.
 #[tokio::test]
-async fn a_response_without_billable_units_is_a_502_with_no_billing_id() {
+async fn a_response_without_billable_units_is_a_502() {
     let silent = Arc::new(MockProvider::new_accept_all());
     silent.set_report_zero_usage(true).await;
     let stack = stack().await;
@@ -405,10 +385,7 @@ async fn a_response_without_billable_units_is_a_502_with_no_billing_id() {
             body["error"]["message"], "Provider did not return billable usage",
             "{route:?}"
         );
-        assert!(
-            response.maybe_header("Inference-Id").is_none(),
-            "{route:?}: a response without billable usage must not advertise a billing id"
-        );
+        crate::request_id::assert_request_id_headers(&response);
     }
     assert!(stack.usage.sent().is_empty());
 }
@@ -540,9 +517,9 @@ async fn system_one_publishes_its_tokens_with_the_decision_id_and_retries_once()
     assert_eq!(event["usage"]["output_tokens"], 3);
     assert_eq!(event["usage"]["id"], decision_id);
     assert_minted(&event);
-    assert_billing_header(&response, &event);
+    crate::request_id::assert_request_id_headers(&response);
 
-    // One refused message is retried; two leave the response without a billing id.
+    // One refused message is retried; two fail the route.
     let attempts = stack.usage.attempts.load(Ordering::SeqCst);
     stack.usage.fail_next.store(1, Ordering::SeqCst);
     let response = systemone(&stack, &key).await;
@@ -554,7 +531,7 @@ async fn system_one_publishes_its_tokens_with_the_decision_id_and_retries_once()
     stack.usage.fail_next.store(2, Ordering::SeqCst);
     let response = systemone(&stack, &key).await;
     assert_eq!(response.status_code(), 500, "{}", response.text());
-    assert!(response.maybe_header("Inference-Id").is_none());
+    crate::request_id::assert_request_id_headers(&response);
     assert_eq!(stack.usage.attempts.load(Ordering::SeqCst) - attempts, 2);
     stack.published_exactly(2).await;
 }

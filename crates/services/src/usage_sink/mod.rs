@@ -1,8 +1,8 @@
 //! Where usage goes: every usage record is published to a queue as a version 2 message.
 //!
 //! Each record gets an inference id when its work starts ([`mint`]), and the id is carried
-//! with the record to [`record`]; the `Inference-Id` header and the Responses
-//! `inference_ids` return that id. Publishing is inline and retried by count
+//! with the record to [`record`]; the Responses `inference_ids` return that id. The
+//! `Inference-Id` header is the request id, not this id. Publishing is inline and retried by count
 //! (`USAGE_SQS_MAX_ATTEMPTS`) with the same message every time; each attempt joins a batch
 //! of waiting messages that leaves in one queue call (see `batch`). A record is published
 //! exactly where a row would be written, so each route fails or carries on after an

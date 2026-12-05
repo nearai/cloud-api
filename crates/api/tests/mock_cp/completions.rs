@@ -13,7 +13,7 @@ fn hello() -> Value {
 }
 
 #[tokio::test]
-async fn chat_completion_returns_the_answer_and_one_usage_event_with_the_same_id() {
+async fn chat_completion_returns_the_answer_and_one_usage_event() {
     let stack = Stack::start().await;
     let (key, _) = stack.tenant("chat").await;
 
@@ -24,14 +24,9 @@ async fn chat_completion_returns_the_answer_and_one_usage_event_with_the_same_id
     assert_eq!(body["model"], MODEL);
     assert!(body["usage"]["total_tokens"].as_i64().unwrap() > 0);
 
-    let inference_id = response
-        .header("inference-id")
-        .to_str()
-        .unwrap()
-        .to_string();
+    crate::request_id::assert_request_id_headers(&response);
     let usage = stack.published(1).await;
     assert_eq!(usage.len(), 1, "one event per request");
-    assert_eq!(usage[0]["usage"]["inference_id"], inference_id);
     assert_eq!(usage[0]["usage"]["inference_type"], "chat_completion");
     assert_eq!(
         usage[0]["usage"]["input_tokens"],

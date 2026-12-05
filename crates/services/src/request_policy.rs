@@ -1,11 +1,11 @@
 //! What the platform API decided for the current request, for the checks that used to
-//! read the organization from the database: the models it allows, its concurrent-request
-//! limit and its long-context policy. The API-key middleware puts it in scope for the
-//! request. It stays in memory for the request and is never logged.
+//! read the organization from the database: the models it allows and its long-context
+//! policy. The API-key middleware puts it in scope for the request. It stays in memory for
+//! the request and is never logged.
 //!
-//! On a metered route the decision is admission's (`admitted`): admission already refused a
-//! model the key may not use and a request over the organization's concurrency, so the
-//! local model filter allows every model and the local concurrency gate is skipped.
+//! On a metered route the decision is admission's: admission already refused a model the key
+//! may not use and a request past the organization's long-context limit, so the policy in
+//! scope allows every model and the long-context tier.
 //!
 //! A task-local does not follow `tokio::spawn`: work spawned off a request must carry it,
 //! as [`crate::caller_credential::spawn_with_caller_credential`] does.
@@ -34,12 +34,7 @@ impl LongContextPolicy {
 pub struct RequestPolicy {
     /// The canonical names the organization allows; `None` allows every model.
     pub allowed_models: Option<Arc<HashSet<String>>>,
-    /// The organization's concurrent-request limit; `None` when it has none.
-    pub concurrent_limit: Option<u32>,
     pub long_context: LongContextPolicy,
-    /// Admission decided this request: its model access and the organization's concurrency
-    /// were checked by the platform, so no local concurrency gate applies.
-    pub admitted: bool,
 }
 
 tokio::task_local! {
@@ -93,7 +88,7 @@ mod tests {
     async fn the_policy_is_in_scope_only_inside() {
         assert!(current_request_policy().is_none());
         let policy = Arc::new(RequestPolicy {
-            concurrent_limit: Some(2),
+            allowed_models: Some(Arc::new(["m".to_string()].into())),
             ..RequestPolicy::default()
         });
         let seen = with_request_policy(policy.clone(), async { current_request_policy() }).await;

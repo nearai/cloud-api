@@ -24,7 +24,7 @@ subscriber are process-wide, and nextest gives each test its own process.
 | `completions.rs` | Chat, streamed chat, text completions, aliases, model list, error codes. |
 | `streaming.rs` | Usage chunks of a stream (none unless asked, one final chunk, none after an error), the estimate for a stream without provider usage, cached tokens, the first upstream chunk and error. |
 | `request_id.rs` | The response `x-request-id` and `Inference-Id` are one server-minted UUIDv7 on every route family (success, stream, 4xx, 410 stubs), a client `x-request-id` is ignored, every platform call (including the signature write at the end of a stream) and the provider carry the minted id, and CORS exposes both headers. |
-| `request_priority.rs` | Admitted requests reach the provider with the default priority (the admit answer carries none); the client's is ignored. |
+| `request_priority.rs` | The priority admission grants (`dispatch.request_priority`) reaches the provider; the client's does not. |
 | `usage_events.rs` | Event shape and emission, a refusing queue, the serving provider's tier. |
 | `usage_routes.rs` | Every metered route publishes one message under the id it returns, with its signatures, and makes one admission call. |
 | `billing_records.rs` | The unit and id of each non-chat route's message, retry or fail-closed on a refused message, the zero-unit 502, the auto-redact charge, System One. |
@@ -66,8 +66,10 @@ ported streaming, billing, privacy and usage route tests send every request thro
 
 Every metered request calls `admit` once (`admit_flow.rs`); `MockCp::admit_for(key, answer)` and
 `admit_sequence_for` answer the calls of one key (matched on the body's `key_credential`), and
-`MockCp::grant` mounts an allow for the tenant. The fixture's own tests (in `admit.rs`) are the
-proof that it matches the contract.
+`MockCp::grant` mounts an allow for the tenant. Its bodies are the events crate's contract
+fixtures (feature `fixtures`): the 200 variants with the route a test needs, and the denial of
+each code as the fixture has it. The fixture's own tests (in `admit.rs`) decode every contract
+fixture with the types cloud-api reads and check that the mock serves them.
 
 - Mount answers with `MockCp::admit(answer)` (every call) or `MockCp::admit_sequence(answers)` (in
   order, the last repeating: a fault on the first replica, then an allow on the second).

@@ -8,9 +8,7 @@ use std::sync::Arc;
 use inference_providers::mock::MockProvider;
 use inference_providers::{CompletionError as ProviderError, ProviderTier};
 
-use super::provider_attribution_tests::{
-    completion_request, test_model, StaticModelsRepository, StaticOrganizationLimitRepository,
-};
+use super::provider_attribution_tests::{completion_request, test_model, StaticModelsRepository};
 use super::*;
 use crate::inference_provider_pool::ProviderPoolRole;
 use crate::long_context_access::{LongContextAccess, LongContextAccessRepository};
@@ -100,7 +98,6 @@ async fn fixture(tiered: bool) -> Fixture {
         Arc::new(StaticModelsRepository {
             model: test_model(MODEL),
         }),
-        Arc::new(StaticOrganizationLimitRepository),
     )
     .with_long_context_access(access);
     Fixture {
@@ -456,7 +453,6 @@ async fn the_precheck_fails_on_an_unknown_model_or_a_failed_lookup() {
         Arc::new(CapturingUsageService::new()),
         Arc::new(CapturingMetricsService::new()),
         Arc::new(FailingModelsRepository),
-        Arc::new(StaticOrganizationLimitRepository),
     );
     assert!(matches!(
         ports::CompletionServiceTrait::check_long_context_limit(
@@ -468,33 +464,19 @@ async fn the_precheck_fails_on_an_unknown_model_or_a_failed_lookup() {
     ));
 }
 
-/// A request admission decided carries no local concurrency gate: the platform counted it
-/// against the organization's concurrency already. Without admission the platform's limit
-/// (or the default) still applies.
+/// Nothing local counts or refuses concurrency: admission enforces it. Any number of slots
+/// for one organization and model are granted.
 #[tokio::test]
-async fn an_admitted_request_has_no_local_concurrency_gate() {
-    use crate::request_policy::{with_request_policy, RequestPolicy};
-
+async fn no_local_concurrency_gate_refuses_a_request() {
     let f = fixture(false).await;
-    let organization = Uuid::new_v4();
-    let limit = |policy: RequestPolicy| {
-        let service = &f.service;
-        with_request_policy(Arc::new(policy), async move {
-            service
-                .get_org_concurrent_limit(organization)
+    let (organization, model) = (Uuid::new_v4(), Uuid::new_v4());
+    let mut held = Vec::new();
+    for _ in 0..1_000 {
+        held.push(
+            f.service
+                .try_acquire_concurrent_slot(organization, model, MODEL)
                 .await
-                .unwrap()
-        })
-    };
-    let admitted = RequestPolicy {
-        concurrent_limit: Some(4),
-        admitted: true,
-        ..RequestPolicy::default()
-    };
-    assert_eq!(limit(admitted).await, u32::MAX);
-    let decided_locally = RequestPolicy {
-        concurrent_limit: Some(4),
-        ..RequestPolicy::default()
-    };
-    assert_eq!(limit(decided_locally).await, 4);
+                .expect("no local limit"),
+        );
+    }
 }

@@ -137,6 +137,7 @@ impl Admission {
         config: &AuthorizeConfig,
         cloud_platform: &crate::cloud_platform::CloudPlatform,
         runtime_config: &cp_client::RuntimeConfig,
+        instance_id: Option<&str>,
         metrics: Arc<dyn MetricsServiceTrait>,
     ) -> Arc<Self> {
         let runtime_config = runtime_config.clone();
@@ -148,7 +149,7 @@ impl Admission {
             AdmitClient::new(
                 cloud_platform.client.clone(),
                 Arc::new(move || runtime_config.client_tunables()),
-                AdmitClient::new_incarnation(),
+                AdmitClient::new_incarnation(instance_id),
             ),
             metrics,
         ))
@@ -181,6 +182,7 @@ impl Admission {
             model: &input.model,
             input_bytes: input.input_bytes,
             max_tokens: input.max_tokens,
+            input_tokens_est: Some(input.input_tokens_est),
         };
         match self.admit.admit(&call).await {
             Ok(AdmitOutcome::Allowed(allowed)) => {
@@ -279,8 +281,9 @@ impl Admission {
     }
 }
 
-/// The response a denial gives the caller: the one the local checks gave for the same case,
-/// with the platform's retry hint where it gave one.
+/// The response a denial gives the caller: the status and text cloud-api gave for the same
+/// case before admission decided it, with the platform's retry hint where it gave one. The
+/// contract's own text ([`ErrorCode::message`]) is not shown: no code's text is today's.
 fn refusal(denial: &AdmitDenied, input: &AdmitInput, request_id: Uuid) -> AuthRejection {
     let retry = retry_after_secs(denial);
     match denial.code {
@@ -304,16 +307,38 @@ fn refusal(denial: &AdmitDenied, input: &AdmitInput, request_id: Uuid) -> AuthRe
             let (status, body) = input.family.model_refusal(&input.model);
             AuthRejection::of(status, body)
         }
+        ErrorCode::ContextLengthExceeded => match denial.context_limit {
+            // The long-context check's own refusal, word for word.
+            Some(limit) => AuthRejection::of(
+                StatusCode::BAD_REQUEST,
+                ErrorResponse::from(
+                    services::completions::CompletionError::ContextLengthExceeded { limit },
+                ),
+            ),
+            None => AuthRejection::of(
+                StatusCode::BAD_REQUEST,
+                ErrorResponse::with_code(
+                    ErrorCode::ContextLengthExceeded.message().to_string(),
+                    "invalid_request_error".to_string(),
+                    "context_length_exceeded".to_string(),
+                ),
+            ),
+        },
         ErrorCode::RateLimited => AuthRejection::new(
             StatusCode::TOO_MANY_REQUESTS,
             "Rate limit exceeded",
             "rate_limit_exceeded",
         )
         .retry_after(retry),
-        ErrorCode::ConcurrencyLimited => AuthRejection::new(
+        ErrorCode::ConcurrencyLimited => AuthRejection::of(
             StatusCode::TOO_MANY_REQUESTS,
-            "Concurrent request limit exceeded. Please retry later.",
-            "rate_limit_exceeded",
+            ErrorResponse::new(
+                format!(
+                    "Concurrent request limit exceeded for model {}.",
+                    input.model
+                ),
+                "rate_limit_exceeded".to_string(),
+            ),
         )
         .retry_after(retry),
         ErrorCode::InvalidRequest => invalid_request(),
@@ -361,48 +386,39 @@ fn code_label(code: ErrorCode) -> &'static str {
         ErrorCode::ModelNotAllowed => "model_not_allowed",
         ErrorCode::ModelNotFound => "model_not_found",
         ErrorCode::NoRoute => "no_route",
+        ErrorCode::ContextLengthExceeded => "context_length_exceeded",
         _ => "unknown",
     }
 }
 
-/// The key context of an admitted request, built from the admit answer alone.
-///
-/// The answer names the organization and the key; it carries no workspace, no creating user
-/// and no scheduling priority, so those are left empty (nil ids, priority 0). Model access and
-/// concurrency were decided by admission (`admitted`), so the local filter allows every model
-/// and no local concurrency gate applies. The answer carries no long-context policy either:
-/// the long-context tier stays closed (fail closed). A fallback to another provider is allowed
-/// only when the route names more than one candidate.
+/// The key context of an admitted request, built from the admit answer alone: the
+/// organization, key, workspace and creating user from its identity, the scheduling priority
+/// from its dispatch fields. Model access, concurrency and the long-context limit were
+/// decided by admission, so the policy in scope allows every model and the long-context
+/// tier. A fallback to another provider is allowed only when the route names more than one
+/// candidate (the platform resolves the route with the organization's fallback setting).
 fn authenticated_from_admit(allowed: &AdmitAllowed) -> AuthenticatedApiKey {
     use services::organization::{Organization, OrganizationId};
-    use services::request_policy::{LongContextPolicy, RequestPolicy};
+    use services::request_policy::RequestPolicy;
     use services::workspace::{ApiKey, ApiKeyId, Workspace, WorkspaceId};
 
     let organization_id = allowed.org_id.0;
-    let unknown = Uuid::nil();
-    let creator = services::auth::UserId(unknown);
+    let workspace_id = allowed.identity.workspace_id.0;
+    let creator = services::auth::UserId(allowed.identity.created_by_user_id.0);
     let epoch = jiff::Timestamp::UNIX_EPOCH;
     let mut settings = serde_json::Map::new();
     settings.insert(
         "fallback_enabled".into(),
         serde_json::json!(allowed.route.len() > 1),
     );
-    let policy = RequestPolicy {
-        allowed_models: None,
-        concurrent_limit: None,
-        long_context: LongContextPolicy {
-            disabled_all: true,
-            ..LongContextPolicy::default()
-        },
-        admitted: true,
-    };
+    let policy = RequestPolicy::default();
     AuthenticatedApiKey {
         api_key: ApiKey {
             id: ApiKeyId(allowed.api_key_id.0.to_string()),
             key: None,
             key_prefix: String::new(),
             name: String::new(),
-            workspace_id: WorkspaceId(unknown),
+            workspace_id: WorkspaceId(workspace_id),
             created_by_user_id: creator.clone(),
             created_at: epoch,
             expires_at: None,
@@ -413,7 +429,7 @@ fn authenticated_from_admit(allowed: &AdmitAllowed) -> AuthenticatedApiKey {
             usage: None,
         },
         workspace: Workspace {
-            id: WorkspaceId(unknown),
+            id: WorkspaceId(workspace_id),
             name: String::new(),
             description: None,
             organization_id: OrganizationId(organization_id),
@@ -424,7 +440,7 @@ fn authenticated_from_admit(allowed: &AdmitAllowed) -> AuthenticatedApiKey {
             settings: None,
         },
         organization: Organization {
-            request_priority: 0,
+            request_priority: allowed.dispatch.request_priority,
             id: OrganizationId(organization_id),
             name: String::new(),
             description: None,
@@ -474,13 +490,11 @@ fn authenticated_from(grant: Grant) -> Option<Result<AuthenticatedApiKey, AuthRe
             .allowed_models
             .as_ref()
             .map(|models| Arc::new(models.iter().cloned().collect())),
-        concurrent_limit: grant.concurrent_limit,
         long_context: LongContextPolicy {
             disabled_models: grant.long_context_disabled_models.iter().cloned().collect(),
             disabled_all: grant.long_context_disabled_all,
             blocked_model_names: grant.blocked_model_names.iter().cloned().collect(),
         },
-        admitted: false,
     };
     Some(Ok(AuthenticatedApiKey {
         api_key: ApiKey {

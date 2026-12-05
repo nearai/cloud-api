@@ -33,55 +33,40 @@ fn request_id(response: &axum_test::TestResponse) -> String {
         .to_string()
 }
 
-/// Every denial: one admit call and nothing else, never retried, the status and error type the
-/// local checks gave for the same case, the platform's retry hint where it gave one, and no
-/// provider call or usage.
+/// Every denial of the contract (its events fixture): one admit call and nothing else, never
+/// retried, the status and error type the local checks gave for the same case, the platform's
+/// retry hint where today's response had one, and no provider call or usage. The exact texts
+/// are pinned per code in `authorize_tests.rs`.
 #[tokio::test]
 async fn each_denial_is_one_admit_call_mapped_to_todays_refusal_and_never_dispatched() {
     let stack = Stack::start().await;
-    // (code, status to the caller, error type, Retry-After)
-    let cases: [(ErrorCode, u16, &str, Option<&str>); 9] = [
-        (ErrorCode::InvalidKey, 401, "invalid_api_key", None),
-        (ErrorCode::BudgetExhausted, 402, "no_credits", None),
-        (
-            ErrorCode::ModelNotAllowed,
-            400,
-            "invalid_request_error",
-            None,
-        ),
-        (ErrorCode::ModelNotFound, 400, "invalid_request_error", None),
-        (
-            ErrorCode::RequestIdReused,
-            500,
-            "internal_server_error",
-            None,
-        ),
-        (
-            ErrorCode::RateLimited,
-            429,
-            "rate_limit_exceeded",
-            Some("1"),
-        ),
-        (
-            ErrorCode::InvalidRequest,
-            400,
-            "invalid_request_error",
-            None,
-        ),
-        (ErrorCode::NoRoute, 503, "service_unavailable", Some("1")),
-        (
-            ErrorCode::AdmissionRebuilding,
-            503,
-            "service_unavailable",
-            Some("1"),
-        ),
-    ];
-    for (index, (code, status, kind, retry)) in cases.into_iter().enumerate() {
+    let expected = |code: ErrorCode| -> (u16, &'static str) {
+        match code.http_status() {
+            401 => (401, "invalid_api_key"),
+            402 => (
+                402,
+                match code {
+                    ErrorCode::LimitZero => "no_limit_configured",
+                    ErrorCode::InsufficientBudget => "insufficient_credits",
+                    _ => "no_credits",
+                },
+            ),
+            403 | 404 | 400 => (400, "invalid_request_error"),
+            409 => (500, "internal_server_error"),
+            429 => (429, "rate_limit_exceeded"),
+            _ => (503, "service_unavailable"),
+        }
+    };
+    for (index, code) in ErrorCode::ALL.into_iter().enumerate() {
+        if code.is_fault() {
+            continue;
+        }
         let api_key = key(&format!("denied{index}"));
         stack.cp.admit_for(&api_key, AdmitAnswer::Deny(code)).await;
         let mark = stack.cp.mark().await;
         let response = stack.chat(&api_key, hello()).await;
         stack.cp.assert_calls_since(mark, &[ADMISSION_CALL]).await;
+        let (status, kind) = expected(code);
         assert_eq!(
             response.status_code(),
             status,
@@ -89,14 +74,26 @@ async fn each_denial_is_one_admit_call_mapped_to_todays_refusal_and_never_dispat
             response.text()
         );
         assert_eq!(error_type(&response), kind, "{code:?}");
+        let hinted = matches!(code.http_status(), 429 | 503);
+        let retry = crate::admit::denied(code, cp_client::admit::Id(uuid::Uuid::nil()))
+            .retry_after_ms
+            .filter(|_| hinted)
+            .map(|ms| ms.div_ceil(1000).max(1).to_string());
         assert_eq!(
             response
                 .maybe_header("retry-after")
-                .map(|v| v.to_str().unwrap().to_string())
-                .as_deref(),
+                .map(|v| v.to_str().unwrap().to_string()),
             retry,
             "{code:?}"
         );
+        if code == ErrorCode::ContextLengthExceeded {
+            let body = response.json::<Value>();
+            assert_eq!(body["error"]["code"], "context_length_exceeded");
+            assert!(body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("This request needs more context than this model allows"));
+        }
     }
     assert_eq!(stack.provider.chat_completion_call_count(), 0);
     assert!(stack.usage.sent().is_empty());
@@ -411,6 +408,17 @@ async fn every_metered_route_admits_with_its_product_model_and_counts() {
             .find_map(|field| case.body[*field].as_u64())
             .map(|n| n as u32);
         assert_eq!(admit.max_tokens, cap, "{}", case.name);
+        // The estimate counts the body's text fields, never the model or the cap.
+        let mut sized = case.body.clone();
+        for field in ["model", "max_tokens", "max_output_tokens", "stream", "n"] {
+            sized.as_object_mut().unwrap().remove(field);
+        }
+        assert_eq!(
+            admit.input_tokens_est,
+            Some(services::inference_provider_pool::body_requirement(&sized)),
+            "{}",
+            case.name
+        );
         assert_eq!(admit.key_credential, api_key, "{}", case.name);
         assert_eq!(admit.attempt, 0);
         assert_eq!(admit.request_id.0.to_string(), request_id(&response));

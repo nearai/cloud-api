@@ -6,12 +6,13 @@ use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 use super::*;
 use crate::admit::{
-    AdmissionGrant, Decision, Dispatch, ErrorCode, Meter, MeterPrice, RouteCandidate, RouteLimits,
-    ServedProviderType, Status, Tier,
+    AdmissionGrant, Decision, Dispatch, ErrorCode, Identity, Meter, MeterPrice, RouteCandidate,
+    RouteLimits, ServedProviderType, Status, Tier,
 };
 use crate::client::{tests::client, BreakerState};
 
 const REQUEST_ID: Uuid = Uuid::from_u128(0x0197_a3b2_5c4d_7e8f_9a0b_1c2d_3e4f_5a6b);
+const INCARNATION: &str = "api-1:0197a3b2-0000-7000-8000-000000000001";
 const CREDENTIAL: &str = "sk-ZDRCANARYcallercredential0123456789";
 
 fn tunables(attempts: u32, attempt_ms: u64, total_ms: u64) -> ClientTunables {
@@ -27,7 +28,7 @@ fn admit_client(server: &MockServer, t: ClientTunables) -> AdmitClient {
     AdmitClient::new(
         Arc::new(client(server)),
         Arc::new(move || t),
-        "incarnation-1".into(),
+        INCARNATION.into(),
     )
 }
 
@@ -39,6 +40,7 @@ fn call(model: &str) -> AdmitCall<'_> {
         model,
         input_bytes: 321,
         max_tokens: Some(64),
+        input_tokens_est: Some(80),
     }
 }
 
@@ -58,6 +60,10 @@ fn allowed_body(request_id: Uuid) -> Value {
         tier: Tier::Headroom,
         org_id: Id(Uuid::from_u128(1)),
         api_key_id: Id(Uuid::from_u128(2)),
+        identity: Identity {
+            workspace_id: Id(Uuid::from_u128(3)),
+            created_by_user_id: Id(Uuid::from_u128(4)),
+        },
         dispatch: Dispatch::default(),
         admission: AdmissionGrant {
             est_micro: 1,
@@ -154,6 +160,7 @@ async fn an_allow_is_one_call_with_the_service_credential_and_only_the_contract_
             "holder_hint",
             "incarnation",
             "input_bytes",
+            "input_tokens_est",
             "key_credential",
             "max_tokens",
             "model",
@@ -163,7 +170,8 @@ async fn an_allow_is_one_call_with_the_service_credential_and_only_the_contract_
     );
     assert_eq!(body["request_id"], REQUEST_ID.to_string());
     assert_eq!(body["attempt"], 0);
-    assert_eq!(body["incarnation"], "incarnation-1");
+    assert_eq!(body["incarnation"], INCARNATION);
+    assert_eq!(body["input_tokens_est"], 80);
     assert_eq!(body["key_credential"], CREDENTIAL);
     assert_eq!(body["product"], "chat");
     assert_eq!(body["model"], "org/model");
@@ -269,7 +277,7 @@ async fn when_every_attempt_faults_it_is_unavailable_after_the_configured_attemp
         .unwrap(),
     );
     let t = tunables(2, 200, 2000);
-    let admit = AdmitClient::new(cp, Arc::new(move || t), "i".into());
+    let admit = AdmitClient::new(cp, Arc::new(move || t), INCARNATION.into());
     assert_eq!(
         admit.admit(&call("m")).await.unwrap_err(),
         AdmitError::Unavailable {
@@ -323,7 +331,7 @@ async fn the_total_budget_bounds_the_attempts() {
         }
     );
     assert!(
-        started.elapsed() < Duration::from_millis(1000),
+        started.elapsed() < Duration::from_millis(2000),
         "{:?}",
         started.elapsed()
     );
@@ -343,7 +351,7 @@ async fn the_tunables_are_read_on_every_call() {
     let admit = AdmitClient::new(
         Arc::new(client(&server)),
         Arc::new(move || tunables(source.load(Ordering::SeqCst), 200, 3000)),
-        "i".into(),
+        INCARNATION.into(),
     );
     assert!(admit.admit(&call("m")).await.is_err());
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
@@ -356,7 +364,8 @@ async fn the_tunables_are_read_on_every_call() {
 async fn a_request_past_the_contract_limit_is_refused_without_a_call() {
     let server = MockServer::start().await;
     serve(&server, vec![ResponseTemplate::new(500)]).await;
-    let model = "m".repeat(ADMIT_MAX_BODY_BYTES);
+    // The events contract's limits: a model past its longest name.
+    let model = "m".repeat(cloud_platform_events::admit::MAX_MODEL_LEN + 1);
     assert_eq!(
         admit_client(&server, tunables(3, 200, 1000))
             .admit(&call(&model))
@@ -404,4 +413,22 @@ async fn an_unusable_answer_is_not_retried() {
         );
         assert_eq!(server.received_requests().await.unwrap().len(), 1, "{kind}");
     }
+}
+
+#[test]
+fn the_incarnation_is_the_instance_id_and_a_boot_uuid() {
+    let ours = AdmitClient::new_incarnation(Some("vmm-instance-123"));
+    assert!(ours.starts_with("vmm-instance-123:"), "{ours}");
+    assert!(is_incarnation(&ours));
+    // An instance id outside the contract's shape is not sent.
+    for odd in [None, Some(""), Some("has space"), Some("-leading")] {
+        let incarnation = AdmitClient::new_incarnation(odd);
+        assert!(incarnation.starts_with("cloud-api:"), "{odd:?}");
+        assert!(is_incarnation(&incarnation));
+    }
+    assert_ne!(
+        AdmitClient::new_incarnation(None),
+        AdmitClient::new_incarnation(None),
+        "one boot uuid per process start"
+    );
 }

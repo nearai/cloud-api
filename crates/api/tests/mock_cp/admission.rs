@@ -30,8 +30,7 @@ async fn an_admitted_key_reaches_the_provider_with_the_platforms_identity() {
     assert_eq!(response.status_code(), 200, "{}", response.text());
 
     // One admission call: cloud-api's service token on the call, the caller's own key in the
-    // body, and the identity it returned is the one usage is attributed to. The answer names
-    // no workspace, so usage carries the nil one.
+    // body, and the identity it returned is the one usage is attributed to.
     assert_eq!(
         stack.cp.bearers("POST", "/v1/admission/admit").await,
         vec![crate::cp::SERVICE_TOKEN.to_string()]
@@ -41,7 +40,7 @@ async fn an_admitted_key_reaches_the_provider_with_the_platforms_identity() {
     assert_eq!(admitted[0].key_credential, api_key);
     let usage = &stack.published(1).await[0]["usage"];
     assert_eq!(usage["organization_id"], grant.organization_id.to_string());
-    assert_eq!(usage["workspace_id"], uuid::Uuid::nil().to_string());
+    assert_eq!(usage["workspace_id"], grant.workspace_id.to_string());
     assert_eq!(usage["api_key_id"], grant.api_key_id.to_string());
     stack
         .cp

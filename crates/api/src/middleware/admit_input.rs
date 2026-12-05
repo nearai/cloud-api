@@ -108,9 +108,13 @@ pub struct AdmitInput {
     pub model: String,
     pub input_bytes: u64,
     pub max_tokens: Option<u32>,
+    /// The tokens the request needs from the context window, estimated from the body as the
+    /// long-context check estimated it (`body_requirement`).
+    pub input_tokens_est: u64,
 }
 
-/// The fields read from a JSON body. Anything else in the body is skipped unread.
+/// The fields read from a JSON body: the model, the output cap and what the input estimate
+/// counts. Anything else in the body is skipped unread. A repeated field is a data error.
 #[derive(Deserialize)]
 struct ModelHead {
     model: String,
@@ -120,6 +124,55 @@ struct ModelHead {
     max_tokens: Option<serde_json::Value>,
     #[serde(default)]
     max_output_tokens: Option<serde_json::Value>,
+    #[serde(flatten)]
+    sized: SizedFields,
+}
+
+/// The body fields `body_requirement` counts.
+#[derive(Deserialize, Default)]
+struct SizedFields {
+    messages: Option<serde_json::Value>,
+    input: Option<serde_json::Value>,
+    system: Option<serde_json::Value>,
+    instructions: Option<serde_json::Value>,
+    prompt: Option<serde_json::Value>,
+    query: Option<serde_json::Value>,
+    documents: Option<serde_json::Value>,
+    text_1: Option<serde_json::Value>,
+    text_2: Option<serde_json::Value>,
+    tools: Option<serde_json::Value>,
+    tool_choice: Option<serde_json::Value>,
+    state: Option<serde_json::Value>,
+    questions: Option<serde_json::Value>,
+    assets: Option<serde_json::Value>,
+    encrypted_request: Option<serde_json::Value>,
+}
+
+impl SizedFields {
+    fn tokens(self) -> u64 {
+        let fields = [
+            ("messages", self.messages),
+            ("input", self.input),
+            ("system", self.system),
+            ("instructions", self.instructions),
+            ("prompt", self.prompt),
+            ("query", self.query),
+            ("documents", self.documents),
+            ("text_1", self.text_1),
+            ("text_2", self.text_2),
+            ("tools", self.tools),
+            ("tool_choice", self.tool_choice),
+            ("state", self.state),
+            ("questions", self.questions),
+            ("assets", self.assets),
+            ("encrypted_request", self.encrypted_request),
+        ];
+        let body: serde_json::Map<String, serde_json::Value> = fields
+            .into_iter()
+            .filter_map(|(name, value)| value.map(|value| (name.to_string(), value)))
+            .collect();
+        services::inference_provider_pool::body_requirement(&serde_json::Value::Object(body))
+    }
 }
 
 /// A non-negative whole number that fits `u32`; anything else is left for the handler to
@@ -164,8 +217,11 @@ pub async fn read(
             .to_ascii_lowercase()
             .starts_with("multipart/form-data")
     });
-    let (model, max_tokens) = match multipart {
-        Some(content_type) => (multipart_model(content_type, body).await?, None),
+    let (model, max_tokens, input_tokens_est) = match multipart {
+        Some(content_type) => {
+            let (model, sized) = multipart_model(content_type, body).await?;
+            (model, None, sized.tokens())
+        }
         None => {
             // The JSON extractor's own wording, in the envelope the routes give it. A
             // duplicate `model` key is a data error here too.
@@ -180,7 +236,7 @@ pub async fn read(
             let max_tokens = cap(head.max_completion_tokens.as_ref())
                 .or(cap(head.max_tokens.as_ref()))
                 .or(cap(head.max_output_tokens.as_ref()));
-            (head.model, max_tokens)
+            (head.model, max_tokens, head.sized.tokens())
         }
     };
     Ok(AdmitInput {
@@ -188,13 +244,17 @@ pub async fn read(
         model,
         input_bytes,
         max_tokens,
+        input_tokens_est,
     })
 }
 
 /// The one `model` field of a multipart form, read with the extractor the upload handlers
 /// use. Every field is read: a second `model` field refuses the request, because the
 /// handlers keep the last one and admission must see the model that is served.
-async fn multipart_model(content_type: &str, body: &bytes::Bytes) -> Result<String, Unreadable> {
+async fn multipart_model(
+    content_type: &str,
+    body: &bytes::Bytes,
+) -> Result<(String, SizedFields), Unreadable> {
     let malformed = || Unreadable::new("malformed_form", "Invalid multipart request".to_string());
     let request = Request::builder()
         .header(axum::http::header::CONTENT_TYPE, content_type)
@@ -204,6 +264,7 @@ async fn multipart_model(content_type: &str, body: &bytes::Bytes) -> Result<Stri
         .await
         .map_err(|_| malformed())?;
     let mut model = None;
+    let mut sized = SizedFields::default();
     loop {
         match form.next_field().await {
             Ok(Some(field)) if field.name() == Some("model") => {
@@ -215,12 +276,19 @@ async fn multipart_model(content_type: &str, body: &bytes::Bytes) -> Result<Stri
                 }
                 model = Some(field.text().await.map_err(|_| malformed())?);
             }
+            // The prompt of an image edit is the form's only text the estimate counts.
+            Ok(Some(field)) if field.name() == Some("prompt") && field.file_name().is_none() => {
+                let prompt = field.text().await.map_err(|_| malformed())?;
+                sized.prompt = Some(serde_json::Value::String(prompt));
+            }
             Ok(Some(_)) => {}
             Ok(None) => break,
             Err(_) => return Err(malformed()),
         }
     }
-    model.ok_or_else(|| Unreadable::new("no_model", "Missing required field: model".to_string()))
+    let model = model
+        .ok_or_else(|| Unreadable::new("no_model", "Missing required field: model".to_string()))?;
+    Ok((model, sized))
 }
 
 #[cfg(test)]
@@ -263,6 +331,15 @@ mod tests {
         assert_eq!(input.model, "org/m");
         assert_eq!(input.max_tokens, Some(64));
         assert_eq!(input.input_bytes, body.len() as u64);
+        // The estimate counts the messages, not the model or the cap.
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            input.input_tokens_est,
+            services::inference_provider_pool::body_requirement(
+                &serde_json::json!({"messages": value["messages"]})
+            )
+        );
+        assert!(input.input_tokens_est > 0);
 
         let responses = bytes::Bytes::from(r#"{"model":"m","max_output_tokens":9}"#);
         let input = read(RouteFamily::Responses, None, &responses)

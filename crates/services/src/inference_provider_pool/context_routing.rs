@@ -256,6 +256,98 @@ pub(crate) fn systemone_requirement(request: &inference_providers::SystemOneRequ
     })
 }
 
+/// [`requirement`] of a request as its JSON body reads, before any route has parsed it: the
+/// caller's estimate that admission compares with the organization's long-context limit.
+/// It counts what [`estimate_input`] counts for a chat request (message text, tool calls,
+/// prior reasoning, tool definitions and choice, a flat cost per media part, per-message
+/// overhead, the encrypted payload of an E2EE v4 body) and, for the other request shapes,
+/// the text fields that occupy the window: Anthropic `system`, Responses `input` and
+/// `instructions`, text-completion `prompt`, System One `state` and `questions` (with a flat
+/// cost per asset), and the `input`, `query`, `documents`, `text_1`, `text_2` of the
+/// embedding, rerank, score and privacy routes. Nothing else of the body is read.
+pub fn body_requirement(body: &serde_json::Value) -> u64 {
+    let mut bytes: usize = 0;
+    let mut media_parts: u64 = 0;
+    let mut messages: u64 = 0;
+    let content = |value: &serde_json::Value, bytes: &mut usize, media: &mut u64| match value {
+        serde_json::Value::String(s) => *bytes += s.len(),
+        serde_json::Value::Array(parts) => {
+            for part in parts {
+                match part {
+                    serde_json::Value::String(s) => *bytes += s.len(),
+                    _ => match part.get("text").and_then(|t| t.as_str()) {
+                        Some(s) => *bytes += s.len(),
+                        None => *media += 1,
+                    },
+                }
+            }
+        }
+        _ => {}
+    };
+    let items = |value: Option<&serde_json::Value>| {
+        value
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+    for message in items(body.get("messages")) {
+        messages += 1;
+        if let Some(value) = message.get("content") {
+            content(value, &mut bytes, &mut media_parts);
+        }
+        if let Some(tool_calls) = message.get("tool_calls") {
+            bytes += serialized_len(tool_calls);
+        }
+        if let Some(reasoning) = message.get("reasoning_content").and_then(|r| r.as_str()) {
+            bytes += reasoning.len();
+        }
+    }
+    // Responses `input`: a string, or items that are messages or other input objects.
+    match body.get("input") {
+        Some(serde_json::Value::Array(entries)) => {
+            for entry in entries {
+                match entry.get("content") {
+                    Some(value) => {
+                        messages += 1;
+                        content(value, &mut bytes, &mut media_parts);
+                    }
+                    None => content(entry, &mut bytes, &mut media_parts),
+                }
+            }
+        }
+        Some(other) => content(other, &mut bytes, &mut media_parts),
+        None => {}
+    }
+    for field in [
+        "system",
+        "instructions",
+        "prompt",
+        "query",
+        "documents",
+        "text_1",
+        "text_2",
+    ] {
+        if let Some(value) = body.get(field) {
+            content(value, &mut bytes, &mut media_parts);
+        }
+    }
+    for field in ["tools", "tool_choice", "state", "questions"] {
+        if let Some(value) = body.get(field) {
+            bytes += serialized_len(value);
+        }
+    }
+    media_parts += items(body.get("assets")).len() as u64;
+    if messages == 0 {
+        if let Some(encrypted) = body.get("encrypted_request").and_then(|v| v.as_str()) {
+            bytes += (encrypted.len() / 2).saturating_sub(128);
+        }
+    }
+    requirement(&InputEstimate {
+        countable_tokens: (bytes / 4) as u64,
+        uncounted_tokens: media_parts * media_part_tokens() + messages * 4,
+    })
+}
+
 /// The typed placement context for a chat request: its size
 /// ([`requirement`]) and its class: `prefill_heavy` iff the prompt exceeds
 /// [`base_capacity`]; never for a single-tier model. `caps` are the model's
@@ -666,5 +758,42 @@ mod tests {
         let est = estimate_input(&params);
         assert_eq!(est.countable_tokens, 10_000);
         assert_eq!(est.uncounted_tokens, 0);
+    }
+
+    /// The body estimate counts a chat request as the typed estimate does.
+    #[test]
+    fn body_requirement_matches_the_typed_estimate_for_chat() {
+        let body = serde_json::json!({
+            "model": "m",
+            "messages": [
+                {"role": "system", "content": "s".repeat(400)},
+                {"role": "user", "content": [
+                    {"type": "text", "text": "t".repeat(800)},
+                    {"type": "image_url", "image_url": {"url": "data:x"}}
+                ]},
+                {"role": "assistant", "content": "a", "reasoning_content": "r".repeat(40)}
+            ],
+            "tools": [{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}],
+        });
+        let mut plain = body.clone();
+        plain.as_object_mut().unwrap().remove("tools");
+        let params: ChatCompletionParams = serde_json::from_value(plain.clone()).unwrap();
+        assert_eq!(
+            body_requirement(&plain),
+            requirement(&estimate_input(&params))
+        );
+        assert!(body_requirement(&plain) > 300);
+        // Tool definitions count as the client wrote them (the typed estimate counts their
+        // re-serialized form, a few bytes longer).
+        assert!(body_requirement(&body) > body_requirement(&plain));
+    }
+
+    #[test]
+    fn body_requirement_counts_the_other_request_shapes() {
+        let text = |field: &str| serde_json::json!({"model": "m", field: "x".repeat(4000)});
+        for field in ["prompt", "input", "system", "query", "text_1"] {
+            assert!(body_requirement(&text(field)) >= 1000, "{field}");
+        }
+        assert_eq!(body_requirement(&serde_json::json!({"model": "m"})), 0);
     }
 }

@@ -32,7 +32,6 @@ pub const TODAY_PER_REQUEST_CALLS: &[&str] = &[
 /// The admission call every metered request makes exactly once.
 pub const ADMISSION_CALL: &str = "POST /v1/admission/admit";
 
-
 /// The write of a signed response's signatures, made by the routes that sign outside chat.
 pub const SIGNATURE_WRITE_CALL: &str = "PUT /v1/internal/chat-signatures";
 
@@ -127,15 +126,20 @@ impl GrantFixture {
         serde_json::to_value(self).unwrap()
     }
 
-    /// The admit allow of this tenant: its organization and key, and the route the platform
-    /// resolves for it (a second candidate only when the organization allows a fallback).
+    /// The admit allow of this tenant: its organization, key, workspace, creator and priority,
+    /// and the route the platform resolves for it (a second candidate only when the
+    /// organization allows a fallback).
     pub fn admitted(&self) -> cp_client::admit::AdmitAllowed {
         let candidates = if self.fallback_enabled { 2 } else { 1 };
-        crate::admit::allowed_for(
+        let mut body = crate::admit::allowed_for(
             self.organization_id,
             self.api_key_id,
             crate::admit::route(candidates),
-        )
+        );
+        body.identity.workspace_id = cp_client::admit::Id(self.workspace_id);
+        body.identity.created_by_user_id = cp_client::admit::Id(self.created_by_user_id);
+        body.dispatch.request_priority = self.request_priority;
+        body
     }
 }
 

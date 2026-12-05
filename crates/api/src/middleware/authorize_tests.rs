@@ -1,8 +1,8 @@
 use super::*;
 use crate::middleware::admit_input::RouteFamily;
 use cp_client::admit::{
-    AdmissionGrant, Decision, Dispatch, Id, Meter, MeterPrice, RouteCandidate, RouteLimits,
-    ServedProviderType, Status, Tier,
+    AdmissionGrant, Decision, Dispatch, Id, Identity, Meter, MeterPrice, RouteCandidate,
+    RouteLimits, ServedProviderType, Status, Tier,
 };
 use services::metrics::capturing::CapturingMetricsService;
 use wiremock::matchers::any;
@@ -105,8 +105,6 @@ async fn the_identity_answer_becomes_the_request_identity_and_settings() {
         Some(["m1".to_string()].into_iter().collect())
     );
     let policy = granted.policy.expect("a policy");
-    assert!(!policy.admitted);
-    assert_eq!(policy.concurrent_limit, Some(4));
     assert!(!policy.long_context.allows("x"));
     assert!(policy.long_context.allows("y"));
 }
@@ -169,6 +167,7 @@ fn input(family: RouteFamily) -> AdmitInput {
         model: "org/model".into(),
         input_bytes: 10,
         max_tokens: None,
+        input_tokens_est: 3,
     }
 }
 
@@ -180,100 +179,185 @@ fn denial(code: ErrorCode, retry_after_ms: Option<u64>) -> AdmitDenied {
         scope_idx: None,
         reason: None,
         retry_after_ms,
-        request_id: Id(Uuid::nil()),
+        context_limit: None,
+        request_id: Some(Id(Uuid::nil())),
     }
 }
 
-/// Every contract code gives the status and body the local checks gave for the same case;
-/// rate, concurrency and transient refusals carry the platform's retry hint.
+/// The compatibility table: every contract code, the status, error type, exact message and
+/// `Retry-After` the caller gets. Each row is the response cloud-api gave for the same case
+/// before admission decided it; a row whose case did not exist (marked) uses an existing
+/// generic body. The contract's own text never reaches the caller.
 #[test]
-fn each_denial_maps_to_todays_refusal() {
+fn each_code_gives_todays_exact_response() {
     let chat = input(RouteFamily::Chat);
-    let cases: [(ErrorCode, u16, &str, Option<u64>); 18] = [
-        (ErrorCode::InvalidKey, 401, "invalid_api_key", None),
-        (ErrorCode::KeyRevoked, 401, "invalid_api_key", None),
-        (ErrorCode::Inactive, 401, "invalid_api_key", None),
-        (ErrorCode::BudgetExhausted, 402, "no_credits", None),
-        (ErrorCode::Debt, 402, "no_credits", None),
-        (ErrorCode::LimitZero, 402, "no_limit_configured", None),
+    let model_refusal = "Model 'org/model' not found. It's not a valid model name or alias.";
+    let unavailable = "Key verification is temporarily unavailable";
+    let internal = "Internal server error";
+    // (code, status, type, message, Retry-After from the denial's 2.5 s hint)
+    let table: [(ErrorCode, u16, &str, &str, Option<u64>); 19] = [
+        (
+            ErrorCode::InvalidKey,
+            401,
+            "invalid_api_key",
+            "Invalid or expired API key",
+            None,
+        ),
+        (
+            ErrorCode::KeyRevoked,
+            401,
+            "invalid_api_key",
+            "Invalid or expired API key",
+            None,
+        ),
+        (
+            ErrorCode::Inactive,
+            401,
+            "invalid_api_key",
+            "Invalid or expired API key",
+            None,
+        ),
+        (
+            ErrorCode::BudgetExhausted,
+            402,
+            "no_credits",
+            "No credits available. Please purchase credits to use the API.",
+            None,
+        ),
+        (
+            ErrorCode::Debt,
+            402,
+            "no_credits",
+            "No credits available. Please purchase credits to use the API.",
+            None,
+        ),
+        (
+            ErrorCode::LimitZero,
+            402,
+            "no_limit_configured",
+            "No spending limit configured. Please contact support to set up credits.",
+            None,
+        ),
         (
             ErrorCode::InsufficientBudget,
             402,
             "insufficient_credits",
+            "Credit limit exceeded. Please purchase more credits.",
             None,
         ),
         (
             ErrorCode::ModelNotAllowed,
             400,
             "invalid_request_error",
+            model_refusal,
             None,
         ),
-        (ErrorCode::ModelNotFound, 400, "invalid_request_error", None),
-        (ErrorCode::RateLimited, 429, "rate_limit_exceeded", Some(3)),
+        (
+            ErrorCode::ModelNotFound,
+            400,
+            "invalid_request_error",
+            model_refusal,
+            None,
+        ),
+        (
+            ErrorCode::ContextLengthExceeded,
+            400,
+            "invalid_request_error",
+            "This request needs more context than this model allows for your organization \
+             (limit: 202752 tokens).",
+            None,
+        ),
+        (
+            ErrorCode::RateLimited,
+            429,
+            "rate_limit_exceeded",
+            "Rate limit exceeded",
+            Some(3),
+        ),
         (
             ErrorCode::ConcurrencyLimited,
             429,
             "rate_limit_exceeded",
+            "Concurrent request limit exceeded for model org/model.",
             Some(3),
         ),
+        // Marked: no such case before admission.
         (
             ErrorCode::InvalidRequest,
             400,
             "invalid_request_error",
+            "Invalid request",
             None,
         ),
         (
             ErrorCode::RequestIdReused,
             500,
             "internal_server_error",
+            internal,
             None,
         ),
-        (ErrorCode::AttemptReused, 500, "internal_server_error", None),
+        (
+            ErrorCode::AttemptReused,
+            500,
+            "internal_server_error",
+            internal,
+            None,
+        ),
         (
             ErrorCode::RequestIdConflict,
             500,
             "internal_server_error",
+            internal,
             None,
         ),
-        (ErrorCode::NoRoute, 503, "service_unavailable", Some(3)),
+        (
+            ErrorCode::NoRoute,
+            503,
+            "service_unavailable",
+            unavailable,
+            Some(3),
+        ),
         (
             ErrorCode::AdmissionRebuilding,
             503,
             "service_unavailable",
+            unavailable,
             Some(3),
         ),
         (
             ErrorCode::AdmissionUnavailable,
             503,
             "service_unavailable",
+            unavailable,
             Some(3),
         ),
     ];
-    for (code, status, error_type, retry) in cases {
-        let got = refusal(&denial(code, Some(2_500)), &chat, Uuid::nil());
+    for code in ErrorCode::ALL {
+        assert_eq!(
+            table.iter().filter(|row| row.0 == code).count(),
+            1,
+            "one row per contract code: {code:?}"
+        );
+    }
+    for (code, status, error_type, message, retry) in table {
+        let mut sent = denial(code, Some(2_500));
+        if code == ErrorCode::ContextLengthExceeded {
+            sent.context_limit = Some(202_752);
+        }
+        let got = refusal(&sent, &chat, Uuid::nil());
         assert_eq!(got.status.as_u16(), status, "{code:?}");
         assert_eq!(got.body.error.r#type, error_type, "{code:?}");
+        assert_eq!(got.body.error.message, message, "{code:?}");
+        assert_ne!(got.body.error.message, code.message(), "{code:?}");
         assert_eq!(got.retry_after_secs, retry, "{code:?}");
     }
-    // Today's exact texts for the refusals tests assert.
-    let text = |code| {
-        refusal(&denial(code, None), &chat, Uuid::nil())
-            .body
-            .error
-            .message
-    };
-    assert_eq!(text(ErrorCode::InvalidKey), "Invalid or expired API key");
+    // The context refusal carries today's code too.
+    let mut sent = denial(ErrorCode::ContextLengthExceeded, None);
+    sent.context_limit = Some(1_000);
+    let got = refusal(&sent, &chat, Uuid::nil());
     assert_eq!(
-        text(ErrorCode::BudgetExhausted),
-        "No credits available. Please purchase credits to use the API."
-    );
-    assert_eq!(
-        text(ErrorCode::LimitZero),
-        "No spending limit configured. Please contact support to set up credits."
-    );
-    assert_eq!(
-        text(ErrorCode::AdmissionUnavailable),
-        "Key verification is temporarily unavailable"
+        got.body.error.code.as_deref(),
+        Some("context_length_exceeded")
     );
 }
 
@@ -324,7 +408,14 @@ fn allowed(candidates: usize) -> AdmitAllowed {
         tier: Tier::Headroom,
         org_id: Id(Uuid::parse_str(ORG).unwrap()),
         api_key_id: Id(Uuid::parse_str(KEY).unwrap()),
-        dispatch: Dispatch::default(),
+        identity: Identity {
+            workspace_id: Id(Uuid::parse_str(WORKSPACE).unwrap()),
+            created_by_user_id: Id(Uuid::from_u128(4)),
+        },
+        dispatch: Dispatch {
+            request_priority: -2,
+            ..Dispatch::default()
+        },
         admission: AdmissionGrant {
             est_micro: 1,
             est_tokens: 1,
@@ -344,25 +435,26 @@ fn allowed(candidates: usize) -> AdmitAllowed {
     }
 }
 
-/// The key context of an admitted request carries the answer's ids, leaves what the answer
-/// does not carry empty, and records that admission decided model access and concurrency.
+/// The key context of an admitted request comes from the answer alone: ids from its identity,
+/// the priority from its dispatch fields, and a policy that leaves model access and the
+/// long-context tier to admission.
 #[test]
 fn an_admitted_key_context_comes_from_the_answer_alone() {
     let one = authenticated_from_admit(&allowed(1));
     assert_eq!(one.organization.id.0.to_string(), ORG);
     assert_eq!(one.workspace.organization_id.0.to_string(), ORG);
     assert_eq!(one.api_key.id.0, KEY);
-    assert_eq!(one.workspace.id.0, Uuid::nil());
-    assert_eq!(one.api_key.created_by_user_id.0, Uuid::nil());
-    assert_eq!(one.organization.request_priority, 0);
+    assert_eq!(one.workspace.id.0.to_string(), WORKSPACE);
+    assert_eq!(one.api_key.workspace_id.0.to_string(), WORKSPACE);
+    assert_eq!(one.api_key.created_by_user_id.0, Uuid::from_u128(4));
+    assert_eq!(one.organization.request_priority, -2);
     assert_eq!(one.organization.allowed_models(), None);
     assert!(!one.organization.fallback_enabled(), "one candidate");
     let policy = one.policy.expect("a policy");
-    assert!(policy.admitted);
     assert_eq!(policy.allowed_models, None);
     assert!(
-        !policy.long_context.allows("m"),
-        "no policy in the answer: closed"
+        policy.long_context.allows("m"),
+        "admission decides the limit"
     );
 
     let two = authenticated_from_admit(&allowed(2));

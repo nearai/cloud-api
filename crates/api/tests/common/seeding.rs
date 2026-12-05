@@ -450,26 +450,6 @@ pub async fn seed_api_key(workspace_id: &str, name: String, session_id: &str) ->
     }
 }
 
-/// Set the spend limit of an API key created by seeding, in nano-dollars. Call it before the
-/// key's first request: the authenticated key is cached after that.
-pub async fn seed_api_key_spend_limit(api_key_id: &str, amount_nano_dollars: i64) {
-    let database = seed_database().await;
-    let api_key_id = Uuid::parse_str(api_key_id).expect("API key id must be a UUID");
-    let client = database
-        .pool()
-        .get()
-        .await
-        .expect("Failed to get database connection");
-    let updated = client
-        .execute(
-            "UPDATE api_keys SET spend_limit = $1 WHERE id = $2",
-            &[&amount_nano_dollars, &api_key_id],
-        )
-        .await
-        .expect("Failed to seed API key spend limit");
-    assert_eq!(updated, 1, "API key not found: {api_key_id}");
-}
-
 fn usd_price(amount: i64) -> DecimalPrice {
     DecimalPrice {
         amount,
@@ -944,25 +924,6 @@ pub async fn seed_pricing_change_raw_text_pricing(change_id: Uuid, profile: &ser
     for models_service in registered_models_services() {
         models_service.invalidate_models_cache().await;
     }
-}
-
-/// Set an organization's scheduler request priority (`organizations.request_priority`,
-/// -1000..=1000, default 0), as the admin priority update did. The API key's organization is
-/// read when the key is first used and cached for 30 s by the real auth service, so call it
-/// before the organization's first request, or give each priority its own organization.
-pub async fn seed_request_priority(org_id: &str, priority: i32) {
-    let database = seed_database().await;
-    let organization_id = Uuid::parse_str(org_id).expect("organization id must be a UUID");
-    let client = database.pool().get().await.expect("database connection");
-    let updated = client
-        .execute(
-            "UPDATE organizations SET request_priority = $2, updated_at = NOW()
-             WHERE id = $1 AND is_active = true",
-            &[&organization_id, &priority],
-        )
-        .await
-        .expect("Failed to seed request priority");
-    assert_eq!(updated, 1, "Organization not found: {organization_id}");
 }
 
 async fn model_id_by_name(model_name: &str) -> Uuid {

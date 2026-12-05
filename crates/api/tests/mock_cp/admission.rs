@@ -198,7 +198,8 @@ async fn routes_that_are_not_metered_ask_for_the_identity_scope() {
 #[tokio::test]
 async fn a_grant_for_an_inactive_key_workspace_or_organization_is_401() {
     let stack = Stack::start().await;
-    let cases: [(&str, fn(&mut GrantFixture), &str); 3] = [
+    type Deactivate = fn(&mut GrantFixture);
+    let cases: [(&str, Deactivate, &str); 3] = [
         (
             "inactivekey",
             |g| g.api_key_active = false,

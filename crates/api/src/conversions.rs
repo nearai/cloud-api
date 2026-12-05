@@ -95,7 +95,7 @@ impl From<ChatCompletionRequest> for ChatCompletionParams {
             .and_then(|v| serde_json::from_value::<StreamOptions>(v).ok());
 
         Self {
-            placement: Default::default(),
+            routing: Default::default(),
             // This conversion has no authenticated org context. Production
             // completion routes supply organization priority through the service.
             request_priority: 0,

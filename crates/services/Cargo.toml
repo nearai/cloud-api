@@ -19,7 +19,6 @@ anyhow = "1.0"
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 inference_providers = { path = "../inference_providers" }
-placement = { path = "../placement" }
 tinfoil_provenance = { path = "../tinfoil_provenance" }
 arc-swap = "1.9.1"
 futures = "0.3"
@@ -61,10 +60,8 @@ aws-sdk-sqs = { version = "=1.97.0", default-features = false, features = ["defa
 cloud-platform-events = { git = "https://github.com/nearai/cloud-platform-events", tag = "v3.0.0" }
 # Encryption for file storage
 aes-gcm = "0.11"
-# HMAC for session token signing and affinity keys
+# HMAC for session token signing
 hmac = "0.13"
-# HKDF for deriving the placement affinity/pin secrets
-hkdf = "0.13"
 sha2 = "0.11"
 # SEV-SNP report verification (attestation/snp.rs). x509-parser's `verify`
 # feature (ring) checks the AMD ARK/ASK/VCEK RSASSA-PSS-SHA384 and ECDSA-P384

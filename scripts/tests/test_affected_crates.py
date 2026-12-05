@@ -16,9 +16,9 @@ def packages(*paths):
 
 class Select(unittest.TestCase):
     def test_leaf_crate_change_reaches_its_dependents(self):
-        result = packages("crates/placement/src/lib.rs")
+        result = packages("crates/inference_providers/src/lib.rs")
         self.assertFalse(result["full"])
-        self.assertTrue({"placement", "inference_providers", "services", "database", "api"} <= result["packages"])
+        self.assertTrue({"inference_providers", "services", "database", "api"} <= result["packages"])
         self.assertNotIn("config", result["packages"])
 
     def test_top_crate_change_stays_local(self):

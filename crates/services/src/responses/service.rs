@@ -1000,11 +1000,8 @@ impl ResponseServiceImpl {
         // with its id, and carried to the write.
         let minted_inference_id = crate::usage_sink::mint();
 
-        // `session_hint` stays None: /responses does not read or forward
-        // `x-session-id` (unlike /chat/completions).
         let completion_request = CompletionRequest {
             request_priority: process_context.request_priority,
-            session_hint: None,
             request_id: process_context.request_id,
             model: process_context.request.model.clone(),
             messages: messages.to_vec(),

@@ -3,7 +3,6 @@
 //! Verifies TDX quotes, report_data bindings (signing address + TLS fingerprint),
 //! image hashes, and GPU evidence from attestation reports returned by inference-proxy.
 
-use ed25519_dalek::VerifyingKey;
 use futures_util::StreamExt;
 use jsonwebtoken::{decode, decode_header, jwk::JwkSet, Algorithm, DecodingKey, Validation};
 use sha2::Digest;
@@ -37,40 +36,12 @@ pub struct VerifiedAttestation {
     pub compose_hash: Option<String>,
     /// GPU verification verdict (e.g., "PASS"), if GPU evidence was present.
     pub gpu_verdict: Option<String>,
-    /// The host's per-boot replica-report signing key, extracted from the
-    /// `nearai-replica-report-key-v1` RTMR3 runtime event, if present and
-    /// well-formed. See [`ReplicaReportKey`] for what is and isn't checked.
-    pub replica_report_key: Option<ReplicaReportKey>,
-}
-
-/// The host's per-boot ed25519 replica-report signing key, bound into RTMR3
-/// via the `nearai-replica-report-key-v1` dstack event. Mirrors the fields of
-/// the proxy's signed JSON payload for that event.
-///
-/// Trust boundary: the whole payload is bound into RTMR3, so it is exactly
-/// what the attested workload emitted. Attestation itself validates only the
-/// key: a valid, non-weak ed25519 point whose hash equals `key_id`.
-/// `boot_id` and `host_id` are the workload's own claims and are not checked
-/// against any request or discovery context here. Placement associates the
-/// key with this `host_id` and checks the signed frame's host against the
-/// Valkey key. It tracks the signed frame's `boot_id` for replay protection
-/// and cache invalidation; it does not compare it with this event's `boot_id`.
-///
-/// `Debug` is safe here: every field is an ID or a public key, never customer
-/// content.
-#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
-pub struct ReplicaReportKey {
-    pub key_id: String,
-    pub public_key_hex: String,
-    pub boot_id: String,
-    pub host_id: String,
 }
 
 /// Data extracted from the RTMR3-verified event log.
 struct EventLogData {
     os_image_hash: Option<String>,
     compose_hash: Option<String>,
-    replica_report_key: Option<ReplicaReportKey>,
 }
 
 /// dstack runtime event type constant (0x08000001).
@@ -281,7 +252,6 @@ impl AttestationVerifier {
             os_image_hash: event_log_data.os_image_hash,
             compose_hash: event_log_data.compose_hash,
             gpu_verdict,
-            replica_report_key: event_log_data.replica_report_key,
         })
     }
 
@@ -484,12 +454,6 @@ impl AttestationVerifier {
         // A missing measurement stays `None` (the image check then fails when
         // an allowlist is enforced).
         //
-        // The replica report key is emitted post-boot by inference-proxy, so
-        // it is taken only from events AFTER `system-ready` (last VALID event
-        // wins; an invalid later event does not clear an earlier valid one).
-        // This relies on only inference-proxy mounting dstack.sock; revisit
-        // if that changes.
-        //
         // Note: the extracted os-image-hash only gates verification when
         // ALLOWED_IMAGE_HASHES is set (see `check_os_image_hash`).
         let ready_idx = bound_events
@@ -502,7 +466,6 @@ impl AttestationVerifier {
             })?;
         let mut os_image_hash = None;
         let mut compose_hash = None;
-        let mut replica_report_key = None;
         for (idx, event) in bound_events.iter().enumerate() {
             let post_boot = idx > ready_idx;
             match event.name.as_str() {
@@ -523,14 +486,6 @@ impl AttestationVerifier {
                         ));
                     }
                 }
-                placement::consts::KEY_EVENT if !post_boot => {
-                    tracing::debug!("replica report key event before system-ready: ignored");
-                }
-                placement::consts::KEY_EVENT => {
-                    if let Some(key) = parse_replica_report_key(&event.payload_hex) {
-                        replica_report_key = Some(key);
-                    }
-                }
                 _ => {}
             }
         }
@@ -538,7 +493,6 @@ impl AttestationVerifier {
         Ok(EventLogData {
             os_image_hash,
             compose_hash,
-            replica_report_key,
         })
     }
 
@@ -714,72 +668,6 @@ impl AttestationVerifier {
 
         Ok(Some(verdict))
     }
-}
-
-/// Parse and validate a `nearai-replica-report-key-v1` event payload.
-///
-/// `event_payload` is the hex encoding of the proxy's signed JSON
-/// `{key_id, public_key_hex, boot_id, host_id}`. Returns
-/// `None` on any malformed input (bad hex, bad JSON, bad public key length,
-/// blank host/boot IDs, invalid curve point, or a `key_id` that doesn't hash
-/// back to the public key) — never fatal to attestation. Only the error *kind* is logged, never
-/// the payload.
-fn parse_replica_report_key(event_payload: &str) -> Option<ReplicaReportKey> {
-    let json_bytes = match hex::decode(event_payload) {
-        Ok(b) => b,
-        Err(_) => {
-            tracing::debug!("replica report key event: bad hex");
-            return None;
-        }
-    };
-
-    let payload: ReplicaReportKey = match serde_json::from_slice(&json_bytes) {
-        Ok(p) => p,
-        Err(_) => {
-            tracing::debug!("replica report key event: bad json");
-            return None;
-        }
-    };
-
-    if payload.host_id.trim().is_empty() || payload.boot_id.trim().is_empty() {
-        tracing::debug!("replica report key event: blank host or boot id");
-        return None;
-    }
-
-    let pk_bytes = match hex::decode(&payload.public_key_hex) {
-        Ok(b) => b,
-        Err(_) => {
-            tracing::debug!("replica report key event: bad public key hex");
-            return None;
-        }
-    };
-    let pk_array: [u8; 32] = match pk_bytes.try_into() {
-        Ok(a) => a,
-        Err(_) => {
-            tracing::debug!("replica report key event: invalid public key length");
-            return None;
-        }
-    };
-    let verifying_key = match VerifyingKey::from_bytes(&pk_array) {
-        Ok(vk) => vk,
-        Err(_) => {
-            tracing::debug!("replica report key event: invalid public key point");
-            return None;
-        }
-    };
-    // A low-order (weak) key decodes fine but lets a forged signature verify
-    // arbitrary bytes; never accept one as a report signing key.
-    if verifying_key.is_weak() {
-        tracing::debug!("replica report key event: weak public key");
-        return None;
-    }
-
-    if placement::frame::key_id(&verifying_key) != payload.key_id {
-        tracing::debug!("replica report key event: key_id mismatch");
-        return None;
-    }
-
-    Some(payload)
 }
 
 #[async_trait::async_trait]
@@ -1309,69 +1197,7 @@ pub enum AttestationVerificationError {
 mod tests {
     use super::*;
     use base64::Engine;
-    use ed25519_dalek::SigningKey;
     use serde_json::json;
-
-    // --- Replica report key event ----------------------------------------
-
-    /// Deterministic test keypair for replica report events.
-    fn test_signing_key(seed: u8) -> SigningKey {
-        SigningKey::from_bytes(&[seed; 32])
-    }
-
-    fn replica_report_key_payload(vk: &VerifyingKey, boot_id: &str) -> ReplicaReportKey {
-        ReplicaReportKey {
-            key_id: placement::frame::key_id(vk),
-            public_key_hex: hex::encode(vk.as_bytes()),
-            boot_id: boot_id.to_string(),
-            host_id: "host-1".to_string(),
-        }
-    }
-
-    /// `ReplicaReportKey` derives only `Deserialize` (matching the brief), so
-    /// tests build the wire JSON by hand rather than serializing the struct.
-    fn hex_payload(key: &ReplicaReportKey) -> String {
-        let value = json!({
-            "key_id": key.key_id,
-            "public_key_hex": key.public_key_hex,
-            "boot_id": key.boot_id,
-            "host_id": key.host_id,
-        });
-        hex::encode(serde_json::to_vec(&value).unwrap())
-    }
-
-    /// The exact shape inference-proxy #274's `event_payload` emits.
-    #[test]
-    fn payload_from_proxy_274_parses() {
-        let vk = test_signing_key(7).verifying_key();
-        let json = json!({
-            "key_id": placement::frame::key_id(&vk),
-            "public_key_hex": hex::encode(vk.as_bytes()),
-            "boot_id": "boot-1",
-            "host_id": "host-a",
-        });
-        let parsed = parse_replica_report_key(&hex::encode(serde_json::to_vec(&json).unwrap()))
-            .expect("proxy payload parses");
-        assert_eq!(parsed.host_id, "host-a");
-        assert_eq!(parsed.boot_id, "boot-1");
-        assert_eq!(parsed.key_id, placement::frame::key_id(&vk));
-    }
-
-    #[test]
-    fn old_payload_with_model_still_parses_ignoring_extras() {
-        let vk = test_signing_key(8).verifying_key();
-        let json = json!({
-            "key_id": placement::frame::key_id(&vk),
-            "public_key_hex": hex::encode(vk.as_bytes()),
-            "boot_id": "boot-1",
-            "host_id": "host-a",
-            "model": "some/model",
-            "replica_ids": ["r1", "r2"],
-        });
-        let parsed = parse_replica_report_key(&hex::encode(serde_json::to_vec(&json).unwrap()))
-            .expect("old payload parses, extras ignored");
-        assert_eq!(parsed.host_id, "host-a");
-    }
 
     /// Compute the digest production uses for a runtime event:
     /// `SHA384(event_type_le || ":" || event_name || ":" || payload_bytes)`.
@@ -1475,31 +1301,6 @@ mod tests {
         let mut report = serde_json::Map::new();
         report.insert("event_log".to_string(), json!(entries));
         report
-    }
-
-    #[test]
-    fn replica_key_event_is_parsed_and_last_wins() {
-        let vk_stale = test_signing_key(7).verifying_key();
-        let vk_current = test_signing_key(9).verifying_key();
-        let stale = replica_report_key_payload(&vk_stale, "boot-stale");
-        let current = replica_report_key_payload(&vk_current, "boot-current");
-
-        let events = vec![
-            runtime_event("os-image-hash", &hex::encode(b"image-hash-value")),
-            runtime_event("compose-hash", &hex::encode(b"compose-hash-value")),
-            ready(),
-            // Digest set to the computed value, so the stored-digest-matches
-            // check runs alongside the key event, not just the computed one.
-            runtime_event_with_digest(placement::consts::KEY_EVENT, &hex_payload(&stale)),
-            runtime_event_with_digest(placement::consts::KEY_EVENT, &hex_payload(&current)),
-        ];
-        let rtmr3 = replay_rtmr3(&events);
-        let report = event_log_report(&events);
-
-        let result = verifier()
-            .verify_rtmr3_and_extract(&report, &rtmr3)
-            .unwrap();
-        assert_eq!(result.replica_report_key, Some(current));
     }
 
     fn ready() -> EventLogEntry {
@@ -1637,16 +1438,6 @@ mod tests {
     }
 
     #[test]
-    fn key_event_before_system_ready_is_ignored() {
-        let key = replica_report_key_payload(&test_signing_key(7).verifying_key(), "boot-1");
-        let r = extract_ok(&[
-            runtime_event(placement::consts::KEY_EVENT, &hex_payload(&key)),
-            ready(),
-        ]);
-        assert_eq!(r.replica_report_key, None);
-    }
-
-    #[test]
     fn missing_boot_image_hash_fails_enforced_allowlist() {
         let allowed = hexb(b"allowlisted-image-hash");
         let v = AttestationVerifier::new(HashSet::from([allowed.clone()]), None, false);
@@ -1675,7 +1466,6 @@ mod tests {
 
     #[test]
     fn realistic_prod_ordered_log_passes() {
-        let key = replica_report_key_payload(&test_signing_key(7).verifying_key(), "boot-1");
         let events = vec![
             runtime_event("system-preparing", ""),
             runtime_event("app-id", &hexb(b"app")),
@@ -1683,48 +1473,24 @@ mod tests {
             runtime_event("instance-id", &hexb(b"inst")),
             runtime_event("boot-mr-done", ""),
             runtime_event("mr-kms", &hexb(b"kms")),
-            runtime_event("os-image-hash", &hexb(b"image-hash-value")),
+            // Stored digest set, so the stored-digest-matches-payload check runs.
+            runtime_event_with_digest("os-image-hash", &hexb(b"image-hash-value")),
             runtime_event("key-provider", &hexb(b"kp")),
             runtime_event("storage-fs", &hexb(b"zfs")),
             ready(),
-            runtime_event_with_digest(placement::consts::KEY_EVENT, &hex_payload(&key)),
         ];
         let r = extract_ok(&events);
         assert_eq!(r.os_image_hash, Some(hexb(b"image-hash-value")));
         assert_eq!(r.compose_hash, Some(hexb(b"compose-hash-value")));
-        assert_eq!(r.replica_report_key, Some(key));
-    }
-
-    #[test]
-    fn key_event_outside_rtmr3_is_ignored() {
-        let vk = test_signing_key(7).verifying_key();
-        let key = replica_report_key_payload(&vk, "boot-1");
-        let mut imr2_key_event = runtime_event(placement::consts::KEY_EVENT, &hex_payload(&key));
-        imr2_key_event.imr = 2;
-        // At least one imr==3 event is required for replay to succeed.
-        let os_event = runtime_event("os-image-hash", &hex::encode(b"image-hash-value"));
-
-        let events = vec![imr2_key_event, os_event, ready()];
-        let rtmr3 = replay_rtmr3(&events);
-        let report = event_log_report(&events);
-
-        let result = verifier()
-            .verify_rtmr3_and_extract(&report, &rtmr3)
-            .unwrap();
-        assert_eq!(result.replica_report_key, None);
     }
 
     #[test]
     fn unknown_event_still_verifies() {
-        let vk = test_signing_key(7).verifying_key();
-        let key = replica_report_key_payload(&vk, "boot-1");
-
         let events = vec![
             runtime_event("os-image-hash", &hex::encode(b"image-hash-value")),
             runtime_event("compose-hash", &hex::encode(b"compose-hash-value")),
             runtime_event("some-unrecognized-future-event", &hex::encode(b"anything")),
             ready(),
-            runtime_event(placement::consts::KEY_EVENT, &hex_payload(&key)),
         ];
         let rtmr3 = replay_rtmr3(&events);
         let report = event_log_report(&events);
@@ -1738,150 +1504,6 @@ mod tests {
             result.os_image_hash.as_deref(),
             Some(hex::encode(b"image-hash-value")).as_deref()
         );
-        assert_eq!(result.replica_report_key, Some(key));
-    }
-
-    #[test]
-    fn malformed_key_payload_is_ignored_not_fatal() {
-        let vk = test_signing_key(7).verifying_key();
-        let valid = replica_report_key_payload(&vk, "boot-valid");
-
-        let mut blank_host = valid.clone();
-        blank_host.host_id = " ".to_string();
-        let mut blank_boot = valid.clone();
-        blank_boot.boot_id.clear();
-
-        let events = vec![
-            ready(),
-            runtime_event(placement::consts::KEY_EVENT, &hex_payload(&valid)),
-            // Later event: valid hex, but not valid JSON for ReplicaReportKey.
-            runtime_event(placement::consts::KEY_EVENT, &hex::encode(b"not json")),
-            runtime_event(placement::consts::KEY_EVENT, &hex_payload(&blank_host)),
-            runtime_event(placement::consts::KEY_EVENT, &hex_payload(&blank_boot)),
-        ];
-        let rtmr3 = replay_rtmr3(&events);
-        let report = event_log_report(&events);
-
-        // Malformed payload must not be fatal to verification, and must not
-        // clear the earlier valid key (last VALID event wins).
-        let result = verifier()
-            .verify_rtmr3_and_extract(&report, &rtmr3)
-            .unwrap();
-        assert_eq!(result.replica_report_key, Some(valid));
-    }
-
-    #[test]
-    fn malformed_key_encodings_are_ignored_not_fatal() {
-        let vk = test_signing_key(7).verifying_key();
-        let valid = replica_report_key_payload(&vk, "boot-valid");
-
-        // A 32-byte value that is not a valid curve point.
-        let off_curve = (0u8..=255)
-            .map(|b| {
-                let mut a = [0u8; 32];
-                a[0] = b;
-                a[31] = 0x7f;
-                a
-            })
-            .find(|a| VerifyingKey::from_bytes(a).is_err())
-            .expect("some 32-byte value must fail point decompression");
-        // The identity point decodes but is a weak (low-order) key.
-        let mut identity = [0u8; 32];
-        identity[0] = 1;
-
-        let with_pk = |pk_hex: String| ReplicaReportKey {
-            public_key_hex: pk_hex,
-            ..valid.clone()
-        };
-        let malformed = vec![
-            with_pk("zz".repeat(32)),                   // invalid public-key hex
-            with_pk(hex::encode(&vk.as_bytes()[..31])), // too short
-            with_pk(hex::encode([vk.as_bytes().as_slice(), &[0u8]].concat())), // too long
-            with_pk(hex::encode(off_curve)),            // invalid curve point
-            with_pk(hex::encode(identity)),             // weak key
-            ReplicaReportKey {
-                key_id: "0000000000000000".to_string(), // key_id mismatch
-                ..valid.clone()
-            },
-        ];
-
-        let mut events = vec![
-            ready(),
-            runtime_event(placement::consts::KEY_EVENT, &hex_payload(&valid)),
-        ];
-        for m in &malformed {
-            assert_eq!(parse_replica_report_key(&hex_payload(m)), None);
-            events.push(runtime_event(placement::consts::KEY_EVENT, &hex_payload(m)));
-        }
-        // A payload that is not valid hex parses to no key.
-        assert_eq!(parse_replica_report_key("zz"), None);
-
-        let rtmr3 = replay_rtmr3(&events);
-        let report = event_log_report(&events);
-        let result = verifier()
-            .verify_rtmr3_and_extract(&report, &rtmr3)
-            .unwrap();
-        assert_eq!(result.replica_report_key, Some(valid));
-    }
-
-    #[test]
-    fn blank_report_key_claims_are_rejected() {
-        let vk = test_signing_key(7).verifying_key();
-        let valid = replica_report_key_payload(&vk, "boot-valid");
-        for blank in ["", " \t\n"] {
-            for (field, payload) in [
-                (
-                    "host_id",
-                    ReplicaReportKey {
-                        host_id: blank.to_string(),
-                        ..valid.clone()
-                    },
-                ),
-                (
-                    "boot_id",
-                    ReplicaReportKey {
-                        boot_id: blank.to_string(),
-                        ..valid.clone()
-                    },
-                ),
-            ] {
-                assert_eq!(
-                    parse_replica_report_key(&hex_payload(&payload)),
-                    None,
-                    "blank {field} must not produce a trusted report key"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn public_key_hashes_to_key_id() {
-        let vk = test_signing_key(7).verifying_key();
-        let valid = replica_report_key_payload(&vk, "boot-1");
-        assert_eq!(
-            parse_replica_report_key(&hex_payload(&valid)),
-            Some(valid.clone())
-        );
-
-        // A key_id that doesn't hash back to the public key is a mismatch,
-        // and must be ignored (-> None), not trusted.
-        let mut mismatched = valid;
-        mismatched.key_id = "0000000000000000".to_string();
-        assert_eq!(parse_replica_report_key(&hex_payload(&mismatched)), None);
-    }
-
-    #[test]
-    fn weak_public_key_is_rejected() {
-        // The compressed identity point decodes as a VerifyingKey but is
-        // low-order: a forged signature under it verifies arbitrary bytes.
-        let mut identity = [0u8; 32];
-        identity[0] = 1;
-        let weak = VerifyingKey::from_bytes(&identity).expect("identity decodes");
-        assert!(weak.is_weak());
-        // key_id is consistent with the key, so only the weak-key check can
-        // reject it.
-        let payload = replica_report_key_payload(&weak, "boot-1");
-        assert_eq!(parse_replica_report_key(&hex_payload(&payload)), None);
     }
 
     fn make_jwt(payload: serde_json::Value) -> String {

@@ -51,14 +51,14 @@
 //! error for a request the other tier would have served.
 //!
 //! This module is the only owner of the prompt-size estimate and the tier
-//! boundary ([`base_capacity`]). Placement reads
-//! `ChatCompletionParams.placement` (built by [`placement_context`]); it never
+//! boundary ([`base_capacity`]). Routing reads
+//! `ChatCompletionParams.routing` (built by [`routing_context`]); it never
 //! re-estimates. The service's `estimate_input_tokens` reuses the raw
 //! estimate (without the tier-routing safety factor) for billing and hints.
 
 use std::sync::OnceLock;
 
-use inference_providers::{ChatCompletionParams, PlacementContext};
+use inference_providers::{ChatCompletionParams, RoutingContext};
 
 /// The `extra` key of tool definitions that typed parsing left untouched.
 const EXTRA_TOOLS_KEY: &str = "tools";
@@ -193,7 +193,7 @@ pub(crate) fn base_capacity(caps: impl IntoIterator<Item = Option<u32>>) -> Opti
 }
 
 /// Whether a prompt estimate exceeds the base tier ([`base_capacity`]):
-/// the request's class for placement and the tier-refinement log. Never true
+/// the tier-refinement log's predicate. Never true
 /// for a single-tier model (the metric tag uses [`exceeds_declared_capacity`]).
 pub(crate) fn is_heavy(prompt_tokens: u64, caps: impl IntoIterator<Item = Option<u32>>) -> bool {
     base_capacity(caps).is_some_and(|base| prompt_tokens > u64::from(base))
@@ -211,7 +211,7 @@ pub(crate) fn exceeds_declared_capacity(
         .any(|cap| prompt_tokens > u64::from(cap))
 }
 
-/// The one size formula, shared by the pool's tier sort and placement:
+/// The one size formula, shared by the pool's tier sort and the routing context:
 /// `prompt_tokens = ceil(countable × safety_factor) + uncounted`. Input only:
 /// the requested output length (`max_tokens`) never enters routing, and no
 /// tokenizer is consulted.
@@ -256,19 +256,10 @@ pub(crate) fn systemone_requirement(request: &inference_providers::SystemOneRequ
     })
 }
 
-/// The typed placement context for a chat request: its size
-/// ([`requirement`]) and its class: `prefill_heavy` iff the prompt exceeds
-/// [`base_capacity`]; never for a single-tier model. `caps` are the model's
-/// providers' declared capacities. Keeps the affinity already on `params`.
-pub(crate) fn placement_context(
-    caps: &[Option<u32>],
-    params: &ChatCompletionParams,
-) -> PlacementContext {
-    let prompt_tokens = requirement(&estimate_input(params));
-    PlacementContext {
-        prompt_tokens: Some(prompt_tokens),
-        prefill_heavy: is_heavy(prompt_tokens, caps.iter().copied()),
-        ..params.placement.clone()
+/// The typed routing context for a chat request: its size ([`requirement`]).
+pub(crate) fn routing_context(params: &ChatCompletionParams) -> RoutingContext {
+    RoutingContext {
+        prompt_tokens: Some(requirement(&estimate_input(params))),
     }
 }
 

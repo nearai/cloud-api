@@ -38,7 +38,6 @@ pub(super) fn convert_text_request_to_service(
 
     ServiceCompletionRequest {
         request_priority,
-        session_hint: None,
         request_id,
         model: request.model.clone(),
         messages: vec![CompletionMessage {
@@ -315,7 +314,6 @@ pub(super) async fn completions_inner(
         body_hash,
         request_id,
     );
-    service_request.session_hint = session_hint_from_headers(&headers);
     // This endpoint always converts the provider's chat-completion payload
     // into the legacy completion format, so a provider signature cannot
     // verify the bytes returned to the client.

@@ -2278,20 +2278,6 @@ where
     Ok(Some(Option::deserialize(deserializer)?))
 }
 
-/// Organization usage information (for admin user listing)
-/// All costs use fixed scale of 9 (nano-dollars) and USD currency
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct OrganizationUsage {
-    /// Total amount spent in nano-dollars (scale 9)
-    pub total_spent: i64,
-    /// Human readable total spent, e.g., "$12.50"
-    pub total_spent_display: String,
-    /// Total number of API requests
-    pub total_requests: i64,
-    /// Total number of tokens used
-    pub total_tokens: i64,
-}
-
 /// Immutable admin-token permission across organizations. Read-only tokens can
 /// invoke explicitly approved reads (including pricing/deprecation previews and
 /// database-encryption scans), but cannot mutate business state. Usage
@@ -2343,43 +2329,6 @@ pub struct ModelListResponse {
     pub limit: i64,
     pub offset: i64,
     pub total: i64,
-}
-
-/// Platform service (admin CRUD) — single item
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
-pub struct AdminServiceResponse {
-    pub id: uuid::Uuid,
-    #[serde(rename = "serviceName")]
-    pub service_name: String,
-    #[serde(rename = "displayName")]
-    pub display_name: String,
-    pub description: Option<String>,
-    pub unit: ServiceUnit,
-    /// Price per unit in nano-USD (scale 9).
-    #[serde(rename = "costPerUnit")]
-    pub cost_per_unit: i64,
-    #[serde(rename = "isActive")]
-    pub is_active: bool,
-    #[serde(rename = "createdAt")]
-    pub created_at: Timestamp,
-    #[serde(rename = "updatedAt")]
-    pub updated_at: Timestamp,
-}
-
-impl From<services::admin::PlatformServiceInfo> for AdminServiceResponse {
-    fn from(info: services::admin::PlatformServiceInfo) -> Self {
-        AdminServiceResponse {
-            id: info.id,
-            service_name: info.service_name,
-            display_name: info.display_name,
-            description: info.description,
-            unit: info.unit,
-            cost_per_unit: info.cost_per_unit,
-            is_active: info.is_active,
-            created_at: info.created_at,
-            updated_at: info.updated_at,
-        }
-    }
 }
 
 /// Model with pricing information for admin listing
@@ -3043,21 +2992,6 @@ pub struct UpdateOrganizationLimitsResponse {
     #[serde(rename = "spendLimit")]
     pub spend_limit: SpendLimit,
     pub updated_at: String,
-}
-
-// ============================================
-// Organization Concurrent Limit API Models (Admin)
-// ============================================
-
-// ============================================
-// File Upload Models
-// ============================================
-
-/// Expires after configuration
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
-pub struct ExpiresAfter {
-    pub anchor: String, // "created_at"
-    pub seconds: i64,   // Max: 31536000 (1 year)
 }
 
 #[cfg(test)]

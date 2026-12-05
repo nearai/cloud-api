@@ -193,7 +193,6 @@ pub struct UsageServiceImpl {
     usage_repository: Arc<dyn UsageRepository>,
     model_repository: Arc<dyn ModelRepository>,
     limits_repository: Arc<dyn OrganizationLimitsRepository>,
-    workspace_service: Arc<dyn crate::workspace::WorkspaceServiceTrait>,
     metrics_service: Arc<dyn MetricsServiceTrait>,
     admission_settings: Option<Arc<crate::admin_settings::AdminSettingsService>>,
 }
@@ -344,14 +343,12 @@ impl UsageServiceImpl {
         usage_repository: Arc<dyn UsageRepository>,
         model_repository: Arc<dyn ModelRepository>,
         limits_repository: Arc<dyn OrganizationLimitsRepository>,
-        workspace_service: Arc<dyn crate::workspace::WorkspaceServiceTrait>,
         metrics_service: Arc<dyn MetricsServiceTrait>,
     ) -> Self {
         Self {
             usage_repository,
             model_repository,
             limits_repository,
-            workspace_service,
             metrics_service,
             admission_settings: None,
         }
@@ -863,145 +860,6 @@ impl UsageServiceTrait for UsageServiceImpl {
         }
     }
 
-    /// Get current balance for an organization
-    async fn get_balance(
-        &self,
-        organization_id: Uuid,
-    ) -> Result<Option<OrganizationBalanceInfo>, UsageError> {
-        let balance = self
-            .usage_repository
-            .get_balance(organization_id)
-            .await
-            .map_err(|e| UsageError::InternalError(format!("Failed to get balance: {e}")))?;
-
-        Ok(balance.map(|b| OrganizationBalanceInfo {
-            organization_id: b.organization_id,
-            total_spent: b.total_spent,
-            legacy_unattributed_amount: b.legacy_unattributed_amount,
-            last_usage_at: b.last_usage_at,
-            total_requests: b.total_requests,
-            total_tokens: b.total_tokens,
-            updated_at: b.updated_at,
-        }))
-    }
-
-    /// Get usage history for an organization
-    async fn get_usage_history(
-        &self,
-        organization_id: Uuid,
-        limit: Option<i64>,
-        offset: Option<i64>,
-    ) -> Result<(Vec<UsageLogEntry>, i64), UsageError> {
-        let (logs, total) = self
-            .usage_repository
-            .get_usage_history(organization_id, limit, offset)
-            .await
-            .map_err(|e| {
-                if crate::common::is_query_timeout(&e) {
-                    UsageError::ReportingTimeout
-                } else {
-                    UsageError::InternalError(format!("Failed to get usage history: {e}"))
-                }
-            })?;
-
-        Ok((logs, total))
-    }
-
-    /// Get current spending limit for an organization
-    async fn get_limit(
-        &self,
-        organization_id: Uuid,
-    ) -> Result<Option<OrganizationLimit>, UsageError> {
-        let limit = self
-            .limits_repository
-            .get_current_limits(organization_id)
-            .await
-            .map_err(|e| UsageError::InternalError(format!("Failed to get limits: {e}")))?;
-
-        Ok(limit)
-    }
-
-    async fn get_credit_limits(
-        &self,
-        organization_id: Uuid,
-    ) -> Result<Vec<OrganizationCreditLimit>, UsageError> {
-        self.limits_repository
-            .get_current_limit_breakdown(organization_id)
-            .await
-            .map_err(|e| UsageError::InternalError(format!("Failed to get limits: {e}")))
-    }
-
-    /// Get usage history for a specific API key
-    async fn get_usage_history_by_api_key(
-        &self,
-        api_key_id: Uuid,
-        credit_type: Option<&str>,
-        limit: Option<i64>,
-        offset: Option<i64>,
-    ) -> Result<(Vec<UsageLogEntry>, i64), UsageError> {
-        let (logs, total) = self
-            .usage_repository
-            .get_usage_history_by_api_key(api_key_id, credit_type, limit, offset)
-            .await
-            .map_err(|e| {
-                UsageError::InternalError(format!("Failed to get API key usage history: {e}"))
-            })?;
-
-        Ok((logs, total))
-    }
-
-    /// Get usage history for a specific API key with permission checking
-    async fn get_api_key_usage_history_with_permissions(
-        &self,
-        workspace_id: Uuid,
-        api_key_id: Uuid,
-        user_id: Uuid,
-        credit_type: Option<&str>,
-        limit: Option<i64>,
-        offset: Option<i64>,
-    ) -> Result<(Vec<UsageLogEntry>, i64), UsageError> {
-        // Check if the user has permission to access this workspace's API keys
-        let can_access = self
-            .workspace_service
-            .can_manage_api_keys(
-                crate::workspace::WorkspaceId(workspace_id),
-                crate::auth::UserId(user_id),
-            )
-            .await
-            .map_err(|e| {
-                UsageError::InternalError(format!("Failed to check workspace permissions: {e}"))
-            })?;
-
-        if !can_access {
-            return Err(UsageError::Unauthorized(
-                "Access denied to this workspace".to_string(),
-            ));
-        }
-
-        // Get the API key through the workspace service to verify it exists and belongs to the workspace
-        let _api_key = self
-            .workspace_service
-            .get_api_key(
-                crate::workspace::WorkspaceId(workspace_id),
-                crate::workspace::ApiKeyId(api_key_id.to_string()),
-                crate::auth::UserId(user_id),
-            )
-            .await
-            .map_err(|e| UsageError::InternalError(format!("Failed to get API key: {e}")))?
-            .ok_or_else(|| {
-                UsageError::NotFound("API key not found in this workspace".to_string())
-            })?;
-
-        // Get the usage history
-        let (logs, total) = self
-            .usage_repository
-            .get_usage_history_by_api_key(api_key_id, credit_type, limit, offset)
-            .await
-            .map_err(|e| UsageError::InternalError(format!("Failed to get usage history: {e}")))?;
-
-        Ok((logs, total))
-    }
-
     /// Get costs by inference IDs (for HuggingFace billing integration).
     /// Returns entries for the found inference IDs only.
     async fn get_costs_by_inference_ids(
@@ -1034,42 +892,6 @@ impl UsageServiceTrait for UsageServiceImpl {
         }
 
         Ok(results)
-    }
-
-    async fn get_usage_by_model(
-        &self,
-        organization_id: Uuid,
-        start_date: jiff::Timestamp,
-        end_date: Option<jiff::Timestamp>,
-    ) -> Result<Vec<UsageByModelEntry>, UsageError> {
-        self.usage_repository
-            .get_usage_by_model(organization_id, start_date, end_date)
-            .await
-            .map_err(|e| {
-                if crate::common::is_query_timeout(&e) {
-                    UsageError::ReportingTimeout
-                } else {
-                    UsageError::InternalError(format!("Failed to get usage by model: {e}"))
-                }
-            })
-    }
-
-    async fn list_inference_usage_history(
-        &self,
-        query: InferenceUsageHistoryQuery,
-    ) -> Result<(Vec<InferenceUsageReportRow>, i64), UsageError> {
-        self.usage_repository
-            .list_inference_usage_history(query)
-            .await
-            .map_err(|e| {
-                if crate::common::is_query_timeout(&e) {
-                    UsageError::ReportingTimeout
-                } else {
-                    UsageError::InternalError(format!(
-                        "Failed to list inference usage history: {e}"
-                    ))
-                }
-            })
     }
 }
 

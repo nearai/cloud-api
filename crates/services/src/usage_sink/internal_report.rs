@@ -14,9 +14,9 @@ use super::{installed, METRIC_PUBLISHED, METRIC_PUBLISH_EXHAUSTED};
 pub const METRIC_ADMISSION_ID_IGNORED: &str = "cloud_api.internal_usage.admission_id_ignored";
 use crate::metrics::MetricsServiceTrait;
 use crate::usage::{
-    InferenceCost, InferenceUsageHistoryQuery, InferenceUsageReportRow, ModelRepository,
-    OrganizationBalanceInfo, OrganizationLimitsRepository, RecordUsageDbRequest, UsageByModelEntry,
-    UsageError, UsageLogEntry, UsageRepository, UsageServiceImpl, UsageServiceTrait,
+    InferenceCost, ModelRepository, OrganizationBalanceInfo, OrganizationLimitsRepository,
+    RecordUsageDbRequest, UsageError, UsageLogEntry, UsageRepository, UsageServiceImpl,
+    UsageServiceTrait,
 };
 
 /// A usage repository that writes nothing: it answers a write with the entry the write
@@ -70,23 +70,6 @@ impl UsageRepository for DryRunRepository {
     async fn get_balance(&self, _: Uuid) -> anyhow::Result<Option<OrganizationBalanceInfo>> {
         dry_run()
     }
-    async fn get_usage_history(
-        &self,
-        _: Uuid,
-        _: Option<i64>,
-        _: Option<i64>,
-    ) -> anyhow::Result<(Vec<UsageLogEntry>, i64)> {
-        dry_run()
-    }
-    async fn get_usage_history_by_api_key(
-        &self,
-        _: Uuid,
-        _: Option<&str>,
-        _: Option<i64>,
-        _: Option<i64>,
-    ) -> anyhow::Result<(Vec<UsageLogEntry>, i64)> {
-        dry_run()
-    }
     async fn get_api_key_spend(&self, _: Uuid) -> anyhow::Result<i64> {
         dry_run()
     }
@@ -97,20 +80,6 @@ impl UsageRepository for DryRunRepository {
     ) -> anyhow::Result<Vec<InferenceCost>> {
         dry_run()
     }
-    async fn get_usage_by_model(
-        &self,
-        _: Uuid,
-        _: Timestamp,
-        _: Option<Timestamp>,
-    ) -> anyhow::Result<Vec<UsageByModelEntry>> {
-        dry_run()
-    }
-    async fn list_inference_usage_history(
-        &self,
-        _: InferenceUsageHistoryQuery,
-    ) -> anyhow::Result<(Vec<InferenceUsageReportRow>, i64)> {
-        dry_run()
-    }
 }
 
 /// The usage service for reports that are published: the same validation, model lookup
@@ -119,14 +88,12 @@ impl UsageRepository for DryRunRepository {
 pub fn report_pricing_service(
     models: Arc<dyn ModelRepository>,
     limits: Arc<dyn OrganizationLimitsRepository>,
-    workspaces: Arc<dyn crate::workspace::WorkspaceServiceTrait>,
     metrics: Arc<dyn MetricsServiceTrait>,
 ) -> Arc<dyn UsageServiceTrait + Send + Sync> {
     Arc::new(UsageServiceImpl::new(
         Arc::new(DryRunRepository),
         models,
         limits,
-        workspaces,
         metrics,
     ))
 }

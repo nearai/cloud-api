@@ -72,7 +72,6 @@ async fn server_with_stored_policy(value: Value) -> PolicyFixture {
     let services = api::init_domain_services_with_pool(
         database.clone(),
         &config,
-        auth.organization_service.clone(),
         pool.clone(),
         Arc::new(services::metrics::MockMetricsService),
         Some(settings.clone()),

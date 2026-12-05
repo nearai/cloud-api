@@ -7,7 +7,7 @@ use axum::{
 };
 use database::models::AdminAccessTokenPermission;
 use database::User as DbUser;
-use services::auth::{AuthError, AuthServiceTrait, OAuthManager};
+use services::auth::{AuthError, AuthServiceTrait};
 use std::sync::Arc;
 use tracing::{debug, error};
 
@@ -728,8 +728,7 @@ async fn authenticate_session_access(
                 ));
             }
             Err(AuthError::SessionNotFound) | Err(AuthError::UserNotFound) => {
-                debug!("Session not found in auth service, trying OAuth manager");
-                // Fall through to OAuth manager
+                debug!("Session not found in auth service");
             }
             Err(_) => {
                 error!("Failed to validate session via auth service");
@@ -889,7 +888,6 @@ async fn authenticate_api_key_with_context(
 /// State for authentication middleware
 #[derive(Clone)]
 pub struct AuthState {
-    pub oauth_manager: Arc<OAuthManager>,
     pub auth_service: Arc<dyn AuthServiceTrait>,
     pub workspace_repository: Arc<dyn services::workspace::WorkspaceRepository>,
     pub admin_access_token_repository: Arc<database::repositories::AdminAccessTokenRepository>,
@@ -907,7 +905,6 @@ pub struct AuthState {
 
 impl AuthState {
     pub fn new(
-        oauth_manager: Arc<OAuthManager>,
         auth_service: Arc<dyn AuthServiceTrait>,
         workspace_repository: Arc<dyn services::workspace::WorkspaceRepository>,
         admin_access_token_repository: Arc<database::repositories::AdminAccessTokenRepository>,
@@ -915,7 +912,6 @@ impl AuthState {
         encoding_key: String,
     ) -> Self {
         Self {
-            oauth_manager,
             auth_service,
             workspace_repository,
             admin_access_token_repository,
@@ -1117,9 +1113,7 @@ mod tests {
         use services::models::{resolve_model_cached, ModelCaller, ModelsRepository};
         use services::organization::{Organization, OrganizationId};
         use services::workspace::{
-            ApiKey, ApiKeyId, ApiKeyOrderBy, ApiKeyOrderDirection, ApiKeyRepository,
-            CreateApiKeyRequest, Workspace, WorkspaceId, WorkspaceOrderBy, WorkspaceOrderDirection,
-            WorkspaceRepository,
+            ApiKey, ApiKeyId, ApiKeyRepository, Workspace, WorkspaceId, WorkspaceRepository,
         };
         use tower::ServiceExt;
         use uuid::Uuid;
@@ -1158,57 +1152,8 @@ mod tests {
                     usage: None,
                 }))
             }
-            async fn create(&self, _: CreateApiKeyRequest) -> Result<ApiKey, RepositoryError> {
-                unimplemented!()
-            }
-            async fn get_by_id(&self, _: ApiKeyId) -> Result<Option<ApiKey>, RepositoryError> {
-                unimplemented!()
-            }
-            async fn list_by_workspace_paginated(
-                &self,
-                _: WorkspaceId,
-                _: i64,
-                _: i64,
-                _: Option<ApiKeyOrderBy>,
-                _: Option<ApiKeyOrderDirection>,
-            ) -> Result<Vec<ApiKey>, RepositoryError> {
-                unimplemented!()
-            }
-            async fn delete(&self, _: ApiKeyId) -> Result<bool, RepositoryError> {
-                unimplemented!()
-            }
             async fn update_last_used(&self, _: ApiKeyId) -> Result<(), RepositoryError> {
                 Ok(())
-            }
-            async fn update_spend_limit(
-                &self,
-                _: ApiKeyId,
-                _: Option<i64>,
-            ) -> Result<ApiKey, RepositoryError> {
-                unimplemented!()
-            }
-            async fn update(
-                &self,
-                _: ApiKeyId,
-                _: Option<String>,
-                _: Option<Option<Timestamp>>,
-                _: Option<Option<i64>>,
-                _: Option<bool>,
-            ) -> Result<ApiKey, RepositoryError> {
-                unimplemented!()
-            }
-            async fn count_by_workspace(&self, _: WorkspaceId) -> Result<i64, RepositoryError> {
-                unimplemented!()
-            }
-            async fn check_name_duplication(
-                &self,
-                _: WorkspaceId,
-                _: &str,
-            ) -> Result<bool, RepositoryError> {
-                unimplemented!()
-            }
-            async fn revoke(&self, _: ApiKeyId) -> Result<bool, RepositoryError> {
-                unimplemented!()
             }
             async fn get_all_active_key_hashes(&self) -> Result<Vec<String>, RepositoryError> {
                 Ok(vec![])
@@ -1228,13 +1173,6 @@ mod tests {
             async fn get_by_id(
                 &self,
                 _: WorkspaceId,
-            ) -> Result<Option<Workspace>, RepositoryError> {
-                unimplemented!()
-            }
-            async fn get_by_name(
-                &self,
-                _: Uuid,
-                _: &str,
             ) -> Result<Option<Workspace>, RepositoryError> {
                 unimplemented!()
             }
@@ -1268,49 +1206,10 @@ mod tests {
                     },
                 )))
             }
-            async fn list_by_organization(
-                &self,
-                _: OrganizationId,
-            ) -> Result<Vec<Workspace>, RepositoryError> {
-                unimplemented!()
-            }
-            async fn list_by_organization_paginated(
-                &self,
-                _: OrganizationId,
-                _: i64,
-                _: i64,
-                _: Option<WorkspaceOrderBy>,
-                _: Option<WorkspaceOrderDirection>,
-            ) -> Result<Vec<Workspace>, RepositoryError> {
-                unimplemented!()
-            }
-            async fn create(
-                &self,
-                _: String,
-                _: Option<String>,
-                _: OrganizationId,
-                _: services::auth::UserId,
-            ) -> Result<Workspace, RepositoryError> {
-                unimplemented!()
-            }
-            async fn count_by_organization(
-                &self,
-                _: OrganizationId,
-            ) -> Result<i64, RepositoryError> {
-                unimplemented!()
-            }
-            async fn list_by_user(
-                &self,
-                _: services::auth::UserId,
-                _: i64,
-            ) -> Result<Vec<Workspace>, RepositoryError> {
-                unimplemented!()
-            }
         }
 
         fn auth_state() -> AuthState {
             AuthState::new(
-                Arc::new(OAuthManager::new(None, None).unwrap()),
                 Arc::new(services::auth::MockAuthService {
                     apikey_repository: Arc::new(OneKey),
                 }),

@@ -268,8 +268,7 @@ async fn thinking_display_updates_hides_chat_reasoning_with_or_without_a_beta_he
 
 #[tokio::test]
 async fn messages_runs_a_private_chat_tool_loop_and_bills_each_turn_once() {
-    let (server, _, pool, database) =
-        super::usage_admission::server(super::usage_admission::enforcing_settings()).await;
+    let (server, _, pool, database) = super::settlement_fixture::server().await;
     let model = setup_qwen_model(&server).await;
     let mock = std::sync::Arc::new(
         inference_providers::mock::MockProvider::new_accept_all()
@@ -448,7 +447,7 @@ async fn messages_runs_a_private_chat_tool_loop_and_bills_each_turn_once() {
     assert_eq!(count.status_code(), 404);
     assert_eq!(count.json::<Value>()["error"]["type"], "not_found_error");
     assert_eq!(mock.chat_completion_call_count(), 2);
-    super::usage_admission::assert_clean_settlements(
+    super::settlement_fixture::assert_clean_settlements(
         &database,
         uuid::Uuid::parse_str(&org.id).unwrap(),
         2,

@@ -83,8 +83,7 @@ async fn verify_message(stream: bool, queued: bool) {
         .expect(1)
         .mount(&upstream)
         .await;
-    let (server, _, _, database) =
-        super::usage_admission::server(super::usage_admission::enforcing_settings()).await;
+    let (server, _, _, database) = super::settlement_fixture::server().await;
     let model = format!("anthropic/messages-signatures-{}", uuid::Uuid::new_v4());
     let alias = format!("messages-alias-{}", uuid::Uuid::new_v4());
     let mut batch = api::models::BatchUpdateModelApiRequest::new();
@@ -199,7 +198,7 @@ async fn verify_message(stream: bool, queued: bool) {
     assert_eq!(rows[0].get::<_, String>("provider_request_id"), id);
     assert_eq!(rows[0].get::<_, i32>("input_tokens"), 10);
     assert_eq!(rows[0].get::<_, i32>("output_tokens"), 5);
-    super::usage_admission::assert_clean_settlements(
+    super::settlement_fixture::assert_clean_settlements(
         &database,
         uuid::Uuid::parse_str(&org.id).unwrap(),
         1,

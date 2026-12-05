@@ -61,12 +61,12 @@ mod responses_native_search;
 mod responses_stateless;
 mod score;
 mod serving_provider;
+mod settlement_fixture;
 mod signature_verification;
 mod stable_offset_pagination;
 mod systemone;
 mod tinfoil_provider;
 mod unlisted_models;
-mod usage_admission;
 /// Run by nextest's setup script after this E2E binary has already been built.
 /// Keeping bootstrap in the same binary avoids a second cold compile/link in CI.
 #[tokio::test]

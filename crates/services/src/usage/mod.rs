@@ -194,23 +194,12 @@ pub struct UsageServiceImpl {
     model_repository: Arc<dyn ModelRepository>,
     limits_repository: Arc<dyn OrganizationLimitsRepository>,
     metrics_service: Arc<dyn MetricsServiceTrait>,
-    admission_settings: Option<Arc<crate::admin_settings::AdminSettingsService>>,
 }
 
 impl UsageServiceImpl {
-    fn admission_policy(&self, organization_id: Uuid) -> Option<budget::policy::AdmissionPolicy> {
-        match &self.admission_settings {
-            Some(settings) => settings.admission_policy(organization_id),
-            None => Some(Default::default()),
-        }
-    }
-
-    pub fn with_admission_settings(
-        mut self,
-        settings: Arc<crate::admin_settings::AdminSettingsService>,
-    ) -> Self {
-        self.admission_settings = Some(settings);
-        self
+    /// The admission policy of every organization: the built-in default.
+    fn admission_policy() -> budget::policy::AdmissionPolicy {
+        Default::default()
     }
 
     async fn reserve_budget(
@@ -222,9 +211,7 @@ impl UsageServiceImpl {
         path: &'static str,
     ) -> Result<budget::BudgetAdmission, UsageError> {
         use budget::{metrics, policy::AdmissionMode};
-        let policy = self
-            .admission_policy(identity.organization_id)
-            .ok_or(UsageError::AdmissionPolicyUnavailable)?;
+        let policy = Self::admission_policy();
         let mode = policy.mode.combined(requested_mode);
         let started = std::time::Instant::now();
         let mut audit_error = None;
@@ -350,7 +337,6 @@ impl UsageServiceImpl {
             model_repository,
             limits_repository,
             metrics_service,
-            admission_settings: None,
         }
     }
     /// Record usage after an API call completes
@@ -496,16 +482,12 @@ impl UsageServiceImpl {
 
 #[async_trait::async_trait]
 impl UsageServiceTrait for UsageServiceImpl {
-    fn measure_admission(&self, organization_id: Uuid) -> bool {
-        self.admission_policy(organization_id)
-            .is_some_and(|p| p.mode != budget::policy::AdmissionMode::Off)
+    fn measure_admission(&self, _organization_id: Uuid) -> bool {
+        Self::admission_policy().mode != budget::policy::AdmissionMode::Off
     }
 
     async fn mark_budget_unknown(&self, organization_id: Uuid, id: Uuid) -> Result<(), UsageError> {
-        let grace = self
-            .admission_policy(organization_id)
-            .unwrap_or_default()
-            .unknown_outcome_ttl_seconds;
+        let grace = Self::admission_policy().unknown_outcome_ttl_seconds;
         tokio::time::timeout(
             std::time::Duration::from_secs(2),
             self.usage_repository

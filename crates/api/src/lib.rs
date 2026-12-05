@@ -772,7 +772,7 @@ fn new_tinfoil_trust_handle() -> services::attestation::tinfoil_trust::TinfoilTr
 }
 
 /// Builds the admin settings service with every key registered in listing
-/// order (`placement`, `attested_3p`, `tinfoil_trust`, `usage_admission`), each publishing into
+/// order (`placement`, `attested_3p`, `tinfoil_trust`), each publishing into
 /// its owner's handle, then loads once and starts the periodic reload. A
 /// failing store keeps the defaults and never panics.
 pub(crate) async fn build_admin_settings(
@@ -787,9 +787,6 @@ pub(crate) async fn build_admin_settings(
             .register::<PlacementKey>(pool.placement_tuning())
             .register::<Attested3pKey>(pool.attested_3p_disabled())
             .register::<TinfoilTrustKey>(tinfoil_trust)
-            .register::<services::usage::budget::policy::UsageAdmissionKey>(Arc::new(
-                arc_swap::ArcSwap::from_pointee(Default::default()),
-            ))
             .build(),
     );
     service.clone().start().await;

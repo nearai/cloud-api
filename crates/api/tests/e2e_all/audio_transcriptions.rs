@@ -29,7 +29,7 @@ async fn setup_whisper_model() -> (
     String,
 ) {
     let (server, mock_provider, inference_pool, _database) =
-        super::usage_admission::server(super::usage_admission::enforcing_settings()).await;
+        super::settlement_fixture::server().await;
     let model_name = format!("test-audio-transcription/Whisper-{}", uuid::Uuid::new_v4());
 
     // Add model to database - it must exist in both database and provider pool

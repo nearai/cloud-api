@@ -74,39 +74,15 @@ The quote uses the prices resolved for admission. The first successful posting u
 the prices and organization discount effective at settlement. A duplicate report with unchanged usage facts
 returns the recorded charge even when live prices or discounts have since changed.
 
-The administrator-only `usage_admission` setting controls admission. Its default
-organization policy is `audit`: estimates are recorded without creating holds or
-rejecting requests on admission errors. Actual usage is billed in every mode.
-
-An instance needs one successful policy load before it can admit requests. If the first
-load fails, admission returns HTTP 503 and the instance retries every 30 seconds.
-After a successful load, failed refreshes keep the last policy. An empty set of stored
-settings is a successful load and uses the defaults.
-
-Cloud API loads organization-specific overrides with the global policy. Each
-unset field inherits its value from the global `defaults`. An organization creates
-holds when its effective mode is `enforce` and admission is enabled.
-
-The top-level `enabled` switch defaults to `true`, which uses the selected organization
-policy. Setting it to `false` skips admission for every organization, including explicit
-overrides. Re-enabling restores those policies. Settings take effect through the existing
-reload mechanism. This switch does not cancel work or release existing holds.
+Admission runs in `audit` mode for every organization: estimates are recorded without
+creating holds or rejecting requests on admission errors. There is no admission setting
+and no per-organization override. Actual usage is billed in every mode.
 
 `enforce` estimates and reserves; `audit` estimates without holding credit; `off`
 skips admission. Authentication, existing credit checks and actual billing remain active.
-Changing a mode does not release previously created holds. Limits must be positive;
-the normal TTL is 1–86400 seconds and the unknown-outcome TTL must be positive and no
-longer than the normal TTL. Invalid settings are rejected.
-
-After the global settings load, an invalid enforce policy or an unreadable override
-returns 503 for that organization alone. A known audit or off mode can continue
-with default limits when its numeric overrides are invalid. Global disable applies
-to every organization.
 
 Audit still performs local feature measurement, reads model pricing, and records estimates.
-It avoids reservation writes and admission row locks. Feature collection precedes policy
-selection and remains on the request path when admission is disabled. Direct admission still
-makes its control request in audit mode, and a disabled policy still returns a response to it.
+It avoids reservation writes and admission row locks.
 
 Estimator parameters live in
 [`budget/policy.rs`](../crates/services/src/usage/budget/policy.rs) and ship with

@@ -50,7 +50,7 @@ regex = "1.12"
 aws-config = { version = "1.8", features = ["behavior-version-latest"] }
 # Usage messages published to a queue instead of written to the database.
 aws-sdk-sqs = { version = "=1.97.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
-cloud-platform-events = { git = "https://github.com/nearai/cloud-platform-events", tag = "v3.0.0" }
+cloud-platform-events = { git = "https://github.com/nearai/cloud-platform-events", rev = "d29ba38" }
 # HMAC for session token signing and affinity keys
 hmac = "0.13"
 # HKDF for deriving the placement affinity/pin secrets

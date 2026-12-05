@@ -1203,12 +1203,13 @@ dependencies = [
 
 [[package]]
 name = "cloud-platform-events"
-version = "3.0.0"
-source = "git+https://github.com/nearai/cloud-platform-events?tag=v3.0.0#7154aab15a9764f938a229a4a04b41969daa51ec"
+version = "3.3.0"
+source = "git+https://github.com/nearai/cloud-platform-events?rev=d29ba38#d29ba38b5f21f1eeb1ca7d7b7352d43112908404"
 dependencies = [
  "jiff",
  "serde",
  "serde_json",
+ "uuid",
 ]
 
 [[package]]
@@ -1378,6 +1379,7 @@ dependencies = [
  "arc-swap",
  "async-trait",
  "bytes",
+ "cloud-platform-events",
  "inference_providers",
  "jiff",
  "reqwest 0.12.28",

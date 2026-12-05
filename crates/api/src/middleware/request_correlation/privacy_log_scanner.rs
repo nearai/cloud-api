@@ -124,11 +124,8 @@ pub(super) fn assert_production_logs_exclude_forbidden_expressions() {
     // Files where error values are logged as a kind, status or length only.
     let formatted_error_sources = [
         "crates/api/src/routes/models.rs",
-        "crates/api/src/routes/workspaces.rs",
         "crates/services/src/aml.rs",
         "crates/services/src/auth/mod.rs",
-        "crates/services/src/auth/near.rs",
-        "crates/services/src/auth/oauth.rs",
         "crates/services/src/inference_provider_pool/mod.rs",
     ];
 

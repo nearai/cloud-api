@@ -92,3 +92,9 @@ async-trait = "0.1"
 [[test]]
 name = "e2e_all"
 path = "tests/e2e_all/main.rs"
+
+# DB-free end-to-end tier: the app runs against a mock cloud-platform (wiremock) and an
+# in-memory usage queue, with no database pool. See tests/mock_cp/README.md.
+[[test]]
+name = "e2e_mock_cp"
+path = "tests/mock_cp/main.rs"

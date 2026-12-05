@@ -33,6 +33,22 @@ tracing::info!("Creating conversation: {}", conversation.title);
 tracing::warn!("Invalid input: {}", user_input);
 ```
 
+## Zero retention: content never leaves the request
+
+Request and response content (messages, prompts, completions, tool arguments and results, files, images, and URLs taken from a request body) is held only for the duration of the request. It may go to the inference provider and back to the client. It must not appear in:
+
+- any log line, metric label, trace attribute, or `Debug` output, at any level;
+- any other outbound call: cloud-platform requests (admission, key check, catalog, signatures), usage and signature queue messages, placement or cache writes, database writes.
+
+Allowed on those channels: ids, counts, lengths, model name, status codes, error kinds, routing headers such as stickiness keys.
+
+Enforced by two checks:
+
+- `scripts/check_zdr_logging.py` (lint job) is a tripwire that matches names, so an alias or a renamed macro gets past it; a green run does not prove nothing leaks. It fails closed on anything it cannot parse. The script header lists its rules. Log an id, a count, a length or an error kind instead. A reviewed exception is a line `path:<macro text>` in `scripts/zdr_logging_allowlist.txt`, added with a reason in the PR and approved by a reviewer; the list should only shrink.
+- `crates/api/tests/mock_cp/zdr_canary.rs` puts a unique token in every content field, header, key and query, then searches all tracing output, metrics, usage queue messages and everything the mock cloud-platform received. Its header describes the method and lists the paths it does not cover; a new route that carries request content needs a case there first.
+
+The canary is the guard for new fields. Adding a new request field to it is review-enforced: the script cannot see it. Add the field to the canary's request body in the same PR.
+
 ## Hidden leaks to check
 
 - `{:?}` on a request, message, or config struct prints every field. Log the ID instead, or derive a redacted `Debug`.

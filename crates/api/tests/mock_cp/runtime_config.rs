@@ -157,6 +157,7 @@ async fn an_unchanged_document_answers_304_and_keeps_the_state() {
     assert_eq!(health(&stack).await.0, 200);
     assert!(chutes_is_disabled(&stack));
 
+    let loaded = Instant::now();
     eventually(Duration::from_secs(8), "two polls", || async {
         stack
             .cp
@@ -166,6 +167,10 @@ async fn an_unchanged_document_answers_304_and_keeps_the_state() {
             >= 3
     })
     .await;
+    assert!(
+        loaded.elapsed() >= Duration::from_millis(1500),
+        "polls are paced by the served interval (1 s), not made as fast as they can be"
+    );
     let calls = stack.cp.calls("GET", "/v1/internal/runtime-config").await;
     assert!(
         calls[0].headers.get("if-none-match").is_none(),
@@ -399,6 +404,8 @@ async fn a_request_never_reads_the_configuration() {
             "request {round} read the runtime configuration: {raw:?}"
         );
     }
+    // The hourly poll does not fire meanwhile.
+    tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(
         stack
             .cp

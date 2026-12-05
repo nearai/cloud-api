@@ -4694,6 +4694,7 @@ mod tests {
             prefill_heavy: true,
             affinity: Some(placement::affinity::AffinityKey::from_bytes([0x5a; 16])),
             affinity_source: placement::decision::AffinitySource::Header,
+            legacy_session_affinity: None,
         };
 
         let result = provider
@@ -5801,6 +5802,63 @@ mod tests {
                 provider.fleet.candidate_indices(route_key, 4, Some(&group)),
                 vec![2]
             );
+        }
+    }
+
+    #[test]
+    fn encrypted_chat_fallback_session_affinity_stays_in_the_key_group() {
+        let provider = rotation_provider(4);
+        let group = vec![1, 3];
+        provider
+            .fleet
+            .set_backend_keys(HashMap::from([("model-key".to_string(), group.clone())]));
+        let mut params: ChatCompletionParams = serde_json::from_value(serde_json::json!({
+            "model": "test-model",
+            "messages": [],
+        }))
+        .unwrap();
+        let without_hint = PlacementRequest::from_params(&params);
+        let affinity = placement::affinity::AffinityKey::from_bytes([3; 16]);
+        let preferred = group[(affinity.legacy_route_key() % group.len() as u64) as usize];
+        params.placement.legacy_session_affinity = Some(affinity);
+        let with_hint = PlacementRequest::from_params(&params);
+
+        for pre_v4 in [true, false] {
+            let mut indices_without_hint = std::collections::HashSet::new();
+            for request in 0..32 {
+                let wire_hash = request.to_string();
+                let messages = if pre_v4 {
+                    vec![user_msg(&wire_hash)]
+                } else {
+                    vec![]
+                };
+                let request_hash = (!pre_v4).then_some(wire_hash.as_str());
+
+                let index = provider
+                    .fleet
+                    .acquire_index_placed_with_hash(
+                        &messages,
+                        Some("model-key"),
+                        &without_hint,
+                        request_hash,
+                    )
+                    .unwrap()
+                    .index();
+                indices_without_hint.insert(index);
+                let session_index = provider
+                    .fleet
+                    .acquire_index_placed_with_hash(
+                        &messages,
+                        Some("model-key"),
+                        &with_hint,
+                        request_hash,
+                    )
+                    .unwrap()
+                    .index();
+
+                assert_eq!(session_index, preferred);
+            }
+            assert_eq!(indices_without_hint, group.iter().copied().collect());
         }
     }
 
@@ -7415,6 +7473,7 @@ mod tests {
                 prefill_heavy: false,
                 affinity: None,
                 affinity_source: AffinitySource::None,
+                legacy_session_affinity: None,
                 priority: 0,
                 size: "size:unknown",
             }
@@ -9154,6 +9213,7 @@ mod tests {
                 prefill_heavy: true,
                 affinity: Some(key.clone()),
                 affinity_source: AffinitySource::Prefix,
+                legacy_session_affinity: None,
             };
             let req = crate::tracing_context::with_tracing_context(ids, async {
                 PlacementRequest::from_params(&params)

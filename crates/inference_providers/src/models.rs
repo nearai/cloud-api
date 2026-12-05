@@ -245,6 +245,8 @@ pub struct PlacementContext {
     /// placement crate's key type has no `Debug`).
     pub affinity: Option<placement::affinity::AffinityKey>,
     pub affinity_source: placement::decision::AffinitySource,
+    /// Explicit session affinity for encrypted chat when placement falls back.
+    pub legacy_session_affinity: Option<placement::affinity::AffinityKey>,
 }
 
 impl std::fmt::Debug for PlacementContext {
@@ -255,6 +257,10 @@ impl std::fmt::Debug for PlacementContext {
             .field("prefill_heavy", &self.prefill_heavy)
             .field("affinity", &self.affinity.is_some())
             .field("affinity_source", &self.affinity_source)
+            .field(
+                "legacy_session_affinity",
+                &self.legacy_session_affinity.is_some(),
+            )
             .finish()
     }
 }
@@ -1862,10 +1868,16 @@ mod tests {
             prefill_heavy: true,
             affinity: Some(placement::affinity::AffinityKey::from_bytes([7; 16])),
             affinity_source: placement::decision::AffinitySource::Header,
+            legacy_session_affinity: Some(placement::affinity::AffinityKey::from_bytes([8; 16])),
         };
         let body = serde_json::to_value(&params).unwrap();
         assert!(body.get("placement").is_none());
-        for key in ["prompt_tokens", "prefill_heavy", "affinity"] {
+        for key in [
+            "prompt_tokens",
+            "prefill_heavy",
+            "affinity",
+            "legacy_session_affinity",
+        ] {
             assert!(body.get(key).is_none(), "{key} leaked");
         }
         // The redacting Debug never prints the key.

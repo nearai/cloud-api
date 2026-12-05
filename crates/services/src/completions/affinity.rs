@@ -54,11 +54,8 @@ pub fn derive(
     is_e2ee: bool,
     secret: &[u8; 32],
 ) -> Option<(AffinityKey, AffinitySource)> {
-    if let Some(hint) = non_empty(session_hint) {
-        return Some((
-            hashed_key(secret, org_id, model, "client", truncate(hint.as_bytes())),
-            AffinitySource::Header,
-        ));
+    if let Some(key) = session_key(org_id, model, session_hint, secret) {
+        return Some((key, AffinitySource::Header));
     }
 
     if let Some(session_id) = extra_str(body_extra, "session_id") {
@@ -97,6 +94,18 @@ pub fn derive(
     }
 
     None
+}
+
+/// Derive affinity from the request header using the authenticated organization
+/// and canonical model. The caller supplies the routing domain's HMAC key.
+pub(super) fn session_key(
+    org_id: &str,
+    model: &str,
+    session_hint: Option<&str>,
+    secret: &[u8; 32],
+) -> Option<AffinityKey> {
+    non_empty(session_hint)
+        .map(|hint| hashed_key(secret, org_id, model, "client", truncate(hint.as_bytes())))
 }
 
 /// `Some(s)` only when `s` is non-empty.
@@ -239,6 +248,17 @@ fn hashed_key(
 const AFFINITY_SECRET_INFO: &[u8] = b"nearai-placement-affinity-v1";
 /// HKDF `info` for the follow-pin HMAC secret (`placement::decision::Placer`).
 const PIN_SECRET_INFO: &[u8] = b"nearai-placement-pin-v1";
+const LEGACY_SESSION_SECRET_INFO: &[u8] = b"nearai-e2ee-legacy-session-affinity-v1";
+
+/// Derive a separate routing key from shared gateway key material. This is
+/// independent of placement configuration.
+pub(super) fn legacy_session_secret_from(gateway_secret: &[u8]) -> [u8; 32] {
+    let hk = hkdf::Hkdf::<Sha256>::new(None, gateway_secret);
+    let mut secret = [0; 32];
+    hk.expand(LEGACY_SESSION_SECRET_INFO, &mut secret)
+        .expect("32 bytes is a valid HKDF-SHA256 output length");
+    secret
+}
 
 /// Derives `(affinity_secret, pin_secret)` from the placement Valkey
 /// password with HKDF-SHA256: the password is the input key material, there
@@ -309,6 +329,7 @@ mod tests {
     #[test]
     fn secrets_are_deterministic_and_distinct() {
         let (affinity, pin) = secrets_from("router-password");
+        let legacy = legacy_session_secret_from(b"router-password");
         assert_eq!(secrets_from("router-password"), (affinity, pin));
         assert_ne!(
             affinity, pin,
@@ -318,6 +339,9 @@ mod tests {
         assert_ne!(affinity, other_affinity);
         assert_ne!(pin, other_pin);
         assert_ne!(affinity, [0u8; 32]);
+        assert_eq!(legacy, legacy_session_secret_from(b"router-password"));
+        assert_ne!(legacy, affinity);
+        assert_ne!(legacy, pin);
     }
 
     #[test]

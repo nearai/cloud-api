@@ -943,6 +943,8 @@ pub struct CompletionServiceImpl {
     /// `x_placement_affinity`/`x_placement_affinity_source` extra keys are
     /// still stripped unconditionally (a deny-list). Never logged.
     affinity_secret: Option<[u8; 32]>,
+    /// Separate key for encrypted chat session affinity on the fallback path.
+    legacy_session_affinity_secret: Option<[u8; 32]>,
     /// Per-organization access to long-context tiers. `None` until
     /// `with_long_context_access`: every organization may use them.
     long_context_access: Option<Arc<crate::long_context_access::LongContextAccess>>,
@@ -1059,6 +1061,7 @@ impl CompletionServiceImpl {
             model_resolve_cache: crate::models::new_model_resolve_cache(),
             organization_limit_repository,
             affinity_secret: None,
+            legacy_session_affinity_secret: None,
             long_context_access: None,
         }
     }
@@ -1261,6 +1264,14 @@ impl CompletionServiceImpl {
     /// `params.extra` carries no affinity keys. Never logged.
     pub fn with_affinity_secret(mut self, secret: [u8; 32]) -> Self {
         self.affinity_secret = Some(secret);
+        self
+    }
+
+    /// Enable fallback session affinity using a domain-separated key derived
+    /// from shared gateway key material. Retain only the derived key.
+    pub fn with_legacy_session_affinity(mut self, gateway_secret: &[u8]) -> Self {
+        self.legacy_session_affinity_secret =
+            Some(affinity::legacy_session_secret_from(gateway_secret));
         self
     }
 
@@ -1516,15 +1527,14 @@ impl CompletionServiceImpl {
         Ok(())
     }
 
-    /// Derive the per-request placement affinity key (if any) and record it
-    /// on the typed, never-serialized `chat_params.placement`. No-op while
-    /// `affinity_secret` is `None` (placement off). Never logs the key or its
-    /// inputs.
-    fn apply_placement_affinity(
+    /// Derive routing affinity in typed, never-serialized request state.
+    /// Encrypted chat can use explicit session affinity without placement.
+    fn apply_chat_affinity(
         chat_params: &mut inference_providers::ChatCompletionParams,
         organization_id: Uuid,
         session_hint: Option<&str>,
         affinity_secret: Option<[u8; 32]>,
+        legacy_session_affinity_secret: Option<[u8; 32]>,
     ) {
         // The request body is flattened into `extra`, so a client can still
         // send the legacy `x_placement_affinity*` keys. Nothing reads them any
@@ -1536,6 +1546,17 @@ impl CompletionServiceImpl {
             chat_params.extra.remove(key);
         }
 
+        let mut organization_id_bytes = Uuid::encode_buffer();
+        let organization_id = organization_id
+            .hyphenated()
+            .encode_lower(&mut organization_id_bytes);
+        if let Some(secret) = legacy_session_affinity_secret
+            .filter(|_| Self::extra_has_client_encryption(&chat_params.extra))
+        {
+            chat_params.placement.legacy_session_affinity =
+                affinity::session_key(organization_id, &chat_params.model, session_hint, &secret);
+        }
+
         let Some(secret) = affinity_secret else {
             return;
         };
@@ -1544,7 +1565,7 @@ impl CompletionServiceImpl {
         // already the canonical name here.
         let is_e2ee = Self::extra_is_e2ee(&chat_params.extra);
         let Some((key, source)) = affinity::derive(
-            &organization_id.to_string(),
+            organization_id,
             &chat_params.model,
             session_hint,
             &chat_params.extra,
@@ -2362,11 +2383,12 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
 
         Self::reject_n_gt_1_if_unsupported(model.attestation_supported, request.n, canonical_name)?;
 
-        Self::apply_placement_affinity(
+        Self::apply_chat_affinity(
             &mut chat_params,
             organization_id,
             request.session_hint.as_deref(),
             self.affinity_secret,
+            self.legacy_session_affinity_secret,
         );
 
         let features =
@@ -2626,11 +2648,12 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
 
         Self::reject_n_gt_1_if_unsupported(model.attestation_supported, request.n, canonical_name)?;
 
-        Self::apply_placement_affinity(
+        Self::apply_chat_affinity(
             &mut chat_params,
             organization_id,
             request.session_hint.as_deref(),
             self.affinity_secret,
+            self.legacy_session_affinity_secret,
         );
 
         let features =
@@ -6356,11 +6379,12 @@ mod tests {
             let mut params = minimal_chat_params();
             insert_legacy_keys(&mut params);
 
-            CompletionServiceImpl::apply_placement_affinity(
+            CompletionServiceImpl::apply_chat_affinity(
                 &mut params,
                 Uuid::new_v4(),
                 None,
                 secret,
+                None,
             );
 
             assert_no_legacy_keys(&params);
@@ -6372,11 +6396,12 @@ mod tests {
         let mut params = minimal_chat_params();
         insert_legacy_keys(&mut params);
 
-        CompletionServiceImpl::apply_placement_affinity(
+        CompletionServiceImpl::apply_chat_affinity(
             &mut params,
             Uuid::new_v4(),
             None,
             Some(APPLY_AFFINITY_SECRET),
+            None,
         );
 
         assert!(
@@ -6401,7 +6426,7 @@ mod tests {
             .extra
             .insert("some_other_field".to_string(), serde_json::json!("kept"));
 
-        CompletionServiceImpl::apply_placement_affinity(&mut params, Uuid::new_v4(), None, None);
+        CompletionServiceImpl::apply_chat_affinity(&mut params, Uuid::new_v4(), None, None, None);
 
         assert_eq!(
             params.extra.get("some_other_field"),
@@ -6430,11 +6455,12 @@ mod tests {
             .unwrap();
         insert_legacy_keys(&mut params);
 
-        CompletionServiceImpl::apply_placement_affinity(
+        CompletionServiceImpl::apply_chat_affinity(
             &mut params,
             Uuid::new_v4(),
             None,
             Some(APPLY_AFFINITY_SECRET),
+            None,
         );
 
         assert!(
@@ -6456,11 +6482,12 @@ mod tests {
             serde_json::json!("some-model-pub-key"),
         );
 
-        CompletionServiceImpl::apply_placement_affinity(
+        CompletionServiceImpl::apply_chat_affinity(
             &mut params,
             Uuid::new_v4(),
             None,
             Some(APPLY_AFFINITY_SECRET),
+            None,
         );
 
         assert!(
@@ -6480,17 +6507,81 @@ mod tests {
             serde_json::json!("some-client-pub-key"),
         );
 
-        CompletionServiceImpl::apply_placement_affinity(
+        CompletionServiceImpl::apply_chat_affinity(
             &mut params,
             Uuid::new_v4(),
             None,
             Some(APPLY_AFFINITY_SECRET),
+            None,
         );
 
         assert!(
             params.placement.affinity.is_none(),
             "client_pub_key alone must be treated as E2EE, suppressing the prefix source"
         );
+    }
+
+    #[test]
+    fn encrypted_chat_derives_legacy_session_affinity_without_placement() {
+        use crate::common::encryption_headers::{
+            CLIENT_PUB_KEY, ENCRYPTION_VERSION, MODEL_PUB_KEY,
+        };
+
+        let organization_id = Uuid::from_u128(1);
+        let legacy_secret = affinity::legacy_session_secret_from(b"test-key-material");
+        let mut expected_route_key = None;
+        for version in [None, Some("1"), Some("2"), Some("3"), Some("4")] {
+            let mut params = minimal_chat_params();
+            if let Some(version) = version {
+                params
+                    .extra
+                    .insert(ENCRYPTION_VERSION.into(), version.into());
+            } else {
+                params
+                    .extra
+                    .insert(CLIENT_PUB_KEY.into(), "test-client-key".into());
+            }
+
+            CompletionServiceImpl::apply_chat_affinity(
+                &mut params,
+                organization_id,
+                Some("test-session"),
+                None,
+                Some(legacy_secret),
+            );
+
+            assert!(params.placement.affinity.is_none());
+            let route_key = params
+                .placement
+                .legacy_session_affinity
+                .unwrap()
+                .legacy_route_key();
+            assert_eq!(route_key, *expected_route_key.get_or_insert(route_key));
+        }
+
+        let mut plaintext = minimal_chat_params();
+        plaintext
+            .extra
+            .insert(MODEL_PUB_KEY.into(), "test-model-key".into());
+        let mut encrypted_without_hint = minimal_chat_params();
+        encrypted_without_hint
+            .extra
+            .insert(ENCRYPTION_VERSION.into(), "4".into());
+
+        for (mut params, hint) in [
+            (plaintext, Some("test-session")),
+            (encrypted_without_hint, None),
+        ] {
+            CompletionServiceImpl::apply_chat_affinity(
+                &mut params,
+                organization_id,
+                hint,
+                None,
+                Some(legacy_secret),
+            );
+
+            assert!(params.placement.legacy_session_affinity.is_none());
+        }
     }
 
     #[test]

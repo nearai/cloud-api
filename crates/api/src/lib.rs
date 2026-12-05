@@ -595,8 +595,8 @@ pub async fn init_domain_services_with_pool(
         org_limit_repository,
     )
     .with_model_resolve_cache(models_service.model_resolve_cache())
-    .with_usage_estimate_incomplete_streams(config.usage_estimate_incomplete_streams);
-    // Affinity keys only matter to a pool that places requests.
+    .with_usage_estimate_incomplete_streams(config.usage_estimate_incomplete_streams)
+    .with_legacy_session_affinity(config.auth.encoding_key.as_bytes());
     if let Some(access) = long_context_access {
         completion_service = completion_service.with_long_context_access(access);
     }

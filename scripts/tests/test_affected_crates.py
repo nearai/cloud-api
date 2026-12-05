@@ -99,6 +99,36 @@ class Select(unittest.TestCase):
         for path in ["scripts/zdr_logging_allowlist.txt", "scripts/check_dep_guards.sh"]:
             self.assertTrue(packages("docs/x.md", path)["full"], path)
 
+    def test_crate_data_files_run_rust_jobs(self):
+        # Only `.rs`/manifests used to count as Rust-relevant; data a crate embeds or reads
+        # at test time must also run its tests.
+        for path in [
+            "crates/database/src/migrations/001_x.sql",
+            "crates/api/testdata/case.json",
+            "crates/api/tests/fixtures/body.txt",
+            "crates/services/src/prompts/system.md",
+        ]:
+            result = packages(path)
+            self.assertFalse(result["full"], path)
+            self.assertTrue(result["packages"], path)
+            self.assertIn("rust=true", ac.render(result), path)
+
+    def test_rust_gate_is_false_only_for_no_code_changes(self):
+        for paths in [["docs/x.md"], ["README.md", ".claude/rules/testing.md"], [".github/workflows/deploy.yml"]]:
+            self.assertIn("rust=false", ac.render(packages(*paths)), paths)
+        for paths in [["Dockerfile"], [], ["Cargo.lock"], ["crates/api/src/lib.rs"]]:
+            self.assertIn("rust=true", ac.render(packages(*paths)), paths)
+
+    def test_cli_with_empty_diff_fails_closed(self):
+        import subprocess
+
+        out = subprocess.run(
+            [sys.executable, "-I", str(Path(ac.__file__)), "--paths-file", "/dev/null"],
+            capture_output=True, text=True, check=True,
+        ).stdout
+        self.assertIn("rust=true", out)
+        self.assertIn("full=true", out)
+
     def test_render_for_github_output(self):
         out = ac.render(packages("crates/config/src/lib.rs"))
         self.assertIn("full=false", out)

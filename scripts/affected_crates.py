@@ -4,6 +4,7 @@
 Reads changed paths (one per line) from stdin, or from `--paths-file`, and prints
 `key=value` lines for `$GITHUB_OUTPUT`:
 
+  rust      `true` when any Rust job must run: the whole suite, or at least one crate is reached
   full      `true` when the whole suite must run
   packages  `-p a -p b ...` for the affected crates (empty when `full` is true)
   api       `true` when the api crate is affected (its end-to-end tiers run)
@@ -30,6 +31,8 @@ NO_CODE = (
     re.compile(r"^[^/]+\.md$"),
     re.compile(r"^scripts/(tests/|[^/]+\.py$)"),
     re.compile(r"^\.github/scripts/"),
+    # Other workflows; this workflow is matched by EVERYTHING first.
+    re.compile(r"^\.github/workflows/"),
     re.compile(r"^\.github/(CODEOWNERS|ISSUE_TEMPLATE/|PULL_REQUEST_TEMPLATE)"),
     re.compile(r"^LICENSE"),
 )
@@ -129,6 +132,7 @@ def select(paths, graph):
 def render(result) -> str:
     packages = result["packages"]
     lines = [
+        f"rust={'true' if result['full'] or packages else 'false'}",
         f"full={'true' if result['full'] else 'false'}",
         "packages=" + " ".join(f"-p {p}" for p in sorted(packages)),
         f"api={'true' if result['full'] or 'api' in packages else 'false'}",

@@ -1,7 +1,7 @@
-// E2E tests: routes removed from cloud-api are not served.
-// Each entry is a route that was deleted. Later removals extend the table.
+//! Routes removed from cloud-api are not served: each answers the generic 404 of the router.
+//! Each entry is a route that was deleted; later removals extend the table.
 
-use crate::common::*;
+use crate::stack::Stack;
 use axum::http::{Method, StatusCode};
 
 const ORG: &str = "00000000-0000-0000-0000-000000000001";
@@ -206,31 +206,24 @@ fn retired_routes() -> Vec<(Method, String)> {
 
 #[tokio::test]
 async fn retired_routes_are_not_served() {
-    let (_server, router) = setup_test_server_and_router().await;
-    let session = get_session_id();
+    let stack = Stack::start().await;
+    let (api_key, _) = stack.tenant("retired").await;
     for (method, path) in retired_routes() {
-        let response = tower::ServiceExt::oneshot(
-            router.clone(),
-            axum::http::Request::builder()
-                .method(method.clone())
-                .uri(&path)
-                .header("Authorization", format!("Bearer {session}"))
-                .header("Content-Type", "application/json")
-                .body(axum::body::Body::from("{}"))
-                .expect("test request"),
-        )
-        .await
-        .expect("router response");
-        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{method} {path}");
+        let response = stack
+            .server
+            .method(method.clone(), &path)
+            .add_header("Authorization", format!("Bearer {api_key}"))
+            .json(&serde_json::json!({}))
+            .await;
+        assert_eq!(response.status_code(), StatusCode::NOT_FOUND, "{method} {path}");
         // The generic fallback body proves no handler matched; a mounted handler that
         // reports "unknown model/org" would also return 404 with a different body.
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .expect("response body");
-        let body: serde_json::Value = serde_json::from_slice(&body).expect("json body");
+        let body: serde_json::Value = response.json();
         assert_eq!(
             body["error"]["message"], "Not found",
             "{method} {path} was not served by the fallback: {body}"
         );
     }
+    // The router never reached the platform for any of them.
+    assert!(stack.cp.requests().await.is_empty());
 }

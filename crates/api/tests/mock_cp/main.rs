@@ -14,6 +14,7 @@ mod common;
 mod completions;
 mod cp;
 mod internal_usage;
+mod retired_routes;
 mod signatures;
 mod stack;
 mod usage_events;

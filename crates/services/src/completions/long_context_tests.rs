@@ -299,6 +299,84 @@ async fn long_context_allowed_reports_the_organization_access() {
     );
 }
 
+/// When the platform decided the request, its policy is the only source of long-context access:
+/// each of its three lists caps an oversized request at the base tier, an open policy lets it
+/// through, and the local repository is not read.
+#[tokio::test]
+async fn the_platforms_policy_decides_long_context_access_without_the_local_repository() {
+    use crate::request_policy::{with_request_policy, LongContextPolicy, RequestPolicy};
+
+    let f = fixture(true).await;
+    let organization = Uuid::new_v4();
+    let policy = |long_context: LongContextPolicy| {
+        Arc::new(RequestPolicy {
+            long_context,
+            ..RequestPolicy::default()
+        })
+    };
+    let names = |model: &str| std::iter::once(model.to_string()).collect();
+    let capped = [
+        (
+            "the organization switched the model off",
+            LongContextPolicy {
+                disabled_models: names(MODEL),
+                ..LongContextPolicy::default()
+            },
+        ),
+        (
+            "the organization switched every model off",
+            LongContextPolicy {
+                disabled_all: true,
+                ..LongContextPolicy::default()
+            },
+        ),
+        (
+            "the platform blocked the model for the organization",
+            LongContextPolicy {
+                blocked_model_names: names(MODEL),
+                ..LongContextPolicy::default()
+            },
+        ),
+    ];
+    for (why, long_context) in capped {
+        let error = with_request_policy(
+            policy(long_context),
+            f.service.create_chat_completion(request(organization, 20_000)),
+        )
+        .await
+        .err();
+        match error {
+            Some(ports::CompletionError::ContextLengthExceeded { limit }) => {
+                assert_eq!(limit, 1_000, "{why}")
+            }
+            other => panic!("{why}: expected ContextLengthExceeded, got: {other:?}"),
+        }
+    }
+    assert_eq!(f.base.chat_completion_call_count(), 0);
+    assert_eq!(f.long.chat_completion_call_count(), 0);
+
+    // An open policy reaches the long tier; another model on the lists does not matter.
+    let open = LongContextPolicy {
+        disabled_models: names("org/another-model"),
+        ..LongContextPolicy::default()
+    };
+    with_request_policy(
+        policy(open),
+        f.service.create_chat_completion(request(organization, 20_000)),
+    )
+    .await
+    .expect("served by the long tier");
+    assert_eq!(f.long.chat_completion_call_count(), 1);
+    // The blocked organization of the local repository is not blocked under a policy.
+    with_request_policy(
+        policy(LongContextPolicy::default()),
+        f.service.create_chat_completion(request(f.blocked, 20_000)),
+    )
+    .await
+    .expect("the policy, not the local repository, decides");
+    assert_eq!(f.blocks.reads.load(Ordering::SeqCst), 0);
+}
+
 /// Tool definitions typed parsing cannot read stay in `extra` and are
 /// forwarded; the pre-dispatch check counts them like dispatch does.
 #[tokio::test]

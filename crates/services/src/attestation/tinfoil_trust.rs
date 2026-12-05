@@ -19,7 +19,7 @@ pub(crate) const MODEL_REPO_PREFIX: &str = "tinfoilsh/";
 
 /// One admin-added model pin: Tinfoil's Sigstore release bundle for `repo` at
 /// `tag`, admitted for the router slug `slug`. The bundle is verified offline
-/// at PATCH and again by the verifier of record when it is loaded.
+/// by the verifier of record when it is loaded.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdminModelPin {

@@ -121,7 +121,7 @@ PostgreSQL 16 with deadpool pooling and Patroni (automatic leader discovery, rea
 
 ### Configuration
 
-Static config: environment variables or a `.env` file (see `env.example`), structs in `crates/config/src/types.rs`, YAML templates in `config/`. Runtime-changeable config uses the `admin_settings` KV store: `.claude/rules/architecture.md`.
+Static config: environment variables or a `.env` file (see `env.example`), structs in `crates/config/src/types.rs`, YAML templates in `config/`. Runtime-changeable config is served by cloud-platform in its runtime configuration and applied to registered setting keys: `.claude/rules/architecture.md`.
 
 ### Observability
 

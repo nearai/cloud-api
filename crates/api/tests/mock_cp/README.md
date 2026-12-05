@@ -14,7 +14,7 @@ subscriber are process-wide, and nextest gives each test its own process.
 
 | File | Role |
 |---|---|
-| `cp.rs` | `MockCp` (wiremock) and one typed fixture per call cloud-api makes: key admission (`POST /v1/check_api_key`, full and identity scope), catalog (`models`, `model-lookup`, `model-names`, `model-access`), chat signatures (`GET`, `PUT`; the mock stores what is written and answers reads from it). A unit test decodes each fixture with the production type. |
+| `cp.rs` | `MockCp` (wiremock) and one typed fixture per call cloud-api makes: key admission (`POST /v1/check_api_key`, full and identity scope), catalog (`models`, `model-lookup`, `model-names`, `model-access`), chat signatures (`GET`, `PUT`; the mock stores what is written and answers reads from it), and the runtime configuration (`GET /v1/internal/runtime-config`: a strong `ETag`, `304` on a held tag, `no-store`; a test serves a new document, fails it or slows it through `MockCp::runtime_config`). A unit test decodes each fixture with the production type. |
 | `stack.rs` | Builds the app: uninitialized pool, platform client pointed at the mock, mock inference provider, in-memory usage queue. |
 | `admission.rs` | Verdicts: valid, revoked, no credit, outage, timeout, malformed answer, model allow-list, identity scope, an inactive key, workspace or organization. |
 | `check_api_key.rs` | `POST /v1/check_api_key`: the platform's verdict and ids, refusals, and that key checks do not count against the per-key inference limit. |
@@ -29,12 +29,17 @@ subscriber are process-wide, and nextest gives each test its own process.
 | `internal_usage.rs` | `POST /v1/internal/usage`: service token and body validation. |
 | `removed_routes.rs` | The announced-removed account and billing endpoints answer 410 through the assembled app, with and without credentials; their CORS preflight matches other routes. |
 | `retired_routes.rs` | Routes removed from the service answer the generic 404. |
+| `runtime_config.rs` | The runtime configuration: not ready (`/v1/health` 503) until the first load and retried while down or slow, a `304` keeps the state, an error or a refused document keeps the last good copy, a changed document flips an attested third-party routing decision without a restart, and a request never reads the configuration. |
 | `signature_sync.rs` | Signatures are written with `PUT /v1/internal/chat-signatures` under the caller's key before each signed route's response ends (readable at once through `GET /v1/signature/{id}`, served from what the mock stored); a slow, failing or breaker-open write falls back to the usage message without adding latency past the deadline; a response signature with nowhere to fall back is counted failed. |
 | `signatures.rs` | Signatures on the event, reads with the caller's key. |
 | `zdr_canary.rs` | A token per field (content, key, headers, query) must not reach logs, metrics, the usage queue or any outbound call (chat, streamed and failing chat, text completions, `/v1/messages`, rerank and a failing rerank, a bad body, an unknown key). Pins each request's platform calls as an exact multiset. Its header lists the paths it does not cover. |
 
 `MockCp::assert_only_calls` checks the platform calls made per request against an allow-list
-(`TODAY_PER_REQUEST_CALLS`). Shrink the list as calls are removed from the request path.
+(`TODAY_PER_REQUEST_CALLS`). Shrink the list as calls are removed from the request path. The
+runtime-configuration load and poll are the process's own calls, not a request's: every per-request
+pin leaves them out (`RUNTIME_CONFIG_CALL`), and `runtime_config.rs` pins them separately against
+the raw request log (one load at startup, one conditional call per poll, none during a request).
+The mock's default document polls hourly, so a poll never lands inside a pinned request.
 `MockCp::assert_calls_since` pins the exact calls of one request, so a repeated admission or a
 per-item lookup (N+1) fails. `Stack::admitted_once` (and `chat_once`, `post_once`) sends a request
 and pins its calls to one admission plus the catalog reads and signature write allowed today; the
@@ -48,8 +53,7 @@ ported streaming, billing, privacy and usage route tests send every request thro
 - Database handle: `Database::new(DbPool::uninitialized())`. Repositories are built lazily and
   touch the pool only when used.
 - Still unconditional in the real binary and not covered here: `init_database` in `main.rs`
-  (`Database::from_config(..).expect(..)`), the admin-settings load (the service starts against
-  the closed pool and keeps its defaults).
+  (`Database::from_config(..).expect(..)`).
 - Tests that need those, or the management plane (organizations, workspaces, keys, credits,
   OAuth), stay in `e2e_all` with the database.
 - Priced internal usage reports (`POST /v1/internal/usage` past validation) resolve the model by id

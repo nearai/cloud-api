@@ -75,7 +75,6 @@ pub fn test_config() -> ApiConfig {
         },
         cors: config::CorsConfig::default(),
         external_providers: config::ExternalProvidersConfig::default(),
-        infra: config::InfraConfig::default(),
         staking_farm: config::StakingFarmConfig::default(),
         aml: config::AmlConfig::default(),
         usage_estimate_incomplete_streams: true,

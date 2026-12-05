@@ -918,8 +918,6 @@ pub fn build_app_with_config(
 
     let model_routes = build_model_routes(domain_services.models_service.clone());
 
-    let admin_routes = build_admin_routes(&auth_components.auth_state_middleware, config.clone());
-
     // Build OpenAPI and documentation routes
     let openapi_routes = build_openapi_routes();
 
@@ -959,7 +957,6 @@ pub fn build_app_with_config(
                 .merge(removed_write_routes)
                 .merge(attestation_routes.clone())
                 .merge(model_routes)
-                .merge(admin_routes)
                 .merge(gateway_routes)
                 .merge(internal_routes)
                 .merge(health_routes)
@@ -1500,35 +1497,6 @@ fn cache_control_layer(value: &'static str) -> CacheControlLayer {
     }
     let f: CacheControlShim = shim;
     from_fn_with_state(HeaderValue::from_static(value), f)
-}
-
-/// Build admin routes (authenticated endpoints)
-pub fn build_admin_routes(auth_state_middleware: &AuthState, config: Arc<ApiConfig>) -> Router {
-    use crate::middleware::admin_middleware;
-    use crate::routes::admin::{get_infra_summary, AdminAppState};
-    let infra_service = Arc::new(services::admin::InfraService::new(
-        config.infra.machines_url.clone(),
-        config.infra.cost_per_host_usd_month,
-        config.infra.prometheus_url.clone(),
-        config.infra.prometheus_bearer_token.clone(),
-        config.infra.prometheus_environment.clone(),
-        config.infra.cost_per_gpu_hour_usd,
-    ));
-
-    let admin_app_state = AdminAppState { infra_service };
-
-    // Classify read operations in middleware::admin_policy when adding admin routes.
-    Router::new()
-        .route(
-            "/admin/platform/infra-summary",
-            axum::routing::get(get_infra_summary),
-        )
-        .with_state(admin_app_state)
-        // Admin middleware handles both authentication and authorization
-        .layer(from_fn_with_state(
-            auth_state_middleware.clone(),
-            admin_middleware,
-        ))
 }
 
 /// Build OpenAPI documentation routes
@@ -2196,7 +2164,6 @@ mod tests {
             },
             cors: config::CorsConfig::default(),
             external_providers: config::ExternalProvidersConfig::default(),
-            infra: config::InfraConfig::default(),
             staking_farm: config::StakingFarmConfig::default(),
             aml: config::AmlConfig::default(),
             usage_estimate_incomplete_streams: true,
@@ -2300,7 +2267,6 @@ mod tests {
             },
             cors: config::CorsConfig::default(),
             external_providers: config::ExternalProvidersConfig::default(),
-            infra: config::InfraConfig::default(),
             staking_farm: config::StakingFarmConfig::default(),
             aml: config::AmlConfig::default(),
             usage_estimate_incomplete_streams: true,

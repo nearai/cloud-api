@@ -31,6 +31,8 @@ fn retired_routes() -> Vec<(Method, String)> {
             Method::GET,
             "/v1/admin/platform/performance-timeseries".into(),
         ),
+        // Infrastructure summary
+        (Method::GET, "/v1/admin/platform/infra-summary".into()),
         // Directory reads
         (Method::GET, "/v1/admin/users".into()),
         (Method::GET, "/v1/admin/organizations".into()),

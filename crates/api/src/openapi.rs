@@ -57,8 +57,6 @@ Account, organization, workspace, API key, usage, billing and service endpoints,
         crate::routes::responses::create_response,
         // Gateway endpoints (model gateway integration)
         crate::routes::gateway::check_api_key,
-        // Admin endpoints (less frequently used)
-        crate::routes::admin::get_infra_summary,
         // Health check endpoint
         crate::routes::health::health_check,
         // Attestation endpoints
@@ -105,8 +103,6 @@ Account, organization, workspace, API key, usage, billing and service endpoints,
             // Gateway models
             crate::routes::gateway::CheckApiKeyResponse,
             // Organization metrics (admin)
-            services::admin::InfraSummary,
-            services::admin::ModelGpuAllocation,
         ),
     ),
     modifiers(
@@ -244,27 +240,3 @@ impl Modify for SecurityAddon {
 }
 
 // Server URL will be determined dynamically on the client side
-
-#[cfg(test)]
-mod admin_token_permission_tests {
-    use super::*;
-    #[test]
-    fn admin_authorization_is_documented() {
-        let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
-        let (path, method) = ("/v1/admin/platform/infra-summary", "get");
-        let operation = &doc["paths"][path][method];
-        assert!(
-            operation["description"]
-                .as_str()
-                .unwrap()
-                .contains("read_only token"),
-            "{method} {path}"
-        );
-        assert!(operation["responses"].get("403").is_some());
-        assert!(operation["security"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|s| s.get("admin_token").is_some()));
-    }
-}

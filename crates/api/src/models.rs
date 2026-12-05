@@ -2366,7 +2366,7 @@ impl From<services::models::UpcomingModelPricing> for UpcomingPricing {
             currency: "USD".to_string(),
         };
         Self {
-            effective_at: crate::routes::admin::format_deprecation_date(&pricing.effective_at),
+            effective_at: crate::routes::common::format_deprecation_date(&pricing.effective_at),
             pricing: PricingFields {
                 input_cost_per_token: decimal(pricing.input_cost_per_token),
                 output_cost_per_token: decimal(pricing.output_cost_per_token),

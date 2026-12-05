@@ -11,8 +11,8 @@ list or revoke them. Existing credentials retain `read_write` access.
 
 The method and matched route template are classified centrally in
 `crates/api/src/middleware/admin_policy.rs`, including separately built routers.
-GET (and its HEAD fallback) is approved only on the listed routes (today
-`/v1/admin/platform/infra-summary`). Newly added routes require write
+GET (and its HEAD fallback) is approved only on the listed routes (none is
+mounted today). Newly added routes require write
 permission until their handler and service calls are reviewed and explicitly
 approved for reads. OpenAPI uses the same registry for documented admin routes.
 

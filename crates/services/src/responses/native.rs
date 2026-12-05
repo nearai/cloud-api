@@ -487,21 +487,19 @@ impl Billing {
         let caller = crate::caller_credential::current_caller_credential();
         let done = runtime.spawn(crate::detached::track(async move {
             // The signature joins the usage message, so it is stored first. A response with
-            // no usage to record has no message to join and is stored by the platform.
-            if usage.tokens.is_some() {
-                self.store_signature(usage.id.clone(), digest).await;
-            } else {
-                // Stored by the platform, with the caller's key.
-                let store = crate::usage_sink::store_signatures_directly(
-                    self.store_signature(usage.id.clone(), digest),
-                );
-                match caller {
-                    Some(token) => {
-                        crate::caller_credential::with_caller_credential(token, store).await
-                    }
-                    None => store.await,
+            // no usage to record has no message to join and is stored by the platform on
+            // its own. Both writes are made with the caller's key.
+            let store = async {
+                if usage.tokens.is_some() {
+                    self.store_signature(usage.id.clone(), digest).await;
+                } else {
+                    crate::usage_sink::store_signatures_directly(
+                        self.store_signature(usage.id.clone(), digest),
+                    )
+                    .await;
                 }
-            }
+            };
+            crate::caller_credential::with_optional_caller_credential(caller, store).await;
             let outcome = self.record(&usage, reason).await;
             let _ = verdict.send(outcome);
             if outcome == BillingVerdict::Recorded {

@@ -13,6 +13,7 @@ use database::cp_client::{CpClient, CpClientConfig};
 use database::{Database, DbPool};
 use services::metrics::capturing::CapturingMetricsService;
 use services::usage_sink::{install_from_config, MemorySink, UsageSinkConfig};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -27,6 +28,8 @@ pub struct StackOptions {
     pub client: CpClientConfig,
     pub authorize_timeout: Duration,
     pub models: Vec<CatalogModelFixture>,
+    /// Serve the Anthropic `/v1/messages` route (off by default in the service).
+    pub enable_anthropic_messages: bool,
 }
 
 impl Default for StackOptions {
@@ -39,6 +42,7 @@ impl Default for StackOptions {
                 ..CpClientConfig::default()
             },
             authorize_timeout: Duration::from_millis(500),
+            enable_anthropic_messages: false,
             models: vec![CatalogModelFixture::listed(
                 E2E_QWEN_MODEL_NAME,
                 QWEN_INPUT_COST,
@@ -50,8 +54,8 @@ impl Default for StackOptions {
 
 pub struct Stack {
     pub server: axum_test::TestServer,
-    pub router: axum::Router,
     pub cp: MockCp,
+    pub pool: Arc<services::inference_provider_pool::InferenceProviderPool>,
     pub provider: Arc<inference_providers::mock::MockProvider>,
     pub usage: Arc<MemorySink>,
     pub metrics: Arc<CapturingMetricsService>,
@@ -71,9 +75,19 @@ impl Stack {
 
     /// The stack over a [`MockCp`] the caller has already prepared.
     pub async fn build(cp: MockCp, options: StackOptions) -> Self {
+        // The usage queue, the "cloud-platform configured" flag and the tracing subscriber are
+        // process-wide, so a second stack in one process would silently share them.
+        static BUILT: AtomicBool = AtomicBool::new(false);
+        assert!(
+            !BUILT.swap(true, Ordering::SeqCst),
+            "a second Stack was built in this process. This tier needs one test per process: \
+             run `cargo nextest run -p api --test e2e_mock_cp` (plain `cargo test` runs the \
+             tests of one binary as threads of one process)"
+        );
         // Attestation signs with in-process keys instead of the TEE guest agent.
         std::env::set_var("DEV", "1");
-        let config = test_config();
+        let mut config = test_config();
+        config.external_providers.enable_anthropic_messages = options.enable_anthropic_messages;
         let metrics = Arc::new(CapturingMetricsService::new());
 
         // The usage queue is process-wide: the tier runs under nextest, one test per process.
@@ -112,7 +126,7 @@ impl Stack {
             database.clone(),
             &config,
             auth.organization_service.clone(),
-            pool,
+            pool.clone(),
             metrics.clone(),
             None,
             Some(cloud_platform),
@@ -132,9 +146,9 @@ impl Stack {
             },
         );
         Self {
-            server: axum_test::TestServer::new(router.clone()),
-            router,
+            server: axum_test::TestServer::new(router),
             cp,
+            pool,
             provider,
             usage,
             metrics,

@@ -22,7 +22,6 @@ pub const TODAY_PER_REQUEST_CALLS: &[&str] = &[
     "GET /v1/internal/catalog/models",
     "GET /v1/internal/catalog/model-names",
     "GET /v1/internal/catalog/model-access",
-    "PUT /v1/internal/chat-signatures",
 ];
 
 /// A well formed key (`sk-` and 32 more characters) from a short label.
@@ -76,11 +75,6 @@ impl GrantFixture {
 
     pub fn allowed_models(mut self, models: &[&str]) -> Self {
         self.allowed_models = Some(models.iter().map(|m| m.to_string()).collect());
-        self
-    }
-
-    pub fn blocked_models(mut self, models: &[&str]) -> Self {
-        self.blocked_model_names = models.iter().map(|m| m.to_string()).collect();
         self
     }
 
@@ -304,15 +298,6 @@ impl MockCp {
             .await;
     }
 
-    /// `PUT /v1/internal/chat-signatures` fails with `status`.
-    pub async fn fail_signature_writes(&self, status: u16) {
-        Mock::given(method("PUT"))
-            .and(path("/v1/internal/chat-signatures"))
-            .respond_with(ResponseTemplate::new(status))
-            .mount(&self.server)
-            .await;
-    }
-
     /// `GET /v1/internal/chat-signatures/{chat_id}` returns `body`.
     pub async fn signature_for(&self, chat_id: &str, body: Value) {
         Mock::given(method("GET"))
@@ -320,6 +305,11 @@ impl MockCp {
             .respond_with(ResponseTemplate::new(200).set_body_json(body))
             .mount(&self.server)
             .await;
+    }
+
+    /// Mounts an arbitrary wiremock `Mock` on this server.
+    pub async fn mount(&self, mock: Mock) {
+        mock.mount(&self.server).await;
     }
 
     /// Every request received so far.
@@ -365,6 +355,17 @@ impl MockCp {
             extra.is_empty(),
             "unexpected outbound calls {extra:?} (allowed {allowed:?})"
         );
+    }
+
+    /// Fails unless the calls made after `mark` are exactly `expected` (order ignored, a
+    /// repeated call counted each time). The allow-list above bounds what a request may call;
+    /// this pins how many times, so a second admission or a per-item lookup (N+1) fails.
+    pub async fn assert_calls_since(&self, mark: usize, expected: &[&str]) {
+        let mut made = self.outbound_since(mark).await;
+        let mut expected: Vec<String> = expected.iter().map(|c| c.to_string()).collect();
+        made.sort();
+        expected.sort();
+        assert_eq!(made, expected, "cloud-platform calls made since the mark");
     }
 
     /// The bearer token each matching request carried, in arrival order.

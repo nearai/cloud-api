@@ -44,8 +44,8 @@ Allowed on those channels: ids, counts, lengths, model name, status codes, error
 
 Enforced by two checks, so a new field or log line cannot slip through review:
 
-- `scripts/check_zdr_logging.py` (lint job) rejects logging macros that format a request, body, messages, prompt, params, payload or response value, and `#[instrument]` without `skip_all`. Log an id, a count or a length instead.
-- `crates/api/tests/mock_cp/zdr_canary.rs` puts a unique marker in every content field and in the provider's answer, then searches all tracing output and everything the mock cloud-platform and usage queue received. A new outbound call carrying request content fails it; a new outbound call at all fails the per-request allow-list (`TODAY_PER_REQUEST_CALLS` in `tests/mock_cp/cp.rs`), which only shrinks.
+- `scripts/check_zdr_logging.py` (lint job) is a tripwire: it rejects logging, printing and span macros that format a request, body, messages, prompt, params, payload or response value, `dbg!`, `field::debug`/`field::display` on such a value, `#[instrument]` without `skip_all`, and a raw error value (`?e`, `%err`, `{e}`) in handler and provider code. It matches names, so an alias or a renamed macro gets past it. A green run does not prove nothing leaks; the canary below is the guard. Log an id, a count, a length or an error kind instead.
+- `crates/api/tests/mock_cp/zdr_canary.rs` puts a unique marker in every content field and in the provider's answer, then searches all tracing output, captured metric names and labels, and everything the mock cloud-platform and usage queue received. A new outbound call carrying request content fails it; a new outbound call at all fails the per-request allow-list (`TODAY_PER_REQUEST_CALLS` in `tests/mock_cp/cp.rs`), which only shrinks.
 
 When a new request field is added, add it to the canary's request body in the same PR.
 

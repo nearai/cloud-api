@@ -50,8 +50,8 @@ impl Default for StackOptions {
 
 pub struct Stack {
     pub server: axum_test::TestServer,
-    pub router: axum::Router,
     pub cp: MockCp,
+    pub pool: Arc<services::inference_provider_pool::InferenceProviderPool>,
     pub provider: Arc<inference_providers::mock::MockProvider>,
     pub usage: Arc<MemorySink>,
     pub metrics: Arc<CapturingMetricsService>,
@@ -112,7 +112,7 @@ impl Stack {
             database.clone(),
             &config,
             auth.organization_service.clone(),
-            pool,
+            pool.clone(),
             metrics.clone(),
             None,
             Some(cloud_platform),
@@ -132,9 +132,9 @@ impl Stack {
             },
         );
         Self {
-            server: axum_test::TestServer::new(router.clone()),
-            router,
+            server: axum_test::TestServer::new(router),
             cp,
+            pool,
             provider,
             usage,
             metrics,
@@ -163,10 +163,16 @@ impl Stack {
         for _ in 0..200 {
             let sent = self.usage.sent();
             if sent.len() >= count {
-                return sent.iter().map(|b| serde_json::from_str(b).unwrap()).collect();
+                return sent
+                    .iter()
+                    .map(|b| serde_json::from_str(b).unwrap())
+                    .collect();
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        panic!("expected {count} usage messages, got {}", self.usage.sent().len());
+        panic!(
+            "expected {count} usage messages, got {}",
+            self.usage.sent().len()
+        );
     }
 }

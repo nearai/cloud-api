@@ -104,15 +104,20 @@ async fn request_and_response_content_never_leaves_through_logs_or_outbound_call
     stack
         .provider
         .set_default_response(
-            ResponseTemplate::new(format!("answer {marker}"))
-                .with_tool_calls(vec![ToolCall::new("lookup", format!("{{\"r\":\"{marker}\"}}"))]),
+            ResponseTemplate::new(format!("answer {marker}")).with_tool_calls(vec![ToolCall::new(
+                "lookup",
+                format!("{{\"r\":\"{marker}\"}}"),
+            )]),
         )
         .await;
 
     // Plain and streamed chat with the marker in every content field.
     let response = stack.chat(&key, content_fields(&marker)).await;
     assert_eq!(response.status_code(), 200, "{}", response.text());
-    assert!(response.text().contains(&marker), "positive control: client sees the answer");
+    assert!(
+        response.text().contains(&marker),
+        "positive control: client sees the answer"
+    );
     let mut streamed = content_fields(&marker);
     streamed["stream"] = json!(true);
     streamed["stream_options"] = json!({"include_usage": true});
@@ -141,7 +146,10 @@ async fn request_and_response_content_never_leaves_through_logs_or_outbound_call
     assert!(response.status_code().is_server_error() || response.status_code().is_client_error());
 
     // Only the allow-listed calls were made, whatever the content.
-    stack.cp.assert_only_calls(0, crate::cp::TODAY_PER_REQUEST_CALLS).await;
+    stack
+        .cp
+        .assert_only_calls(0, crate::cp::TODAY_PER_REQUEST_CALLS)
+        .await;
 
     // Positive controls: the provider saw the content, and logging was on.
     let seen = format!("{:?}", stack.provider.last_chat_params().await);
@@ -152,7 +160,16 @@ async fn request_and_response_content_never_leaves_through_logs_or_outbound_call
     stack.published(3).await;
     let sink = stack.usage.offered.lock().unwrap().join("\n");
     assert!(!sink.is_empty());
-    assert!(!sink.contains(&marker), "usage queue messages carry no content");
-    assert!(!cp_traffic(&stack.cp).await.contains(&marker), "cloud-platform calls carry no content");
-    assert!(!logged.contains(&marker), "tracing output carries no content");
+    assert!(
+        !sink.contains(&marker),
+        "usage queue messages carry no content"
+    );
+    assert!(
+        !cp_traffic(&stack.cp).await.contains(&marker),
+        "cloud-platform calls carry no content"
+    );
+    assert!(
+        !logged.contains(&marker),
+        "tracing output carries no content"
+    );
 }

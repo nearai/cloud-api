@@ -8,7 +8,8 @@ disconnects before the response is still logged once, without `admin_status`.
 Every admin response carries `x-admin-audit-request-id`, the server-generated
 request id that the event logs as `request_id`. It never echoes a client value:
 a client-sent copy is removed from the request and the response header is
-overwritten. `x-request-id` keeps echoing a valid client id.
+overwritten. `x-request-id` is the same server-minted id and never echoes a client value
+either (see `docs/request-id.md`).
 
 | Field | Value |
 | --- | --- |

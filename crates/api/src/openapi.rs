@@ -8,7 +8,7 @@ use utoipa::{Modify, OpenApi};
 #[openapi(
     info(
         title = "NEAR AI Cloud API",
-        description = "A comprehensive cloud API for AI model inference and platform administration.\n\n## Authentication\n\nThis API supports three authentication methods:\n\n1. **Access Token (JWT)**: Use `Authorization: Bearer <jwt_token>` for session-authenticated administrative endpoints.\n2. **API Key (Programmatic Access)**: Use `Authorization: Bearer sk-<api_key>` with an API key (prefix: `sk-`).\n3. **Admin Access Token**: Use `Authorization: Bearer adm_<token>` with approved admin operations. `read_only` permits explicitly approved reads across organizations; `read_write` preserves admin-token write access.\n\nClick the **Authorize** button above to configure authentication.
+        description = "A cloud API for AI model inference.\n\n## Authentication\n\nInference endpoints authenticate with an API key: `Authorization: Bearer sk-<api_key>` (prefix: `sk-`).\n\nClick the **Authorize** button above to configure authentication.
 
 ## Removed endpoints
 
@@ -35,7 +35,6 @@ Account, organization, workspace, API key, usage, billing and service endpoints,
         (name = "Health", description = "Health check endpoints"),
         (name = "Attestation", description = "Attestation and verification endpoints"),
         (name = "Gateway", description = "Model gateway integration endpoints"),
-        (name = "Admin", description = "Administrative endpoints (admin access required)"),
     ),
     paths(
         // Chat completion endpoints (most important for users)
@@ -107,92 +106,11 @@ Account, organization, workspace, API key, usage, billing and service endpoints,
     ),
     modifiers(
         &SecurityAddon,
-        &AdminPermissionsAddon,
         &DeprecatedRoutesAddon
     )
     // No servers - let client determine the URL dynamically
 )]
 pub struct ApiDoc;
-
-/// Keep endpoint permission documentation tied to the authorization registry.
-struct AdminPermissionsAddon;
-
-impl Modify for AdminPermissionsAddon {
-    fn modify(&self, openapi: &mut utoipa::openapi::OpenApi) {
-        use crate::middleware::admin_policy::{admin_operation, AdminOperation};
-        use axum::http::Method;
-        use utoipa::openapi::security::SecurityRequirement;
-        use utoipa::openapi::{ContentBuilder, Ref, RefOr, ResponseBuilder};
-
-        if let Some(components) = openapi.components.as_mut() {
-            components.add_security_scheme(
-                "admin_token",
-                SecurityScheme::Http(
-                    HttpBuilder::new()
-                        .scheme(HttpAuthScheme::Bearer)
-                        .bearer_format("adm_")
-                        .description(Some("Opaque admin access token. Permission is immutable and applies across organizations: read_only allows approved reads; read_write allows admin mutations. Both require the creator to remain an admin. Usage bookkeeping and audit logging remain enabled."))
-                        .build(),
-                ),
-            );
-        }
-        for (path, item) in &mut openapi.paths.paths {
-            if !path.starts_with("/v1/admin/") {
-                continue;
-            }
-            for (method, operation) in [
-                (Method::GET, &mut item.get),
-                (Method::HEAD, &mut item.head),
-                (Method::POST, &mut item.post),
-                (Method::PUT, &mut item.put),
-                (Method::PATCH, &mut item.patch),
-                (Method::DELETE, &mut item.delete),
-                (Method::OPTIONS, &mut item.options),
-                (Method::TRACE, &mut item.trace),
-            ] {
-                let Some(operation) = operation else { continue };
-                let policy = admin_operation(&method, path);
-                let description = match policy {
-                    AdminOperation::Read => "Admin permissions: admin session, read_write token, or read_only token. Approved read across organizations; does not mutate business state.",
-                    AdminOperation::Write => "Admin permissions: admin session or read_write token. A read_only token receives HTTP 403 with error.type insufficient_permissions before the handler runs.",
-                };
-                let existing = operation.description.get_or_insert_default();
-                if !existing.is_empty() {
-                    existing.push_str("\n\n");
-                }
-                existing.push_str(description);
-                operation.security = Some(vec![
-                    SecurityRequirement::new("session_token", Vec::<String>::new()),
-                    SecurityRequirement::new("admin_token", Vec::<String>::new()),
-                ]);
-
-                let forbidden = "Missing admin privileges (forbidden) or insufficient token permission (insufficient_permissions).";
-                let response = operation
-                    .responses
-                    .responses
-                    .entry("403".to_string())
-                    .or_insert_with(|| {
-                        ResponseBuilder::new()
-                            .description("")
-                            .content(
-                                "application/json",
-                                ContentBuilder::new()
-                                    .schema(Some(Ref::from_schema_name("ErrorResponse")))
-                                    .build(),
-                            )
-                            .build()
-                            .into()
-                    });
-                if let RefOr::T(response) = response {
-                    if !response.description.is_empty() {
-                        response.description.push(' ');
-                    }
-                    response.description.push_str(forbidden);
-                }
-            }
-        }
-    }
-}
 
 /// Security configuration for OpenAPI
 pub struct SecurityAddon;
@@ -200,17 +118,6 @@ pub struct SecurityAddon;
 impl Modify for SecurityAddon {
     fn modify(&self, openapi: &mut utoipa::openapi::OpenApi) {
         if let Some(components) = openapi.components.as_mut() {
-            // Access Token (JWT) authentication - primary method for user authentication
-            components.add_security_scheme(
-                "session_token",
-                SecurityScheme::Http(
-                    HttpBuilder::new()
-                        .scheme(HttpAuthScheme::Bearer)
-                        .bearer_format("JWT")
-                        .description(Some("JWT access token for session-authenticated administrative endpoints (Authorization: Bearer <jwt_token>)."))
-                        .build(),
-                ),
-            );
             // API Key authentication (Programmatic access)
             components.add_security_scheme(
                 "api_key",
@@ -226,16 +133,11 @@ impl Modify for SecurityAddon {
             );
         }
 
-        // Set global security requirement - endpoints need at least one of these
-        openapi.security = Some(vec![
-            // Allow JWT Access Token (primary for users)
-            utoipa::openapi::security::SecurityRequirement::new(
-                "session_token",
-                Vec::<String>::new(),
-            ),
-            // OR API key
-            utoipa::openapi::security::SecurityRequirement::new("api_key", Vec::<String>::new()),
-        ]);
+        // Set global security requirement
+        openapi.security = Some(vec![utoipa::openapi::security::SecurityRequirement::new(
+            "api_key",
+            Vec::<String>::new(),
+        )]);
     }
 }
 

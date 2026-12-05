@@ -11,10 +11,7 @@ pub mod shutdown_coordinator;
 pub use constants::*;
 pub use models::*;
 pub use pool::DbPool;
-pub use repositories::{
-    ApiKeyRepository, PgAttestationRepository, PgOrganizationRepository, SessionRepository,
-    UserRepository,
-};
+pub use repositories::{ApiKeyRepository, PgAttestationRepository, PgOrganizationRepository};
 pub use shutdown_coordinator::{ShutdownCoordinator, ShutdownStage, ShutdownStageResult};
 
 use anyhow::Result;

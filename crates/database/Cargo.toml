@@ -46,8 +46,6 @@ services = { path = "../services" }
 config = { path = "../config" }
 
 # For hashing API keys and session tokens
-sha2 = "0.11"
-hex = "0.4"
 base64 = "0.23"
 rand = "0.10.1"
 

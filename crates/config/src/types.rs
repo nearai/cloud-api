@@ -33,7 +33,6 @@ pub struct ApiConfig {
     pub auth: AuthConfig,
     pub database: DatabaseConfig,
     pub otlp: OtlpConfig,
-    pub cors: CorsConfig,
     pub external_providers: ExternalProvidersConfig,
     pub staking_farm: StakingFarmConfig,
     pub aml: AmlConfig,
@@ -60,7 +59,6 @@ impl std::fmt::Debug for ApiConfig {
             auth,
             database,
             otlp,
-            cors,
             external_providers,
             staking_farm,
             aml,
@@ -80,7 +78,6 @@ impl std::fmt::Debug for ApiConfig {
             .field("auth", auth)
             .field("database", database)
             .field("otlp", otlp)
-            .field("cors", cors)
             .field("external_providers", external_providers)
             .field("staking_farm", staking_farm)
             .field("aml", aml)
@@ -123,7 +120,6 @@ impl ApiConfig {
             auth,
             database: DatabaseConfig::from_env()?,
             otlp: OtlpConfig::from_env()?,
-            cors: CorsConfig::default(),
             external_providers: ExternalProvidersConfig::from_env(),
             aml: AmlConfig::from_env()?,
             ita: ItaAttestationConfig::from_env()?,
@@ -849,135 +845,24 @@ pub struct DomainConfig {
     pub external_providers: ExternalProvidersConfig,
 }
 
-// Simplified Authentication Configuration
-#[derive(Clone, Default)]
+// Authentication configuration
+#[derive(Debug, Clone, Default)]
 pub struct AuthConfig {
     pub mock: bool,
-    pub encoding_key: String,
     pub near: NearConfig,
-    /// Explicit email addresses that are granted platform admin access
-    /// An empty list denies admin access; domain-wide grants are not supported.
-    pub admin_emails: Vec<String>,
-    /// Reject session access tokens that carry no `sid` (session id) claim.
-    ///
-    /// Access tokens minted since session binding was introduced are tied to
-    /// their refresh-token session and die with it on logout. Tokens issued
-    /// before that carry no `sid` and cannot be tied to a live session.
-    ///
-    /// Default `false`: legacy tokens keep validating during the cutover
-    /// window (they age out naturally — access tokens live at most a few
-    /// hours). Set `AUTH_REQUIRE_SESSION_BOUND_ACCESS_TOKENS=true` once all
-    /// outstanding legacy tokens have expired to reject any token that cannot
-    /// be tied to a live session.
-    pub require_session_bound_access_tokens: bool,
-    /// Accept only admin access tokens (`adm_`) on admin routes.
-    ///
-    /// Default `false`: admin routes accept a session token from an allowlisted
-    /// user or an admin access token. Set `AUTH_ADMIN_TOKENS_ONLY=true` to refuse
-    /// session tokens on admin routes with 401. An admin access token is then
-    /// also accepted only while its creator has at least one admin passkey.
-    pub admin_tokens_only: bool,
-}
-
-impl std::fmt::Debug for AuthConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Self {
-            mock,
-            encoding_key: _,
-            near,
-            admin_emails,
-            require_session_bound_access_tokens,
-            admin_tokens_only,
-        } = self;
-        f.debug_struct("AuthConfig")
-            .field("mock", mock)
-            .field("encoding_key", &"<redacted>")
-            .field("near", near)
-            .field("admin_emails", admin_emails)
-            .field(
-                "require_session_bound_access_tokens",
-                require_session_bound_access_tokens,
-            )
-            .field("admin_tokens_only", admin_tokens_only)
-            .finish()
-    }
 }
 
 impl AuthConfig {
     /// Load from environment variables
     pub fn from_env() -> Result<Self, String> {
-        if env::var_os("AUTH_ADMIN_DOMAINS").is_some() {
-            return Err(
-                "AUTH_ADMIN_DOMAINS is retired; remove it and configure AUTH_ADMIN_EMAILS with complete email addresses"
-                    .to_string(),
-            );
-        }
-
-        let admin_emails: Vec<String> = env::var("AUTH_ADMIN_EMAILS")
-            .ok()
-            .map(|emails| {
-                emails
-                    .split(',')
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        for (index, entry) in admin_emails.iter().enumerate() {
-            if admin_email_domain(entry).is_none() || entry.contains('*') {
-                return Err(format!(
-                    "AUTH_ADMIN_EMAILS entry {} is invalid; configure complete email addresses without wildcards",
-                    index + 1,
-                ));
-            }
-        }
-
-        let near = NearConfig::from_env();
-
         Ok(Self {
             mock: env::var("AUTH_MOCK")
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(false),
-            encoding_key: env::var("AUTH_ENCODING_KEY")
-                .expect("AUTH_ENCODING_KEY environment variable is required"),
-            near,
-            admin_emails,
-            require_session_bound_access_tokens: parse_bool_env(
-                "AUTH_REQUIRE_SESSION_BOUND_ACCESS_TOKENS",
-                false,
-            )?,
-            admin_tokens_only: parse_bool_env("AUTH_ADMIN_TOKENS_ONLY", false)?,
+            near: NearConfig::from_env(),
         })
     }
-
-    /// Check if a complete email address is explicitly allowed admin access
-    pub fn is_admin_email(&self, email: &str) -> bool {
-        email_matches_admin_allowlist(&self.admin_emails, email)
-    }
-}
-
-pub fn email_matches_admin_allowlist(admin_emails: &[String], email: &str) -> bool {
-    admin_email_domain(email).is_some()
-        && admin_emails
-            .iter()
-            .any(|admin_email| email.eq_ignore_ascii_case(admin_email))
-}
-
-/// The domain of a well-formed email: exactly one `@`, a non-empty local part and a non-empty
-/// domain with no whitespace or control characters. Anything else is `None`, so an email such
-/// as `x@near.ai@vpc.internal.near.ai` can never pass the admin email allowlist.
-pub fn admin_email_domain(email: &str) -> Option<&str> {
-    let (local_part, domain) = email.split_once('@')?;
-    if local_part.is_empty()
-        || domain.is_empty()
-        || domain.contains('@')
-        || email.chars().any(|c| c.is_whitespace() || c.is_control())
-    {
-        return None;
-    }
-    Some(domain)
 }
 
 /// NEAR wallet authentication configuration
@@ -1634,199 +1519,6 @@ mod tests {
         }
     }
 
-    #[test]
-    #[serial]
-    fn admin_email_environment_has_no_domain_fallback() {
-        let keys = [
-            "AUTH_ADMIN_EMAILS",
-            "AUTH_ADMIN_DOMAINS",
-            "AUTH_ENCODING_KEY",
-        ];
-        let previous = keys.map(|key| (key, env::var_os(key)));
-
-        struct RestoreEnv([(&'static str, Option<std::ffi::OsString>); 3]);
-
-        impl Drop for RestoreEnv {
-            fn drop(&mut self) {
-                for (key, value) in &self.0 {
-                    match value {
-                        Some(value) => env::set_var(key, value),
-                        None => env::remove_var(key),
-                    }
-                }
-            }
-        }
-
-        let _restore = RestoreEnv(previous);
-        env::set_var("AUTH_ENCODING_KEY", "test-encoding-key");
-        env::set_var("AUTH_ADMIN_DOMAINS", "near.ai");
-        env::remove_var("AUTH_ADMIN_EMAILS");
-
-        let error = AuthConfig::from_env().unwrap_err();
-
-        assert!(error.contains("AUTH_ADMIN_DOMAINS is retired"));
-        assert!(error.contains("AUTH_ADMIN_EMAILS"));
-
-        // Even a populated replacement requires removal of the retired setting.
-        env::set_var("AUTH_ADMIN_EMAILS", "alice@near.ai");
-        assert!(AuthConfig::from_env().is_err());
-
-        env::set_var("AUTH_ADMIN_DOMAINS", "");
-        assert!(AuthConfig::from_env().is_err());
-
-        env::remove_var("AUTH_ADMIN_DOMAINS");
-        env::remove_var("AUTH_ADMIN_EMAILS");
-
-        let config = AuthConfig::from_env().unwrap();
-
-        assert!(config.admin_emails.is_empty());
-        assert!(!config.is_admin_email("alice@near.ai"));
-
-        env::set_var("AUTH_ADMIN_EMAILS", " , Alice@near.ai, bob@near.org, , ");
-
-        let config = AuthConfig::from_env().unwrap();
-
-        assert_eq!(config.admin_emails, ["Alice@near.ai", "bob@near.org"]);
-        assert!(config.is_admin_email("ALICE@NEAR.AI"));
-        assert!(!config.is_admin_email("other@near.ai"));
-
-        env::set_var("AUTH_ADMIN_EMAILS", " , , ");
-
-        let config = AuthConfig::from_env().unwrap();
-
-        assert!(config.admin_emails.is_empty());
-        assert!(!config.is_admin_email("alice@near.ai"));
-
-        for invalid in ["near.ai", "*@near.ai", "x y@near.ai", "x@evil.com@near.ai"] {
-            env::set_var("AUTH_ADMIN_EMAILS", format!("alice@near.ai,{invalid}"));
-
-            let error = AuthConfig::from_env().unwrap_err();
-
-            assert!(error.contains("AUTH_ADMIN_EMAILS entry 2 is invalid"));
-            assert!(!error.contains(invalid));
-            assert!(!error.contains("alice@near.ai"));
-        }
-    }
-
-    #[test]
-    fn test_is_admin_email() {
-        let config = AuthConfig {
-            mock: false,
-            encoding_key: "mock_encoding_key".to_string(),
-            near: NearConfig::default(),
-            admin_emails: vec!["alice@near.ai".to_string(), "bob@near.org".to_string()],
-            require_session_bound_access_tokens: false,
-            admin_tokens_only: false,
-        };
-
-        // Explicitly allowed addresses
-        assert!(config.is_admin_email("alice@near.ai"));
-        assert!(config.is_admin_email("bob@near.org"));
-        assert!(config.is_admin_email("ALICE@NEAR.AI")); // Case insensitive
-
-        // Other addresses, including users in an allowed user's domain
-        assert!(!config.is_admin_email("user@example.com"));
-        assert!(!config.is_admin_email("attacker@near.ai.evil.com"));
-        for email in [
-            "x@near.ai@vpc.internal.near.ai",
-            "x@evil.com@near.ai",
-            "x@near.ai@",
-            "x@near.ai.",
-            "x@nеar.ai",
-            "x@near.ai ",
-            "@near.ai",
-            "x@",
-            "near.ai",
-            "x y@near.ai",
-            "x@near.ai\n",
-        ] {
-            assert!(!config.is_admin_email(email), "{email:?} must not be admin");
-        }
-        assert!(!config.is_admin_email("x@NEAR.AI"));
-        assert!(!config.is_admin_email("x@near.ai"));
-        assert!(!config.is_admin_email("invalid-email"));
-        assert!(!config.is_admin_email(""));
-    }
-
-    #[test]
-    fn test_admin_email_domain() {
-        assert_eq!(admin_email_domain("x@near.ai"), Some("near.ai"));
-        assert_eq!(admin_email_domain("x@NEAR.AI"), Some("NEAR.AI"));
-        assert_eq!(admin_email_domain("x@near.ai."), Some("near.ai."));
-        assert_eq!(admin_email_domain("x@nеar.ai"), Some("nеar.ai"));
-        for email in [
-            "x@near.ai@vpc.internal.near.ai",
-            "x@evil.com@near.ai",
-            "x@near.ai@",
-            "@near.ai",
-            "x@",
-            "near.ai",
-            "x y@near.ai",
-            "x@near.ai\n",
-            "x@near.ai ",
-        ] {
-            assert_eq!(admin_email_domain(email), None, "{email:?}");
-        }
-    }
-
-    #[test]
-    fn test_email_matches_admin_allowlist() {
-        let admin_emails = vec!["alice@near.ai".to_string(), "bob@near.org".to_string()];
-
-        for email in ["alice@near.ai", "bob@near.org", "ALICE@NEAR.AI"] {
-            assert!(
-                email_matches_admin_allowlist(&admin_emails, email),
-                "{email:?}"
-            );
-        }
-        for email in [
-            "other@near.ai",
-            "alice+other@near.ai",
-            "user@example.com",
-            "attacker@near.ai.evil.com",
-            "x@near.ai@vpc.internal.near.ai",
-            "x@evil.com@near.ai",
-            "x@near.ai.",
-            "x@nеar.ai",
-            "x@near.ai ",
-            "invalid-email",
-            "",
-        ] {
-            assert!(
-                !email_matches_admin_allowlist(&admin_emails, email),
-                "{email:?}"
-            );
-        }
-
-        assert!(!email_matches_admin_allowlist(&[], "admin@near.ai"));
-        assert!(!email_matches_admin_allowlist(
-            &["*@near.ai".to_string()],
-            "admin@near.ai"
-        ));
-
-        for entry in ["near.ai", "x@evil.com@near.ai", "x y@near.ai"] {
-            let allowlist = vec![entry.to_string()];
-
-            assert!(!email_matches_admin_allowlist(&allowlist, "admin@near.ai"));
-            assert!(!email_matches_admin_allowlist(&allowlist, entry));
-        }
-    }
-
-    #[test]
-    fn test_is_admin_email_empty_config() {
-        let config = AuthConfig {
-            mock: false,
-            encoding_key: "mock_encoding_key".to_string(),
-            near: NearConfig::default(),
-            admin_emails: vec![],
-            require_session_bound_access_tokens: false,
-            admin_tokens_only: false,
-        };
-
-        // Should return false when no admin emails configured
-        assert!(!config.is_admin_email("admin@near.ai"));
-    }
-
     fn clear_staking_farm_env() {
         for key in [
             "STAKING_FARM_ENABLED",
@@ -1880,14 +1572,6 @@ mod tests {
         }
     }
 
-    fn sample_auth_config() -> AuthConfig {
-        AuthConfig {
-            encoding_key: "sentinel-jwt-encoding-key".to_string(),
-            admin_emails: vec!["admin@example.test".to_string()],
-            ..AuthConfig::default()
-        }
-    }
-
     #[test]
     fn database_config_debug_redacts_password() {
         let debug = format!("{:?}", sample_database_config());
@@ -1895,13 +1579,6 @@ mod tests {
         assert!(debug.contains("password: \"<redacted>\""));
         assert!(debug.contains("cloud_user"));
         assert!(debug.contains("db.internal"));
-    }
-
-    #[test]
-    fn auth_config_debug_redacts_signing_key() {
-        let debug = format!("{:?}", sample_auth_config());
-        assert!(!debug.contains("sentinel-jwt-encoding-key"));
-        assert!(debug.contains("admin@example.test"));
     }
 
     #[test]
@@ -1920,7 +1597,7 @@ mod tests {
             dstack_client: DstackClientConfig {
                 url: "http://localhost:8000".to_string(),
             },
-            auth: sample_auth_config(),
+            auth: AuthConfig::default(),
             database: sample_database_config(),
             otlp: OtlpConfig {
                 endpoint: "http://localhost:4317".to_string(),
@@ -1928,10 +1605,6 @@ mod tests {
                 instance_id: None,
                 traces_enabled: false,
                 traces_sample_ratio: 0.01,
-            },
-            cors: CorsConfig {
-                exact_matches: Vec::new(),
-                wildcard_suffixes: Vec::new(),
             },
             external_providers: ExternalProvidersConfig {
                 openai_api_key: Some("sentinel-openai-key".to_string()),
@@ -1955,7 +1628,6 @@ mod tests {
         for secret in [
             "sentinel-inference-api-key",
             "sentinel-internal-usage-token",
-            "sentinel-jwt-encoding-key",
             "sentinel-db-password",
             "sentinel-openai-key",
             "sentinel-lukka-token",
@@ -2319,93 +1991,6 @@ mod tests {
         assert_eq!(config.farm_product_id, "cloud-credits");
 
         clear_staking_farm_env();
-    }
-
-    #[test]
-    #[serial]
-    fn test_cors_config_parsing_exact_matches() {
-        std::env::set_var(
-            "CORS_ALLOWED_ORIGINS",
-            "https://example.com,http://test.com",
-        );
-        let config = CorsConfig::default();
-        assert!(config
-            .exact_matches
-            .contains(&"https://example.com".to_string()));
-        assert!(config
-            .exact_matches
-            .contains(&"http://test.com".to_string()));
-        assert!(config.wildcard_suffixes.is_empty());
-        std::env::remove_var("CORS_ALLOWED_ORIGINS");
-    }
-
-    #[test]
-    #[serial]
-    fn test_cors_config_parsing_wildcard_with_dot() {
-        std::env::set_var("CORS_ALLOWED_ORIGINS", "*.near.ai");
-        let config = CorsConfig::default();
-        assert_eq!(config.wildcard_suffixes, vec![".near.ai"]);
-        assert!(config.exact_matches.is_empty());
-        std::env::remove_var("CORS_ALLOWED_ORIGINS");
-    }
-
-    #[test]
-    #[serial]
-    fn test_cors_config_parsing_wildcard_without_dot() {
-        std::env::set_var("CORS_ALLOWED_ORIGINS", "*near.ai");
-        let config = CorsConfig::default();
-        assert_eq!(config.wildcard_suffixes, vec![".near.ai"]);
-        std::env::remove_var("CORS_ALLOWED_ORIGINS");
-    }
-
-    #[test]
-    #[serial]
-    fn test_cors_config_parsing_wildcard_with_hyphen() {
-        std::env::set_var("CORS_ALLOWED_ORIGINS", "*-example.com");
-        let config = CorsConfig::default();
-        assert_eq!(config.wildcard_suffixes, vec!["-example.com"]);
-        std::env::remove_var("CORS_ALLOWED_ORIGINS");
-    }
-
-    #[test]
-    #[serial]
-    fn test_cors_config_parsing_mixed() {
-        std::env::set_var(
-            "CORS_ALLOWED_ORIGINS",
-            "https://example.com,*.near.ai,http://test.com",
-        );
-        let config = CorsConfig::default();
-        assert_eq!(config.exact_matches.len(), 2);
-        assert!(config
-            .exact_matches
-            .contains(&"https://example.com".to_string()));
-        assert!(config
-            .exact_matches
-            .contains(&"http://test.com".to_string()));
-        assert_eq!(config.wildcard_suffixes, vec![".near.ai"]);
-        std::env::remove_var("CORS_ALLOWED_ORIGINS");
-    }
-
-    #[test]
-    #[serial]
-    fn test_cors_config_parsing_whitespace() {
-        std::env::set_var("CORS_ALLOWED_ORIGINS", " https://example.com , *.near.ai ");
-        let config = CorsConfig::default();
-        assert!(config
-            .exact_matches
-            .contains(&"https://example.com".to_string()));
-        assert_eq!(config.wildcard_suffixes, vec![".near.ai"]);
-        std::env::remove_var("CORS_ALLOWED_ORIGINS");
-    }
-
-    #[test]
-    #[serial]
-    fn test_cors_config_parsing_empty_entries() {
-        std::env::set_var("CORS_ALLOWED_ORIGINS", "https://example.com,,*.near.ai,");
-        let config = CorsConfig::default();
-        assert_eq!(config.exact_matches.len(), 1);
-        assert_eq!(config.wildcard_suffixes.len(), 1);
-        std::env::remove_var("CORS_ALLOWED_ORIGINS");
     }
 
     #[test]
@@ -3103,47 +2688,6 @@ impl Default for OtlpConfig {
             instance_id: None,
             traces_enabled: false,
             traces_sample_ratio: DEFAULT_TRACES_SAMPLE_RATIO,
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct CorsConfig {
-    pub exact_matches: Vec<String>,
-    pub wildcard_suffixes: Vec<String>,
-}
-
-impl Default for CorsConfig {
-    fn default() -> Self {
-        // CORS_ALLOWED_ORIGINS restricts admin HTTP and OAuth callback origins.
-        // Other API routes allow any origin without credentialed browser access.
-        let raw_origins = env::var("CORS_ALLOWED_ORIGINS")
-            .unwrap_or_else(|_| "http://localhost:3000,https://near.ai,*.near.ai".to_string());
-
-        let mut exact_matches = Vec::new();
-        let mut wildcard_suffixes = Vec::new();
-
-        for origin in raw_origins.split(',') {
-            let s = origin.trim();
-            if s.is_empty() {
-                continue;
-            }
-
-            if let Some(suffix) = s.strip_prefix('*') {
-                let safe_suffix = if suffix.starts_with('.') || suffix.starts_with('-') {
-                    suffix.to_string()
-                } else {
-                    format!(".{suffix}")
-                };
-                wildcard_suffixes.push(safe_suffix);
-            } else {
-                exact_matches.push(s.to_string());
-            }
-        }
-
-        Self {
-            exact_matches,
-            wildcard_suffixes,
         }
     }
 }

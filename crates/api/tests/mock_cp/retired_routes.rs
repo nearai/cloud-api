@@ -258,3 +258,30 @@ async fn retired_routes_are_not_served() {
     // The router never reached the platform for any of them.
     assert!(stack.cp.requests().await.is_empty());
 }
+
+#[tokio::test]
+async fn admin_credentials_open_nothing_and_leave_no_admin_trace() {
+    let stack = Stack::start().await;
+    for authorization in [
+        None,
+        Some("Bearer adm_0123456789abcdef0123456789abcdef"),
+        Some("Bearer rt_11111111-1111-1111-1111-111111111111"),
+    ] {
+        for path in ["/v1/admin", "/v1/admin/platform/infra-summary"] {
+            let mut request = stack.server.get(path).add_header("User-Agent", "probe");
+            if let Some(authorization) = authorization {
+                request = request.add_header("Authorization", authorization);
+            }
+            let response = request.await;
+            let label = format!("{path} authorization={authorization:?}");
+            assert_eq!(response.status_code(), StatusCode::NOT_FOUND, "{label}");
+            let body: serde_json::Value = response.json();
+            assert_eq!(body["error"]["message"], "Not found", "{label}: {body}");
+            assert!(
+                response.maybe_header("x-admin-audit-request-id").is_none(),
+                "{label}: the admin audit layer is gone"
+            );
+        }
+    }
+    assert!(stack.cp.requests().await.is_empty());
+}

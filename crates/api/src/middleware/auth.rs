@@ -1,12 +1,9 @@
-use super::admin_audit::{AdminAudit, AdminCredentialKind};
 use axum::{
-    extract::{MatchedPath, Request, State},
+    extract::{Request, State},
     http::StatusCode,
     middleware::Next,
     response::Response,
 };
-use database::models::AdminAccessTokenPermission;
-use database::User as DbUser;
 use services::auth::{AuthError, AuthServiceTrait};
 use std::sync::Arc;
 use tracing::{debug, error};
@@ -49,75 +46,6 @@ fn anthropic_auth_rejection(
             error_type, message,
         )),
     )
-}
-
-/// Authenticated user information passed to route handlers
-#[derive(Clone)]
-pub struct AuthenticatedUser(pub DbUser);
-
-/// Authenticated admin user (extends AuthenticatedUser)
-#[derive(Clone)]
-pub struct AdminUser(pub DbUser);
-
-/// Authentication source and immutable token permission retained alongside
-/// AdminUser. Session access and opaque admin tokens have different privileges.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AdminAuthContext {
-    Session,
-    AccessToken {
-        token_id: uuid::Uuid,
-        permission: AdminAccessTokenPermission,
-    },
-}
-
-fn authorize_admin_operation(
-    context: AdminAuthContext,
-    request: &Request,
-) -> Result<(), (StatusCode, axum::Json<crate::models::ErrorResponse>)> {
-    use super::admin_policy::{admin_operation, AdminOperation};
-
-    let AdminAuthContext::AccessToken { permission, .. } = context else {
-        return Ok(());
-    };
-    let matched_path = request
-        .extensions()
-        .get::<MatchedPath>()
-        .map(|p| p.as_str());
-    // Missing route metadata is unclassified and must never grant read access.
-    let operation = admin_operation(request.method(), matched_path.unwrap_or(""));
-    if permission == AdminAccessTokenPermission::ReadOnly && operation != AdminOperation::Read {
-        return Err((
-            StatusCode::FORBIDDEN,
-            axum::Json(crate::models::ErrorResponse::new(
-                "Admin access token does not have permission for this operation".to_string(),
-                "insufficient_permissions".to_string(),
-            )),
-        ));
-    }
-    Ok(())
-}
-
-/// Get admin user by ID from database
-async fn get_admin_user_by_id(
-    state: &AuthState,
-    user_id: uuid::Uuid,
-) -> Result<DbUser, StatusCode> {
-    debug!("Querying admin user by ID: {}", user_id);
-
-    match state
-        .auth_service
-        .get_user_by_id(services::auth::UserId(user_id))
-        .await
-    {
-        Ok(user) => {
-            debug!(admin_user_id = %user.id, "Found admin user");
-            Ok(convert_user_to_db_user(user))
-        }
-        Err(_) => {
-            error!("Failed to get admin user by ID");
-            Err(StatusCode::INTERNAL_SERVER_ERROR)
-        }
-    }
 }
 
 /// Authenticated API key with workspace and organization context
@@ -413,346 +341,6 @@ pub async fn anthropic_auth_middleware_with_workspace_context(
     Ok(with_inference_scope(caller_token, policy, tracing, next.run(request)).await)
 }
 
-/// Admin authentication middleware - verifies user is authenticated AND has admin access
-/// Supports both access tokens (with admin email allowlist check) and admin access tokens
-pub async fn admin_middleware(
-    State(state): State<AuthState>,
-    request: Request,
-    next: Next,
-) -> Result<Response, (StatusCode, axum::Json<crate::models::ErrorResponse>)> {
-    // Try to extract authentication from various sources
-    let auth_header = request
-        .headers()
-        .get("authorization")
-        .and_then(|h| h.to_str().ok());
-
-    let user_agent = request
-        .headers()
-        .get("User-Agent")
-        .and_then(|h| h.to_str().ok())
-        .map(|s| s.to_string());
-
-    tracing::debug!(
-        authorization_present = auth_header.is_some(),
-        "Admin auth middleware"
-    );
-    let audit = AdminAudit::from_extensions(request.extensions());
-
-    let auth_result = if let Some(auth_value) = auth_header {
-        debug!("Found Authorization header");
-        if let Some(token) = auth_value.strip_prefix("Bearer ") {
-            debug!("Extracted Bearer token for admin auth");
-
-            // Check if this looks like an admin access token (starts with "adm_")
-            // Admin access tokens should ONLY be validated as admin tokens, no fallback
-            if token.starts_with("adm_") {
-                audit.record_credential(AdminCredentialKind::AdminAccessToken, None);
-                match authenticate_admin_access_token(&state, token, user_agent.as_deref()).await {
-                    Ok(admin_token) => {
-                        debug!(
-                            admin_access_token_id = %admin_token.id,
-                            authenticated = true,
-                            "Authenticated via admin access token"
-                        );
-                        audit.record_credential(
-                            AdminCredentialKind::AdminAccessToken,
-                            Some(admin_token.id),
-                        );
-
-                        // Query the actual admin user from database
-                        match get_admin_user_by_id(&state, admin_token.created_by_user_id).await {
-                            Ok(admin_user) => {
-                                debug!(
-                                    admin_user_id = %admin_user.id,
-                                    admin_access_token_id = %admin_token.id,
-                                    authenticated = true,
-                                    "Retrieved admin user for access token"
-                                );
-                                Ok((
-                                    admin_user,
-                                    AdminAuthContext::AccessToken {
-                                        token_id: admin_token.id,
-                                        permission: admin_token.permission,
-                                    },
-                                ))
-                            }
-                            Err(_) => {
-                                error!("Failed to get admin user for access token");
-                                Err((
-                                    StatusCode::INTERNAL_SERVER_ERROR,
-                                    axum::Json(crate::models::ErrorResponse::new(
-                                        "Failed to get admin user for access token".to_string(),
-                                        "internal_server_error".to_string(),
-                                    )),
-                                ))
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        debug!(
-                            error_kind = "admin_token_validation",
-                            "Admin access token validation failed"
-                        );
-                        // Don't fall back to session token for admin access tokens
-                        // If it looks like an admin token but validation fails, reject it
-                        Err(err)
-                    }
-                }
-            } else if state.admin_tokens_only {
-                debug!("Session token refused: admin access token required");
-                audit.record_credential(AdminCredentialKind::Session, None);
-                Err((
-                    StatusCode::UNAUTHORIZED,
-                    axum::Json(crate::models::ErrorResponse::new(
-                        "Admin access token required".to_string(),
-                        "unauthorized".to_string(),
-                    )),
-                ))
-            } else {
-                // Not an admin access token, try as session token
-                debug!("Token does not appear to be an admin access token, trying session token");
-                audit.record_credential(AdminCredentialKind::Session, None);
-                authenticate_session_access(&state, token.to_string())
-                    .await
-                    .map(|(user, session_id)| {
-                        audit.record_credential(AdminCredentialKind::Session, session_id);
-                        (user, AdminAuthContext::Session)
-                    })
-            }
-        } else {
-            debug!("Authorization header uses unsupported scheme");
-            Err((
-                StatusCode::UNAUTHORIZED,
-                axum::Json(crate::models::ErrorResponse::new(
-                    "Invalid authorization header format".to_string(),
-                    "unauthorized".to_string(),
-                )),
-            ))
-        }
-    } else {
-        Err((
-            StatusCode::UNAUTHORIZED,
-            axum::Json(crate::models::ErrorResponse::new(
-                "Missing authorization".to_string(),
-                "unauthorized".to_string(),
-            )),
-        ))
-    };
-
-    match auth_result {
-        Ok((user, context)) => {
-            audit.record_authenticated(user.id);
-            // Check if user has admin access against the email allowlist
-            let is_admin = check_admin_access(&state, &user);
-
-            if !is_admin {
-                tracing::warn!("User attempted admin action without admin privileges");
-                audit.record_denied();
-                return Err((
-                    StatusCode::FORBIDDEN,
-                    axum::Json(crate::models::ErrorResponse::new(
-                        "No admin privileges".to_string(),
-                        "forbidden".to_string(),
-                    )),
-                ));
-            }
-
-            if let AdminAuthContext::AccessToken { token_id, .. } = context {
-                require_creator_admin_passkey(&state, user.id, token_id)
-                    .await
-                    .inspect_err(|_| audit.record_denied())?;
-            }
-
-            authorize_admin_operation(context, &request).inspect_err(|_| audit.record_denied())?;
-
-            debug!(admin_user_id = %user.id, authenticated = true, "Admin access granted");
-            audit.record_allowed();
-
-            // Add both AuthenticatedUser and AdminUser extensions
-            let mut request = request;
-            request
-                .extensions_mut()
-                .insert(AuthenticatedUser(user.clone()));
-            request.extensions_mut().insert(AdminUser(user));
-            request.extensions_mut().insert(context);
-            Ok(next.run(request).await)
-        }
-        Err(status) => {
-            audit.record_denied();
-            Err(status)
-        }
-    }
-}
-
-/// Auth provider recorded for users created by the retired VPC login route.
-/// Such users remain in the database and must never be treated as admins.
-pub const VPC_AUTH_PROVIDER: &str = "vpc";
-pub const VPC_PROVIDER_USER_ID_PREFIX: &str = "vpc:";
-
-/// Check if a user has admin access against the explicit email allowlist
-fn check_admin_access(state: &AuthState, user: &DbUser) -> bool {
-    is_admin_user(&state.admin_emails, user)
-}
-
-fn is_admin_user(admin_emails: &[String], user: &DbUser) -> bool {
-    if user.auth_provider == VPC_AUTH_PROVIDER
-        || user
-            .provider_user_id
-            .starts_with(VPC_PROVIDER_USER_ID_PREFIX)
-    {
-        tracing::warn!(user_id = %user.id, "VPC-provisioned user attempted admin action");
-        return false;
-    }
-
-    config::email_matches_admin_allowlist(admin_emails, &user.email)
-}
-
-/// When `admin_tokens_only` is set, an admin access token is accepted only while
-/// its creator has at least one admin passkey. Refusals use the same answers as
-/// admin access token validation.
-async fn require_creator_admin_passkey(
-    state: &AuthState,
-    creator_user_id: uuid::Uuid,
-    admin_access_token_id: uuid::Uuid,
-) -> Result<(), (StatusCode, axum::Json<crate::models::ErrorResponse>)> {
-    if !state.admin_tokens_only {
-        return Ok(());
-    }
-
-    match state
-        .admin_access_token_repository
-        .user_has_admin_passkey(creator_user_id)
-        .await
-    {
-        Ok(true) => Ok(()),
-        Ok(false) => {
-            debug!(
-                admin_user_id = %creator_user_id,
-                admin_access_token_id = %admin_access_token_id,
-                error_kind = "creator_without_admin_passkey",
-                "Admin access token refused"
-            );
-            Err((
-                StatusCode::UNAUTHORIZED,
-                axum::Json(crate::models::ErrorResponse::new(
-                    "Invalid admin access token".to_string(),
-                    "unauthorized".to_string(),
-                )),
-            ))
-        }
-        Err(_) => {
-            error!(
-                admin_access_token_id = %admin_access_token_id,
-                error_kind = "admin_passkey_lookup_failed",
-                "Failed to validate admin access token"
-            );
-            Err((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                axum::Json(crate::models::ErrorResponse::new(
-                    "Failed to validate admin access token".to_string(),
-                    "internal_server_error".to_string(),
-                )),
-            ))
-        }
-    }
-}
-
-/// Authenticate admin access token
-async fn authenticate_admin_access_token(
-    state: &AuthState,
-    token: &str,
-    user_agent: Option<&str>,
-) -> Result<
-    database::models::AdminAccessToken,
-    (StatusCode, axum::Json<crate::models::ErrorResponse>),
-> {
-    debug!("Authenticating admin access token");
-
-    match state
-        .admin_access_token_repository
-        .validate(token, user_agent)
-        .await
-    {
-        Ok(Some(admin_token)) => {
-            debug!(
-                admin_access_token_id = %admin_token.id,
-                validated = true,
-                "Admin access token validated successfully"
-            );
-            Ok(admin_token)
-        }
-        Ok(None) => {
-            debug!("Invalid admin access token: not found, expired, or User-Agent mismatches");
-            Err((
-                StatusCode::UNAUTHORIZED,
-                axum::Json(crate::models::ErrorResponse::new(
-                    "Invalid admin access token".to_string(),
-                    "unauthorized".to_string(),
-                )),
-            ))
-        }
-        Err(_) => {
-            error!("Failed to validate admin access token");
-            Err((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                axum::Json(crate::models::ErrorResponse::new(
-                    "Failed to validate admin access token".to_string(),
-                    "internal_server_error".to_string(),
-                )),
-            ))
-        }
-    }
-}
-
-/// The authenticated user and the session (`sid` claim) the token is bound to.
-async fn authenticate_session_access(
-    state: &AuthState,
-    token: String, // jwt
-) -> Result<(DbUser, Option<uuid::Uuid>), (StatusCode, axum::Json<crate::models::ErrorResponse>)> {
-    debug!("Authenticating session access token");
-    // Use auth service
-
-    let auth_service = &state.auth_service;
-    debug!("Validating session via auth service with token");
-    {
-        match auth_service
-            .validate_session_access(token, state.encoding_key.clone())
-            .await
-        {
-            Ok(session) => {
-                debug!(user_id = %session.user.id.0, authenticated = true, "Authenticated user via session");
-                return Ok((
-                    convert_user_to_db_user(session.user),
-                    session.session_id.map(|session_id| session_id.0),
-                ));
-            }
-            Err(AuthError::SessionNotFound) | Err(AuthError::UserNotFound) => {
-                debug!("Session not found in auth service");
-            }
-            Err(_) => {
-                error!("Failed to validate session via auth service");
-                return Err((
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    axum::Json(crate::models::ErrorResponse::new(
-                        "Failed to validate session via auth service".to_string(),
-                        "internal_server_error".to_string(),
-                    )),
-                ));
-            }
-        }
-    }
-
-    // No fallback available, session is invalid
-    debug!("Invalid or expired session access token");
-    Err((
-        StatusCode::UNAUTHORIZED,
-        axum::Json(crate::models::ErrorResponse::new(
-            "Invalid or expired access token".to_string(),
-            "unauthorized".to_string(),
-        )),
-    ))
-}
-
 /// Validate API-key material itself. Callers must still resolve its parent
 /// workspace and organization before accepting it for a request, because the
 /// in-process API-key cache can outlive a workspace or organization deletion.
@@ -774,16 +362,6 @@ async fn validate_api_key_credentials(
                 StatusCode::UNAUTHORIZED,
                 axum::Json(crate::models::ErrorResponse::new(
                     "Invalid or expired API key".to_string(),
-                    "invalid_api_key".to_string(),
-                )),
-            ))
-        }
-        Err(AuthError::UserNotFound) => {
-            tracing::warn!("API key references non-existent user");
-            Err((
-                StatusCode::UNAUTHORIZED,
-                axum::Json(crate::models::ErrorResponse::new(
-                    "API key references non-existent user".to_string(),
                     "invalid_api_key".to_string(),
                 )),
             ))
@@ -889,13 +467,6 @@ async fn authenticate_api_key_with_context(
 pub struct AuthState {
     pub auth_service: Arc<dyn AuthServiceTrait>,
     pub workspace_repository: Arc<dyn services::workspace::WorkspaceRepository>,
-    pub admin_access_token_repository: Arc<database::repositories::AdminAccessTokenRepository>,
-    pub admin_emails: Vec<String>,
-    pub encoding_key: String,
-    /// When true, admin routes accept only admin access tokens, refuse session
-    /// tokens, and require the token's creator to have an admin passkey. See
-    /// `AuthConfig::admin_tokens_only`.
-    pub admin_tokens_only: bool,
     /// The platform API: when set, API keys are authenticated by it alone.
     pub platform: Option<Arc<super::authorize::Admission>>,
     /// What the platform decides for a key on the routes this state guards.
@@ -906,17 +477,10 @@ impl AuthState {
     pub fn new(
         auth_service: Arc<dyn AuthServiceTrait>,
         workspace_repository: Arc<dyn services::workspace::WorkspaceRepository>,
-        admin_access_token_repository: Arc<database::repositories::AdminAccessTokenRepository>,
-        admin_emails: Vec<String>,
-        encoding_key: String,
     ) -> Self {
         Self {
             auth_service,
             workspace_repository,
-            admin_access_token_repository,
-            admin_emails,
-            encoding_key,
-            admin_tokens_only: false,
             platform: None,
             scope: cp_client::Scope::Full,
         }
@@ -934,32 +498,6 @@ impl AuthState {
     pub fn with_platform(mut self, platform: Option<Arc<super::authorize::Admission>>) -> Self {
         self.platform = platform;
         self
-    }
-
-    pub fn with_admin_tokens_only(mut self, admin_tokens_only: bool) -> Self {
-        self.admin_tokens_only = admin_tokens_only;
-        self
-    }
-}
-
-/// Convert service domain User to database User for backward compatibility
-fn convert_user_to_db_user(user: services::auth::User) -> DbUser {
-    DbUser {
-        id: user.id.0,
-        email: user.email,
-        username: user.username,
-        display_name: user.display_name,
-        avatar_url: user.avatar_url,
-        created_at: user.created_at,
-        updated_at: user.updated_at,
-        last_login_at: user.last_login,
-        is_active: user.is_active,
-        auth_provider: user.auth_provider,
-        provider_user_id: user.provider_user_id,
-        tokens_revoked_at: user.tokens_revoked_at,
-        contact_email: user.contact_email,
-        contact_email_verified_at: user.contact_email_verified_at,
-        email_opt_in_at: user.email_opt_in_at,
     }
 }
 
@@ -990,89 +528,6 @@ mod tests {
         let (_, axum::Json(outage)) =
             anthropic_auth_rejection(StatusCode::SERVICE_UNAVAILABLE, "x");
         assert_eq!(outage.error.type_, "api_error");
-    }
-
-    fn admin_test_user(auth_provider: &str, email: &str) -> DbUser {
-        DbUser {
-            id: uuid::Uuid::nil(),
-            email: email.to_string(),
-            username: "admin-probe".to_string(),
-            display_name: None,
-            avatar_url: None,
-            created_at: jiff::Timestamp::now(),
-            updated_at: jiff::Timestamp::now(),
-            last_login_at: None,
-            is_active: true,
-            auth_provider: auth_provider.to_string(),
-            provider_user_id: "probe".to_string(),
-            tokens_revoked_at: None,
-            contact_email: None,
-            contact_email_verified_at: None,
-            email_opt_in_at: None,
-        }
-    }
-
-    #[test]
-    fn vpc_and_malformed_email_never_grant_admin_access() {
-        let admin_emails = vec!["admin@near.ai".to_string()];
-
-        assert!(is_admin_user(
-            &admin_emails,
-            &admin_test_user("google", "admin@near.ai")
-        ));
-        assert!(!is_admin_user(
-            &admin_emails,
-            &admin_test_user("vpc", "admin@near.ai")
-        ));
-
-        let mut google_vpc_user = admin_test_user("google", "admin@near.ai");
-        google_vpc_user.provider_user_id = "vpc:legacy".to_string();
-
-        assert!(!is_admin_user(&admin_emails, &google_vpc_user));
-
-        for email in [
-            "x@near.ai@vpc.internal.near.ai",
-            "x@evil.com@near.ai",
-            "x@near.ai.",
-        ] {
-            assert!(
-                !is_admin_user(&admin_emails, &admin_test_user("google", email)),
-                "{email:?} must not be admin"
-            );
-        }
-        assert!(!is_admin_user(
-            &[],
-            &admin_test_user("google", "admin@near.ai")
-        ));
-    }
-
-    #[test]
-    fn admin_access_requires_the_stored_account_email() {
-        let admin_emails = vec!["admin@near.ai".to_string()];
-        let mut user = admin_test_user("google", "other@near.ai");
-        user.contact_email = Some("admin@near.ai".to_string());
-        user.contact_email_verified_at = Some(jiff::Timestamp::now());
-
-        assert!(!is_admin_user(&admin_emails, &user));
-
-        user.email = "ADMIN@NEAR.AI".to_string();
-
-        assert!(is_admin_user(&admin_emails, &user));
-    }
-
-    #[test]
-    fn missing_route_metadata_never_grants_read_permission() {
-        let request = Request::builder()
-            .uri("/v1/admin/models")
-            .body(axum::body::Body::empty())
-            .unwrap();
-        let context = AdminAuthContext::AccessToken {
-            token_id: uuid::Uuid::nil(),
-            permission: AdminAccessTokenPermission::ReadOnly,
-        };
-        let (status, axum::Json(error)) = authorize_admin_operation(context, &request).unwrap_err();
-        assert_eq!(status, StatusCode::FORBIDDEN);
-        assert_eq!(error.error.r#type, "insufficient_permissions");
     }
 
     #[test]
@@ -1213,11 +668,6 @@ mod tests {
                     apikey_repository: Arc::new(OneKey),
                 }),
                 Arc::new(OneWorkspace),
-                Arc::new(database::repositories::AdminAccessTokenRepository::new(
-                    database::DbPool::uninitialized(),
-                )),
-                Vec::new(),
-                String::new(),
             )
         }
 

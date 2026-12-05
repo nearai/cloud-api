@@ -40,10 +40,7 @@ use axum::{
 };
 use config::ApiConfig;
 use database::{
-    repositories::{
-        AdminAccessTokenRepository, ApiKeyRepository, SessionRepository, UserRepository,
-        WorkspaceRepository,
-    },
+    repositories::{ApiKeyRepository, WorkspaceRepository},
     Database,
 };
 use services::{
@@ -144,9 +141,6 @@ pub async fn init_database(db_config: &config::DatabaseConfig) -> Arc<Database> 
 
 /// Initialize authentication services and middleware
 pub fn init_auth_services(database: Arc<Database>, config: &ApiConfig) -> AuthComponents {
-    let user_repository = Arc::new(UserRepository::new(database.pool().clone()))
-        as Arc<dyn services::auth::UserRepository>;
-
     let auth_service: Arc<dyn AuthServiceTrait> = if config.auth.mock {
         // TODO: fix this, it should not use the database pool
         Arc::new(MockAuthService {
@@ -154,16 +148,11 @@ pub fn init_auth_services(database: Arc<Database>, config: &ApiConfig) -> AuthCo
         })
     } else {
         // Create repository instances
-        let session_repository = Arc::new(SessionRepository::new(database.pool().clone()))
-            as Arc<dyn services::auth::SessionRepository>;
         let api_key_repository = Arc::new(ApiKeyRepository::new(database.pool().clone()))
             as Arc<dyn services::workspace::ApiKeyRepository>;
 
         Arc::new(AuthService::new(
-            user_repository,
-            session_repository,
             api_key_repository,
-            &config.auth,
             // API keys are authenticated by the platform API when it is configured.
             !matches!(cp_client::CpClientConfig::from_env(), Ok(Some(_))),
         ))
@@ -173,19 +162,8 @@ pub fn init_auth_services(database: Arc<Database>, config: &ApiConfig) -> AuthCo
     let workspace_repository = Arc::new(WorkspaceRepository::new(database.pool().clone()))
         as Arc<dyn services::workspace::WorkspaceRepository>;
 
-    // Create admin access token repository
-    let admin_access_token_repository =
-        Arc::new(AdminAccessTokenRepository::new(database.pool().clone()));
-
     // Create AuthState for middleware
-    let auth_state_middleware = AuthState::new(
-        auth_service.clone(),
-        workspace_repository.clone(),
-        admin_access_token_repository,
-        config.auth.admin_emails.clone(),
-        config.auth.encoding_key.clone(),
-    )
-    .with_admin_tokens_only(config.auth.admin_tokens_only);
+    let auth_state_middleware = AuthState::new(auth_service.clone(), workspace_repository.clone());
 
     AuthComponents {
         auth_service,
@@ -746,59 +724,14 @@ pub async fn init_inference_providers_with_mocks(
     (pool, mock_provider)
 }
 
-// Browser API clients supply their own tokens. Keep public API CORS open for
-// third-party clients, while admin browser access remains limited to configured
-// origins. OAuth callback origins use the same configured origin policy.
-fn build_cors_layer(cors_config: config::CorsConfig) -> CorsLayer {
+// Browser API clients supply their own tokens, so every origin is allowed and
+// credentialed browser access is not enabled.
+fn build_cors_layer() -> CorsLayer {
     CorsLayer::new()
-        .allow_origin(AllowOrigin::predicate(
-            move |origin: &HeaderValue, request_parts: &axum::http::request::Parts| {
-                if !middleware::admin_audit::is_admin_path(request_parts.uri.path()) {
-                    return true;
-                }
-
-                origin
-                    .to_str()
-                    .map(|origin| is_origin_allowed(origin, &cors_config))
-                    .unwrap_or(false)
-            },
-        ))
+        .allow_origin(AllowOrigin::mirror_request())
         .allow_methods(Any)
         .allow_headers(AllowHeaders::mirror_request())
         .expose_headers(Any)
-}
-
-pub fn is_origin_allowed(origin_str: &str, cors_config: &config::CorsConfig) -> bool {
-    if cors_config.exact_matches.iter().any(|o| o == origin_str) {
-        return true;
-    }
-
-    if let Some(remainder) = origin_str.strip_prefix("http://localhost") {
-        if remainder.is_empty() || remainder.starts_with(':') {
-            return true;
-        }
-    }
-
-    if let Some(remainder) = origin_str.strip_prefix("http://127.0.0.1") {
-        if remainder.is_empty() || remainder.starts_with(':') {
-            return true;
-        }
-    }
-
-    if origin_str.starts_with("https://")
-        && cors_config.wildcard_suffixes.iter().any(|suffix| {
-            // Config parsing adds a dot to bare domain suffixes. Enforce
-            // that boundary here too for callers constructing CorsConfig.
-            !suffix.is_empty()
-                && origin_str.strip_suffix(suffix).is_some_and(|prefix| {
-                    suffix.starts_with('.') || suffix.starts_with('-') || prefix.ends_with('.')
-                })
-        })
-    {
-        return true;
-    }
-
-    false
 }
 
 /// Build the complete application router with config
@@ -933,7 +866,7 @@ pub fn build_app_with_config(
         metrics_service: domain_services.metrics_service.clone(),
     };
 
-    let cors = build_cors_layer(config.cors.clone());
+    let cors = build_cors_layer();
 
     // OHTTP routes: `POST /ohttp` and `GET /.well-known/ohttp-gateway` are at the
     // root (not under /v1) so clients can reach them without version-prefixing.
@@ -1002,10 +935,6 @@ fn with_app_fallbacks_and_layers(
         // endpoints) sign the *request* body hash, not the HTTP response body,
         // so compression is safe for them as well.
         .layer(CompressionLayer::new())
-        // One audit event per /v1/admin/* request, including CORS preflights
-        // and unmatched admin paths: after routing (MatchedPath), outside
-        // CORS, and inside request correlation, whose request id it reuses.
-        .layer(from_fn(middleware::admin_audit_middleware))
         .layer(from_fn(middleware::request_correlation_middleware))
         // Outermost response pass: every client-facing 429 gets a
         // machine-readable Retry-After header (SDK backoff honors it).
@@ -1673,7 +1602,7 @@ mod tests {
             middleware::MetricsState {
                 metrics_service: Arc::new(services::metrics::MockMetricsService),
             },
-            build_cors_layer(config::CorsConfig::default()),
+            build_cors_layer(),
         )
     }
 
@@ -1767,7 +1696,6 @@ mod tests {
         assert!(components.schemas.contains_key("ErrorResponse"));
 
         // Check that security schemes are configured
-        assert!(components.security_schemes.contains_key("session_token"));
         assert!(components.security_schemes.contains_key("api_key"));
 
         // Verify servers are not hardcoded (will be set dynamically on client)
@@ -2133,11 +2061,7 @@ mod tests {
             },
             auth: config::AuthConfig {
                 mock: true,
-                encoding_key: "mock_encoding_key".to_string(),
                 near: config::NearConfig::default(),
-                admin_emails: vec![],
-                require_session_bound_access_tokens: false,
-                admin_tokens_only: false,
             },
             database: config::DatabaseConfig {
                 connection_mode: config::DatabaseConnectionMode::Patroni,
@@ -2162,7 +2086,6 @@ mod tests {
                 traces_enabled: false,
                 traces_sample_ratio: 0.01,
             },
-            cors: config::CorsConfig::default(),
             external_providers: config::ExternalProvidersConfig::default(),
             staking_farm: config::StakingFarmConfig::default(),
             aml: config::AmlConfig::default(),
@@ -2236,11 +2159,7 @@ mod tests {
             },
             auth: config::AuthConfig {
                 mock: true,
-                encoding_key: "mock_encoding_key".to_string(),
                 near: config::NearConfig::default(),
-                admin_emails: vec![],
-                require_session_bound_access_tokens: false,
-                admin_tokens_only: false,
             },
             database: config::DatabaseConfig {
                 connection_mode: config::DatabaseConnectionMode::Patroni,
@@ -2265,7 +2184,6 @@ mod tests {
                 traces_enabled: false,
                 traces_sample_ratio: 0.01,
             },
-            cors: config::CorsConfig::default(),
             external_providers: config::ExternalProvidersConfig::default(),
             staking_farm: config::StakingFarmConfig::default(),
             aml: config::AmlConfig::default(),
@@ -2287,108 +2205,6 @@ mod tests {
         // Test the app...
     }
 
-    fn test_cors_config() -> config::CorsConfig {
-        config::CorsConfig {
-            exact_matches: vec![
-                "https://example.com".to_string(),
-                "http://test.com".to_string(),
-            ],
-            wildcard_suffixes: vec![".near.ai".to_string(), "-example.com".to_string()],
-        }
-    }
-
-    #[test]
-    fn test_cors_exact_match_allowed() {
-        let config = test_cors_config();
-        assert!(is_origin_allowed("https://example.com", &config));
-        assert!(is_origin_allowed("http://test.com", &config));
-    }
-
-    #[test]
-    fn test_cors_exact_match_denied() {
-        let config = test_cors_config();
-        assert!(!is_origin_allowed("https://evil.com", &config));
-        assert!(!is_origin_allowed("http://example.com", &config));
-    }
-
-    #[test]
-    fn test_cors_localhost_allowed() {
-        let config = test_cors_config();
-        assert!(is_origin_allowed("http://localhost:3000", &config));
-        assert!(is_origin_allowed("http://localhost:8080", &config));
-        assert!(is_origin_allowed("http://localhost", &config));
-    }
-
-    #[test]
-    fn test_cors_localhost_subdomain_denied() {
-        let config = test_cors_config();
-        assert!(!is_origin_allowed("http://localhost.evil.com", &config));
-        assert!(!is_origin_allowed(
-            "http://localhost.evil.com:3000",
-            &config
-        ));
-    }
-
-    #[test]
-    fn test_cors_127_0_0_1_allowed() {
-        let config = test_cors_config();
-        assert!(is_origin_allowed("http://127.0.0.1:3000", &config));
-        assert!(is_origin_allowed("http://127.0.0.1:8080", &config));
-        assert!(is_origin_allowed("http://127.0.0.1", &config));
-    }
-
-    #[test]
-    fn test_cors_127_0_0_1_subdomain_denied() {
-        let config = test_cors_config();
-        assert!(!is_origin_allowed("http://127.0.0.1.evil.com", &config));
-    }
-
-    #[test]
-    fn test_cors_https_wildcard_allowed() {
-        let config = test_cors_config();
-        assert!(is_origin_allowed("https://app.near.ai", &config));
-        assert!(is_origin_allowed("https://chat.near.ai", &config));
-        assert!(is_origin_allowed("https://preview-example.com", &config));
-    }
-
-    #[test]
-    fn test_cors_https_wildcard_denied() {
-        let config = test_cors_config();
-        assert!(!is_origin_allowed("http://app.near.ai", &config));
-        assert!(!is_origin_allowed("https://fakenear.ai", &config));
-        assert!(!is_origin_allowed("https://near.ai.evil.com", &config));
-    }
-
-    #[test]
-    fn test_cors_wildcard_suffix_protection() {
-        let config = config::CorsConfig {
-            exact_matches: vec![],
-            wildcard_suffixes: vec![".near.ai".to_string()],
-        };
-        assert!(is_origin_allowed("https://app.near.ai", &config));
-        assert!(!is_origin_allowed("https://fakenear.ai", &config));
-    }
-
-    #[test]
-    fn test_cors_wildcard_with_hyphen_allowed() {
-        let config = test_cors_config();
-        assert!(is_origin_allowed("https://preview-example.com", &config));
-        assert!(is_origin_allowed("https://staging-example.com", &config));
-    }
-
-    #[test]
-    fn test_cors_bare_wildcard_requires_a_domain_boundary() {
-        let config = config::CorsConfig {
-            exact_matches: vec![],
-            wildcard_suffixes: vec!["example.com".into()],
-        };
-        assert!(is_origin_allowed("https://sub.example.com", &config));
-        assert!(!is_origin_allowed("https://evilexample.com", &config));
-        assert!(!is_origin_allowed("https://example.com.evil.test", &config));
-        assert!(!is_origin_allowed("https://example.com", &config));
-        assert!(!is_origin_allowed("http://sub.example.com", &config));
-    }
-
     #[tokio::test]
     async fn cors_preflight_allows_browser_authorization() {
         use axum::http::header::{
@@ -2407,7 +2223,7 @@ mod tests {
                     "/chat/completions",
                     post(|| async { StatusCode::UNAUTHORIZED }),
                 )
-                .layer(build_cors_layer(config::CorsConfig::default()));
+                .layer(build_cors_layer());
             let response = app
                 .oneshot(
                     HttpRequest::builder()
@@ -2454,7 +2270,7 @@ mod tests {
             for status in [StatusCode::OK, StatusCode::UNAUTHORIZED] {
                 let app = Router::new()
                     .route("/response", get(move || async move { status }))
-                    .layer(build_cors_layer(config::CorsConfig::default()));
+                    .layer(build_cors_layer());
                 let response = app
                     .oneshot(
                         HttpRequest::builder()
@@ -2481,7 +2297,7 @@ mod tests {
 
         let app = Router::new()
             .route("/ok", get(|| async { "ok" }))
-            .layer(build_cors_layer(config::CorsConfig::default()));
+            .layer(build_cors_layer());
         let response = app
             .oneshot(
                 HttpRequest::builder()

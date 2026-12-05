@@ -3,8 +3,6 @@
 // This module contains custom middleware for the API layer,
 // including authentication, authorization, and request processing.
 
-pub mod admin_audit;
-pub(crate) mod admin_policy;
 pub mod auth;
 pub mod authorize;
 pub mod body_hash;
@@ -17,8 +15,7 @@ pub mod retry_after;
 pub mod usage;
 
 // Re-export commonly used items
-pub use admin_audit::{admin_audit_middleware, AdminAudit, ADMIN_AUDIT_REQUEST_ID_HEADER};
-pub use auth::{admin_middleware, AdminUser, AuthState, AuthenticatedUser};
+pub use auth::AuthState;
 pub use body_hash::{body_hash_middleware, BodyHashLimit, RequestBodyHash};
 pub use inference_log::{inference_log_middleware, InferenceLogState};
 pub use metrics::{http_metrics_middleware, MetricsState};

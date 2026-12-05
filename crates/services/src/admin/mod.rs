@@ -1,7 +1,5 @@
 pub mod ports;
 
-pub mod infra;
-pub use infra::{InfraService, InfraSummary, ModelGpuAllocation};
 pub use ports::*;
 
 /// Value admin reads return in place of a stored `providerConfig.api_key`.

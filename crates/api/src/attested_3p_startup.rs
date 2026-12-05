@@ -236,8 +236,8 @@ async fn register_chutes(
         tracing::warn!(
             models = ?cfg.chutes_models,
             "ENABLE_CHUTES is off but CHUTES_MODELS is set; if any of these have an active \
-             catalog row, requests will surface provider errors — deactivate them via \
-             the admin API's PATCH /v1/admin/models or re-enable ENABLE_CHUTES"
+             catalog row, requests will surface provider errors — deactivate them in \
+             the model catalog or re-enable ENABLE_CHUTES"
         );
     }
     registered
@@ -252,10 +252,10 @@ async fn register_chutes(
 /// synthesized id can't be billed — so the row must genuinely exist.
 ///
 /// Idempotent and non-clobbering: if a row already exists (operator pre-seeded
-/// it with real pricing/metadata via the admin API) we leave it untouched. We
+/// it with real pricing/metadata in the model catalog) we leave it untouched. We
 /// only INSERT when missing (and a `seed` is given), INACTIVE with **zero
-/// pricing** — the operator must set real per-token rates via
-/// the admin API's `PATCH /v1/admin/models` before serving paid traffic, which we warn about.
+/// pricing** — the operator must set real per-token rates in
+/// the model catalog before serving paid traffic, which we warn about.
 ///
 /// With `seed: None` and no existing row, nothing is seeded and `None` is
 /// returned (3P-only models are out of scope).
@@ -288,13 +288,13 @@ pub async fn ensure_attested_3p_catalog_row(
                 tracing::warn!(
                     model = %model_name,
                     "{label} model has a DISABLED catalog row (is_active=false); requests will \
-                     404 by design — re-enable via the admin API's PATCH /v1/admin/models if that's unintended"
+                     404 by design — re-enable it in the model catalog if that's unintended"
                 );
             } else if !existing.attestation_supported {
                 tracing::warn!(
                     model = %model_name,
                     "{label} model has an existing catalog row with attestation_supported=false; \
-                     E2EE/signature handling may misbehave — fix via the admin API's PATCH /v1/admin/models"
+                     E2EE/signature handling may misbehave — fix it in the model catalog"
                 );
             } else if existing.supported_sampling_parameters.is_empty()
                 && existing.supported_features.is_empty()
@@ -309,8 +309,8 @@ pub async fn ensure_attested_3p_catalog_row(
                     model = %model_name,
                     "{label} model has an existing catalog row with EMPTY supported_features \
                      and supported_sampling_parameters — OpenRouter-style routers will refuse \
-                     to route tool calls to it; backfilled by migration V0060, or set via \
-                     the admin API's PATCH /v1/admin/models"
+                     to route tool calls to it; backfilled by migration V0060, or set it in \
+                     the model catalog"
                 );
             } else {
                 tracing::info!(model = %model_name, "{label} model already in catalog");
@@ -332,7 +332,7 @@ pub async fn ensure_attested_3p_catalog_row(
                 model_display_name: Some(display_name.to_string()),
                 model_description: Some(seed.description.to_string()),
                 // Generous default; operator should set the model's real context
-                // window via the admin API. Not enforced as a hard reject here.
+                // window in the model catalog. Not enforced as a hard reject here.
                 context_length: Some(128_000),
                 verifiable: Some(true),
                 attestation_supported: Some(true),
@@ -341,7 +341,7 @@ pub async fn ensure_attested_3p_catalog_row(
                 // `is_ready` is pure display metadata and does NOT gate). Seeding
                 // inactive makes it *impossible* to serve — and therefore bill at
                 // the zero default pricing — until an operator explicitly sets real
-                // per-token rates AND flips is_active=true (one admin PATCH). This
+                // per-token rates AND flips is_active=true in the model catalog. This
                 // closes the unpriced-serving window rather than merely warning.
                 is_active: Some(false),
                 is_ready: Some(Some(false)),
@@ -352,8 +352,8 @@ pub async fn ensure_attested_3p_catalog_row(
                 // OpenRouter-style routers gate tool/function-calling on these two
                 // arrays; leaving them empty (the SQL default) silently advertises a
                 // model as supporting *nothing*, so routers refuse to route tool
-                // calls to it. Operators can still override via PATCH
-                // /v1/admin/models. Both lists are restricted to OpenRouter's fixed
+                // calls to it. Operators can still override them in the
+                // model catalog. Both lists are restricted to OpenRouter's fixed
                 // vocabulary (asserted by a unit test) so the seeded row would pass
                 // the same admin write-path validation.
                 supported_sampling_parameters: Some(
@@ -382,12 +382,12 @@ pub async fn ensure_attested_3p_catalog_row(
                     tracing::warn!(
                         model = %model_name,
                         "Seeded {label} catalog row as INACTIVE with zero pricing — set real \
-                         per-token rates AND is_active=true via the admin API's PATCH /v1/admin/models to serve \
+                         per-token rates AND is_active=true in the model catalog to serve \
                          (kept inactive so paid traffic can't be billed at $0). The seed \
                          advertises `tools`/`json_mode`: verify this model family actually \
                          supports tool-calling (per-family parser + compatible chat \
-                         template) before activating, and clear `supported_features` via the \
-                         same PATCH if it doesn't"
+                         template) before activating, and clear `supported_features` in \
+                         the model catalog if it doesn't"
                     );
                     Some(ProviderPoolRole::Primary)
                 }
@@ -405,7 +405,7 @@ pub async fn ensure_attested_3p_catalog_row(
                     tracing::error!(
                         model = %model_name, error = %e,
                         "Failed to seed {label} catalog row; requests for this model will 404 \
-                         until a row exists (create it via the admin API's PATCH /v1/admin/models)"
+                         until a row exists (create it in the model catalog)"
                     );
                     Some(ProviderPoolRole::Fallback)
                 }

@@ -65,21 +65,18 @@ pub struct Admission {
 }
 
 impl Admission {
-    /// `None` when no platform client is configured (the server binary refuses to start
-    /// without one; only tests run that way).
     pub fn build(
         config: &AuthorizeConfig,
-        cloud_platform: Option<&crate::cloud_platform::CloudPlatform>,
+        cloud_platform: &crate::cloud_platform::CloudPlatform,
         metrics: Arc<dyn MetricsServiceTrait>,
-    ) -> Option<Arc<Self>> {
-        let cloud_platform = cloud_platform?;
-        Some(Arc::new(Self::new(
+    ) -> Arc<Self> {
+        Arc::new(Self::new(
             Arc::new(Authorizer::new(
                 cloud_platform.client.clone(),
                 config.timeout,
             )),
             metrics,
-        )))
+        ))
     }
 
     pub fn new(authorizer: Arc<Authorizer>, metrics: Arc<dyn MetricsServiceTrait>) -> Self {
@@ -271,12 +268,6 @@ mod tests {
             assert!(error.contains("ADMISSION_AUTHORIZE_TIMEOUT_MS"), "{error}");
             assert!(!error.contains("secret-looking"), "{error}");
         }
-    }
-
-    #[test]
-    fn without_a_platform_client_nothing_is_built() {
-        let metrics = Arc::new(CapturingMetricsService::new());
-        assert!(Admission::build(&AuthorizeConfig::default(), None, metrics).is_none());
     }
 
     fn local_reject(status: StatusCode, message: &str, kind: &str) -> AuthRejection {

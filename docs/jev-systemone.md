@@ -259,10 +259,6 @@ No live TypeSafe or OpenRouter call is needed:
 ```sh
 cargo test -p inference_providers systemone --locked
 cargo test -p api --lib systemone --locked
-DEV=true \
-  TEST_DATABASE_NAME=cloud_api_jev_e2e cargo nextest run -p api --test e2e_all --locked -E 'test(systemone)'
 ```
 
-Configure the test database through the existing `DATABASE_*` environment
-variables. `DEV=true` permits ephemeral signing keys in debug test builds.
 These tests do not assert real hardware attestation.

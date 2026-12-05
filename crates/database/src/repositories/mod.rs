@@ -7,7 +7,6 @@
 // Elsewhere keep plain `query*` and do not spread this style without a measured
 // round-trip cost. Each parameter type must match the column type in the migrations.
 
-pub mod admin_access_token;
 pub mod admin_composite;
 pub mod admin_settings;
 pub mod aml;
@@ -26,13 +25,10 @@ pub mod organization_service_usage;
 pub mod organization_staking_farm_sources;
 pub mod organization_usage;
 pub mod retry;
-pub mod session;
 pub mod usage_repository_impl;
-pub mod user;
 pub mod utils;
 pub mod workspace;
 
-pub use admin_access_token::AdminAccessTokenRepository;
 pub use admin_composite::AdminCompositeRepository;
 pub use admin_settings::PostgresAdminSettingsRepository;
 pub use aml::PostgresAmlRepository;
@@ -49,6 +45,4 @@ pub use organization_service_usage::{
 };
 pub use organization_staking_farm_sources::OrganizationStakingFarmSourcesRepository;
 pub use organization_usage::OrganizationUsageRepository;
-pub use session::SessionRepository;
-pub use user::UserRepository;
 pub use workspace::WorkspaceRepository;

@@ -120,7 +120,6 @@ impl Stack {
         );
 
         let database = Arc::new(Database::new(DbPool::uninitialized()));
-        let auth = api::init_auth_services(database.clone(), &config);
         let (pool, provider) = api::init_inference_providers_with_mocks(&config).await;
 
         let client = Arc::new(
@@ -144,21 +143,13 @@ impl Stack {
             pool.clone(),
             metrics.clone(),
             None,
-            Some(cloud_platform),
+            cloud_platform,
             &AuthorizeConfig {
                 timeout: options.authorize_timeout,
             },
         )
         .await;
-        let router = api::build_app_with_config_and_options(
-            database,
-            auth,
-            services,
-            Arc::new(config),
-            api::AppBuildOptions {
-                start_database_encryption_recovery: false,
-            },
-        );
+        let router = api::build_app_with_config(services, Arc::new(config));
         Self {
             server: axum_test::TestServer::new(router),
             cp,

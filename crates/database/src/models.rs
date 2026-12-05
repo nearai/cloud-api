@@ -110,68 +110,6 @@ pub struct ApiKey {
     pub usage: i64,
 }
 
-/// Session for OAuth authentication
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Session {
-    pub id: Uuid,
-    pub user_id: Uuid,
-    pub token_hash: String, // Store hashed session token
-    pub created_at: Timestamp,
-    pub expires_at: Timestamp,
-    pub ip_address: Option<String>,
-    pub user_agent: String,
-}
-
-/// Immutable permission of an admin access token. Unknown persisted values must
-/// fail validation instead of falling back to the backwards-compatible default.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AdminAccessTokenPermission {
-    ReadOnly,
-    #[default]
-    ReadWrite,
-}
-
-impl AdminAccessTokenPermission {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::ReadOnly => "read_only",
-            Self::ReadWrite => "read_write",
-        }
-    }
-}
-
-impl std::str::FromStr for AdminAccessTokenPermission {
-    type Err = &'static str;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "read_only" => Ok(Self::ReadOnly),
-            "read_write" => Ok(Self::ReadWrite),
-            _ => Err("Invalid admin access token permission"),
-        }
-    }
-}
-
-/// Admin access token for tracking and managing admin access tokens
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AdminAccessToken {
-    pub id: Uuid,
-    pub token_hash: String,
-    pub created_by_user_id: Uuid,
-    pub name: String,
-    pub creation_reason: String,
-    pub created_at: Timestamp,
-    pub expires_at: Timestamp,
-    pub last_used_at: Option<Timestamp>,
-    pub is_active: bool,
-    pub revoked_at: Option<Timestamp>,
-    pub revoked_by_user_id: Option<Uuid>,
-    pub revocation_reason: Option<String>,
-    pub user_agent: Option<String>,
-    pub permission: AdminAccessTokenPermission,
-}
-
 /// Request/Response DTOs
 
 #[derive(Debug, Serialize, Deserialize)]

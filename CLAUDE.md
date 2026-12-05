@@ -20,9 +20,8 @@ Also: API keys and session tokens are SHA-256 hashed before storage, customer da
 
 NEAR AI Cloud API is a Rust multi-tenant AI inference platform running in a TEE:
 - **Data plane** (API key auth): OpenAI-compatible inference with streaming.
-- **Admin plane** (admin tokens or admin sessions): platform administration under `/v1/admin/*`.
 
-Account, organization, workspace, API key, usage balance and history, credit transfer, billing cost, sign-in and access-token endpoints are served by cloud-platform at the same paths. Here they answer a static `410 Gone` (`routes::unsupported::removed_read_routes` and `removed_write_routes`) without authentication or database access. The Files endpoints (`/v1/files*`) are not registered and answer the generic `404`.
+Nothing under `/v1/admin` is served: it answers the generic `404`. Account, organization, workspace, API key, usage balance and history, credit transfer, billing cost, sign-in and access-token endpoints are served by cloud-platform at the same paths. Here they answer a static `410 Gone` (`routes::unsupported::removed_read_routes` and `removed_write_routes`) without authentication or database access. The Files endpoints (`/v1/files*`) are not registered and answer the generic `404`.
 
 ## Commands
 
@@ -35,10 +34,7 @@ cargo fmt --all -- --check              # CI format check
 cargo clippy --all-targets --all-features -- -D warnings   # CI lint
 bash scripts/check_dep_guards.sh        # CI dependency guards
 cargo nextest run --lib --bins          # unit tests
-cargo nextest run --test e2e_all -E 'test(responses_stateless)'   # stateless Responses coverage
-cargo nextest run --test e2e_all        # database-backed e2e (needs PostgreSQL)
-cargo nextest run --test e2e_all -E 'test(/^module_name::test_name$/)'   # one e2e test
-TEST_DATABASE_NAME=platform_api_e2e_local cargo nextest run --test e2e_all   # per-checkout e2e DB
+cargo test -p database --test patroni_failover   # failover regression (needs PostgreSQL)
 cargo nextest run --test integration_tests   # vLLM integration (needs a vLLM server)
 cargo nextest run -p api --test e2e_mock_cp  # mock cloud-platform e2e, no PostgreSQL (must be nextest: process-wide state)
 python3 scripts/check_zdr_logging.py         # logging tripwire (CI lint)
@@ -80,12 +76,9 @@ Organization (tenant root)
 └── Rate limits
 ```
 
-### Authentication (two mutually exclusive methods)
+### Authentication
 
-- **Admin tokens and admin sessions** for `/v1/admin/*`: `Authorization: Bearer adm_...` admin access tokens, or an admin user's session access token unless `AUTH_ADMIN_TOKENS_ONLY` is set. This service no longer issues session or admin tokens; tokens issued earlier are honored until they expire.
-- **API keys** for inference: `/v1/chat/completions`, `/v1/responses/*`, attestation. `Authorization: Bearer sk-live-...` or `sk-test-...`; SHA-256 hashed, workspace-scoped, with last-used tracking and optional expiry.
-
-The separation is deliberate: administrators operate the platform, programs run inference, and each plane has a clear security boundary. Never let one route accept both.
+**API keys** authenticate inference: `/v1/chat/completions`, `/v1/responses/*`, attestation. `Authorization: Bearer sk-live-...` or `sk-test-...`; SHA-256 hashed, workspace-scoped, with last-used tracking and optional expiry. This service accepts no session or admin credential.
 
 ### Inference
 

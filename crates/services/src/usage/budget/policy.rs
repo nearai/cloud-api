@@ -1,48 +1,4 @@
-//! Admission policy: the mode and the unsettled-execution limits of a hold.
-
-use serde::{Deserialize, Serialize};
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AdmissionMode {
-    // The wire default permits the server policy to decide; it does not enable holds.
-    #[default]
-    Enforce,
-    Audit,
-    Off,
-}
-
-impl AdmissionMode {
-    /// Both values come from trusted operators, never from public inference requests.
-    pub fn combined(self, requested: Self) -> Self {
-        match (self, requested) {
-            (Self::Off, _) | (_, Self::Off) => Self::Off,
-            (Self::Audit, _) | (_, Self::Audit) => Self::Audit,
-            _ => Self::Enforce,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct AdmissionPolicy {
-    pub mode: AdmissionMode,
-    pub organization_max_unsettled: i32,
-    pub key_max_unsettled: i32,
-    pub reservation_ttl_seconds: i32,
-    pub unknown_outcome_ttl_seconds: i32,
-}
-
-impl Default for AdmissionPolicy {
-    fn default() -> Self {
-        Self {
-            mode: AdmissionMode::Audit,
-            organization_max_unsettled: 64,
-            key_max_unsettled: 16,
-            reservation_ttl_seconds: 7200,
-            unknown_outcome_ttl_seconds: 300,
-        }
-    }
-}
+//! Estimate policy: the constants an admission estimate is priced with.
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct EstimatePolicy {
@@ -73,24 +29,3 @@ pub(super) const ESTIMATE_POLICY: EstimatePolicy = EstimatePolicy {
     default_audio_seconds: 60,
     decision_output_tokens: 128,
 };
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_request_can_only_narrow_the_mode() {
-        assert_eq!(
-            AdmissionMode::Enforce.combined(AdmissionMode::Audit),
-            AdmissionMode::Audit
-        );
-        assert_eq!(
-            AdmissionMode::Off.combined(AdmissionMode::Enforce),
-            AdmissionMode::Off
-        );
-        assert_eq!(
-            AdmissionMode::Audit.combined(AdmissionMode::Enforce),
-            AdmissionMode::Audit
-        );
-    }
-}

@@ -336,7 +336,8 @@ pub async fn init_domain_services_with_cloud_platform(
     // knows which trust tier served each request.
     inference_provider_pool.set_metrics_service(metrics_service.clone());
 
-    // Create shared repositories
+    // Create shared repositories. The local attestation repository is used only when no
+    // platform client is configured (test-only: production requires one, see main.rs).
     let attestation_repo = Arc::new(database::PgAttestationRepository::new(
         database.pool().clone(),
     ));

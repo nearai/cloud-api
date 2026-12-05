@@ -77,6 +77,10 @@ pub fn models_repository(
 }
 
 /// The attestation repository: the signature-read adapter when configured, else the local one.
+///
+/// The local fallback is test-only: the production binary requires a platform client
+/// (`main.rs` asserts it at startup), and the local repository cannot report a
+/// disconnected stream.
 pub fn signature_repository(
     local: Arc<dyn AttestationRepository>,
     cloud_platform: Option<&CloudPlatform>,

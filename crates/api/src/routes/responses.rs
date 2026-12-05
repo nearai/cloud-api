@@ -935,6 +935,7 @@ fn signed_response_sse_stream(
     // The body is polled outside the request's scope; the platform stores the response
     // signature with the caller's key, so it is taken here.
     let caller = services::caller_credential::current_caller_credential();
+    let request_id = services::request_id::current_request_id();
     Box::pin(futures::stream::unfold(
         state,
         move |(mut stream, mut adapter, mut signature_state, ended)| {
@@ -993,13 +994,7 @@ fn signed_response_sse_stream(
                         request_hash,
                         response_hash,
                     );
-                    match caller {
-                        Some(token) => {
-                            services::caller_credential::with_caller_credential(token, persist)
-                                .await
-                        }
-                        None => persist.await,
-                    }
+                    services::caller_credential::with_carried(caller, request_id, persist).await;
                 }
 
                 Some((

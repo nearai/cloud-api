@@ -29,7 +29,7 @@ inference_providers = { path = "../inference_providers", features = ["openapi"] 
 # Authentication dependencies
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.7", features = ["cors", "compression-gzip", "compression-br", "set-header"] }
-uuid = { version = "1.23", features = ["v4", "serde"] }
+uuid = { version = "1.23", features = ["v4", "v7", "serde"] }
 opentelemetry = { version = "0.33", features = ["metrics", "trace"] }
 opentelemetry_sdk = { version = "0.33", features = ["rt-tokio", "trace"] }
 opentelemetry-otlp = { version = "0.33", features = ["metrics", "trace", "grpc-tonic"] }

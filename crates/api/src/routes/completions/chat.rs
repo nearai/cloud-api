@@ -1136,7 +1136,8 @@ pub(super) async fn chat_completions_inner(
                             // signature write at its end is made with the caller's key.
                             let caller_credential =
                                 services::caller_credential::current_caller_credential();
-                            services::caller_credential::with_optional_caller_credential(caller_credential, async move {
+                            let request_id = services::request_id::current_request_id();
+                            services::caller_credential::with_carried(caller_credential, request_id, async move {
                                 let mut combined: Vec<u8> = Vec::new();
                                 let error_count_final =
                                     stream_error_count.load(std::sync::atomic::Ordering::Relaxed);

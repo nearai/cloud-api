@@ -21,24 +21,17 @@ pub const METRIC_CP_BREAKER_STATE: &str = "cloud_api.cp_client.breaker_state";
 /// A read answered from the last good copy because cloud-platform failed.
 pub const METRIC_CP_STALE: &str = "cloud_api.cp_client.stale_served";
 
-tokio::task_local! {
-    static REQUEST_ID: Uuid;
-}
-
 // The caller's key lives in `services` so request work spawned there (the
 // Responses worker) can carry it into the spawned task.
 pub use services::caller_credential::{current_caller_credential, with_caller_credential};
 
-/// Run `fut` with `request_id` sent as `x-request-id` on every
-/// cloud-platform call it makes. Calls outside a scope get a fresh id.
-pub async fn with_request_id<F: std::future::Future>(request_id: Uuid, fut: F) -> F::Output {
-    REQUEST_ID.scope(request_id, fut).await
-}
+pub use services::request_id::with_request_id;
 
+/// The id of the request being served: sent as `x-request-id` on every cloud-platform call
+/// it makes. A call made outside any request (a background refresh) is not a hop of a
+/// customer request and gets an id of its own.
 fn current_request_id() -> Uuid {
-    REQUEST_ID
-        .try_with(|id| *id)
-        .unwrap_or_else(|_| Uuid::new_v4())
+    services::request_id::current_request_id().unwrap_or_else(Uuid::new_v4)
 }
 
 /// Each call type has its own deadline class and breaker.

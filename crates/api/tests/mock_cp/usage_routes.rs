@@ -1,7 +1,7 @@
-//! Every metered route publishes exactly one usage message per request, and the id the
-//! client sees in the `inference-id` header is the id of that message. The routes that sign
-//! their output write the signatures to the platform before the response ends, so their
-//! message does not carry them (`signature_sync` covers the fallback to the message).
+//! Every metered route publishes exactly one usage message per request, under an id of its
+//! own. The routes that sign their output write the signatures to the platform before the
+//! response ends, so their message does not carry them (`signature_sync` covers the fallback
+//! to the message).
 
 use crate::common::E2E_QWEN_MODEL_NAME as MODEL;
 use crate::cp::CatalogModelFixture;
@@ -13,14 +13,6 @@ const RERANKER: &str = "Qwen/Qwen3-Reranker-0.6B";
 const EMBEDDING: &str = "Qwen/Qwen3-Embedding-0.6B";
 const IMAGE: &str = "Qwen/Qwen-Image-2512";
 const AUDIO: &str = "test-audio-transcription/Whisper";
-
-fn header(response: &axum_test::TestResponse, name: &str) -> String {
-    response
-        .header(name)
-        .to_str()
-        .unwrap_or_else(|_| panic!("{name} header"))
-        .to_string()
-}
 
 async fn stack() -> Stack {
     let stack = Stack::start_with(StackOptions {
@@ -138,7 +130,7 @@ fn cases() -> Vec<Case> {
 }
 
 #[tokio::test]
-async fn every_metered_route_publishes_one_message_under_the_id_it_returns() {
+async fn every_metered_route_publishes_one_message_with_an_id_of_its_own() {
     let stack = stack().await;
     let (key, grant) = stack.tenant("routes").await;
 
@@ -163,7 +155,7 @@ async fn every_metered_route_publishes_one_message_under_the_id_it_returns() {
         );
         // A streamed body is read to its end before the record is written.
         let _ = response.text();
-        let id = header(&response, "inference-id");
+        crate::request_id::assert_request_id_headers(&response);
 
         let messages = stack.published(index + 1).await;
         assert_eq!(
@@ -173,7 +165,6 @@ async fn every_metered_route_publishes_one_message_under_the_id_it_returns() {
             case.name
         );
         let message = &messages[index];
-        assert_eq!(message["usage"]["inference_id"], id, "{}", case.name);
         assert_eq!(
             message["usage"]["inference_type"], case.kind,
             "{}",
@@ -218,7 +209,7 @@ async fn every_metered_route_publishes_one_message_under_the_id_it_returns() {
 }
 
 #[tokio::test]
-async fn an_audio_transcription_publishes_one_message_under_the_id_it_returns() {
+async fn an_audio_transcription_publishes_one_message() {
     let stack = stack().await;
     let (key, _) = stack.tenant("audio").await;
     let response = stack
@@ -240,9 +231,8 @@ async fn an_audio_transcription_publishes_one_message_under_the_id_it_returns() 
         )
         .await;
     assert_eq!(response.status_code(), 200, "{}", response.text());
-    let id = header(&response, "inference-id");
+    crate::request_id::assert_request_id_headers(&response);
     let messages = stack.published_exactly(1).await;
-    assert_eq!(messages[0]["usage"]["inference_id"], id);
     assert_eq!(
         messages[0]["usage"]["inference_type"],
         "audio_transcription"

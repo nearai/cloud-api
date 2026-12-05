@@ -304,8 +304,9 @@ where
             }
         };
         // The write of the signature is made with the caller's own key.
-        let store = crate::caller_credential::with_optional_caller_credential(
+        let store = crate::caller_credential::with_carried(
             self.caller_credential.clone(),
+            Some(self.request_id),
             store,
         );
         // Re-enter the request's ids so the fetch carries them upstream.
@@ -2755,8 +2756,9 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
             }
             .instrument(tracing::Span::current());
             let stored = inference_providers::tracing_context::spawn_with_tracing_context(
-                crate::caller_credential::with_optional_caller_credential(
+                crate::caller_credential::with_carried(
                     crate::caller_credential::current_caller_credential(),
+                    crate::request_id::current_request_id(),
                     store,
                 ),
             );

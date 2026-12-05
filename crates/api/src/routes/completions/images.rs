@@ -904,8 +904,9 @@ async fn store_provider_signature_before_response(
         }
     };
     let stored = inference_providers::tracing_context::spawn_with_tracing_context(
-        services::caller_credential::with_optional_caller_credential(
+        services::caller_credential::with_carried(
             services::caller_credential::current_caller_credential(),
+            services::request_id::current_request_id(),
             store,
         ),
     );

@@ -9,7 +9,6 @@
 
 pub mod admin_access_token;
 pub mod admin_composite;
-pub mod admin_settings;
 pub mod aml;
 pub mod api_key;
 pub mod attestation;
@@ -34,7 +33,6 @@ pub mod workspace;
 
 pub use admin_access_token::AdminAccessTokenRepository;
 pub use admin_composite::AdminCompositeRepository;
-pub use admin_settings::PostgresAdminSettingsRepository;
 pub use aml::PostgresAmlRepository;
 pub use api_key::ApiKeyRepository;
 pub use attestation::PgAttestationRepository;

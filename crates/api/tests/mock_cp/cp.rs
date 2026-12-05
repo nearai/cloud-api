@@ -356,6 +356,37 @@ impl MockCp {
             .await;
     }
 
+    /// `GET /v1/internal/chat-signatures/{chat_id}` fails once with `status` (5xx), then returns
+    /// `body`: a transient platform failure.
+    pub async fn signature_fails_once_then(&self, chat_id: &str, status: u16, body: Value) {
+        self.signature_first_then(chat_id, ResponseTemplate::new(status), body)
+            .await;
+    }
+
+    /// `GET /v1/internal/chat-signatures/{chat_id}` answers the first call after `delay` (past
+    /// the client's read timeout), then returns `body` at once.
+    pub async fn signature_hangs_once_then(&self, chat_id: &str, delay: Duration, body: Value) {
+        let slow = ResponseTemplate::new(200)
+            .set_body_json(body.clone())
+            .set_delay(delay);
+        self.signature_first_then(chat_id, slow, body).await;
+    }
+
+    async fn signature_first_then(&self, chat_id: &str, first: ResponseTemplate, body: Value) {
+        let signature_path = format!("/v1/internal/chat-signatures/{chat_id}");
+        Mock::given(method("GET"))
+            .and(path(signature_path.as_str()))
+            .respond_with(first)
+            .up_to_n_times(1)
+            .mount(&self.server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(signature_path.as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&self.server)
+            .await;
+    }
+
     /// Mounts an arbitrary wiremock `Mock` on this server.
     pub async fn mount(&self, mock: Mock) {
         mock.mount(&self.server).await;

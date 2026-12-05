@@ -17,6 +17,16 @@
 //! reads are not cached. When cloud-platform cannot answer (any client error),
 //! the read fails: it is never reported as a miss, and there is no local read.
 //!
+//! Retry: this is the only call that retries, and only because it is an
+//! idempotent read that clients fetch right after a stream ends, when a
+//! transient platform blip would otherwise fail verification. A connect error,
+//! a timeout or a 5xx is retried once, immediately (no sleep, no backoff), so a
+//! read makes at most two calls, each under the configured read timeout (the
+//! whole read is bounded by twice that timeout). A miss, a 4xx answer and an
+//! open breaker are final and make no second call; each attempt counts against
+//! the breaker, so a retry into a breaker the first failure just opened is
+//! refused. After two failures the read fails. Writes are never retried.
+//!
 //! Writes go to cloud-platform too (`PUT /v1/internal/chat-signatures`), with the
 //! caller's own key, and never to the local database. A write with no caller key
 //! in scope fails.
@@ -147,12 +157,31 @@ impl ChatSignatureReads {
     }
 
     /// The platform's answer for `chat_id`: a stored signature or a miss.
+    ///
+    /// A transient failure (see [`is_transient`]) is retried once, at once, with
+    /// the same caller key. Only this idempotent read is retried: writes and
+    /// every other call type go out once.
     async fn remote(
         &self,
         chat_id: &str,
         signing_algo: &str,
     ) -> Result<SignatureLookupDto, CpError> {
         let token = current_caller_credential().ok_or(CpError::NoCallerCredential)?;
+        match self.remote_once(&token, chat_id, signing_algo).await {
+            Err(error) if is_transient(&error) => {
+                self.remote_once(&token, chat_id, signing_algo).await
+            }
+            result => result,
+        }
+    }
+
+    /// One `GET` of the signature, through the call type's breaker and deadline.
+    async fn remote_once(
+        &self,
+        token: &str,
+        chat_id: &str,
+        signing_algo: &str,
+    ) -> Result<SignatureLookupDto, CpError> {
         let response = self
             .client
             .send(
@@ -160,7 +189,7 @@ impl ChatSignatureReads {
                 Method::GET,
                 &["v1", "internal", "chat-signatures", chat_id],
                 &[("signing_algo", signing_algo)],
-                Credential::Caller(&token),
+                Credential::Caller(token),
                 None,
             )
             .await?;
@@ -168,6 +197,18 @@ impl ChatSignatureReads {
             return Err(CpError::Status(response.status));
         }
         response.json()
+    }
+}
+
+/// Whether a failed signature read may be retried: the platform did not answer
+/// (connect error, timeout) or answered 5xx. A 4xx or other non-200 answer, an
+/// open breaker, a body that is too large or cannot be decoded, or a missing
+/// credential is final. A miss is a 200 and never reaches here.
+fn is_transient(error: &CpError) -> bool {
+    match error {
+        CpError::Timeout | CpError::Transport => true,
+        CpError::Status(status) => status.is_server_error(),
+        _ => false,
     }
 }
 
@@ -220,8 +261,9 @@ impl AttestationRepository for ChatSignatureReads {
 
 #[cfg(test)]
 mod tests {
-    use super::super::client::tests::client;
+    use super::super::client::tests::{client, test_config};
     use super::super::client::with_caller_credential;
+    use super::super::config::CpClientConfig;
     use super::*;
     use serde_json::json;
     use wiremock::matchers::{any, header, method, path, query_param};
@@ -478,18 +520,189 @@ mod tests {
         assert_eq!(signature.signature, "0xsig");
     }
 
+    /// Mounts one 503 (consumed first) and then `second` for every later call.
+    async fn first_503_then(server: &MockServer, second: ResponseTemplate) {
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(503))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(second)
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
     #[tokio::test]
-    async fn an_unavailable_cloud_platform_is_an_error_not_a_miss() {
+    async fn an_unavailable_cloud_platform_is_an_error_not_a_miss_after_one_retry() {
         let server = MockServer::start().await;
         Mock::given(any())
             .respond_with(ResponseTemplate::new(503))
-            .expect(1)
+            .expect(2)
             .mount(&server)
             .await;
         let error = read(&reads(&server), "chatcmpl-1", "ecdsa")
             .await
             .unwrap_err();
         assert!(matches!(error, AttestationError::InternalError(_)));
+    }
+
+    #[tokio::test]
+    async fn a_transient_5xx_is_retried_once_with_the_callers_key() {
+        let server = MockServer::start().await;
+        first_503_then(
+            &server,
+            ResponseTemplate::new(200).set_body_json(found_body()),
+        )
+        .await;
+        let signature = read(&reads(&server), "chatcmpl-1", "ecdsa").await.unwrap();
+        assert_eq!(signature.signature, "0xsig");
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2);
+        for request in &requests {
+            assert_eq!(
+                request.headers.get("authorization").unwrap(),
+                "Bearer sk-caller"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_5xx_then_a_miss_is_a_miss_and_a_5xx_then_a_disconnect_is_a_disconnect() {
+        let server = MockServer::start().await;
+        first_503_then(
+            &server,
+            ResponseTemplate::new(200).set_body_json(miss_body(json!({}))),
+        )
+        .await;
+        let error = read(&reads(&server), "chatcmpl-9", "ecdsa")
+            .await
+            .unwrap_err();
+        assert!(matches!(error, AttestationError::SignatureNotFound(_)));
+
+        let server = MockServer::start().await;
+        first_503_then(
+            &server,
+            ResponseTemplate::new(200)
+                .set_body_json(miss_body(json!({"client_disconnected": true}))),
+        )
+        .await;
+        let error = read(&reads(&server), "chatcmpl-9", "ecdsa")
+            .await
+            .unwrap_err();
+        assert!(matches!(error, AttestationError::StreamDisconnected));
+    }
+
+    #[tokio::test]
+    async fn a_timeout_is_retried_once() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(found_body())
+                    .set_delay(std::time::Duration::from_millis(1500)),
+            )
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(found_body()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let signature = read(&reads(&server), "chatcmpl-1", "ecdsa").await.unwrap();
+        assert_eq!(signature.signature, "0xsig");
+    }
+
+    #[tokio::test]
+    async fn a_miss_or_a_client_error_is_never_retried() {
+        for status in [200, 400, 401, 403, 404, 422] {
+            let server = MockServer::start().await;
+            let template = if status == 200 {
+                ResponseTemplate::new(200).set_body_json(miss_body(json!({})))
+            } else {
+                ResponseTemplate::new(status)
+            };
+            Mock::given(any())
+                .respond_with(template)
+                .expect(1)
+                .mount(&server)
+                .await;
+            let error = read(&reads(&server), "chatcmpl-9", "ecdsa")
+                .await
+                .unwrap_err();
+            if status == 200 {
+                assert!(matches!(error, AttestationError::SignatureNotFound(_)));
+            } else {
+                assert!(
+                    matches!(error, AttestationError::InternalError(_)),
+                    "{status}"
+                );
+            }
+            assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_open_breaker_is_not_retried() {
+        let server = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(503))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let config = CpClientConfig {
+            breaker_failures: 1,
+            breaker_open: std::time::Duration::from_secs(60),
+            ..test_config()
+        };
+        let adapter = ChatSignatureReads::new(Arc::new(
+            CpClient::new(&server.uri(), None, &config, None).unwrap(),
+        ));
+        // The first failure opens the breaker, so the retry is refused: one call.
+        assert!(read(&adapter, "chatcmpl-1", "ecdsa").await.is_err());
+        // Already open: no call at all.
+        assert!(read(&adapter, "chatcmpl-1", "ecdsa").await.is_err());
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_write_is_never_retried() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let adapter = reads(&server);
+        assert!(with_caller_credential(
+            CALLER_KEY.to_string(),
+            adapter.add_chat_signatures(owner(), "resp_1", vec![gateway_signature()]),
+        )
+        .await
+        .is_err());
+    }
+
+    #[test]
+    fn only_a_missing_answer_or_a_5xx_is_transient() {
+        assert!(is_transient(&CpError::Timeout));
+        assert!(is_transient(&CpError::Transport));
+        assert!(is_transient(&CpError::Status(StatusCode::BAD_GATEWAY)));
+        assert!(!is_transient(&CpError::Status(StatusCode::NOT_FOUND)));
+        assert!(!is_transient(&CpError::Status(StatusCode::UNAUTHORIZED)));
+        for error in [
+            CpError::BreakerOpen,
+            CpError::Decode,
+            CpError::TooLarge,
+            CpError::NoCallerCredential,
+            CpError::InvalidRequest,
+            CpError::Overloaded,
+        ] {
+            assert!(!is_transient(&error), "{}", error.kind());
+        }
     }
 
     #[tokio::test]

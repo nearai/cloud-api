@@ -38,7 +38,6 @@ mod messages_chat_compat;
 mod model_alias_transparency;
 mod model_deprecation_headers;
 mod model_pricing_notices;
-mod model_routes;
 mod multiturn_tools;
 mod openai_tiered_pricing;
 mod openrouter_compat;

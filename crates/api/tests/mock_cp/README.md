@@ -63,7 +63,7 @@ Each remaining file covers code that survives and still reads PostgreSQL, or is 
 - Admin plane (admin token and session middleware, audit, encryption routes):
   `admin_audit`, `admin_organization_metrics`, `admin_token_permissions`, `database_encryption`
   (and its directory), `object_encryption` (and its directory).
-- Catalog, pool and routing code: `model_pricing_notices`, `model_routes`, `unlisted_models`,
+- Catalog, pool and routing code: `model_pricing_notices`, `unlisted_models`,
   `organization_model_access`, `external_providers`, `chutes_catalog`, `tinfoil_provider`,
   `glm52_tier_routing`, `model_alias_transparency`, `model_deprecation_headers`.
 - Database cluster code: `patroni_failover`.

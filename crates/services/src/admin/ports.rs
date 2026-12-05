@@ -182,18 +182,6 @@ pub struct ModelHistoryEntry {
     pub created_at: jiff::Timestamp,
 }
 
-/// Organization information for user listing (earliest organization with spend limit and usage)
-#[derive(Debug, Clone)]
-pub struct UserOrganizationInfo {
-    pub id: uuid::Uuid,
-    pub name: String,
-    pub description: Option<String>,
-    pub spend_limit: Option<i64>, // Amount in nano-dollars (scale 9)
-    pub total_spent: Option<i64>, // Amount in nano-dollars (scale 9)
-    pub total_requests: Option<i64>,
-    pub total_tokens: Option<i64>,
-}
-
 /// One affected admin membership row. The service deduplicates sends by
 /// recipient email, but records delivery status for every affected org row.
 #[derive(Debug, Clone)]

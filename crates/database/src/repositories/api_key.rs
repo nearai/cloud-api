@@ -208,34 +208,6 @@ impl ApiKeyRepository {
         Ok(())
     }
 
-    pub async fn count_duplication(
-        &self,
-        workspace_id: &Uuid,
-        name: &String,
-    ) -> Result<i64, RepositoryError> {
-        let row = retry_db!("count_duplication", {
-            let client = self
-                .pool
-                .get()
-                .await
-                .context("Failed to get database connection")
-                .map_err(RepositoryError::PoolError)?;
-
-            client
-                .query_one(
-                    r#"
-                SELECT COUNT(*) as count FROM api_keys 
-                WHERE workspace_id = $1 AND name = $2 AND deleted_at IS NULL
-            "#,
-                    &[workspace_id, name],
-                )
-                .await
-                .map_err(map_db_error)
-        })?;
-
-        Ok(row.get::<_, i64>("count"))
-    }
-
     /// Count API keys for a workspace
     pub async fn count_by_workspace(&self, workspace_id: Uuid) -> Result<i64, RepositoryError> {
         let row = retry_db!("count_api_keys_by_workspace", {
@@ -337,30 +309,6 @@ impl ApiKeyRepository {
                 self.row_to_api_key_with_usage(row)
                     .map_err(RepositoryError::DataConversionError)
             })
-            .collect()
-    }
-
-    /// List API keys created by a user
-    pub async fn list_by_user(&self, user_id: Uuid) -> Result<Vec<ApiKey>> {
-        let rows = retry_db!("list_keys_created_by_user", {
-            let client = self
-                .pool
-                .get()
-                .await
-                .context("Failed to get database connection")
-                .map_err(RepositoryError::PoolError)?;
-
-            client
-                .query(
-                    "SELECT * FROM api_keys WHERE created_by_user_id = $1 ORDER BY created_at DESC",
-                    &[&user_id],
-                )
-                .await
-                .map_err(map_db_error)
-        })?;
-
-        rows.into_iter()
-            .map(|row| self.row_to_api_key(row))
             .collect()
     }
 
@@ -686,17 +634,6 @@ impl services::workspace::ports::ApiKeyRepository for ApiKeyRepository {
         workspace_id: services::workspace::WorkspaceId,
     ) -> Result<i64, RepositoryError> {
         self.count_by_workspace(workspace_id.0).await
-    }
-
-    async fn check_name_duplication(
-        &self,
-        workspace_id: services::workspace::WorkspaceId,
-        name: &str,
-    ) -> Result<bool, RepositoryError> {
-        let count = self
-            .count_duplication(&workspace_id.0, &name.to_string())
-            .await?;
-        Ok(count > 0)
     }
 
     async fn revoke(&self, id: services::workspace::ApiKeyId) -> Result<bool, RepositoryError> {

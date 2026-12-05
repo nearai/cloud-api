@@ -1,8 +1,7 @@
 //! Read-side SQL over the usage_hourly aggregate: the `usage_rows` CTE that serves whole
 //! settled hours from the aggregate and the rest from raw organization_usage_log rows.
 
-/// Distinct from database_encryption's GLOBAL_WORKER_LOCK_KEY (0x4e454152444245).
-pub const USAGE_HOURLY_LOCK_KEY: i64 = 0x55534147454852; // "USAGEHR"
+// "USAGEHR"
 /// Hours the readers re-read from raw rows below the aggregate's newest hour.
 pub const REREAD_HOURS: i64 = 3;
 

@@ -72,27 +72,6 @@ pub struct CreateApiKeyRequest {
 }
 
 // Error types
-#[derive(Debug, thiserror::Error)]
-pub enum WorkspaceError {
-    #[error("Workspace not found")]
-    NotFound,
-
-    #[error("Unauthorized: {0}")]
-    Unauthorized(String),
-
-    #[error("Invalid parameters: {0}")]
-    InvalidParams(String),
-
-    #[error("Workspace already exists")]
-    AlreadyExists,
-
-    #[error("Internal error: {0}")]
-    InternalError(String),
-
-    #[error("API key not found")]
-    ApiKeyNotFound,
-}
-
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkspaceOrderBy {
@@ -168,13 +147,6 @@ pub trait WorkspaceRepository: Send + Sync {
         &self,
         organization_id: OrganizationId,
     ) -> Result<i64, RepositoryError>;
-
-    /// List all workspaces accessible to a user across all their organizations in a single query
-    async fn list_by_user(
-        &self,
-        user_id: UserId,
-        limit: i64,
-    ) -> Result<Vec<Workspace>, RepositoryError>;
 }
 
 // Repository trait for API key data access
@@ -216,13 +188,6 @@ pub trait ApiKeyRepository: Send + Sync {
 
     /// Count API keys for a workspace
     async fn count_by_workspace(&self, workspace_id: WorkspaceId) -> Result<i64, RepositoryError>;
-
-    /// Check for duplicate API key name in workspace
-    async fn check_name_duplication(
-        &self,
-        workspace_id: WorkspaceId,
-        name: &str,
-    ) -> Result<bool, RepositoryError>;
 
     /// Revoke (soft delete) an API key
     async fn revoke(&self, id: ApiKeyId) -> Result<bool, RepositoryError>;

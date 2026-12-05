@@ -201,24 +201,7 @@ pub struct CreateWorkspaceRequest {
     pub description: Option<String>,
 }
 
-impl OrganizationRole {
-    pub fn can_manage_organization(&self) -> bool {
-        matches!(self, OrganizationRole::Owner | OrganizationRole::Admin)
-    }
-
-    pub fn can_manage_api_keys(&self) -> bool {
-        // All members can create and manage their own API keys
-        true
-    }
-
-    pub fn can_delete_organization(&self) -> bool {
-        matches!(self, OrganizationRole::Owner)
-    }
-
-    pub fn can_manage_mcp_connectors(&self) -> bool {
-        matches!(self, OrganizationRole::Owner | OrganizationRole::Admin)
-    }
-}
+impl OrganizationRole {}
 
 // ============================================
 // Response and Conversation Models

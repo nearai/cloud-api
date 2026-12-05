@@ -1,14 +1,12 @@
 use crate::models::{OrganizationBalance, OrganizationUsageLog, RecordUsageRequest, StopReason};
 use crate::pool::DbPool;
 use crate::repositories::credit_allocation::CreditAllocationPolicy;
-use crate::repositories::usage_hourly::with_usage_rows;
 use crate::repositories::utils::{key_spend_totals_unavailable, map_db_error};
 use crate::retry_db;
 use anyhow::{Context, Result};
 use services::common::RepositoryError;
 use services::responses::models::ResponseId;
 use std::collections::HashMap;
-use std::time::Duration;
 use tokio_postgres::types::Type;
 use tokio_postgres::Row;
 use uuid::Uuid;
@@ -16,7 +14,6 @@ use uuid::Uuid;
 #[derive(Debug, Clone)]
 pub struct OrganizationUsageRepository {
     pub(crate) pool: DbPool,
-    pub(crate) reporting_statement_timeout: Duration,
     pub(crate) allocation_policy: CreditAllocationPolicy,
     pub(crate) expiry_cursor: std::sync::Arc<std::sync::Mutex<Option<Uuid>>>,
 }
@@ -25,21 +22,14 @@ impl OrganizationUsageRepository {
     pub fn new(pool: DbPool) -> Self {
         Self {
             pool,
-            reporting_statement_timeout:
-                crate::repositories::reporting_query::DEFAULT_REPORTING_STATEMENT_TIMEOUT,
             expiry_cursor: Default::default(),
             allocation_policy: CreditAllocationPolicy::default(),
         }
     }
 
-    pub fn with_accounting_config(
-        pool: DbPool,
-        statement_timeout: Duration,
-        config: &config::CreditAllocationConfig,
-    ) -> Self {
+    pub fn with_accounting_config(pool: DbPool, config: &config::CreditAllocationConfig) -> Self {
         Self {
             pool,
-            reporting_statement_timeout: statement_timeout,
             expiry_cursor: Default::default(),
             allocation_policy: CreditAllocationPolicy::from(config),
         }
@@ -204,113 +194,6 @@ impl OrganizationUsageRepository {
         })?;
 
         Ok(row_opt.map(|row| self.row_to_balance(&row)))
-    }
-
-    /// Count total usage history records for an API key
-    pub async fn count_usage_history_by_api_key(
-        &self,
-        api_key_id: Uuid,
-        credit_type: Option<&str>,
-    ) -> Result<i64> {
-        let row = retry_db!("count_usage_history_by_api_key", {
-            let client = self
-                .pool
-                .get()
-                .await
-                .context("Failed to get database connection")
-                .map_err(RepositoryError::PoolError)?;
-
-            client
-                .query_one(
-                    r#"
-                    SELECT COUNT(*) as count
-                    FROM organization_usage_log
-                    WHERE api_key_id = $1
-                      AND ($2::TEXT IS NULL OR EXISTS (
-                          SELECT 1 FROM effective_usage_credit_allocations a
-                          WHERE a.inference_usage_id = organization_usage_log.id
-                            AND a.credit_type = $2))
-                    "#,
-                    &[&api_key_id, &credit_type],
-                )
-                .await
-                .map_err(map_db_error)
-        })?;
-
-        Ok(row.get::<_, i64>("count"))
-    }
-
-    /// Aggregate usage by model for an organization over `[start_date, end_date)`; an absent
-    /// `end_date` leaves the window open-ended (exact, via `usage_rows`).
-    /// Runs under the reporting statement timeout, including the raw edge and recent rows.
-    pub async fn get_usage_by_model_since(
-        &self,
-        organization_id: Uuid,
-        start_date: jiff::Timestamp,
-        end_date: Option<jiff::Timestamp>,
-    ) -> Result<Vec<UsageByModel>> {
-        let deadline = crate::repositories::reporting_query::reporting_deadline(
-            self.reporting_statement_timeout,
-            None,
-        )?;
-
-        let rows = retry_db!("get_organization_usage_by_model", {
-            let mut client = self
-                .pool
-                .get()
-                .await
-                .context("Failed to get database connection")
-                .map_err(RepositoryError::PoolError)?;
-
-            let transaction = client
-                .build_transaction()
-                .read_only(true)
-                .start()
-                .await
-                .map_err(map_db_error)?;
-            crate::repositories::reporting_query::configure_reporting_transaction(
-                &transaction,
-                crate::repositories::reporting_query::remaining_statement_timeout(deadline)?,
-            )
-            .await?;
-            let rows = transaction
-                .query(
-                    &with_usage_rows(
-                        "$2",
-                        "COALESCE($3::timestamptz, 'infinity'::timestamptz)",
-                        r#"
-                    SELECT
-                        model_name,
-                        COALESCE(SUM(input_tokens), 0)::BIGINT  AS input_tokens,
-                        COALESCE(SUM(output_tokens), 0)::BIGINT AS output_tokens,
-                        COALESCE(SUM(total_tokens), 0)::BIGINT  AS total_tokens,
-                        COALESCE(SUM(total_cost), 0)::BIGINT    AS total_cost,
-                        COALESCE(SUM(request_count), 0)::BIGINT AS request_count
-                    FROM usage_rows
-                    WHERE organization_id = $1
-                    GROUP BY model_name
-                    ORDER BY total_cost DESC
-                    "#,
-                    ),
-                    &[&organization_id, &start_date, &end_date],
-                )
-                .await
-                .map_err(map_db_error)?;
-            transaction.commit().await.map_err(map_db_error)?;
-            Ok::<_, RepositoryError>(rows)
-        })?;
-
-        Ok(rows
-            .into_iter()
-            .map(|row| UsageByModel {
-                model: row.get("model_name"),
-                input_tokens: row.get("input_tokens"),
-                output_tokens: row.get("output_tokens"),
-                total_tokens: row.get("total_tokens"),
-                total_cost: row.get("total_cost"),
-                request_count: row.get("request_count"),
-            })
-            .collect())
     }
 
     fn row_to_usage_log(
@@ -518,16 +401,6 @@ impl OrganizationUsageRepository {
             )
             .collect())
     }
-}
-
-#[derive(Debug, Clone)]
-pub struct UsageByModel {
-    pub model: String,
-    pub input_tokens: i64,
-    pub output_tokens: i64,
-    pub total_tokens: i64,
-    pub total_cost: i64,
-    pub request_count: i64,
 }
 
 /// Unknown stored values read as `None` so a binary never fails to read usage

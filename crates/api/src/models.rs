@@ -2278,20 +2278,6 @@ where
     Ok(Some(Option::deserialize(deserializer)?))
 }
 
-/// Organization usage information (for admin user listing)
-/// All costs use fixed scale of 9 (nano-dollars) and USD currency
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct OrganizationUsage {
-    /// Total amount spent in nano-dollars (scale 9)
-    pub total_spent: i64,
-    /// Human readable total spent, e.g., "$12.50"
-    pub total_spent_display: String,
-    /// Total number of API requests
-    pub total_requests: i64,
-    /// Total number of tokens used
-    pub total_tokens: i64,
-}
-
 /// Immutable admin-token permission across organizations. Read-only tokens can
 /// invoke explicitly approved reads (including pricing/deprecation previews and
 /// database-encryption scans), but cannot mutate business state. Usage

@@ -824,24 +824,6 @@ pub struct OrganizationLimit {
     pub unfunded: i64,
 }
 
-/// One active credit source contributing to an organization's spending limit.
-/// All amounts use fixed scale of 9 (nano-dollars) and USD currency.
-#[derive(Debug, Clone)]
-pub struct OrganizationCreditLimit {
-    pub credit_type: String,
-    pub source: Option<String>,
-    /// Gross allocated amount before transfers.
-    pub amount: i64,
-    /// Nonnegative capacity transferred out to other organizations.
-    pub transferred_out: i64,
-    /// Net capacity for this source: `max(amount - transferred_out, 0)`.
-    pub effective_capacity: i64,
-    pub consumed: i64,
-    /// Remaining spendable capacity: `max(effective_capacity - consumed, 0)`.
-    pub available: i64,
-    pub currency: String,
-}
-
 /// Immutable portion of a usage charge paid by one credit type.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct CreditAllocation {
@@ -894,18 +876,6 @@ pub struct OrganizationBalanceInfo {
     pub total_requests: i64,
     pub total_tokens: i64,
     pub updated_at: Timestamp,
-}
-
-/// Per-model usage aggregation over a time window.
-/// Cost is in nano-dollars (scale 9).
-#[derive(Debug, Clone)]
-pub struct UsageByModelEntry {
-    pub model: String,
-    pub input_tokens: i64,
-    pub output_tokens: i64,
-    pub total_tokens: i64,
-    pub total_cost: i64,
-    pub request_count: i64,
 }
 
 /// Usage log entry

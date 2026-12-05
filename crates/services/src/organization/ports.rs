@@ -77,16 +77,6 @@ impl Organization {
             }
         }
     }
-
-    /// The models whose long-context tier this organization turned off
-    /// (`long_context_disabled_models`, canonical names). Absent, `null` or
-    /// an empty list: none.
-    ///
-    /// A stored value that is not a list of strings turns it off for every
-    /// model: the setting fails closed.
-    pub fn long_context_disabled_models(&self) -> LongContextDisabledModels {
-        LongContextDisabledModels::from_settings(self.id.0, Some(&self.settings))
-    }
 }
 
 /// The organization setting that lists the models it may use.
@@ -153,31 +143,6 @@ impl LongContextDisabledModels {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct OrganizationSettings {
-    pub system_prompt: Option<String>,
-    pub fallback_enabled: bool,
-    /// Canonical names, sorted. `None`: every model.
-    pub allowed_models: Option<Vec<String>>,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct PatchOrganizationSettings {
-    /// None = omitted, Some(None) = clear, Some(Some(value)) = set.
-    pub system_prompt: Option<Option<String>>,
-    /// None = omitted, Some(None) = allow every model, Some(Some(names)) = allow
-    /// only these canonical names (validated by the caller, never empty).
-    pub allowed_models: Option<Option<Vec<String>>>,
-    /// None = omitted, Some(None) = restore the default, Some(Some(value)) = set.
-    pub fallback_enabled: Option<Option<bool>>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct OrganizationWithRole {
-    pub organization: Organization,
-    pub role: MemberRole,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OrganizationMember {
     pub organization_id: OrganizationId,
@@ -194,24 +159,7 @@ pub enum MemberRole {
     Member,
 }
 
-impl MemberRole {
-    pub fn can_manage_organization(&self) -> bool {
-        matches!(self, MemberRole::Owner | MemberRole::Admin)
-    }
-
-    pub fn can_manage_api_keys(&self) -> bool {
-        // All members can create and manage their own API keys
-        true
-    }
-
-    pub fn can_delete_organization(&self) -> bool {
-        matches!(self, MemberRole::Owner)
-    }
-
-    pub fn can_manage_mcp_connectors(&self) -> bool {
-        matches!(self, MemberRole::Owner | MemberRole::Admin)
-    }
-}
+impl MemberRole {}
 
 impl std::fmt::Display for MemberRole {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -221,35 +169,6 @@ impl std::fmt::Display for MemberRole {
             MemberRole::Member => write!(f, "member"),
         }
     }
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum OrganizationError {
-    #[error("Organization not found")]
-    NotFound,
-
-    #[error("User not found")]
-    UserNotFound,
-
-    #[error("Unauthorized: {0}")]
-    Unauthorized(String),
-
-    #[error("Invalid parameters: {0}")]
-    InvalidParams(String),
-
-    #[error("Organization already exists")]
-    AlreadyExists,
-
-    #[error("Organization is bound to a NEAR staking wallet")]
-    StakingWalletBound,
-    #[error("An organization that is a member's default cannot be deleted")]
-    DefaultOrganization,
-
-    #[error("Internal error: {0}")]
-    InternalError(String),
-
-    #[error("User is already a member")]
-    AlreadyMember,
 }
 
 #[derive(Debug, Clone)]
@@ -272,20 +191,6 @@ pub enum RemoveOrganizationMemberResult {
     LastOwner,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OrganizationOrderBy {
-    CreatedAt,
-    JoinedAt,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OrganizationOrderDirection {
-    Asc,
-    Desc,
-}
-
 #[cfg_attr(any(test, feature = "test-mocks"), mockall::automock)]
 #[async_trait]
 pub trait OrganizationRepository: Send + Sync {
@@ -298,56 +203,4 @@ pub trait OrganizationRepository: Send + Sync {
     async fn get_by_id(&self, id: Uuid) -> Result<Option<Organization>, RepositoryError>;
 
     async fn get_by_name(&self, name: &str) -> Result<Option<Organization>, RepositoryError>;
-
-    async fn get_member(
-        &self,
-        organization_id: Uuid,
-        user_id: Uuid,
-    ) -> Result<Option<OrganizationMember>, RepositoryError>;
-
-    /// Atomically applies the organization-settings fields present in `patch`.
-    /// Omitted fields are preserved and explicit nulls remove their JSON keys.
-    /// `actor_user_id = None` is reserved for system-administrator operations.
-    async fn patch_settings(
-        &self,
-        id: Uuid,
-        patch: PatchOrganizationSettings,
-        actor_user_id: Option<Uuid>,
-    ) -> Result<Organization, RepositoryError>;
-
-    async fn add_member(
-        &self,
-        org_id: Uuid,
-        request: AddOrganizationMemberRequest,
-        invited_by: Uuid,
-    ) -> Result<OrganizationMember, RepositoryError>;
-
-    async fn list_members_paginated(
-        &self,
-        org_id: Uuid,
-        limit: i64,
-        offset: i64,
-    ) -> Result<Vec<OrganizationMember>, RepositoryError>;
-
-    async fn get_member_count(&self, org_id: Uuid) -> Result<i64, RepositoryError>;
-
-    async fn count_organizations_by_user(&self, user_id: Uuid) -> Result<i64, RepositoryError>;
-
-    async fn list_organizations_by_user(
-        &self,
-        user_id: Uuid,
-        limit: i64,
-        offset: i64,
-        order_by: Option<OrganizationOrderBy>,
-        order_direction: Option<OrganizationOrderDirection>,
-    ) -> Result<Vec<Organization>, RepositoryError>;
-
-    async fn list_organizations_with_roles_by_user(
-        &self,
-        user_id: Uuid,
-        limit: i64,
-        offset: i64,
-        order_by: Option<OrganizationOrderBy>,
-        order_direction: Option<OrganizationOrderDirection>,
-    ) -> Result<Vec<OrganizationWithRole>, RepositoryError>;
 }

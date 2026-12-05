@@ -337,7 +337,6 @@ pub async fn init_domain_services_with_cloud_platform(
     // fallback counter (cloud_api.provider.requests) from the one layer that
     // knows which trust tier served each request.
     inference_provider_pool.set_metrics_service(metrics_service.clone());
-    let reporting_statement_timeout = config.usage_reporting.database_statement_timeout();
 
     // Create shared repositories
     let attestation_repo = Arc::new(database::PgAttestationRepository::new(
@@ -441,7 +440,6 @@ pub async fn init_domain_services_with_cloud_platform(
     let usage_repository = Arc::new(
         database::repositories::OrganizationUsageRepository::with_accounting_config(
             database.pool().clone(),
-            reporting_statement_timeout,
             &config.credit_allocation,
         ),
     );
@@ -2488,7 +2486,6 @@ mod tests {
             infra: config::InfraConfig::default(),
             staking_farm: config::StakingFarmConfig::default(),
             aml: config::AmlConfig::default(),
-            usage_reporting: config::UsageReportingConfig::default(),
             usage_estimate_incomplete_streams: true,
             credit_allocation: config::CreditAllocationConfig::default(),
             ita: config::ItaAttestationConfig::default(),
@@ -2608,7 +2605,6 @@ mod tests {
             infra: config::InfraConfig::default(),
             staking_farm: config::StakingFarmConfig::default(),
             aml: config::AmlConfig::default(),
-            usage_reporting: config::UsageReportingConfig::default(),
             usage_estimate_incomplete_streams: true,
             credit_allocation: config::CreditAllocationConfig::default(),
             ita: config::ItaAttestationConfig::default(),

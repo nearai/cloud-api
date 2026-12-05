@@ -451,13 +451,6 @@ mod tests {
         async fn count_by_workspace(&self, _: WorkspaceId) -> Result<i64, RepositoryError> {
             unimplemented!()
         }
-        async fn check_name_duplication(
-            &self,
-            _: WorkspaceId,
-            _: &str,
-        ) -> Result<bool, RepositoryError> {
-            unimplemented!()
-        }
         async fn revoke(&self, _: ApiKeyId) -> Result<bool, RepositoryError> {
             unimplemented!()
         }

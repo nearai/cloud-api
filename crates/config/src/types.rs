@@ -124,7 +124,6 @@ pub struct ApiConfig {
     pub infra: InfraConfig,
     pub staking_farm: StakingFarmConfig,
     pub aml: AmlConfig,
-    pub usage_reporting: UsageReportingConfig,
     pub usage_estimate_incomplete_streams: bool,
     /// Posting-time credit allocation policy. The order is persisted with
     /// every attributed usage charge, so changing it never rewrites history.
@@ -158,7 +157,6 @@ impl std::fmt::Debug for ApiConfig {
             infra,
             staking_farm,
             aml,
-            usage_reporting,
             usage_estimate_incomplete_streams,
             credit_allocation,
             ita,
@@ -188,7 +186,6 @@ impl std::fmt::Debug for ApiConfig {
             .field("infra", infra)
             .field("staking_farm", staking_farm)
             .field("aml", aml)
-            .field("usage_reporting", usage_reporting)
             .field(
                 "usage_estimate_incomplete_streams",
                 usage_estimate_incomplete_streams,
@@ -282,7 +279,6 @@ impl ApiConfig {
             infra: InfraConfig::from_env()?,
             aml: AmlConfig::from_env()?,
             ita: ItaAttestationConfig::from_env()?,
-            usage_reporting: UsageReportingConfig::from_env()?,
             usage_estimate_incomplete_streams: parse_bool_env(
                 "USAGE_ESTIMATE_INCOMPLETE_STREAMS",
                 true,
@@ -588,50 +584,6 @@ fn parse_optional_i32_env(key: &str, default: Option<i32>) -> Result<Option<i32>
                 .map_err(|_| format!("{key} must be an integer, 'none', or 'disabled'"))
         }
         Err(_) => Ok(default),
-    }
-}
-
-/// Time budget for usage queries.
-///
-/// The database statement timeout for usage history and balance queries is derived
-/// from this request timeout, leaving headroom to answer before the HTTP timeout.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UsageReportingConfig {
-    pub request_timeout_seconds: u64,
-}
-
-impl Default for UsageReportingConfig {
-    fn default() -> Self {
-        Self {
-            request_timeout_seconds: 15,
-        }
-    }
-}
-
-impl UsageReportingConfig {
-    pub fn database_statement_timeout(&self) -> std::time::Duration {
-        std::time::Duration::from_millis(self.request_timeout_seconds.saturating_mul(800).max(1))
-    }
-
-    pub fn from_env() -> Result<Self, String> {
-        let defaults = Self::default();
-        let config = Self {
-            request_timeout_seconds: parse_u64_env(
-                "USAGE_REPORTING_REQUEST_TIMEOUT_SECONDS",
-                defaults.request_timeout_seconds,
-            )?,
-        };
-
-        if config.request_timeout_seconds == 0 {
-            return Err(
-                "USAGE_REPORTING_REQUEST_TIMEOUT_SECONDS must be greater than zero".to_string(),
-            );
-        }
-        if config.request_timeout_seconds > 3_600 {
-            return Err("USAGE_REPORTING_REQUEST_TIMEOUT_SECONDS must not exceed 3600".to_string());
-        }
-
-        Ok(config)
     }
 }
 
@@ -1894,22 +1846,6 @@ mod tests {
     }
 
     #[test]
-    fn reporting_database_timeout_leaves_headroom_for_http_response() {
-        let config = UsageReportingConfig {
-            request_timeout_seconds: 15,
-        };
-
-        assert_eq!(
-            config.database_statement_timeout(),
-            std::time::Duration::from_secs(12)
-        );
-        assert!(
-            config.database_statement_timeout()
-                < std::time::Duration::from_secs(config.request_timeout_seconds)
-        );
-    }
-
-    #[test]
     #[serial]
     fn usage_estimate_incomplete_streams_defaults_on_and_accepts_false() {
         let key = "USAGE_ESTIMATE_INCOMPLETE_STREAMS";
@@ -2343,7 +2279,6 @@ mod tests {
                 lukka_bearer_token: Some("sentinel-lukka-token".to_string()),
                 ..AmlConfig::default()
             },
-            usage_reporting: UsageReportingConfig::default(),
             usage_estimate_incomplete_streams: true,
             credit_allocation: CreditAllocationConfig::default(),
             ita: ItaAttestationConfig::default(),

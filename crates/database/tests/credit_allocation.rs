@@ -678,11 +678,8 @@ async fn limit_replacement_preserves_consumption_and_custom_order_is_honored() -
             .collect(),
         policy_version: "custom-v2".to_string(),
     };
-    let custom_repository = OrganizationUsageRepository::with_accounting_config(
-        pool.clone(),
-        Duration::from_secs(15),
-        &custom,
-    );
+    let custom_repository =
+        OrganizationUsageRepository::with_accounting_config(pool.clone(), &custom);
     let custom_row = custom_repository
         .record_usage(usage(&custom_org, &model, Uuid::new_v4(), 5))
         .await?;

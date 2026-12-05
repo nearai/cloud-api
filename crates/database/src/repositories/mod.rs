@@ -26,7 +26,6 @@ pub mod organization_limits_repository_impl;
 pub mod organization_service_usage;
 pub mod organization_staking_farm_sources;
 pub mod organization_usage;
-mod reporting_query;
 pub mod retry;
 pub mod session;
 pub mod usage_hourly;

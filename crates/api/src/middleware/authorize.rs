@@ -78,6 +78,12 @@ pub const METRIC_AUTHORIZE_CP_ERRORS: &str = "cloud_api.authorize.cp_errors";
 /// One admission per metered request, by outcome (`allowed`, `denied`, `unavailable`,
 /// `unusable`, `invalid_request`) and, for a denial, its contract code.
 pub const METRIC_ADMIT_OUTCOME: &str = "cloud_api.admit.outcome";
+/// A metered request refused before admission, by reason: its body names no single model
+/// (`no_model`, `duplicate_model`, `malformed_body`, `malformed_form`) or the request lacks
+/// what admission reads (`no_request_id`, `unmatched_path`, `no_body`). No ids.
+pub const METRIC_ADMIT_UNADMITTED: &str = "cloud_api.admit.unadmitted";
+/// An admission served as `degraded_allow` (the budget store was down). No labels.
+pub const METRIC_ADMIT_DEGRADED_ALLOW: &str = "cloud_api.admit.degraded_allow";
 /// Route candidates the admit answer named with a provider type this build does not know.
 pub const METRIC_ADMIT_ROUTE_UNKNOWN_PROVIDER: &str = "cloud_api.admit.route_unknown_provider";
 
@@ -179,6 +185,10 @@ impl Admission {
         match self.admit.admit(&call).await {
             Ok(AdmitOutcome::Allowed(allowed)) => {
                 self.count_admit("allowed", None);
+                if allowed.decision == cp_client::admit::Decision::DegradedAllow {
+                    self.metrics
+                        .record_count(METRIC_ADMIT_DEGRADED_ALLOW, 1, &[]);
+                }
                 if allowed.route_unknown_provider > 0 {
                     self.metrics.record_count(
                         METRIC_ADMIT_ROUTE_UNKNOWN_PROVIDER,
@@ -251,6 +261,14 @@ impl Admission {
                 .metrics
                 .record_count(METRIC_ADMIT_OUTCOME, 1, &[&outcome_tag]),
         }
+    }
+
+    /// Counts a metered request refused before admission. `reason` is one of the fixed labels
+    /// of [`METRIC_ADMIT_UNADMITTED`].
+    pub fn count_unadmitted(&self, reason: &'static str) {
+        let reason_tag = format!("reason:{reason}");
+        self.metrics
+            .record_count(METRIC_ADMIT_UNADMITTED, 1, &[&reason_tag]);
     }
 
     fn count_cp_error(&self, error: &CpError) {

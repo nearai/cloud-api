@@ -63,9 +63,14 @@ async fn key_checks_are_not_counted_against_the_per_key_inference_limit() {
         );
     }
 
-    // An empty body is refused with 400 after the limiter has counted the request, so no
-    // provider call is needed to spend the bucket.
-    let inference = || stack.chat(&api_key, json!({}));
+    // A body with a model but no messages is admitted, counted by the limiter and refused by
+    // the handler with 400, so no provider call is needed to spend the bucket.
+    let inference = || {
+        stack.chat(
+            &api_key,
+            json!({"model": crate::common::E2E_QWEN_MODEL_NAME}),
+        )
+    };
     assert_eq!(
         inference().await.status_code(),
         400,

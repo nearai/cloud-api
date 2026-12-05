@@ -130,31 +130,60 @@ fn cap(value: Option<&serde_json::Value>) -> Option<u32> {
         .and_then(|n| u32::try_from(n).ok())
 }
 
-/// Reads the admit inputs of a request on `family` from its buffered body. `None` when the
-/// body names no model this way (malformed, or not the shape the route takes): the request
-/// cannot be admitted, and the handler gives its own refusal.
+/// Why a metered request cannot be admitted, and the refusal it gets instead. The reason is a
+/// fixed label (`no_model`, `duplicate_model`, `malformed_body`, `malformed_form`).
+#[derive(Debug, Clone)]
+pub struct Unreadable {
+    pub reason: &'static str,
+    pub status: StatusCode,
+    pub body: ErrorResponse,
+}
+
+impl Unreadable {
+    fn new(reason: &'static str, message: String) -> Self {
+        Self {
+            reason,
+            status: StatusCode::BAD_REQUEST,
+            body: ErrorResponse::new(message, "invalid_request_error".to_string()),
+        }
+    }
+}
+
+/// Reads the admit inputs of a request on `family` from its buffered body, or the 400 the
+/// request gets when its body names no single model: it is refused before admission and
+/// never reaches a handler, so no handler can read a model admission did not see.
 pub async fn read(
     family: RouteFamily,
     content_type: Option<&str>,
     body: &bytes::Bytes,
-) -> Option<AdmitInput> {
+) -> Result<AdmitInput, Unreadable> {
     let input_bytes = body.len() as u64;
-    let is_multipart = content_type.is_some_and(|value| {
+    let multipart = content_type.filter(|value| {
         value
             .trim_start()
             .to_ascii_lowercase()
             .starts_with("multipart/form-data")
     });
-    let (model, max_tokens) = if is_multipart {
-        (multipart_model(content_type?, body).await?, None)
-    } else {
-        let head: ModelHead = serde_json::from_slice(body).ok()?;
-        let max_tokens = cap(head.max_completion_tokens.as_ref())
-            .or(cap(head.max_tokens.as_ref()))
-            .or(cap(head.max_output_tokens.as_ref()));
-        (head.model, max_tokens)
+    let (model, max_tokens) = match multipart {
+        Some(content_type) => (multipart_model(content_type, body).await?, None),
+        None => {
+            // The JSON extractor's own wording, in the envelope the routes give it. A
+            // duplicate `model` key is a data error here too.
+            let head: ModelHead = serde_json::from_slice(body).map_err(|error| {
+                let message = if error.is_data() {
+                    format!("Failed to deserialize the JSON body into the target type: {error}")
+                } else {
+                    format!("Failed to parse the request body as JSON: {error}")
+                };
+                Unreadable::new("malformed_body", message)
+            })?;
+            let max_tokens = cap(head.max_completion_tokens.as_ref())
+                .or(cap(head.max_tokens.as_ref()))
+                .or(cap(head.max_output_tokens.as_ref()));
+            (head.model, max_tokens)
+        }
     };
-    Some(AdmitInput {
+    Ok(AdmitInput {
         family,
         model,
         input_bytes,
@@ -162,19 +191,36 @@ pub async fn read(
     })
 }
 
-/// The `model` field of a multipart form, read with the extractor the upload handlers use.
-async fn multipart_model(content_type: &str, body: &bytes::Bytes) -> Option<String> {
+/// The one `model` field of a multipart form, read with the extractor the upload handlers
+/// use. Every field is read: a second `model` field refuses the request, because the
+/// handlers keep the last one and admission must see the model that is served.
+async fn multipart_model(content_type: &str, body: &bytes::Bytes) -> Result<String, Unreadable> {
+    let malformed = || Unreadable::new("malformed_form", "Invalid multipart request".to_string());
     let request = Request::builder()
         .header(axum::http::header::CONTENT_TYPE, content_type)
         .body(Body::from(body.clone()))
-        .ok()?;
-    let mut form = Multipart::from_request(request, &()).await.ok()?;
-    while let Ok(Some(field)) = form.next_field().await {
-        if field.name() == Some("model") {
-            return field.text().await.ok();
+        .map_err(|_| malformed())?;
+    let mut form = Multipart::from_request(request, &())
+        .await
+        .map_err(|_| malformed())?;
+    let mut model = None;
+    loop {
+        match form.next_field().await {
+            Ok(Some(field)) if field.name() == Some("model") => {
+                if model.is_some() {
+                    return Err(Unreadable::new(
+                        "duplicate_model",
+                        "Duplicate field in multipart request: model".to_string(),
+                    ));
+                }
+                model = Some(field.text().await.map_err(|_| malformed())?);
+            }
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            Err(_) => return Err(malformed()),
         }
     }
-    None
+    model.ok_or_else(|| Unreadable::new("no_model", "Missing required field: model".to_string()))
 }
 
 #[cfg(test)]
@@ -233,12 +279,17 @@ mod tests {
                 .max_tokens,
             None
         );
-        for malformed in [r#"{"messages":[]}"#, "not json", r#"{"model":7}"#] {
+        for malformed in [
+            r#"{"messages":[]}"#,
+            "not json",
+            r#"{"model":7}"#,
+            r#"{"model":"a","model":"b"}"#,
+        ] {
             let body = bytes::Bytes::from(malformed);
-            assert!(
-                read(RouteFamily::Chat, None, &body).await.is_none(),
-                "{malformed}"
-            );
+            let refused = read(RouteFamily::Chat, None, &body).await.unwrap_err();
+            assert_eq!(refused.reason, "malformed_body", "{malformed}");
+            assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+            assert_eq!(refused.body.error.r#type, "invalid_request_error");
         }
     }
 
@@ -256,5 +307,42 @@ mod tests {
             .unwrap();
         assert_eq!(input.model, "org/whisper");
         assert_eq!(input.max_tokens, None);
+    }
+
+    fn form(fields: &[(&str, &str)]) -> (String, bytes::Bytes) {
+        let boundary = "XBOUNDARYX";
+        let mut body = String::new();
+        for (name, value) in fields {
+            body.push_str(&format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+            ));
+        }
+        body.push_str(&format!("--{boundary}--\r\n"));
+        (
+            format!("multipart/form-data; boundary={boundary}"),
+            bytes::Bytes::from(body),
+        )
+    }
+
+    /// The upload handlers keep the last `model` field; admission must not see another one,
+    /// so a form with two is refused before admission, whichever comes first.
+    #[tokio::test]
+    async fn a_form_with_two_model_fields_or_none_is_refused() {
+        for family in [RouteFamily::AudioTranscription, RouteFamily::ImageEdit] {
+            let (content_type, body) =
+                form(&[("model", "cheap"), ("prompt", "p"), ("model", "costly")]);
+            let refused = read(family, Some(&content_type), &body).await.unwrap_err();
+            assert_eq!(refused.reason, "duplicate_model");
+            assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+
+            let (content_type, body) = form(&[("prompt", "p")]);
+            let refused = read(family, Some(&content_type), &body).await.unwrap_err();
+            assert_eq!(refused.reason, "no_model");
+
+            let refused = read(family, Some("multipart/form-data; boundary=Q"), &body)
+                .await
+                .unwrap_err();
+            assert_eq!(refused.reason, "malformed_form");
+        }
     }
 }

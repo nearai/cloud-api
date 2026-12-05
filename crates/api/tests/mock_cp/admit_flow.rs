@@ -206,37 +206,91 @@ async fn a_degraded_allow_is_served() {
     assert_eq!(response.status_code(), 200, "{}", response.text());
     let usage = &stack.published(1).await[0]["usage"];
     assert_eq!(usage["organization_id"], grant.organization_id.to_string());
+    let degraded: Vec<_> = stack
+        .metrics
+        .get_metrics()
+        .into_iter()
+        .filter(|m| m.name == "cloud_api.admit.degraded_allow")
+        .collect();
+    assert_eq!(degraded.len(), 1, "a degraded allow is counted");
+    assert!(degraded[0].tags.is_empty(), "with no ids or labels");
 }
 
-/// A request whose body names no model cannot be admitted: its key is checked for identity
-/// only, the handler gives its own refusal, and nothing is dispatched.
+/// A request whose body names no single model cannot be admitted, so it is refused with the
+/// route's 400 before admission: no platform call, no handler, no provider call. The key is
+/// not checked, so a bad key with such a body gets the 400 too.
 #[tokio::test]
-async fn a_body_without_a_model_gets_the_handlers_refusal_and_is_never_dispatched() {
+async fn a_body_without_a_model_is_refused_before_admission() {
     let stack = Stack::start().await;
     let (api_key, _) = stack.tenant("nomodel").await;
-    let mark = stack.cp.mark().await;
-    let response = stack
-        .chat(
-            &api_key,
-            json!({"messages": [{"role": "user", "content": "Hello"}]}),
-        )
-        .await;
-    assert!(
-        response.status_code().is_client_error(),
-        "{}",
-        response.status_code()
-    );
-    stack
-        .cp
-        .assert_calls_since(mark, &[crate::cp::IDENTITY_CALL])
-        .await;
-
-    // A bad key is still a 401.
     let unknown = key("unknownnomodel");
     stack.cp.reject_key(&unknown).await;
-    let response = stack.chat(&unknown, json!({})).await;
-    assert_eq!(response.status_code(), 401);
+    for caller in [&api_key, &unknown] {
+        for body in [
+            json!({"messages": [{"role": "user", "content": "Hello"}]}),
+            json!({"model": 7}),
+        ] {
+            let mark = stack.cp.mark().await;
+            let response = stack.chat(caller, body).await;
+            assert_eq!(response.status_code(), 400, "{}", response.text());
+            assert_eq!(error_type(&response), "invalid_request_error");
+            stack.cp.assert_calls_since(mark, &[]).await;
+        }
+    }
     assert_eq!(stack.provider.chat_completion_call_count(), 0);
+    assert!(stack
+        .metrics
+        .get_metrics()
+        .iter()
+        .any(|m| m.name == "cloud_api.admit.unadmitted"
+            && m.tags.iter().any(|t| t == "reason:malformed_body")));
+}
+
+/// The upload handlers keep the last `model` field of a form. A form with two is refused
+/// before admission, so the model admission prices and checks is always the model served.
+#[tokio::test]
+async fn a_form_with_two_model_fields_is_refused_before_admission() {
+    let stack = crate::usage_routes::stack().await;
+    let (api_key, _) = stack.tenant("twomodels").await;
+    let form = |first: &str, second: &str| {
+        axum_test::multipart::MultipartForm::new()
+            .add_text("model", first)
+            .add_part(
+                "file",
+                axum_test::multipart::Part::bytes(vec![0u8; 1024])
+                    .file_name("test.mp3")
+                    .mime_type("audio/mpeg"),
+            )
+            .add_part(
+                "image",
+                axum_test::multipart::Part::bytes(vec![0u8; 1024])
+                    .file_name("a.png")
+                    .mime_type("image/png"),
+            )
+            .add_text("prompt", "edit")
+            .add_text("model", second)
+    };
+    for path in ["/v1/audio/transcriptions", "/v1/images/edits"] {
+        let mark = stack.cp.mark().await;
+        let response = stack
+            .server
+            .post(path)
+            .add_header("Authorization", format!("Bearer {api_key}"))
+            .multipart(form(crate::usage_routes::AUDIO, crate::usage_routes::IMAGE))
+            .await;
+        assert_eq!(response.status_code(), 400, "{path}: {}", response.text());
+        assert_eq!(error_type(&response), "invalid_request_error", "{path}");
+        assert!(
+            stack.cp.admit_requests_since(mark).await.is_empty(),
+            "{path}"
+        );
+        stack.cp.assert_calls_since(mark, &[]).await;
+    }
+    assert_eq!(stack.provider.chat_completion_call_count(), 0);
+    assert!(
+        stack.usage.sent().is_empty(),
+        "nothing served, nothing billed"
+    );
 }
 
 /// A request the contract would refuse (a body past 4 KiB) is refused here, with no call.

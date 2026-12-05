@@ -32,9 +32,6 @@ pub const TODAY_PER_REQUEST_CALLS: &[&str] = &[
 /// The admission call every metered request makes exactly once.
 pub const ADMISSION_CALL: &str = "POST /v1/admission/admit";
 
-/// The identity check of a key on a route that is not metered (and of a metered request whose
-/// body names no model, which is never dispatched).
-pub const IDENTITY_CALL: &str = "POST /v1/check_api_key";
 
 /// The write of a signed response's signatures, made by the routes that sign outside chat.
 pub const SIGNATURE_WRITE_CALL: &str = "PUT /v1/internal/chat-signatures";

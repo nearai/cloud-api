@@ -24,7 +24,11 @@ pub(super) struct ReportQuery {
     nonce: Option<String>,
     signing_address: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    signing_public_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     include_tls_fingerprint: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key_mode: Option<&'static str>,
 }
 
 impl ReportQuery {
@@ -40,8 +44,53 @@ impl ReportQuery {
             signing_algo,
             nonce,
             signing_address,
+            signing_public_key: None,
             include_tls_fingerprint: include_tls_fingerprint.then_some(true),
+            key_mode: None,
         }
+    }
+
+    pub(super) fn ephemeral_lookup(model: String, key: &str) -> Self {
+        let mut query = if key.len() == 128 {
+            let mut query = Self::new(model, Some("ecdsa".into()), None, None, false);
+            query.signing_public_key = Some(key.to_owned());
+            query
+        } else {
+            Self::new(
+                model,
+                Some("ed25519".into()),
+                None,
+                Some(key.to_owned()),
+                false,
+            )
+        };
+        query.key_mode = Some("ephemeral");
+
+        query
+    }
+
+    pub(super) fn ephemeral(
+        model: String,
+        signing_algo: String,
+        nonce: String,
+        signing_address: Option<String>,
+    ) -> Self {
+        let mut query = Self::new(
+            model,
+            Some(signing_algo),
+            Some(nonce),
+            signing_address,
+            false,
+        );
+        query.key_mode = Some("ephemeral");
+
+        query
+    }
+
+    fn signer_filter(&self) -> Option<&str> {
+        self.signing_public_key
+            .as_deref()
+            .or(self.signing_address.as_deref())
     }
 }
 
@@ -67,15 +116,27 @@ impl Fleet {
             .await
             .map_err(|e| AttestationError::FetchError(e.without_url().to_string()))?;
 
+        if query.key_mode.is_some() && response.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE
+        {
+            let body: Value = response.json().await.unwrap_or_default();
+            if body.pointer("/error/type").and_then(Value::as_str)
+                == Some("ephemeral_model_key_unavailable")
+            {
+                return Err(AttestationError::ProviderNotFound(query.model.clone()));
+            }
+            return Err(AttestationError::FetchError(
+                "Backend attestation is temporarily unavailable (HTTP 503)".into(),
+            ));
+        }
         if response.status() == reqwest::StatusCode::NOT_FOUND {
-            if query.signing_address.is_none() {
+            if query.signer_filter().is_none() {
                 return Err(AttestationError::FetchError(format!(
                     "Backend returned no attestation report for model {} (HTTP 404)",
                     query.model
                 )));
             }
             return Err(AttestationError::SigningAddressNotFound(
-                query.signing_address.clone().unwrap_or_default(),
+                query.signer_filter().unwrap_or_default().to_owned(),
             ));
         }
         if !response.status().is_success() {
@@ -99,10 +160,20 @@ impl Fleet {
         query: ReportQuery,
     ) -> Result<Vec<Map<String, Value>>, AttestationError> {
         let Some(parts) = self.attestation_rotation_parts() else {
-            return self
+            let report = self
                 .fetch_attestation_at(&self.client, &self.config.base_url, &query)
-                .await
-                .map(|report| vec![report]);
+                .await?;
+            if query.key_mode.is_some()
+                && !self.observe_ephemeral_report(
+                    None,
+                    &report,
+                    &query.model,
+                    query.signing_algo.as_deref(),
+                )
+            {
+                return Err(AttestationError::ProviderNotFound(query.model));
+            }
+            return Ok(vec![report]);
         };
 
         // The registry's base-domain certificate is not a model CVM's SPKI.
@@ -154,6 +225,7 @@ impl Fleet {
         model_client: &Client,
         query: &ReportQuery,
     ) -> Result<Vec<Map<String, Value>>, AttestationError> {
+        let generation = query.key_mode.map(|_| self.current_count_generation());
         let count = read_backend_count(count_client, parts).await?;
         if count == 0 {
             return Err(AttestationError::ProviderNotFound(query.model.clone()));
@@ -165,7 +237,7 @@ impl Fleet {
             )));
         }
 
-        let reports: Vec<Option<Map<String, Value>>> = stream::iter(0..count)
+        let found: Vec<Option<Map<String, Value>>> = stream::iter(0..count)
             .map(|index| async move {
                 let url = rotation::rotation_base_url(parts, index as u64).ok_or_else(|| {
                     AttestationError::FetchError("Cannot build backend attestation URL".into())
@@ -175,8 +247,11 @@ impl Fleet {
                     .await
                 {
                     Ok(report) => Ok(Some(report)),
+                    Err(AttestationError::ProviderNotFound(_)) if query.key_mode.is_some() => {
+                        Ok(None)
+                    }
                     Err(AttestationError::SigningAddressNotFound(_))
-                        if query.signing_address.is_some() =>
+                        if query.signer_filter().is_some() =>
                     {
                         Ok(None)
                     }
@@ -205,10 +280,35 @@ impl Fleet {
                 "Backend count changed during attestation collection".into(),
             ));
         }
-        let reports: Vec<_> = reports.into_iter().flatten().collect();
+        let current_generation = generation.map(|_| {
+            self.count_generation
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+        });
+        if current_generation.as_deref().copied() != generation {
+            return Err(AttestationError::FetchError(
+                "Backend discovery changed during attestation collection".into(),
+            ));
+        }
+        let reports: Vec<_> = found
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, report)| {
+                report.filter(|report| {
+                    query.key_mode.is_none()
+                        || self.observe_ephemeral_report(
+                            Some(index),
+                            report,
+                            &query.model,
+                            query.signing_algo.as_deref(),
+                        )
+                })
+            })
+            .collect();
+        drop(current_generation);
         if reports.is_empty() {
             return Err(AttestationError::SigningAddressNotFound(
-                query.signing_address.clone().unwrap_or_default(),
+                query.signer_filter().unwrap_or_default().to_owned(),
             ));
         }
         // Replicas may share a signing key. Preserve every index's evidence,

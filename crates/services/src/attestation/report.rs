@@ -119,9 +119,15 @@ impl AttestationService {
         include_tls_fingerprint: bool,
         provider_filter: Option<ProviderFilter>,
         caller: ModelCaller,
+        ephemeral: bool,
     ) -> Result<AttestationReport, AttestationError> {
         let env_tag = format!("{TAG_ENVIRONMENT}:{}", get_environment());
         let signing_algo = normalize_signing_algo(signing_algo.as_deref())?;
+        if ephemeral && nonce.is_none() {
+            return Err(AttestationError::InvalidParameter(
+                "Ephemeral attestation requires a caller nonce".to_string(),
+            ));
+        }
 
         // Resolve the model for the caller before the cache lookup below. A
         // cache hit skips the build, so a check made inside the build would
@@ -256,10 +262,28 @@ impl AttestationService {
             // Run model-attestation fetch and gateway TDX-quote generation concurrently.
             // These are independent: the model fetch is an outbound HTTP call to the
             // inference backend; the gateway quote is a local dstack Unix-socket call.
+            let nonce_for_ephemeral = user_provided_nonce.clone();
             let model_fut = {
                 let pool = &self.inference_provider_pool;
                 async move {
                     if let Some(canonical) = resolved_canonical {
+                        if ephemeral {
+                            return pool
+                                .get_ephemeral_attestation_reports(
+                                    canonical,
+                                    signing_algo.unwrap_or_else(|| "ed25519".to_string()),
+                                    nonce_for_ephemeral.ok_or_else(|| {
+                                        AttestationError::InvalidParameter(
+                                            "Ephemeral attestation requires a caller nonce"
+                                                .to_string(),
+                                        )
+                                    })?,
+                                    signing_address,
+                                    long_context_allowed,
+                                )
+                                .await
+                                .map_err(|e| AttestationError::ProviderError(e.to_string()));
+                        }
                         pool.get_attestation_report(
                             canonical,
                             // Normalized above; `None` keeps the backend's default.

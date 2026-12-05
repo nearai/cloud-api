@@ -267,6 +267,9 @@ pub(super) struct Fleet {
     /// request_hash → rotation index during streaming (before the chat_id is
     /// known). Universal completion→signature index map for the streaming path.
     pub(super) pending_rotation: Mutex<HashMap<String, u64>>,
+    pub(super) pending_ephemeral_receipts:
+        Mutex<HashMap<String, super::ephemeral::ReceiptAlgorithm>>,
+    pub(super) ephemeral_receipts: Mutex<HashMap<String, super::ephemeral::ReceiptAlgorithm>>,
     /// chat_id → rotation index for the signature fetch path, so the signature
     /// is fetched from the same backend that served the completion.
     pub(super) signature_rotation: Mutex<HashMap<String, u64>>,
@@ -277,7 +280,7 @@ pub(super) struct Fleet {
     /// every applied push and every count change the fast poll stores, and
     /// held while either writes, so a push read before a newer count is
     /// discarded (`apply_discovery_push`).
-    count_generation: Mutex<u64>,
+    pub(super) count_generation: Mutex<u64>,
     /// Pre-parsed rotation parts from the provider's base_url. `None` for URLs
     /// that don't fit the rotation scheme (one-label host, IP literal, …) — then
     /// rotation is a no-op and the canonical-SNI path is used.
@@ -312,6 +315,8 @@ pub(super) struct Fleet {
     /// last discovery cycle. Empty means no restriction. A backend-count
     /// change clears this because the index-to-backend binding is then stale.
     backend_keys: Arc<RwLock<HashMap<String, Vec<usize>>>>,
+    // One observed ephemeral key per index (or None for a direct endpoint).
+    pub(super) ephemeral_routes: RwLock<HashMap<Option<usize>, String>>,
     /// Lowercased signing public keys confirmed across every live backend of a
     /// complete homogeneous discovery cycle. Empty until a complete cycle
     /// proves homogeneity, cleared on backend-count change or divergence.
@@ -404,6 +409,8 @@ impl Fleet {
             .collect();
         Self {
             pending_rotation: Mutex::new(HashMap::new()),
+            pending_ephemeral_receipts: Mutex::new(HashMap::new()),
+            ephemeral_receipts: Mutex::new(HashMap::new()),
             signature_rotation: Mutex::new(HashMap::new()),
             last_backend_count: AtomicUsize::new(0),
             count_generation: Mutex::new(0),
@@ -418,6 +425,7 @@ impl Fleet {
             ])),
             prefix_loads: Arc::new(Mutex::new(HashMap::new())),
             backend_keys: Arc::new(RwLock::new(HashMap::new())),
+            ephemeral_routes: RwLock::new(HashMap::new()),
             known_backend_keys: Arc::new(RwLock::new(HashSet::new())),
             backend_hosts: Arc::new(ArcSwap::from_pointee(BackendHosts::default())),
             placement: ArcSwapOption::empty(),
@@ -961,6 +969,11 @@ impl Fleet {
     // and rule out the accidental-self-recursion footgun that a same-named
     // inherent/trait pair invites (cf. the get_attestation_report fix).
     pub(super) fn pin_chat(&self, request_hash: &str, chat_id: &str) {
+        if let Some(algorithm) = lock(&self.pending_ephemeral_receipts).remove(request_hash) {
+            if !chat_id.is_empty() {
+                lock(&self.ephemeral_receipts).insert(chat_id.to_string(), algorithm);
+            }
+        }
         if let Some(index) = lock(&self.pending_rotation).remove(request_hash) {
             if !chat_id.is_empty() {
                 lock(&self.signature_rotation).insert(chat_id.to_string(), index);
@@ -969,6 +982,7 @@ impl Fleet {
     }
 
     pub(super) fn unpin_chat(&self, chat_id: &str) {
+        lock(&self.ephemeral_receipts).remove(chat_id);
         lock(&self.signature_rotation).remove(chat_id);
     }
 
@@ -1010,6 +1024,10 @@ impl Fleet {
                 .unwrap_or_else(|e| e.into_inner())
                 .clear();
             self.known_backend_keys
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+            self.ephemeral_routes
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
                 .clear();

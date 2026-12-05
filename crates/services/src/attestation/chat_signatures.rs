@@ -164,11 +164,12 @@ impl AttestationService {
                 (algo, result)
             }
         };
-        let (ecdsa, ed25519) = tokio::join!(fetch_signature("ecdsa"), fetch_signature("ed25519"));
-
-        let mut signatures = Vec::with_capacity(2);
+        let algorithms = provider.chat_signature_algorithms(chat_id);
+        let fetched =
+            futures::future::join_all(algorithms.iter().copied().map(fetch_signature)).await;
+        let mut signatures = Vec::with_capacity(algorithms.len());
         let mut fetch_error = None;
-        for (algo, result) in [ecdsa, ed25519] {
+        for (algo, result) in fetched {
             match result {
                 Ok(provider_signature) => signatures.push(ChatSignature {
                     text: provider_signature.text,

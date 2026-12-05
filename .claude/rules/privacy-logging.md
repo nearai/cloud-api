@@ -38,7 +38,7 @@ tracing::warn!("Invalid input: {}", user_input);
 Request and response content (messages, prompts, completions, tool arguments and results, files, images, and URLs taken from a request body) is held only for the duration of the request. It may go to the inference provider and back to the client. It must not appear in:
 
 - any log line, metric label, trace attribute, or `Debug` output, at any level;
-- any other outbound call: cloud-platform requests (admission, key check, catalog, signatures), usage and signature queue messages, placement or cache writes, database writes.
+- any other outbound call: cloud-platform requests (admission, key check, catalog, signatures), usage and signature queue messages, cache writes, database writes.
 
 Allowed on those channels: ids, counts, lengths, model name, status codes, error kinds, routing headers such as stickiness keys.
 

@@ -9,7 +9,8 @@
 //! `request_id` in every answer, as the platform does, and records every request so a test pins
 //! the number of admit calls with [`MockCp::admit_requests_since`].
 //!
-//! Nothing in cloud-api calls admit yet: the fixture is exercised by its own tests below.
+//! Every metered request of cloud-api makes one admit call; [`MockCp::admit_for`] answers the
+//! calls of one key (the key travels in the body's `key_credential`).
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -21,7 +22,7 @@ use cp_client::admit::{
 };
 use serde_json::json;
 use uuid::Uuid;
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{body_partial_json, method, path};
 use wiremock::{Mock, Request, Respond, ResponseTemplate};
 
 use crate::cp::MockCp;
@@ -109,6 +110,17 @@ pub fn allowed(route: Vec<RouteCandidate>) -> AdmitAllowed {
         request_id: Id(Uuid::nil()),
         route_unknown_provider: 0,
     }
+}
+
+/// [`allowed`] for one tenant: its organization and key ids.
+pub fn allowed_for(org_id: Uuid, api_key_id: Uuid, route: Vec<RouteCandidate>) -> AdmitAllowed {
+    let mut body = allowed(route);
+    body.org_id = Id(org_id);
+    body.api_key_id = Id(api_key_id);
+    for scope in &mut body.admission.scopes {
+        scope.id = Id(org_id);
+    }
+    body
 }
 
 /// The allow the budget store being down yields: `degraded_allow`.
@@ -249,7 +261,30 @@ impl MockCp {
                 .respond_with(AdmitResponder {
                     answers,
                     next: AtomicUsize::new(0),
-                }),
+                })
+                // Below the per-key answers: a key's own answer wins.
+                .with_priority(10),
+        )
+        .await;
+    }
+
+    /// Every admit call made with `key` as the caller's credential gets `answer`.
+    pub async fn admit_for(&self, key: &str, answer: AdmitAnswer) {
+        self.admit_sequence_for(key, vec![answer]).await;
+    }
+
+    /// The admit calls made with `key` get `answers` in order; the last answer repeats.
+    pub async fn admit_sequence_for(&self, key: &str, answers: Vec<AdmitAnswer>) {
+        assert!(!answers.is_empty(), "at least one answer");
+        self.mount(
+            Mock::given(method("POST"))
+                .and(path(ADMIT_PATH))
+                .and(body_partial_json(json!({ "key_credential": key })))
+                .respond_with(AdmitResponder {
+                    answers,
+                    next: AtomicUsize::new(0),
+                })
+                .with_priority(5),
         )
         .await;
     }

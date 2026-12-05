@@ -1463,6 +1463,11 @@ impl CompletionServiceImpl {
         let default_limit = self.concurrent_limit;
         // The platform's answer for this request: no limit, or 0, is the default.
         if let Some(policy) = crate::request_policy::current_request_policy() {
+            if policy.admitted {
+                // Admission counted this request against the organization's concurrency
+                // already (`concurrency_limited`); no second, local gate.
+                return Ok(u32::MAX);
+            }
             return Ok(match policy.concurrent_limit {
                 Some(limit) if limit > 0 => limit,
                 _ => default_limit,

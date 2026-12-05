@@ -9,12 +9,12 @@ use crate::stack::{Stack, StackOptions, QWEN_INPUT_COST, QWEN_OUTPUT_COST};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-const RERANKER: &str = "Qwen/Qwen3-Reranker-0.6B";
-const EMBEDDING: &str = "Qwen/Qwen3-Embedding-0.6B";
-const IMAGE: &str = "Qwen/Qwen-Image-2512";
-const AUDIO: &str = "test-audio-transcription/Whisper";
+pub(crate) const RERANKER: &str = "Qwen/Qwen3-Reranker-0.6B";
+pub(crate) const EMBEDDING: &str = "Qwen/Qwen3-Embedding-0.6B";
+pub(crate) const IMAGE: &str = "Qwen/Qwen-Image-2512";
+pub(crate) const AUDIO: &str = "test-audio-transcription/Whisper";
 
-async fn stack() -> Stack {
+pub(crate) async fn stack() -> Stack {
     let stack = Stack::start_with(StackOptions {
         enable_anthropic_messages: true,
         models: vec![
@@ -39,15 +39,15 @@ async fn stack() -> Stack {
 }
 
 /// Each case is one request; `signs` is whether the route attaches signatures.
-struct Case {
-    name: &'static str,
-    path: &'static str,
-    body: Value,
+pub(crate) struct Case {
+    pub name: &'static str,
+    pub path: &'static str,
+    pub body: Value,
     kind: &'static str,
     signs: bool,
 }
 
-fn cases() -> Vec<Case> {
+pub(crate) fn cases() -> Vec<Case> {
     let chat = json!({"model": MODEL, "messages": [{"role": "user", "content": "Hello"}]});
     let mut chat_stream = chat.clone();
     chat_stream["stream"] = json!(true);

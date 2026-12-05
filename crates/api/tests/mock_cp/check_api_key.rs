@@ -35,7 +35,7 @@ async fn an_unknown_key_a_missing_header_and_a_key_without_credit_get_their_refu
     let unknown = key("unknown");
     stack.cp.reject_key(&unknown).await;
     let broke = key("broke");
-    stack.cp.refuse_credit(&broke).await;
+    stack.cp.refuse_credit_on_key_check(&broke).await;
 
     assert_eq!(check(&stack, Some(&unknown)).await.status_code(), 401);
     assert_eq!(check(&stack, None).await.status_code(), 401);

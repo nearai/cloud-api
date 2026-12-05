@@ -467,3 +467,34 @@ async fn the_precheck_fails_on_an_unknown_model_or_a_failed_lookup() {
         Err(ports::CompletionError::InternalError(_))
     ));
 }
+
+/// A request admission decided carries no local concurrency gate: the platform counted it
+/// against the organization's concurrency already. Without admission the platform's limit
+/// (or the default) still applies.
+#[tokio::test]
+async fn an_admitted_request_has_no_local_concurrency_gate() {
+    use crate::request_policy::{with_request_policy, RequestPolicy};
+
+    let f = fixture(false).await;
+    let organization = Uuid::new_v4();
+    let limit = |policy: RequestPolicy| {
+        let service = &f.service;
+        with_request_policy(Arc::new(policy), async move {
+            service
+                .get_org_concurrent_limit(organization)
+                .await
+                .unwrap()
+        })
+    };
+    let admitted = RequestPolicy {
+        concurrent_limit: Some(4),
+        admitted: true,
+        ..RequestPolicy::default()
+    };
+    assert_eq!(limit(admitted).await, u32::MAX);
+    let decided_locally = RequestPolicy {
+        concurrent_limit: Some(4),
+        ..RequestPolicy::default()
+    };
+    assert_eq!(limit(decided_locally).await, 4);
+}

@@ -1,10 +1,11 @@
-//! The per-request key and credit decision, asked of the platform API with the
-//! caller's own credential (`POST /v1/check_api_key`).
+//! The key identity of a request on a route that is not metered, asked of the platform API
+//! with the caller's own credential (`POST /v1/check_api_key?scope=identity`). Metered
+//! requests are decided by admission instead ([`super::admit_client`]); this call never
+//! refuses for credit or spend.
 //!
 //! Unlike [`super::check_api_key::ApiKeyVerdicts`], nothing is cached: every
-//! call asks the platform API, so a spend or credit change takes effect on the
-//! next request. The call has its own breaker and a deadline set by the
-//! caller.
+//! call asks the platform API, so a revoked key takes effect on the next request. The call
+//! has its own breaker and a deadline set by the caller.
 //!
 //! The answer is parsed strictly: every field of the grant must be present with its type
 //! (unknown fields are ignored, so an addition on the platform's side is harmless). An
@@ -13,7 +14,6 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::Bytes;
 use reqwest::{Method, StatusCode};
 use serde::Deserialize;
 
@@ -65,33 +65,9 @@ where
 /// unreadable body, an unexpected status) is a [`CpError`], never a decision.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Authorization {
-    Allowed(Grant),
-    /// The spend or credit gate refused; the body is the refusal as sent.
-    PaymentRequired(Bytes),
+    Allowed(Box<Grant>),
     /// The key is not valid.
     Unauthorized,
-}
-
-impl Authorization {
-    /// The HTTP status the platform API answered with.
-    pub fn status(&self) -> StatusCode {
-        match self {
-            Self::Allowed(_) => StatusCode::OK,
-            Self::PaymentRequired(_) => StatusCode::PAYMENT_REQUIRED,
-            Self::Unauthorized => StatusCode::UNAUTHORIZED,
-        }
-    }
-}
-
-/// What the platform decides about a key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Scope {
-    /// The identity and the credit and spend check: for metered inference routes.
-    #[default]
-    Full,
-    /// The identity, flags and fields only, never a credit or spend refusal: for routes
-    /// that are not metered.
-    Identity,
 }
 
 pub struct Authorizer {
@@ -104,22 +80,10 @@ impl Authorizer {
         Self { client, timeout }
     }
 
-    /// Asks the platform API about `bearer`, with the credit and spend check. The call is
-    /// abandoned after the configured timeout.
+    /// Asks the platform API for the identity of `bearer` (`scope=identity`: no credit or
+    /// spend check). The call is abandoned after the configured timeout.
     pub async fn authorize(&self, bearer: &str) -> Result<Authorization, CpError> {
-        self.authorize_scoped(bearer, Scope::Full).await
-    }
-
-    /// [`Self::authorize`] with the scope of the check.
-    pub async fn authorize_scoped(
-        &self,
-        bearer: &str,
-        scope: Scope,
-    ) -> Result<Authorization, CpError> {
-        let query: &[(&str, &str)] = match scope {
-            Scope::Full => &[],
-            Scope::Identity => &[("scope", "identity")],
-        };
+        let query: &[(&str, &str)] = &[("scope", "identity")];
         let call = self.client.send_with_deadline(
             CallType::Authorize,
             Method::POST,
@@ -136,9 +100,8 @@ impl Authorizer {
             StatusCode::OK => {
                 // A missing or mistyped field is an error, never a default.
                 let grant: Grant = response.json()?;
-                Ok(Authorization::Allowed(grant))
+                Ok(Authorization::Allowed(Box::new(grant)))
             }
-            StatusCode::PAYMENT_REQUIRED => Ok(Authorization::PaymentRequired(response.body)),
             StatusCode::UNAUTHORIZED => Ok(Authorization::Unauthorized),
             status => Err(CpError::Status(status)),
         }
@@ -283,24 +246,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refusals_are_decisions_and_are_not_cached() {
-        let server = MockServer::start().await;
-        let body = r#"{"error":{"message":"m","type":"no_credits","param":null,"code":null}}"#;
-        Mock::given(any())
-            .respond_with(ResponseTemplate::new(402).set_body_string(body))
-            .expect(2)
-            .mount(&server)
-            .await;
-        let authorizer = authorizer(&server, Duration::from_secs(1));
-        for _ in 0..2 {
-            assert_eq!(
-                authorizer.authorize("sk-broke").await.unwrap(),
-                Authorization::PaymentRequired(Bytes::from_static(body.as_bytes()))
-            );
-        }
-    }
-
-    #[tokio::test]
     async fn a_401_is_unauthorized() {
         let server = MockServer::start().await;
         Mock::given(any())
@@ -348,16 +293,16 @@ mod tests {
         ));
     }
 
-    /// The deadline is the caller's, enforced on a paused clock: nothing here depends on how
-    /// long the machine takes.
+    /// Every check asks for the identity scope, and a credit refusal is not an answer this
+    /// call can give: credit is decided by admission.
     #[tokio::test]
-    async fn an_identity_check_asks_for_the_identity_scope_only() {
+    async fn every_check_asks_for_the_identity_scope_and_a_402_is_not_a_decision() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/v1/check_api_key"))
             .and(wiremock::matchers::query_param("scope", "identity"))
             .respond_with(ResponseTemplate::new(200).set_body_string(answer(None)))
-            .expect(1)
+            .up_to_n_times(1)
             .mount(&server)
             .await;
         Mock::given(method("POST"))
@@ -367,18 +312,17 @@ mod tests {
             .await;
         let authorizer = authorizer(&server, Duration::from_secs(1));
         assert!(matches!(
-            authorizer
-                .authorize_scoped("sk-x", Scope::Identity)
-                .await
-                .unwrap(),
+            authorizer.authorize("sk-x").await.unwrap(),
             Authorization::Allowed(_)
         ));
         assert!(matches!(
-            authorizer.authorize("sk-x").await.unwrap(),
-            Authorization::PaymentRequired(_)
+            authorizer.authorize("sk-x").await,
+            Err(CpError::Status(StatusCode::PAYMENT_REQUIRED))
         ));
     }
 
+    /// The deadline is the caller's, enforced on a paused clock: nothing here depends on how
+    /// long the machine takes.
     #[tokio::test(start_paused = true)]
     async fn a_slow_answer_times_out_at_the_configured_deadline() {
         use std::sync::atomic::{AtomicBool, Ordering};

@@ -50,10 +50,13 @@ pub enum CallType {
     /// breaker, so a failing config route never opens the breaker of a request-path call
     /// and request-path failures never stop the config poll.
     RuntimeConfig,
+    /// The per-request admission (`POST /v1/admission/admit`). Its own breaker, which counts
+    /// faults only: a denial is an answer and never opens it.
+    Admit,
 }
 
 impl CallType {
-    const ALL: [CallType; 7] = [
+    const ALL: [CallType; 8] = [
         CallType::CatalogRead,
         CallType::ModelAccessRead,
         CallType::SignatureRead,
@@ -61,6 +64,7 @@ impl CallType {
         CallType::CheckApiKey,
         CallType::Authorize,
         CallType::RuntimeConfig,
+        CallType::Admit,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -72,6 +76,7 @@ impl CallType {
             Self::CheckApiKey => "check_api_key",
             Self::Authorize => "authorize",
             Self::RuntimeConfig => "runtime_config",
+            Self::Admit => "admit",
         }
     }
 
@@ -90,7 +95,8 @@ impl CallType {
             | Self::SignatureRead
             | Self::SignatureWrite
             | Self::CheckApiKey
-            | Self::Authorize => 1024 * 1024,
+            | Self::Authorize
+            | Self::Admit => 1024 * 1024,
         }
     }
 
@@ -440,6 +446,42 @@ impl CpClient {
         result
     }
 
+    /// A `POST` whose every answer is read, 5xx included, for a contract that gives a 5xx a
+    /// meaning (a coded denial). `is_fault` decides whether an answer counts against the call
+    /// type's breaker and is reported as an error in the call metrics; a timeout, a transport
+    /// error or an unreadable body always counts. The body is sent as it is.
+    pub async fn send_contract(
+        &self,
+        call: CallType,
+        segments: &[&str],
+        credential: Credential<'_>,
+        body: &serde_json::Value,
+        deadline: Duration,
+        is_fault: &(dyn Fn(&CpResponse) -> bool + Sync),
+    ) -> Result<CpResponse, CpError> {
+        let started = Instant::now();
+        let result = self
+            .send_judged(
+                call,
+                Method::POST,
+                segments,
+                &[],
+                credential,
+                Some(body),
+                Some(deadline),
+                None,
+                Judge::Contract(is_fault),
+            )
+            .await;
+        let observed = match &result {
+            Ok(response) if is_fault(response) => Err(CpError::Status(response.status)),
+            Ok(_) => Ok(()),
+            Err(error) => Err(error.clone()),
+        };
+        self.observe_outcome(call, started.elapsed(), observed.as_ref().err());
+        result
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn send_inner(
         &self,
@@ -451,6 +493,33 @@ impl CpClient {
         body: Option<&serde_json::Value>,
         deadline: Option<Duration>,
         if_none_match: Option<&str>,
+    ) -> Result<CpResponse, CpError> {
+        self.send_judged(
+            call,
+            method,
+            segments,
+            query,
+            credential,
+            body,
+            deadline,
+            if_none_match,
+            Judge::Standard,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_judged(
+        &self,
+        call: CallType,
+        method: Method,
+        segments: &[&str],
+        query: &[(&str, &str)],
+        credential: Credential<'_>,
+        body: Option<&serde_json::Value>,
+        deadline: Option<Duration>,
+        if_none_match: Option<&str>,
+        judge: Judge<'_>,
     ) -> Result<CpResponse, CpError> {
         let bearer = match credential {
             Credential::Caller(token) => token,
@@ -500,7 +569,7 @@ impl CpClient {
                 .flat_map(|value| value.split(','))
                 .any(|directive| directive.trim().eq_ignore_ascii_case("no-store"));
             let body = read_body(response, call.body_limit()).await?;
-            if status.is_server_error() {
+            if matches!(judge, Judge::Standard) && status.is_server_error() {
                 return Err(CpError::Status(status));
             }
             Ok(CpResponse {
@@ -512,7 +581,11 @@ impl CpClient {
         }
         .await;
         probe_guard.armed = false;
-        if let Some(state) = breaker.record(ticket, outcome.is_ok()) {
+        let success = match (&outcome, &judge) {
+            (Ok(response), Judge::Contract(is_fault)) => !is_fault(response),
+            (outcome, _) => outcome.is_ok(),
+        };
+        if let Some(state) = breaker.record(ticket, success) {
             self.breaker_changed(call, state);
         }
         outcome
@@ -529,15 +602,19 @@ impl CpClient {
     }
 
     fn observe(&self, call: CallType, elapsed: Duration, result: &Result<CpResponse, CpError>) {
+        self.observe_outcome(call, elapsed, result.as_ref().err());
+    }
+
+    fn observe_outcome(&self, call: CallType, elapsed: Duration, error: Option<&CpError>) {
         let Some(metrics) = &self.metrics else {
             return;
         };
         let call_tag = format!("call:{}", call.as_str());
-        let outcome = if result.is_ok() { "ok" } else { "error" };
+        let outcome = if error.is_none() { "ok" } else { "error" };
         let outcome_tag = format!("outcome:{outcome}");
         metrics.record_count(METRIC_CP_CALLS, 1, &[&call_tag, &outcome_tag]);
         metrics.record_latency(METRIC_CP_LATENCY, elapsed, &[&call_tag]);
-        if let Err(error) = result {
+        if let Some(error) = error {
             let kind_tag = format!("kind:{}", error.kind());
             metrics.record_count(METRIC_CP_ERRORS, 1, &[&call_tag, &kind_tag]);
         }
@@ -550,6 +627,14 @@ impl CpClient {
             .map(|call| (call.as_str(), self.breaker_state(*call)))
             .collect()
     }
+}
+
+/// How an answer that reached us is judged.
+enum Judge<'a> {
+    /// A 5xx is an error and a fault; anything below it is an answer.
+    Standard,
+    /// Every status is an answer; the function says which ones are faults.
+    Contract(&'a (dyn Fn(&CpResponse) -> bool + Sync)),
 }
 
 /// Settles a half-open probe whose call is dropped before it completes (the

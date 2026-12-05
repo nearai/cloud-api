@@ -3,6 +3,10 @@
 //! limit and its long-context policy. The API-key middleware puts it in scope for the
 //! request. It stays in memory for the request and is never logged.
 //!
+//! On a metered route the decision is admission's (`admitted`): admission already refused a
+//! model the key may not use and a request over the organization's concurrency, so the
+//! local model filter allows every model and the local concurrency gate is skipped.
+//!
 //! A task-local does not follow `tokio::spawn`: work spawned off a request must carry it,
 //! as [`crate::caller_credential::spawn_with_caller_credential`] does.
 
@@ -33,6 +37,9 @@ pub struct RequestPolicy {
     /// The organization's concurrent-request limit; `None` when it has none.
     pub concurrent_limit: Option<u32>,
     pub long_context: LongContextPolicy,
+    /// Admission decided this request: its model access and the organization's concurrency
+    /// were checked by the platform, so no local concurrency gate applies.
+    pub admitted: bool,
 }
 
 tokio::task_local! {

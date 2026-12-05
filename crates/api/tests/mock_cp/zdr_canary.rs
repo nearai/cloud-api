@@ -4,10 +4,13 @@
 //! all tracing output (every level and target, `log` records included), the usage queue
 //! messages, the metrics, and everything each outbound mock received (cloud-platform requests
 //! with headers, query and body). The content may reach the inference provider and the client
-//! response, and nothing else; the API key may also reach cloud-platform in the `Authorization`
-//! header of the admission call, which is how it is checked, and of the signature write, which
-//! stores the signatures under the caller's identity. The write's body is two hashes and the
-//! signing identity of the gateway or the provider.
+//! response, and nothing else; the API key may also reach cloud-platform in the
+//! `key_credential` field of the admission call's body, which is how it is checked, and in the
+//! `Authorization` header of the signature write, which stores the signatures under the
+//! caller's identity. The write's body is two hashes and the signing identity of the gateway or
+//! the provider. Every other field of the admission body is searched (it holds the model name,
+//! counts and ids only). cloud-api's own service token carries the canary prefix too: it may
+//! only be the `Authorization` of its own calls, never in a log line or a metric.
 //!
 //! Each field has its own token (`ZDRCANARY`, a short field tag, one id per run), so a copy that
 //! is truncated, upper- or lower-cased or cut to its prefix still matches: every search is
@@ -155,7 +158,7 @@ impl Capture {
 async fn cp_traffic(cp: &MockCp) -> String {
     let mut all = String::new();
     for request in cp.requests().await {
-        let admission = (request.method.as_str() == "POST"
+        let caller_keyed = (request.method.as_str() == "POST"
             && request.url.path() == "/v1/check_api_key")
             || (request.method.as_str() == "PUT"
                 && request.url.path() == "/v1/internal/chat-signatures");
@@ -163,19 +166,31 @@ async fn cp_traffic(cp: &MockCp) -> String {
             .headers
             .iter()
             .map(|(name, value)| {
-                if admission && name.as_str() == "authorization" {
+                let service = value.to_str().ok()
+                    == Some(format!("Bearer {}", crate::cp::SERVICE_TOKEN).as_str());
+                if name.as_str() == "authorization" && service {
+                    format!("{name}: <service credential>")
+                } else if caller_keyed && name.as_str() == "authorization" {
                     format!("{name}: <admission credential>")
                 } else {
                     format!("{name}: {value:?}")
                 }
             })
             .collect();
+        // The admit body carries the caller's key, which is how admission checks it; every
+        // other field of it is searched.
+        let mut body = String::from_utf8_lossy(&request.body).into_owned();
+        if request.url.path() == cp_client::admit::ADMIT_PATH {
+            let mut decoded: Value = serde_json::from_slice(&request.body).unwrap();
+            decoded["key_credential"] = json!("<admission credential>");
+            body = decoded.to_string();
+        }
         all.push_str(&format!(
             "{} {}\n{}\n{}\n",
             request.method,
             request.url,
             headers.join("\n"),
-            String::from_utf8_lossy(&request.body)
+            body
         ));
     }
     all
@@ -249,11 +264,14 @@ async fn pinned(
 const RERANKER: &str = "Qwen/Qwen3-Reranker-0.6B";
 
 /// A successful admission and nothing else: the catalog is cached by then.
-const ADMISSION: &[&str] = &["POST /v1/check_api_key"];
+const ADMISSION: &[&str] = &["POST /v1/admission/admit"];
 
 /// A signed completion: the admission and the one write of its signatures. The write body is
 /// two hashes and the signing identity, searched with the rest of the traffic below.
-const SIGNED: &[&str] = &["POST /v1/check_api_key", "PUT /v1/internal/chat-signatures"];
+const SIGNED: &[&str] = &[
+    "POST /v1/admission/admit",
+    "PUT /v1/internal/chat-signatures",
+];
 
 #[tokio::test]
 async fn request_and_response_content_never_leaves_through_logs_or_outbound_calls() {
@@ -578,14 +596,14 @@ async fn request_and_response_content_never_leaves_through_logs_or_outbound_call
 }
 
 const FIRST_CHAT: &[&str] = &[
-    "POST /v1/check_api_key",
+    "POST /v1/admission/admit",
     "GET /v1/internal/catalog/model-lookup",
     "GET /v1/internal/catalog/models",
     "PUT /v1/internal/chat-signatures",
 ];
 /// The model is looked up twice, with and without alias resolution.
 const FIRST_RERANK: &[&str] = &[
-    "POST /v1/check_api_key",
+    "POST /v1/admission/admit",
     "GET /v1/internal/catalog/model-lookup",
     "GET /v1/internal/catalog/model-lookup",
 ];

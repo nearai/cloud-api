@@ -3,6 +3,8 @@
 // This module contains custom middleware for the API layer,
 // including authentication, authorization, and request processing.
 
+pub mod admission_ctx;
+pub mod admit_input;
 pub mod auth;
 pub mod authorize;
 pub mod body_hash;
@@ -15,7 +17,8 @@ pub mod retry_after;
 pub mod usage;
 
 // Re-export commonly used items
-pub use auth::AuthState;
+pub use admission_ctx::{AttemptOutcome, AttemptSink, RequestAdmission};
+pub use auth::{AuthMode, AuthState};
 pub use body_hash::{body_hash_middleware, BodyHashLimit, RequestBodyHash};
 pub use inference_log::{inference_log_middleware, InferenceLogState};
 pub use metrics::{http_metrics_middleware, MetricsState};

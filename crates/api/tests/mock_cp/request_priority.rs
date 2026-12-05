@@ -1,5 +1,7 @@
-//! The scheduler priority of a request is the organization's, as the platform grants it. The
-//! routes forward it to the provider and ignore whatever the client sends.
+//! The scheduler priority a request reaches the provider with. The admit answer carries no
+//! priority (the identity check's `request_priority` has no field in the admission contract),
+//! so every admitted request is sent with the neutral default 0, whatever the organization's
+//! identity answer says, and the routes ignore whatever the client sends.
 
 use crate::common::E2E_QWEN_MODEL_NAME as MODEL;
 use crate::cp::{key, GrantFixture};
@@ -26,8 +28,7 @@ fn request_body(endpoint: &str, stream: bool) -> Value {
 }
 
 #[tokio::test]
-async fn the_granted_priority_flows_through_chat_text_and_responses_and_client_values_are_ignored()
-{
+async fn admitted_requests_carry_the_default_priority_and_client_values_are_ignored() {
     let stack = Stack::start().await;
     for priority in [0, -2, 1000] {
         let api_key = key(&format!("priority{}", priority + 10));
@@ -51,10 +52,7 @@ async fn the_granted_priority_flows_through_chat_text_and_responses_and_client_v
                     response.text()
                 );
                 let params = stack.provider.last_chat_params().await.unwrap();
-                assert_eq!(
-                    params.request_priority, priority,
-                    "{endpoint} stream={stream}"
-                );
+                assert_eq!(params.request_priority, 0, "{endpoint} stream={stream}");
                 assert!(!params.extra.contains_key("priority"));
                 assert!(!params.extra.contains_key("request_priority"));
                 if let Some(original) = &params.original_request {
@@ -71,38 +69,4 @@ async fn the_granted_priority_flows_through_chat_text_and_responses_and_client_v
             }
         }
     }
-}
-
-#[tokio::test]
-async fn concurrent_requests_of_different_priority_are_not_mixed_up() {
-    let stack = Stack::start().await;
-    let low_key = key("lowpriority");
-    let mut low = GrantFixture::tenant();
-    low.request_priority = -2;
-    stack.cp.grant(&low_key, &low).await;
-    let (other_key, _) = stack.tenant("defaultpriority").await;
-
-    let before = stack.provider.chat_request_priority_log().await.len();
-    let body = |marker: &str| {
-        json!({"model": MODEL,
-            "messages": [{"role": "user", "content": format!("synthetic concurrent test {marker}")}]})
-    };
-    let (first, second) = tokio::join!(
-        stack.chat(&low_key, body("org-low")),
-        stack.chat(&other_key, body("org-default"))
-    );
-    first.assert_status_ok();
-    second.assert_status_ok();
-    let seen = stack.provider.chat_request_priority_log().await[before..].to_vec();
-    let priority_for = |marker: &str| {
-        let matches: Vec<i32> = seen
-            .iter()
-            .filter(|(_, messages)| messages.contains(marker))
-            .map(|(priority, _)| *priority)
-            .collect();
-        assert_eq!(matches.len(), 1, "one request for {marker}: {seen:?}");
-        matches[0]
-    };
-    assert_eq!(priority_for("org-low"), -2);
-    assert_eq!(priority_for("org-default"), 0);
 }

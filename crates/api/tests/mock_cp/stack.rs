@@ -134,7 +134,7 @@ impl Stack {
         let client = Arc::new(
             CpClient::new(
                 &cp.uri(),
-                Some(key("service")),
+                Some(crate::cp::SERVICE_TOKEN.to_string()),
                 &options.client,
                 Some(metrics.clone()),
             )

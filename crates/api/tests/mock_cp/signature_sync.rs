@@ -296,7 +296,10 @@ async fn a_signed_completion_makes_one_key_check_and_one_write_and_nothing_else(
         .cp
         .assert_calls_since(
             mark,
-            &["POST /v1/check_api_key", "PUT /v1/internal/chat-signatures"],
+            &[
+                "POST /v1/admission/admit",
+                "PUT /v1/internal/chat-signatures",
+            ],
         )
         .await;
     stack

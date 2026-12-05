@@ -259,11 +259,6 @@ pub async fn init_domain_services_with_cloud_platform(
         cloud_platform.client.clone(),
         cloud_platform.check_api_key_ttl,
     ));
-    let admission = middleware::authorize::Admission::build(
-        authorize_config,
-        &cloud_platform,
-        metrics_service.clone(),
-    );
 
     // Note: inference_url models and external providers are loaded in init_inference_providers.
     // Periodic refresh is also started there.
@@ -327,6 +322,13 @@ pub async fn init_domain_services_with_cloud_platform(
             .await
         }
     };
+    // Admission reads its attempt timing from the runtime configuration on every call.
+    let admission = middleware::authorize::Admission::build(
+        authorize_config,
+        &cloud_platform,
+        &runtime_config,
+        metrics_service.clone(),
+    );
 
     // Create the usage service
     let usage_service = Arc::new(services::usage::UsageServiceImpl::new(

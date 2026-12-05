@@ -13,21 +13,28 @@ use uuid::Uuid;
 use wiremock::matchers::{header, method, path, path_regex, query_param};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
-/// The credit refusal body cloud-platform sends with a 402.
+use crate::admit::AdmitAnswer;
+use cp_client::admit::ErrorCode;
+
+/// The credit refusal body cloud-platform sends with a 402 on the gateways' full key check.
 pub const NO_CREDITS_BODY: &str = r#"{"error":{"message":"No credits available. Please purchase credits to use the API.","type":"no_credits","param":null,"code":null}}"#;
 
 /// Cloud-platform calls one inference request may make today. The target contract is exactly
 /// one admission call before dispatch and nothing after it; shrink this list as calls go.
 pub const TODAY_PER_REQUEST_CALLS: &[&str] = &[
-    "POST /v1/check_api_key",
+    "POST /v1/admission/admit",
     "GET /v1/internal/catalog/model-lookup",
     "GET /v1/internal/catalog/models",
     "GET /v1/internal/catalog/model-names",
     "GET /v1/internal/catalog/model-access",
 ];
 
-/// The admission call every authenticated request makes exactly once.
-pub const ADMISSION_CALL: &str = "POST /v1/check_api_key";
+/// The admission call every metered request makes exactly once.
+pub const ADMISSION_CALL: &str = "POST /v1/admission/admit";
+
+/// The identity check of a key on a route that is not metered (and of a metered request whose
+/// body names no model, which is never dispatched).
+pub const IDENTITY_CALL: &str = "POST /v1/check_api_key";
 
 /// The write of a signed response's signatures, made by the routes that sign outside chat.
 pub const SIGNATURE_WRITE_CALL: &str = "PUT /v1/internal/chat-signatures";
@@ -52,6 +59,10 @@ pub const RUNTIME_CONFIG_CALL: &str = "GET /v1/internal/runtime-config";
 /// canary checks that it never reaches a log line or a metric (its prefix is the canary's).
 pub const RUNTIME_CONFIG_SECRET: &str = "ZDRCANARYrtcfgsecret0123456789";
 
+/// cloud-api's own credential for the platform (the service token). It carries the canary
+/// prefix, so the zero-retention canary also proves it never reaches a log line or a metric.
+pub const SERVICE_TOKEN: &str = "ZDRCANARYservicetoken0123456789abcdef";
+
 /// The most times one non-admission endpoint may be called by one request.
 pub const MAX_PER_ENDPOINT: usize = 2;
 
@@ -60,7 +71,8 @@ pub fn key(label: &str) -> String {
     format!("sk-{label:0>32}")
 }
 
-/// The answer to `POST /v1/check_api_key` for an allowed request.
+/// The answer to `POST /v1/check_api_key` for an allowed key. [`MockCp::grant`] also answers
+/// the key's admit calls with an allow for the same organization and key.
 #[derive(Debug, Clone, Serialize)]
 pub struct GrantFixture {
     pub valid: bool,
@@ -116,6 +128,17 @@ impl GrantFixture {
 
     pub fn json(&self) -> Value {
         serde_json::to_value(self).unwrap()
+    }
+
+    /// The admit allow of this tenant: its organization and key, and the route the platform
+    /// resolves for it (a second candidate only when the organization allows a fallback).
+    pub fn admitted(&self) -> cp_client::admit::AdmitAllowed {
+        let candidates = if self.fallback_enabled { 2 } else { 1 };
+        crate::admit::allowed_for(
+            self.organization_id,
+            self.api_key_id,
+            crate::admit::route(candidates),
+        )
     }
 }
 
@@ -437,11 +460,14 @@ impl MockCp {
             .and(header("authorization", format!("Bearer {key}").as_str()))
     }
 
-    /// `key` is valid and `grant` is the platform's answer for it.
+    /// `key` is valid and `grant` is the platform's identity answer for it; its admit calls
+    /// are allowed for the same organization and key, with a one-candidate route.
     pub async fn grant(&self, key: &str, grant: &GrantFixture) {
         Self::authorized(key)
             .respond_with(ResponseTemplate::new(200).set_body_json(grant.json()))
             .mount(&self.server)
+            .await;
+        self.admit_for(key, AdmitAnswer::Allow(Box::new(grant.admitted())))
             .await;
     }
 
@@ -455,30 +481,42 @@ impl MockCp {
             )
             .mount(&self.server)
             .await;
+        self.admit_for(key, AdmitAnswer::Timeout(delay)).await;
     }
 
-    /// The key is unknown or revoked: 401.
+    /// The key is unknown or revoked: 401 on the identity check, `invalid_key` on admit.
     pub async fn reject_key(&self, key: &str) {
         Self::authorized(key)
             .respond_with(ResponseTemplate::new(401).set_body_json(json!({"valid": false})))
             .mount(&self.server)
             .await;
+        self.admit_for(key, AdmitAnswer::Deny(ErrorCode::InvalidKey))
+            .await;
     }
 
-    /// The organization is out of credit: 402 with the platform's refusal body.
+    /// The organization is out of credit: admit denies it `budget_exhausted` (402).
     pub async fn refuse_credit(&self, key: &str) {
+        self.admit_for(key, AdmitAnswer::Deny(ErrorCode::BudgetExhausted))
+            .await;
+    }
+
+    /// The gateways' full key check (`POST /v1/check_api_key` without a scope, served to them
+    /// unchanged through cloud-api's own route) refuses `key` for credit: 402 with the
+    /// platform's refusal body.
+    pub async fn refuse_credit_on_key_check(&self, key: &str) {
         Self::authorized(key)
             .respond_with(ResponseTemplate::new(402).set_body_string(NO_CREDITS_BODY))
             .mount(&self.server)
             .await;
     }
 
-    /// The platform fails with `status` (5xx) for the key.
+    /// The platform fails with `status` (5xx, no contract code) for the key, on both calls.
     pub async fn fail_check(&self, key: &str, status: u16) {
         Self::authorized(key)
             .respond_with(ResponseTemplate::new(status))
             .mount(&self.server)
             .await;
+        self.admit_for(key, AdmitAnswer::ServerError(status)).await;
     }
 
     /// The identity-scope answer (`?scope=identity`) for a key that is out of credit

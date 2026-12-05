@@ -8,6 +8,7 @@
 //! fields, so cloud-platform can add fields without breaking cloud-api.
 
 pub mod admit;
+pub mod admit_client;
 pub mod authorize;
 pub mod cache;
 pub mod catalog;
@@ -17,7 +18,8 @@ pub mod config;
 pub mod runtime_config;
 pub mod signature;
 
-pub use authorize::{Authorization, Authorizer, Grant, Scope};
+pub use admit_client::{AdmitCall, AdmitClient, AdmitError, AdmitOutcome};
+pub use authorize::{Authorization, Authorizer, Grant};
 pub use catalog::CatalogModels;
 pub use check_api_key::{ApiKeyVerdicts, Verdict};
 pub use client::{

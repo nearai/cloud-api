@@ -37,7 +37,7 @@ pub const HEADER_GENERATION_ID: &str = "x-generation-id";
         ("x-model-pub-key" = Option<String>, Header, description = "Signing public key from the model attestation, used for plaintext routing")
     ),
     responses(
-        (status = 200, description = "Typed decisions. X-Generation-Id identifies the receipt at /v1/signature/{id}; Inference-Id identifies billing usage.", body = SystemOneResponse),
+        (status = 200, description = "Typed decisions. X-Generation-Id identifies the receipt at /v1/signature/{id}; Inference-Id is the request id of the call, the same as x-request-id.", body = SystemOneResponse),
         (status = 400, description = "Invalid request or model modality", body = ErrorResponse),
         (status = 401, description = "Authentication required", body = ErrorResponse),
         (status = 421, description = "Selected model signing key is unavailable", body = ErrorResponse),

@@ -61,7 +61,11 @@ def sse(items):
 
 
 def reply(probe):
-    headers = {"content-type": "application/json", "request-id": "req_synthetic"}
+    headers = {
+        "content-type": "application/json",
+        "request-id": "req_synthetic",
+        "inference-id": "00000000-0000-7000-8000-000000000001",
+    }
     if probe.kind in ("router_error", "upstream_error"):
         if probe.kind == "router_error":
             del headers["request-id"]
@@ -80,7 +84,6 @@ def reply(probe):
         )
     if probe.kind == "count":
         return verify.Reply(200, headers, b'{"input_tokens": 5}')
-    headers["inference-id"] = "00000000-0000-4000-8000-000000000001"
     if probe.kind == "stream":
         headers["content-type"] = "text/event-stream; charset=utf-8"
         return verify.Reply(200, headers, sse(events()))
@@ -204,6 +207,13 @@ class RelayVerificationTests(unittest.TestCase):
             del response.headers[key]
             with self.subTest(key=key), self.assertRaises(verify.CheckFailed):
                 verify.validate(response, self.checks[0])
+
+    def test_every_response_needs_an_inference_id_errors_included(self):
+        for probe in self.checks:
+            response = reply(probe)
+            del response.headers["inference-id"]
+            with self.subTest(probe=probe.label), self.assertRaises(verify.CheckFailed):
+                verify.validate(response, probe)
 
     def test_cli_fails_if_an_earlier_probe_fails_and_hides_content(self):
         def respond(url, key, timeout, probe):

@@ -488,17 +488,22 @@ pub(super) async fn chat_completions_inner(
     if auto_redact_requested {
         let app_state = app_state.clone();
         let api_key = api_key.clone();
-        tokio::spawn(services::detached::track(async move {
-            if tokio::time::timeout(
-                AUTO_REDACT_BILL_TIMEOUT,
-                bill_auto_redact_classify(&app_state, &api_key, auto_redact_classify_tokens),
-            )
-            .await
-            .is_err()
-            {
-                tracing::error!("auto_redact: classify billing timed out; usage not recorded");
-            }
-        }));
+        // The model lookup can reach the platform; it runs under this request's id.
+        let caller_credential = services::caller_credential::current_caller_credential();
+        let request_id = services::request_id::current_request_id();
+        tokio::spawn(services::detached::track(
+            services::caller_credential::with_carried(caller_credential, request_id, async move {
+                if tokio::time::timeout(
+                    AUTO_REDACT_BILL_TIMEOUT,
+                    bill_auto_redact_classify(&app_state, &api_key, auto_redact_classify_tokens),
+                )
+                .await
+                .is_err()
+                {
+                    tracing::error!("auto_redact: classify billing timed out; usage not recorded");
+                }
+            }),
+        ));
     }
     // Treat auto-redact as effectively *enabled* only when the detector
     // actually minted placeholders. A request that opts in but contains no

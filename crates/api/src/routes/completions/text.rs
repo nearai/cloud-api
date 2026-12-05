@@ -166,8 +166,7 @@ pub async fn completions(
 //   - the backend applies its chat template to the prompt, so output is not
 //     identical to a raw completion against the base model;
 //   - the response is synthesized, so unlike /v1/chat/completions it is not
-//     byte-verifiable against attestation (the Inference-Id header still maps
-//     to the provider response id).
+//     byte-verifiable against attestation.
 // Usage tracking/billing is handled inside the completion service, same as chat.
 //
 // E2E encryption and auto-redact are NOT supported here: both rely on the chat

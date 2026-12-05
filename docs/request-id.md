@@ -19,3 +19,6 @@ Both headers are exposed to browsers through CORS.
   write at the end of a stream. Calls made outside any request (for example the background
   catalog refresh) get a fresh id of their own.
 - `x-admin-audit-request-id` carries the same id on admin routes.
+- The id is entered as a task-local scope for platform calls only when the platform client is
+  configured. Without it there are no platform calls, so the missing scope is harmless; the
+  headers, the log fields and the id sent to providers do not depend on it.

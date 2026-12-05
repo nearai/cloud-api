@@ -55,7 +55,7 @@ const MAX_SSE_USAGE_LINE_BYTES: usize = 256 * 1024;
 /// Cap on bytes buffered while waiting for `message_start` to reveal the
 /// provider message id at stream start. The id normally arrives in the first
 /// few hundred bytes; past the cap the response streams without an
-/// `inference-id` header rather than stalling or buffering unbounded.
+/// message id rather than stalling or buffering unbounded.
 const MAX_STREAM_ID_PEEK_BYTES: usize = 64 * 1024;
 /// Elapsed-time bound on the same peek. The provider timeout covers only
 /// connection setup, not body reads, so an upstream that stalls (or drips
@@ -181,9 +181,9 @@ impl NativeUsage {
             .min(input_tokens.saturating_sub(self.cache_read_tokens_for_billing()))
     }
 
-    /// Billing lookup key for /v1/billing/costs: the same deterministic hash
-    /// of the provider message id that the OpenAI-compatible plane stores and
-    /// exposes via the `inference-id` header. `None` when the upstream
+    /// Usage-record key: the same deterministic hash of the provider message
+    /// id that the OpenAI-compatible plane stores. The `inference-id` response
+    /// header is the request id, not this key. `None` when the upstream
     /// response carried no id (the usage record then falls back to a random
     /// UUID so the row still exists, but it is not client-correlatable).
     fn inference_id(&self) -> Option<Uuid> {
@@ -494,8 +494,8 @@ impl Drop for NativeUsageStream {
 
 impl NativeUsageStream {
     /// Read leading upstream bytes until the SSE parser sees the
-    /// `message_start` id, so the response can expose the same `inference-id`
-    /// header as the OpenAI-compatible plane before the body starts. Peeked
+    /// `message_start` id, so the usage key is known before the body starts.
+    /// Peeked
     /// bytes (and a terminal error, if one arrives) land in `self.prelude`
     /// for verbatim replay to the client.
     ///
@@ -1406,11 +1406,9 @@ async fn record_native_usage(
         return Ok(());
     }
 
-    // Key the usage row by the deterministic hash of the provider message id
-    // (also exposed as the `inference-id` response header) so data-plane
-    // clients can look the request up via /v1/billing/costs, exactly like the
-    // OpenAI-compatible plane. Random fallback keeps the row when the
-    // upstream response carried no id.
+    // Key the usage row by the deterministic hash of the provider message id,
+    // exactly like the OpenAI-compatible plane. Random fallback keeps the row
+    // when the upstream response carried no id.
     let inference_id = context
         .minted_inference_id
         .or_else(|| usage.inference_id())

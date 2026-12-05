@@ -19,7 +19,6 @@ use inference_providers::{
 };
 use services::{
     attestation::SignatureKind,
-    completions::hash_inference_id_to_uuid,
     models::{ModelCaller, ModelsError},
     usage::{InferenceType, ProviderAttribution, RecordUsageServiceRequest, StopReason},
 };
@@ -198,13 +197,16 @@ pub async fn systemone(
     // The finalizer runs in its own task: the signature write needs the caller's key.
     let caller_credential = services::caller_credential::current_caller_credential();
     let request_id = services::request_id::current_request_id();
+    // Taken here: the request's usage does not follow the spawn on its own.
+    let usage_ticket = services::usage_sink::ticket();
     let finalize = services::detached::spawn_tracked(without_tracing_context(
         services::caller_credential::with_carried(caller_credential, request_id, async move {
             let _slot = slot;
             let decision_id = &served.decision_id;
-            let minted_inference_id = services::usage_sink::mint();
-            let inference_id =
-                minted_inference_id.unwrap_or_else(|| hash_inference_id_to_uuid(decision_id));
+            let inference_id = match &usage_ticket {
+                Some(ticket) => ticket.request_id(),
+                None => services::usage::database_row_id(decision_id),
+            };
             let usage = &served.response.response.usage;
             let usage_request = RecordUsageServiceRequest {
                 budget_id: budget.id().await.ok().flatten(),
@@ -261,13 +263,13 @@ pub async fn systemone(
                     tracing::error!("System One signature finalization failed or timed out");
                 }
             };
-            // The signature is stored first: it leaves in the usage message of this response.
+            // The signature is stored first, then the usage.
             signature.await;
             if let Err(response) = completions::record_usage_before_response(
                 state.usage_service,
                 usage_request,
                 "System One",
-                minted_inference_id,
+                usage_ticket,
                 &model.model_name,
             )
             .await
@@ -278,7 +280,6 @@ pub async fn systemone(
             let mut response = Response::builder()
                 .header(header::CONTENT_TYPE, "application/json")
                 .header(HEADER_GENERATION_ID, decision_id)
-                .header(completions::HEADER_INFERENCE_ID, inference_id.to_string())
                 .header("x-serving-provider", tier)
                 .header(
                     header::ACCESS_CONTROL_EXPOSE_HEADERS,

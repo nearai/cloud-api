@@ -120,6 +120,13 @@ pub(super) async fn bill_auto_redact_classify(
     if classify_tokens <= 0 {
         return; // nothing to bill
     }
+    // A usage record is priced from the request's admission, which priced the completion's
+    // model, not the classify model, and a request has one record per attempt. The classify
+    // pass therefore has no record of its own: it is counted, not billed.
+    if services::usage_sink::installed().is_some() {
+        services::usage_sink::count_unpublished("auto_redact_classify_unpriced");
+        return;
+    }
     // Cap an anomalous count through the same guard the explicit
     // `/v1/privacy/{classify,redact}`, rerank and embeddings paths use, so
     // x-auto-redact (which shares the privacy-filter classify call) can't
@@ -165,10 +172,9 @@ pub(super) async fn bill_auto_redact_classify(
         }
     };
 
-    let minted_inference_id = services::usage_sink::mint();
     let usage_request = services::usage::RecordUsageServiceRequest {
         input_tokens,
-        inference_id: Some(minted_inference_id.unwrap_or_else(Uuid::new_v4)),
+        inference_id: Some(Uuid::new_v4()),
         stop_reason: Some(services::usage::StopReason::Completed),
         ..services::usage::RecordUsageServiceRequest::base(
             services::usage::BillingIdentity {
@@ -184,7 +190,7 @@ pub(super) async fn bill_auto_redact_classify(
     if let Err(e) = services::usage_sink::record(
         app_state.usage_service.as_ref(),
         usage_request,
-        minted_inference_id,
+        None,
         &model.model_name,
     )
     .await

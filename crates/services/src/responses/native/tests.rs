@@ -426,7 +426,7 @@ fn billing(usage: &Arc<ScriptedUsage>, inference_type: InferenceType) -> Billing
         usage_service: usage.clone(),
         attestation_service: Arc::new(crate::test_utils::MockAttestationService),
         inference_id: Uuid::new_v4(),
-        minted: None,
+        ticket: None,
         request_hash: "synthetic-request-hash".into(),
         organization_id: Uuid::new_v4(),
         workspace_id: Uuid::new_v4(),
@@ -1033,7 +1033,7 @@ async fn interrupted_stream_bills_observed_usage_against_its_reservation() {
             usage_service: usage.clone(),
             attestation_service: Arc::new(MockAttestationService),
             inference_id: Uuid::new_v4(),
-            minted: None,
+            ticket: None,
             request_hash: String::new(),
             organization_id: Uuid::new_v4(),
             workspace_id: Uuid::new_v4(),
@@ -1082,23 +1082,24 @@ async fn a_queue_sink_response_publishes_under_the_billing_id_it_returns() {
     let usage = ScriptedUsage::new(WriteOutcome::Succeed);
     let mut billing = billing(&usage, InferenceType::ChatCompletion);
     billing.budget_id = None;
-    billing.minted = Some(billing.inference_id);
+    let ticket = crate::usage_sink::test_support::test_ticket(&installed);
+    billing.organization_id = crate::usage_sink::test_support::ORG;
+    billing.inference_id = ticket.request_id();
+    billing.ticket = Some(ticket);
     let expected = billing.inference_id;
     let guard = ConcurrentRequestGuard::new(Arc::new(AtomicU32::new(1)));
     let response = account(json_upstream(completed_json()), false, billing, guard)
         .await
         .unwrap();
-    // The id the response exposes is the id of the one message published.
+    // The id the response exposes is the request id of the one record published.
     assert_eq!(response.inference_id, expected);
     assert!(usage.attempts().is_empty(), "exactly one writer");
-    let sent = installed.sink.sent();
+    let sent = installed
+        .sink
+        .sent_to(crate::usage_sink::Destination::Usage);
     assert_eq!(sent.len(), 1);
-    let cloud_platform_events::ParsedMessage::UsageV2(message) =
-        cloud_platform_events::parse_message(sent[0].as_bytes()).unwrap()
-    else {
-        panic!("version 2 message");
-    };
-    assert_eq!(message.usage.inference_id, expected.to_string());
+    let record = crate::usage_sink::test_support::usage_of(&sent[0]);
+    assert_eq!(record.payload.request_id.0, expected);
 }
 
 #[tokio::test]
@@ -1111,7 +1112,14 @@ async fn a_queue_sink_response_fails_when_the_publish_is_exhausted() {
     let usage = ScriptedUsage::new(WriteOutcome::Succeed);
     let mut billing = billing(&usage, InferenceType::ChatCompletion);
     billing.budget_id = None;
-    billing.minted = Some(billing.inference_id);
+    installed
+        .sink
+        .spill_down
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let ticket = crate::usage_sink::test_support::test_ticket(&installed);
+    billing.organization_id = crate::usage_sink::test_support::ORG;
+    billing.inference_id = ticket.request_id();
+    billing.ticket = Some(ticket);
     let guard = ConcurrentRequestGuard::new(Arc::new(AtomicU32::new(1)));
     let result = account(json_upstream(completed_json()), false, billing, guard).await;
     assert!(result.is_err(), "no response body without a recorded usage");

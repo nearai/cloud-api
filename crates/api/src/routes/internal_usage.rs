@@ -318,27 +318,29 @@ pub async fn record_usage_internal(
         app_state.config.internal_usage_max_discount,
     )?;
 
-    // With a usage queue installed the report is validated and priced as before but
-    // published instead of stored, and the answer carries the same fields. No hold
-    // exists to settle, so an `admission_id` is ignored.
-    let published = services::usage_sink::reports_are_published();
-    let service = if published {
-        &app_state.internal_usage_pricing
-    } else {
-        &app_state.usage_service
-    };
-    let entry = service
+    // With a usage destination installed this process writes no usage rows, and a version 3
+    // record needs a price cloud-api no longer has for a report that was not admitted (and a
+    // `dp` and tier only an admission gives). The report is refused as the contract refuses
+    // it when the endpoint is not configured; nothing is recorded or published.
+    if services::usage_sink::installed().is_some() {
+        services::usage_sink::count_unpublished("internal_report_unsupported");
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            ResponseJson(ErrorResponse::new(
+                "Internal endpoint is not configured on this deployment".to_string(),
+                "endpoint_disabled".to_string(),
+            )),
+        ));
+    }
+    let entry = app_state
+        .usage_service
         .record_usage_from_api(
             organization_id,
             workspace_id,
             api_key_id,
             request.usage,
             discount,
-            if published {
-                None
-            } else {
-                request.admission_id
-            },
+            request.admission_id,
         )
         .await
         .map_err(|e| match &e {
@@ -369,26 +371,6 @@ pub async fn record_usage_internal(
                 )
             }
         })?;
-
-    if published {
-        services::usage_sink::publish_report(&body)
-            .await
-            .map_err(|_| {
-                tracing::error!(
-                    %organization_id,
-                    %workspace_id,
-                    %api_key_id,
-                    "Failed to publish internal usage"
-                );
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    ResponseJson(ErrorResponse::new(
-                        "Failed to record usage".to_string(),
-                        "internal_server_error".to_string(),
-                    )),
-                )
-            })?;
-    }
 
     Ok(ResponseJson(build_record_usage_response(entry)))
 }

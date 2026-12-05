@@ -83,8 +83,6 @@ pub struct DomainServices {
     pub inference_provider_pool: Arc<services::inference_provider_pool::InferenceProviderPool>,
     pub attestation_service: Arc<services::attestation::AttestationService>,
     pub usage_service: Arc<dyn services::usage::UsageServiceTrait + Send + Sync>,
-    /// Validates and prices a usage report that is published instead of stored.
-    pub internal_usage_pricing: Arc<dyn services::usage::UsageServiceTrait + Send + Sync>,
     pub metrics_service: Arc<dyn services::metrics::MetricsServiceTrait>,
     pub admin_settings_service: Arc<services::admin_settings::AdminSettingsService>,
     /// The runtime configuration served by cloud-platform: the process is not ready
@@ -130,19 +128,24 @@ pub async fn init_database(db_config: &config::DatabaseConfig) -> Arc<Database> 
 }
 
 /// Initialize domain services
-/// Connects the usage queue from the environment and installs it as the process's usage
-/// destination. The server refuses to start when the queue settings are missing or invalid.
-/// The errors name settings, never values.
-pub fn install_usage_queue(
+/// Connects the usage topics and the spill queue from the environment and installs them as
+/// the process's usage destination. The server refuses to start when the settings are missing
+/// or invalid. The errors name settings, never values.
+pub fn install_usage_events(
     metrics: Arc<dyn services::metrics::MetricsServiceTrait>,
 ) -> Result<(), String> {
     let config = services::usage_sink::UsageSinkConfig::from_env()?;
-    let sink = services::usage_sink::SqsSink::connect(
-        &config.queue_url,
+    let sink = services::usage_sink::SnsSink::connect(
+        config.topics.clone(),
         &config.credentials_url,
         &config.region,
     )?;
-    services::usage_sink::install_from_config(config, Arc::new(sink), metrics);
+    let spill = services::usage_sink::SqsSpill::connect(
+        &config.spill_queue_url,
+        &config.credentials_url,
+        &config.region,
+    )?;
+    services::usage_sink::install_from_config(config, Arc::new(sink), Arc::new(spill), metrics);
     Ok(())
 }
 
@@ -338,12 +341,6 @@ pub async fn init_domain_services_with_cloud_platform(
             as Arc<dyn services::usage::OrganizationLimitsRepository>,
         metrics_service.clone(),
     )) as Arc<dyn services::usage::UsageServiceTrait + Send + Sync>;
-    // Reports from trusted infrastructure are priced like stored usage but published.
-    let internal_usage_pricing = services::usage_sink::report_pricing_service(
-        models_repo.clone() as Arc<dyn services::usage::ModelRepository>,
-        limits_repository_for_usage as Arc<dyn services::usage::OrganizationLimitsRepository>,
-        metrics_service.clone(),
-    );
 
     // Create completion service with usage tracking (needs usage_service). The platform's
     // answer carries the organization's concurrency limit: no database source.
@@ -374,7 +371,6 @@ pub async fn init_domain_services_with_cloud_platform(
         inference_provider_pool,
         attestation_service,
         usage_service,
-        internal_usage_pricing,
         metrics_service,
         admin_settings_service,
         runtime_config,
@@ -641,7 +637,6 @@ pub fn build_app_with_config(domain_services: DomainServices, config: Arc<ApiCon
         models_service: domain_services.models_service.clone(),
         attestation_service: domain_services.attestation_service.clone(),
         usage_service: domain_services.usage_service.clone(),
-        internal_usage_pricing: domain_services.internal_usage_pricing.clone(),
         inference_provider_pool: domain_services.inference_provider_pool.clone(),
         metrics_service: domain_services.metrics_service.clone(),
         config: config.clone(),

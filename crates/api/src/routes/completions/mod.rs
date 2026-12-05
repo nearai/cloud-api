@@ -21,7 +21,6 @@ use futures::stream::StreamExt;
 use services::auto_redact::{self, AutoRedactError, RedactionMap, StreamUnredact};
 use services::common::encryption_headers as service_encryption_headers;
 use services::completions::{
-    hash_inference_id_to_uuid,
     ports::{CompletionMessage, CompletionRequest as ServiceCompletionRequest},
     MAX_PROVIDER_DONE_EVENT_BYTES,
 };
@@ -63,22 +62,6 @@ pub use score::*;
 
 // Timeout for synchronous usage recording before response is returned
 const USAGE_RECORDING_TIMEOUT_SECS: u64 = 5;
-
-/// Expose the exact identifier recorded with this completed inference so
-/// callers can retrieve its cost without changing the provider's body.
-fn with_billing_inference_id(mut response: Response, inference_id: Uuid) -> Response {
-    if response.status() != StatusCode::OK {
-        return response;
-    }
-    if let Ok(value) = axum::http::HeaderValue::from_str(&inference_id.to_string()) {
-        response.headers_mut().insert(HEADER_INFERENCE_ID, value);
-        response.headers_mut().insert(
-            header::ACCESS_CONTROL_EXPOSE_HEADERS,
-            axum::http::HeaderValue::from_static(HEADER_INFERENCE_ID),
-        );
-    }
-    response
-}
 
 // Upper bound on leading SSE control events (keepalive comments, blank
 // lines) consumed while peeking for the first parsed chunk. Real upstreams
@@ -254,7 +237,7 @@ fn build_image_usage_request(
     record: ImageUsageRecord<'_>,
 ) -> services::usage::RecordUsageServiceRequest {
     services::usage::RecordUsageServiceRequest {
-        inference_id: Some(hash_inference_id_to_uuid(record.provider_request_id)),
+        inference_id: Some(services::usage::database_row_id(record.provider_request_id)),
         provider_request_id: Some(record.provider_request_id.to_string()),
         stop_reason: Some(services::usage::StopReason::Completed),
         image_count: Some(record.image_count),
@@ -282,7 +265,7 @@ pub(super) async fn record_usage_before_response(
     usage_service: Arc<dyn services::usage::UsageServiceTrait + Send + Sync>,
     request: services::usage::RecordUsageServiceRequest,
     operation_label: &str,
-    minted_inference_id: Option<Uuid>,
+    usage_ticket: Option<services::usage_sink::UsageTicket>,
     model_name: &str,
 ) -> Result<(), Response> {
     let organization_id = request.organization_id;
@@ -303,7 +286,7 @@ pub(super) async fn record_usage_before_response(
     // Decided and built once: both attempts send the same bytes.
     let planned = tokio::time::timeout(
         Duration::from_secs(USAGE_RECORDING_TIMEOUT_SECS),
-        services::usage_sink::plan(request.clone(), minted_inference_id, model_name),
+        services::usage_sink::plan(request.clone(), usage_ticket, model_name),
     )
     .await;
     let plan = match planned {

@@ -20,6 +20,7 @@ mod completions;
 mod cp;
 mod internal_usage;
 mod privacy_settlement;
+mod records;
 mod removed_routes;
 mod request_id;
 mod request_priority;

@@ -50,6 +50,8 @@ regex = "1.12"
 aws-config = { version = "1.8", features = ["behavior-version-latest"] }
 # Usage messages published to a queue instead of written to the database.
 aws-sdk-sqs = { version = "=1.97.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
+# Usage and telemetry records published to SNS topics (the spill queue stays on SQS).
+aws-sdk-sns = { version = "=1.100.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
 cloud-platform-events = { git = "https://github.com/nearai/cloud-platform-events", rev = "d29ba38" }
 # HMAC for session token signing and affinity keys
 hmac = "0.13"
@@ -82,6 +84,8 @@ test-mocks = ["mockall"]
 tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt"] }
 tokio-test = "0.4"
 async-trait = "0.1"
+# Validates published v3 records against the JSON Schema the events crate generates.
+jsonschema = { version = "0.46", default-features = false }
 futures = "0.3"
 mockall = "0.15"
 wiremock = "0.6"

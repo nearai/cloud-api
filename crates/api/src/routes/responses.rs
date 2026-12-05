@@ -1987,7 +1987,7 @@ mod tests {
     }
 
     fn inference_id(provider_id: &str) -> Uuid {
-        services::completions::hash_inference_id_to_uuid(provider_id)
+        services::usage::database_row_id(provider_id)
     }
 
     /// Billing for a response served by two inference rounds.

@@ -1,55 +1,95 @@
-//! Where usage goes: every usage record is published to a queue as a version 2 message.
+//! Where usage goes: every admitted request's usage is published as version 3 records (the
+//! events crate's `UsageRecord` and `TelemetryRecord`) to SNS topics.
 //!
-//! Each record gets an inference id when its work starts ([`mint`]), and the id is carried
-//! with the record to [`record`]; the Responses `inference_ids` return that id. The
-//! `Inference-Id` header is the request id, not this id. Publishing is inline and retried by count
-//! (`USAGE_SQS_MAX_ATTEMPTS`) with the same message every time; each attempt joins a batch
-//! of waiting messages that leaves in one queue call (see `batch`). A record is published
-//! exactly where a row would be written, so each route fails or carries on after an
-//! exhausted publish just as it does after a failed database write.
+//! The record identity is `(org_id, request_id, attempt)`: `request_id` is the id minted at
+//! ingress (the `Inference-Id` the response carries), and `attempt` the admitted attempt plus
+//! the route candidate's index. [`request::RequestUsage`] keeps a request's attempts and
+//! builds its records; [`record`] builds each record from the admit answer and what the
+//! attempt measured.
+//!
+//! Publishing is inline for a route that records and waits, and retried by count
+//! (`USAGE_EVENTS_MAX_ATTEMPTS`) within [`PRODUCER_RETRY`] with the same bytes every time; each
+//! attempt joins a batch of waiting records for the same topic that leaves in one
+//! `PublishBatch` call (see `batch`). A usage record whose topic keeps failing goes to the
+//! spill queue unchanged, which the platform drains to its topic; only when that fails too is
+//! the publish exhausted, and each route fails or carries on as it did after a failed write.
+//! The platform dedupes copies on `(org_id, request_id, attempt)`, so a resend is safe.
 //!
 //! A process with no sink installed (unit and integration tests) writes through the usage
 //! service instead; the server binary refuses to start without one.
 
 mod batch;
-mod envelope;
-mod internal_report;
-mod outcomes;
+pub mod record;
 mod recorder;
+pub mod request;
 mod signatures;
 mod sink;
 
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use uuid::Uuid;
 
 use crate::metrics::consts::{get_environment, TAG_ENVIRONMENT};
 use crate::metrics::MetricsServiceTrait;
 
-pub use envelope::{build_envelope, BuildError};
-pub use internal_report::{publish_report, report_pricing_service, reports_are_published};
-pub use outcomes::{PublishWatch, WatchError};
+pub use record::{AdmissionFacts, AttemptUsage, BuildError, Built, Producer};
 pub use recorder::{defer_usage, execute, plan, record, record_with_attempts, Plan, UsageDeferral};
-use signatures::wire_signatures;
+pub use request::{
+    current_request_usage, ticket, with_request_usage, AttemptOutcome, AttemptSink, NoAttemptSink,
+    RecordError, RequestUsage, UsageTicket,
+};
 pub use signatures::{
     expect_signature, settle_signature, store_signatures_directly, SignatureQueueRepository,
-    SignatureTicket, METRIC_SIGNATURE_MISSING,
+    SignatureTicket,
 };
-pub use sink::{MemorySink, SinkError, SqsSink, UsageSink};
+pub use sink::{
+    Destination, MemorySink, SinkError, SnsSink, SpillSink, SqsSpill, TopicArns, UsageSink,
+};
 
 pub const METRIC_PUBLISHED: &str = "cloud_api.usage_sink.published";
 /// Attempts sent directly because the batch queue had no collectors.
 const METRIC_DIRECT_FALLBACK: &str = "cloud_api_usage_sqs_direct_fallback";
 pub const METRIC_PUBLISH_EXHAUSTED: &str = "cloud_api.usage_sink.publish_exhausted";
+/// A record that could not be built and was not sent, by `kind` (a [`BuildError`] kind) and
+/// `record` (`usage_final`, `usage`, `telemetry`). Alert on any count.
+pub const METRIC_RECORD_INVALID: &str = "cloud_api.usage_sink.record_invalid";
+/// A meter with a quantity that the attempt's admitted price list does not price, by
+/// `meter`. The record is sent; its producer gross leaves the line out.
+pub const METRIC_UNPRICED_METER: &str = "cloud_api.usage_sink.unpriced_meter";
+/// A usage the request could not take, by `kind` ([`RecordError`] kinds).
+pub const METRIC_RECORD_REFUSED: &str = "cloud_api.usage_sink.record_refused";
+/// An attempt the dispatch loop reported billed with no usage recorded, or the reverse, by
+/// `reported` (`billed`, `unbilled`).
+pub const METRIC_ATTEMPT_MISMATCH: &str = "cloud_api.usage_sink.attempt_mismatch";
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// How long a record is retried on its topic before it goes to the spill queue: the spec's
+/// `producer_retry` (T1: `H >= producer_retry + spill_retention + dlq_redrive_window`).
+pub const PRODUCER_RETRY: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Clone)]
 pub struct UsageSinkConfig {
     pub max_attempts: u32,
-    pub queue_url: String,
-    /// Base URL of the IMDS-compatible endpoint the queue client takes its credentials from.
+    pub topics: TopicArns,
+    pub spill_queue_url: String,
+    /// Base URL of the IMDS-compatible endpoint the AWS clients take their credentials from.
     pub credentials_url: String,
     pub region: String,
+    pub producer: Producer,
 }
+
+const REQUIRED: [&str; 10] = [
+    "USAGE_EVENTS_USAGE_TOPIC_ARN",
+    "USAGE_EVENTS_USAGE_PRIORITY_TOPIC_ARN",
+    "USAGE_EVENTS_TELEMETRY_TOPIC_ARN",
+    "USAGE_EVENTS_SPILL_QUEUE_URL",
+    "USAGE_EVENTS_CREDENTIALS_URL",
+    "USAGE_EVENTS_REGION",
+    "USAGE_EVENTS_ENV",
+    "USAGE_EVENTS_HOST_ID",
+    "USAGE_EVENTS_INSTANCE_ID",
+    "USAGE_EVENTS_BUILD",
+];
 
 impl UsageSinkConfig {
     pub fn from_env() -> Result<Self, String> {
@@ -58,42 +98,47 @@ impl UsageSinkConfig {
 
     /// Errors name the setting, never its value.
     pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
-        let get = |name: &str| get(name).filter(|value| !value.trim().is_empty());
-        let max_attempts = match get("USAGE_SQS_MAX_ATTEMPTS") {
+        let get = |name: &str| {
+            get(name)
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+        };
+        let max_attempts = match get("USAGE_EVENTS_MAX_ATTEMPTS") {
             Some(value) => value
-                .trim()
                 .parse::<u32>()
                 .ok()
                 .filter(|n| (1..=20).contains(n))
-                .ok_or("USAGE_SQS_MAX_ATTEMPTS must be a whole number from 1 to 20")?,
+                .ok_or("USAGE_EVENTS_MAX_ATTEMPTS must be a whole number from 1 to 20")?,
             None => 5,
         };
-        let queue_url = get("USAGE_SQS_QUEUE_URL").map(|v| v.trim().to_string());
-        let credentials_url = get("USAGE_SQS_CREDENTIALS_URL").map(|v| v.trim().to_string());
-        let region = get("USAGE_SQS_REGION").map(|v| v.trim().to_string());
-        if let Some(url) = &credentials_url {
-            check_credentials_url(url)?;
-        }
-        let missing: Vec<&str> = [
-            ("USAGE_SQS_QUEUE_URL", queue_url.is_none()),
-            ("USAGE_SQS_CREDENTIALS_URL", credentials_url.is_none()),
-            ("USAGE_SQS_REGION", region.is_none()),
-        ]
-        .into_iter()
-        .filter_map(|(name, missing)| missing.then_some(name))
-        .collect();
+        let missing: Vec<&str> = REQUIRED
+            .into_iter()
+            .filter(|name| get(name).is_none())
+            .collect();
         if !missing.is_empty() {
-            return Err(format!("usage queue needs {}", missing.join(", ")));
+            return Err(format!("usage events need {}", missing.join(", ")));
         }
-        match (queue_url, credentials_url, region) {
-            (Some(queue_url), Some(credentials_url), Some(region)) => Ok(Self {
-                max_attempts,
-                queue_url,
-                credentials_url,
-                region,
-            }),
-            _ => Err("usage queue settings are missing".to_string()),
-        }
+        let value = |name: &str| get(name).unwrap_or_default();
+        let credentials_url = value("USAGE_EVENTS_CREDENTIALS_URL");
+        check_credentials_url(&credentials_url)?;
+        let producer = Producer::new(
+            &value("USAGE_EVENTS_ENV"),
+            &value("USAGE_EVENTS_HOST_ID"),
+            &value("USAGE_EVENTS_INSTANCE_ID"),
+            &value("USAGE_EVENTS_BUILD"),
+        )?;
+        Ok(Self {
+            max_attempts,
+            topics: TopicArns {
+                usage: value("USAGE_EVENTS_USAGE_TOPIC_ARN"),
+                usage_priority: value("USAGE_EVENTS_USAGE_PRIORITY_TOPIC_ARN"),
+                telemetry: value("USAGE_EVENTS_TELEMETRY_TOPIC_ARN"),
+            },
+            spill_queue_url: value("USAGE_EVENTS_SPILL_QUEUE_URL"),
+            credentials_url,
+            region: value("USAGE_EVENTS_REGION"),
+            producer,
+        })
     }
 }
 
@@ -101,7 +146,7 @@ impl UsageSinkConfig {
 /// loopback address.
 fn check_credentials_url(value: &str) -> Result<(), String> {
     const MESSAGE: &str =
-        "USAGE_SQS_CREDENTIALS_URL must be an https URL or an http URL to a loopback address";
+        "USAGE_EVENTS_CREDENTIALS_URL must be an https URL or an http URL to a loopback address";
     let url = url::Url::parse(value).map_err(|_| MESSAGE.to_string())?;
     if !url.username().is_empty() || url.password().is_some() {
         return Err(MESSAGE.to_string());
@@ -119,54 +164,114 @@ fn check_credentials_url(value: &str) -> Result<(), String> {
     }
 }
 
-/// The queue publisher, shared by every writer of usage.
+/// The publisher, shared by every writer of usage.
 pub struct UsageSinkRouter {
-    config: UsageSinkConfig,
+    max_attempts: u32,
+    producer: Producer,
     sink: Arc<dyn UsageSink>,
+    spill: Arc<dyn SpillSink>,
     batcher: batch::Batcher,
     metrics: Arc<dyn MetricsServiceTrait>,
     outcomes: outcomes::PublishOutcomes,
     signatures: signatures::SignatureOutbox,
 }
 
+mod outcomes;
+pub use outcomes::{PublishWatch, WatchError};
+
 impl UsageSinkRouter {
     pub fn new(
         config: UsageSinkConfig,
         sink: Arc<dyn UsageSink>,
+        spill: Arc<dyn SpillSink>,
         metrics: Arc<dyn MetricsServiceTrait>,
     ) -> Self {
         Self {
-            config,
+            max_attempts: config.max_attempts,
+            producer: config.producer,
             batcher: batch::Batcher::start(sink.clone(), metrics.clone()),
             sink,
+            spill,
             metrics,
             outcomes: outcomes::PublishOutcomes::default(),
             signatures: signatures::SignatureOutbox::default(),
         }
     }
 
-    /// Starts watching the publish result of `inference_id`.
-    pub fn watch(&self, inference_id: Uuid) -> PublishWatch {
-        self.outcomes.watch(inference_id)
+    /// The incarnation every record of this process carries.
+    pub fn incarnation(&self) -> &str {
+        self.producer.incarnation()
     }
 
-    /// Sends `body`, retrying by count with the same message. `Err` once every attempt
-    /// failed.
-    async fn publish(&self, body: &str, attempts: u32) -> Result<(), SinkError> {
-        let body: Arc<str> = Arc::from(body);
-        for _ in 0..attempts.min(self.config.max_attempts).max(1) {
-            if self.attempt(&body).await {
-                return Ok(());
+    /// Starts watching the publish result of the final usage record of `request_id`.
+    pub fn watch(&self, request_id: Uuid) -> PublishWatch {
+        self.outcomes.watch(request_id)
+    }
+
+    /// Sends `built` to its topic, retrying by count with the same bytes within
+    /// [`PRODUCER_RETRY`]; a usage record that is still not published goes to the spill
+    /// queue. `Ok` once the topic or the spill queue accepted it.
+    async fn publish(&self, built: &Built, attempts_cap: Option<u32>) -> Result<(), SinkError> {
+        let attempts = attempts_cap
+            .map_or(self.max_attempts, |cap| cap.min(self.max_attempts))
+            .max(1);
+        let on_topic = async {
+            for _ in 0..attempts {
+                if self.attempt(built.destination, &built.body).await {
+                    return true;
+                }
+            }
+            false
+        };
+        let published = tokio::time::timeout(PRODUCER_RETRY, on_topic)
+            .await
+            .unwrap_or(false);
+        let destination = format!("destination:{}", built.destination.label());
+        if published {
+            self.metrics.record_count(
+                METRIC_PUBLISHED,
+                1,
+                &["result:published", destination.as_str()],
+            );
+            return Ok(());
+        }
+        if built.usage {
+            for _ in 0..attempts {
+                let spilled =
+                    tokio::time::timeout(sink::SEND_TIMEOUT, self.spill.spill(&built.body))
+                        .await
+                        .is_ok_and(|result| result.is_ok());
+                if spilled {
+                    self.metrics.record_count(
+                        METRIC_PUBLISHED,
+                        1,
+                        &["result:spilled", destination.as_str()],
+                    );
+                    return Ok(());
+                }
             }
         }
+        self.metrics.record_count(
+            METRIC_PUBLISH_EXHAUSTED,
+            1,
+            &["result:exhausted", destination.as_str()],
+        );
+        tracing::error!(
+            request_id = %built.request_id,
+            organization_id = %built.org_id,
+            attempt = built.attempt,
+            destination = built.destination.label(),
+            error_kind = "usage_publish_exhausted",
+            "Record was not published"
+        );
         Err(SinkError)
     }
 
-    /// One attempt: the message waits for a batch and its own result, within the time of
-    /// one wait in line plus one queue call. With no dispatcher running it is sent alone.
-    async fn attempt(&self, body: &Arc<str>) -> bool {
+    /// One attempt: the record waits for a batch and its own result, within the time of
+    /// one wait in line plus one topic call. With no dispatcher running it is sent alone.
+    async fn attempt(&self, destination: Destination, body: &Arc<str>) -> bool {
         let sent = async {
-            match self.batcher.submit(body.clone()).await {
+            match self.batcher.submit(destination, body.clone()).await {
                 Ok(sent) => sent,
                 Err(batch::Closed) => {
                     self.metrics.record_count(
@@ -174,7 +279,11 @@ impl UsageSinkRouter {
                         1,
                         &[format!("{}:{}", TAG_ENVIRONMENT, get_environment()).as_str()],
                     );
-                    self.sink.send(body).await.is_ok()
+                    self.sink
+                        .send_batch(destination, std::slice::from_ref(body))
+                        .await
+                        .pop()
+                        .is_some_and(|result| result.is_ok())
                 }
             }
         };
@@ -182,11 +291,110 @@ impl UsageSinkRouter {
             .await
             .unwrap_or(false)
     }
+
+    /// Publishes `records` together, each with at most `attempts_cap` topic sends when set.
+    /// `Err` when a usage record was neither published nor spilled; a telemetry record never
+    /// fails the caller.
+    async fn publish_capped(
+        &self,
+        records: &[Built],
+        attempts_cap: Option<u32>,
+    ) -> Result<(), SinkError> {
+        let results = futures::future::join_all(records.iter().map(|built| async move {
+            let result = self.publish(built, attempts_cap).await;
+            if built.is_final {
+                self.outcomes.report(built.request_id, result.is_ok());
+            }
+            (built.usage, result)
+        }))
+        .await;
+        if results
+            .iter()
+            .any(|(usage, result)| *usage && result.is_err())
+        {
+            return Err(SinkError);
+        }
+        Ok(())
+    }
+
+    /// Publishes `records` in the background, tracked by the shutdown drain.
+    fn spawn_publish(self: &Arc<Self>, records: Vec<Built>) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            self.metrics.record_count(
+                METRIC_PUBLISH_EXHAUSTED,
+                records.len() as i64,
+                &["result:no_runtime"],
+            );
+            tracing::error!(
+                error_kind = "usage_publish_no_runtime",
+                "Records could not be published"
+            );
+            return;
+        };
+        let router = self.clone();
+        handle.spawn(crate::detached::track(async move {
+            let _ = router.publish_capped(&records, None).await;
+        }));
+    }
+
+    fn count_unpriced(&self, meters: &[cloud_platform_events::registry::Meter]) {
+        for meter in meters {
+            self.metrics.record_count(
+                METRIC_UNPRICED_METER,
+                1,
+                &[&format!("meter:{}", meter.as_str())],
+            );
+        }
+    }
+
+    fn count_build_failure(&self, facts: &AdmissionFacts, attempt: u16, error: &BuildError) {
+        self.metrics.record_count(
+            METRIC_RECORD_INVALID,
+            1,
+            &[&format!("kind:{}", error.kind())],
+        );
+        // The manifest path is a field name, never a value.
+        let path = match error {
+            BuildError::Manifest(path) => path.as_str(),
+            _ => "",
+        };
+        tracing::error!(
+            request_id = %facts.request_id,
+            organization_id = %facts.allowed.org_id.0,
+            attempt,
+            error_kind = error.kind(),
+            path,
+            "A record could not be built and was not sent"
+        );
+    }
+
+    fn count_attempt_mismatch(&self, reported_billed: bool) {
+        let reported = if reported_billed {
+            "reported:billed"
+        } else {
+            "reported:unbilled"
+        };
+        self.metrics
+            .record_count(METRIC_ATTEMPT_MISMATCH, 1, &[reported]);
+    }
+
+    fn count_refused(&self, error: &RecordError) {
+        self.metrics.record_count(
+            METRIC_RECORD_REFUSED,
+            1,
+            &[&format!("kind:{}", error.kind())],
+        );
+    }
+}
+
+/// The usage of a request the platform admitted, when a usage destination is installed.
+pub fn request_usage(facts: AdmissionFacts) -> Option<Arc<RequestUsage>> {
+    installed().map(|router| RequestUsage::new(router, facts))
 }
 
 /// Counts a usage record that was not published because a route's own cap ended it first
 /// (`plan_failed`, `write_timeout`), under the exhausted-publish metric. Nothing is
-/// counted in a process with no usage queue.
+/// counted in a process with no usage destination.
 pub fn count_unpublished(reason: &str) {
     if let Some(router) = installed() {
         router
@@ -195,20 +403,21 @@ pub fn count_unpublished(reason: &str) {
     }
 }
 
-/// Installs `sink` as the process's usage destination.
+/// Installs `sink` and `spill` as the process's usage destination.
 pub fn install_from_config(
     config: UsageSinkConfig,
     sink: Arc<dyn UsageSink>,
+    spill: Arc<dyn SpillSink>,
     metrics: Arc<dyn MetricsServiceTrait>,
 ) -> Arc<UsageSinkRouter> {
-    let router = Arc::new(UsageSinkRouter::new(config, sink, metrics));
+    let router = Arc::new(UsageSinkRouter::new(config, sink, spill, metrics));
     install(router.clone());
     router
 }
 
 static INSTALLED: RwLock<Option<Arc<UsageSinkRouter>>> = RwLock::new(None);
 
-/// Makes `router` the process's usage sink. Called once at startup.
+/// Makes `router` the process's usage destination. Called once at startup.
 pub fn install(router: Arc<UsageSinkRouter>) {
     *INSTALLED.write().unwrap_or_else(|p| p.into_inner()) = Some(router);
 }
@@ -220,25 +429,6 @@ pub fn uninstall() {
 
 pub fn installed() -> Option<Arc<UsageSinkRouter>> {
     INSTALLED.read().unwrap_or_else(|p| p.into_inner()).clone()
-}
-
-/// Whether usage leaves as a queue message, which carries the signatures of its response:
-/// a route then stores them before it records. Without a queue (tests) the usage service
-/// writes the usage, and routes keep their earlier order.
-pub fn carries_signatures() -> bool {
-    installed().is_some()
-}
-
-/// A fresh inference id for a usage record, or `None` in a process with no sink installed
-/// (the record is then written through the usage service under an id derived as before).
-pub fn mint() -> Option<Uuid> {
-    installed().map(|_| Uuid::new_v4())
-}
-
-/// The id a response exposes for a usage record: the minted id when there is one,
-/// otherwise the id derived from the provider's.
-pub fn exposed_id(minted: Option<Uuid>, derived: Option<Uuid>) -> Option<Uuid> {
-    minted.or(derived)
 }
 
 /// Serializes tests that install the process-wide router.

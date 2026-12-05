@@ -14,7 +14,6 @@ use cp_client::CpClientConfig;
 use inference_providers::mock::MockProvider;
 use inference_providers::SystemOneResponseWithBytes;
 use serde_json::{json, Value};
-use services::usage_sink::METRIC_SIGNATURE_MISSING;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -270,7 +269,6 @@ async fn every_signed_route_has_its_signature_at_the_platform_when_the_response_
         messages.iter().all(|m| signature_rows(m).is_empty()),
         "a written signature does not ride the message"
     );
-    assert_eq!(count(&stack, METRIC_SIGNATURE_MISSING, &[]), 0);
     let outcomes = metric_tags(&stack, WRITE_OUTCOME);
     let writes: usize = routes.iter().map(|r| r.writes).sum();
     assert_eq!(outcomes.len(), writes);
@@ -344,7 +342,6 @@ async fn a_write_slower_than_its_deadline_rides_the_usage_message_and_the_reques
         ),
         1
     );
-    assert_eq!(count(&stack, METRIC_SIGNATURE_MISSING, &[]), 0);
 
     // The write that landed late and the copy in the message are the same rows: the platform
     // keeps one per chat id and algorithm and the consumer's store of the message is a repeat.
@@ -417,7 +414,6 @@ async fn with_the_platform_down_the_breaker_opens_and_later_requests_add_no_writ
         ),
         2
     );
-    assert_eq!(count(&stack, METRIC_SIGNATURE_MISSING, &[]), 0);
 }
 
 #[tokio::test]

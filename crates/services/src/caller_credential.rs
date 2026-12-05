@@ -59,12 +59,12 @@ where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
-    // The request id and the platform decision of the request travel with the key.
-    // Boxed at once: the wrappers below would otherwise each hold a copy of a large future
-    // on the caller's stack.
+    // The request id, the request's usage and the platform decision of the request travel
+    // with the key. Boxed at once: the wrappers below would otherwise each hold a copy of a
+    // large future on the caller's stack.
     let fut = Box::pin(crate::request_id::with_optional_request_id(
         crate::request_id::current_request_id(),
-        fut,
+        crate::usage_sink::with_request_usage(crate::usage_sink::current_request_usage(), fut),
     ));
     match (
         current_caller_credential(),

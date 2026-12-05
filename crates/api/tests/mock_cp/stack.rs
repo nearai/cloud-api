@@ -12,7 +12,7 @@ use api::middleware::authorize::AuthorizeConfig;
 use cp_client::{CpClient, CpClientConfig};
 use database::{Database, DbPool};
 use services::metrics::capturing::CapturingMetricsService;
-use services::usage_sink::{install_from_config, MemorySink, UsageSinkConfig};
+use services::usage_sink::{install_from_config, Destination, MemorySink, UsageSinkConfig};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -115,15 +115,29 @@ impl Stack {
         }
         let metrics = Arc::new(CapturingMetricsService::new());
 
-        // The usage queue is process-wide: the tier runs under nextest, one test per process.
+        // The usage destination is process-wide: the tier runs under nextest, one test per
+        // process. One in-memory sink stands in for the topics and the spill queue.
         let usage = Arc::new(MemorySink::default());
         install_from_config(
             UsageSinkConfig {
                 max_attempts: 1,
-                queue_url: "queue-location".into(),
+                topics: services::usage_sink::TopicArns {
+                    usage: "usage-topic".into(),
+                    usage_priority: "usage-priority-topic".into(),
+                    telemetry: "telemetry-topic".into(),
+                },
+                spill_queue_url: "spill-location".into(),
                 credentials_url: "http://127.0.0.1:9".into(),
                 region: "us-east-1".into(),
+                producer: services::usage_sink::Producer::new(
+                    "dev",
+                    "api-mock-tier",
+                    "api-mock-tier",
+                    "0123456789abcdef0123456789abcdef01234567",
+                )
+                .expect("a valid producer"),
             },
+            usage.clone(),
             usage.clone(),
             metrics.clone(),
         );
@@ -228,56 +242,72 @@ impl Stack {
         self.admitted_once(self.post(api_key, path, body)).await
     }
 
-    /// The usage messages published so far, once at least `count` have arrived (a streamed
-    /// record is written after the response ends).
+    /// The usage records published so far (both usage topics), once at least `count` have
+    /// arrived (a streamed record is written after the response ends). Every record is checked
+    /// against the JSON Schema the events crate generates and decoded by its strict decoder.
     pub async fn published(&self, count: usize) -> Vec<serde_json::Value> {
         for _ in 0..200 {
-            let sent = self.usage.sent();
+            let sent = usage_records(&self.usage.sent.lock().unwrap());
             if sent.len() >= count {
-                return sent
-                    .iter()
-                    .map(|b| serde_json::from_str(b).unwrap())
-                    .collect();
+                return sent.iter().map(|b| crate::records::checked(b)).collect();
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         panic!(
-            "expected {count} usage messages, got {}",
-            self.usage.sent().len()
+            "expected {count} usage records, got {}",
+            usage_records(&self.usage.sent.lock().unwrap()).len()
         );
     }
 
-    /// Waits until the usage sink has been offered at least `count` messages in all, refused
-    /// ones included, and returns every message offered.
+    /// Waits until the usage topics have been offered at least `count` records in all,
+    /// refused ones included, and returns every usage record offered.
     pub async fn offered(&self, count: usize) -> Vec<serde_json::Value> {
         for _ in 0..200 {
-            let offered = self.usage.offered.lock().unwrap().clone();
+            let offered = usage_records(&self.usage.offered.lock().unwrap());
             if offered.len() >= count {
-                return offered
-                    .iter()
-                    .map(|b| serde_json::from_str(b).unwrap())
-                    .collect();
+                return offered.iter().map(|b| crate::records::checked(b)).collect();
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         panic!(
-            "expected {count} usage messages offered, got {}",
-            self.usage.offered.lock().unwrap().len()
+            "expected {count} usage records offered, got {}",
+            usage_records(&self.usage.offered.lock().unwrap()).len()
         );
     }
 
-    /// The usage messages published, once exactly `count` have arrived and no more follow.
+    /// The usage records published, once exactly `count` have arrived and no more follow.
     /// A streamed record is written after the response ends, so this waits for it; unlike
-    /// [`Self::published`] it fails on a missing event and on an extra one.
+    /// [`Self::published`] it fails on a missing record and on an extra one.
     pub async fn published_exactly(&self, count: usize) -> Vec<serde_json::Value> {
         let events = self.published(count).await;
-        // A late extra event would be a record the test did not expect.
+        // A late extra record would be one the test did not expect.
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(
-            self.usage.sent().len(),
+            usage_records(&self.usage.sent.lock().unwrap()).len(),
             count,
-            "expected exactly {count} usage messages"
+            "expected exactly {count} usage records"
         );
         events
     }
+
+    /// The telemetry records published so far, once at least `count` have arrived (one per
+    /// admitted request, after its response), each checked like a usage record.
+    pub async fn telemetry(&self, count: usize) -> Vec<serde_json::Value> {
+        for _ in 0..200 {
+            let sent = self.usage.sent_to(Destination::Telemetry);
+            if sent.len() >= count {
+                return sent.iter().map(|b| crate::records::checked(b)).collect();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("expected {count} telemetry records");
+    }
+}
+
+/// The usage records among `sent`: those sent to either usage topic.
+fn usage_records(sent: &[(Destination, String)]) -> Vec<String> {
+    sent.iter()
+        .filter(|(to, _)| matches!(to, Destination::Usage | Destination::UsagePriority))
+        .map(|(_, body)| body.clone())
+        .collect()
 }

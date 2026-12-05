@@ -112,7 +112,7 @@ pub(super) fn completion_request(model: &str) -> ports::CompletionRequest {
         store: None,
         body_hash: "test-body-hash".to_string(),
         response_id: None,
-        inference_id: None,
+        usage: None,
         skip_provider_chat_signature: true,
         original_request: None,
         raw_body: None,

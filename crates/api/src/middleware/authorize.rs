@@ -189,7 +189,13 @@ impl Admission {
                 let authenticated = authenticated_from_admit(&allowed);
                 Ok((
                     authenticated,
-                    Arc::new(RequestAdmission::new(*allowed, 0, request_id)),
+                    Arc::new(RequestAdmission::new(
+                        *allowed,
+                        0,
+                        request_id,
+                        input.family.product(),
+                        &input.model,
+                    )),
                 ))
             }
             Ok(AdmitOutcome::Denied { denial, .. }) => {

@@ -55,12 +55,6 @@ fn is_sse_event_separator(event: &SSEEvent) -> bool {
             .all(|byte| matches!(*byte, b'\r' | b'\n'))
 }
 
-/// Hash inference ID to UUID deterministically using MD5 (v5)
-/// Takes the full ID including prefix (e.g., "chatcmpl-abc123") and returns a stable UUID
-pub fn hash_inference_id_to_uuid(full_id: &str) -> Uuid {
-    Uuid::new_v5(&Uuid::NAMESPACE_DNS, full_id.as_bytes())
-}
-
 /// Get input bucket tag based on token count for metrics breakdown
 /// Buckets: 0-1k, 1-4k, 4-16k, 16-32k, 32-64k, 64-128k, 128k+
 /// Per-request prefix-cache hit rate as a percentage (cache-read / prompt
@@ -176,9 +170,9 @@ where
     v4_saw_abort: bool,
     /// Response ID when called from Responses API (for usage tracking FK)
     response_id: Option<ResponseId>,
-    /// Id minted for this usage record when it goes to the queue sink; `None` keeps the
-    /// database write and its id.
-    minted_inference_id: Option<Uuid>,
+    /// The usage of the admitted request this stream bills; `None` keeps the database write
+    /// (a process with no usage destination).
+    usage_ticket: Option<crate::usage_sink::UsageTicket>,
     /// Canonical name of the model that served the request, for the usage message.
     model_name: String,
     /// Last finish_reason from provider (e.g., "stop", "length", "tool_calls")
@@ -422,14 +416,17 @@ where
             }
         };
 
-        let minted_inference_id = self.minted_inference_id;
+        let usage_ticket = self.usage_ticket.clone();
         let model_name = self.model_name.clone();
-        let inference_id = minted_inference_id.unwrap_or_else(|| {
-            chat_id
+        // The id the usage is recorded under: the request's; the database write of a process
+        // with no usage destination keys its row as before.
+        let inference_id = match &usage_ticket {
+            Some(ticket) => ticket.request_id(),
+            None => chat_id
                 .as_deref()
-                .map(hash_inference_id_to_uuid)
-                .unwrap_or_else(Uuid::new_v4)
-        });
+                .map(crate::usage::database_row_id)
+                .unwrap_or_else(Uuid::new_v4),
+        };
         let budget_id = self.budget_id;
 
         // Create span with full context for async task
@@ -577,7 +574,7 @@ where
                             crate::usage_sink::record(
                                 usage_service.as_ref(),
                                 usage_request,
-                                minted_inference_id,
+                                usage_ticket,
                                 &model_name,
                             )
                             .await?;
@@ -2127,7 +2124,7 @@ impl CompletionServiceImpl {
         estimated_input_tokens: Option<u32>,
         concurrent_counter: Option<Arc<AtomicU32>>,
         response_id: Option<ResponseId>,
-        minted_inference_id: Option<Uuid>,
+        usage_ticket: Option<crate::usage_sink::UsageTicket>,
         attestation_supported: bool,
         store_provider_chat_signature: bool,
         provider_attribution: crate::usage::ProviderAttribution,
@@ -2184,7 +2181,7 @@ impl CompletionServiceImpl {
             v4_saw_end: false,
             v4_saw_abort: false,
             response_id,
-            minted_inference_id,
+            usage_ticket,
             model_name,
             last_finish_reason: None,
             last_error: None,
@@ -2479,7 +2476,8 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
                 request.response_id.clone(),
                 // A stored response keeps the database write.
                 request
-                    .inference_id
+                    .usage
+                    .clone()
                     .filter(|_| request.response_id.is_none()),
                 model.attestation_supported,
                 !request.skip_provider_chat_signature,
@@ -2816,21 +2814,18 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
         let input_tokens = response_with_bytes.response.usage.prompt_tokens;
         let output_tokens = response_with_bytes.response.usage.completion_tokens;
         let cache_read_tokens = response_with_bytes.response.usage.cached_tokens();
-        // Hash the full chat ID to UUID for storage, falling back to a fresh
-        // UUID if a provider returned an empty ID so billing records cannot collide.
         let provider_request_id = response_with_bytes.response.id.clone();
-        // Minted at request start for the queue sink (never for a stored response); the
-        // database write keeps the id derived from the provider's.
-        let minted_inference_id = request
-            .inference_id
+        // Taken at request start (never for a stored response). The database write of a
+        // process with no usage destination keys its row as before.
+        let usage_ticket = request
+            .usage
+            .clone()
             .filter(|_| request.response_id.is_none());
-        let inference_id = minted_inference_id.unwrap_or_else(|| {
-            if provider_request_id.trim().is_empty() {
-                Uuid::new_v4()
-            } else {
-                hash_inference_id_to_uuid(&provider_request_id)
-            }
-        });
+        let inference_id = match &usage_ticket {
+            Some(ticket) => ticket.request_id(),
+            None if provider_request_id.trim().is_empty() => Uuid::new_v4(),
+            None => crate::usage::database_row_id(&provider_request_id),
+        };
         let budget_id = budget
             .id()
             .await
@@ -2894,7 +2889,7 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
                     crate::usage::ports::InferenceType::ChatCompletion,
                 )
             },
-            minted_inference_id,
+            usage_ticket,
             &model.model_name,
         )
         .await
@@ -3339,7 +3334,7 @@ mod tests {
             v4_saw_end: false,
             v4_saw_abort: false,
             response_id: None,
-            minted_inference_id: None,
+            usage_ticket: None,
             model_name: "test-model".to_string(),
             last_finish_reason: None,
             last_error: None,
@@ -3507,11 +3502,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_minted_stream_record_is_published_under_its_minted_id() {
+    async fn a_stream_record_is_published_as_its_requests_final() {
         use crate::test_utils::CapturingUsageService;
 
         let installed = crate::usage_sink::test_support::install_sink(3);
-        let minted = Uuid::new_v4();
+        let ticket = crate::usage_sink::test_support::test_ticket(&installed);
+        let request_id = ticket.request_id();
         let service = Arc::new(CapturingUsageService::new());
         let mut stream = terminal_test_stream(vec![Ok(usage_test_chunk(
             Some("hello"),
@@ -3521,12 +3517,15 @@ mod tests {
         ))]);
         stream.usage_service = service.clone();
         stream.budget_id = None;
-        stream.minted_inference_id = Some(minted);
+        stream.organization_id = crate::usage_sink::test_support::ORG;
+        stream.usage_ticket = Some(ticket);
         assert!(stream.next().await.unwrap().is_ok());
         drop(stream);
         let sent = tokio::time::timeout(Duration::from_secs(2), async {
             loop {
-                let sent = installed.sink.sent();
+                let sent = installed
+                    .sink
+                    .sent_to(crate::usage_sink::Destination::Usage);
                 if !sent.is_empty() {
                     return sent;
                 }
@@ -3536,22 +3535,18 @@ mod tests {
         .await
         .expect("the record is published");
         assert_eq!(sent.len(), 1);
-        let cloud_platform_events::ParsedMessage::UsageV2(message) =
-            cloud_platform_events::parse_message(sent[0].as_bytes()).unwrap()
-        else {
-            panic!("version 2 message");
-        };
-        // The id minted at request start, not the one derived from the provider's.
-        assert_eq!(message.usage.inference_id, minted.to_string());
-        assert_eq!(
-            message.usage.inference_type,
-            cloud_platform_events::InferenceType::ChatCompletionStream
-        );
+        let record = crate::usage_sink::test_support::usage_of(&sent[0]);
+        // Keyed by the request, not by the provider's id.
+        assert_eq!(record.payload.request_id.0, request_id);
+        assert!(record.payload.admission.is_final);
+        assert_eq!(record.payload.meters[0].qty, 42);
+        assert_eq!(record.payload.meters[1].qty, 11);
         assert!(service.get_requests().is_empty(), "exactly one writer");
     }
 
     #[tokio::test]
-    async fn a_stream_record_without_a_minted_id_keeps_the_derived_id_when_no_queue_is_installed() {
+    async fn a_stream_record_keys_its_database_row_by_the_provider_id_when_no_destination_is_installed(
+    ) {
         use crate::test_utils::CapturingUsageService;
 
         let service = Arc::new(CapturingUsageService::new());
@@ -3568,7 +3563,7 @@ mod tests {
         let requests = recorded_usage(&service).await;
         assert_eq!(
             requests[0].inference_id,
-            Some(hash_inference_id_to_uuid("chat-usage-test"))
+            Some(crate::usage::database_row_id("chat-usage-test"))
         );
     }
 
@@ -3663,7 +3658,7 @@ mod tests {
         );
         assert_eq!(
             requests[0].inference_id,
-            Some(hash_inference_id_to_uuid("chat-usage-test"))
+            Some(crate::usage::database_row_id("chat-usage-test"))
         );
         assert_eq!(
             requests[0].stop_reason,
@@ -4535,7 +4530,7 @@ mod tests {
             v4_saw_end: false,
             v4_saw_abort: false,
             response_id: None,
-            minted_inference_id: None,
+            usage_ticket: None,
             model_name: "test-model".to_string(),
             last_finish_reason: None,
             last_error: None,
@@ -4723,7 +4718,7 @@ mod tests {
             v4_saw_end: false,
             v4_saw_abort: false,
             response_id: None,
-            minted_inference_id: None,
+            usage_ticket: None,
             model_name: "test-model".to_string(),
             last_finish_reason: None,
             last_error: None,
@@ -4894,7 +4889,7 @@ mod tests {
             v4_saw_end: false,
             v4_saw_abort: false,
             response_id: None,
-            minted_inference_id: None,
+            usage_ticket: None,
             model_name: "test-model".to_string(),
             last_finish_reason: None,
             last_error: None,
@@ -5037,7 +5032,7 @@ mod tests {
             v4_saw_end: false,
             v4_saw_abort: false,
             response_id: None,
-            minted_inference_id: None,
+            usage_ticket: None,
             model_name: "test-model".to_string(),
             last_finish_reason: None,
             last_error: None,
@@ -5260,7 +5255,7 @@ mod tests {
                 v4_saw_end: false,
                 v4_saw_abort: false,
                 response_id: None,
-                minted_inference_id: None,
+                usage_ticket: None,
                 model_name: "test-model".to_string(),
                 last_finish_reason: None,
                 last_error: None,

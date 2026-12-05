@@ -261,14 +261,12 @@ pub async fn image_generations(
                 }
             };
 
-            let minted_inference_id = services::usage_sink::mint();
-            let inference_id = minted_inference_id.unwrap_or_else(|| {
-                if provider_request_id.trim().is_empty() {
-                    Uuid::new_v4()
-                } else {
-                    hash_inference_id_to_uuid(&provider_request_id)
-                }
-            });
+            let usage_ticket = services::usage_sink::ticket();
+            let inference_id = match &usage_ticket {
+                Some(ticket) => ticket.request_id(),
+                None if provider_request_id.trim().is_empty() => Uuid::new_v4(),
+                None => services::usage::database_row_id(&provider_request_id),
+            };
 
             let mut usage_request = build_image_usage_request(ImageUsageRecord {
                 organization_id,
@@ -286,7 +284,7 @@ pub async fn image_generations(
                 usage_service,
                 usage_request,
                 "Image generation",
-                minted_inference_id,
+                usage_ticket,
                 &model.model_name,
             )
             .await
@@ -296,14 +294,11 @@ pub async fn image_generations(
 
             // Return the exact bytes from the provider for hash verification
             // This ensures clients can hash the response and compare with attestation endpoints
-            with_billing_inference_id(
-                Response::builder()
-                    .status(StatusCode::OK)
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(response_with_bytes.raw_bytes))
-                    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
-                inference_id,
-            )
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(response_with_bytes.raw_bytes))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
         }
         Err(e) => {
             if let inference_providers::ImageGenerationError::E2eeReplay(msg) = &e {
@@ -780,14 +775,12 @@ pub async fn image_edits(
                 }
             };
 
-            let minted_inference_id = services::usage_sink::mint();
-            let inference_id = minted_inference_id.unwrap_or_else(|| {
-                if provider_request_id.trim().is_empty() {
-                    Uuid::new_v4()
-                } else {
-                    hash_inference_id_to_uuid(&provider_request_id)
-                }
-            });
+            let usage_ticket = services::usage_sink::ticket();
+            let inference_id = match &usage_ticket {
+                Some(ticket) => ticket.request_id(),
+                None if provider_request_id.trim().is_empty() => Uuid::new_v4(),
+                None => services::usage::database_row_id(&provider_request_id),
+            };
 
             let mut usage_request = build_image_usage_request(ImageUsageRecord {
                 organization_id,
@@ -805,7 +798,7 @@ pub async fn image_edits(
                 usage_service,
                 usage_request,
                 "Image edit",
-                minted_inference_id,
+                usage_ticket,
                 &model.model_name,
             )
             .await
@@ -815,14 +808,11 @@ pub async fn image_edits(
 
             // Return the exact bytes from the provider for hash verification
             // This ensures clients can hash the response and compare with attestation endpoints
-            with_billing_inference_id(
-                Response::builder()
-                    .status(StatusCode::OK)
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(response_with_bytes.raw_bytes))
-                    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
-                inference_id,
-            )
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(response_with_bytes.raw_bytes))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
         }
         Err(e) => {
             // Map error to appropriate status code and sanitized message

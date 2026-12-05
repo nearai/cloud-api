@@ -78,8 +78,8 @@ async fn main() {
     let metrics_service =
         Arc::new(OtlpMetricsService::new(&meter_provider)) as Arc<dyn MetricsServiceTrait>;
 
-    api::install_usage_queue(metrics_service.clone())
-        .unwrap_or_else(|error| panic!("usage queue configuration: {error}"));
+    api::install_usage_events(metrics_service.clone())
+        .unwrap_or_else(|error| panic!("usage events configuration: {error}"));
 
     let domain_services = init_domain_services(database.clone(), &config, metrics_service).await;
 

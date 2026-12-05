@@ -3,36 +3,17 @@
 //!
 //! The key middleware builds it from the one admit call it makes and puts it in the request's
 //! extensions. Everything the request does after that reads it from here: the identities, the
-//! dispatch fields, the estimate, prices, scopes and holder the usage events copy, the route
+//! dispatch fields, the estimate, prices, scopes and holder the usage records copy, the route
 //! and its catalog version, and the receipt. Nothing in it is request content, and its
 //! `Debug` output prints ids only.
 
 use std::fmt;
 use std::sync::Arc;
 
-use cp_client::admit::AdmitAllowed;
+use cp_client::admit::{AdmitAllowed, Product};
 use uuid::Uuid;
 
-/// What one dispatch attempt ended with, as the dispatch loop reports it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AttemptOutcome {
-    /// The attempt number: the admitted first attempt plus the route candidate's index.
-    pub attempt: u16,
-    /// Whether the upstream billed the attempt.
-    pub billed: bool,
-}
-
-/// Receives each finished dispatch attempt of a request. The dispatch loop calls it once per
-/// attempt that reached an upstream; the usage producer implements it. The default does
-/// nothing.
-pub trait AttemptSink: Send + Sync {
-    fn attempt_finished(&self, _outcome: AttemptOutcome) {}
-}
-
-/// The sink of a request that records nothing.
-pub struct NoAttemptSink;
-
-impl AttemptSink for NoAttemptSink {}
+pub use services::usage_sink::{AttemptOutcome, AttemptSink, NoAttemptSink};
 
 /// The admission of the current request.
 pub struct RequestAdmission {
@@ -43,18 +24,41 @@ pub struct RequestAdmission {
     pub first_attempt: u16,
     /// The server-minted id of the request.
     pub request_id: Uuid,
-    /// Where finished attempts are reported.
+    /// Where finished attempts are reported: the request's usage, when a usage destination
+    /// is installed.
     pub sink: Arc<dyn AttemptSink>,
+    /// The request's usage, which builds and publishes its records; `None` in a process with
+    /// no usage destination.
+    pub usage: Option<Arc<services::usage_sink::RequestUsage>>,
 }
 
 impl RequestAdmission {
-    /// The admission of a request admitted at attempt `first_attempt`, reporting to no sink.
-    pub fn new(allowed: AdmitAllowed, first_attempt: u16, request_id: Uuid) -> Self {
+    /// The admission of a request admitted at attempt `first_attempt` as `product` for
+    /// `model` (the name the request gave). Its attempts report to the request's usage.
+    pub fn new(
+        allowed: AdmitAllowed,
+        first_attempt: u16,
+        request_id: Uuid,
+        product: Product,
+        model: &str,
+    ) -> Self {
+        let usage = services::usage_sink::request_usage(services::usage_sink::AdmissionFacts {
+            request_id,
+            first_attempt,
+            product,
+            model: model.to_string(),
+            allowed: allowed.clone(),
+        });
+        let sink: Arc<dyn AttemptSink> = match &usage {
+            Some(usage) => usage.clone(),
+            None => Arc::new(NoAttemptSink),
+        };
         Self {
             allowed,
             first_attempt,
             request_id,
-            sink: Arc::new(NoAttemptSink),
+            sink,
+            usage,
         }
     }
 }

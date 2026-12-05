@@ -562,7 +562,15 @@ async fn request_and_response_content_never_leaves_through_logs_or_outbound_call
         "the load of the runtime configuration was counted"
     );
 
-    let sink = stack.usage.offered.lock().unwrap().join("\n");
+    let sink = stack
+        .usage
+        .offered
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, body)| body.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
     assert!(!sink.is_empty());
     assert!(
         sink.contains("signing_algo"),

@@ -282,7 +282,7 @@ async fn settle_privacy_usage(
         app_state.usage_service.clone(),
         usage_request,
         endpoint.label(),
-        identity.minted_inference_id,
+        identity.usage.clone(),
         model_name,
     )
     .await?;

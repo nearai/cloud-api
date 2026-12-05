@@ -1,0 +1,322 @@
+//! The usage of one admitted request: its attempts, its one `final` record and its telemetry.
+//!
+//! The API layer creates a [`RequestUsage`] from the platform's admit answer and keeps it in
+//! scope for the request ([`with_request_usage`]); work that records usage takes a
+//! [`UsageTicket`] while it starts ([`ticket`]) and records through it, so a stream tail or a
+//! spawned finalizer that outlives the request scope still records against its request.
+//!
+//! Attempts follow the spec's "one admit, attempts per candidate": route candidate `k` is
+//! attempt `a0 + k`. A dispatch loop reports each attempt through [`AttemptSink`]; the usage a
+//! route measures is recorded against the attempt in progress. An attempt is billed when its
+//! usage was recorded. When the request ends ([`AttemptSink::request_finished`], or the last
+//! handle being dropped), every billed attempt but the last is published as a plain record
+//! and the request's one `final` record lists every billed attempt: the last attempt's usage,
+//! or a `not_billed` record of the last attempt when it billed nothing (an orphan: the
+//! request failed before any upstream billed it). An unbilled attempt that is not the last
+//! emits nothing.
+//!
+//! A request that no dispatch loop reports (the single-attempt routes, until route dispatch
+//! reports its attempts) is one attempt, `a0`: the first usage it records is its final.
+//!
+//! The telemetry record of the request is published when its last handle is dropped, after
+//! the response status is known.
+
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::sync::{Arc, Mutex};
+
+use cloud_platform_events::v3::UsageRecord;
+use uuid::Uuid;
+
+use super::record::{self, AdmissionFacts, AttemptUsage, BuildError, Built};
+use super::UsageSinkRouter;
+
+/// What one dispatch attempt ended with, as the dispatch loop reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AttemptOutcome {
+    /// The attempt number: the admitted first attempt plus the route candidate's index.
+    pub attempt: u16,
+    /// Whether the upstream billed the attempt.
+    pub billed: bool,
+}
+
+/// Receives the attempts of a request from its dispatch loop. The usage producer implements
+/// it; the default does nothing.
+pub trait AttemptSink: Send + Sync {
+    /// Attempt `attempt` is being dispatched: usage recorded from now on belongs to it, and
+    /// the request ends only with [`Self::request_finished`] (or when its usage is dropped).
+    fn attempt_started(&self, _attempt: u16) {}
+    /// An attempt that reached an upstream ended.
+    fn attempt_finished(&self, _outcome: AttemptOutcome) {}
+    /// No further attempt will be made: the request's records are published.
+    fn request_finished(&self) {}
+}
+
+/// The sink of a request that records nothing.
+pub struct NoAttemptSink;
+
+impl AttemptSink for NoAttemptSink {}
+
+/// Why a usage record was not taken.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecordError {
+    /// The request's final was already built: a usage that arrives after it is not billed.
+    Closed,
+    /// The attempt already has its usage.
+    Duplicate,
+    /// A record could not be built.
+    Build(BuildError),
+}
+
+impl RecordError {
+    /// A metric label value.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Closed => "closed",
+            Self::Duplicate => "duplicate",
+            Self::Build(error) => error.kind(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct State {
+    /// The attempt a dispatch loop started last; `None` while no loop reports attempts.
+    started: Option<u16>,
+    usage: BTreeMap<u16, AttemptUsage>,
+    /// Attempts the dispatch loop reported finished, with its billed flag.
+    finished: BTreeMap<u16, bool>,
+    /// The final has been built.
+    closed: bool,
+    /// The final record and its attempt, for the telemetry record.
+    last: Option<(u16, UsageRecord)>,
+    http_status: Option<u16>,
+}
+
+/// The usage of one admitted request.
+pub struct RequestUsage {
+    router: Arc<UsageSinkRouter>,
+    facts: AdmissionFacts,
+    state: Mutex<State>,
+}
+
+impl std::fmt::Debug for RequestUsage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RequestUsage")
+            .field("facts", &self.facts)
+            .finish_non_exhaustive()
+    }
+}
+
+impl RequestUsage {
+    pub(super) fn new(router: Arc<UsageSinkRouter>, facts: AdmissionFacts) -> Arc<Self> {
+        Arc::new(Self {
+            router,
+            facts,
+            state: Mutex::new(State::default()),
+        })
+    }
+
+    pub fn request_id(&self) -> Uuid {
+        self.facts.request_id
+    }
+
+    pub fn organization_id(&self) -> Uuid {
+        self.facts.allowed.org_id.0
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+        // The guarded data is plain bookkeeping that stays valid after a panic.
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The status the request was answered with, for its telemetry record.
+    pub fn set_http_status(&self, status: u16) {
+        self.state().http_status = Some(status);
+    }
+
+    /// Records the usage of the attempt in progress. Returns the records to publish now: the
+    /// request's records when this usage ends it (no dispatch loop reports its attempts),
+    /// otherwise none.
+    pub fn record(&self, usage: AttemptUsage) -> Result<Vec<Built>, RecordError> {
+        let mut state = self.state();
+        if state.closed {
+            return Err(RecordError::Closed);
+        }
+        let attempt = state.started.unwrap_or(self.facts.first_attempt);
+        if state.usage.contains_key(&attempt) {
+            return Err(RecordError::Duplicate);
+        }
+        state.usage.insert(attempt, usage);
+        if state.started.is_some() {
+            return Ok(Vec::new());
+        }
+        self.close(&mut state)
+    }
+
+    /// Builds every record still owed and the final, and marks the request closed. A record
+    /// that cannot be built is counted and left out; the error of the final is returned.
+    fn close(&self, state: &mut State) -> Result<Vec<Built>, RecordError> {
+        state.closed = true;
+        let billed: Vec<u16> = state.usage.keys().copied().collect();
+        let last = [
+            Some(self.facts.first_attempt),
+            state.started,
+            state.usage.keys().next_back().copied(),
+            state.finished.keys().next_back().copied(),
+        ]
+        .into_iter()
+        .flatten()
+        .max()
+        .unwrap_or(self.facts.first_attempt);
+        for (attempt, billed_flag) in &state.finished {
+            if *billed_flag != state.usage.contains_key(attempt) {
+                self.router.count_attempt_mismatch(*billed_flag);
+            }
+        }
+        let producer = &self.router.producer;
+        let mut out = Vec::with_capacity(billed.len().max(1));
+        for attempt in billed.iter().filter(|a| **a != last) {
+            match record::usage_record(
+                producer,
+                &self.facts,
+                *attempt,
+                state.usage.get(attempt),
+                false,
+                &[],
+            ) {
+                Ok(built) => {
+                    self.router.count_unpriced(&built.unpriced);
+                    out.push(built.built);
+                }
+                Err(error) => self
+                    .router
+                    .count_build_failure(&self.facts, *attempt, &error),
+            }
+        }
+        match record::usage_record(
+            producer,
+            &self.facts,
+            last,
+            state.usage.get(&last),
+            true,
+            &billed,
+        ) {
+            Ok(built) => {
+                self.router.count_unpriced(&built.unpriced);
+                out.push(built.built);
+                state.last = Some((last, built.record));
+                Ok(out)
+            }
+            Err(error) => {
+                self.router.count_build_failure(&self.facts, last, &error);
+                // The plain records still go out; the final is what failed.
+                if !out.is_empty() {
+                    self.router.spawn_publish(out);
+                }
+                Err(RecordError::Build(error))
+            }
+        }
+    }
+
+    /// Closes the request now, if it is still open, and publishes its records in the
+    /// background.
+    fn close_and_publish(&self) {
+        let mut state = self.state();
+        if state.closed {
+            return;
+        }
+        if let Ok(records) = self.close(&mut state) {
+            drop(state);
+            self.router.spawn_publish(records);
+        }
+    }
+}
+
+impl AttemptSink for RequestUsage {
+    fn attempt_started(&self, attempt: u16) {
+        let mut state = self.state();
+        if !state.closed {
+            state.started = Some(attempt);
+        }
+    }
+
+    fn attempt_finished(&self, outcome: AttemptOutcome) {
+        let mut state = self.state();
+        if !state.closed {
+            state.finished.insert(outcome.attempt, outcome.billed);
+        }
+    }
+
+    fn request_finished(&self) {
+        self.close_and_publish();
+    }
+}
+
+impl Drop for RequestUsage {
+    fn drop(&mut self) {
+        self.close_and_publish();
+        let state = self.state();
+        let Some((attempt, last)) = state.last.as_ref() else {
+            return;
+        };
+        let status = state.http_status.unwrap_or(500);
+        match record::telemetry_record(&self.router.producer, &self.facts, *attempt, status, last) {
+            Ok(built) => self.router.spawn_publish(vec![built]),
+            Err(error) => self
+                .router
+                .count_build_failure(&self.facts, *attempt, &error),
+        }
+    }
+}
+
+/// A request's usage, taken by the work that records it while that work starts. Cloning it
+/// keeps the request open.
+#[derive(Clone)]
+pub struct UsageTicket(pub(super) Arc<RequestUsage>);
+
+impl UsageTicket {
+    /// The id of the request: the `request_id` of its usage records.
+    pub fn request_id(&self) -> Uuid {
+        self.0.request_id()
+    }
+
+    pub(super) fn usage(&self) -> &RequestUsage {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for UsageTicket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("UsageTicket")
+            .field(&self.0.request_id())
+            .finish()
+    }
+}
+
+tokio::task_local! {
+    static CURRENT: Arc<RequestUsage>;
+}
+
+/// Runs `fut` with `usage` as the request's usage, when there is one.
+pub async fn with_request_usage<F: Future>(usage: Option<Arc<RequestUsage>>, fut: F) -> F::Output {
+    match usage {
+        Some(usage) => CURRENT.scope(usage, fut).await,
+        None => fut.await,
+    }
+}
+
+/// The usage of the request in scope, to carry into work spawned off it.
+pub fn current_request_usage() -> Option<Arc<RequestUsage>> {
+    CURRENT.try_with(Arc::clone).ok()
+}
+
+/// The ticket of the request in scope. `None` outside an admitted request, and in a process
+/// with no usage destination installed.
+pub fn ticket() -> Option<UsageTicket> {
+    current_request_usage().map(UsageTicket)
+}
+
+#[cfg(test)]
+#[path = "request_tests.rs"]
+mod tests;

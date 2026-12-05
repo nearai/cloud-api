@@ -191,14 +191,12 @@ pub async fn score(
                 Err(response) => return *response,
             };
 
-            let minted_inference_id = services::usage_sink::mint();
-            let inference_id = minted_inference_id.unwrap_or_else(|| {
-                if response.id.trim().is_empty() {
-                    uuid::Uuid::new_v4()
-                } else {
-                    hash_inference_id_to_uuid(&response.id)
-                }
-            });
+            let usage_ticket = services::usage_sink::ticket();
+            let inference_id = match &usage_ticket {
+                Some(ticket) => ticket.request_id(),
+                None if response.id.trim().is_empty() => uuid::Uuid::new_v4(),
+                None => services::usage::database_row_id(&response.id),
+            };
 
             let usage_request = services::usage::ports::RecordUsageServiceRequest {
                 input_tokens: token_count,
@@ -219,7 +217,7 @@ pub async fn score(
                 app_state.usage_service.clone(),
                 usage_request,
                 "Score",
-                minted_inference_id,
+                usage_ticket,
                 &model.model_name,
             )
             .await
@@ -239,7 +237,7 @@ pub async fn score(
             } else {
                 ResponseJson(response).into_response()
             };
-            with_billing_inference_id(http_response, inference_id)
+            http_response
         }
         Err(e) => {
             if let services::completions::ports::CompletionError::E2eeReplay(msg) = e {

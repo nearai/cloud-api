@@ -23,6 +23,13 @@ use std::sync::Arc;
 pub use text_pricing::*;
 use uuid::Uuid;
 
+/// The database row key of a usage the inference pipeline writes through the usage service,
+/// derived from the provider's request id. Only a process with no usage destination writes
+/// rows (tests); a published usage record is keyed by its request id and attempt instead.
+pub fn database_row_id(provider_request_id: &str) -> Uuid {
+    Uuid::new_v5(&Uuid::NAMESPACE_DNS, provider_request_id.as_bytes())
+}
+
 /// Dedicated UUID v5 namespace for `inference_id`s derived from external `id`s
 /// submitted via `POST /v1/internal/usage`. The internal inference pipeline hashes
 /// provider request ids under `Uuid::NAMESPACE_DNS`; using a different
@@ -1050,7 +1057,7 @@ mod tests {
     /// the namespace each side uses today.
     #[test]
     fn test_external_id_hash_cannot_collide_with_internal_pipeline() {
-        use crate::completions::hash_inference_id_to_uuid;
+        use super::database_row_id as hash_inference_id_to_uuid;
         use uuid::Uuid;
 
         // Real provider id formats observed in production responses, plus

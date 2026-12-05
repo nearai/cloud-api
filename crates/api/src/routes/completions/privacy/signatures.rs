@@ -4,18 +4,18 @@ use super::*;
 pub(super) struct PrivacyIdentity {
     pub response_id: Option<String>,
     pub inference_id: Uuid,
-    /// The id minted for the queue sink; `inference_id` is then this.
-    pub minted_inference_id: Option<Uuid>,
+    /// The admitted request's usage; `inference_id` is then its request id.
+    pub usage: Option<services::usage_sink::UsageTicket>,
 }
 
 impl PrivacyIdentity {
-    /// The identity of a response: its usage record gets a fresh inference id when a
-    /// usage queue is installed.
+    /// The identity of a response: its usage is recorded against the admitted request in
+    /// scope, under the request id.
     pub fn from_response(bytes: &[u8]) -> Self {
-        Self::from_response_minted(bytes, services::usage_sink::mint())
+        Self::from_response_with(bytes, services::usage_sink::ticket())
     }
 
-    fn from_response_minted(bytes: &[u8], minted_inference_id: Option<Uuid>) -> Self {
+    fn from_response_with(bytes: &[u8], usage: Option<services::usage_sink::UsageTicket>) -> Self {
         #[derive(serde::Deserialize)]
         struct Identity {
             id: Option<String>,
@@ -26,16 +26,18 @@ impl PrivacyIdentity {
             // Usage stores provider_request_id in VARCHAR(255). Do not let
             // malformed metadata break otherwise usable classification data.
             .filter(|id| !id.is_empty() && id.len() <= 255 && !id.chars().any(char::is_control));
-        let inference_id = minted_inference_id.unwrap_or_else(|| {
-            response_id
+        // A process with no usage destination keys its database row as before.
+        let inference_id = match &usage {
+            Some(ticket) => ticket.request_id(),
+            None => response_id
                 .as_deref()
-                .map(hash_inference_id_to_uuid)
-                .unwrap_or_else(Uuid::new_v4)
-        });
+                .map(services::usage::database_row_id)
+                .unwrap_or_else(Uuid::new_v4),
+        };
         Self {
             response_id,
             inference_id,
-            minted_inference_id,
+            usage,
         }
     }
 }
@@ -66,12 +68,6 @@ pub(super) async fn finalize(
         caller_credential,
         request_id,
         async move {
-            // With a usage queue the receipt is stored first: it leaves in the usage message
-            // of this response.
-            let receipts_first = services::usage_sink::carries_signatures();
-            if receipts_first {
-                store_receipt(&state, &api_key, endpoint, &served).await;
-            }
             if let Err(response) = settle_privacy_usage(
                 &state,
                 &api_key,
@@ -85,17 +81,10 @@ pub(super) async fn finalize(
             {
                 return response;
             }
-            if !receipts_first {
-                store_receipt(&state, &api_key, endpoint, &served).await;
-            }
+            store_receipt(&state, &api_key, endpoint, &served).await;
             Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, "application/json")
-                .header(
-                    HEADER_INFERENCE_ID,
-                    served.identity.inference_id.to_string(),
-                )
-                .header(header::ACCESS_CONTROL_EXPOSE_HEADERS, HEADER_INFERENCE_ID)
                 .body(Body::from(served.body))
                 .unwrap_or_else(|_| finalization_error())
         },
@@ -153,45 +142,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn identity_preserves_upstream_id_and_derives_billing_id() {
+    fn identity_preserves_upstream_id_and_keys_the_database_row_by_it_without_a_destination() {
         let id = "privacy-upstream-123";
         let identity =
             PrivacyIdentity::from_response(br#"{ "data":[], "id":"privacy-upstream-123" }"#);
         assert_eq!(identity.response_id.as_deref(), Some(id));
-        assert_eq!(identity.inference_id, hash_inference_id_to_uuid(id));
-    }
-
-    #[test]
-    fn a_usage_queue_exposes_and_records_one_minted_id() {
-        let body = br#"{"data":[],"id":"privacy-upstream-123"}"#;
-        // No queue installed: the id derived from the upstream id.
-        let db = PrivacyIdentity::from_response(body);
-        assert_eq!(db.minted_inference_id, None);
-        assert_eq!(
-            db.inference_id,
-            hash_inference_id_to_uuid("privacy-upstream-123")
-        );
-
-        services::usage_sink::install_from_config(
-            services::usage_sink::UsageSinkConfig {
-                max_attempts: 1,
-                queue_url: "queue-location".into(),
-                credentials_url: "http://127.0.0.1:9912".into(),
-                region: "us-east-1".into(),
-            },
-            Arc::new(services::usage_sink::MemorySink::default()),
-            Arc::new(services::metrics::capturing::CapturingMetricsService::new()),
-        );
-        let queued = PrivacyIdentity::from_response(body);
-        services::usage_sink::uninstall();
-        // The header and the usage record both read this one id; the receipt key stays
-        // the upstream id.
-        assert_eq!(queued.minted_inference_id, Some(queued.inference_id));
-        assert_ne!(
-            queued.inference_id,
-            hash_inference_id_to_uuid("privacy-upstream-123")
-        );
-        assert_eq!(queued.response_id.as_deref(), Some("privacy-upstream-123"));
+        assert!(identity.usage.is_none());
+        assert_eq!(identity.inference_id, services::usage::database_row_id(id));
     }
 
     #[test]

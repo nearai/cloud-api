@@ -1,0 +1,238 @@
+//! A request's attempts and its one final, driven as a route and a dispatch loop drive them.
+
+use std::time::Duration;
+
+use cloud_platform_events::registry::{Tier, UsageStatus};
+use cloud_platform_events::v3::UsageRecord;
+
+use super::*;
+use crate::usage_sink::test_support::{chat_usage, facts, install_sink, telemetry_of, usage_of};
+use crate::usage_sink::{Destination, MemorySink, METRIC_ATTEMPT_MISMATCH};
+
+/// The usage records published to `sink` so far, once `count` have arrived.
+async fn usage_records(sink: &MemorySink, count: usize) -> Vec<UsageRecord> {
+    for _ in 0..200 {
+        let mut records: Vec<String> = sink.sent_to(Destination::Usage);
+        records.extend(sink.sent_to(Destination::UsagePriority));
+        if records.len() >= count {
+            let mut records: Vec<UsageRecord> = records.iter().map(|b| usage_of(b)).collect();
+            records.sort_by_key(|r| r.payload.attempt);
+            return records;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("expected {count} usage records");
+}
+
+async fn telemetry_count(sink: &MemorySink, count: usize) -> Vec<String> {
+    for _ in 0..200 {
+        let sent = sink.sent_to(Destination::Telemetry);
+        if sent.len() >= count {
+            return sent;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("expected {count} telemetry records");
+}
+
+/// Publishes what `record` returned, as the recorder does.
+async fn publish(router: &Arc<UsageSinkRouter>, records: Vec<Built>) {
+    router.publish_capped(&records, None).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_request_no_loop_reports_is_one_attempt_whose_usage_is_its_final() {
+    let installed = install_sink(1);
+    let usage = RequestUsage::new(installed.router.clone(), facts(2, 0, Tier::Headroom));
+    let records = usage.record(chat_usage(10, 5)).unwrap();
+    assert_eq!(records.len(), 1);
+    assert!(records[0].is_final);
+    publish(&installed.router, records).await;
+    // The final is taken: nothing more is billed for this request.
+    assert!(matches!(
+        usage.record(chat_usage(1, 1)),
+        Err(RecordError::Closed)
+    ));
+    usage.set_http_status(200);
+    drop(usage);
+    let published = usage_records(&installed.sink, 1).await;
+    assert_eq!(published.len(), 1);
+    let admission = &published[0].payload.admission;
+    assert_eq!(published[0].payload.attempt, 0);
+    assert!(admission.is_final);
+    assert_eq!(admission.billed_attempts, Some(vec![0]));
+    let telemetry = telemetry_count(&installed.sink, 1).await;
+    let telemetry = telemetry_of(&telemetry[0]);
+    assert_eq!(telemetry.payload.http_status, 200);
+    assert_eq!(telemetry.payload.attempt, Some(0));
+    // Nothing else was published.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(installed.sink.sent().len(), 2);
+}
+
+#[tokio::test]
+async fn a_request_that_ends_with_no_usage_emits_a_not_billed_final() {
+    let installed = install_sink(1);
+    let usage = RequestUsage::new(installed.router.clone(), facts(2, 0, Tier::Headroom));
+    usage.set_http_status(502);
+    drop(usage);
+    let published = usage_records(&installed.sink, 1).await;
+    assert_eq!(published.len(), 1);
+    let payload = &published[0].payload;
+    assert_eq!(payload.attempt, 0);
+    assert_eq!(payload.status, UsageStatus::NotBilled);
+    assert!(payload.meters.is_empty());
+    assert_eq!(payload.admission.billed_attempts, Some(vec![]));
+    assert_eq!(payload.admission.est_micro, 2_000);
+    let telemetry = telemetry_of(&telemetry_count(&installed.sink, 1).await[0]);
+    assert_eq!(telemetry.payload.http_status, 502);
+}
+
+#[tokio::test]
+async fn failover_bills_only_the_attempt_the_upstream_billed() {
+    let installed = install_sink(1);
+    let usage = RequestUsage::new(installed.router.clone(), facts(3, 2, Tier::Headroom));
+    // Candidate 0 fails before any byte; candidate 1 serves.
+    usage.attempt_started(2);
+    usage.attempt_finished(AttemptOutcome {
+        attempt: 2,
+        billed: false,
+    });
+    usage.attempt_started(3);
+    assert!(usage.record(chat_usage(40, 9)).unwrap().is_empty());
+    usage.attempt_finished(AttemptOutcome {
+        attempt: 3,
+        billed: true,
+    });
+    usage.request_finished();
+    let published = usage_records(&installed.sink, 1).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(installed.sink.sent_to(Destination::Usage).len(), 1);
+    let payload = &published[0].payload;
+    assert_eq!(payload.attempt, 3);
+    assert_eq!(payload.provider_id.as_deref(), Some("prov-1"));
+    assert!(payload.admission.is_final);
+    assert_eq!(payload.admission.billed_attempts, Some(vec![3]));
+    assert_eq!(payload.admission.est_micro, 0);
+    assert_eq!(payload.admission.reserved_attempt, Some(2));
+    // Ending the request again, or dropping it, publishes nothing more.
+    usage.request_finished();
+    drop(usage);
+    telemetry_count(&installed.sink, 1).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(installed.sink.sent_to(Destination::Usage).len(), 1);
+}
+
+#[tokio::test]
+async fn a_switch_after_a_billed_attempt_bills_both_with_one_final() {
+    let installed = install_sink(1);
+    let usage = RequestUsage::new(installed.router.clone(), facts(3, 0, Tier::Headroom));
+    usage.attempt_started(0);
+    usage.record(chat_usage(100, 3)).unwrap();
+    usage.attempt_finished(AttemptOutcome {
+        attempt: 0,
+        billed: true,
+    });
+    usage.attempt_started(1);
+    usage.record(chat_usage(100, 50)).unwrap();
+    usage.attempt_finished(AttemptOutcome {
+        attempt: 1,
+        billed: true,
+    });
+    usage.request_finished();
+    let published = usage_records(&installed.sink, 2).await;
+    assert_eq!(published.len(), 2);
+    let (first, last) = (&published[0].payload, &published[1].payload);
+    assert_eq!(first.attempt, 0);
+    assert!(!first.admission.is_final);
+    assert_eq!(first.admission.billed_attempts, None);
+    assert_eq!(first.admission.est_micro, 2_000);
+    assert_eq!(last.attempt, 1);
+    assert!(last.admission.is_final);
+    assert_eq!(last.admission.billed_attempts, Some(vec![0, 1]));
+    assert_eq!(last.admission.est_micro, 0);
+    assert_eq!(last.admission.reserved_attempt, Some(0));
+}
+
+#[tokio::test]
+async fn an_unbilled_last_attempt_ends_with_a_not_billed_final_listing_the_billed_one() {
+    let installed = install_sink(1);
+    let usage = RequestUsage::new(installed.router.clone(), facts(3, 0, Tier::Near));
+    usage.attempt_started(0);
+    usage.record(chat_usage(100, 3)).unwrap();
+    usage.attempt_finished(AttemptOutcome {
+        attempt: 0,
+        billed: true,
+    });
+    usage.attempt_started(1);
+    usage.attempt_finished(AttemptOutcome {
+        attempt: 1,
+        billed: false,
+    });
+    drop(usage);
+    let published = usage_records(&installed.sink, 2).await;
+    // A `near` request goes to the priority topic.
+    assert_eq!(installed.sink.sent_to(Destination::UsagePriority).len(), 2);
+    let (billed, last) = (&published[0].payload, &published[1].payload);
+    assert_eq!(billed.status, UsageStatus::Ok);
+    assert!(!billed.admission.is_final);
+    assert_eq!(last.attempt, 1);
+    assert_eq!(last.status, UsageStatus::NotBilled);
+    assert!(last.admission.is_final);
+    assert_eq!(last.admission.billed_attempts, Some(vec![0]));
+}
+
+#[tokio::test]
+async fn usage_after_the_request_ended_and_a_second_usage_of_an_attempt_are_refused() {
+    let installed = install_sink(1);
+    let usage = RequestUsage::new(installed.router.clone(), facts(2, 0, Tier::Headroom));
+    usage.attempt_started(0);
+    usage.record(chat_usage(1, 1)).unwrap();
+    assert!(matches!(
+        usage.record(chat_usage(1, 1)),
+        Err(RecordError::Duplicate)
+    ));
+    usage.request_finished();
+    assert!(matches!(
+        usage.record(chat_usage(1, 1)),
+        Err(RecordError::Closed)
+    ));
+}
+
+#[tokio::test]
+async fn an_attempt_reported_billed_without_usage_is_counted_and_not_billed() {
+    let installed = install_sink(1);
+    let usage = RequestUsage::new(installed.router.clone(), facts(1, 0, Tier::Headroom));
+    usage.attempt_started(0);
+    usage.attempt_finished(AttemptOutcome {
+        attempt: 0,
+        billed: true,
+    });
+    usage.request_finished();
+    let published = usage_records(&installed.sink, 1).await;
+    assert_eq!(published[0].payload.status, UsageStatus::NotBilled);
+    assert_eq!(published[0].payload.admission.billed_attempts, Some(vec![]));
+    let mismatches: Vec<_> = installed
+        .metrics
+        .get_metrics()
+        .into_iter()
+        .filter(|m| m.name == METRIC_ATTEMPT_MISMATCH)
+        .collect();
+    assert_eq!(mismatches.len(), 1);
+    assert_eq!(mismatches[0].tags, vec!["reported:billed".to_string()]);
+}
+
+#[tokio::test]
+async fn a_ticket_is_the_request_in_scope_and_follows_a_spawn_that_carries_it() {
+    let installed = install_sink(1);
+    let usage = RequestUsage::new(installed.router.clone(), facts(1, 0, Tier::Headroom));
+    assert!(ticket().is_none());
+    let id = with_request_usage(Some(usage.clone()), async {
+        let spawned = crate::caller_credential::spawn_with_caller_credential(async {
+            ticket().map(|ticket| ticket.request_id())
+        });
+        spawned.await.unwrap()
+    })
+    .await;
+    assert_eq!(id, Some(usage.request_id()));
+}

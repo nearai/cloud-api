@@ -155,9 +155,14 @@ async fn with_inference_scope(
     token: Option<String>,
     policy: Option<Arc<services::request_policy::RequestPolicy>>,
     tracing: Option<inference_providers::tracing_context::TracingContext>,
+    admission: Option<&RequestAdmission>,
     request: impl std::future::Future<Output = Response>,
 ) -> Response {
-    match tracing {
+    // The request's usage is in scope for the work that records it, and learns the status
+    // the request was answered with for its telemetry.
+    let usage = admission.and_then(|admission| admission.usage.clone());
+    let request = services::usage_sink::with_request_usage(usage.clone(), request);
+    let response = match tracing {
         Some(context) => {
             inference_providers::tracing_context::with_tracing_context(
                 context,
@@ -166,7 +171,11 @@ async fn with_inference_scope(
             .await
         }
         None => with_caller_key(token, policy, request).await,
+    };
+    if let Some(usage) = usage {
+        usage.set_http_status(response.status().as_u16());
     }
+    response
 }
 
 pub async fn auth_middleware_with_api_key(
@@ -265,11 +274,18 @@ pub async fn auth_middleware_with_workspace_context(
             record_tenant_on_span(&authenticated_api_key);
             let policy = authenticated_api_key.policy.clone();
             let mut request = request;
-            if let Some(admission) = admission {
+            if let Some(admission) = admission.clone() {
                 request.extensions_mut().insert(admission);
             }
             request.extensions_mut().insert(authenticated_api_key);
-            Ok(with_inference_scope(caller_token, policy, tracing, next.run(request)).await)
+            Ok(with_inference_scope(
+                caller_token,
+                policy,
+                tracing,
+                admission.as_deref(),
+                next.run(request),
+            )
+            .await)
         }
         Err(error) => Err(error),
     }
@@ -355,11 +371,18 @@ pub async fn anthropic_auth_middleware_with_workspace_context(
     record_tenant_on_span(&authenticated);
     let policy = authenticated.policy.clone();
     let mut request = request;
-    if let Some(admission) = admission {
+    if let Some(admission) = admission.clone() {
         request.extensions_mut().insert(admission);
     }
     request.extensions_mut().insert(authenticated);
-    Ok(with_inference_scope(caller_token, policy, tracing, next.run(request)).await)
+    Ok(with_inference_scope(
+        caller_token,
+        policy,
+        tracing,
+        admission.as_deref(),
+        next.run(request),
+    )
+    .await)
 }
 
 /// Authenticates the key of `request`. On a metered route (an [`AuthMode::Admit`] state) this

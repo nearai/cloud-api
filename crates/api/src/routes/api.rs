@@ -12,8 +12,6 @@ pub struct AppState {
     pub models_service: Arc<dyn ModelsServiceTrait>,
     pub attestation_service: Arc<dyn AttestationServiceTrait>,
     pub usage_service: Arc<dyn services::usage::UsageServiceTrait + Send + Sync>,
-    /// Validates and prices a usage report that is published instead of stored.
-    pub internal_usage_pricing: Arc<dyn services::usage::UsageServiceTrait + Send + Sync>,
     pub inference_provider_pool: Arc<services::inference_provider_pool::InferenceProviderPool>,
     pub metrics_service: Arc<dyn services::metrics::MetricsServiceTrait>,
     pub config: Arc<config::ApiConfig>,

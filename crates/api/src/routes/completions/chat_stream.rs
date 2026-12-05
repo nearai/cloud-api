@@ -312,14 +312,3 @@ pub(super) fn build_final_usage_chunk_bytes(
     serde_json::to_string(&final_usage_chunk)
         .map(|json_data| Some(Bytes::from(format!("data: {json_data}\n\n"))))
 }
-
-// Helper function to extract inference ID from a parsed stream chunk
-pub(super) fn extract_inference_id_from_chunk(
-    chunk: &inference_providers::StreamChunk,
-) -> Option<Uuid> {
-    let id = match chunk {
-        inference_providers::StreamChunk::Chat(c) => &c.id,
-        inference_providers::StreamChunk::Text(c) => &c.id,
-    };
-    (!id.is_empty()).then(|| hash_inference_id_to_uuid(id))
-}

@@ -462,6 +462,20 @@ impl MockCp {
             .await;
     }
 
+    /// `GET /v1/internal/chat-signatures/{chat_id}` answers a read-limited caller: a miss body
+    /// with `Retry-After`, still a 200.
+    pub async fn signature_read_limited(&self, chat_id: &str) {
+        Mock::given(method("GET"))
+            .and(path(format!("/v1/internal/chat-signatures/{chat_id}")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("Retry-After", "2")
+                    .set_body_json(signature_miss_fixture(false)),
+            )
+            .mount(&self.server)
+            .await;
+    }
+
     /// `GET /v1/internal/chat-signatures/{chat_id}` returns `body` to the caller holding `key`
     /// only: the platform decides a disconnect from the caller's own key.
     pub async fn signature_for_caller(&self, key: &str, chat_id: &str, body: Value) {

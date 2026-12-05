@@ -142,6 +142,18 @@ async fn a_miss_without_a_disconnect_is_not_found() {
 }
 
 #[tokio::test]
+async fn a_read_limited_miss_with_retry_after_is_the_retryable_not_found() {
+    let stack = Stack::start().await;
+    let (api_key, _) = stack.tenant("limited").await;
+    stack.cp.signature_read_limited("chatcmpl-limited").await;
+
+    let response = read_signature(&stack, &api_key, "chatcmpl-limited").await;
+    // The SDKs retry a 404: neither a 200 with an error body nor a server error.
+    assert_eq!(response.status_code(), 404, "{}", response.text());
+    assert!(response.json::<Value>().get("error_code").is_none());
+}
+
+#[tokio::test]
 async fn a_platform_failure_is_a_server_error_not_a_miss() {
     let stack = Stack::start().await;
     let (api_key, _) = stack.tenant("outage").await;

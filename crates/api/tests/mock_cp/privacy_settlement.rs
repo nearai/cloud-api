@@ -27,7 +27,7 @@ async fn stack() -> (Stack, String) {
 
 async fn post(stack: &Stack, key: &str, path: &str, input: Value) -> axum_test::TestResponse {
     stack
-        .post(key, path, json!({"model": FILTER, "input": input}))
+        .post_once(key, path, json!({"model": FILTER, "input": input}))
         .await
 }
 

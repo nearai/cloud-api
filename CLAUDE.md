@@ -82,7 +82,7 @@ Organization (tenant root)
 
 ### Authentication (two mutually exclusive methods)
 
-- **Admin tokens and admin sessions** for `/v1/admin/*`: `Authorization: Bearer adm_...` admin access tokens, or an admin user's session access token unless `AUTH_ADMIN_TOKENS_ONLY` is set.
+- **Admin tokens and admin sessions** for `/v1/admin/*`: `Authorization: Bearer adm_...` admin access tokens, or an admin user's session access token unless `AUTH_ADMIN_TOKENS_ONLY` is set. This service no longer issues session or admin tokens; tokens issued earlier are honored until they expire.
 - **API keys** for inference: `/v1/chat/completions`, `/v1/responses/*`, attestation. `Authorization: Bearer sk-live-...` or `sk-test-...`; SHA-256 hashed, workspace-scoped, with last-used tracking and optional expiry.
 
 The separation is deliberate: administrators operate the platform, programs run inference, and each plane has a clear security boundary. Never let one route accept both.

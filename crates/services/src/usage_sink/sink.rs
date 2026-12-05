@@ -138,11 +138,15 @@ impl UsageSink for SqsSink {
     }
 }
 
-/// In-memory sink for tests: fails the first `fail_next` sends.
+/// In-memory sink for tests: fails the first `fail_next` sends, and the next send whose body
+/// contains the text in `fail_matching`.
 #[derive(Default)]
 pub struct MemorySink {
     pub sent: std::sync::Mutex<Vec<String>>,
     pub fail_next: std::sync::atomic::AtomicU64,
+    /// The next send whose body contains this text fails, whatever its position among sends
+    /// that race each other; the text is then cleared.
+    pub fail_matching: std::sync::Mutex<Option<String>>,
     /// Sends attempted, failed ones included.
     pub attempts: std::sync::atomic::AtomicU64,
     /// Every message offered, failed attempts included.
@@ -166,6 +170,13 @@ impl UsageSink for MemorySink {
         let delay = self.delay_ms.load(Ordering::SeqCst);
         if delay > 0 {
             tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+        }
+        {
+            let mut pending = self.fail_matching.lock().unwrap();
+            if pending.as_deref().is_some_and(|text| body.contains(text)) {
+                *pending = None;
+                return Err(SinkError);
+            }
         }
         let left = self.fail_next.load(Ordering::SeqCst);
         if left > 0 {

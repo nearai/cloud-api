@@ -26,11 +26,12 @@
 //!
 //! Paths exercised: chat completions (plain, streamed, provider failure before the stream,
 //! provider failure in the middle of a stream, a body that fails to decode), text completions,
-//! the Anthropic `/v1/messages` envelope (plain and streamed) and a request with an unknown API
+//! the Anthropic `/v1/messages` envelope (plain and streamed), rerank (query and documents,
+//! plain and with a provider failure that echoes a token) and a request with an unknown API
 //! key. NOT covered yet: `/v1/responses` and the other routes that read or write conversations
-//! (they need the database and stay in the database tier), embeddings, images, audio, rerank
-//! and score, model listing, and the signature reads. A new route that carries request content
-//! needs a case here first.
+//! (they need the database and stay in the database tier), embeddings, images, audio, score,
+//! the privacy routes, model listing, and the signature reads. A new route that carries request
+//! content needs a case here first; rerank is the pattern for the non-chat routes.
 //!
 //! The cloud-platform calls are pinned per request as an exact multiset, not a set: a second
 //! admission or a per-item lookup fails, and a call that disappears fails too, so the list only
@@ -38,10 +39,11 @@
 //!
 //! Metrics are searched through the capturing metrics service: names, tags and values.
 
+use crate::cp::CatalogModelFixture;
 use crate::cp::MockCp;
 use crate::stack::{Stack, StackOptions, MOCK_USER_AGENT};
 use inference_providers::mock::{ResponseTemplate, ToolCall};
-use inference_providers::CompletionError;
+use inference_providers::{CompletionError, RerankError};
 use serde_json::{json, Value};
 use std::io::Write;
 use std::sync::{Arc, Mutex};
@@ -228,6 +230,8 @@ async fn pinned(
     response
 }
 
+const RERANKER: &str = "Qwen/Qwen3-Reranker-0.6B";
+
 /// A successful admission and nothing else: the catalog is cached by then.
 const ADMISSION: &[&str] = &["POST /v1/check_api_key"];
 
@@ -245,6 +249,14 @@ async fn request_and_response_content_never_leaves_through_logs_or_outbound_call
     let t = Tokens::new();
     let stack = Stack::start_with(StackOptions {
         enable_anthropic_messages: true,
+        models: vec![
+            CatalogModelFixture::listed(
+                crate::common::E2E_QWEN_MODEL_NAME,
+                crate::stack::QWEN_INPUT_COST,
+                crate::stack::QWEN_OUTPUT_COST,
+            ),
+            CatalogModelFixture::listed(RERANKER, 1_000, 0),
+        ],
         ..StackOptions::default()
     })
     .await;
@@ -296,6 +308,27 @@ async fn request_and_response_content_never_leaves_through_logs_or_outbound_call
     )
     .await;
     assert_eq!(response.status_code(), 200, "{}", response.text());
+
+    // Rerank carries the query and the documents; the provider echoes the documents back, so
+    // the client sees them and nothing else may. The first request fills the catalog cache for
+    // the reranker.
+    let rerank_body = json!({"model": RERANKER, "query": format!("query {}", t.tok("rq")),
+        "documents": [format!("doc {}", t.tok("rd1")), format!("doc {}", t.tok("rd2"))],
+        "user": format!("user{}", t.tok("ruser"))});
+    let response = pinned(
+        &stack,
+        FIRST_RERANK,
+        post(&stack, "/v1/rerank", &t)
+            .add_query_param("canary", t.tok("rqry"))
+            .add_header("Authorization", format!("Bearer {key}"))
+            .json(&rerank_body),
+    )
+    .await;
+    assert_eq!(response.status_code(), 200, "{}", response.text());
+    assert!(
+        response.text().contains(&t.tok("rd1")),
+        "positive control: the provider received the documents and the client sees them"
+    );
 
     // The Anthropic envelope, plain and streamed, with a token in the system prompt, the
     // messages and the tool definitions.
@@ -354,6 +387,32 @@ async fn request_and_response_content_never_leaves_through_logs_or_outbound_call
         200,
         "the stream starts before it fails"
     );
+
+    // A rerank provider failure whose text echoes a token.
+    stack
+        .provider
+        .set_rerank_error_override(Some(RerankError::GenerationError(format!(
+            "upstream echoed {provider_error}"
+        ))))
+        .await;
+    let response = pinned(
+        &stack,
+        ADMISSION,
+        post(&stack, "/v1/rerank", &t)
+            .add_header("Authorization", format!("Bearer {key}"))
+            .json(&rerank_body),
+    )
+    .await;
+    assert!(
+        response.status_code().is_server_error(),
+        "{}",
+        response.status_code()
+    );
+    assert!(
+        !response.text().contains(&provider_error),
+        "the client does not see the provider's error text"
+    );
+    stack.provider.set_rerank_error_override(None).await;
 
     // The provider failing on a request that carries tokens is logged by kind only.
     stack
@@ -463,6 +522,12 @@ const FIRST_CHAT: &[&str] = &[
     "GET /v1/internal/catalog/model-lookup",
     "GET /v1/internal/catalog/models",
 ];
+/// The model is looked up twice, with and without alias resolution.
+const FIRST_RERANK: &[&str] = &[
+    "POST /v1/check_api_key",
+    "GET /v1/internal/catalog/model-lookup",
+    "GET /v1/internal/catalog/model-lookup",
+];
 const MESSAGES_QUERY_REFUSED: &[&str] = ADMISSION;
-const PUBLISHED_EVENTS: usize = 6;
-const FINISHED_LINES: usize = 9;
+const PUBLISHED_EVENTS: usize = 7;
+const FINISHED_LINES: usize = 11;

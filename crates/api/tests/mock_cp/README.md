@@ -23,19 +23,21 @@ subscriber are process-wide, and nextest gives each test its own process.
 | `streaming.rs` | Usage chunks of a stream (none unless asked, one final chunk, none after an error), the estimate for a stream without provider usage, cached tokens, the first upstream chunk and error. |
 | `request_priority.rs` | The granted priority reaches the provider; the client's does not. |
 | `usage_events.rs` | Event shape and emission, a refusing queue, the serving provider's tier. |
-| `usage_routes.rs` | Every metered route publishes one message under the id it returns, with its signatures. |
+| `usage_routes.rs` | Every metered route publishes one message under the id it returns, with its signatures, and makes one admission call. |
 | `billing_records.rs` | The unit and id of each non-chat route's message, retry or fail-closed on a refused message, the zero-unit 502, the auto-redact charge, System One. |
 | `privacy_settlement.rs` | Error mapping and billed tokens of privacy classify and redact. |
 | `internal_usage.rs` | `POST /v1/internal/usage`: service token and body validation. |
 | `removed_routes.rs` | The announced-removed account and billing endpoints answer 410 through the assembled app, with and without credentials; their CORS preflight matches other routes. |
 | `retired_routes.rs` | Routes removed from the service answer the generic 404. |
 | `signatures.rs` | Signatures on the event, reads with the caller's key. |
-| `zdr_canary.rs` | A token per field (content, key, headers, query) must not reach logs, metrics, the usage queue or any outbound call (chat, streamed and failing chat, text completions, `/v1/messages`, a bad body, an unknown key). Pins each request's platform calls as an exact multiset. Its header lists the paths it does not cover. |
+| `zdr_canary.rs` | A token per field (content, key, headers, query) must not reach logs, metrics, the usage queue or any outbound call (chat, streamed and failing chat, text completions, `/v1/messages`, rerank and a failing rerank, a bad body, an unknown key). Pins each request's platform calls as an exact multiset. Its header lists the paths it does not cover. |
 
 `MockCp::assert_only_calls` checks the platform calls made per request against an allow-list
 (`TODAY_PER_REQUEST_CALLS`). Shrink the list as calls are removed from the request path.
 `MockCp::assert_calls_since` pins the exact calls of one request, so a repeated admission or a
-per-item lookup (N+1) fails.
+per-item lookup (N+1) fails. `Stack::admitted_once` (and `chat_once`, `post_once`) sends a request
+and pins its calls to one admission plus the catalog reads and signature write allowed today; the
+ported streaming, billing, privacy and usage route tests send every request through it.
 
 ## Seams
 

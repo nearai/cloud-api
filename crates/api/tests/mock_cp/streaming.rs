@@ -69,7 +69,9 @@ async fn a_stream_that_did_not_ask_for_usage_carries_none_and_no_usage_only_chun
             json!({}),
             json!({"stream_options": {"include_usage": false}}),
         ] {
-            let response = stack.chat(&key, stream_body(model, extra.clone())).await;
+            let response = stack
+                .chat_once(&key, stream_body(model, extra.clone()))
+                .await;
             assert_eq!(response.status_code(), 200, "{}", response.text());
             let text = response.text();
             assert!(text.contains("data: [DONE]"), "{model} {extra}: {text}");
@@ -106,7 +108,7 @@ async fn include_usage_adds_one_final_usage_chunk_with_the_reasoning_count() {
         .await;
 
     let response = stack
-        .chat(
+        .chat_once(
             &key,
             stream_body(MODEL, json!({"stream_options": {"include_usage": true}})),
         )
@@ -162,7 +164,7 @@ async fn a_stream_that_fails_midway_sends_an_error_frame_and_no_clean_usage() {
         .await;
 
     let response = stack
-        .chat(
+        .chat_once(
             &key,
             stream_body(MODEL, json!({"stream_options": {"include_usage": true}})),
         )
@@ -191,7 +193,7 @@ async fn a_stream_without_provider_usage_bills_an_estimate_marked_incomplete() {
         .set_default_response(ResponseTemplate::new("hello world from mock").with_usage_omitted())
         .await;
 
-    let response = stack.chat(&key, stream_body(MODEL, json!({}))).await;
+    let response = stack.chat_once(&key, stream_body(MODEL, json!({}))).await;
     assert_eq!(response.status_code(), 200, "{}", response.text());
     let text = response.text();
     assert!(text.contains("hello") && text.contains("[DONE]"));
@@ -218,7 +220,7 @@ async fn with_estimates_off_a_stream_without_provider_usage_publishes_nothing() 
         .set_default_response(ResponseTemplate::new("hello world from mock").with_usage_omitted())
         .await;
 
-    let response = stack.chat(&key, stream_body(MODEL, json!({}))).await;
+    let response = stack.chat_once(&key, stream_body(MODEL, json!({}))).await;
     assert_eq!(response.status_code(), 200, "{}", response.text());
     assert!(response.text().contains("[DONE]"));
     // `published_exactly` waits for a late record and fails on one.
@@ -238,7 +240,7 @@ async fn cached_prompt_tokens_reach_the_response_and_the_event_for_chat_and_stre
     let messages = json!([{"role": "user", "content": "hello world"}]);
 
     let response = stack
-        .chat(&key, json!({"model": MODEL, "messages": messages}))
+        .chat_once(&key, json!({"model": MODEL, "messages": messages}))
         .await;
     assert_eq!(response.status_code(), 200, "{}", response.text());
     let body: Value = response.json();
@@ -246,9 +248,12 @@ async fn cached_prompt_tokens_reach_the_response_and_the_event_for_chat_and_stre
         body["usage"]["prompt_tokens_details"]["cached_tokens"],
         cache_tokens
     );
+    // The plain request's record is written by a detached task: wait for it, so the streamed
+    // record is the second message.
+    stack.published(1).await;
 
     let response = stack
-        .chat(
+        .chat_once(
             &key,
             json!({"model": MODEL, "messages": messages, "stream": true,
                 "stream_options": {"include_usage": true}}),
@@ -297,7 +302,7 @@ async fn responses_report_cached_tokens_in_the_object_and_in_the_event() {
             "stream": stream, "store": false, "model": MODEL})
     };
 
-    let response = stack.post(&key, "/v1/responses", request(false)).await;
+    let response = stack.post_once(&key, "/v1/responses", request(false)).await;
     assert_eq!(response.status_code(), 200, "{}", response.text());
     let object: Value = response.json();
     assert_eq!(object["status"], "completed");
@@ -306,7 +311,7 @@ async fn responses_report_cached_tokens_in_the_object_and_in_the_event() {
         cache_tokens
     );
 
-    let response = stack.post(&key, "/v1/responses", request(true)).await;
+    let response = stack.post_once(&key, "/v1/responses", request(true)).await;
     assert_eq!(response.status_code(), 200, "{}", response.text());
     let text = response.text();
     assert!(text.contains("response.completed"), "{text}");
@@ -332,7 +337,7 @@ async fn a_first_upstream_error_is_an_http_error_before_the_stream_starts() {
         }))
         .await;
 
-    let response = stack.chat(&key, stream_body(MODEL, json!({}))).await;
+    let response = stack.chat_once(&key, stream_body(MODEL, json!({}))).await;
     assert_eq!(response.status_code(), 400, "{}", response.text());
     assert_eq!(
         response
@@ -360,7 +365,7 @@ async fn the_first_upstream_chunk_is_forwarded_unmodified() {
         .await;
 
     let response = stack
-        .chat(
+        .chat_once(
             &key,
             stream_body(
                 MODEL,

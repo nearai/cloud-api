@@ -5777,6 +5777,46 @@ mod tests {
     }
 
     #[test]
+    fn fleet_pinned_key_acquires_only_its_replica_and_fails_closed() {
+        // Given: two replicas holding different E2EE public keys.
+        let provider = rotation_provider(2);
+        provider.fleet.set_backend_keys(HashMap::from([
+            ("key-x".to_string(), vec![0]),
+            ("key-y".to_string(), vec![1]),
+        ]));
+
+        // When: many requests pinned to key X acquire through the routing entry
+        // point, held open so load spillover is exercised, with both populated
+        // and empty (hash-routed) message lists.
+        let mut leases = Vec::new();
+        for n in 0..12 {
+            let populated = vec![user_msg(&format!("synthetic prompt {n}"))];
+            leases.push(
+                provider
+                    .fleet
+                    .acquire_index_with_hash(&populated, Some("KEY-X"), None)
+                    .expect("rotation active"),
+            );
+            leases.push(
+                provider
+                    .fleet
+                    .acquire_index_with_hash(&[], Some("KEY-X"), Some(&format!("hash-{n}")))
+                    .expect("rotation active"),
+            );
+        }
+
+        // Then: only the replica holding key X is ever leased.
+        assert!(leases.iter().all(|lease| lease.index() == 0));
+
+        // And: once that replica is the one already tried, the pinned group is
+        // exhausted and no replica holding another key is offered.
+        assert!(provider
+            .fleet
+            .fallback_indices_for(0, Some("key-x"))
+            .is_empty());
+    }
+
+    #[test]
     fn fleet_unknown_key_warning_is_rate_limited() {
         // Given: a fresh Fleet and a fixed epoch-millisecond timestamp.
         let provider = rotation_provider(4);

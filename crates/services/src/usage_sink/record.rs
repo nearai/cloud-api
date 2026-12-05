@@ -333,6 +333,8 @@ pub struct Built {
 pub struct BuiltUsage {
     pub built: Built,
     pub record: UsageRecord,
+    /// The meters sent with a quantity and no admitted price (left out of the gross).
+    pub unpriced: Vec<Meter>,
 }
 
 fn encode<T: serde::Serialize>(kind: RecordKind, record: &T) -> Result<Arc<str>, BuildError> {
@@ -345,32 +347,51 @@ fn encode<T: serde::Serialize>(kind: RecordKind, record: &T) -> Result<Arc<str>,
     Ok(Arc::from(body))
 }
 
-/// The unpriced-meter rule: an attempt that measured a quantity of a meter its candidate's
-/// admitted price list does not price cannot be billed by this producer. The ledger rejects a
-/// usage record whose producer gross differs from its own computation as a final
-/// `cost_mismatch`, so a record that left such a line out of its gross would lose the whole
-/// charge. Such a record is therefore not built (`UnpricedMeter`, counted per meter). A meter
-/// with no price and no quantity adds nothing to either computation and is allowed.
+/// What the producer does with a line whose meter has a quantity but no admitted price.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnpricedMeterPolicy {
+    /// Send the record with the line and its quantity, leave the line out of the producer's
+    /// gross, and count it (spec v1.5.4 producer pricing: the producer's gross is advisory,
+    /// the ledger prices every line from its catalog and parks a record it cannot price).
+    Publish,
+    /// Build no record for the attempt (`BuildError::UnpricedMeter`).
+    Refuse,
+}
+
+/// The unpriced-meter rule in force. One switch: the only place the policy is read.
+pub const UNPRICED_METER_POLICY: UnpricedMeterPolicy = UnpricedMeterPolicy::Publish;
+
+/// The unpriced-meter rule: the meters of `meters` that have a quantity and no price in the
+/// candidate's admitted list. Under [`UnpricedMeterPolicy::Publish`] they are returned (sent,
+/// left out of the gross, counted by the caller); under `Refuse` the record is not built. A
+/// meter with no price and no quantity adds nothing to any gross and is never reported.
 fn unpriced_meter(
     meters: &[MeterLine],
     prices: &[ev::admit::MeterPrice],
-) -> Result<(), BuildError> {
+    policy: UnpricedMeterPolicy,
+) -> Result<Vec<Meter>, BuildError> {
     let unpriced: Vec<Meter> = meters
         .iter()
         .filter(|line| line.qty > 0 && !prices.iter().any(|price| price.meter == line.meter))
         .map(|line| line.meter)
         .collect();
-    if unpriced.is_empty() {
-        Ok(())
-    } else {
-        Err(BuildError::UnpricedMeter(unpriced))
+    match policy {
+        UnpricedMeterPolicy::Refuse if !unpriced.is_empty() => {
+            Err(BuildError::UnpricedMeter(unpriced))
+        }
+        _ => Ok(unpriced),
     }
 }
 
-/// The gross of `meters` at the candidate's prices, with the events crate's line rounding and
-/// sum. Every line with a quantity has a price ([`unpriced_meter`] is checked first).
-fn gross_nano(meters: &[MeterLine], prices: &[ev::admit::MeterPrice]) -> Result<i64, BuildError> {
-    unpriced_meter(meters, prices)?;
+/// The producer's gross of `meters`: the events crate's line rounding and sum over the lines
+/// the candidate's admitted list prices, and the meters it did not price
+/// ([`unpriced_meter`]).
+fn gross_nano(
+    meters: &[MeterLine],
+    prices: &[ev::admit::MeterPrice],
+    policy: UnpricedMeterPolicy,
+) -> Result<(i64, Vec<Meter>), BuildError> {
+    let unpriced = unpriced_meter(meters, prices, policy)?;
     let mut lines = Vec::with_capacity(meters.len());
     for line in meters {
         if let Some(price) = prices.iter().find(|price| price.meter == line.meter) {
@@ -382,7 +403,7 @@ fn gross_nano(meters: &[MeterLine], prices: &[ev::admit::MeterPrice]) -> Result<
     if !money::is_json_safe(gross) {
         return Err(BuildError::Overflow);
     }
-    Ok(gross)
+    Ok((gross, unpriced))
 }
 
 /// The usage record of `attempt`. `usage` is what the attempt measured; `None` builds the
@@ -411,9 +432,9 @@ pub fn usage_record(
         .get(candidate.price_idx as usize)
         .ok_or(BuildError::Attempt)?;
     let first = attempt == facts.first_attempt;
-    let gross = match usage {
-        Some(usage) => gross_nano(&usage.meters, prices)?,
-        None => 0,
+    let (gross, unpriced) = match usage {
+        Some(usage) => gross_nano(&usage.meters, prices, UNPRICED_METER_POLICY)?,
+        None => (0, Vec::new()),
     };
     let occurred_at = usage.map_or_else(now, |usage| usage.occurred_at);
     let org_id = allowed.org_id.0;
@@ -484,6 +505,7 @@ pub fn usage_record(
             is_final,
         },
         record,
+        unpriced,
     })
 }
 

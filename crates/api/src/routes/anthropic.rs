@@ -2304,6 +2304,7 @@ redact-thinking-2026-02-12";
                     &"0".repeat(40),
                 )
                 .unwrap(),
+                drain: std::time::Duration::from_secs(60),
             },
             sink.clone(),
             sink.clone(),

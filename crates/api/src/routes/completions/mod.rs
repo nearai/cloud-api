@@ -317,6 +317,14 @@ pub(super) async fn record_usage_before_response(
                 return Ok(());
             }
             Ok(Err(_)) => "write_error",
+            // A published record keeps going on its own task past this limit (topic retries,
+            // then the spill queue), so the response is delivered and its charge lands when
+            // that publish ends; sending the same bytes again would only add a copy.
+            Err(_) if plan.is_publish() => {
+                services::usage_sink::count_still_publishing();
+                outcome.disarm();
+                return Ok(());
+            }
             Err(_) => "timeout",
         };
         if attempt == 1 {

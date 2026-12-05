@@ -130,8 +130,18 @@ async fn start_server(
     let result = server.await;
     // Requests are done: wait for the usage messages still being published. Nothing is
     // waited for with the default database sink.
-    if services::usage_sink::installed().is_some() {
-        services::detached::join().await;
+    // Bounded: the container's stop grace must exceed USAGE_EVENTS_DRAIN_SECONDS.
+    if let Some(router) = services::usage_sink::installed() {
+        if tokio::time::timeout(router.drain_timeout(), services::detached::join())
+            .await
+            .is_err()
+        {
+            tracing::error!(
+                still_running = services::detached::live(),
+                error_kind = "usage_drain_timeout",
+                "Shutdown stopped waiting for records still being published"
+            );
+        }
     }
     match result {
         Ok(_) => {

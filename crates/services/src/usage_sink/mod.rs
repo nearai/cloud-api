@@ -55,7 +55,8 @@ pub const METRIC_PUBLISH_EXHAUSTED: &str = "cloud_api.usage_sink.publish_exhaust
 /// `record` (`usage_final`, `usage`, `telemetry`). Alert on any count.
 pub const METRIC_RECORD_INVALID: &str = "cloud_api.usage_sink.record_invalid";
 /// A meter with a quantity that the attempt's admitted price list does not price, by
-/// `meter`. The record is not sent (the unpriced-meter rule in `record`).
+/// `meter` and `model`. The record is sent with the line, which its producer gross leaves
+/// out (the unpriced-meter rule in `record`). Should page.
 pub const METRIC_UNPRICED_METER: &str = "cloud_api.usage_sink.unpriced_meter";
 /// A usage the request could not take, by `kind` ([`RecordError`] kinds).
 pub const METRIC_RECORD_REFUSED: &str = "cloud_api.usage_sink.record_refused";
@@ -67,6 +68,11 @@ pub const METRIC_ATTEMPT_MISMATCH: &str = "cloud_api.usage_sink.attempt_mismatch
 /// `producer_retry` (T1: `H >= producer_retry + spill_retention + dlq_redrive_window`).
 pub const PRODUCER_RETRY: Duration = Duration::from_secs(30);
 
+/// How long the shutdown drain waits by default: one record's whole publish budget under an
+/// outage with the default 5 attempts (`PRODUCER_RETRY` on the topic, then 5 spill sends of at
+/// most `SEND_TIMEOUT` = 55 s), plus a margin. The container's stop grace must be longer.
+pub const DEFAULT_DRAIN: Duration = Duration::from_secs(60);
+
 #[derive(Debug, Clone)]
 pub struct UsageSinkConfig {
     pub max_attempts: u32,
@@ -76,6 +82,8 @@ pub struct UsageSinkConfig {
     pub credentials_url: String,
     pub region: String,
     pub producer: Producer,
+    /// The most the shutdown drain waits for records still being published.
+    pub drain: Duration,
 }
 
 const REQUIRED: [&str; 10] = [
@@ -111,6 +119,15 @@ impl UsageSinkConfig {
                 .ok_or("USAGE_EVENTS_MAX_ATTEMPTS must be a whole number from 1 to 20")?,
             None => 5,
         };
+        let drain = match get("USAGE_EVENTS_DRAIN_SECONDS") {
+            Some(value) => value
+                .parse::<u64>()
+                .ok()
+                .filter(|n| (1..=600).contains(n))
+                .map(Duration::from_secs)
+                .ok_or("USAGE_EVENTS_DRAIN_SECONDS must be a whole number from 1 to 600")?,
+            None => DEFAULT_DRAIN,
+        };
         let missing: Vec<&str> = REQUIRED
             .into_iter()
             .filter(|name| get(name).is_none())
@@ -138,6 +155,7 @@ impl UsageSinkConfig {
             credentials_url,
             region: value("USAGE_EVENTS_REGION"),
             producer,
+            drain,
         })
     }
 }
@@ -167,6 +185,7 @@ fn check_credentials_url(value: &str) -> Result<(), String> {
 /// The publisher, shared by every writer of usage.
 pub struct UsageSinkRouter {
     max_attempts: u32,
+    drain: Duration,
     producer: Producer,
     sink: Arc<dyn UsageSink>,
     spill: Arc<dyn SpillSink>,
@@ -188,6 +207,7 @@ impl UsageSinkRouter {
     ) -> Self {
         Self {
             max_attempts: config.max_attempts,
+            drain: config.drain,
             producer: config.producer,
             batcher: batch::Batcher::start(sink.clone(), metrics.clone()),
             sink,
@@ -196,6 +216,11 @@ impl UsageSinkRouter {
             outcomes: outcomes::PublishOutcomes::default(),
             signatures: signatures::SignatureOutbox::default(),
         }
+    }
+
+    /// The most the shutdown drain waits for records still being published.
+    pub fn drain_timeout(&self) -> Duration {
+        self.drain
     }
 
     /// The incarnation every record of this process carries.
@@ -337,24 +362,36 @@ impl UsageSinkRouter {
         }));
     }
 
-    fn count_unpriced(&self, meters: &[cloud_platform_events::registry::Meter]) {
-        for meter in meters {
+    /// Counts each meter `built` sent with no admitted price, by `meter` and `model` (the
+    /// catalog name). It should page: the ledger parks a record it cannot price either.
+    fn count_unpriced(&self, built: &record::BuiltUsage) {
+        let model = format!("model:{}", built.record.payload.model_id);
+        for meter in &built.unpriced {
             self.metrics.record_count(
                 METRIC_UNPRICED_METER,
                 1,
-                &[&format!("meter:{}", meter.as_str())],
+                &[&format!("meter:{}", meter.as_str()), &model],
             );
         }
     }
 
-    fn count_build_failure(&self, facts: &AdmissionFacts, attempt: u16, error: &BuildError) {
-        if let BuildError::UnpricedMeter(meters) = error {
-            self.count_unpriced(meters);
-        }
+    /// Counts a record that could not be built, by `kind` and `record` (`usage_final`,
+    /// `usage`, `telemetry`). `record:usage_final` must page: that request's own final was
+    /// replaced by a `not_billed` one, so its last attempt is not billed.
+    fn count_build_failure(
+        &self,
+        facts: &AdmissionFacts,
+        attempt: u16,
+        record: &str,
+        error: &BuildError,
+    ) {
         self.metrics.record_count(
             METRIC_RECORD_INVALID,
             1,
-            &[&format!("kind:{}", error.kind())],
+            &[
+                &format!("kind:{}", error.kind()),
+                &format!("record:{record}"),
+            ],
         );
         // The manifest path is a field name, never a value.
         let path = match error {
@@ -403,6 +440,16 @@ pub fn count_unpublished(reason: &str) {
         router
             .metrics
             .record_count(METRIC_PUBLISH_EXHAUSTED, 1, &[&format!("result:{reason}")]);
+    }
+}
+
+/// Counts a route that stopped waiting for its records (its own time limit) while their
+/// publish goes on in the background, as `published{result:route_stopped_waiting}`.
+pub fn count_still_publishing() {
+    if let Some(router) = installed() {
+        router
+            .metrics
+            .record_count(METRIC_PUBLISHED, 1, &["result:route_stopped_waiting"]);
     }
 }
 

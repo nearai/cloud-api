@@ -25,6 +25,14 @@ pub enum Plan {
     },
 }
 
+impl Plan {
+    /// Whether the plan publishes records (on a task of their own) rather than writing to the
+    /// database.
+    pub fn is_publish(&self) -> bool {
+        matches!(self, Self::Publish { .. })
+    }
+}
+
 /// Decides how `request` is written. `ticket` is the usage of the admitted request it bills,
 /// taken when its work started; `model_name` is the canonical name of the model the route
 /// resolved. With a destination installed the usage is recorded against its request's
@@ -116,12 +124,21 @@ async fn publish_plan(
             "Usage sink is not available".to_string(),
         ));
     };
+    // The publish runs on a task of its own, to the end of its own budget (the topic
+    // retries, then the spill queue): a route that stops waiting (its own time limit, or the
+    // client went away and the handler was dropped) only stops the wait. The request is
+    // already closed, so nothing else would publish its records.
     let records = records.to_vec();
-    let sent = crate::detached::track({
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return Err(UsageError::InternalError(
+            "Usage sink is not available".to_string(),
+        ));
+    };
+    let task = runtime.spawn(crate::detached::track({
         let router = router.clone();
         async move { router.publish_capped(&records, attempts_cap).await }
-    })
-    .await;
+    }));
+    let sent = task.await.unwrap_or(Err(super::SinkError));
     match sent {
         Ok(()) => {
             router

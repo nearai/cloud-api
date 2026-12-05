@@ -238,7 +238,7 @@ async fn a_ticket_is_the_request_in_scope_and_follows_a_spawn_that_carries_it() 
 }
 
 #[tokio::test]
-async fn an_unpriced_meter_holds_the_request_unbilled_rather_than_billing_part_of_it() {
+async fn an_unpriced_meter_is_published_and_counted_by_meter_and_model() {
     use cloud_platform_events::registry::{Meter, MeterUnit};
     let installed = install_sink(1);
     let usage = RequestUsage::new(installed.router.clone(), facts(1, 0, Tier::Headroom));
@@ -248,14 +248,10 @@ async fn an_unpriced_meter_holds_the_request_unbilled_rather_than_billing_part_o
         qty: 3,
         unit: MeterUnit::Token,
     });
-    assert!(matches!(
-        usage.record(measured),
-        Err(RecordError::Build(BuildError::UnpricedMeter(_)))
-    ));
-    drop(usage);
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    // Neither a partial record nor a not_billed final: the request is held, and counted.
-    assert!(installed.sink.sent_to(Destination::Usage).is_empty());
+    let records = usage.record(measured).unwrap();
+    publish(&installed.router, records).await;
+    let published = usage_records(&installed.sink, 1).await;
+    assert_eq!(published[0].payload.meters.len(), 3);
     let counted: Vec<_> = installed
         .metrics
         .get_metrics()
@@ -263,5 +259,40 @@ async fn an_unpriced_meter_holds_the_request_unbilled_rather_than_billing_part_o
         .filter(|m| m.name == crate::usage_sink::METRIC_UNPRICED_METER)
         .map(|m| m.tags)
         .collect();
-    assert_eq!(counted, vec![vec!["meter:cache_write_tokens".to_string()]]);
+    assert_eq!(
+        counted,
+        vec![vec![
+            "meter:cache_write_tokens".to_string(),
+            "model:org/canonical-model".to_string()
+        ]]
+    );
+}
+
+/// A final that cannot be built is replaced by a `not_billed` one for the same attempt, so the
+/// request still ends and its reservation is released; the failure is counted to page.
+#[tokio::test]
+async fn a_final_that_cannot_be_built_is_replaced_by_a_not_billed_final() {
+    let installed = install_sink(1);
+    let usage = RequestUsage::new(installed.router.clone(), facts(1, 0, Tier::Headroom));
+    let mut measured = chat_usage(10, 5);
+    measured.model_id = "not a catalog id".into();
+    assert!(matches!(
+        usage.record(measured),
+        Err(RecordError::Build(BuildError::Manifest(_)))
+    ));
+    let published = usage_records(&installed.sink, 1).await;
+    assert_eq!(published.len(), 1);
+    assert_eq!(published[0].payload.status, UsageStatus::NotBilled);
+    assert!(published[0].payload.admission.is_final);
+    assert_eq!(published[0].payload.admission.billed_attempts, Some(vec![]));
+    let paged = installed
+        .metrics
+        .get_metrics()
+        .into_iter()
+        .filter(|m| {
+            m.name == crate::usage_sink::METRIC_RECORD_INVALID
+                && m.tags.contains(&"record:usage_final".to_string())
+        })
+        .count();
+    assert_eq!(paged, 1);
 }

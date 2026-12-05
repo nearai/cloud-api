@@ -197,7 +197,7 @@ fn a_holder_and_a_receipt_are_copied_verbatim_and_the_partition_key_stays_the_or
 }
 
 #[test]
-fn a_meter_with_a_quantity_and_no_admitted_price_is_never_billed_partially() {
+fn a_meter_with_no_admitted_price_is_sent_left_out_of_the_gross_and_reported() {
     let facts = facts(1, 0, Tier::Headroom);
     let mut usage = chat_usage(100, 0);
     usage.meters.push(MeterLine {
@@ -205,17 +205,36 @@ fn a_meter_with_a_quantity_and_no_admitted_price_is_never_billed_partially() {
         qty: 50,
         unit: MeterUnit::Token,
     });
-    let error = usage_record(&test_producer(), &facts, 0, Some(&usage), true, &[0]).unwrap_err();
-    assert_eq!(
-        error,
-        BuildError::UnpricedMeter(vec![Meter::CacheWriteTokens])
-    );
-    // A line with no quantity changes neither gross, so it may stay unpriced.
+    assert_eq!(UNPRICED_METER_POLICY, UnpricedMeterPolicy::Publish);
+    let built = usage_record(&test_producer(), &facts, 0, Some(&usage), true, &[0]).unwrap();
+    assert_eq!(built.unpriced, vec![Meter::CacheWriteTokens]);
+    let record = usage_of(&built.built.body);
+    // The line is sent with its quantity; the producer gross covers the priced lines only,
+    // and the cost is the crate's function of that gross (no reason 11).
+    assert_eq!(record.payload.meters, usage.meters);
+    let (gross, cost) = crate_cost(&facts, 0, &usage.meters[..2]);
+    assert_eq!(record.payload.gross_nano, gross);
+    assert_eq!(record.payload.admission.cost_micro, cost);
+    assert!(record.payload.admission_cost_matches());
+    // A line with no quantity is never reported.
     usage.meters[2].qty = 0;
     let built = usage_record(&test_producer(), &facts, 0, Some(&usage), true, &[0]).unwrap();
-    let record = usage_of(&built.built.body);
-    let (gross, _) = crate_cost(&facts, 0, &usage.meters[..2]);
-    assert_eq!(record.payload.gross_nano, gross);
+    assert!(built.unpriced.is_empty());
+    // The other policy builds no record.
+    let mut usage = chat_usage(100, 0);
+    usage.meters.push(MeterLine {
+        meter: Meter::CacheWriteTokens,
+        qty: 50,
+        unit: MeterUnit::Token,
+    });
+    assert_eq!(
+        unpriced_meter(
+            &usage.meters,
+            &facts.allowed.admission.prices[0],
+            UnpricedMeterPolicy::Refuse
+        ),
+        Err(BuildError::UnpricedMeter(vec![Meter::CacheWriteTokens]))
+    );
 }
 
 #[test]

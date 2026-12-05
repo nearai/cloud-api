@@ -92,7 +92,7 @@ async fn each_request_publishes_one_final_record_under_its_inference_id() {
 async fn a_record_the_topic_refuses_goes_to_the_spill_queue_and_the_request_succeeds() {
     let stack = Stack::start().await;
     let (key, _) = stack.tenant("spilled").await;
-    stack.usage.fail_next.store(1, Ordering::SeqCst);
+    stack.usage.fail_next_usage.store(1, Ordering::SeqCst);
 
     let response = stack.chat(&key, hello()).await;
     assert_eq!(response.status_code(), 200, "{}", response.text());

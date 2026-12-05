@@ -341,7 +341,7 @@ async fn a_plan_executed_twice_sends_identical_bytes() {
     let planned = plan(chat_request(ORG), Some(ticket_of(&installed)), "org/model")
         .await
         .unwrap();
-    installed.sink.fail_next.store(1, Ordering::SeqCst);
+    installed.sink.fail_next_usage.store(1, Ordering::SeqCst);
     installed.sink.spill_down.store(true, Ordering::SeqCst);
     assert!(execute(&usage, &planned, Some(1)).await.is_err());
     assert!(execute(&usage, &planned, Some(1)).await.is_ok());
@@ -695,4 +695,58 @@ fn a_failed_write_is_labelled_from_a_fixed_set() {
         failure_kind_of(&internal("a value with an id in it")),
         "server_error"
     );
+}
+
+/// A route limit fires while the topic is still being retried (as a stream's 30 s usage cap
+/// does): the waiter stops, the publish goes on to the spill queue, and the request has
+/// exactly one final.
+#[tokio::test(start_paused = true)]
+async fn a_route_limit_stops_the_wait_not_the_publish() {
+    let installed = install_sink(5);
+    // Every topic send outlives its bound, so the topic phase takes the whole retry budget.
+    installed.sink.delay_ms.store(60_000, Ordering::SeqCst);
+    let usage = crate::test_utils::CapturingUsageService::new();
+    let waited = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        record(
+            &usage,
+            chat_request(ORG),
+            Some(ticket_of(&installed)),
+            "org/model",
+        ),
+    )
+    .await;
+    assert!(waited.is_err(), "the route stopped waiting");
+    crate::detached::join().await;
+    let spilled = installed.sink.spilled();
+    let finals: Vec<_> = spilled
+        .iter()
+        .map(|body| usage_of(body))
+        .filter(|record| record.payload.admission.is_final)
+        .collect();
+    assert_eq!(finals.len(), 1, "one final, spilled");
+    assert_eq!(finals[0].payload.status, UsageStatus::Ok);
+}
+
+/// The handler is dropped (the client went away) after its usage closed the request: the
+/// final is still published.
+#[tokio::test]
+async fn a_dropped_handler_still_publishes_its_final() {
+    let installed = install_sink(1);
+    installed.sink.delay_ms.store(100, Ordering::SeqCst);
+    let usage = crate::test_utils::CapturingUsageService::new();
+    {
+        let handler = record(
+            &usage,
+            chat_request(ORG),
+            Some(ticket_of(&installed)),
+            "org/model",
+        );
+        // Polled until the record is taken and its publish started, then dropped.
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(10), handler).await;
+    }
+    crate::detached::join().await;
+    let sent = installed.sink.sent_to(Destination::Usage);
+    assert_eq!(sent.len(), 1);
+    assert!(usage_of(&sent[0]).payload.admission.is_final);
 }

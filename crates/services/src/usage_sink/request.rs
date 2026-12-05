@@ -185,10 +185,14 @@ impl RequestUsage {
                 false,
                 &[],
             ) {
-                Ok(built) => out.push(built.built),
-                Err(error) => self
-                    .router
-                    .count_build_failure(&self.facts, *attempt, &error),
+                Ok(built) => {
+                    self.router.count_unpriced(&built);
+                    out.push(built.built);
+                }
+                Err(error) => {
+                    self.router
+                        .count_build_failure(&self.facts, *attempt, "usage", &error)
+                }
             }
         }
         match record::usage_record(
@@ -200,13 +204,34 @@ impl RequestUsage {
             &billed,
         ) {
             Ok(built) => {
+                self.router.count_unpriced(&built);
                 out.push(built.built);
                 state.last = Some((last, built.record));
                 Ok(out)
             }
             Err(error) => {
-                self.router.count_build_failure(&self.facts, last, &error);
-                // The plain records still go out; the final is what failed.
+                // Pages: a request without a final keeps its reservation until it is reaped.
+                self.router
+                    .count_build_failure(&self.facts, last, "usage_final", &error);
+                // The request still ends with a final, so its reservation is released: a
+                // `not_billed` one for the same attempt, listing the other billed attempts.
+                // The usage of the attempt whose record could not be built is not billed.
+                if state.usage.contains_key(&last) {
+                    let others: Vec<u16> = billed.iter().copied().filter(|a| *a != last).collect();
+                    match record::usage_record(producer, &self.facts, last, None, true, &others) {
+                        Ok(built) => {
+                            out.push(built.built);
+                            state.last = Some((last, built.record));
+                        }
+                        Err(fallback) => self.router.count_build_failure(
+                            &self.facts,
+                            last,
+                            "usage_final",
+                            &fallback,
+                        ),
+                    }
+                }
+                // The plain records and the fallback final still go out.
                 if !out.is_empty() {
                     self.router.spawn_publish(out);
                 }
@@ -259,9 +284,10 @@ impl Drop for RequestUsage {
         let status = state.http_status.unwrap_or(500);
         match record::telemetry_record(&self.router.producer, &self.facts, *attempt, status, last) {
             Ok(built) => self.router.spawn_publish(vec![built]),
-            Err(error) => self
-                .router
-                .count_build_failure(&self.facts, *attempt, &error),
+            Err(error) => {
+                self.router
+                    .count_build_failure(&self.facts, *attempt, "telemetry", &error)
+            }
         }
     }
 }

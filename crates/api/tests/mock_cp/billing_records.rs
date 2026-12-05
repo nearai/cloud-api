@@ -533,3 +533,30 @@ async fn system_one_publishes_its_tokens_under_its_request_id_and_retries_once()
     assert_eq!(stack.usage_offers() - attempts, 2);
     stack.published_exactly(2).await;
 }
+
+/// A route that records before its response stops waiting at its own limit (5 s) while the
+/// record is still being published: the response is delivered, and the publish ends on its
+/// own with the request's one final.
+#[tokio::test]
+async fn a_pre_response_route_delivers_when_its_publish_outlasts_its_limit() {
+    let stack = stack().await;
+    let (key, _) = stack.tenant("slowtopic").await;
+    // Longer than the route's 5 s limit, shorter than one topic call's own bound.
+    stack.usage.delay_ms.store(5_500, Ordering::SeqCst);
+    let started = std::time::Instant::now();
+    let response = ImageGeneration.send(&stack, &key).await;
+    assert_eq!(response.status_code(), 200, "{}", response.text());
+    assert!(started.elapsed() < std::time::Duration::from_millis(5_500));
+    for _ in 0..100 {
+        if !stack.usage.sent().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let records = stack.published_exactly(1).await;
+    assert_eq!(records[0]["payload"]["status"], "ok");
+    assert_eq!(
+        records[0]["payload"]["request_id"],
+        response.header("inference-id").to_str().unwrap()
+    );
+}

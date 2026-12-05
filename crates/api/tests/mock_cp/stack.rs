@@ -136,6 +136,7 @@ impl Stack {
                     "0123456789abcdef0123456789abcdef01234567",
                 )
                 .expect("a valid producer"),
+                drain: std::time::Duration::from_secs(60),
             },
             usage.clone(),
             usage.clone(),

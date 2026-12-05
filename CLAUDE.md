@@ -147,7 +147,7 @@ Each rule has one home; other files point to it rather than restating it.
 
 With the server running: Scalar UI at http://localhost:3000/docs, OpenAPI spec at http://localhost:3000/api-docs/openapi.json (generated from `utoipa` annotations).
 
-The list in `crates/api/src/openapi_deprecation.rs` marks operations as `deprecated` in that spec (documentation only; it changes no behavior). It now holds only `POST /v1/check_api_key`. Routes that moved to `nearai/cloud-platform` answer `410 Gone` and are not in the spec, so do not add them to the list; content and inference routes stay unmarked.
+The list in `crates/api/src/openapi_deprecation.rs` marks operations as `deprecated` in that spec (documentation only; it changes no behavior). It now holds only `POST /v1/check_api_key`. Routes that moved to the platform service answer `410 Gone` and are not in the spec, so do not add them to the list; content and inference routes stay unmarked.
 
 ## Troubleshooting
 

@@ -1,4 +1,4 @@
-use crate::{middleware::AuthenticatedUser, models::*};
+use crate::models::*;
 use inference_providers::{
     ChatCompletionParams, ChatMessage, FinishReason, MessageRole, StreamOptions,
 };
@@ -340,24 +340,6 @@ pub fn services_user_to_api_user_with_relations(
 
 // Organization-related conversions helper functions
 
-/// Convert services Organization to API OrganizationResponse
-pub fn services_org_to_api_org(
-    org: services::organization::ports::Organization,
-    role: crate::models::MemberRole,
-) -> crate::models::OrganizationResponse {
-    crate::models::OrganizationResponse {
-        id: org.id.0.to_string(),
-        name: org.name,
-        description: org.description,
-        owner_id: org.owner_id.0.to_string(),
-        settings: org.settings,
-        role,
-        is_active: org.is_active,
-        created_at: org.created_at,
-        updated_at: org.updated_at,
-    }
-}
-
 /// Convert API CreateOrganizationRequest to services request
 pub fn api_create_org_req_to_services(
     req: crate::models::CreateOrganizationRequest,
@@ -375,17 +357,6 @@ pub fn db_create_org_req_to_services(
     services::organization::ports::CreateOrganizationRequest {
         name: req.name,
         description: req.description,
-    }
-}
-
-/// Convert services MemberRole to API MemberRole
-pub fn services_role_to_api_role(
-    role: services::organization::ports::MemberRole,
-) -> crate::models::MemberRole {
-    match role {
-        services::organization::ports::MemberRole::Owner => crate::models::MemberRole::Owner,
-        services::organization::ports::MemberRole::Admin => crate::models::MemberRole::Admin,
-        services::organization::ports::MemberRole::Member => crate::models::MemberRole::Member,
     }
 }
 
@@ -431,68 +402,6 @@ pub fn services_member_to_db_member(
         role: member_role_to_db_role(member.role),
         joined_at: member.joined_at,
         invited_by: None, // Not available in ports model
-    }
-}
-
-/// Convert AuthenticatedUser to services UserId
-pub fn authenticated_user_to_user_id(user: AuthenticatedUser) -> services::UserId {
-    services::UserId(user.0.id)
-}
-
-/// Convert API key request to workspace services format
-pub fn api_key_req_to_workspace_services(
-    req: crate::models::CreateApiKeyRequest,
-    workspace_id: services::workspace::WorkspaceId,
-    created_by_user_id: services::UserId,
-) -> services::workspace::CreateApiKeyRequest {
-    services::workspace::CreateApiKeyRequest {
-        name: req.name,
-        expires_at: req.expires_at,
-        workspace_id,
-        created_by_user_id,
-        spend_limit: req.spend_limit.map(|limit| limit.amount),
-    }
-}
-
-/// Convert workspace services ApiKey to API response
-pub fn workspace_api_key_to_api_response(
-    api_key: services::workspace::ApiKey,
-) -> crate::models::ApiKeyResponse {
-    let spend_limit = api_key
-        .spend_limit
-        .map(|amount| crate::models::DecimalPrice {
-            amount,
-            scale: 9,
-            currency: "USD".to_string(),
-        });
-
-    let usage_decimal = api_key.usage.map(|amount| crate::models::DecimalPrice {
-        amount,
-        scale: 9,
-        currency: "USD".to_string(),
-    });
-
-    // Format key_prefix with "****" to indicate it's a partial key
-    let formatted_prefix = if api_key.key_prefix.len() > 6 {
-        format!("{}****", &api_key.key_prefix[..6])
-    } else {
-        format!("{}****", api_key.key_prefix)
-    };
-
-    crate::models::ApiKeyResponse {
-        id: api_key.id.0,
-        name: Some(api_key.name.clone()),
-        key: api_key.key,
-        key_prefix: formatted_prefix,
-        workspace_id: api_key.workspace_id.0.to_string(),
-        created_by_user_id: api_key.created_by_user_id.0.to_string(),
-        created_at: api_key.created_at,
-        last_used_at: api_key.last_used_at,
-        expires_at: api_key.expires_at,
-        spend_limit,
-        is_active: api_key.is_active,
-        deleted_at: api_key.deleted_at,
-        usage: usage_decimal,
     }
 }
 

@@ -2320,15 +2320,6 @@ pub struct OrganizationResponse {
     pub updated_at: Timestamp,
 }
 
-/// Paginated organizations list response
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct ListOrganizationsResponse {
-    pub organizations: Vec<OrganizationResponse>,
-    pub total: i64,
-    pub limit: i64,
-    pub offset: i64,
-}
-
 /// Member role enum for API
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, ToSchema)]
 #[serde(rename_all = "lowercase")]
@@ -2464,17 +2455,6 @@ pub struct UserWorkspaceResponse {
     pub organization_id: String,
     pub is_active: bool,
     pub created_at: Timestamp,
-}
-
-/// Refresh token response model
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct RefreshTokenResponse {
-    pub id: String,
-    pub user_id: String,
-    pub created_at: Timestamp,
-    pub expires_at: Timestamp,
-    pub ip_address: Option<String>,
-    pub user_agent: String,
 }
 
 /// Access token + refresh token response model
@@ -2688,15 +2668,6 @@ impl From<AdminServiceResponse> for ServiceResponse {
             updated_at: admin.updated_at,
         }
     }
-}
-
-/// Response for public service list endpoint
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
-pub struct ServiceListResponse {
-    pub services: Vec<ServiceResponse>,
-    pub limit: i64,
-    pub offset: i64,
-    pub total: i64,
 }
 
 /// Model with pricing information for admin listing

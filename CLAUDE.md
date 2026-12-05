@@ -8,7 +8,7 @@ Guidance for Claude Code and other agents working in this repository. Topic rule
 
 ## Privacy comes first
 
-This service runs in a Trusted Execution Environment, and customer trust depends on never exposing customer data. **IMPORTANT: before adding or changing any log, metric label, or `Debug` output, follow `.claude/rules/privacy-logging.md`.** It defines what may be logged (IDs, counts, latencies, error codes) and what never may (credentials and customer content).
+This service runs in a Trusted Execution Environment, and customer trust depends on never exposing customer data. **IMPORTANT: before adding or changing any log, metric label, or `Debug` output, follow `.claude/rules/privacy-logging.md`.** It defines what may be logged (IDs, counts, latencies, error codes) and what never may (credentials and customer content). Customer content also never goes in an outbound call other than to the inference provider; `scripts/check_zdr_logging.py` and the canary test in `crates/api/tests/mock_cp/` enforce it.
 
 Also: API keys and session tokens are SHA-256 hashed before storage, customer data is encrypted at rest and in transit, authentication flows use HTTPS/TLS, and secrets never go into the repository.
 
@@ -139,7 +139,7 @@ Each rule has one home; other files point to it rather than restating it.
 
 | File | Applies to | Covers |
 |---|---|---|
-| `.claude/rules/privacy-logging.md` | `crates/**/*.rs` | what may and may not be logged |
+| `.claude/rules/privacy-logging.md` | `crates/**/*.rs` | what may and may not be logged; zero retention of request content on every outbound channel |
 | `.claude/rules/architecture.md` | `crates/**/*.rs` | layers, extending existing seams, errors, runtime config, file size |
 | `.claude/rules/rust-correctness.md` | `crates/**/*.rs` | panics, untrusted input, fail-closed, async, races, rolling deploys |
 | `.claude/rules/database.md` | `crates/database/**`, `ports.rs`, moved services and routes | database freeze, typed parsing vs migrations, migration mechanics, queries |

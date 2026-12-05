@@ -33,6 +33,22 @@ tracing::info!("Creating conversation: {}", conversation.title);
 tracing::warn!("Invalid input: {}", user_input);
 ```
 
+## Zero retention: content never leaves the request
+
+Request and response content (messages, prompts, completions, tool arguments and results, files, images, and URLs taken from a request body) is held only for the duration of the request. It may go to the inference provider and back to the client. It must not appear in:
+
+- any log line, metric label, trace attribute, or `Debug` output, at any level;
+- any other outbound call: cloud-platform requests (admission, key check, catalog, signatures), usage and signature queue messages, placement or cache writes, database writes.
+
+Allowed on those channels: ids, counts, lengths, model name, status codes, error kinds, routing headers such as stickiness keys.
+
+Enforced by two checks, so a new field or log line cannot slip through review:
+
+- `scripts/check_zdr_logging.py` (lint job) rejects logging macros that format a request, body, messages, prompt, params, payload or response value, and `#[instrument]` without `skip_all`. Log an id, a count or a length instead.
+- `crates/api/tests/mock_cp/zdr_canary.rs` puts a unique marker in every content field and in the provider's answer, then searches all tracing output and everything the mock cloud-platform and usage queue received. A new outbound call carrying request content fails it; a new outbound call at all fails the per-request allow-list (`TODAY_PER_REQUEST_CALLS` in `tests/mock_cp/cp.rs`), which only shrinks.
+
+When a new request field is added, add it to the canary's request body in the same PR.
+
 ## Hidden leaks to check
 
 - `{:?}` on a request, message, or config struct prints every field. Log the ID instead, or derive a redacted `Debug`.

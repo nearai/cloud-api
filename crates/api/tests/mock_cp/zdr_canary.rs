@@ -140,6 +140,9 @@ async fn request_and_response_content_never_leaves_through_logs_or_outbound_call
     let response = stack.chat(&key, content_fields(&marker)).await;
     assert!(response.status_code().is_server_error() || response.status_code().is_client_error());
 
+    // Only the allow-listed calls were made, whatever the content.
+    stack.cp.assert_only_calls(0, crate::cp::TODAY_PER_REQUEST_CALLS).await;
+
     // Positive controls: the provider saw the content, and logging was on.
     let seen = format!("{:?}", stack.provider.last_chat_params().await);
     assert!(seen.contains(&marker), "provider receives the content");

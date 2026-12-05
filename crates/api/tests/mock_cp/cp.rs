@@ -14,6 +14,17 @@ use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 /// The credit refusal body cloud-platform sends with a 402.
 pub const NO_CREDITS_BODY: &str = r#"{"error":{"message":"No credits available. Please purchase credits to use the API.","type":"no_credits","param":null,"code":null}}"#;
 
+/// Cloud-platform calls one inference request may make today. The target contract is exactly
+/// one admission call before dispatch and nothing after it; shrink this list as calls go.
+pub const TODAY_PER_REQUEST_CALLS: &[&str] = &[
+    "POST /v1/check_api_key",
+    "GET /v1/internal/catalog/model-lookup",
+    "GET /v1/internal/catalog/models",
+    "GET /v1/internal/catalog/model-names",
+    "GET /v1/internal/catalog/model-access",
+    "PUT /v1/internal/chat-signatures",
+];
+
 /// A well formed key (`sk-` and 32 more characters) from a short label.
 pub fn key(label: &str) -> String {
     format!("sk-{label:0>32}")
@@ -323,6 +334,31 @@ impl MockCp {
             .into_iter()
             .filter(|r| r.method.as_str() == http_method && r.url.path() == request_path)
             .collect()
+    }
+
+    /// How many requests have arrived; pass it to [`Self::outbound_since`] to scope a check
+    /// to one client request.
+    pub async fn mark(&self) -> usize {
+        self.requests().await.len()
+    }
+
+    /// The `METHOD path` of each cloud-platform call made after `mark`, in arrival order.
+    pub async fn outbound_since(&self, mark: usize) -> Vec<String> {
+        self.requests()
+            .await
+            .iter()
+            .skip(mark)
+            .map(|r| format!("{} {}", r.method, r.url.path()))
+            .collect()
+    }
+
+    /// Fails unless every cloud-platform call after `mark` is on `allowed`. This is the
+    /// per-request egress allow-list: today's contract is [`TODAY_PER_REQUEST_CALLS`]; the
+    /// target contract is a single admission call, so tightening is a one-line change.
+    pub async fn assert_only_calls(&self, mark: usize, allowed: &[&str]) {
+        let made = self.outbound_since(mark).await;
+        let extra: Vec<_> = made.iter().filter(|c| !allowed.contains(&c.as_str())).collect();
+        assert!(extra.is_empty(), "unexpected outbound calls {extra:?} (allowed {allowed:?})");
     }
 
     /// The bearer token each matching request carried, in arrival order.

@@ -357,8 +357,14 @@ impl MockCp {
     /// target contract is a single admission call, so tightening is a one-line change.
     pub async fn assert_only_calls(&self, mark: usize, allowed: &[&str]) {
         let made = self.outbound_since(mark).await;
-        let extra: Vec<_> = made.iter().filter(|c| !allowed.contains(&c.as_str())).collect();
-        assert!(extra.is_empty(), "unexpected outbound calls {extra:?} (allowed {allowed:?})");
+        let extra: Vec<_> = made
+            .iter()
+            .filter(|c| !allowed.contains(&c.as_str()))
+            .collect();
+        assert!(
+            extra.is_empty(),
+            "unexpected outbound calls {extra:?} (allowed {allowed:?})"
+        );
     }
 
     /// The bearer token each matching request carried, in arrival order.
@@ -385,7 +391,9 @@ mod tests {
     /// The grant fixture is exactly what the production decoder reads.
     #[test]
     fn grant_fixture_decodes_with_the_production_type() {
-        let grant = GrantFixture::tenant().allowed_models(&["m"]).concurrent_limit(3);
+        let grant = GrantFixture::tenant()
+            .allowed_models(&["m"])
+            .concurrent_limit(3);
         let decoded: database::cp_client::Grant = serde_json::from_value(grant.json()).unwrap();
         assert_eq!(decoded.organization_id, grant.organization_id.to_string());
         assert_eq!(decoded.allowed_models, Some(vec!["m".to_string()]));

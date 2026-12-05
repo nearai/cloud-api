@@ -163,10 +163,16 @@ impl Stack {
         for _ in 0..200 {
             let sent = self.usage.sent();
             if sent.len() >= count {
-                return sent.iter().map(|b| serde_json::from_str(b).unwrap()).collect();
+                return sent
+                    .iter()
+                    .map(|b| serde_json::from_str(b).unwrap())
+                    .collect();
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        panic!("expected {count} usage messages, got {}", self.usage.sent().len());
+        panic!(
+            "expected {count} usage messages, got {}",
+            self.usage.sent().len()
+        );
     }
 }

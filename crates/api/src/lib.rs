@@ -21,7 +21,7 @@ use crate::{
     middleware::{auth::auth_middleware_with_api_key, auth_middleware, AuthState},
     openapi::ApiDoc,
     routes::{
-        api::{build_management_router, AppState},
+        api::AppState,
         attestation::{self, get_attestation_report, get_signature},
         auth::{github_login, google_login, login_page, oauth_callback, StateStore},
         billing::{get_billing_costs, BillingRouteState},
@@ -1201,11 +1201,6 @@ pub fn build_app_with_config_and_options(
         rate_limit_state.clone(),
     );
 
-    let management_routes = build_management_router(
-        app_state.clone(),
-        auth_components.auth_state_middleware.clone(),
-    );
-
     let removed_read_routes = routes::unsupported::removed_read_routes();
     let removed_write_routes = routes::unsupported::removed_write_routes();
 
@@ -1225,11 +1220,6 @@ pub fn build_app_with_config_and_options(
         AdminRouteServices {
             object_encryption_state: domain_services.object_encryption_state.clone(),
         },
-    );
-
-    let billing_routes = build_billing_routes(
-        domain_services.usage_service.clone(),
-        &auth_components.auth_state_middleware,
     );
 
     // Build OpenAPI and documentation routes
@@ -1267,13 +1257,11 @@ pub fn build_app_with_config_and_options(
                 .merge(completion_routes)
                 .merge(response_routes)
                 .merge(unsupported_openai_routes)
-                .merge(management_routes)
                 .merge(removed_read_routes)
                 .merge(removed_write_routes)
                 .merge(attestation_routes.clone())
                 .merge(model_routes)
                 .merge(admin_routes)
-                .merge(billing_routes)
                 .merge(gateway_routes)
                 .merge(internal_routes)
                 .merge(health_routes)
@@ -2166,25 +2154,6 @@ mod tests {
     use crate::attested_3p_startup::{CHUTES_SUPPORTED_FEATURES, CHUTES_SUPPORTED_SAMPLING_PARAMS};
     use crate::openapi::ApiDoc;
 
-    /// State whose repositories hold an uninitialized pool: any database use panics.
-    fn offline_auth_state() -> AuthState {
-        let pool = database::DbPool::uninitialized();
-        AuthState::new(
-            Arc::new(OAuthManager::new(None, None).unwrap()),
-            Arc::new(MockAuthService {
-                apikey_repository: Arc::new(database::repositories::ApiKeyRepository::new(
-                    pool.clone(),
-                )),
-            }),
-            Arc::new(database::repositories::WorkspaceRepository::new(
-                pool.clone(),
-            )),
-            Arc::new(AdminAccessTokenRepository::new(pool)),
-            Vec::new(),
-            String::new(),
-        )
-    }
-
     async fn status_and_body(
         app: Router,
         method: axum::http::Method,
@@ -2213,25 +2182,9 @@ mod tests {
         )
     }
 
-    #[tokio::test]
-    async fn removed_read_routes_return_static_410_without_auth_or_database() {
-        use axum::http::Method;
-        let removed = [
-            (Method::GET, "/v1/organizations"),
-            (Method::GET, "/v1/organizations/o/usage/history"),
-            (Method::GET, "/v1/organizations/o/usage/by-model"),
-            (Method::GET, "/v1/organizations/o/usage/metrics"),
-            (Method::GET, "/v1/organizations/o/usage/timeseries"),
-            (Method::GET, "/v1/organizations/o/workspaces"),
-            (Method::GET, "/v1/workspaces/w/api-keys"),
-            (Method::GET, "/v1/workspaces/w/api-keys/k/usage/history"),
-            (Method::GET, "/v1/organizations/o/credit/transfers"),
-            (Method::GET, "/v1/organizations/o/credit/transfer/capacity"),
-            (Method::GET, "/v1/services"),
-            (Method::GET, "/v1/services/web_search"),
-        ];
-        for (method, path) in removed {
-            let app = Router::new().nest("/v1", routes::unsupported::removed_read_routes());
+    async fn assert_static_410(router: Router, routes: &[(axum::http::Method, &str)]) {
+        for (method, path) in routes {
+            let app = Router::new().nest("/v1", router.clone());
             let (status, headers, body) = status_and_body(app, method.clone(), path).await;
             assert_eq!(status, StatusCode::GONE, "{method} {path}");
             assert_eq!(headers["x-should-retry"], "false", "{method} {path}");
@@ -2247,62 +2200,106 @@ mod tests {
                 "{method} {path}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn removed_read_routes_return_static_410_without_auth_or_database() {
+        use axum::http::Method;
+        assert_static_410(
+            routes::unsupported::removed_read_routes(),
+            &[
+                (Method::GET, "/v1/organizations"),
+                (Method::GET, "/v1/organizations/o/usage/history"),
+                (Method::GET, "/v1/organizations/o/usage/by-model"),
+                (Method::GET, "/v1/organizations/o/usage/metrics"),
+                (Method::GET, "/v1/organizations/o/usage/timeseries"),
+                (Method::GET, "/v1/organizations/o/workspaces"),
+                (Method::GET, "/v1/workspaces/w/api-keys"),
+                (Method::GET, "/v1/workspaces/w/api-keys/k/usage/history"),
+                (Method::GET, "/v1/organizations/o/credit/transfers"),
+                (Method::GET, "/v1/organizations/o/credit/transfer/capacity"),
+                (Method::GET, "/v1/services"),
+                (Method::GET, "/v1/services/web_search"),
+            ],
+        )
+        .await;
     }
 
     #[tokio::test]
     async fn removed_write_routes_return_static_410_without_auth_or_database() {
         use axum::http::Method;
-        let removed = [
-            (Method::POST, "/v1/organizations"),
-            (Method::POST, "/v1/organizations/o/workspaces"),
-            (Method::POST, "/v1/workspaces/w/api-keys"),
-            (Method::DELETE, "/v1/workspaces/w/api-keys/k"),
-            (Method::PATCH, "/v1/workspaces/w/api-keys/k"),
-            (Method::PATCH, "/v1/workspaces/w/api-keys/k/spend-limit"),
-            (Method::POST, "/v1/organizations/o/credit/transfer"),
-            (Method::POST, "/v1/users/me/access-tokens"),
-            (Method::GET, "/v1/auth/login"),
-            (Method::GET, "/v1/auth/github"),
-            (Method::GET, "/v1/auth/google"),
-            (Method::GET, "/v1/auth/callback"),
-            (Method::POST, "/v1/auth/near"),
-        ];
-        for (method, path) in removed {
-            let app = Router::new().nest("/v1", routes::unsupported::removed_write_routes());
-            let (status, headers, body) = status_and_body(app, method.clone(), path).await;
-            assert_eq!(status, StatusCode::GONE, "{method} {path}");
-            assert_eq!(headers["x-should-retry"], "false", "{method} {path}");
-            assert_eq!(headers["cache-control"], "no-store", "{method} {path}");
-            assert_eq!(
-                body,
-                serde_json::json!({"error": {
-                    "message": "This endpoint has been removed from this API. See the API documentation for its new location.",
-                    "type": "gone",
-                    "param": null,
-                    "code": null,
-                }}),
-                "{method} {path}"
-            );
-        }
+        assert_static_410(
+            routes::unsupported::removed_write_routes(),
+            &[
+                (Method::POST, "/v1/organizations"),
+                (Method::POST, "/v1/organizations/o/workspaces"),
+                (Method::POST, "/v1/workspaces/w/api-keys"),
+                (Method::DELETE, "/v1/workspaces/w/api-keys/k"),
+                (Method::PATCH, "/v1/workspaces/w/api-keys/k"),
+                (Method::PATCH, "/v1/workspaces/w/api-keys/k/spend-limit"),
+                (Method::POST, "/v1/organizations/o/credit/transfer"),
+                (Method::POST, "/v1/users/me/access-tokens"),
+                (Method::GET, "/v1/auth/login"),
+                (Method::GET, "/v1/auth/github"),
+                (Method::GET, "/v1/auth/google"),
+                (Method::GET, "/v1/auth/callback"),
+                (Method::POST, "/v1/auth/near"),
+                (Method::GET, "/v1/organizations/o/usage/balance"),
+                (Method::POST, "/v1/billing/costs"),
+            ],
+        )
+        .await;
     }
 
-    #[tokio::test]
-    async fn removed_read_routes_keep_the_fallback_for_other_methods() {
-        use axum::http::Method;
-        let app = with_app_fallbacks_and_layers(
-            Router::new().nest("/v1", routes::unsupported::removed_read_routes()),
+    fn removed_routes_app() -> Router {
+        with_app_fallbacks_and_layers(
+            Router::new().nest(
+                "/v1",
+                routes::unsupported::removed_read_routes()
+                    .merge(routes::unsupported::removed_write_routes()),
+            ),
             middleware::MetricsState {
                 metrics_service: Arc::new(services::metrics::MockMetricsService),
             },
             build_cors_layer(config::CorsConfig::default()),
-        );
-        let (status, _, _) =
-            status_and_body(app.clone(), Method::DELETE, "/v1/organizations").await;
-        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
-        let (status, _, _) =
-            status_and_body(app.clone(), Method::GET, "/v1/organizations/o/other").await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
-        // Files paths are not registered at all: the app fallback answers 404.
+        )
+    }
+
+    #[tokio::test]
+    async fn removed_routes_keep_the_fallback_for_other_methods() {
+        use axum::http::Method;
+        let app = removed_routes_app();
+        for (method, path, expected) in [
+            (
+                Method::DELETE,
+                "/v1/organizations",
+                StatusCode::METHOD_NOT_ALLOWED,
+            ),
+            (
+                Method::PUT,
+                "/v1/billing/costs",
+                StatusCode::METHOD_NOT_ALLOWED,
+            ),
+            (
+                Method::POST,
+                "/v1/organizations/o/usage/balance",
+                StatusCode::METHOD_NOT_ALLOWED,
+            ),
+            (
+                Method::GET,
+                "/v1/organizations/o/other",
+                StatusCode::NOT_FOUND,
+            ),
+        ] {
+            let (status, _, _) = status_and_body(app.clone(), method.clone(), path).await;
+            assert_eq!(status, expected, "{method} {path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn files_paths_are_not_registered_and_answer_the_generic_404() {
+        use axum::http::Method;
+        let app = removed_routes_app();
         for (method, path) in [
             (Method::GET, "/v1/files"),
             (Method::GET, "/v1/files/file_1"),
@@ -2314,90 +2311,6 @@ mod tests {
             assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}");
             assert_eq!(body["error"]["message"], "Not found", "{method} {path}");
         }
-    }
-
-    #[tokio::test]
-    async fn key_routes_still_require_a_key_next_to_the_removed_routes() {
-        use axum::http::Method;
-        async fn ok() -> &'static str {
-            "ok"
-        }
-        // Same middleware the real check_api_key and inference routes use.
-        let keyed = Router::new()
-            .route("/check_api_key", post(ok))
-            .route("/chat/completions", post(ok))
-            .layer(from_fn_with_state(
-                offline_auth_state(),
-                middleware::auth::auth_middleware_with_workspace_context,
-            ));
-        let app = Router::new().nest(
-            "/v1",
-            keyed.merge(routes::unsupported::removed_read_routes()),
-        );
-        for path in ["/v1/check_api_key", "/v1/chat/completions"] {
-            let (status, _, _) = status_and_body(app.clone(), Method::POST, path).await;
-            assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");
-        }
-        let (status, _, _) = status_and_body(app, Method::GET, "/v1/organizations").await;
-        assert_eq!(status, StatusCode::GONE);
-    }
-
-    #[tokio::test]
-    async fn a_removed_read_shares_its_path_with_the_authenticated_write() {
-        use axum::http::Method;
-        async fn ok() -> &'static str {
-            "ok"
-        }
-        // Same shape as production: the write stays behind auth on the same
-        // path whose GET answers 410.
-        let write = Router::new()
-            .route("/organizations", post(ok))
-            .layer(from_fn_with_state(
-                offline_auth_state(),
-                middleware::auth::auth_middleware_with_workspace_context,
-            ));
-        let app = Router::new().nest(
-            "/v1",
-            write.merge(routes::unsupported::removed_read_routes()),
-        );
-        let (status, _, _) = status_and_body(app.clone(), Method::GET, "/v1/organizations").await;
-        assert_eq!(status, StatusCode::GONE);
-        let (status, _, _) = status_and_body(app, Method::POST, "/v1/organizations").await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED);
-    }
-
-    #[tokio::test]
-    async fn read_and_write_removals_share_paths_and_leave_the_kept_routes() {
-        use axum::http::Method;
-        async fn ok() -> &'static str {
-            "ok"
-        }
-        // The kept balance route stays behind auth next to both 410 groups.
-        let kept = Router::new()
-            .route("/organizations/{id}/usage/balance", get(ok))
-            .layer(from_fn_with_state(
-                offline_auth_state(),
-                middleware::auth::auth_middleware_with_workspace_context,
-            ));
-        let app = Router::new().nest(
-            "/v1",
-            kept.merge(routes::unsupported::removed_read_routes())
-                .merge(routes::unsupported::removed_write_routes()),
-        );
-        for (method, path) in [
-            (Method::GET, "/v1/organizations"),
-            (Method::POST, "/v1/organizations"),
-            (Method::GET, "/v1/organizations/o/workspaces"),
-            (Method::POST, "/v1/organizations/o/workspaces"),
-            (Method::GET, "/v1/workspaces/w/api-keys"),
-            (Method::POST, "/v1/workspaces/w/api-keys"),
-        ] {
-            let (status, _, _) = status_and_body(app.clone(), method.clone(), path).await;
-            assert_eq!(status, StatusCode::GONE, "{method} {path}");
-        }
-        let (status, _, _) =
-            status_and_body(app, Method::GET, "/v1/organizations/o/usage/balance").await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 
     /// Regression for issue #781 (M1): the Chutes catalog seed must advertise a

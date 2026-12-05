@@ -111,9 +111,9 @@ pub fn removed_read_routes() -> Router {
         .route("/services/{service_name}", get(removed_endpoint))
 }
 
-/// Removed write routes, mounted under `/v1` with no auth layer. Only the exact
-/// method+path pairs listed here return 410; other methods keep the app-wide
-/// 404/405 fallbacks.
+/// Removed write, sign-in, balance and billing-cost routes, mounted under `/v1`
+/// with no auth layer. Only the exact method+path pairs listed here return 410;
+/// other methods keep the app-wide 404/405 fallbacks.
 pub fn removed_write_routes() -> Router {
     Router::new()
         .route("/organizations", post(removed_endpoint))
@@ -140,6 +140,11 @@ pub fn removed_write_routes() -> Router {
         .route("/auth/google", get(removed_endpoint))
         .route("/auth/callback", get(removed_endpoint))
         .route("/auth/near", post(removed_endpoint))
+        .route(
+            "/organizations/{org_id}/usage/balance",
+            get(removed_endpoint),
+        )
+        .route("/billing/costs", post(removed_endpoint))
 }
 
 /// Fallback for requests that match a route path but not the HTTP method:

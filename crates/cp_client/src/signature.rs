@@ -29,7 +29,12 @@
 //!
 //! Writes go to cloud-platform too (`PUT /v1/internal/chat-signatures`), with the
 //! caller's own key, and never to the local database. A write with no caller key
-//! in scope fails.
+//! in scope fails. The write is made before the response ends, so it runs under
+//! its own short deadline (`CLOUD_PLATFORM_SIGNATURE_WRITE_TIMEOUT_MS`, default
+//! 250 ms) inside the client call: a timeout is a `CpError::Timeout` that the
+//! `SignatureWrite` breaker counts, and an open breaker fails at once. The
+//! platform stores a signature once per chat id and algorithm and answers a
+//! repeat with 204, so a write that lands after its deadline is harmless.
 //!
 //! [`with_caller_credential`]: super::client::with_caller_credential
 
@@ -140,13 +145,16 @@ impl ChatSignatureReads {
         );
         let response = self
             .client
-            .send(
+            .send_with_deadline(
                 CallType::SignatureWrite,
                 Method::PUT,
                 &["v1", "internal", "chat-signatures"],
                 &[],
                 Credential::Caller(&token),
                 Some(&body),
+                // The write runs before the final byte of the response: the deadline
+                // lives in the call, so a timeout is counted by the breaker.
+                Some(self.client.signature_write_timeout()),
             )
             .await?;
         if response.status.is_success() {
@@ -684,6 +692,46 @@ mod tests {
         )
         .await
         .is_err());
+    }
+
+    #[tokio::test]
+    async fn a_write_past_its_deadline_times_out_and_the_breaker_counts_it() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .respond_with(
+                ResponseTemplate::new(204).set_delay(std::time::Duration::from_millis(600)),
+            )
+            .mount(&server)
+            .await;
+        let config = CpClientConfig {
+            signature_write_timeout: std::time::Duration::from_millis(60),
+            breaker_failures: 1,
+            breaker_open: std::time::Duration::from_secs(60),
+            ..test_config()
+        };
+        let client = Arc::new(CpClient::new(&server.uri(), None, &config, None).unwrap());
+        let adapter = ChatSignatureReads::new(client.clone());
+        let started = std::time::Instant::now();
+        let result = with_caller_credential(
+            CALLER_KEY.to_string(),
+            adapter.put("resp_1", &[gateway_signature()]),
+        )
+        .await;
+        assert!(matches!(result, Err(CpError::Timeout)));
+        // The default write timeout is 1 s: only the signature deadline ends this early.
+        assert!(started.elapsed() < std::time::Duration::from_millis(400));
+        // A timeout is a breaker failure, so the next write is refused without a call.
+        assert_eq!(
+            client.breaker_state(CallType::SignatureWrite),
+            super::super::client::BreakerState::Open
+        );
+        let again = with_caller_credential(
+            CALLER_KEY.to_string(),
+            adapter.put("resp_1", &[gateway_signature()]),
+        )
+        .await;
+        assert!(matches!(again, Err(CpError::BreakerOpen)));
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 
     #[test]

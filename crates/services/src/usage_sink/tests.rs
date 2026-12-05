@@ -675,8 +675,24 @@ async fn the_queue_client_uses_the_credentials_endpoint_not_the_environment_keys
 use crate::attestation::ports::AttestationRepository;
 use crate::attestation::{AttestationError, ChatSignature, SignatureOwner};
 
+/// The platform's signature API: stores what it is given, or refuses every write with
+/// the error kind of `down` (the kinds the platform client reports).
 #[derive(Default)]
-struct HeldSignatures(std::sync::Mutex<Vec<(String, ChatSignature)>>);
+struct HeldSignatures(
+    std::sync::Mutex<Vec<(String, ChatSignature)>>,
+    Option<&'static str>,
+    std::sync::atomic::AtomicUsize,
+);
+
+impl HeldSignatures {
+    fn down(kind: &'static str) -> Self {
+        Self(Default::default(), Some(kind), Default::default())
+    }
+
+    fn attempts(&self) -> usize {
+        self.2.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
 
 #[async_trait::async_trait]
 impl AttestationRepository for HeldSignatures {
@@ -686,6 +702,10 @@ impl AttestationRepository for HeldSignatures {
         chat_id: &str,
         signature: ChatSignature,
     ) -> Result<(), AttestationError> {
+        self.2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(kind) = self.1 {
+            return Err(AttestationError::InternalError(kind.to_string()));
+        }
         self.0
             .lock()
             .unwrap()
@@ -733,7 +753,7 @@ fn chat_request(org: Uuid, chat_id: &str) -> RecordUsageServiceRequest {
 #[tokio::test]
 async fn a_queued_signature_rides_in_the_message_of_its_record() {
     let installed = install_sink(5);
-    let inner = Arc::new(HeldSignatures::default());
+    let inner = Arc::new(HeldSignatures::down("timeout"));
     let repository = SignatureQueueRepository::new(inner.clone());
     let org = Uuid::new_v4();
     repository
@@ -782,7 +802,7 @@ async fn a_queued_signature_rides_in_the_message_of_its_record() {
 #[tokio::test]
 async fn a_record_waits_for_a_signature_its_route_is_producing() {
     let installed = install_sink(5);
-    let inner = Arc::new(HeldSignatures::default());
+    let inner = Arc::new(HeldSignatures::down("timeout"));
     let repository = Arc::new(SignatureQueueRepository::new(inner.clone()));
     let org = Uuid::new_v4();
     let ticket = expect_signature(org, "chat-w").expect("a queue is installed");
@@ -833,7 +853,7 @@ async fn a_signature_that_never_comes_does_not_hold_the_usage() {
 #[tokio::test]
 async fn a_deferred_record_leaves_once_its_signature_exists() {
     let installed = install_sink(5);
-    let inner = Arc::new(HeldSignatures::default());
+    let inner = Arc::new(HeldSignatures::down("timeout"));
     let repository = SignatureQueueRepository::new(inner.clone());
     let org = Uuid::new_v4();
     let usage = crate::test_utils::CapturingUsageService::new();
@@ -858,7 +878,7 @@ async fn a_deferred_record_leaves_once_its_signature_exists() {
 #[tokio::test]
 async fn a_response_does_not_wait_for_a_signature_fetch_the_usage_follows_it() {
     let installed = install_sink(5);
-    let inner = Arc::new(HeldSignatures::default());
+    let inner = Arc::new(HeldSignatures::down("timeout"));
     let repository = SignatureQueueRepository::new(inner.clone());
     let org = Uuid::new_v4();
     let ticket = expect_signature(org, "chat-b").expect("a queue is installed");
@@ -926,7 +946,7 @@ async fn a_deferral_dropped_unsent_still_publishes_the_usage() {
 #[tokio::test]
 async fn an_invalid_signature_is_dropped_and_counted_and_the_usage_still_publishes() {
     let installed = install_sink(5);
-    let repository = SignatureQueueRepository::new(Arc::new(HeldSignatures::default()));
+    let repository = SignatureQueueRepository::new(Arc::new(HeldSignatures::down("timeout")));
     let org = Uuid::new_v4();
     let mut bad_text = provider_signature("ecdsa");
     bad_text.text = "free text with a prompt in it".to_string();
@@ -966,7 +986,7 @@ async fn an_invalid_signature_is_dropped_and_counted_and_the_usage_still_publish
 #[tokio::test]
 async fn the_pre_send_check_follows_the_events_field_rules() {
     let installed = install_sink(5);
-    let repository = SignatureQueueRepository::new(Arc::new(HeldSignatures::default()));
+    let repository = SignatureQueueRepository::new(Arc::new(HeldSignatures::down("timeout")));
     let org = Uuid::new_v4();
     // Printable text with no spaces is accepted in the address and the signature.
     let mut printable = provider_signature("ecdsa");
@@ -1047,4 +1067,186 @@ async fn with_no_queue_installed_signatures_are_stored_as_before() {
         .await
         .unwrap();
     assert_eq!(inner.0.lock().unwrap().len(), 1);
+}
+
+fn write_outcomes(installed: &super::test_support::Installed) -> Vec<Vec<String>> {
+    installed
+        .metrics
+        .get_metrics()
+        .into_iter()
+        .filter(|m| m.name == signatures::METRIC_SIGNATURE_WRITE_OUTCOME)
+        .map(|m| m.tags)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_signature_is_written_before_the_usage_and_does_not_ride_in_it() {
+    let installed = install_sink(5);
+    let inner = Arc::new(HeldSignatures::default());
+    let repository = SignatureQueueRepository::new(inner.clone());
+    let org = Uuid::new_v4();
+    // The route announced the signature, as a stream does.
+    let ticket = expect_signature(org, "chat-p").expect("a queue is installed");
+    repository
+        .add_chat_signatures(
+            owner(org),
+            "chat-p",
+            vec![provider_signature("ecdsa"), provider_signature("ed25519")],
+        )
+        .await
+        .unwrap();
+    drop(ticket);
+    assert_eq!(inner.0.lock().unwrap().len(), 2, "stored by the platform");
+
+    let usage = crate::test_utils::CapturingUsageService::new();
+    record(&usage, chat_request(org, "chat-p"), Some(Uuid::new_v4()))
+        .await
+        .unwrap();
+    let sent = installed.sink.sent();
+    assert_eq!(sent.len(), 1);
+    assert!(
+        parsed(&sent[0]).usage.signatures.is_none(),
+        "the message does not repeat a stored signature"
+    );
+    let names: Vec<String> = installed
+        .metrics
+        .get_metrics()
+        .into_iter()
+        .map(|m| m.name)
+        .collect();
+    assert!(
+        !names.contains(&METRIC_SIGNATURE_MISSING.to_string()),
+        "a written signature is not missing"
+    );
+    assert!(!names.contains(&signatures::METRIC_SIGNATURE_QUEUED.to_string()));
+    assert_eq!(write_outcomes(&installed), vec![vec!["outcome:ok"]]);
+    let timed: Vec<Vec<String>> = installed
+        .metrics
+        .get_metrics()
+        .into_iter()
+        .filter(|m| m.name == signatures::METRIC_SIGNATURE_WRITE_SECONDS)
+        .map(|m| m.tags)
+        .collect();
+    assert_eq!(
+        timed,
+        vec![vec!["outcome:ok"]],
+        "the outcome is the only label"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_write_falls_back_to_the_usage_message_whatever_the_reason() {
+    for (reported, kind) in [
+        ("timeout", "timeout"),
+        ("breaker_open", "breaker_open"),
+        ("no_caller_credential", "no_credential"),
+        ("status", "server_error"),
+        ("transport", "server_error"),
+    ] {
+        let installed = install_sink(5);
+        let inner = Arc::new(HeldSignatures::down(reported));
+        let repository = SignatureQueueRepository::new(inner.clone());
+        let org = Uuid::new_v4();
+        let ticket = expect_signature(org, "chat-f").expect("a queue is installed");
+        repository
+            .add_chat_signatures(owner(org), "chat-f", vec![provider_signature("ecdsa")])
+            .await
+            .expect("a failed write never fails the request");
+        drop(ticket);
+        assert_eq!(inner.attempts(), 1, "the write is tried first, once");
+
+        let usage = crate::test_utils::CapturingUsageService::new();
+        record(&usage, chat_request(org, "chat-f"), Some(Uuid::new_v4()))
+            .await
+            .unwrap();
+        let sent = installed.sink.sent();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            parsed(&sent[0])
+                .usage
+                .signatures
+                .expect("it rides along")
+                .len(),
+            1,
+            "{reported}"
+        );
+        assert_eq!(
+            write_outcomes(&installed),
+            vec![vec![
+                "outcome:fallback_queue".to_string(),
+                format!("kind:{kind}")
+            ]],
+            "{reported}"
+        );
+        let missing = installed
+            .metrics
+            .get_metrics()
+            .into_iter()
+            .filter(|m| m.name == METRIC_SIGNATURE_MISSING)
+            .count();
+        assert_eq!(missing, 0, "{reported}");
+    }
+}
+
+#[tokio::test]
+async fn a_signature_neither_written_nor_queued_is_counted_failed_and_the_request_goes_on() {
+    let installed = install_sink(5);
+    let inner = Arc::new(HeldSignatures::down("timeout"));
+    let repository = SignatureQueueRepository::new(inner.clone());
+    let org = Uuid::new_v4();
+    // The record leaves first, so the signature cannot join it.
+    let usage = crate::test_utils::CapturingUsageService::new();
+    record(&usage, chat_request(org, "chat-x"), Some(Uuid::new_v4()))
+        .await
+        .unwrap();
+    repository
+        .add_chat_signatures(owner(org), "chat-x", vec![provider_signature("ecdsa")])
+        .await
+        .expect("the request is not failed");
+    assert_eq!(
+        write_outcomes(&installed),
+        vec![vec!["outcome:failed", "kind:timeout"]]
+    );
+    assert_eq!(installed.sink.sent().len(), 1);
+    assert!(parsed(&installed.sink.sent()[0]).usage.signatures.is_none());
+}
+
+#[tokio::test]
+async fn a_direct_write_is_timed_and_counted_and_its_failure_is_returned() {
+    let installed = install_sink(5);
+    let down = SignatureQueueRepository::new(Arc::new(HeldSignatures::down("breaker_open")));
+    let org = Uuid::new_v4();
+    let failed = store_signatures_directly(down.add_chat_signatures(
+        owner(org),
+        "resp_y",
+        vec![provider_signature("ecdsa")],
+    ))
+    .await;
+    assert!(
+        failed.is_err(),
+        "nothing else carries it, so the caller sees it"
+    );
+    let up = SignatureQueueRepository::new(Arc::new(HeldSignatures::default()));
+    store_signatures_directly(up.add_chat_signatures(
+        owner(org),
+        "resp_z",
+        vec![provider_signature("ecdsa")],
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        write_outcomes(&installed),
+        vec![
+            vec!["outcome:failed", "kind:breaker_open"],
+            vec!["outcome:ok"]
+        ]
+    );
+    // Nothing waits for a usage message.
+    let queued = installed
+        .metrics
+        .get_metrics()
+        .into_iter()
+        .filter(|m| m.name == signatures::METRIC_SIGNATURE_QUEUED)
+        .count();
+    assert_eq!(queued, 0);
 }

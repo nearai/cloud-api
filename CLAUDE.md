@@ -40,6 +40,10 @@ cargo nextest run --test e2e_all        # database-backed e2e (needs PostgreSQL)
 cargo nextest run --test e2e_all -E 'test(/^module_name::test_name$/)'   # one e2e test
 TEST_DATABASE_NAME=platform_api_e2e_local cargo nextest run --test e2e_all   # per-checkout e2e DB
 cargo nextest run --test integration_tests   # vLLM integration (needs a vLLM server)
+cargo nextest run -p api --test e2e_mock_cp  # mock cloud-platform e2e, no PostgreSQL (must be nextest: process-wide state)
+python3 scripts/check_zdr_logging.py         # logging tripwire (CI lint)
+python3 -B -m unittest discover -s scripts/tests   # tests for the CI scripts
+python3 scripts/affected_crates.py --paths-file <file>   # crates a change reaches (CI test selection)
 ```
 
 Local PostgreSQL for tests:
@@ -143,7 +147,7 @@ Each rule has one home; other files point to it rather than restating it.
 
 With the server running: Scalar UI at http://localhost:3000/docs, OpenAPI spec at http://localhost:3000/api-docs/openapi.json (generated from `utoipa` annotations).
 
-Routes moving to `nearai/cloud-platform` are marked `deprecated` in that spec by the list in `crates/api/src/openapi_deprecation.rs` (documentation only; behavior is unchanged). Add a route to that list when it moves; content and inference routes stay unmarked.
+The list in `crates/api/src/openapi_deprecation.rs` marks operations as `deprecated` in that spec (documentation only; it changes no behavior). It now holds only `POST /v1/check_api_key`. Routes that moved to `nearai/cloud-platform` answer `410 Gone` and are not in the spec, so do not add them to the list; content and inference routes stay unmarked.
 
 ## Troubleshooting
 

@@ -27,6 +27,7 @@ subscriber are process-wide, and nextest gives each test its own process.
 | `billing_records.rs` | The unit and id of each non-chat route's message, retry or fail-closed on a refused message, the zero-unit 502, the auto-redact charge, System One. |
 | `privacy_settlement.rs` | Error mapping and billed tokens of privacy classify and redact. |
 | `internal_usage.rs` | `POST /v1/internal/usage`: service token and body validation. |
+| `removed_routes.rs` | The announced-removed account and billing endpoints answer 410 through the assembled app, with and without credentials; their CORS preflight matches other routes. |
 | `retired_routes.rs` | Routes removed from the service answer the generic 404. |
 | `signatures.rs` | Signatures on the event, reads with the caller's key. |
 | `zdr_canary.rs` | A token per field (content, key, headers, query) must not reach logs, metrics, the usage queue or any outbound call (chat, streamed and failing chat, text completions, `/v1/messages`, a bad body, an unknown key). Pins each request's platform calls as an exact multiset. Its header lists the paths it does not cover. |

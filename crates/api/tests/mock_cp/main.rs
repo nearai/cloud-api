@@ -18,6 +18,7 @@ mod completions;
 mod cp;
 mod internal_usage;
 mod privacy_settlement;
+mod removed_routes;
 mod request_priority;
 mod retired_routes;
 mod signatures;

@@ -195,8 +195,6 @@ pub struct ApiKeyResponse {
     pub expires_at: Option<Timestamp>,
 }
 
-impl OrganizationRole {}
-
 // ============================================
 // Response and Conversation Models
 // ============================================

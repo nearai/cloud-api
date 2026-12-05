@@ -1140,6 +1140,7 @@ async fn a_failed_write_falls_back_to_the_usage_message_whatever_the_reason() {
         ("timeout", "timeout"),
         ("breaker_open", "breaker_open"),
         ("no_caller_credential", "no_credential"),
+        ("refused", "refused"),
         ("status", "server_error"),
         ("transport", "server_error"),
     ] {
@@ -1277,4 +1278,23 @@ async fn a_route_that_wrote_its_signature_still_does_not_wait_for_the_publish() 
         .send_unless_signing()
         .await
         .expect("a refused publish is not the response's failure");
+}
+
+#[test]
+fn a_failed_write_is_labelled_from_a_fixed_set() {
+    use signatures::failure_kind_of;
+    let internal = |kind: &str| AttestationError::InternalError(kind.to_string());
+    assert_eq!(failure_kind_of(&internal("refused")), "refused");
+    assert_eq!(failure_kind_of(&AttestationError::OwnerConflict), "refused");
+    assert_eq!(failure_kind_of(&internal("status")), "server_error");
+    assert_eq!(failure_kind_of(&internal("transport")), "server_error");
+    // Whatever else a repository says never becomes a label of its own.
+    assert_eq!(
+        failure_kind_of(&internal("a value with an id in it")),
+        "server_error"
+    );
+    assert_eq!(
+        failure_kind_of(&AttestationError::RepositoryError("x".into())),
+        "server_error"
+    );
 }

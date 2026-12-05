@@ -85,12 +85,16 @@ platform stores one signature per chat id and algorithm and accepts a repeat, so
 a write that lands after its deadline and the copy in the message do not
 conflict. A signature that can be neither written nor held is counted
 (`cloud_api.usage_sink.signature_write_outcome`, `outcome:failed`) and logged
-without identifiers; the request itself is not failed.
+with the organization id and an error kind only (never the chat id, key or
+signature); the request itself is not failed.
 
 Metrics, all under `cloud_api.usage_sink.`: `signature_write_seconds`
 (histogram, label `outcome`), and `signature_write_outcome` (counter) with
 `outcome:ok`, `outcome:fallback_queue` and `outcome:failed`; the last two carry
-`kind:` `timeout`, `breaker_open`, `no_credential` or `server_error`.
+`kind:` `timeout`, `breaker_open`, `no_credential`, `refused` (the platform
+answered 4xx) or `server_error`. A signature with no usage message to fall back to
+(a response signature) is written under `CLOUD_PLATFORM_WRITE_TIMEOUT_MS` (default
+1 s) instead of the short deadline.
 `signature_queued` now counts only signatures held after a failed write, and
 `signature_stored_directly` still counts signatures that have no usage message
 (a response signature under an id of its own). Alert on `outcome:failed`.

@@ -334,7 +334,7 @@ impl AttestationRepository for SignatureQueueRepository {
         let started = Instant::now();
         let kind = match self
             .inner
-            .add_chat_signatures(owner, chat_id, signatures.clone())
+            .add_chat_signatures_bounded(owner, chat_id, signatures.clone())
             .await
         {
             Ok(()) => {
@@ -394,18 +394,21 @@ impl AttestationRepository for SignatureQueueRepository {
     }
 }
 
-/// The reason a signature write failed, as a metric label: `no_credential`, `timeout`,
-/// `breaker_open`, or `server_error` for anything else (a 5xx or transport failure, or a
-/// refusal by the platform). The platform client reports these as the error kinds of
-/// `CpError`.
-fn failure_kind_of(error: &AttestationError) -> &'static str {
+/// The reason a signature write failed, as a metric label from a fixed set:
+/// `no_credential`, `timeout`, `breaker_open`, `refused` (the platform answered 4xx: a
+/// revoked key, another owner's signature) or `server_error` for anything else (a 5xx or
+/// a transport failure). The platform client reports these as the error kinds of its
+/// `CpError`, with a 4xx answer as `refused`.
+pub(super) fn failure_kind_of(error: &AttestationError) -> &'static str {
     match error {
         AttestationError::InternalError(kind) => match kind.as_str() {
             "no_caller_credential" | "no_credential" => "no_credential",
             "timeout" => "timeout",
             "breaker_open" => "breaker_open",
+            "refused" => "refused",
             _ => "server_error",
         },
+        AttestationError::OwnerConflict => "refused",
         _ => "server_error",
     }
 }

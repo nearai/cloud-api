@@ -40,6 +40,7 @@ mod function_tools;
 mod general;
 mod glm52_tier_routing;
 mod health;
+mod internal_usage;
 mod ita_attestation;
 mod long_context_access;
 mod message_metadata;
@@ -82,9 +83,7 @@ mod usage_admission;
 mod usage_chat_completions;
 mod usage_hourly;
 mod usage_provider_attribution;
-mod usage_recording;
 mod usage_responses;
-mod usage_sink_routes;
 /// Run by nextest's setup script after this E2E binary has already been built.
 /// Keeping bootstrap in the same binary avoids a second cold compile/link in CI.
 #[tokio::test]

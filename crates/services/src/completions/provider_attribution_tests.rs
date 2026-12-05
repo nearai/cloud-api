@@ -36,15 +36,6 @@ impl ModelsRepository for StaticModelsRepository {
     }
 }
 
-pub(super) struct StaticOrganizationLimitRepository;
-
-#[async_trait::async_trait]
-impl ports::OrganizationConcurrentLimitRepository for StaticOrganizationLimitRepository {
-    async fn get_concurrent_limit(&self, _org_id: Uuid) -> Result<Option<u32>, anyhow::Error> {
-        Ok(Some(DEFAULT_CONCURRENT_LIMIT))
-    }
-}
-
 pub(super) fn test_model(model_name: &str) -> ModelWithPricing {
     ModelWithPricing {
         upcoming_pricing: None,
@@ -204,7 +195,6 @@ async fn completion_service_with_mock_providers(
         Arc::new(StaticModelsRepository {
             model: test_model(model_name),
         }),
-        Arc::new(StaticOrganizationLimitRepository),
     );
     (service, usage_service)
 }
@@ -366,7 +356,6 @@ async fn estimate_service(
         usage_service.clone(),
         Arc::new(CapturingMetricsService::new()),
         Arc::new(StaticModelsRepository { model }),
-        Arc::new(StaticOrganizationLimitRepository),
     );
     (service, usage_service)
 }

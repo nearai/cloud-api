@@ -236,3 +236,32 @@ async fn a_ticket_is_the_request_in_scope_and_follows_a_spawn_that_carries_it() 
     .await;
     assert_eq!(id, Some(usage.request_id()));
 }
+
+#[tokio::test]
+async fn an_unpriced_meter_holds_the_request_unbilled_rather_than_billing_part_of_it() {
+    use cloud_platform_events::registry::{Meter, MeterUnit};
+    let installed = install_sink(1);
+    let usage = RequestUsage::new(installed.router.clone(), facts(1, 0, Tier::Headroom));
+    let mut measured = chat_usage(10, 5);
+    measured.meters.push(cloud_platform_events::v3::MeterLine {
+        meter: Meter::CacheWriteTokens,
+        qty: 3,
+        unit: MeterUnit::Token,
+    });
+    assert!(matches!(
+        usage.record(measured),
+        Err(RecordError::Build(BuildError::UnpricedMeter(_)))
+    ));
+    drop(usage);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Neither a partial record nor a not_billed final: the request is held, and counted.
+    assert!(installed.sink.sent_to(Destination::Usage).is_empty());
+    let counted: Vec<_> = installed
+        .metrics
+        .get_metrics()
+        .into_iter()
+        .filter(|m| m.name == crate::usage_sink::METRIC_UNPRICED_METER)
+        .map(|m| m.tags)
+        .collect();
+    assert_eq!(counted, vec![vec!["meter:cache_write_tokens".to_string()]]);
+}

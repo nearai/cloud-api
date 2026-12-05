@@ -2317,6 +2317,8 @@ redact-thinking-2026-02-12";
             "decision": "allow", "status": "ok", "tier": "headroom",
             "org_id": context.organization_id.to_string(),
             "api_key_id": context.api_key_id.to_string(),
+            "identity": {"workspace_id": context.workspace_id.to_string(),
+                "created_by_user_id": Uuid::nil().to_string()},
             "admission": {"est_micro": 10, "est_tokens": 10, "dp": "dp1", "scopes": [],
                 "prices": [[{"meter": "input_tokens", "price_per_m_nano": 1000},
                             {"meter": "output_tokens", "price_per_m_nano": 2000}]]},
@@ -2329,7 +2331,6 @@ redact-thinking-2026-02-12";
             request_id,
             first_attempt: 0,
             product: cp_client::admit::Product::Chat,
-            model: "claude-test".into(),
             allowed,
         });
         context.usage_ticket = services::usage_sink::with_request_usage(usage, async {

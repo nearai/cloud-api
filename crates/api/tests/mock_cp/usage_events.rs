@@ -66,13 +66,14 @@ async fn each_request_publishes_one_final_record_under_its_inference_id() {
     assert_eq!(admission["billed_attempts"], json!([0]));
     assert_eq!(admission["est_micro"], 2_000);
     assert_eq!(admission["reserved_attempt"], Value::Null);
+    // Copied verbatim from the admit answer.
     assert_eq!(
         admission["scopes"],
-        json!([{"kind": 0, "id": grant.organization_id.to_string(), "window_id": 0}])
+        serde_json::to_value(&grant.admitted().admission.scopes).unwrap()
     );
     assert!(qty(record, "input_tokens").unwrap() > 0);
     // The cost is the events crate's, at the price list of the candidate the record names.
-    let (gross, cost) = fixture_cost(record, 0);
+    let (gross, cost) = fixture_cost(record);
     assert_eq!(payload["gross_nano"], gross);
     assert_eq!(admission["cost_micro"], cost);
     // A record carries no signature: those were written to the platform before the end.

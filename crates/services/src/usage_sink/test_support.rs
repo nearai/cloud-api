@@ -67,6 +67,7 @@ pub(crate) fn install_sink(max_attempts: u32) -> Installed {
 
 pub(crate) const ORG: Uuid = Uuid::from_u128(0x1111_2222_3333_4444_8555_6666_7777_8888);
 pub(crate) const KEY: Uuid = Uuid::from_u128(0xaaaa_bbbb_cccc_4ddd_8eee_ffff_0000_1111);
+pub(crate) const WORKSPACE: Uuid = Uuid::from_u128(0x2222_3333_4444_4555_8666_7777_8888_9999);
 pub(crate) const REQUEST: Uuid = Uuid::from_u128(0x0197_a3b2_5c4d_7e8f_9a0b_1c2d_3e4f_5a6b);
 
 /// The admission of a chat request at attempt `first`, with `candidates` route candidates.
@@ -116,13 +117,16 @@ pub(crate) fn facts(
         request_id: REQUEST,
         first_attempt: first,
         product: Product::Chat,
-        model: "requested-model".into(),
         allowed: AdmitAllowed {
             decision: Decision::Allow,
             status: Status::Ok,
             tier,
             org_id: ORG.into(),
             api_key_id: KEY.into(),
+            identity: cloud_platform_events::admit::Identity {
+                workspace_id: WORKSPACE.into(),
+                created_by_user_id: Uuid::nil().into(),
+            },
             dispatch: Dispatch::default(),
             admission: AdmissionGrant {
                 est_micro: 2_000,

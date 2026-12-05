@@ -241,8 +241,8 @@ pub async fn chat_completions(
         api_key.api_key.id
     );
     debug!(
-        "Request model: {}, stream: {:?}, org: {}, workspace: {}",
-        request.model, request.stream, api_key.organization.id, api_key.workspace.id.0
+        "Request stream: {:?}, org: {}, workspace: {}",
+        request.stream, api_key.organization.id, api_key.workspace.id.0
     );
 
     let request_id = correlation.request_id;
@@ -260,8 +260,6 @@ pub async fn chat_completions(
         request_id = %request_id,
         org_id = %api_key.organization.id.0,
         workspace_id = %api_key.workspace.id.0,
-        // Client input: kept local, never exported with the span.
-        requested_model = %request.model,
         // Canonical catalog name, recorded once the request resolves to a
         // known model this organization may use.
         model = tracing::field::Empty,

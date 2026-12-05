@@ -35,9 +35,11 @@
 //! Paths exercised: chat completions (plain, streamed, provider failure before the stream,
 //! provider failure in the middle of a stream, a body that fails to decode), text completions,
 //! the Anthropic `/v1/messages` envelope (plain and streamed), rerank (query and documents,
-//! plain and with a provider failure that echoes a token) and a request with an unknown API
-//! key. NOT covered yet: `/v1/responses` and the other routes that read or write conversations
-//! (they need the database and stay in the database tier), embeddings, images, audio, score,
+//! plain and with a provider failure that echoes a token), a request with an unknown API
+//! key, and a request whose model name is a token (it may reach the platform as the model
+//! name, in the admit body and the catalog lookup, and nowhere else). NOT covered yet:
+//! `/v1/responses` and the other routes that read or write conversations (they need the
+//! database and stay in the database tier), embeddings, images, audio, score,
 //! the privacy routes, model listing, and the signature reads. A new route that carries request
 //! content needs a case here first; rerank is the pattern for the non-chat routes.
 //!
@@ -155,7 +157,7 @@ impl Capture {
 /// takes the owner of a signature from the caller's key) and nowhere else, so those headers
 /// are replaced by a placeholder; a key anywhere else in this traffic, the write's body
 /// included, is a leak.
-async fn cp_traffic(cp: &MockCp) -> String {
+async fn cp_traffic(cp: &MockCp, model_marker: &str) -> String {
     let mut all = String::new();
     for request in cp.requests().await {
         let caller_keyed = (request.method.as_str() == "POST"
@@ -183,12 +185,21 @@ async fn cp_traffic(cp: &MockCp) -> String {
         if request.url.path() == cp_client::admit::ADMIT_PATH {
             let mut decoded: Value = serde_json::from_slice(&request.body).unwrap();
             decoded["key_credential"] = json!("<admission credential>");
+            // The model as the caller wrote it is the one request text the contract carries.
+            if decoded["model"] == model_marker {
+                decoded["model"] = json!("<model as written>");
+            }
             body = decoded.to_string();
+        }
+        // The catalog is asked for the model by name, which its contract allows too.
+        let mut url = request.url.to_string();
+        if request.url.path() == "/v1/internal/catalog/model-lookup" {
+            url = url.replace(model_marker, "<model as written>");
         }
         all.push_str(&format!(
             "{} {}\n{}\n{}\n",
             request.method,
-            request.url,
+            url,
             headers.join("\n"),
             body
         ));
@@ -504,6 +515,22 @@ async fn request_and_response_content_never_leaves_through_logs_or_outbound_call
     .await;
     assert_eq!(response.status_code(), 401, "{}", response.text());
 
+    // The model is free text the caller chooses: a marker in it may reach the platform as the
+    // model name (admission and the catalog lookup) and nowhere else. The model is unknown,
+    // so the request is refused after admission and before the provider.
+    let marked_model = t.tok("model");
+    let mut unknown_model = content_fields(&t);
+    unknown_model["model"] = json!(marked_model);
+    let mark = stack.cp.mark().await;
+    let response = chat(&stack, &key, &t, unknown_model).await;
+    assert_eq!(response.status_code(), 400, "{}", response.text());
+    let admitted = stack.cp.admit_requests_since(mark).await;
+    assert_eq!(admitted.len(), 1);
+    assert_eq!(
+        admitted[0].model, marked_model,
+        "positive control: admission saw the model as written"
+    );
+
     // Wait for the exact number of usage events (a streamed record is written after the
     // response ends), then for the log capture to stop growing, before reading either.
     let events = stack.published_exactly(PUBLISHED_EVENTS).await;
@@ -595,7 +622,7 @@ async fn request_and_response_content_never_leaves_through_logs_or_outbound_call
         "usage and telemetry records carry no content"
     );
     assert_eq!(
-        t.found_in(&cp_traffic(&stack.cp).await),
+        t.found_in(&cp_traffic(&stack.cp, &marked_model).await),
         Vec::<String>::new(),
         "cloud-platform calls carry no content"
     );
@@ -631,6 +658,6 @@ const FIRST_RERANK: &[&str] = &[
 const MESSAGES_QUERY_REFUSED: &[&str] = ADMISSION;
 /// One final per admitted request: eight billed, and the not_billed finals of the admitted
 /// requests that failed.
-const PUBLISHED_EVENTS: usize = 12;
-const NOT_BILLED_EVENTS: usize = 4;
-const FINISHED_LINES: usize = 12;
+const PUBLISHED_EVENTS: usize = 13;
+const NOT_BILLED_EVENTS: usize = 5;
+const FINISHED_LINES: usize = 13;

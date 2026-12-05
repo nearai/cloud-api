@@ -129,8 +129,8 @@ pub async fn completions(
         api_key.api_key.id
     );
     debug!(
-        "Request model: {}, stream: {:?}, org: {}, workspace: {}",
-        request.model, request.stream, api_key.organization.id, api_key.workspace.id.0
+        "Request stream: {:?}, org: {}, workspace: {}",
+        request.stream, api_key.organization.id, api_key.workspace.id.0
     );
 
     // Validate the request
@@ -147,8 +147,6 @@ pub async fn completions(
         request_id = %request_id,
         org_id = %api_key.organization.id.0,
         workspace_id = %api_key.workspace.id.0,
-        // Client input: kept local, never exported with the span.
-        requested_model = %request.model,
         // Canonical catalog name, recorded once the request resolves to a
         // catalog model.
         model = tracing::field::Empty,

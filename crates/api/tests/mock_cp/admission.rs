@@ -44,7 +44,10 @@ async fn an_admitted_key_reaches_the_provider_with_the_platforms_identity() {
         record["header"]["org_id"],
         grant.organization_id.to_string()
     );
-    assert_eq!(record["payload"]["workspace_id"], serde_json::Value::Null);
+    assert_eq!(
+        record["payload"]["workspace_id"],
+        grant.workspace_id.to_string()
+    );
     assert_eq!(
         record["payload"]["api_key_id"],
         grant.api_key_id.to_string()

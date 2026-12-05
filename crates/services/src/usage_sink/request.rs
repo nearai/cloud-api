@@ -185,10 +185,7 @@ impl RequestUsage {
                 false,
                 &[],
             ) {
-                Ok(built) => {
-                    self.router.count_unpriced(&built.unpriced);
-                    out.push(built.built);
-                }
+                Ok(built) => out.push(built.built),
                 Err(error) => self
                     .router
                     .count_build_failure(&self.facts, *attempt, &error),
@@ -203,7 +200,6 @@ impl RequestUsage {
             &billed,
         ) {
             Ok(built) => {
-                self.router.count_unpriced(&built.unpriced);
                 out.push(built.built);
                 state.last = Some((last, built.record));
                 Ok(out)

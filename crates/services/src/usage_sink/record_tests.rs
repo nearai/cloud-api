@@ -140,8 +140,8 @@ fn a_not_billed_final_has_no_meters_no_cost_and_lists_the_billed_attempts() {
     assert_eq!(payload.admission.billed_attempts, Some(vec![0]));
     assert_eq!(payload.admission.est_micro, 0);
     assert_eq!(payload.admission.reserved_attempt, Some(0));
-    // With no measured usage the model is the one the request was admitted for.
-    assert_eq!(payload.model_id, "requested-model");
+    // With no measured usage the model is the candidate's upstream name, never the caller's.
+    assert_eq!(payload.model_id, "upstream-model");
     // An orphan: the first attempt, nothing billed.
     let orphan = final_of(&facts, 0, None, &[]);
     assert_eq!(orphan.payload.admission.billed_attempts, Some(vec![]));
@@ -197,7 +197,7 @@ fn a_holder_and_a_receipt_are_copied_verbatim_and_the_partition_key_stays_the_or
 }
 
 #[test]
-fn a_meter_the_price_list_does_not_price_is_sent_and_reported() {
+fn a_meter_with_a_quantity_and_no_admitted_price_is_never_billed_partially() {
     let facts = facts(1, 0, Tier::Headroom);
     let mut usage = chat_usage(100, 0);
     usage.meters.push(MeterLine {
@@ -205,10 +205,15 @@ fn a_meter_the_price_list_does_not_price_is_sent_and_reported() {
         qty: 50,
         unit: MeterUnit::Token,
     });
+    let error = usage_record(&test_producer(), &facts, 0, Some(&usage), true, &[0]).unwrap_err();
+    assert_eq!(
+        error,
+        BuildError::UnpricedMeter(vec![Meter::CacheWriteTokens])
+    );
+    // A line with no quantity changes neither gross, so it may stay unpriced.
+    usage.meters[2].qty = 0;
     let built = usage_record(&test_producer(), &facts, 0, Some(&usage), true, &[0]).unwrap();
-    assert_eq!(built.unpriced, vec![Meter::CacheWriteTokens]);
     let record = usage_of(&built.built.body);
-    assert_eq!(record.payload.meters, usage.meters);
     let (gross, _) = crate_cost(&facts, 0, &usage.meters[..2]);
     assert_eq!(record.payload.gross_nano, gross);
 }

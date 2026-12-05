@@ -330,6 +330,7 @@ pub async fn init_domain_services_with_cloud_platform(
         authorize_config,
         &cloud_platform,
         &runtime_config,
+        config.otlp.instance_id.as_deref(),
         metrics_service.clone(),
     );
 
@@ -350,7 +351,6 @@ pub async fn init_domain_services_with_cloud_platform(
         usage_service.clone(),
         metrics_service.clone(),
         catalog_models.clone(),
-        Arc::new(services::completions::ports::NoLimitSource),
     )
     .with_model_resolve_cache(models_service.model_resolve_cache())
     .with_usage_estimate_incomplete_streams(config.usage_estimate_incomplete_streams);

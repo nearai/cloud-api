@@ -33,20 +33,18 @@ pub struct RequestAdmission {
 }
 
 impl RequestAdmission {
-    /// The admission of a request admitted at attempt `first_attempt` as `product` for
-    /// `model` (the name the request gave). Its attempts report to the request's usage.
+    /// The admission of a request admitted at attempt `first_attempt` as `product`. Its
+    /// attempts report to the request's usage.
     pub fn new(
         allowed: AdmitAllowed,
         first_attempt: u16,
         request_id: Uuid,
         product: Product,
-        model: &str,
     ) -> Self {
         let usage = services::usage_sink::request_usage(services::usage_sink::AdmissionFacts {
             request_id,
             first_attempt,
             product,
-            model: model.to_string(),
             allowed: allowed.clone(),
         });
         let sink: Arc<dyn AttemptSink> = match &usage {

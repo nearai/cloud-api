@@ -61,12 +61,13 @@ tokio-util = { version = "0.7", features = ["compat", "io"] }
 reqwest = { version = "0.12", features = ["json", "stream"] }
 
 [dev-dependencies]
+# The admit contract fixtures, for the mock platform's answers.
+cloud-platform-events = { git = "https://github.com/nearai/cloud-platform-events", rev = "47250d8", features = ["fixtures"] }
 opentelemetry_sdk = { version = "0.33", features = ["rt-tokio", "trace", "testing"] }
 database = { path = "../database", features = ["test-support"] }
 axum-test = "21"
 # Validates published v3 records against the JSON Schema the events crate generates.
 jsonschema = { version = "0.46", default-features = false }
-cloud-platform-events = { git = "https://github.com/nearai/cloud-platform-events", rev = "d29ba38" }
 wiremock = "0.6"
 serde_json = "1.0"
 url = "2.5"

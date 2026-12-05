@@ -337,7 +337,7 @@ pub async fn filtered_catalog_middleware(
     };
     // Authenticating the key counts as using it, like any other call with it:
     // a key-cache miss updates `last_used_at`.
-    match authenticate_api_key_with_context(&state, &token, None).await {
+    match authenticate_api_key_with_context(&state, &token, Err("identity")).await {
         Ok((api_key, _)) if api_key.organization.allowed_models().is_some() => {
             let caller_token = caller_key(Some(&token));
             let policy = api_key.policy.clone();
@@ -391,7 +391,7 @@ pub async fn anthropic_auth_middleware_with_workspace_context(
 async fn authenticate_api_key_with_context(
     state: &AuthState,
     api_key: &str,
-    source: Option<AdmitSource>,
+    source: Result<AdmitSource, &'static str>,
 ) -> Result<(AuthenticatedApiKey, Option<Arc<RequestAdmission>>), AuthRejection> {
     // The platform API alone answers. Nothing is read from the database and no
     // `last_used_at` is written.
@@ -401,22 +401,26 @@ async fn authenticate_api_key_with_context(
     if state.mode == AuthMode::Identity {
         return Ok((state.platform.identify(api_key).await?, None));
     }
-    let input = match source {
-        Some(source) => {
-            admit_input::read(source.family, source.content_type.as_deref(), &source.body)
-                .await
-                .map(|input| (source.request_id, input))
-        }
-        None => None,
-    };
-    match input {
-        Some((request_id, input)) => {
-            let (authenticated, admission) =
-                state.platform.admit(api_key, request_id, &input).await?;
-            Ok((authenticated, Some(admission)))
-        }
-        None => Ok((unadmittable(state.platform.identify(api_key).await?), None)),
-    }
+    // A metered request is admitted or refused: it never goes on without an admission.
+    let source = source.map_err(|reason| {
+        state.platform.count_unadmitted(reason);
+        AuthRejection::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Internal server error",
+            "internal_server_error",
+        )
+    })?;
+    let input = admit_input::read(source.family, source.content_type.as_deref(), &source.body)
+        .await
+        .map_err(|refused| {
+            state.platform.count_unadmitted(refused.reason);
+            AuthRejection::of(refused.status, refused.body)
+        })?;
+    let (authenticated, admission) = state
+        .platform
+        .admit(api_key, source.request_id, &input)
+        .await?;
+    Ok((authenticated, Some(admission)))
 }
 
 /// What a metered request's admission is read from, copied out of the request before any
@@ -428,18 +432,21 @@ struct AdmitSource {
     body: bytes::Bytes,
 }
 
-/// `None` when the request has no minted id, is not on a metered path or was not buffered.
-fn admit_source(request: &Request) -> Option<AdmitSource> {
+/// Why a request on a metered route has nothing to admit from: a fixed label
+/// (`no_request_id`, `unmatched_path`, `no_body`), each a wiring fault.
+fn admit_source(request: &Request) -> Result<AdmitSource, &'static str> {
     let extensions = request.extensions();
     let request_id = extensions
-        .get::<super::request_correlation::RequestCorrelation>()?
+        .get::<super::request_correlation::RequestCorrelation>()
+        .ok_or("no_request_id")?
         .request_id;
     let path = extensions
         .get::<axum::extract::OriginalUri>()
         .map_or_else(|| request.uri().path(), |uri| uri.0.path());
-    let family = RouteFamily::of_path(path)?;
+    let family = RouteFamily::of_path(path).ok_or("unmatched_path")?;
     let body = extensions
-        .get::<super::body_hash::RequestBodyHash>()?
+        .get::<super::body_hash::RequestBodyHash>()
+        .ok_or("no_body")?
         .body_bytes
         .clone();
     let content_type = request
@@ -447,22 +454,12 @@ fn admit_source(request: &Request) -> Option<AdmitSource> {
         .get(axum::http::header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
-    Some(AdmitSource {
+    Ok(AdmitSource {
         request_id,
         family,
         content_type,
         body,
     })
-}
-
-/// The key context of a metered request that cannot be admitted because its body names no
-/// model: the key is checked (so a bad key is still 401), and the handler gives the request
-/// its own refusal. It is never dispatched: no model resolves for it.
-fn unadmittable(mut authenticated: AuthenticatedApiKey) -> AuthenticatedApiKey {
-    let mut policy = authenticated.policy.as_deref().cloned().unwrap_or_default();
-    policy.allowed_models = Some(Arc::new(std::collections::HashSet::new()));
-    authenticated.policy = Some(Arc::new(policy));
-    authenticated
 }
 
 /// How the key of a request is decided.

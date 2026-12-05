@@ -133,8 +133,7 @@ pub async fn audio_transcriptions(
     requested_model.set(&request.model);
 
     debug!(
-        "Audio transcription: model={}, filename_len={}, file_size_kb={}, org={}, workspace={}",
-        request.model,
+        "Audio transcription: filename_len={}, file_size_kb={}, org={}, workspace={}",
         request.filename.len(),
         request.file_bytes.len() / 1024,
         api_key.organization.id,

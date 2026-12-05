@@ -26,14 +26,10 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::admit::{
-    AdmitAllowed, AdmitDenied, AdmitRequest, Capabilities, Id, Product, ADMIT_PATH,
+    is_incarnation, AdmitAllowed, AdmitDenied, AdmitRequest, Capabilities, Id, Product, ADMIT_PATH,
 };
 use crate::client::{CallType, CpClient, CpError, CpResponse, Credential};
 use crate::runtime_config::ClientTunables;
-
-/// The largest admit body the platform accepts (spec 2.12). The events crate does not name
-/// it yet, so a body past it is refused here, before any call.
-pub const ADMIT_MAX_BODY_BYTES: usize = 4096;
 
 /// What one request asks admission for.
 pub struct AdmitCall<'a> {
@@ -48,6 +44,9 @@ pub struct AdmitCall<'a> {
     pub input_bytes: u64,
     /// The output cap the caller asked for.
     pub max_tokens: Option<u32>,
+    /// The tokens the request needs from the model's context window, estimated from the body;
+    /// admission decides the long-context limit with it.
+    pub input_tokens_est: Option<u64>,
 }
 
 /// A decision the platform made.
@@ -114,9 +113,14 @@ impl AdmitClient {
         }
     }
 
-    /// A fresh incarnation for a process start.
-    pub fn new_incarnation() -> String {
-        Uuid::new_v4().to_string()
+    /// The incarnation of this process start, `<instance_id>:<boot_uuid>`: the instance id
+    /// when one is configured and has the contract's shape, else `cloud-api`.
+    pub fn new_incarnation(instance_id: Option<&str>) -> String {
+        let boot = Uuid::new_v4();
+        instance_id
+            .map(|id| format!("{}:{boot}", id.trim()))
+            .filter(|incarnation| is_incarnation(incarnation))
+            .unwrap_or_else(|| format!("cloud-api:{boot}"))
     }
 
     /// Asks admission once for `call`, retrying faults within the budget.
@@ -131,18 +135,15 @@ impl AdmitClient {
             input_bytes: call.input_bytes,
             max_tokens: call.max_tokens,
             holder_hint: None,
+            input_tokens_est: call.input_tokens_est,
             capabilities: Capabilities::default(),
         };
+        // The contract's own limits (model and credential length, incarnation, body size):
+        // a request the platform would refuse is refused here, without a call.
         if !request.is_valid() {
             return Err(AdmitError::InvalidRequest);
         }
         let body = serde_json::to_value(&request).map_err(|_| AdmitError::InvalidRequest)?;
-        let size = serde_json::to_vec(&body)
-            .map_err(|_| AdmitError::InvalidRequest)?
-            .len();
-        if size > ADMIT_MAX_BODY_BYTES {
-            return Err(AdmitError::InvalidRequest);
-        }
 
         let tunables = (self.tunables)();
         let budget_end = Instant::now() + tunables.admit_total_budget;

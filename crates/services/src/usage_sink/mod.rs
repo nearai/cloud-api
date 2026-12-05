@@ -55,7 +55,7 @@ pub const METRIC_PUBLISH_EXHAUSTED: &str = "cloud_api.usage_sink.publish_exhaust
 /// `record` (`usage_final`, `usage`, `telemetry`). Alert on any count.
 pub const METRIC_RECORD_INVALID: &str = "cloud_api.usage_sink.record_invalid";
 /// A meter with a quantity that the attempt's admitted price list does not price, by
-/// `meter`. The record is sent; its producer gross leaves the line out.
+/// `meter`. The record is not sent (the unpriced-meter rule in `record`).
 pub const METRIC_UNPRICED_METER: &str = "cloud_api.usage_sink.unpriced_meter";
 /// A usage the request could not take, by `kind` ([`RecordError`] kinds).
 pub const METRIC_RECORD_REFUSED: &str = "cloud_api.usage_sink.record_refused";
@@ -348,6 +348,9 @@ impl UsageSinkRouter {
     }
 
     fn count_build_failure(&self, facts: &AdmissionFacts, attempt: u16, error: &BuildError) {
+        if let BuildError::UnpricedMeter(meters) = error {
+            self.count_unpriced(meters);
+        }
         self.metrics.record_count(
             METRIC_RECORD_INVALID,
             1,

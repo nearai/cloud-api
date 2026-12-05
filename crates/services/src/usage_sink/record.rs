@@ -125,9 +125,6 @@ pub struct AdmissionFacts {
     pub first_attempt: u16,
     /// The product the request was admitted as.
     pub product: Product,
-    /// The model as the admitted request named it: the `model_id` of a record that has no
-    /// measured usage (a `not_billed` final).
-    pub model: String,
     pub allowed: AdmitAllowed,
 }
 
@@ -298,6 +295,8 @@ pub enum BuildError {
     Inconsistent,
     /// Outside the manifest; the string is the first offending path (a field name).
     Manifest(String),
+    /// A meter with a quantity has no admitted price (the unpriced-meter rule).
+    UnpricedMeter(Vec<Meter>),
 }
 
 impl BuildError {
@@ -310,6 +309,7 @@ impl BuildError {
             Self::TooLarge => "too_large",
             Self::Inconsistent => "inconsistent",
             Self::Manifest(_) => "manifest",
+            Self::UnpricedMeter(_) => "unpriced_meter",
         }
     }
 }
@@ -328,12 +328,11 @@ pub struct Built {
     pub is_final: bool,
 }
 
-/// A usage record, and the meters of it that the candidate's price list did not price.
+/// A usage record, built and decoded.
 #[derive(Debug)]
 pub struct BuiltUsage {
     pub built: Built,
     pub record: UsageRecord,
-    pub unpriced: Vec<Meter>,
 }
 
 fn encode<T: serde::Serialize>(kind: RecordKind, record: &T) -> Result<Arc<str>, BuildError> {
@@ -346,31 +345,44 @@ fn encode<T: serde::Serialize>(kind: RecordKind, record: &T) -> Result<Arc<str>,
     Ok(Arc::from(body))
 }
 
-/// The gross of `meters` at the candidate's prices, with the events crate's line rounding
-/// and sum, and the meters that have a quantity but no price in the list. A meter with no
-/// price adds nothing to the producer's gross; the ledger prices it from its catalog.
-fn gross_nano(
+/// The unpriced-meter rule: an attempt that measured a quantity of a meter its candidate's
+/// admitted price list does not price cannot be billed by this producer. The ledger rejects a
+/// usage record whose producer gross differs from its own computation as a final
+/// `cost_mismatch`, so a record that left such a line out of its gross would lose the whole
+/// charge. Such a record is therefore not built (`UnpricedMeter`, counted per meter). A meter
+/// with no price and no quantity adds nothing to either computation and is allowed.
+fn unpriced_meter(
     meters: &[MeterLine],
     prices: &[ev::admit::MeterPrice],
-) -> Result<(i64, Vec<Meter>), BuildError> {
+) -> Result<(), BuildError> {
+    let unpriced: Vec<Meter> = meters
+        .iter()
+        .filter(|line| line.qty > 0 && !prices.iter().any(|price| price.meter == line.meter))
+        .map(|line| line.meter)
+        .collect();
+    if unpriced.is_empty() {
+        Ok(())
+    } else {
+        Err(BuildError::UnpricedMeter(unpriced))
+    }
+}
+
+/// The gross of `meters` at the candidate's prices, with the events crate's line rounding and
+/// sum. Every line with a quantity has a price ([`unpriced_meter`] is checked first).
+fn gross_nano(meters: &[MeterLine], prices: &[ev::admit::MeterPrice]) -> Result<i64, BuildError> {
+    unpriced_meter(meters, prices)?;
     let mut lines = Vec::with_capacity(meters.len());
-    let mut unpriced = Vec::new();
     for line in meters {
-        match prices.iter().find(|price| price.meter == line.meter) {
-            Some(price) => {
-                let per_m =
-                    i64::try_from(price.price_per_m_nano).map_err(|_| BuildError::Overflow)?;
-                lines.push(money::line_gross_nano(line.qty, per_m).ok_or(BuildError::Overflow)?);
-            }
-            None if line.qty > 0 => unpriced.push(line.meter),
-            None => {}
+        if let Some(price) = prices.iter().find(|price| price.meter == line.meter) {
+            let per_m = i64::try_from(price.price_per_m_nano).map_err(|_| BuildError::Overflow)?;
+            lines.push(money::line_gross_nano(line.qty, per_m).ok_or(BuildError::Overflow)?);
         }
     }
     let gross = money::gross_nano(&lines).ok_or(BuildError::Overflow)?;
     if !money::is_json_safe(gross) {
         return Err(BuildError::Overflow);
     }
-    Ok((gross, unpriced))
+    Ok(gross)
 }
 
 /// The usage record of `attempt`. `usage` is what the attempt measured; `None` builds the
@@ -399,9 +411,9 @@ pub fn usage_record(
         .get(candidate.price_idx as usize)
         .ok_or(BuildError::Attempt)?;
     let first = attempt == facts.first_attempt;
-    let (gross, unpriced) = match usage {
+    let gross = match usage {
         Some(usage) => gross_nano(&usage.meters, prices)?,
-        None => (0, Vec::new()),
+        None => 0,
     };
     let occurred_at = usage.map_or_else(now, |usage| usage.occurred_at);
     let org_id = allowed.org_id.0;
@@ -425,9 +437,14 @@ pub fn usage_record(
         attempt,
         dp: allowed.admission.dp.clone(),
         api_key_id: Some(allowed.api_key_id),
-        workspace_id: None,
+        workspace_id: Some(allowed.identity.workspace_id),
         product: facts.product,
-        model_id: usage.map_or_else(|| facts.model.clone(), |usage| usage.model_id.clone()),
+        // With no measured usage (a `not_billed` final) the model is the candidate's upstream
+        // name, which the platform chose: the name the caller wrote never leaves in a record.
+        model_id: usage.map_or_else(
+            || candidate.upstream_model.clone(),
+            |usage| usage.model_id.clone(),
+        ),
         provider_id: Some(candidate.provider_id.clone()),
         provider_service_tier: usage.and_then(|usage| usage.provider_service_tier),
         requested_service_tier: usage.and_then(|usage| usage.requested_service_tier),
@@ -467,7 +484,6 @@ pub fn usage_record(
             is_final,
         },
         record,
-        unpriced,
     })
 }
 
@@ -516,7 +532,7 @@ pub fn telemetry_record(
         attempt: Some(last_attempt),
         dp: allowed.admission.dp.clone(),
         api_key_id: Some(allowed.api_key_id),
-        workspace_id: None,
+        workspace_id: Some(allowed.identity.workspace_id),
         product: Some(facts.product),
         model_id: Some(last.payload.model_id.clone()),
         admit_status,

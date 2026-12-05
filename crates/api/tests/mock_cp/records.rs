@@ -25,23 +25,25 @@ pub fn qty(record: &serde_json::Value, meter: &str) -> Option<u64> {
         .and_then(|line| line["qty"].as_u64())
 }
 
-/// The producer gross and `cost_micro` of a usage record's meters at the price list of
-/// route candidate `idx` of the admit fixture ([`crate::admit::allowed`]), computed with the
-/// events crate's functions.
-pub fn fixture_cost(record: &serde_json::Value, idx: u64) -> (i64, u64) {
+/// The producer gross and `cost_micro` of a usage record's meters at the price list of the
+/// admit fixture ([`crate::admit::allowed`]; every candidate has the same list), computed
+/// with the events crate's functions.
+pub fn fixture_cost(record: &serde_json::Value) -> (i64, u64) {
     use cloud_platform_events::money;
-    let price = |meter: &str| match meter {
-        "input_tokens" => Some(100_000_000 + idx),
-        "output_tokens" => Some(400_000_000 + idx),
-        _ => None,
-    };
+    let prices = &crate::admit::allowed(crate::admit::route(1))
+        .admission
+        .prices[0];
     let lines: Vec<i64> = record["payload"]["meters"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|line| {
-            let per_m = price(line["meter"].as_str()?)?;
-            money::line_gross_nano(line["qty"].as_u64()?, per_m as i64)
+        .map(|line| {
+            let price = prices
+                .iter()
+                .find(|price| price.meter.as_str() == line["meter"].as_str().unwrap())
+                .expect("every metered line is priced");
+            money::line_gross_nano(line["qty"].as_u64().unwrap(), price.price_per_m_nano as i64)
+                .unwrap()
         })
         .collect();
     let gross = money::gross_nano(&lines).expect("no overflow");

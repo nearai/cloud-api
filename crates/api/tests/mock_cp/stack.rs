@@ -189,4 +189,19 @@ impl Stack {
             self.usage.sent().len()
         );
     }
+
+    /// The usage messages published, once exactly `count` have arrived and no more follow.
+    /// A streamed record is written after the response ends, so this waits for it; unlike
+    /// [`Self::published`] it fails on a missing event and on an extra one.
+    pub async fn published_exactly(&self, count: usize) -> Vec<serde_json::Value> {
+        let events = self.published(count).await;
+        // A late extra event would be a record the test did not expect.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            self.usage.sent().len(),
+            count,
+            "expected exactly {count} usage messages"
+        );
+        events
+    }
 }

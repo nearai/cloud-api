@@ -47,17 +47,16 @@ env:
   RUSTFLAGS: "-C debuginfo=0 -C link-arg=-fuse-ld=mold"
 
 jobs:
-  # Decide whether the Rust test jobs need to run. Covers the same path set the
-  # old `on:` filter used, plus rust-toolchain.toml and .cargo/config.toml (which
-  # affect the build but the old filter omitted). Fails safe: anything we can't
-  # classify (new branch, detection error) is treated as "run the tests".
+  # Decide whether the Rust test jobs need to run, and which crates. Fails safe: anything
+  # we can't classify (new branch, detection error, unmapped path) is treated as "run the
+  # tests".
   changes:
     name: Detect changes
     runs-on: ubuntu-latest
     permissions:
       contents: read
     outputs:
-      rust: ${{ steps.detect.outputs.rust }}
+      rust: ${{ steps.select.outputs.rust }}
       full: ${{ steps.select.outputs.full }}
       packages: ${{ steps.select.outputs.packages }}
       api: ${{ steps.select.outputs.api }}
@@ -68,8 +67,7 @@ jobs:
           persist-credentials: false
           fetch-depth: 0  # need history to diff the PR / push range
 
-      - name: Detect Rust-relevant changes
-        id: detect
+      - name: List changed files
         env:
           EVENT_PULL_REQUEST_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           EVENT_PULL_REQUEST_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
@@ -86,25 +84,19 @@ jobs:
           fi
           echo "Changed files:"
           echo "$CHANGED"
-          # Default to running tests; only skip when we have a concrete file list
-          # and none of it is Rust-relevant.
-          RUST=true
-          if [ -n "$CHANGED" ] && ! echo "$CHANGED" | grep -qE \
-            '(\.rs$|(^|/)Cargo\.(toml|lock)$|^crates/[^/]+/src/.*\.json$|^scripts/apply-schema\.sh$|^scripts/cloud-platform-schema\.env$|^\.github/workflows/test\.yml$|^\.github/actions/setup-rust-ci/|^\.config/nextest\.toml$|^rust-toolchain\.toml$|^\.cargo/config\.toml$|^scripts/check_dep_guards\.sh$|^scripts/(check_zdr_logging|affected_crates)\.py$|^scripts/zdr_logging_allowlist\.txt$)'; then
-            RUST=false
-          fi
-          echo "rust=$RUST" >> "$GITHUB_OUTPUT"
-          echo "Decision: run Rust test jobs = $RUST"
-          # Hand the file list to the selection step.
+          # An empty list (no diff, detection error) selects the full suite below.
           printf '%s\n' "$CHANGED" > "$RUNNER_TEMP/changed-files.txt"
 
-      # Affected-crate selection. Pull requests run only the crates a change can reach;
-      # pushes to main/develop, a missing diff, a lockfile, toolchain, cargo-config,
-      # workflow or nextest change, and any path not mapped to a crate run the full suite
-      # (scripts/affected_crates.py).
+      # Affected-crate selection and the Rust gate. Pull requests run only the crates a change
+      # can reach; pushes to main/develop, a missing diff, a lockfile, toolchain, cargo-config,
+      # workflow or nextest change, and any path not mapped to a crate or to a known no-code
+      # area run the full suite (scripts/affected_crates.py). `rust` is false only when every
+      # changed path is known to be no-code (docs, markdown, scripts tests, other workflows),
+      # so a change to a crate's SQL, test data or fixtures still runs its tests.
       - name: Select affected crates
         id: select
         run: |
+          set -o pipefail
           if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
             python3 scripts/affected_crates.py --paths-file "$RUNNER_TEMP/changed-files.txt" | tee -a "$GITHUB_OUTPUT"
           else

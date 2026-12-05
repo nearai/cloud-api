@@ -38,6 +38,10 @@ cargo nextest run --test e2e_all        # database-backed e2e (needs PostgreSQL)
 cargo nextest run --test e2e_all -E 'test(/^module_name::test_name$/)'   # one e2e test
 TEST_DATABASE_NAME=platform_api_e2e_local cargo nextest run --test e2e_all   # per-checkout e2e DB
 cargo nextest run --test integration_tests   # vLLM integration (needs a vLLM server)
+cargo nextest run -p api --test e2e_mock_cp  # mock cloud-platform e2e, no PostgreSQL (must be nextest: process-wide state)
+python3 scripts/check_zdr_logging.py         # logging tripwire (CI lint)
+python3 -B -m unittest discover -s scripts/tests   # tests for the CI scripts
+python3 scripts/affected_crates.py --paths-file <file>   # crates a change reaches (CI test selection)
 ```
 
 Local PostgreSQL for tests:

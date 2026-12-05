@@ -1,29 +1,98 @@
-//! Zero-retention canary. A unique marker is placed in every content field of the
-//! inference request bodies and in the provider's response, then every place the service
-//! can leak it is searched: all tracing output (every level and target), and everything
-//! each outbound mock received (cloud-platform requests with headers, query and body, and
-//! the usage queue messages). The marker may reach the inference provider and the client
-//! response, and nothing else.
+//! Zero-retention canary. A unique token is placed in every content field of the inference
+//! request bodies, in the provider's response and error text, in the API key, in user-supplied
+//! headers and in the request URL query, then every place the service can leak it is searched:
+//! all tracing output (every level and target, `log` records included), the usage queue
+//! messages, the metrics, and everything each outbound mock received (cloud-platform requests
+//! with headers, query and body). The content may reach the inference provider and the client
+//! response, and nothing else; the API key may also reach cloud-platform in the `Authorization`
+//! header of the admission call, which is how it is checked.
 //!
-//! Positive controls keep the test honest: the provider did receive the marker, the client
-//! did get it back, and the log capture holds the known per-request line of the request.
+//! Each field has its own token (`ZDRCANARY`, a short field tag, one id per run), so a copy that
+//! is truncated, upper- or lower-cased or cut to its prefix still matches: every search is
+//! case-insensitive and also looks for the constant prefix and the run id alone. A copy that is
+//! hashed, encrypted or re-encoded (base64, hex, URL-escaped) is not found; the static check
+//! `scripts/check_zdr_logging.py` is the backstop for formatting a content value at all.
+//!
+//! Positive controls keep the test honest: the provider did receive the content, the client did
+//! get the answer back, and the log capture holds the known per-request line of every request.
+//! The logs are read only after the exact number of expected usage events has been published
+//! and the capture has stopped growing, so tasks detached from the request are covered.
+//!
+//! Standard output and standard error are not captured: the process-level file descriptors
+//! cannot be swapped without `unsafe` code in a test, the production crates do not print request
+//! values (the static check rejects `println!`/`eprintln!` that format one), and what the
+//! service writes there at startup does not run in this tier. Records of the `log` crate are
+//! captured (the subscriber installs the log bridge).
 //!
 //! Paths exercised: chat completions (plain, streamed, provider failure before the stream,
-//! provider failure in the middle of a stream), text completions and the Anthropic
-//! `/v1/messages` envelope. Not exercised: `/v1/responses` and the other routes that read or
-//! write conversations, which need the database and stay in the database tier; embeddings,
-//! images, audio, rerank and score. A new route that carries request content needs a case here.
+//! provider failure in the middle of a stream, a body that fails to decode), text completions,
+//! the Anthropic `/v1/messages` envelope (plain and streamed) and a request with an unknown API
+//! key. NOT covered yet: `/v1/responses` and the other routes that read or write conversations
+//! (they need the database and stay in the database tier), embeddings, images, audio, rerank
+//! and score, model listing, and the signature reads. A new route that carries request content
+//! needs a case here first.
+//!
+//! The cloud-platform calls are pinned per request as an exact multiset, not a set: a second
+//! admission or a per-item lookup fails, and a call that disappears fails too, so the list only
+//! changes in the PR that changes the calls.
 //!
 //! Metrics are searched through the capturing metrics service: names, tags and values.
 
 use crate::cp::MockCp;
-use crate::stack::{Stack, StackOptions};
+use crate::stack::{Stack, StackOptions, MOCK_USER_AGENT};
 use inference_providers::mock::{ResponseTemplate, ToolCall};
 use inference_providers::CompletionError;
 use serde_json::{json, Value};
 use std::io::Write;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tracing_subscriber::fmt::MakeWriter;
+use tracing_subscriber::util::SubscriberInitExt;
+
+/// The constant part of every token: a log line holding it is a leak, whatever follows.
+const PREFIX: &str = "ZDRCANARY";
+
+/// One token per field and one id per run.
+struct Tokens {
+    run: String,
+    issued: Mutex<Vec<String>>,
+}
+
+impl Tokens {
+    fn new() -> Self {
+        Self {
+            run: uuid::Uuid::new_v4().simple().to_string()[..12].to_string(),
+            issued: Mutex::default(),
+        }
+    }
+
+    /// The token of one field, short and alphanumeric so it fits URLs, headers and keys.
+    fn tok(&self, field: &str) -> String {
+        let token = format!("{PREFIX}{field}{}", self.run);
+        let mut issued = self.issued.lock().unwrap();
+        if !issued.contains(&token) {
+            issued.push(token.clone());
+        }
+        token
+    }
+
+    /// Everything to search for, lower-cased: each field token, the prefix and the run id.
+    fn needles(&self) -> Vec<String> {
+        let mut all: Vec<String> = self.issued.lock().unwrap().clone();
+        all.push(PREFIX.to_string());
+        all.push(self.run.clone());
+        all.iter().map(|n| n.to_lowercase()).collect()
+    }
+
+    /// The needles found in `haystack`, case-insensitively.
+    fn found_in(&self, haystack: &str) -> Vec<String> {
+        let haystack = haystack.to_lowercase();
+        self.needles()
+            .into_iter()
+            .filter(|n| haystack.contains(n.as_str()))
+            .collect()
+    }
+}
 
 #[derive(Clone, Default)]
 struct Capture(Arc<Mutex<Vec<u8>>>);
@@ -49,146 +118,244 @@ impl Capture {
     fn text(&self) -> String {
         String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
     }
+
+    /// The capture once it has stopped growing, so a task detached from the request has
+    /// finished logging.
+    async fn settled(&self) -> String {
+        let mut last = self.0.lock().unwrap().len();
+        for _ in 0..50 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let now = self.0.lock().unwrap().len();
+            if now == last {
+                return self.text();
+            }
+            last = now;
+        }
+        panic!("the log capture kept growing for 5 seconds");
+    }
 }
 
-/// Every byte cloud-platform received, as one searchable string.
+/// Every byte cloud-platform received, as one searchable string. The API key travels in the
+/// `Authorization` header of the admission call and nowhere else, so that one header is
+/// replaced by a placeholder; a key anywhere else in this traffic is a leak.
 async fn cp_traffic(cp: &MockCp) -> String {
     let mut all = String::new();
     for request in cp.requests().await {
+        let admission =
+            request.method.as_str() == "POST" && request.url.path() == "/v1/check_api_key";
+        let headers: Vec<String> = request
+            .headers
+            .iter()
+            .map(|(name, value)| {
+                if admission && name.as_str() == "authorization" {
+                    format!("{name}: <admission credential>")
+                } else {
+                    format!("{name}: {value:?}")
+                }
+            })
+            .collect();
         all.push_str(&format!(
-            "{} {}\n{:?}\n{}\n",
+            "{} {}\n{}\n{}\n",
             request.method,
             request.url,
-            request.headers,
+            headers.join("\n"),
             String::from_utf8_lossy(&request.body)
         ));
     }
     all
 }
 
-fn content_fields(marker: &str) -> Value {
+fn content_fields(t: &Tokens) -> Value {
     json!({
         "model": crate::common::E2E_QWEN_MODEL_NAME,
         "messages": [
-            {"role": "system", "content": format!("system {marker}")},
-            {"role": "user", "name": format!("name{marker}"), "content": [
-                {"type": "text", "text": format!("text part {marker}")},
-                {"type": "image_url", "image_url": {"url": format!("https://example.invalid/{marker}.png")}},
+            {"role": "system", "content": format!("system {}", t.tok("sys"))},
+            {"role": "user", "name": format!("name{}", t.tok("name")), "content": [
+                {"type": "text", "text": format!("text part {}", t.tok("text"))},
+                {"type": "image_url", "image_url": {"url": format!("https://example.invalid/{}.png", t.tok("img"))}},
             ]},
-            {"role": "assistant", "content": format!("prior {marker}"), "tool_calls": [{
+            {"role": "assistant", "content": format!("prior {}", t.tok("prior")), "tool_calls": [{
                 "id": "call_1", "type": "function",
-                "function": {"name": "lookup", "arguments": format!("{{\"q\":\"{marker}\"}}")}
+                "function": {"name": "lookup", "arguments": format!("{{\"q\":\"{}\"}}", t.tok("targs"))}
             }]},
-            {"role": "tool", "tool_call_id": "call_1", "content": format!("result {marker}")},
-            {"role": "user", "content": format!("question {marker}")},
+            {"role": "tool", "tool_call_id": "call_1", "content": format!("result {}", t.tok("tres"))},
+            {"role": "user", "content": format!("question {}", t.tok("q"))},
         ],
         "tools": [{"type": "function", "function": {
-            "name": "lookup", "description": format!("desc {marker}"),
-            "parameters": {"type": "object", "properties": {format!("p{marker}"): {"type": "string"}}}
+            "name": "lookup", "description": format!("desc {}", t.tok("tdesc")),
+            "parameters": {"type": "object", "properties": {format!("p{}", t.tok("tprop")): {"type": "string"}}}
         }}],
         "response_format": {"type": "json_schema", "json_schema": {
-            "name": "out", "schema": {"type": "object", "properties": {format!("s{marker}"): {"type": "string"}}}
+            "name": "out", "schema": {"type": "object", "properties": {format!("s{}", t.tok("schema")): {"type": "string"}}}
         }},
-        "stop": [format!("stop{marker}")],
-        "user": format!("user{marker}"),
+        "stop": [format!("stop{}", t.tok("stop"))],
+        "user": format!("user{}", t.tok("user")),
         "logit_bias": {"1": 1},
     })
 }
 
+/// A POST carrying the token in every client-controlled place outside the body and the URL
+/// query: the key (set by the caller), user-supplied headers, a cookie and a referrer.
+fn post(stack: &Stack, path: &str, t: &Tokens) -> axum_test::TestRequest {
+    stack
+        .server
+        .post(path)
+        .add_header("User-Agent", MOCK_USER_AGENT)
+        .add_header("x-canary-header", t.tok("hdr"))
+        .add_header("Cookie", format!("session={}", t.tok("cookie")))
+        .add_header(
+            "Referer",
+            format!("https://example.invalid/{}", t.tok("ref")),
+        )
+}
+
+fn chat(stack: &Stack, key: &str, t: &Tokens, body: Value) -> axum_test::TestRequest {
+    post(stack, "/v1/chat/completions", t)
+        .add_query_param("canary", t.tok("qry"))
+        .add_header("Authorization", format!("Bearer {key}"))
+        .json(&body)
+}
+
+/// Runs one request and pins the exact multiset of cloud-platform calls it made.
+async fn pinned(
+    stack: &Stack,
+    calls: &[&str],
+    request: axum_test::TestRequest,
+) -> axum_test::TestResponse {
+    let mark = stack.cp.mark().await;
+    let response = request.await;
+    stack.cp.assert_calls_since(mark, calls).await;
+    response
+}
+
+/// A successful admission and nothing else: the catalog is cached by then.
+const ADMISSION: &[&str] = &["POST /v1/check_api_key"];
+
 #[tokio::test]
 async fn request_and_response_content_never_leaves_through_logs_or_outbound_calls() {
     let logs = Capture::default();
-    tracing::subscriber::set_global_default(
-        tracing_subscriber::fmt()
-            .with_writer(logs.clone())
-            .with_ansi(false)
-            .with_max_level(tracing::Level::TRACE)
-            .finish(),
-    )
-    .expect("one process per test: run with cargo nextest");
+    tracing_subscriber::fmt()
+        .with_writer(logs.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::TRACE)
+        .finish()
+        .try_init()
+        .expect("one process per test: run with cargo nextest");
 
-    let marker = format!("ZDRCANARY{}", uuid::Uuid::new_v4().simple());
+    let t = Tokens::new();
     let stack = Stack::start_with(StackOptions {
         enable_anthropic_messages: true,
         ..StackOptions::default()
     })
     .await;
-    let (key, grant) = stack.tenant("canary").await;
+    // The API key itself carries a token.
+    let key = crate::cp::key(&t.tok("key"));
+    let grant = crate::cp::GrantFixture::tenant();
+    stack.cp.grant(&key, &grant).await;
+    let answer = t.tok("ans");
+    let provider_error = t.tok("err");
     stack
         .provider
         .set_default_response(
-            ResponseTemplate::new(format!("answer {marker}")).with_tool_calls(vec![ToolCall::new(
+            ResponseTemplate::new(format!("answer {answer}")).with_tool_calls(vec![ToolCall::new(
                 "lookup",
-                format!("{{\"r\":\"{marker}\"}}"),
+                format!("{{\"r\":\"{}\"}}", t.tok("tcall")),
             )]),
         )
         .await;
 
-    // Plain and streamed chat with the marker in every content field.
-    let response = stack.chat(&key, content_fields(&marker)).await;
+    // Plain chat with a token in every content field. The first request fills the catalog
+    // cache, so its calls are pinned apart from the rest.
+    let response = pinned(
+        &stack,
+        FIRST_CHAT,
+        chat(&stack, &key, &t, content_fields(&t)),
+    )
+    .await;
     assert_eq!(response.status_code(), 200, "{}", response.text());
     assert!(
-        response.text().contains(&marker),
+        response.text().contains(&answer),
         "positive control: client sees the answer"
     );
-    let mut streamed = content_fields(&marker);
+    let mut streamed = content_fields(&t);
     streamed["stream"] = json!(true);
     streamed["stream_options"] = json!({"include_usage": true});
-    let response = stack.chat(&key, streamed).await;
+    let response = pinned(&stack, ADMISSION, chat(&stack, &key, &t, streamed)).await;
     assert_eq!(response.status_code(), 200);
-    assert!(response.text().contains(&marker));
+    assert!(response.text().contains(&answer));
 
     // Text completions.
-    let response = stack
-        .server
-        .post("/v1/completions")
-        .add_header("Authorization", format!("Bearer {key}"))
-        .add_header("User-Agent", crate::stack::MOCK_USER_AGENT)
-        .json(&json!({"model": crate::common::E2E_QWEN_MODEL_NAME, "prompt": format!("prompt {marker}"), "stop": [marker]}))
-        .await;
+    let response = pinned(
+        &stack,
+        ADMISSION,
+        post(&stack, "/v1/completions", &t)
+            .add_query_param("canary", t.tok("cqry"))
+            .add_header("Authorization", format!("Bearer {key}"))
+            .json(&json!({"model": crate::common::E2E_QWEN_MODEL_NAME,
+                "prompt": format!("prompt {}", t.tok("prompt")), "stop": [t.tok("cstop")]})),
+    )
+    .await;
     assert_eq!(response.status_code(), 200, "{}", response.text());
 
-    // The Anthropic envelope, plain and streamed, with the marker in the system prompt, the
+    // The Anthropic envelope, plain and streamed, with a token in the system prompt, the
     // messages and the tool definitions.
     for stream in [false, true] {
-        let response = stack
-            .server
-            .post("/v1/messages")
-            .add_header("x-api-key", &key)
-            .add_header("Authorization", format!("Bearer {key}"))
-            .add_header("anthropic-version", "2023-06-01")
-            .add_header("User-Agent", crate::stack::MOCK_USER_AGENT)
-            .json(&json!({
-                "model": crate::common::E2E_QWEN_MODEL_NAME, "stream": stream, "max_tokens": 64,
-                "system": format!("system {marker}"),
-                "messages": [{"role": "user", "content": format!("question {marker}")}],
-                "tools": [{"name": "lookup", "description": format!("desc {marker}"),
-                    "input_schema": {"type": "object", "properties": {format!("p{marker}"): {"type": "string"}}}}],
-            }))
-            .await;
+        let response = pinned(
+            &stack,
+            ADMISSION,
+            post(&stack, "/v1/messages", &t)
+                .add_header("x-api-key", &key)
+                .add_header("Authorization", format!("Bearer {key}"))
+                .add_header("anthropic-version", "2023-06-01")
+                .json(&json!({
+                    "model": crate::common::E2E_QWEN_MODEL_NAME, "stream": stream, "max_tokens": 64,
+                    "system": format!("system {}", t.tok("asys")),
+                    "messages": [{"role": "user", "content": format!("question {}", t.tok("aq"))}],
+                    "tools": [{"name": "lookup", "description": format!("desc {}", t.tok("atdesc")),
+                        "input_schema": {"type": "object", "properties": {format!("p{}", t.tok("atprop")): {"type": "string"}}}}],
+                })),
+        )
+        .await;
         assert_eq!(response.status_code(), 200, "{}", response.text());
     }
 
-    // The provider failing in the middle of a stream, with the marker in its error text.
+    // The Anthropic route refuses an unknown query parameter; the refusal must not echo it.
+    let response = pinned(
+        &stack,
+        MESSAGES_QUERY_REFUSED,
+        post(&stack, "/v1/messages", &t)
+            .add_query_param("beta", "true")
+            .add_query_param("canary", t.tok("aqry"))
+            .add_header("x-api-key", &key)
+            .add_header("anthropic-version", "2023-06-01")
+            .json(
+                &json!({"model": crate::common::E2E_QWEN_MODEL_NAME, "max_tokens": 8,
+                "messages": [{"role": "user", "content": format!("question {}", t.tok("aq2"))}]}),
+            ),
+    )
+    .await;
+    assert_eq!(response.status_code(), 400, "{}", response.text());
+
+    // The provider failing in the middle of a stream, with a token in its error text.
     stack
         .provider
         .set_default_response(
-            ResponseTemplate::new(format!("answer {marker}")).with_stream_error_after(
+            ResponseTemplate::new(format!("answer {answer}")).with_stream_error_after(
                 1,
-                CompletionError::CompletionError(format!("upstream echoed {marker}")),
+                CompletionError::CompletionError(format!("upstream echoed {provider_error}")),
             ),
         )
         .await;
-    let mut streamed = content_fields(&marker);
+    let mut streamed = content_fields(&t);
     streamed["stream"] = json!(true);
-    let response = stack.chat(&key, streamed).await;
+    let response = pinned(&stack, ADMISSION, chat(&stack, &key, &t, streamed)).await;
     assert_eq!(
         response.status_code(),
         200,
         "the stream starts before it fails"
     );
 
-    // The provider failing on a request that carries the marker is logged by kind only.
+    // The provider failing on a request that carries tokens is logged by kind only.
     stack
         .provider
         .set_default_response(ResponseTemplate::new("fine"))
@@ -196,44 +363,87 @@ async fn request_and_response_content_never_leaves_through_logs_or_outbound_call
     stack
         .provider
         .set_error_override(Some(CompletionError::CompletionError(format!(
-            "upstream echoed {marker}"
+            "upstream echoed {provider_error}"
         ))))
         .await;
-    let response = stack.chat(&key, content_fields(&marker)).await;
+    let response = pinned(
+        &stack,
+        ADMISSION,
+        chat(&stack, &key, &t, content_fields(&t)),
+    )
+    .await;
     assert!(response.status_code().is_server_error() || response.status_code().is_client_error());
+    stack.provider.set_error_override(None).await;
 
-    // Only the allow-listed calls were made, whatever the content.
-    stack
-        .cp
-        .assert_only_calls(0, crate::cp::TODAY_PER_REQUEST_CALLS)
-        .await;
+    // A body that fails to decode: decoder errors quote the offending text.
+    let mut malformed = content_fields(&t);
+    malformed["messages"] = json!(format!("not a list {}", t.tok("bad")));
+    let response = pinned(&stack, ADMISSION, chat(&stack, &key, &t, malformed)).await;
+    assert!(
+        response.status_code().is_client_error(),
+        "{}",
+        response.status_code()
+    );
+
+    // An unknown API key that carries a token.
+    let unknown = crate::cp::key(&t.tok("unk"));
+    stack.cp.reject_key(&unknown).await;
+    let response = pinned(
+        &stack,
+        ADMISSION,
+        chat(&stack, &unknown, &t, content_fields(&t)),
+    )
+    .await;
+    assert_eq!(response.status_code(), 401, "{}", response.text());
+
+    // Wait for the exact number of usage events (a streamed record is written after the
+    // response ends), then for the log capture to stop growing, before reading either.
+    let events = stack.published_exactly(PUBLISHED_EVENTS).await;
+    assert_eq!(events.len(), PUBLISHED_EVENTS);
+    let logged = logs.settled().await;
 
     // Positive controls: the provider saw the content, and the log capture holds the known
-    // per-request line of this tenant, so an empty or unrelated capture cannot pass.
+    // per-request line of this tenant for every request that reached the provider, so an empty
+    // or unrelated capture cannot pass.
     let seen = format!("{:?}", stack.provider.last_chat_params().await);
-    assert!(seen.contains(&marker), "provider receives the content");
-    let logged = logs.text();
+    for field in ["sys", "q", "tdesc", "schema", "stop", "user"] {
+        assert!(
+            seen.contains(&t.tok(field)),
+            "provider receives the {field} content"
+        );
+    }
     let org = grant.organization_id.to_string();
+    let finished = logged
+        .lines()
+        .filter(|l| l.contains("inference request finished") && l.contains(&org))
+        .count();
+    assert_eq!(
+        finished, FINISHED_LINES,
+        "log capture holds one request-finished line per request of this organization"
+    );
+
     assert!(
         logged
             .lines()
-            .any(|l| l.contains("inference request finished") && l.contains(&org)),
-        "log capture holds the request-finished line of this organization"
+            .any(|l| l.contains("request completed") && l.contains("status=401")),
+        "log capture holds the completed line of the refused key"
     );
 
-    stack.published(4).await;
     let sink = stack.usage.offered.lock().unwrap().join("\n");
     assert!(!sink.is_empty());
-    assert!(
-        !sink.contains(&marker),
+    assert_eq!(
+        t.found_in(&sink),
+        Vec::<String>::new(),
         "usage queue messages carry no content"
     );
-    assert!(
-        !cp_traffic(&stack.cp).await.contains(&marker),
+    assert_eq!(
+        t.found_in(&cp_traffic(&stack.cp).await),
+        Vec::<String>::new(),
         "cloud-platform calls carry no content"
     );
-    assert!(
-        !logged.contains(&marker),
+    assert_eq!(
+        t.found_in(&logged),
+        Vec::<String>::new(),
         "tracing output carries no content"
     );
     let metrics = stack.metrics.get_metrics();
@@ -241,8 +451,18 @@ async fn request_and_response_content_never_leaves_through_logs_or_outbound_call
         !metrics.is_empty(),
         "positive control: metrics were recorded"
     );
-    assert!(
-        !format!("{metrics:?}").contains(&marker),
+    assert_eq!(
+        t.found_in(&format!("{metrics:?}")),
+        Vec::<String>::new(),
         "metric names, tags and values carry no content"
     );
 }
+
+const FIRST_CHAT: &[&str] = &[
+    "POST /v1/check_api_key",
+    "GET /v1/internal/catalog/model-lookup",
+    "GET /v1/internal/catalog/models",
+];
+const MESSAGES_QUERY_REFUSED: &[&str] = ADMISSION;
+const PUBLISHED_EVENTS: usize = 6;
+const FINISHED_LINES: usize = 9;

@@ -42,12 +42,12 @@ Request and response content (messages, prompts, completions, tool arguments and
 
 Allowed on those channels: ids, counts, lengths, model name, status codes, error kinds, routing headers such as stickiness keys.
 
-Enforced by two checks, so a new field or log line cannot slip through review:
+Enforced by two checks:
 
-- `scripts/check_zdr_logging.py` (lint job) is a tripwire: it rejects logging, printing and span macros that format a request, body, messages, prompt, params, payload or response value, `dbg!`, `field::debug`/`field::display` on such a value, `#[instrument]` without `skip_all`, and a raw error value (`?e`, `%err`, `{e}`) in handler and provider code. It matches names, so an alias or a renamed macro gets past it. A green run does not prove nothing leaks; the canary below is the guard. Log an id, a count, a length or an error kind instead.
-- `crates/api/tests/mock_cp/zdr_canary.rs` puts a unique marker in every content field and in the provider's answer, then searches all tracing output, captured metric names and labels, and everything the mock cloud-platform and usage queue received. A new outbound call carrying request content fails it; a new outbound call at all fails the per-request allow-list (`TODAY_PER_REQUEST_CALLS` in `tests/mock_cp/cp.rs`), which only shrinks.
+- `scripts/check_zdr_logging.py` (lint job) is a tripwire that matches names, so an alias or a renamed macro gets past it; a green run does not prove nothing leaks. It fails closed on anything it cannot parse. The script header lists its rules. Log an id, a count, a length or an error kind instead. A reviewed exception is a line `path:<macro text>` in `scripts/zdr_logging_allowlist.txt`, added with a reason in the PR and approved by a reviewer; the list should only shrink.
+- `crates/api/tests/mock_cp/zdr_canary.rs` puts a unique token in every content field, header, key and query, then searches all tracing output, metrics, usage queue messages and everything the mock cloud-platform received. Its header describes the method and lists the paths it does not cover; a new route that carries request content needs a case there first.
 
-When a new request field is added, add it to the canary's request body in the same PR.
+The canary is the guard for new fields. Adding a new request field to it is review-enforced: the script cannot see it. Add the field to the canary's request body in the same PR.
 
 ## Hidden leaks to check
 

@@ -310,6 +310,8 @@ async fn a_write_slower_than_its_deadline_rides_the_usage_message_and_the_reques
     let deadline = Duration::from_millis(150);
     let stack = stack_with(CpClientConfig {
         signature_write_timeout: deadline,
+        // Far longer than the deadline: only the signature deadline can end the wait early.
+        write_timeout: Duration::from_secs(2),
         ..CpClientConfig::default()
     })
     .await;
@@ -322,7 +324,7 @@ async fn a_write_slower_than_its_deadline_rides_the_usage_message_and_the_reques
     let elapsed = started.elapsed();
     assert_eq!(response.status_code(), 200, "{}", response.text());
     assert!(
-        elapsed >= deadline && elapsed < Duration::from_millis(2000),
+        elapsed >= deadline && elapsed < Duration::from_millis(1000),
         "the request waited for the deadline, not for the write: {elapsed:?}"
     );
     let id = first_id(&response.text());
@@ -355,6 +357,7 @@ async fn with_the_platform_down_the_breaker_opens_and_later_requests_add_no_writ
     let deadline = Duration::from_millis(400);
     let stack = stack_with(CpClientConfig {
         signature_write_timeout: deadline,
+        write_timeout: Duration::from_secs(2),
         breaker_failures: 2,
         breaker_open: Duration::from_secs(60),
         ..CpClientConfig::default()
@@ -367,9 +370,10 @@ async fn with_the_platform_down_the_breaker_opens_and_later_requests_add_no_writ
     for _ in 0..2 {
         let started = Instant::now();
         assert_eq!(stack.chat(&key, chat()).await.status_code(), 200);
+        let elapsed = started.elapsed();
         assert!(
-            started.elapsed() >= deadline,
-            "a timed out write is waited for up to the deadline"
+            elapsed >= deadline && elapsed < deadline + Duration::from_millis(900),
+            "a timed out write is waited for up to the deadline, not longer: {elapsed:?}"
         );
     }
     // Now the breaker answers at once: no network call, no wait.

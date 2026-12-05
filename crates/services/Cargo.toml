@@ -47,18 +47,10 @@ sha3 = "0.12"
 # AWS-LC avoids the affected RustCrypto elliptic-curve dependency chain.
 jsonwebtoken = { version = "11.1.0", features = ["aws_lc_rs"] }
 regex = "1.12"
-# Regional S3 uses SigV4; SigV4a pulls in crypto-bigint affected by RUSTSEC-2026-0387.
 aws-config = { version = "1.8", features = ["behavior-version-latest"] }
-aws-sdk-s3 = { version = "1.134", default-features = false, features = [
-    "http-1x",
-    "default-https-client",
-    "rt-tokio",
-] }
 # Usage messages published to a queue instead of written to the database.
 aws-sdk-sqs = { version = "=1.97.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
 cloud-platform-events = { git = "https://github.com/nearai/cloud-platform-events", tag = "v3.0.0" }
-# Encryption for file storage
-aes-gcm = "0.11"
 # HMAC for session token signing and affinity keys
 hmac = "0.13"
 # HKDF for deriving the placement affinity/pin secrets
@@ -78,7 +70,6 @@ dcap-qvl = { version = "0.5", default-features = false, features = [
     "default-x509",
 ] }
 moka = { version = "0.12.15", features = ["future"] }
-bloomfilter = "3.0.1"
 mockall = { version = "0.15", optional = true }
 base64 = "0.23"
 flate2 = "1"

@@ -55,28 +55,7 @@ ported streaming, billing, privacy and usage route tests send every request thro
   touch the pool only when used.
 - Still unconditional in the real binary and not covered here: `init_database` in `main.rs`
   (`Database::from_config(..).expect(..)`).
-- Tests that need those, or the management plane (organizations, workspaces, keys, credits,
-  OAuth), stay in `e2e_all` with the database.
-- Priced internal usage reports (`POST /v1/internal/usage` past validation) resolve the model by id
-  through the local models repository (`get_model_by_id`), which the platform catalog does not
-  serve. They stay in `e2e_all/internal_usage.rs` until that read has a platform source.
-- Model resolution for unlisted models, grants and the organization allow-list on every route
-  (`e2e_all/organization_model_access.rs`, `unlisted_models.rs`) exercises the catalog and pool
-  code that is replaced when routing comes from the admission answer. Port it then, not before.
-
-## What stays in `e2e_all`
-
-Each remaining file covers code that survives and still reads PostgreSQL, or is not yet ported:
-
-- Admin plane (admin token and session middleware, audit, encryption routes):
-  `admin_audit`, `admin_organization_metrics`, `admin_token_permissions`, `database_encryption`
-  (and its directory), `object_encryption` (and its directory).
-- Catalog, pool and routing code: `model_pricing_notices`, `unlisted_models`,
-  `organization_model_access`, `external_providers`, `chutes_catalog`, `tinfoil_provider`,
-  `glm52_tier_routing`, `model_alias_transparency`, `model_deprecation_headers`.
-- Database cluster code: `patroni_failover`.
-- Signature storage and verification through the local repository (the unconfigured wiring):
-  `signature_verification`, `privacy_signatures`, `anthropic_signatures`.
-- Priced internal usage reports: `internal_usage`.
-- Inference routes still driven through local key authentication and the usage database, and
-  `systemone`: not yet ported or deleted; they go when the local branches go.
+- The tests that drove the app through local key authentication and the usage database
+  (`e2e_all`) were deleted. The catalog and pool code they exercised
+  keeps its unit tests beside the code; end-to-end cover returns when routing comes from the
+  admission answer.

@@ -2258,37 +2258,6 @@ where
     Ok(Some(Option::deserialize(deserializer)?))
 }
 
-/// Immutable admin-token permission across organizations. Read-only tokens can
-/// invoke explicitly approved reads (including pricing/deprecation previews and
-/// database-encryption scans), but cannot mutate business state. Usage
-/// bookkeeping and audit logging remain enabled. Both permissions are forbidden
-/// from creating, listing, or revoking admin tokens; those require an admin session.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum AdminAccessTokenPermission {
-    ReadOnly,
-    #[default]
-    ReadWrite,
-}
-
-impl From<AdminAccessTokenPermission> for database::models::AdminAccessTokenPermission {
-    fn from(permission: AdminAccessTokenPermission) -> Self {
-        match permission {
-            AdminAccessTokenPermission::ReadOnly => Self::ReadOnly,
-            AdminAccessTokenPermission::ReadWrite => Self::ReadWrite,
-        }
-    }
-}
-
-impl From<database::models::AdminAccessTokenPermission> for AdminAccessTokenPermission {
-    fn from(permission: database::models::AdminAccessTokenPermission) -> Self {
-        match permission {
-            database::models::AdminAccessTokenPermission::ReadOnly => Self::ReadOnly,
-            database::models::AdminAccessTokenPermission::ReadWrite => Self::ReadWrite,
-        }
-    }
-}
-
 // ============================================
 // Model Listing API Models
 // ============================================
@@ -2367,7 +2336,7 @@ impl From<services::models::UpcomingModelPricing> for UpcomingPricing {
             currency: "USD".to_string(),
         };
         Self {
-            effective_at: crate::routes::admin::format_deprecation_date(&pricing.effective_at),
+            effective_at: crate::routes::common::format_deprecation_date(&pricing.effective_at),
             pricing: PricingFields {
                 input_cost_per_token: decimal(pricing.input_cost_per_token),
                 output_cost_per_token: decimal(pricing.output_cost_per_token),

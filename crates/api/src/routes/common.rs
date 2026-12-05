@@ -21,6 +21,14 @@ pub fn status_overloaded() -> StatusCode {
     StatusCode::TOO_MANY_REQUESTS
 }
 
+/// Serialize a stored `deprecation_date` into the OpenRouter-compatible
+/// UTC-hour form `YYYY-MM-DDTHH:00:00Z` (matching the spec's examples, e.g.
+/// `2025-06-01T15:00:00Z`). The stored value is always normalized to a whole
+/// UTC hour, so this is a faithful round-trip.
+pub(crate) fn format_deprecation_date(dt: &jiff::Timestamp) -> String {
+    dt.strftime("%Y-%m-%dT%H:00:00Z").to_string()
+}
+
 /// Map domain errors to HTTP status codes
 pub fn map_domain_error_to_status(error: &CompletionError) -> StatusCode {
     match error {

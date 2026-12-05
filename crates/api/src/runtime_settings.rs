@@ -16,12 +16,11 @@ use services::metrics::MetricsServiceTrait;
 
 use crate::cloud_platform::CloudPlatform;
 
-/// The registered settings and, when cloud-platform is configured, the loaded runtime
-/// configuration behind them.
+/// The registered settings and the runtime configuration behind them.
 #[derive(Clone)]
 pub struct RuntimeSettings {
     pub settings: Arc<AdminSettingsService>,
-    pub config: Option<RuntimeConfig>,
+    pub config: RuntimeConfig,
 }
 
 /// The Tinfoil trust handle before any served value is applied: version 0 with
@@ -40,14 +39,10 @@ pub(crate) fn new_tinfoil_trust_handle() -> TinfoilTrustHandle {
 /// attempt series now, and a poll for the life of the process. A cloud-platform that is down
 /// leaves the process not ready and the handles at their fail-closed initial values; it never
 /// panics.
-///
-/// With no cloud-platform configured (test harnesses only; the binary refuses to serve
-/// without one) every key takes its default, as if cloud-platform served an empty `settings`
-/// section.
 pub(crate) async fn start(
     pool: &InferenceProviderPool,
     tinfoil_trust: TinfoilTrustHandle,
-    cloud_platform: Option<&CloudPlatform>,
+    cloud_platform: &CloudPlatform,
     metrics: Arc<dyn MetricsServiceTrait>,
 ) -> RuntimeSettings {
     let settings = Arc::new(
@@ -56,20 +51,12 @@ pub(crate) async fn start(
             .register::<TinfoilTrustKey>(tinfoil_trust)
             .build(),
     );
-    let config = match cloud_platform {
-        Some(cloud_platform) => Some(
-            RuntimeConfig::start(
-                cloud_platform.client.clone(),
-                settings.clone(),
-                Some(metrics),
-                cloud_platform.runtime_config,
-            )
-            .await,
-        ),
-        None => {
-            settings.apply_defaults();
-            None
-        }
-    };
+    let config = RuntimeConfig::start(
+        cloud_platform.client.clone(),
+        settings.clone(),
+        Some(metrics),
+        cloud_platform.runtime_config,
+    )
+    .await;
     RuntimeSettings { settings, config }
 }

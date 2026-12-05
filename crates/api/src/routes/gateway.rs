@@ -1,5 +1,3 @@
-use crate::{middleware::auth::AuthenticatedApiKey, models::ErrorResponse};
-use axum::{http::StatusCode, response::Json as ResponseJson, Extension};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -22,41 +20,4 @@ pub struct CheckApiKeyResponse {
     /// UUID of the API key itself. Used by trusted gateways to attribute
     /// per-key usage rows without holding the raw `sk-…` value.
     pub api_key_id: String,
-}
-
-/// Check API key validity
-///
-/// Validates the provided API key (via Bearer token) and verifies the
-/// organization has sufficient credits.
-///
-/// This endpoint is designed for external model gateways to authenticate
-/// user requests before forwarding to inference engines. It is not subject to
-/// the per-key request rate limit of the inference endpoints, so a gateway can
-/// call it once per request; admission control is the gateway's job.
-#[utoipa::path(
-    post,
-    path = "/v1/check_api_key",
-    tag = "Gateway",
-    responses(
-        (status = 200, description = "API key is valid and has sufficient credits", body = CheckApiKeyResponse),
-        (status = 401, description = "Invalid or missing API key", body = ErrorResponse),
-        (status = 402, description = "Insufficient credits or spend limit exceeded", body = ErrorResponse),
-        (status = 500, description = "Internal server error", body = ErrorResponse)
-    ),
-    security(
-        ("api_key" = [])
-    )
-)]
-pub async fn check_api_key(
-    Extension(api_key): Extension<AuthenticatedApiKey>,
-) -> Result<ResponseJson<CheckApiKeyResponse>, (StatusCode, ResponseJson<ErrorResponse>)> {
-    Ok(ResponseJson(CheckApiKeyResponse {
-        valid: true,
-        organization_id: api_key.organization.id.to_string(),
-        workspace_id: api_key.workspace.id.to_string(),
-        // `ApiKeyId.0` is already a `String` and `api_key` is owned via
-        // `Extension`, so move it directly. The other two still need
-        // `to_string()` because they wrap `Uuid`.
-        api_key_id: api_key.api_key.id.0,
-    }))
 }

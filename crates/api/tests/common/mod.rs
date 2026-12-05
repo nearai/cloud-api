@@ -27,7 +27,6 @@ use config::ApiConfig;
 use database::Database;
 pub use services::auth::ports::MOCK_USER_AGENT;
 use services::auth::AccessTokenClaims;
-use services::usage::ModelPricing;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
@@ -61,8 +60,6 @@ pub const E2E_QWEN_IMAGE_MODEL_NAME: &str = "Qwen/Qwen-Image-2512";
 pub const E2E_QWEN_RERANKER_MODEL_NAME: &str = "Qwen/Qwen3-Reranker-0.6B";
 pub const E2E_QWEN_INPUT_COST_PER_TOKEN: i64 = 1_000_000;
 pub const E2E_QWEN_OUTPUT_COST_PER_TOKEN: i64 = 2_000_000;
-/// Cache-read cost when setup_qwen_model is used (cache pricing disabled).
-pub const E2E_QWEN_CACHE_READ_COST_NO_CACHE: Option<i64> = None;
 /// Cache-read cost when setup_qwen_model_with_cache_pricing is used.
 pub const E2E_QWEN_CACHE_READ_COST_WITH_CACHE: i64 = 500_000;
 
@@ -616,29 +613,6 @@ pub async fn setup_org_with_credits_and_session_and_email(
     org
 }
 
-/// Add credits with specific type and source to an organization
-pub async fn add_credits_with_type(
-    _server: &axum_test::TestServer,
-    org_id: &str,
-    credit_type: &str,
-    source: Option<&str>,
-    amount_nano_dollars: i64,
-    currency: &str,
-    session_id: &str,
-) -> api::models::UpdateOrganizationLimitsResponse {
-    seeding::seed_credit_limit(
-        session_id,
-        org_id,
-        credit_type,
-        source,
-        amount_nano_dollars,
-        currency,
-        "admin@test.com",
-        &format!("Test {credit_type} credits"),
-    )
-    .await
-}
-
 pub async fn list_workspaces(
     server: &axum_test::TestServer,
     org_id: String,
@@ -718,35 +692,9 @@ pub async fn setup_qwen_model(_server: &axum_test::TestServer) -> String {
 }
 
 /// Setup Qwen chat model with cache-read pricing enabled for testing.
-/// Uses E2E_QWEN_* constants; cost assertions should use e2e_qwen_model_pricing_with_cache().
+/// Uses E2E_QWEN_* constants.
 pub async fn setup_qwen_model_with_cache_pricing(_server: &axum_test::TestServer) -> String {
     E2E_QWEN_CACHE_MODEL_NAME.to_string()
-}
-
-/// ModelPricing matching setup_qwen_model (no cache-read pricing). Use in cost assertions.
-pub fn e2e_qwen_model_pricing_no_cache() -> ModelPricing {
-    ModelPricing {
-        id: uuid::Uuid::nil(),
-        model_name: E2E_QWEN_MODEL_NAME.to_string(),
-        input_cost_per_token: E2E_QWEN_INPUT_COST_PER_TOKEN,
-        output_cost_per_token: E2E_QWEN_OUTPUT_COST_PER_TOKEN,
-        cost_per_image: 0,
-        cache_read_cost_per_token: E2E_QWEN_CACHE_READ_COST_NO_CACHE,
-        text_pricing: None,
-    }
-}
-
-/// ModelPricing matching setup_qwen_model_with_cache_pricing. Use in cost assertions.
-pub fn e2e_qwen_model_pricing_with_cache() -> ModelPricing {
-    ModelPricing {
-        id: uuid::Uuid::nil(),
-        model_name: E2E_QWEN_CACHE_MODEL_NAME.to_string(),
-        input_cost_per_token: E2E_QWEN_INPUT_COST_PER_TOKEN,
-        output_cost_per_token: E2E_QWEN_OUTPUT_COST_PER_TOKEN,
-        cost_per_image: 0,
-        cache_read_cost_per_token: Some(E2E_QWEN_CACHE_READ_COST_WITH_CACHE),
-        text_pricing: None,
-    }
 }
 
 pub async fn setup_glm_model(_server: &axum_test::TestServer) -> String {

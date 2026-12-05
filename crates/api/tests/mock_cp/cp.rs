@@ -24,6 +24,15 @@ pub const TODAY_PER_REQUEST_CALLS: &[&str] = &[
     "GET /v1/internal/catalog/model-access",
 ];
 
+/// The admission call every authenticated request makes exactly once.
+pub const ADMISSION_CALL: &str = "POST /v1/check_api_key";
+
+/// The write of a signed response's signatures, made by the routes that sign outside chat.
+pub const SIGNATURE_WRITE_CALL: &str = "PUT /v1/internal/chat-signatures";
+
+/// The most times one non-admission endpoint may be called by one request.
+pub const MAX_PER_ENDPOINT: usize = 2;
+
 /// A well formed key (`sk-` and 32 more characters) from a short label.
 pub fn key(label: &str) -> String {
     format!("sk-{label:0>32}")
@@ -106,6 +115,8 @@ pub struct CatalogModelFixture {
     pub attestation_supported: bool,
     pub is_listed: bool,
     pub created_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_modalities: Option<Vec<String>>,
 }
 
 impl CatalogModelFixture {
@@ -127,7 +138,14 @@ impl CatalogModelFixture {
             attestation_supported: true,
             is_listed: true,
             created_at: "2026-01-01T00:00:00Z".to_string(),
+            output_modalities: None,
         }
+    }
+
+    /// The kinds of output the model produces (`text`, `decisions`, ...).
+    pub fn output_modalities(mut self, modalities: &[&str]) -> Self {
+        self.output_modalities = Some(modalities.iter().map(|m| m.to_string()).collect());
+        self
     }
 
     pub fn unlisted(mut self) -> Self {
@@ -366,6 +384,29 @@ impl MockCp {
         made.sort();
         expected.sort();
         assert_eq!(made, expected, "cloud-platform calls made since the mark");
+    }
+
+    /// Fails unless the calls made after `mark` are the per-request shape: exactly one
+    /// admission call, and nothing else beyond the catalog reads of [`TODAY_PER_REQUEST_CALLS`]
+    /// and the signature write of a route that signs, each at most [`MAX_PER_ENDPOINT`] times
+    /// (a model is looked up with and without alias resolution). A second admission, a call
+    /// to another endpoint or a per-item lookup (N+1) fails. Shrink the allowances as the
+    /// calls leave the request path.
+    pub async fn assert_one_admission_since(&self, mark: usize) {
+        let made = self.outbound_since(mark).await;
+        let admissions = made.iter().filter(|c| *c == ADMISSION_CALL).count();
+        let others: Vec<&String> = made.iter().filter(|c| *c != ADMISSION_CALL).collect();
+        let allowed = |call: &String| {
+            TODAY_PER_REQUEST_CALLS.contains(&call.as_str()) || call == SIGNATURE_WRITE_CALL
+        };
+        let repeated = others
+            .iter()
+            .any(|call| others.iter().filter(|c| c == &call).count() > MAX_PER_ENDPOINT);
+        assert!(
+            admissions == 1 && others.iter().all(|c| allowed(c)) && !repeated,
+            "expected one admission call and only allowed calls at most {MAX_PER_ENDPOINT} times \
+             each; got {admissions} admission calls and {others:?}"
+        );
     }
 
     /// The bearer token each matching request carried, in arrival order.

@@ -16,16 +16,28 @@ subscriber are process-wide, and nextest gives each test its own process.
 |---|---|
 | `cp.rs` | `MockCp` (wiremock) and one typed fixture per call cloud-api makes: key admission (`POST /v1/check_api_key`, full and identity scope), catalog (`models`, `model-lookup`, `model-names`, `model-access`), chat signatures (`GET`, `PUT`). A unit test decodes each fixture with the production type. |
 | `stack.rs` | Builds the app: uninitialized pool, platform client pointed at the mock, mock inference provider, in-memory usage queue. |
-| `admission.rs` | Verdicts: valid, revoked, no credit, outage, timeout, malformed answer, model allow-list, identity scope. |
+| `admission.rs` | Verdicts: valid, revoked, no credit, outage, timeout, malformed answer, model allow-list, identity scope, an inactive key, workspace or organization. |
+| `check_api_key.rs` | `POST /v1/check_api_key`: the platform's verdict and ids, refusals, and that key checks do not count against the per-key inference limit. |
+| `attestation_auth.rs` | Which attestation routes need a key, and the identity scope of the optional key. |
 | `completions.rs` | Chat, streamed chat, text completions, aliases, model list, error codes. |
-| `usage_events.rs` | Event shape and emission, a refusing queue. |
+| `streaming.rs` | Usage chunks of a stream (none unless asked, one final chunk, none after an error), the estimate for a stream without provider usage, cached tokens, the first upstream chunk and error. |
+| `request_priority.rs` | The granted priority reaches the provider; the client's does not. |
+| `usage_events.rs` | Event shape and emission, a refusing queue, the serving provider's tier. |
+| `usage_routes.rs` | Every metered route publishes one message under the id it returns, with its signatures, and makes one admission call. |
+| `billing_records.rs` | The unit and id of each non-chat route's message, retry or fail-closed on a refused message, the zero-unit 502, the auto-redact charge, System One. |
+| `privacy_settlement.rs` | Error mapping and billed tokens of privacy classify and redact. |
+| `internal_usage.rs` | `POST /v1/internal/usage`: service token and body validation. |
+| `removed_routes.rs` | The announced-removed account and billing endpoints answer 410 through the assembled app, with and without credentials; their CORS preflight matches other routes. |
+| `retired_routes.rs` | Routes removed from the service answer the generic 404. |
 | `signatures.rs` | Signatures on the event, reads with the caller's key. |
-| `zdr_canary.rs` | A token per field (content, key, headers, query) must not reach logs, metrics, the usage queue or any outbound call (chat, streamed and failing chat, text completions, `/v1/messages`, a bad body, an unknown key). Pins each request's platform calls as an exact multiset. Its header lists the paths it does not cover. |
+| `zdr_canary.rs` | A token per field (content, key, headers, query) must not reach logs, metrics, the usage queue or any outbound call (chat, streamed and failing chat, text completions, `/v1/messages`, rerank and a failing rerank, a bad body, an unknown key). Pins each request's platform calls as an exact multiset. Its header lists the paths it does not cover. |
 
 `MockCp::assert_only_calls` checks the platform calls made per request against an allow-list
 (`TODAY_PER_REQUEST_CALLS`). Shrink the list as calls are removed from the request path.
 `MockCp::assert_calls_since` pins the exact calls of one request, so a repeated admission or a
-per-item lookup (N+1) fails.
+per-item lookup (N+1) fails. `Stack::admitted_once` (and `chat_once`, `post_once`) sends a request
+and pins its calls to one admission plus the catalog reads and signature write allowed today; the
+ported streaming, billing, privacy and usage route tests send every request through it.
 
 ## Seams
 
@@ -40,3 +52,26 @@ per-item lookup (N+1) fails.
   and the local fallback for a signature read when the platform cannot answer.
 - Tests that need those, or the management plane (organizations, workspaces, keys, credits,
   OAuth), stay in `e2e_all` with the database.
+- Priced internal usage reports (`POST /v1/internal/usage` past validation) resolve the model by id
+  through the local models repository (`get_model_by_id`), which the platform catalog does not
+  serve. They stay in `e2e_all/internal_usage.rs` until that read has a platform source.
+- Model resolution for unlisted models, grants and the organization allow-list on every route
+  (`e2e_all/organization_model_access.rs`, `unlisted_models.rs`) exercises the catalog and pool
+  code that is replaced when routing comes from the admission answer. Port it then, not before.
+
+## What stays in `e2e_all`
+
+Each remaining file covers code that survives and still reads PostgreSQL, or is not yet ported:
+
+- Admin plane (admin token and session middleware, audit, encryption routes):
+  `admin_audit`, `admin_organization_metrics`, `admin_token_permissions`, `database_encryption`
+  (and its directory), `object_encryption` (and its directory).
+- Catalog, pool and routing code: `model_pricing_notices`, `model_routes`, `unlisted_models`,
+  `organization_model_access`, `external_providers`, `chutes_catalog`, `tinfoil_provider`,
+  `glm52_tier_routing`, `model_alias_transparency`, `model_deprecation_headers`.
+- Database cluster code: `patroni_failover`.
+- Local signature fallback and disconnect check: `client_disconnect`, `signature_verification`,
+  `privacy_signatures`, `anthropic_signatures`.
+- Priced internal usage reports: `internal_usage`.
+- Inference routes still driven through local key authentication and the usage database, and
+  `systemone`: not yet ported or deleted; they go when the local branches go.

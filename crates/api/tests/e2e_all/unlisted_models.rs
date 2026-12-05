@@ -1,8 +1,10 @@
 // E2E tests for unlisted models (`isListed: false`).
 //
 // An unlisted model is an active, priced catalog row that the public catalog
-// endpoints leave out. Trusted services read it from `GET /v1/internal/models`
-// and bill usage against it through `POST /v1/internal/usage`.
+// endpoints leave out. Trusted services read it from `GET /v1/internal/models`. These tests
+// read the catalog from the database, which the model pool and catalog code still do. How a
+// model becomes listed or unlisted, and the billing of usage reported for one, are not
+// covered here: the platform owns the first, and `internal_usage.rs` covers the second.
 
 use crate::common::*;
 use api::models::BatchUpdateModelApiRequest;
@@ -108,22 +110,6 @@ fn find_model<'a>(models: &'a [serde_json::Value], id: &str) -> Option<&'a serde
     models.iter().find(|model| model["id"] == id)
 }
 
-/// `is_listed` on the newest entry of the model's history table.
-async fn latest_history_is_listed(_server: &axum_test::TestServer, model_name: &str) -> bool {
-    let database = seeding::seed_database().await;
-    let client = database.pool().get().await.expect("database connection");
-    let row = client
-        .query_one(
-            "SELECT is_listed FROM model_history
-             WHERE model_id = (SELECT id FROM models WHERE model_name = $1)
-             ORDER BY effective_from DESC LIMIT 1",
-            &[&model_name],
-        )
-        .await
-        .expect("history entries exist for a seeded model");
-    row.get("is_listed")
-}
-
 #[tokio::test]
 async fn unlisted_model_is_left_out_of_the_public_catalogs() {
     let server = server_with_internal_token().await;
@@ -147,116 +133,6 @@ async fn unlisted_model_is_left_out_of_the_public_catalogs() {
     assert_eq!(entry["pricing"]["completion"], "0.0000005");
     assert_eq!(entry["context_length"], 131072);
     assert_eq!(entry["max_output_length"], 32768);
-
-    // Admins see the switch on the model and in its history.
-    let admin_models = list_all_admin_models(&server, false).await;
-    let admin_entry = admin_models
-        .iter()
-        .find(|model| model.model_id == model_name)
-        .expect("unlisted model on the admin list");
-    assert_eq!(admin_entry.metadata.is_listed, Some(false));
-
-    assert!(!latest_history_is_listed(&server, &model_name).await);
-}
-
-#[tokio::test]
-async fn models_are_listed_unless_told_otherwise() {
-    let server = server_with_internal_token().await;
-    let model_name = unique_model_name("listed-by-default");
-
-    let created = upsert_model(&server, &model_name, new_model_fields(None)).await;
-    assert_eq!(created["metadata"]["isListed"], true);
-
-    assert!(public_model_ids(&server).await.contains(&model_name));
-    assert!(public_model_list_ids(&server).await.contains(&model_name));
-    assert_eq!(public_model_detail_status(&server, &model_name).await, 200);
-    assert!(find_model(&internal_models(&server).await, &model_name).is_some());
-
-    // The public documents never carry the admin-only field.
-    let detail: serde_json::Value = server.get(&format!("/v1/model/{model_name}")).await.json();
-    assert!(detail["metadata"].get("isListed").is_none());
-}
-
-#[tokio::test]
-async fn listing_state_changes_only_when_the_field_is_sent() {
-    let server = server_with_internal_token().await;
-    let model_name = unique_model_name("unlisted-toggle");
-
-    upsert_model(&server, &model_name, new_model_fields(Some(false))).await;
-
-    // A partial update that does not mention the field keeps the model unlisted.
-    let repriced = upsert_model(
-        &server,
-        &model_name,
-        serde_json::json!({ "outputCostPerToken": { "amount": 600, "currency": "USD" } }),
-    )
-    .await;
-    assert_eq!(repriced["metadata"]["isListed"], false);
-    assert_eq!(repriced["outputCostPerToken"]["amount"], 600);
-    assert!(!public_model_ids(&server).await.contains(&model_name));
-    assert!(!latest_history_is_listed(&server, &model_name).await);
-
-    // Listing it publishes it at once on this instance.
-    let listed = upsert_model(
-        &server,
-        &model_name,
-        serde_json::json!({ "isListed": true }),
-    )
-    .await;
-    assert_eq!(listed["metadata"]["isListed"], true);
-    assert!(latest_history_is_listed(&server, &model_name).await);
-    assert!(public_model_ids(&server).await.contains(&model_name));
-    assert!(public_model_list_ids(&server).await.contains(&model_name));
-    assert_eq!(public_model_detail_status(&server, &model_name).await, 200);
-
-    // And unlisting it takes it out again.
-    upsert_model(
-        &server,
-        &model_name,
-        serde_json::json!({ "isListed": false }),
-    )
-    .await;
-    assert!(!public_model_ids(&server).await.contains(&model_name));
-    assert_eq!(public_model_detail_status(&server, &model_name).await, 404);
-    assert!(find_model(&internal_models(&server).await, &model_name).is_some());
-}
-
-#[tokio::test]
-async fn usage_is_billed_against_an_unlisted_model() {
-    let server = server_with_internal_token().await;
-    let model_name = unique_model_name("unlisted-billing");
-    upsert_model(&server, &model_name, new_model_fields(Some(false))).await;
-
-    let org = setup_org_with_credits(&server, 10_000_000_000i64).await;
-    let workspace_id = list_workspaces(&server, org.id.clone())
-        .await
-        .first()
-        .expect("org has a default workspace")
-        .id
-        .clone();
-    let key =
-        create_api_key_in_workspace(&server, workspace_id.clone(), "unlisted".to_string()).await;
-
-    let response = server
-        .post("/v1/internal/usage")
-        .add_header("Authorization", format!("Bearer {INTERNAL_TOKEN}"))
-        .json(&serde_json::json!({
-            "organization_id": org.id,
-            "workspace_id": workspace_id,
-            "api_key_id": key.id,
-            "type": "chat_completion",
-            "model": model_name,
-            "input_tokens": 1000,
-            "output_tokens": 200,
-            "id": format!("unlisted-usage-{}", uuid::Uuid::new_v4())
-        }))
-        .await;
-    assert_eq!(response.status_code(), 200, "{}", response.text());
-    let body: serde_json::Value = response.json();
-    assert_eq!(body["model"], model_name);
-    assert_eq!(body["input_cost"], 100_000i64);
-    assert_eq!(body["output_cost"], 100_000i64);
-    assert_eq!(body["total_cost"], 200_000i64);
 }
 
 #[tokio::test]

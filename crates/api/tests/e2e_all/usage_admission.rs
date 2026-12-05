@@ -1,12 +1,14 @@
+//! Fixtures for the tests that run an inference route with the admission policy enforced and
+//! then check that no budget reservation was left behind.
+
 use crate::common::*;
 use database::repositories::PostgresAdminSettingsRepository;
-use serde_json::{json, Value};
+use serde_json::Value;
 use services::admin_settings::{AdminSettingsRepository, AdminSettingsService};
 use services::usage::budget::policy::{
     AdmissionMode, AdmissionPolicy, AdmissionSettings, UsageAdmissionKey,
 };
 use std::sync::Arc;
-use std::time::Duration;
 use uuid::Uuid;
 
 pub(super) async fn server(
@@ -120,80 +122,5 @@ pub(super) fn enforcing_settings() -> AdmissionSettings {
             ..Default::default()
         },
         ..Default::default()
-    }
-}
-
-#[tokio::test]
-async fn chat_stream_settles_once_without_marking_its_hold_unknown() {
-    let (server, _, _, db) = server(enforcing_settings()).await;
-    let org = setup_org_with_credits(&server, 10_000_000_000).await;
-    let key = get_api_key_for_org(&server, org.id.clone()).await;
-    let response = server
-        .post("/v1/chat/completions")
-        .add_header("Authorization", format!("Bearer {key}"))
-        .json(
-            &json!({"model":E2E_QWEN_MODEL_NAME,"messages":[{"role":"user","content":"Hi"}],
-                       "stream":true,"max_tokens":8}),
-        )
-        .await;
-    response.assert_status_ok();
-    assert!(response.text().contains("[DONE]"));
-    let org = Uuid::parse_str(&org.id).unwrap();
-    let client = db.pool().get().await.unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let posted: bool = client
-                .query_one(
-                    "SELECT EXISTS (SELECT 1 FROM organization_usage_log WHERE organization_id=$1)",
-                    &[&org],
-                )
-                .await
-                .unwrap()
-                .get(0);
-            if posted {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the stream's background settlement should commit");
-    assert_clean_settlements(&db, org, 1).await;
-}
-
-#[tokio::test]
-async fn audit_and_off_do_not_reject_chat_on_estimation_metadata() {
-    for mode in [AdmissionMode::Audit, AdmissionMode::Off] {
-        let settings = AdmissionSettings {
-            defaults: AdmissionPolicy {
-                mode,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let (server, _, _, db) = server(settings).await;
-        setup_qwen_model(&server).await;
-        let org = setup_org_with_credits(&server, 1_000_000_000).await;
-        let key = get_api_key_for_org(&server, org.id.clone()).await;
-        for stream in [false, true] {
-            server.post("/v1/chat/completions")
-                .add_header("Authorization", format!("Bearer {key}"))
-                .json(&json!({"model":E2E_QWEN_MODEL_NAME, "messages":[{"role":"user","content":"hello"}],
-                    "max_tokens":8, "max_output_tokens":-1, "stream":stream}))
-                .await.assert_status_ok();
-        }
-        let count: i64 = db
-            .pool()
-            .get()
-            .await
-            .unwrap()
-            .query_one(
-                "SELECT COUNT(*) FROM usage_budget_reservations WHERE organization_id=$1",
-                &[&Uuid::parse_str(&org.id).unwrap()],
-            )
-            .await
-            .unwrap()
-            .get(0);
-        assert_eq!(count, 0);
     }
 }

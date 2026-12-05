@@ -3,11 +3,8 @@ pub mod attested_3p_startup;
 mod audio_duration;
 pub mod cloud_platform;
 pub mod conversions;
-pub mod database_encryption;
 pub mod middleware;
 pub mod models;
-pub mod object_encryption;
-mod object_storage;
 pub mod ohttp_gateway;
 pub mod openapi;
 pub mod openapi_deprecation;
@@ -100,7 +97,6 @@ pub struct DomainServices {
     pub usage_service: Arc<dyn services::usage::UsageServiceTrait + Send + Sync>,
     /// Validates and prices a usage report that is published instead of stored.
     pub internal_usage_pricing: Arc<dyn services::usage::UsageServiceTrait + Send + Sync>,
-    pub object_encryption_state: object_encryption::ObjectEncryptionState,
     pub metrics_service: Arc<dyn services::metrics::MetricsServiceTrait>,
     pub staking_farm_service: Arc<services::staking_farm::StakingFarmService>,
     pub aml_service: Arc<services::aml::AmlService>,
@@ -111,22 +107,6 @@ pub struct DomainServices {
     pub admission: Option<Arc<middleware::authorize::Admission>>,
     /// The usage repository behind the local spend-limit check.
     pub usage_repository: Arc<dyn services::usage::UsageRepository>,
-}
-
-/// Controls process-level background work started while the application router
-/// is built. Production uses [`Default`]; tests can disable workers whose
-/// behavior is unrelated to the request under test.
-#[derive(Clone, Copy, Debug)]
-pub struct AppBuildOptions {
-    pub start_database_encryption_recovery: bool,
-}
-
-impl Default for AppBuildOptions {
-    fn default() -> Self {
-        Self {
-            start_database_encryption_recovery: true,
-        }
-    }
 }
 
 /// Initialize the database connection.
@@ -294,43 +274,6 @@ pub async fn init_domain_services_with_cloud_platform(
     cloud_platform: Option<cloud_platform::CloudPlatform>,
     authorize_config: &middleware::authorize::AuthorizeConfig,
 ) -> DomainServices {
-    if let Some(specs) = &config.database_encryption_keys {
-        // Use the SDK default guest-agent endpoint, same as attestation signing keys.
-        let keys = services::encryption_keys::resolve_key_ring(specs, None)
-            .await
-            .unwrap_or_else(|class| {
-                panic!("configured database encryption keys are invalid: {class}")
-            });
-        let mut keys = keys.iter().map(|(id, key)| (id.clone(), *key));
-        let (write_id, write_key) = keys
-            .next()
-            .unwrap_or_else(|| panic!("configured database encryption keys are invalid: empty"));
-        let ring = database::field_encryption::KeyRing::new(write_id, write_key, keys.collect())
-            .unwrap_or_else(|class| {
-                panic!("configured database encryption keys are invalid: {class}")
-            });
-        database.pool().set_encryption_ring(ring);
-    } else {
-        let database_encryption_key = database::field_encryption::parse_key(
-            &config.database_encryption_key,
-        )
-        .unwrap_or_else(|_| {
-            panic!("configured database encryption key is invalid");
-        });
-        let ring = database::field_encryption::KeyRing::new(
-            config.database_encryption_key_id.clone(),
-            database_encryption_key,
-            vec![],
-        )
-        .unwrap_or_else(|_| panic!("configured database encryption key id is invalid"));
-        database.pool().set_encryption_ring(ring);
-    }
-    if let Some(ring) = database.pool().encryption_ring() {
-        tracing::info!(write_key_id = ring.write_id(), read_key_ids = ?ring.read_ids(), "database encryption keys configured");
-    }
-    database
-        .pool()
-        .set_encryption_write_enabled(config.database_encryption_write_enabled);
     // Give the provider pool the metrics sink so it can emit the per-tier /
     // fallback counter (cloud_api.provider.requests) from the one layer that
     // knows which trust tier served each request.
@@ -507,37 +450,6 @@ pub async fn init_domain_services_with_cloud_platform(
     }
     let completion_service = Arc::new(completion_service);
 
-    // Create the object storage the object-encryption jobs read and rewrite.
-    let object_key_ring = object_storage::resolve_object_ring(&config.s3)
-        .await
-        .expect("Invalid S3 encryption key configuration");
-    let s3_storage: Arc<dyn services::files::storage::StorageTrait> = if config.s3.mock {
-        tracing::info!("Using mock S3 storage for object encryption");
-        Arc::new(services::files::storage::MockStorage::new_with_ring(
-            object_key_ring.clone(),
-        ))
-    } else {
-        tracing::info!("Using real S3 storage for object encryption");
-        let s3_config = aws_config::load_from_env().await;
-        let s3_client = aws_sdk_s3::Client::new(&s3_config);
-
-        Arc::new(services::files::storage::S3Storage::new_with_ring(
-            s3_client,
-            config.s3.bucket.clone(),
-            object_key_ring.clone(),
-        ))
-    };
-
-    let object_encryption_state = object_encryption::ObjectEncryptionState::new(
-        database.pool().clone(),
-        s3_storage.clone(),
-        object_key_ring,
-    )
-    .with_job_options(
-        config.s3.object_rewrap_max_bytes,
-        config.s3.object_encryption_write_enabled,
-    );
-
     let response_service = Arc::new(services::ResponseService::new(completion_service.clone()));
 
     let aml_repository = Arc::new(database::repositories::PostgresAmlRepository::new(
@@ -583,7 +495,6 @@ pub async fn init_domain_services_with_cloud_platform(
         attestation_service,
         usage_service,
         internal_usage_pricing,
-        object_encryption_state,
         metrics_service,
         staking_farm_service,
         aml_service,
@@ -893,26 +804,9 @@ pub fn is_origin_allowed(origin_str: &str, cors_config: &config::CorsConfig) -> 
 /// Build the complete application router with config
 pub fn build_app_with_config(
     database: Arc<Database>,
-    auth_components: AuthComponents,
-    domain_services: DomainServices,
-    config: Arc<ApiConfig>,
-) -> Router {
-    build_app_with_config_and_options(
-        database,
-        auth_components,
-        domain_services,
-        config,
-        AppBuildOptions::default(),
-    )
-}
-
-/// Build the complete application router with explicit process-level behavior.
-pub fn build_app_with_config_and_options(
-    database: Arc<Database>,
     mut auth_components: AuthComponents,
     domain_services: DomainServices,
     config: Arc<ApiConfig>,
-    build_options: AppBuildOptions,
 ) -> Router {
     // API keys are authenticated by the platform API when it is configured.
     auth_components.auth_state_middleware = auth_components
@@ -1024,15 +918,7 @@ pub fn build_app_with_config_and_options(
 
     let model_routes = build_model_routes(domain_services.models_service.clone());
 
-    let admin_routes = build_admin_routes_with_options(
-        database.clone(),
-        &auth_components.auth_state_middleware,
-        config.clone(),
-        build_options,
-        AdminRouteServices {
-            object_encryption_state: domain_services.object_encryption_state.clone(),
-        },
-    );
+    let admin_routes = build_admin_routes(&auth_components.auth_state_middleware, config.clone());
 
     // Build OpenAPI and documentation routes
     let openapi_routes = build_openapi_routes();
@@ -1617,32 +1503,7 @@ fn cache_control_layer(value: &'static str) -> CacheControlLayer {
 }
 
 /// Build admin routes (authenticated endpoints)
-pub struct AdminRouteServices {
-    pub object_encryption_state: object_encryption::ObjectEncryptionState,
-}
-
-pub fn build_admin_routes(
-    database: Arc<Database>,
-    auth_state_middleware: &AuthState,
-    config: Arc<ApiConfig>,
-    services: AdminRouteServices,
-) -> Router {
-    build_admin_routes_with_options(
-        database,
-        auth_state_middleware,
-        config,
-        AppBuildOptions::default(),
-        services,
-    )
-}
-
-fn build_admin_routes_with_options(
-    database: Arc<Database>,
-    auth_state_middleware: &AuthState,
-    config: Arc<ApiConfig>,
-    build_options: AppBuildOptions,
-    services: AdminRouteServices,
-) -> Router {
+pub fn build_admin_routes(auth_state_middleware: &AuthState, config: Arc<ApiConfig>) -> Router {
     use crate::middleware::admin_middleware;
     use crate::routes::admin::{get_infra_summary, AdminAppState};
     let infra_service = Arc::new(services::admin::InfraService::new(
@@ -1656,70 +1517,13 @@ fn build_admin_routes_with_options(
 
     let admin_app_state = AdminAppState { infra_service };
 
-    let database_encryption_state =
-        crate::database_encryption::DatabaseEncryptionState::new(database.pool().clone())
-            .map_err(|_| {
-                tracing::error!(
-                    error_class = "missing_database_encryption_ring",
-                    "Database encryption admin routes are disabled"
-                );
-            })
-            .ok();
-
     // Classify read operations in middleware::admin_policy when adding admin routes.
-    let admin_routes = Router::new()
+    Router::new()
         .route(
             "/admin/platform/infra-summary",
             axum::routing::get(get_infra_summary),
         )
-        .with_state(admin_app_state);
-
-    let admin_routes = if let Some(database_encryption_state) = database_encryption_state {
-        if build_options.start_database_encryption_recovery {
-            database_encryption_state.recover_jobs();
-        }
-        admin_routes.merge(
-            Router::new()
-                .route(
-                    "/admin/database-encryption/keys",
-                    axum::routing::get(crate::database_encryption::get_keys),
-                )
-                .route(
-                    "/admin/database-encryption/scan",
-                    axum::routing::post(crate::database_encryption::scan),
-                )
-                .route(
-                    "/admin/database-encryption/jobs",
-                    axum::routing::post(crate::database_encryption::create_job),
-                )
-                .route(
-                    "/admin/database-encryption/jobs/{id}",
-                    axum::routing::get(crate::database_encryption::get_job),
-                )
-                .route(
-                    "/admin/database-encryption/jobs/{id}/cancel",
-                    axum::routing::post(crate::database_encryption::cancel_job),
-                )
-                .route(
-                    "/admin/database-encryption/verify",
-                    axum::routing::post(crate::database_encryption::verify),
-                )
-                .layer(axum::Extension(database_encryption_state)),
-        )
-    } else {
-        admin_routes
-    };
-
-    let object_encryption_state = if build_options.start_database_encryption_recovery {
-        services.object_encryption_state.recover_jobs();
-        services.object_encryption_state
-    } else {
-        services.object_encryption_state.with_job_scoped_leases()
-    };
-    let admin_routes = admin_routes
-        .merge(object_encryption::router().layer(axum::Extension(object_encryption_state)));
-
-    admin_routes
+        .with_state(admin_app_state)
         // Admin middleware handles both authentication and authorization
         .layer(from_fn_with_state(
             auth_state_middleware.clone(),
@@ -2383,21 +2187,6 @@ mod tests {
                 refresh_interval: 30,
                 mock: false,
             },
-            database_encryption_key:
-                "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789".to_string(),
-            database_encryption_keys: None,
-            database_encryption_key_id: "test-db-v1".to_string(),
-            database_encryption_write_enabled: false,
-            s3: config::S3Config {
-                object_rewrap_max_bytes: 268_435_456,
-                object_encryption_write_enabled: true,
-                encryption_keys: None,
-                mock: true,
-                bucket: "test-bucket".to_string(),
-                region: "us-east-1".to_string(),
-                encryption_key: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-                    .to_string(), // Mock 256-bit hex key
-            },
             otlp: config::OtlpConfig {
                 endpoint: "http://localhost:4317".to_string(),
                 protocol: "grpc".to_string(),
@@ -2501,21 +2290,6 @@ mod tests {
                 tls_ca_cert_path: None,
                 refresh_interval: 30,
                 mock: false,
-            },
-            database_encryption_key:
-                "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789".to_string(),
-            database_encryption_keys: None,
-            database_encryption_key_id: "test-db-v1".to_string(),
-            database_encryption_write_enabled: false,
-            s3: config::S3Config {
-                object_rewrap_max_bytes: 268_435_456,
-                object_encryption_write_enabled: true,
-                encryption_keys: None,
-                mock: true,
-                bucket: "test-bucket".to_string(),
-                region: "us-east-1".to_string(),
-                encryption_key: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-                    .to_string(), // Mock 256-bit hex key
             },
             otlp: config::OtlpConfig {
                 endpoint: "http://localhost:4317".to_string(),

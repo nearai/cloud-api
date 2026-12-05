@@ -11,11 +11,8 @@ list or revoke them. Existing credentials retain `read_write` access.
 
 The method and matched route template are classified centrally in
 `crates/api/src/middleware/admin_policy.rs`, including separately built routers.
-GET (and its HEAD fallback) is approved only on the listed routes. POST database-encryption scans read counts and
-schema classification; GET job status reads an existing job. GET (and HEAD)
-`/v1/admin/database-encryption/keys` reads key IDs, fingerprints and write status.
-POST verification and jobs with `actions: ["rewrap"]` create work and require
-write permission. Newly added routes require write
+GET (and its HEAD fallback) is approved only on the listed routes (today
+`/v1/admin/platform/infra-summary`). Newly added routes require write
 permission until their handler and service calls are reviewed and explicitly
 approved for reads. OpenAPI uses the same registry for documented admin routes.
 
@@ -29,11 +26,6 @@ and audit logging are permitted; business mutations are not.
 Permission enforcement applies to every token request. Once issued, read-only
 credentials must never be routed to an API version without enforcement: older
 instances ignore the permission column.
-
-Object encryption uses the same separation: `GET /v1/admin/object-encryption/keys`,
-`GET /v1/admin/object-encryption/jobs/{id}`, and `POST /v1/admin/object-encryption/scan`
-require Read permission. Creating, cancelling, or verifying object encryption jobs
-requires Write permission. See [object encryption key rotation](object-encryption.md).
 
 ## Admin access tokens only
 

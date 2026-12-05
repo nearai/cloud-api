@@ -49,13 +49,6 @@ subtle = "2.6"
 bytes = "1.11"
 http-body = "1"
 http-body-util = "0.1"
-# Regional S3 uses SigV4; SigV4a pulls in crypto-bigint affected by RUSTSEC-2026-0387.
-aws-config = { version = "1.8", features = ["behavior-version-latest"] }
-aws-sdk-s3 = { version = "1.134", default-features = false, features = [
-    "http-1x",
-    "default-https-client",
-    "rt-tokio",
-] }
 base64 = "0.23"
 # Ordered collections
 moka = { version = "0.12.15", features = ["future"] }

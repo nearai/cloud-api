@@ -23,26 +23,7 @@ pub(crate) fn admin_operation(method: &Method, matched_path: &str) -> AdminOpera
 
     // Explicitly approve GET and its Axum HEAD fallback on these routes only.
     if matches!(*method, Method::GET | Method::HEAD)
-        && matches!(
-            path,
-            "/admin/platform/infra-summary"
-                | "/admin/database-encryption/jobs/{id}"
-                | "/admin/database-encryption/keys"
-                | "/admin/object-encryption/jobs/{id}"
-                | "/admin/object-encryption/keys"
-        )
-    {
-        return AdminOperation::Read;
-    }
-
-    // These POST handlers validate inputs and read snapshots/recipients/counts;
-    // they do not persist changes, create jobs, or send notifications. In
-    // particular, database-encryption/verify creates a job and is NOT a read.
-    if *method == Method::POST
-        && matches!(
-            path,
-            "/admin/database-encryption/scan" | "/admin/object-encryption/scan"
-        )
+        && matches!(path, "/admin/platform/infra-summary")
     {
         return AdminOperation::Read;
     }
@@ -53,50 +34,6 @@ pub(crate) fn admin_operation(method: &Method, matched_path: &str) -> AdminOpera
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn database_encryption_keys_are_read_only_and_jobs_require_write() {
-        for prefix in ["/v1", ""] {
-            for method in [Method::GET, Method::HEAD] {
-                assert_eq!(
-                    admin_operation(&method, &format!("{prefix}/admin/database-encryption/keys")),
-                    AdminOperation::Read
-                );
-            }
-            assert_eq!(
-                admin_operation(
-                    &Method::POST,
-                    &format!("{prefix}/admin/database-encryption/jobs")
-                ),
-                AdminOperation::Write
-            );
-        }
-    }
-
-    #[test]
-    fn object_encryption_reads_and_mutations_have_separate_permissions() {
-        for prefix in ["/v1", ""] {
-            for (method, suffix, expected) in [
-                (Method::GET, "keys", AdminOperation::Read),
-                (Method::HEAD, "keys", AdminOperation::Read),
-                (Method::GET, "jobs/{id}", AdminOperation::Read),
-                (Method::POST, "scan", AdminOperation::Read),
-                (Method::POST, "jobs", AdminOperation::Write),
-                (Method::POST, "jobs/{id}/cancel", AdminOperation::Write),
-                (Method::POST, "verify", AdminOperation::Write),
-                (Method::GET, "unknown", AdminOperation::Write),
-            ] {
-                assert_eq!(
-                    admin_operation(
-                        &method,
-                        &format!("{prefix}/admin/object-encryption/{suffix}")
-                    ),
-                    expected,
-                    "{method} {suffix}"
-                );
-            }
-        }
-    }
 
     #[test]
     fn removed_admin_routes_are_not_reads() {

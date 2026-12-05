@@ -16,8 +16,7 @@
 //! add a table, migration or admin API for it. Consumers that need a setting
 //! at startup register after this service has loaded.
 //!
-//! The table is stored in plaintext (approved in `database_encryption.rs`):
-//! never add a setting that holds secrets, credentials, or customer data.
+//! The table is stored in plaintext: never add a setting that holds secrets, credentials, or customer data.
 
 mod keys;
 pub mod ports;

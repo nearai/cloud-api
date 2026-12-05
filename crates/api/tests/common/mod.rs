@@ -65,24 +65,6 @@ pub fn test_config() -> ApiConfig {
             refresh_interval: 30,
             mock: false,
         },
-        // Test-only deterministic keys keep local .env values from changing
-        // mock-storage and database-encryption behavior across processes.
-        database_encryption_key: "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
-            .to_string(),
-        database_encryption_keys: None,
-        database_encryption_key_id: "e2e-db-v1".to_string(),
-        // Preserve encrypted-write coverage in E2E tests; production defaults off.
-        database_encryption_write_enabled: true,
-        s3: config::S3Config {
-            object_rewrap_max_bytes: 268_435_456,
-            object_encryption_write_enabled: true,
-            encryption_keys: None,
-            mock: true,
-            bucket: "test-bucket".to_string(),
-            region: "us-east-1".to_string(),
-            encryption_key: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-                .to_string(),
-        },
         otlp: config::OtlpConfig {
             endpoint: std::env::var("TELEMETRY_OTLP_ENDPOINT")
                 .unwrap_or_else(|_| "http://localhost:4317".to_string()),

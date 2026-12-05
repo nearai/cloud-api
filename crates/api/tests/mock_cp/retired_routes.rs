@@ -195,6 +195,31 @@ fn retired_routes() -> Vec<(Method, String)> {
         (Method::DELETE, format!("/v1/users/me/refresh-tokens/{ID}")),
         (Method::GET, "/v1/auth/user".into()),
         (Method::POST, "/v1/auth/logout".into()),
+        // Database and object encryption admin jobs
+        (Method::GET, "/v1/admin/database-encryption/keys".into()),
+        (Method::POST, "/v1/admin/database-encryption/scan".into()),
+        (Method::POST, "/v1/admin/database-encryption/jobs".into()),
+        (
+            Method::GET,
+            format!("/v1/admin/database-encryption/jobs/{ID}"),
+        ),
+        (
+            Method::POST,
+            format!("/v1/admin/database-encryption/jobs/{ID}/cancel"),
+        ),
+        (Method::POST, "/v1/admin/database-encryption/verify".into()),
+        (Method::GET, "/v1/admin/object-encryption/keys".into()),
+        (Method::POST, "/v1/admin/object-encryption/scan".into()),
+        (Method::POST, "/v1/admin/object-encryption/jobs".into()),
+        (
+            Method::GET,
+            format!("/v1/admin/object-encryption/jobs/{ID}"),
+        ),
+        (
+            Method::POST,
+            format!("/v1/admin/object-encryption/jobs/{ID}/cancel"),
+        ),
+        (Method::POST, "/v1/admin/object-encryption/verify".into()),
         // Conversations
         (Method::GET, "/v1/conversations".into()),
         (Method::POST, "/v1/conversations/batch".into()),

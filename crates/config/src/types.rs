@@ -2,83 +2,9 @@ use crate::ita::ItaAttestationConfig;
 use rustls_pki_types::{pem::PemObject, CertificateDer};
 use std::{collections::HashMap, env};
 
-/// Source of one encryption key. Inline key material is redacted.
-#[derive(Clone)]
-pub enum KeySource {
-    File(std::path::PathBuf),
-    Dstack(String),
-    Hex(String),
-}
-
-impl std::fmt::Debug for KeySource {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::File(path) => f.debug_tuple("File").field(path).finish(),
-            Self::Dstack(path) => f.debug_tuple("Dstack").field(path).finish(),
-            Self::Hex(_) => f.debug_tuple("Hex").field(&"<redacted>").finish(),
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct KeySourceSpec {
-    pub key_id: String,
-    pub source: KeySource,
-}
-
 /// Debug stand-in for an optional secret: shows whether it is set, never its value.
 fn redact_opt(secret: &Option<String>) -> Option<&'static str> {
     secret.as_ref().map(|_| "<redacted>")
-}
-
-/// Parse ordered `<key_id>=file:...|dstack:...|hex:...` entries.
-pub fn parse_key_source_specs(raw: &str) -> Result<Vec<KeySourceSpec>, String> {
-    parse_key_source_specs_for(raw, "DB_ENCRYPTION_KEYS")
-}
-
-fn parse_key_source_specs_for(raw: &str, variable: &str) -> Result<Vec<KeySourceSpec>, String> {
-    let mut ids = std::collections::HashSet::new();
-    raw.split(',')
-        .enumerate()
-        .map(|(index, entry)| {
-            let error = |reason: &str| format!("{variable} entry {index}: {reason}");
-            let (key_id, source) = entry
-                .trim()
-                .split_once('=')
-                .ok_or_else(|| error("expected key_id=source"))?;
-            if key_id.is_empty()
-                || key_id.len() > 64
-                || !key_id
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-            {
-                return Err(error("invalid key id"));
-            }
-            if !ids.insert(key_id.to_string()) {
-                return Err(error("duplicate key id"));
-            }
-            let source =
-                if let Some(path) = source.strip_prefix("file:").filter(|path| !path.is_empty()) {
-                    KeySource::File(path.into())
-                } else if let Some(path) = source
-                    .strip_prefix("dstack:")
-                    .filter(|path| !path.is_empty())
-                {
-                    KeySource::Dstack(path.into())
-                } else if let Some(key) = source.strip_prefix("hex:") {
-                    if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
-                        return Err(error("hex key must contain 64 hexadecimal characters"));
-                    }
-                    KeySource::Hex(key.into())
-                } else {
-                    return Err(error("expected nonempty file:, dstack: or hex: source"));
-                };
-            Ok(KeySourceSpec {
-                key_id: key_id.into(),
-                source,
-            })
-        })
-        .collect()
 }
 
 #[derive(Clone)]
@@ -106,18 +32,6 @@ pub struct ApiConfig {
     pub dstack_client: DstackClientConfig,
     pub auth: AuthConfig,
     pub database: DatabaseConfig,
-    /// Dedicated AES-256 key for confidential database fields. This must not
-    /// reuse the object-storage encryption key.
-    pub database_encryption_key: String,
-    /// Ordered key sources; first writes and all entries read.
-    pub database_encryption_keys: Option<Vec<KeySourceSpec>>,
-    /// Identifier embedded in database envelopes. In ring mode the write id is
-    /// the first entry's id.
-    pub database_encryption_key_id: String,
-    /// Enables encryption for newly written confidential database fields.
-    /// Defaults off so dual-read support can be deployed fleet-wide first.
-    pub database_encryption_write_enabled: bool,
-    pub s3: S3Config,
     pub otlp: OtlpConfig,
     pub cors: CorsConfig,
     pub external_providers: ExternalProvidersConfig,
@@ -146,11 +60,6 @@ impl std::fmt::Debug for ApiConfig {
             dstack_client,
             auth,
             database,
-            database_encryption_key: _,
-            database_encryption_keys,
-            database_encryption_key_id,
-            database_encryption_write_enabled,
-            s3,
             otlp,
             cors,
             external_providers,
@@ -172,14 +81,6 @@ impl std::fmt::Debug for ApiConfig {
             .field("dstack_client", dstack_client)
             .field("auth", auth)
             .field("database", database)
-            .field("database_encryption_key", &"<redacted>")
-            .field("database_encryption_keys", database_encryption_keys)
-            .field("database_encryption_key_id", database_encryption_key_id)
-            .field(
-                "database_encryption_write_enabled",
-                database_encryption_write_enabled,
-            )
-            .field("s3", s3)
             .field("otlp", otlp)
             .field("cors", cors)
             .field("external_providers", external_providers)
@@ -201,47 +102,6 @@ impl ApiConfig {
     /// Load configuration from environment variables
     pub fn from_env() -> Result<Self, String> {
         let auth = AuthConfig::from_env()?;
-        let database_encryption_keys = non_empty_env("DB_ENCRYPTION_KEYS")
-            .map(|raw| {
-                let specs = parse_key_source_specs(&raw)?;
-                if env::var("DB_ENCRYPTION_ALLOW_INLINE_KEYS").as_deref() != Ok("true") {
-                    if let Some(index) = specs
-                        .iter()
-                        .position(|spec| matches!(spec.source, KeySource::Hex(_)))
-                    {
-                        return Err(format!("DB_ENCRYPTION_KEYS entry {index}: hex sources require DB_ENCRYPTION_ALLOW_INLINE_KEYS=true (local development and tests only)"));
-                    }
-                }
-                Ok(specs)
-            })
-            .transpose()?;
-        let (database_encryption_key, database_encryption_key_id) = if let Some(specs) =
-            &database_encryption_keys
-        {
-            if [
-                "DB_ENCRYPTION_KEY_FILE",
-                "DB_ENCRYPTION_KEY",
-                "DB_ENCRYPTION_KEY_ID",
-            ]
-            .iter()
-            .any(|name| env::var_os(name).is_some())
-            {
-                eprintln!("WARN: DB_ENCRYPTION_KEY_FILE, DB_ENCRYPTION_KEY and DB_ENCRYPTION_KEY_ID are ignored when DB_ENCRYPTION_KEYS is set; the legacy key must be listed as a read entry if it is still needed");
-            }
-            (
-                String::new(),
-                specs
-                    .first()
-                    .ok_or("DB_ENCRYPTION_KEYS must contain at least one entry")?
-                    .key_id
-                    .clone(),
-            )
-        } else {
-            (
-                read_required_secret_env("DB_ENCRYPTION_KEY_FILE", "DB_ENCRYPTION_KEY")?,
-                non_empty_env("DB_ENCRYPTION_KEY_ID").unwrap_or_else(|| "db-v1".to_string()),
-            )
-        };
         Ok(Self {
             server: ServerConfig::from_env()?,
             inference_api_key: env::var("INFERENCE_API_KEY")
@@ -265,14 +125,6 @@ impl ApiConfig {
             staking_farm: StakingFarmConfig::from_env(&auth.near),
             auth,
             database: DatabaseConfig::from_env()?,
-            database_encryption_key,
-            database_encryption_keys,
-            database_encryption_key_id,
-            database_encryption_write_enabled: parse_bool_env(
-                "DB_ENCRYPTION_WRITE_ENABLED",
-                false,
-            )?,
-            s3: S3Config::from_env()?,
             otlp: OtlpConfig::from_env()?,
             cors: CorsConfig::default(),
             external_providers: ExternalProvidersConfig::from_env(),
@@ -1260,9 +1112,6 @@ impl From<ApiConfig> for DomainConfig {
     }
 }
 
-mod s3;
-pub use s3::S3Config;
-
 /// Smart placement. Its runtime inputs are the placement Valkey endpoint
 /// ([`PlacementEndpoint`]: host, port, TLS and CA, none of them secret) and
 /// the `router` password (`PLACEMENT_REDIS_PASSWORD`, or a file via
@@ -1417,11 +1266,6 @@ fn read_optional_secret_env(file_key: &str, value_key: &str) -> Result<Option<St
     read_optional_non_empty_file_env(file_key, Some(value_key))
 }
 
-fn read_required_secret_env(file_key: &str, value_key: &str) -> Result<String, String> {
-    read_optional_secret_env(file_key, value_key)?
-        .ok_or_else(|| format!("Either {file_key} or {value_key} environment variable must be set"))
-}
-
 pub(crate) fn read_optional_secret_env_absent_empty(
     file_key: &str,
     value_key: &str,
@@ -1456,61 +1300,10 @@ fn read_optional_non_empty_file_env(
 }
 
 #[cfg(test)]
-#[path = "types/s3_tests.rs"]
-mod s3_tests;
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use serial_test::serial;
     use std::ffi::OsString;
-
-    #[test]
-    fn key_source_specs_preserve_order_and_redact_hex() {
-        let raw = format!(
-            " db-v2=dstack:/keys/v2, db-v1=file:/config/v1,db-v0=hex:{} ",
-            "AB".repeat(32)
-        );
-        let specs = parse_key_source_specs(&raw).unwrap();
-        assert_eq!(
-            specs
-                .iter()
-                .map(|spec| spec.key_id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["db-v2", "db-v1", "db-v0"]
-        );
-        assert!(matches!(&specs[0].source, KeySource::Dstack(path) if path == "/keys/v2"));
-        assert!(
-            matches!(&specs[1].source, KeySource::File(path) if path == std::path::Path::new("/config/v1"))
-        );
-        assert_eq!(format!("{:?}", specs[2].source), "Hex(\"<redacted>\")");
-        assert!(!format!("{specs:?}").contains(&"AB".repeat(32)));
-    }
-
-    #[test]
-    fn key_source_specs_reject_malformed_entries_without_key_values() {
-        for raw in [
-            "",
-            " ",
-            "db-v1",
-            "=file:/key",
-            "bad id=file:/key",
-            "db-v1=unknown:/key",
-            "db-v1=file:",
-            "db-v1=dstack:",
-            "db-v1=hex:1234",
-            "db-v1=hex:zzzz",
-            "db-v1=file:/key,",
-            "db-v1=file:/one,db-v1=file:/two",
-        ] {
-            let error = parse_key_source_specs(raw).unwrap_err();
-            assert!(error.contains("entry "), "{error}");
-            assert!(!error.contains("1234") && !error.contains("zzzz"));
-        }
-        assert!(parse_key_source_specs(&format!("{}=file:/key", "a".repeat(65))).is_err());
-        let error = parse_key_source_specs("db-v2=file:/one,db-v1=hex:1234").unwrap_err();
-        assert!(error.contains("entry 1"));
-    }
 
     #[test]
     fn database_connection_mode_requires_exact_values() {
@@ -2242,19 +2035,6 @@ mod tests {
             },
             auth: sample_auth_config(),
             database: sample_database_config(),
-            database_encryption_key: "sentinel-database-encryption-key".to_string(),
-            database_encryption_keys: None,
-            database_encryption_key_id: "db-key-1".to_string(),
-            database_encryption_write_enabled: false,
-            s3: S3Config {
-                mock: true,
-                bucket: "bucket".to_string(),
-                region: "us-west-2".to_string(),
-                encryption_key: "sentinel-s3-encryption-key".to_string(),
-                encryption_keys: None,
-                object_rewrap_max_bytes: 1024,
-                object_encryption_write_enabled: false,
-            },
             otlp: OtlpConfig {
                 endpoint: "http://localhost:4317".to_string(),
                 protocol: "grpc".to_string(),
@@ -2294,8 +2074,6 @@ mod tests {
             "sentinel-internal-usage-token",
             "sentinel-jwt-encoding-key",
             "sentinel-db-password",
-            "sentinel-database-encryption-key",
-            "sentinel-s3-encryption-key",
             "sentinel-openai-key",
             "sentinel-prometheus-token",
             "sentinel-lukka-token",
@@ -2303,7 +2081,6 @@ mod tests {
         ] {
             assert!(!debug.contains(secret), "Debug output leaked {secret}");
         }
-        assert!(debug.contains("db-key-1"));
         assert!(debug.contains("cloud_user"));
     }
 

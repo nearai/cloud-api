@@ -2259,8 +2259,7 @@ where
 }
 
 /// Immutable admin-token permission across organizations. Read-only tokens can
-/// invoke explicitly approved reads (including pricing/deprecation previews and
-/// database-encryption scans), but cannot mutate business state. Usage
+/// invoke explicitly approved reads, but cannot mutate business state. Usage
 /// bookkeeping and audit logging remain enabled. Both permissions are forbidden
 /// from creating, listing, or revoking admin tokens; those require an admin session.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]

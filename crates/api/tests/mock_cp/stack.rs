@@ -150,15 +150,7 @@ impl Stack {
             },
         )
         .await;
-        let router = api::build_app_with_config_and_options(
-            database,
-            auth,
-            services,
-            Arc::new(config),
-            api::AppBuildOptions {
-                start_database_encryption_recovery: false,
-            },
-        );
+        let router = api::build_app_with_config(database, auth, services, Arc::new(config));
         Self {
             server: axum_test::TestServer::new(router),
             cp,

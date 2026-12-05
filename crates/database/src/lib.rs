@@ -1,7 +1,6 @@
 mod bounded_timestamp;
 pub mod cluster_manager;
 pub mod constants;
-pub mod field_encryption;
 pub mod mock;
 pub mod models;
 pub mod patroni_discovery;

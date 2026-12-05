@@ -13,6 +13,7 @@ pub mod catalog;
 pub mod check_api_key;
 pub mod client;
 pub mod config;
+pub mod runtime_config;
 pub mod signature;
 
 pub use authorize::{Authorization, Authorizer, Grant, Scope};
@@ -23,4 +24,5 @@ pub use client::{
     CpClient, CpError, CpResponse, Credential,
 };
 pub use config::CpClientConfig;
+pub use runtime_config::{ClientTunables, RuntimeConfig, RuntimeConfigOptions};
 pub use signature::ChatSignatureReads;

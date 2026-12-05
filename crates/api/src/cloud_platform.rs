@@ -29,6 +29,8 @@ pub struct CloudPlatform {
     pub catalog_ttl: Duration,
     pub catalog_max_stale: Duration,
     pub check_api_key_ttl: Duration,
+    /// How the runtime configuration is first loaded and polled.
+    pub runtime_config: cp_client::RuntimeConfigOptions,
 }
 
 /// Builds the client when the connection settings are present. `Ok(None)` when
@@ -47,6 +49,7 @@ pub fn build(
         catalog_ttl: config.catalog_ttl,
         catalog_max_stale: config.catalog_max_stale,
         check_api_key_ttl: config.check_api_key_ttl,
+        runtime_config: cp_client::RuntimeConfigOptions::default(),
     }))
 }
 

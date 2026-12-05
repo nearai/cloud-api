@@ -1467,8 +1467,10 @@ name = "cp_client"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "arc-swap",
  "async-trait",
  "bytes",
+ "inference_providers",
  "jiff",
  "reqwest 0.12.28",
  "serde",
@@ -1480,6 +1482,7 @@ dependencies = [
  "tracing",
  "uuid",
  "wiremock",
+ "zeroize",
 ]
 
 [[package]]

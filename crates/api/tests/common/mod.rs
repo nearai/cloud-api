@@ -218,14 +218,15 @@ async fn build_test_server_components_with_real_providers(
 
     // Use real inference providers from database
     let metrics_service = Arc::new(services::metrics::MockMetricsService);
-    let (inference_provider_pool, admin_settings) =
-        api::init_inference_providers(database.clone(), &config, metrics_service.clone()).await;
+    let (inference_provider_pool, runtime) =
+        api::init_inference_providers(database.clone(), &config, metrics_service.clone(), None)
+            .await;
     let domain_services = api::init_domain_services_with_pool(
         database.clone(),
         &config,
         inference_provider_pool.clone(),
         metrics_service,
-        Some(admin_settings),
+        Some(runtime),
     )
     .await;
 

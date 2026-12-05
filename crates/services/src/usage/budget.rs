@@ -7,13 +7,6 @@ pub(crate) mod metrics;
 pub mod policy;
 pub use estimate::UsageFeatures;
 
-#[derive(Debug, serde::Serialize)]
-pub struct BudgetAdmission {
-    pub id: Option<Uuid>,
-    pub mode: policy::AdmissionMode,
-    pub estimated_amount: Option<i64>,
-}
-
 #[derive(Debug, Clone)]
 pub struct UsageEstimate {
     pub features: UsageFeatures,
@@ -104,18 +97,6 @@ pub fn validate_actual(request: &super::RecordUsageServiceRequest) -> Result<(),
 }
 fn overflow() -> UsageError {
     UsageError::CostCalculationOverflow("admission estimate overflow".into())
-}
-
-#[derive(Debug, Clone)]
-pub struct BudgetReservation {
-    pub id: Uuid,
-    pub identity: BillingIdentity,
-    pub amount: i64,
-    pub inference_type: InferenceType,
-    pub estimator_version: u32,
-    pub organization_max_unsettled: i32,
-    pub key_max_unsettled: i32,
-    pub reservation_ttl_seconds: i32,
 }
 
 use std::sync::Arc;

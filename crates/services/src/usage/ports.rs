@@ -291,29 +291,6 @@ pub trait UsageServiceTrait: Send + Sync {
 
 #[async_trait::async_trait]
 pub trait UsageRepository: Send + Sync {
-    async fn mark_budget_unknown(
-        &self,
-        _organization_id: Uuid,
-        _id: Uuid,
-        _grace_seconds: i32,
-    ) -> anyhow::Result<()> {
-        anyhow::bail!("unknown budget outcome is unavailable")
-    }
-    async fn release_budget(&self, _organization_id: Uuid, _id: Uuid) -> anyhow::Result<()> {
-        anyhow::bail!("budget release is unavailable")
-    }
-    async fn expire_budgets(&self) -> anyhow::Result<u64> {
-        Ok(0)
-    }
-    async fn admit_budget(
-        &self,
-        _reservation: &super::budget::BudgetReservation,
-    ) -> Result<(), UsageError> {
-        Err(UsageError::InternalError(
-            "monetary admission is unavailable".into(),
-        ))
-    }
-
     /// Record usage and update balance atomically.
     async fn record_usage(&self, request: RecordUsageDbRequest) -> anyhow::Result<UsageLogEntry>;
 

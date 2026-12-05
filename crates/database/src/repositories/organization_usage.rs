@@ -15,14 +15,12 @@ use uuid::Uuid;
 pub struct OrganizationUsageRepository {
     pub(crate) pool: DbPool,
     pub(crate) allocation_policy: CreditAllocationPolicy,
-    pub(crate) expiry_cursor: std::sync::Arc<std::sync::Mutex<Option<Uuid>>>,
 }
 
 impl OrganizationUsageRepository {
     pub fn new(pool: DbPool) -> Self {
         Self {
             pool,
-            expiry_cursor: Default::default(),
             allocation_policy: CreditAllocationPolicy::default(),
         }
     }
@@ -30,7 +28,6 @@ impl OrganizationUsageRepository {
     pub fn with_accounting_config(pool: DbPool, config: &config::CreditAllocationConfig) -> Self {
         Self {
             pool,
-            expiry_cursor: Default::default(),
             allocation_policy: CreditAllocationPolicy::from(config),
         }
     }

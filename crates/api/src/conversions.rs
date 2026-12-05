@@ -283,72 +283,7 @@ pub fn current_unix_timestamp() -> i64 {
         .as_secs() as i64
 }
 
-// User-related conversions helper functions
-
-/// The contact email to show for a user: the stored address, but only with its
-/// verification time. The two columns are written together, so this only
-/// matters for a half-written row, which must never be reported as verified.
-pub fn verified_contact_email(
-    contact_email: Option<&str>,
-    contact_email_verified_at: Option<jiff::Timestamp>,
-) -> Option<String> {
-    contact_email
-        .filter(|_| contact_email_verified_at.is_some())
-        .map(str::to_owned)
-}
-
-/// Convert services User to API UserResponse (without organizations and workspaces)
-///
-/// `needs_contact_email` is always false: contact email verification is not served.
-pub fn services_user_to_api_user(user: &services::auth::User) -> crate::models::UserResponse {
-    let contact_email = verified_contact_email(
-        user.contact_email.as_deref(),
-        user.contact_email_verified_at,
-    );
-    crate::models::UserResponse {
-        staking_organization_id: None,
-        id: user.id.0.to_string(),
-        email: user.email.clone(),
-        username: user.username.clone(),
-        display_name: user.display_name.clone(),
-        avatar_url: user.avatar_url.clone(),
-        created_at: user.created_at,
-        updated_at: user.updated_at,
-        last_login_at: user.last_login,
-        is_active: user.is_active,
-        auth_provider: user.auth_provider.clone(),
-        contact_email_verified: contact_email.is_some(),
-        contact_email,
-        needs_contact_email: false,
-        organizations: None,
-        workspaces: None,
-    }
-}
-
-/// Convert services User to API UserResponse with organizations and workspaces
-pub fn services_user_to_api_user_with_relations(
-    user: &services::auth::User,
-    organizations: Vec<crate::models::UserOrganizationResponse>,
-    workspaces: Vec<crate::models::UserWorkspaceResponse>,
-) -> crate::models::UserResponse {
-    crate::models::UserResponse {
-        organizations: Some(organizations),
-        workspaces: Some(workspaces),
-        ..services_user_to_api_user(user)
-    }
-}
-
 // Organization-related conversions helper functions
-
-/// Convert API CreateOrganizationRequest to services request
-pub fn api_create_org_req_to_services(
-    req: crate::models::CreateOrganizationRequest,
-) -> services::organization::ports::CreateOrganizationRequest {
-    services::organization::ports::CreateOrganizationRequest {
-        name: req.name,
-        description: req.description,
-    }
-}
 
 // Legacy DB conversion functions - TODO: Remove once all routes migrated
 pub fn db_create_org_req_to_services(
@@ -405,29 +340,6 @@ pub fn services_member_to_db_member(
     }
 }
 
-// Secure user conversion functions
-/// Convert database::User to PublicUserResponse (safe for all members)
-pub fn db_user_to_public_user(user: &database::User) -> PublicUserResponse {
-    PublicUserResponse {
-        id: user.id.to_string(),
-        username: Some(user.username.clone()),
-        display_name: user.display_name.clone(),
-        avatar_url: user.avatar_url.clone(),
-        created_at: user.created_at,
-    }
-}
-
-/// Convert services::auth::User to PublicUserResponse
-pub fn services_user_to_public_user(user: &services::auth::User) -> PublicUserResponse {
-    PublicUserResponse {
-        id: user.id.0.to_string(),
-        username: Some(user.username.clone()),
-        display_name: user.display_name.clone(),
-        avatar_url: user.avatar_url.clone(),
-        created_at: user.created_at,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -475,71 +387,6 @@ mod tests {
                 }
             })
         );
-    }
-
-    #[test]
-    fn contact_email_is_only_shown_with_its_verification_time() {
-        let verified_at = Some(jiff::Timestamp::now());
-
-        assert_eq!(
-            verified_contact_email(Some("alice@example.com"), verified_at),
-            Some("alice@example.com".to_string())
-        );
-        assert_eq!(
-            verified_contact_email(Some("alice@example.com"), None),
-            None
-        );
-        assert_eq!(verified_contact_email(None, verified_at), None);
-    }
-
-    fn test_user(
-        contact_email: Option<&str>,
-        verified_at: Option<jiff::Timestamp>,
-    ) -> services::auth::User {
-        let now = jiff::Timestamp::now();
-        services::auth::User {
-            id: services::auth::UserId(uuid::Uuid::new_v4()),
-            email: "login@example.com".to_string(),
-            username: "login".to_string(),
-            display_name: None,
-            avatar_url: None,
-            auth_provider: "github".to_string(),
-            provider_user_id: "p-1".to_string(),
-            role: services::auth::UserRole::User,
-            is_active: true,
-            last_login: None,
-            created_at: now,
-            updated_at: now,
-            tokens_revoked_at: None,
-            contact_email: contact_email.map(str::to_owned),
-            contact_email_verified_at: verified_at,
-            email_opt_in_at: verified_at,
-        }
-    }
-
-    #[test]
-    fn user_response_reports_the_contact_email_and_never_asks_for_one() {
-        let with_email = services_user_to_api_user(&test_user(
-            Some("alice@example.com"),
-            Some(jiff::Timestamp::now()),
-        ));
-        assert_eq!(
-            with_email.contact_email.as_deref(),
-            Some("alice@example.com")
-        );
-        assert!(with_email.contact_email_verified);
-        assert!(!with_email.needs_contact_email);
-
-        let without_email = services_user_to_api_user(&test_user(None, None));
-        assert_eq!(without_email.contact_email, None);
-        assert!(!without_email.contact_email_verified);
-        assert!(!without_email.needs_contact_email);
-
-        // A half-written row is neither shown nor reported as verified.
-        let unverified = services_user_to_api_user(&test_user(Some("alice@example.com"), None));
-        assert_eq!(unverified.contact_email, None);
-        assert!(!unverified.contact_email_verified);
-        assert!(!unverified.needs_contact_email);
     }
 
     #[test]

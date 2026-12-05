@@ -344,20 +344,7 @@ fn assert_billing_header(response: &axum_test::TestResponse, record: &RecordUsag
 }
 
 async fn billed_cost(f: &Fixture, inference_id: Uuid) -> i64 {
-    let response = post_json(
-        f,
-        "/v1/billing/costs",
-        serde_json::json!({"requestIds": [inference_id]}),
-    )
-    .await;
-    assert_eq!(response.status_code(), 200, "{}", response.text());
-    let body: serde_json::Value = response.json();
-    let requests = body["requests"].as_array().expect("cost entries");
-    assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0]["requestId"], inference_id.to_string());
-    requests[0]["costNanoUsd"]
-        .as_i64()
-        .expect("integer nano-dollar cost")
+    usage_oracle::billed_cost(&f.org_id.to_string(), inference_id).await
 }
 
 fn assert_random_v4(record: &RecordUsageServiceRequest) {

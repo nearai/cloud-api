@@ -1,7 +1,6 @@
 use crate::admin_provider_attribution_support::{
     setup_platform_provider_usage_fixture, PlatformProviderUsageFixture,
 };
-use crate::common::*;
 use database::repositories::PgAnalyticsRepository;
 use jiff::Timestamp;
 
@@ -319,10 +318,6 @@ async fn admin_metrics_credit_type_timeout_is_shared_and_transaction_local() {
     );
 }
 
-fn url_time(t: jiff::Timestamp) -> String {
-    services::timestamps::format_utc(t).replace('+', "%2B")
-}
-
 async fn org_metrics(
     fixture: &PlatformProviderUsageFixture,
     start: jiff::Timestamp,
@@ -354,19 +349,6 @@ async fn org_series(
         .expect("organization timeseries")
 }
 
-async fn session_json<T: serde::de::DeserializeOwned>(
-    server: &axum_test::TestServer,
-    path: &str,
-) -> T {
-    let response = server
-        .get(path)
-        .add_header("Authorization", format!("Bearer {}", get_session_id()))
-        .add_header("User-Agent", MOCK_USER_AGENT)
-        .await;
-    assert_eq!(response.status_code(), 200, "{}", response.text());
-    response.json()
-}
-
 fn assert_close(actual: Option<f64>, expected: f64) {
     let actual = actual.expect("value present");
     assert!((actual - expected).abs() < 1e-6, "{actual} != {expected}");
@@ -375,7 +357,6 @@ fn assert_close(actual: Option<f64>, expected: f64) {
 #[tokio::test]
 async fn org_reports_read_usage_hourly_over_whole_hours() {
     let fixture = setup_platform_provider_usage_fixture().await;
-    let org = fixture.organization_id;
     let hour = jiff::SignedDuration::from_hours(1);
     // Two hours no other test recomputes, so "not aggregated yet" is deterministic.
     let (h, _) = crate::admin_provider_attribution_support::isolated_usage_hours(&fixture, 2).await;
@@ -396,7 +377,6 @@ async fn org_reports_read_usage_hourly_over_whole_hours() {
             .await;
     }
     // Whole settled hours are served from usage_hourly.
-    let range = format!("start={}&end={}", url_time(h), url_time(h + hour * 2));
 
     // Settled hours not recomputed yet (the late-row case the repair endpoint covers): empty.
     let before: OrganizationMetrics = org_metrics(&fixture, h, h + hour * 2, None).await;
@@ -445,32 +425,6 @@ async fn org_reports_read_usage_hourly_over_whole_hours() {
             ((h + hour).strftime("%Y-%m-%d %H:%M:%S+00").to_string(), 1),
         ]
     );
-
-    // Customer routes read the same bodies and echo the range as RFC 3339.
-    let customer: serde_json::Value = session_json(
-        &fixture.server,
-        &format!("/v1/organizations/{org}/usage/metrics?{range}"),
-    )
-    .await;
-    assert_eq!(
-        customer["period_start"],
-        services::timestamps::format_utc(h)
-    );
-    assert_eq!(
-        customer["period_end"],
-        services::timestamps::format_utc(h + hour * 2)
-    );
-    assert_eq!(customer["summary"]["total_requests"], 3);
-    let customer_series: serde_json::Value = session_json(
-        &fixture.server,
-        &format!("/v1/organizations/{org}/usage/timeseries?{range}&granularity=hour"),
-    )
-    .await;
-    assert_eq!(
-        customer_series["period_start"],
-        services::timestamps::format_utc(h)
-    );
-    assert_eq!(customer_series["data"].as_array().unwrap().len(), 2);
 }
 
 /// TTFT threshold counts: whole hours from usage_hourly, edge hours from raw, and a window

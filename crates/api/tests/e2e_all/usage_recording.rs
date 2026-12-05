@@ -791,7 +791,7 @@ async fn test_internal_usage_503_takes_precedence_over_bad_body() {
 /// — guards against "wire-format works in production for the first time
 /// after a config flip on staging."
 ///
-/// `api_key_id` comes from the workspace's `create_api_key` response so
+/// `api_key_id` comes from the seeded API key so
 /// the FK to `api_keys` resolves. This avoids depending on whatever
 /// shape `/v1/check_api_key` is returning at the time the test runs
 /// (PR #664 adds `api_key_id` there; until that lands the field is

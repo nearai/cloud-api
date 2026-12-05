@@ -940,6 +940,7 @@ async fn settlement_funds_oldest_overages_first() -> anyhow::Result<()> {
         .await?;
 
     set_limit(&limits, org.org_id, "grant", 4).await?;
+    // Funded is the sum of the effective allocations; unfunded is the rest of the charge.
     let funding = |id: Uuid| {
         let pool = pool.clone();
         async move {
@@ -947,15 +948,20 @@ async fn settlement_funds_oldest_overages_first() -> anyhow::Result<()> {
                 .get()
                 .await?
                 .query_one(
-                    "SELECT funded_amount, unfunded_amount FROM organization_usage_log WHERE id = $1",
+                    "SELECT (SELECT COALESCE(SUM(a.amount), 0)::BIGINT
+                             FROM effective_usage_credit_allocations a
+                             WHERE a.inference_usage_id = ul.id),
+                            ul.total_cost
+                     FROM organization_usage_log ul WHERE ul.id = $1",
                     &[&id],
                 )
                 .await?;
-            anyhow::Ok((row.get::<_, Option<i64>>(0), row.get::<_, Option<i64>>(1)))
+            let (funded, total): (i64, i64) = (row.get(0), row.get(1));
+            anyhow::Ok((funded, total - funded))
         }
     };
-    assert_eq!(funding(first.id).await?.1, Some(0));
-    assert_eq!(funding(second.id).await?, (Some(2), Some(1)));
+    assert_eq!(funding(first.id).await?.1, 0);
+    assert_eq!(funding(second.id).await?, (2, 1));
     assert_eq!(limits.get_current_credit_status(org.org_id).await?.1, 1);
 
     set_limit(&limits, org.org_id, "staking_farm", 2).await?;

@@ -37,8 +37,9 @@
 //! the Anthropic `/v1/messages` envelope (plain and streamed), rerank (query and documents,
 //! plain and with a provider failure that echoes a token), a request with an unknown API
 //! key, and a request whose model name is a token (it may reach the platform as the model
-//! name, in the admit body and the catalog lookup, and nowhere else). NOT covered yet: `/v1/responses` and the other routes that read or write conversations
-//! (they need the database and stay in the database tier), embeddings, images, audio, score,
+//! name, in the admit body and the catalog lookup, and nowhere else). NOT covered yet:
+//! `/v1/responses` and the other routes that read or write conversations (they need the
+//! database and stay in the database tier), embeddings, images, audio, score,
 //! the privacy routes, model listing, and the signature reads. A new route that carries request
 //! content needs a case here first; rerank is the pattern for the non-chat routes.
 //!

@@ -266,24 +266,7 @@ pub(crate) fn systemone_requirement(request: &inference_providers::SystemOneRequ
 /// cost per asset), and the `input`, `query`, `documents`, `text_1`, `text_2` of the
 /// embedding, rerank, score and privacy routes. Nothing else of the body is read.
 pub fn body_requirement(body: &serde_json::Value) -> u64 {
-    let mut bytes: usize = 0;
-    let mut media_parts: u64 = 0;
-    let mut messages: u64 = 0;
-    let content = |value: &serde_json::Value, bytes: &mut usize, media: &mut u64| match value {
-        serde_json::Value::String(s) => *bytes += s.len(),
-        serde_json::Value::Array(parts) => {
-            for part in parts {
-                match part {
-                    serde_json::Value::String(s) => *bytes += s.len(),
-                    _ => match part.get("text").and_then(|t| t.as_str()) {
-                        Some(s) => *bytes += s.len(),
-                        None => *media += 1,
-                    },
-                }
-            }
-        }
-        _ => {}
-    };
+    let mut size = BodySize::default();
     let items = |value: Option<&serde_json::Value>| {
         value
             .and_then(serde_json::Value::as_array)
@@ -291,31 +274,32 @@ pub fn body_requirement(body: &serde_json::Value) -> u64 {
             .unwrap_or_default()
     };
     for message in items(body.get("messages")) {
-        messages += 1;
+        size.messages += 1;
         if let Some(value) = message.get("content") {
-            content(value, &mut bytes, &mut media_parts);
+            size.content(value);
         }
         if let Some(tool_calls) = message.get("tool_calls") {
-            bytes += serialized_len(tool_calls);
+            size.text_bytes += serialized_len(tool_calls);
         }
         if let Some(reasoning) = message.get("reasoning_content").and_then(|r| r.as_str()) {
-            bytes += reasoning.len();
+            size.text_bytes += reasoning.len();
         }
     }
-    // Responses `input`: a string, or items that are messages or other input objects.
+    // Responses `input`: a string, or items that are messages or other input objects
+    // (function calls and their outputs among them).
     match body.get("input") {
         Some(serde_json::Value::Array(entries)) => {
             for entry in entries {
                 match entry.get("content") {
                     Some(value) => {
-                        messages += 1;
-                        content(value, &mut bytes, &mut media_parts);
+                        size.messages += 1;
+                        size.content(value);
                     }
-                    None => content(entry, &mut bytes, &mut media_parts),
+                    None => size.part(entry),
                 }
             }
         }
-        Some(other) => content(other, &mut bytes, &mut media_parts),
+        Some(other) => size.content(other),
         None => {}
     }
     for field in [
@@ -328,24 +312,92 @@ pub fn body_requirement(body: &serde_json::Value) -> u64 {
         "text_2",
     ] {
         if let Some(value) = body.get(field) {
-            content(value, &mut bytes, &mut media_parts);
+            size.content(value);
         }
     }
     for field in ["tools", "tool_choice", "state", "questions"] {
         if let Some(value) = body.get(field) {
-            bytes += serialized_len(value);
+            size.text_bytes += serialized_len(value);
         }
     }
-    media_parts += items(body.get("assets")).len() as u64;
-    if messages == 0 {
+    size.media_parts += items(body.get("assets")).len() as u64;
+    if size.messages == 0 {
         if let Some(encrypted) = body.get("encrypted_request").and_then(|v| v.as_str()) {
-            bytes += (encrypted.len() / 2).saturating_sub(128);
+            size.text_bytes += (encrypted.len() / 2).saturating_sub(128);
         }
     }
     requirement(&InputEstimate {
-        countable_tokens: (bytes / 4) as u64,
-        uncounted_tokens: media_parts * media_part_tokens() + messages * 4,
+        // Text at bytes/4, as the typed estimate counts it; a part of unknown shape at its
+        // serialized bytes/3, a conservative rule (more tokens per byte than text).
+        countable_tokens: (size.text_bytes / 4 + size.opaque_bytes / 3) as u64,
+        uncounted_tokens: size.media_parts * media_part_tokens() + size.messages * 4,
     })
+}
+
+/// The content part types that carry media, each counted at the flat media cost.
+const MEDIA_PART_TYPES: [&str; 9] = [
+    "image_url",
+    "image",
+    "input_image",
+    "input_audio",
+    "audio",
+    "file",
+    "input_file",
+    "document",
+    "video_url",
+];
+
+/// What [`body_requirement`] has counted so far.
+#[derive(Default)]
+struct BodySize {
+    text_bytes: usize,
+    opaque_bytes: usize,
+    media_parts: u64,
+    messages: u64,
+}
+
+impl BodySize {
+    /// A content value: a string, or a list of parts.
+    fn content(&mut self, value: &serde_json::Value) {
+        match value {
+            serde_json::Value::String(s) => self.text_bytes += s.len(),
+            serde_json::Value::Array(parts) => parts.iter().for_each(|part| self.part(part)),
+            serde_json::Value::Null => {}
+            other => self.part(other),
+        }
+    }
+
+    /// One part: text, media, a tool call or result (Anthropic `tool_use`/`tool_result`,
+    /// Responses `function_call`/`function_call_output`) counted by the text it carries, or
+    /// anything else by its serialized length.
+    fn part(&mut self, part: &serde_json::Value) {
+        let kind = part.get("type").and_then(|t| t.as_str()).unwrap_or("");
+        if let serde_json::Value::String(s) = part {
+            self.text_bytes += s.len();
+        } else if let Some(text) = part.get("text").and_then(|t| t.as_str()) {
+            self.text_bytes += text.len();
+        } else if MEDIA_PART_TYPES.contains(&kind) {
+            self.media_parts += 1;
+        } else if kind == "tool_result" {
+            if let Some(content) = part.get("content") {
+                self.content(content);
+            }
+        } else if kind == "tool_use" {
+            self.text_bytes += part.get("input").map_or(0, serialized_len);
+        } else if kind == "function_call" {
+            for field in ["name", "arguments"] {
+                if let Some(text) = part.get(field).and_then(|v| v.as_str()) {
+                    self.text_bytes += text.len();
+                }
+            }
+        } else if kind == "function_call_output" {
+            if let Some(output) = part.get("output") {
+                self.content(output);
+            }
+        } else {
+            self.opaque_bytes += serialized_len(part);
+        }
+    }
 }
 
 /// The typed placement context for a chat request: its size
@@ -795,5 +847,49 @@ mod tests {
             assert!(body_requirement(&text(field)) >= 1000, "{field}");
         }
         assert_eq!(body_requirement(&serde_json::json!({"model": "m"})), 0);
+    }
+
+    /// Text inside tool results, tool calls and function outputs counts as text, not as one
+    /// flat media part: a large payload there needs the long tier (above a 262,144-token
+    /// base window, the largest declared base capacity in the catalog example).
+    #[test]
+    fn body_requirement_counts_the_text_of_tool_blocks_and_function_items() {
+        let big = "x".repeat(1_200_000);
+        let threshold = 262_144;
+        let cases = [
+            serde_json::json!({"messages": [{"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t", "content": big.clone()}]}]}),
+            serde_json::json!({"messages": [{"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t",
+                 "content": [{"type": "text", "text": big.clone()}]}]}]}),
+            serde_json::json!({"messages": [{"role": "assistant", "content": [
+                {"type": "tool_use", "id": "t", "name": "f", "input": {"q": big.clone()}}]}]}),
+            serde_json::json!({"input": [
+                {"type": "function_call_output", "call_id": "c", "output": big.clone()}]}),
+            serde_json::json!({"input": [
+                {"type": "function_call", "call_id": "c", "name": "f", "arguments": big.clone()}]}),
+            // A part of a shape this build does not know: its serialized length, at bytes/3.
+            serde_json::json!({"messages": [{"role": "user", "content": [
+                {"type": "a_future_part", "payload": big.clone()}]}]}),
+        ];
+        // The same text as a plain message: tool blocks and function items count as that
+        // text (a few bytes of names and keys aside), an unknown part by the stricter rule.
+        let reference = body_requirement(
+            &serde_json::json!({"messages": [{"role": "user", "content": big.clone()}]}),
+        );
+        let (known, unknown) = cases.split_at(5);
+        for body in known {
+            let estimate = body_requirement(body);
+            assert!(estimate > threshold, "{}", &body.to_string()[..60]);
+            assert!(
+                estimate.abs_diff(reference) <= 10,
+                "{estimate} vs {reference}"
+            );
+        }
+        assert!(body_requirement(&unknown[0]) > reference * 13 / 10);
+        // Media stays one flat part, whatever its encoded size.
+        let image = serde_json::json!({"messages": [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": big}}]}]});
+        assert!(body_requirement(&image) < 2_000);
     }
 }

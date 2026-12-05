@@ -105,91 +105,69 @@ impl Route {
         audio_bytes: usize,
     ) -> axum_test::TestResponse {
         let json_post = |path: &str, body: Value| stack.post(key, path, body);
-        match self {
-            ImageGeneration => {
-                json_post(
-                    "/v1/images/generations",
-                    json!({"model": IMAGE, "prompt": "A sunset over mountains", "n": 1,
+        let request = match self {
+            ImageGeneration => json_post(
+                "/v1/images/generations",
+                json!({"model": IMAGE, "prompt": "A sunset over mountains", "n": 1,
                         "response_format": "b64_json"}),
-                )
-                .await
-            }
-            ImageEdit => {
-                stack
-                    .server
-                    .post("/v1/images/edits")
-                    .add_header("Authorization", format!("Bearer {key}"))
-                    .add_header("User-Agent", MOCK_USER_AGENT)
-                    .multipart(
-                        axum_test::multipart::MultipartForm::new()
-                            .add_part(
-                                "image",
-                                axum_test::multipart::Part::bytes(png())
-                                    .file_name("image.png")
-                                    .mime_type("image/png"),
-                            )
-                            .add_text("model", IMAGE)
-                            .add_text("prompt", "Make the sky clear"),
-                    )
-                    .await
-            }
-            Audio => {
-                stack
-                    .server
-                    .post("/v1/audio/transcriptions")
-                    .add_header("Authorization", format!("Bearer {key}"))
-                    .add_header("User-Agent", MOCK_USER_AGENT)
-                    .multipart(
-                        axum_test::multipart::MultipartForm::new()
-                            .add_part(
-                                "file",
-                                axum_test::multipart::Part::bytes(vec![0u8; audio_bytes])
-                                    .file_name("test.mp3")
-                                    .mime_type("audio/mpeg"),
-                            )
-                            .add_text("model", AUDIO),
-                    )
-                    .await
-            }
-            Rerank => {
-                json_post(
-                    "/v1/rerank",
-                    json!({"model": RERANKER, "query": "capital of France?",
+            ),
+            ImageEdit => stack
+                .server
+                .post("/v1/images/edits")
+                .add_header("Authorization", format!("Bearer {key}"))
+                .add_header("User-Agent", MOCK_USER_AGENT)
+                .multipart(
+                    axum_test::multipart::MultipartForm::new()
+                        .add_part(
+                            "image",
+                            axum_test::multipart::Part::bytes(png())
+                                .file_name("image.png")
+                                .mime_type("image/png"),
+                        )
+                        .add_text("model", IMAGE)
+                        .add_text("prompt", "Make the sky clear"),
+                ),
+            Audio => stack
+                .server
+                .post("/v1/audio/transcriptions")
+                .add_header("Authorization", format!("Bearer {key}"))
+                .add_header("User-Agent", MOCK_USER_AGENT)
+                .multipart(
+                    axum_test::multipart::MultipartForm::new()
+                        .add_part(
+                            "file",
+                            axum_test::multipart::Part::bytes(vec![0u8; audio_bytes])
+                                .file_name("test.mp3")
+                                .mime_type("audio/mpeg"),
+                        )
+                        .add_text("model", AUDIO),
+                ),
+            Rerank => json_post(
+                "/v1/rerank",
+                json!({"model": RERANKER, "query": "capital of France?",
                         "documents": ["Brasilia is in Brazil.", "Paris is in France."]}),
-                )
-                .await
-            }
-            Embeddings => {
-                json_post(
-                    "/v1/embeddings",
-                    json!({"model": EMBEDDING, "input": "Hello world"}),
-                )
-                .await
-            }
-            Score => {
-                json_post(
-                    "/v1/score",
-                    json!({"model": RERANKER, "text_1": "capital of France?",
+            ),
+            Embeddings => json_post(
+                "/v1/embeddings",
+                json!({"model": EMBEDDING, "input": "Hello world"}),
+            ),
+            Score => json_post(
+                "/v1/score",
+                json!({"model": RERANKER, "text_1": "capital of France?",
                         "text_2": "Paris is in France."}),
-                )
-                .await
-            }
-            PrivacyClassify => {
-                json_post(
-                    "/v1/privacy/classify",
-                    json!({"model": PRIVACY, "input": "My SSN is 123-45-6789",
+            ),
+            PrivacyClassify => json_post(
+                "/v1/privacy/classify",
+                json!({"model": PRIVACY, "input": "My SSN is 123-45-6789",
                         "threshold": 0.5}),
-                )
-                .await
-            }
-            PrivacyRedact => {
-                json_post(
-                    "/v1/privacy/redact",
-                    json!({"model": PRIVACY, "input": "Email alice@example.com please"}),
-                )
-                .await
-            }
-        }
+            ),
+            PrivacyRedact => json_post(
+                "/v1/privacy/redact",
+                json!({"model": PRIVACY, "input": "Email alice@example.com please"}),
+            ),
+        };
+        // Every route costs the platform one admission call and nothing after it.
+        stack.admitted_once(request).await
     }
 }
 

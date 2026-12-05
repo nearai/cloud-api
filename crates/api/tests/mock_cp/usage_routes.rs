@@ -143,10 +143,14 @@ async fn every_metered_route_publishes_one_message_under_the_id_it_returns() {
 
     let cases = cases();
     for (index, case) in cases.iter().enumerate() {
+        // One admission call per request on every metered route, and nothing else after it.
         let response = stack
-            .post(&key, case.path, case.body.clone())
-            .add_header("x-api-key", &key)
-            .add_header("anthropic-version", "2023-06-01")
+            .admitted_once(
+                stack
+                    .post(&key, case.path, case.body.clone())
+                    .add_header("x-api-key", &key)
+                    .add_header("anthropic-version", "2023-06-01"),
+            )
             .await;
         assert_eq!(
             response.status_code(),
@@ -206,18 +210,21 @@ async fn an_audio_transcription_publishes_one_message_under_the_id_it_returns() 
     let stack = stack().await;
     let (key, _) = stack.tenant("audio").await;
     let response = stack
-        .server
-        .post("/v1/audio/transcriptions")
-        .add_header("Authorization", format!("Bearer {key}"))
-        .multipart(
-            axum_test::multipart::MultipartForm::new()
-                .add_part(
-                    "file",
-                    axum_test::multipart::Part::bytes(vec![0u8; 100 * 1024])
-                        .file_name("test.mp3")
-                        .mime_type("audio/mpeg"),
-                )
-                .add_text("model", AUDIO),
+        .admitted_once(
+            stack
+                .server
+                .post("/v1/audio/transcriptions")
+                .add_header("Authorization", format!("Bearer {key}"))
+                .multipart(
+                    axum_test::multipart::MultipartForm::new()
+                        .add_part(
+                            "file",
+                            axum_test::multipart::Part::bytes(vec![0u8; 100 * 1024])
+                                .file_name("test.mp3")
+                                .mime_type("audio/mpeg"),
+                        )
+                        .add_text("model", AUDIO),
+                ),
         )
         .await;
     assert_eq!(response.status_code(), 200, "{}", response.text());

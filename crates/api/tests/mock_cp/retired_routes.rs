@@ -228,6 +228,15 @@ async fn retired_routes_are_not_served() {
             "{method} {path} was not served by the fallback: {body}"
         );
     }
-    // The router never reached the platform for any of them.
-    assert!(stack.cp.requests().await.is_empty());
+    // The router never reached the platform for any of them: the only call is the process's
+    // own load of its runtime configuration at startup.
+    assert_eq!(stack.cp.mark().await, 1);
+    assert_eq!(
+        stack
+            .cp
+            .calls("GET", "/v1/internal/runtime-config")
+            .await
+            .len(),
+        1
+    );
 }

@@ -12,7 +12,11 @@ pub mod ohttp_gateway;
 pub mod openapi;
 pub mod openapi_deprecation;
 pub mod routes;
+pub mod runtime_settings;
 pub mod telemetry;
+
+use runtime_settings::new_tinfoil_trust_handle;
+pub use runtime_settings::RuntimeSettings;
 
 use crate::ohttp_gateway::{OhttpAttestation, OhttpGateway};
 use crate::routes::ohttp::{ohttp_config, ohttp_relay};
@@ -105,6 +109,9 @@ pub struct DomainServices {
     pub staking_farm_service: Arc<services::staking_farm::StakingFarmService>,
     pub aml_service: Arc<services::aml::AmlService>,
     pub admin_settings_service: Arc<services::admin_settings::AdminSettingsService>,
+    /// The runtime configuration served by cloud-platform: the process is not ready
+    /// until it has loaded. `None` when cloud-platform is not configured.
+    pub runtime_config: Option<cp_client::RuntimeConfig>,
     /// The gateway key-check verdicts, present when cloud-platform is configured.
     pub cloud_platform_check_api_key: Option<Arc<cp_client::ApiKeyVerdicts>>,
     /// The platform key and credit decision, present when cloud-platform is configured.
@@ -235,46 +242,65 @@ pub async fn init_domain_services(
     config: &ApiConfig,
     metrics_service: Arc<dyn services::metrics::MetricsServiceTrait>,
 ) -> DomainServices {
-    let (inference_provider_pool, admin_settings) =
-        init_inference_providers(database.clone(), config, metrics_service.clone()).await;
-    init_domain_services_with_pool(
-        database,
+    let (cloud_platform, authorize_config) = cloud_platform_from_env(metrics_service.clone());
+    let (inference_provider_pool, runtime) = init_inference_providers(
+        database.clone(),
         config,
-        inference_provider_pool,
-        metrics_service,
-        Some(admin_settings),
+        metrics_service.clone(),
+        cloud_platform.as_ref(),
     )
-    .await
-}
-
-/// Initialize domain services with a provided inference provider pool
-/// This allows tests to inject mock providers without changing core implementations.
-///
-/// `admin_settings` is the already-started service from
-/// [`init_inference_providers`], whose consumers were registered after it
-/// loaded. `None` (the test harnesses, which have no such consumers) builds
-/// and starts an equivalent service here against the pool's handles.
-pub async fn init_domain_services_with_pool(
-    database: Arc<Database>,
-    config: &ApiConfig,
-    inference_provider_pool: Arc<services::inference_provider_pool::InferenceProviderPool>,
-    metrics_service: Arc<dyn services::metrics::MetricsServiceTrait>,
-    admin_settings: Option<Arc<services::admin_settings::AdminSettingsService>>,
-) -> DomainServices {
-    // Cloud-platform: configured by CLOUD_PLATFORM_URL and CLOUD_PLATFORM_API_KEY_FILE.
-    // Unconfigured, none of it is built and the local repositories serve every read.
-    let cp_config = cp_client::CpClientConfig::from_env()
-        .unwrap_or_else(|error| panic!("cloud-platform configuration: {error}"));
-    let cloud_platform = cloud_platform::build(cp_config.as_ref(), metrics_service.clone())
-        .unwrap_or_else(|error| panic!("cloud-platform client: {error:#}"));
-    let authorize_config = middleware::authorize::AuthorizeConfig::from_env()
-        .unwrap_or_else(|error| panic!("authorize configuration: {error}"));
+    .await;
     init_domain_services_with_cloud_platform(
         database,
         config,
         inference_provider_pool,
         metrics_service,
-        admin_settings,
+        Some(runtime),
+        cloud_platform,
+        &authorize_config,
+    )
+    .await
+}
+
+/// The cloud-platform client and the admission settings, read from the environment.
+/// Cloud-platform is configured by CLOUD_PLATFORM_URL and CLOUD_PLATFORM_API_KEY_FILE.
+/// Unconfigured, none of it is built and the local repositories serve every read.
+fn cloud_platform_from_env(
+    metrics_service: Arc<dyn services::metrics::MetricsServiceTrait>,
+) -> (
+    Option<cloud_platform::CloudPlatform>,
+    middleware::authorize::AuthorizeConfig,
+) {
+    let cp_config = cp_client::CpClientConfig::from_env()
+        .unwrap_or_else(|error| panic!("cloud-platform configuration: {error}"));
+    let cloud_platform = cloud_platform::build(cp_config.as_ref(), metrics_service)
+        .unwrap_or_else(|error| panic!("cloud-platform client: {error:#}"));
+    let authorize_config = middleware::authorize::AuthorizeConfig::from_env()
+        .unwrap_or_else(|error| panic!("authorize configuration: {error}"));
+    (cloud_platform, authorize_config)
+}
+
+/// Initialize domain services with a provided inference provider pool
+/// This allows tests to inject mock providers without changing core implementations.
+///
+/// `runtime` is the already-started settings from [`init_inference_providers`], whose
+/// consumers were registered after the runtime configuration loaded. `None` (the test
+/// harnesses, which have no such consumers) registers and loads an equivalent set here
+/// against the pool's handles.
+pub async fn init_domain_services_with_pool(
+    database: Arc<Database>,
+    config: &ApiConfig,
+    inference_provider_pool: Arc<services::inference_provider_pool::InferenceProviderPool>,
+    metrics_service: Arc<dyn services::metrics::MetricsServiceTrait>,
+    runtime: Option<RuntimeSettings>,
+) -> DomainServices {
+    let (cloud_platform, authorize_config) = cloud_platform_from_env(metrics_service.clone());
+    init_domain_services_with_cloud_platform(
+        database,
+        config,
+        inference_provider_pool,
+        metrics_service,
+        runtime,
         cloud_platform,
         &authorize_config,
     )
@@ -290,7 +316,7 @@ pub async fn init_domain_services_with_cloud_platform(
     config: &ApiConfig,
     inference_provider_pool: Arc<services::inference_provider_pool::InferenceProviderPool>,
     metrics_service: Arc<dyn services::metrics::MetricsServiceTrait>,
-    admin_settings: Option<Arc<services::admin_settings::AdminSettingsService>>,
+    runtime: Option<RuntimeSettings>,
     cloud_platform: Option<cloud_platform::CloudPlatform>,
     authorize_config: &middleware::authorize::AuthorizeConfig,
 ) -> DomainServices {
@@ -440,19 +466,19 @@ pub async fn init_domain_services_with_cloud_platform(
         ),
     );
 
-    // Admin settings: the production path builds and starts them in
-    // `init_inference_providers`, before their consumers register.
-    let admin_settings_service = match admin_settings {
-        Some(service) => service,
+    // Runtime settings: the production path registers and loads them in
+    // `init_inference_providers`, before their consumers read.
+    let RuntimeSettings {
+        settings: admin_settings_service,
+        config: runtime_config,
+    } = match runtime {
+        Some(runtime) => runtime,
         None => {
-            build_admin_settings(
-                Arc::new(
-                    database::repositories::PostgresAdminSettingsRepository::new(
-                        database.pool().clone(),
-                    ),
-                ),
+            runtime_settings::start(
                 &inference_provider_pool,
                 new_tinfoil_trust_handle(),
+                cloud_platform.as_ref(),
+                metrics_service.clone(),
             )
             .await
         }
@@ -588,6 +614,7 @@ pub async fn init_domain_services_with_cloud_platform(
         staking_farm_service,
         aml_service,
         admin_settings_service,
+        runtime_config,
         usage_repository,
     }
 }
@@ -656,9 +683,10 @@ pub async fn init_inference_providers(
     database: Arc<Database>,
     config: &ApiConfig,
     metrics_service: Arc<dyn services::metrics::MetricsServiceTrait>,
+    cloud_platform: Option<&cloud_platform::CloudPlatform>,
 ) -> (
     Arc<services::inference_provider_pool::InferenceProviderPool>,
-    Arc<services::admin_settings::AdminSettingsService>,
+    RuntimeSettings,
 ) {
     let api_key = config.inference_api_key.clone();
 
@@ -671,17 +699,16 @@ pub async fn init_inference_providers(
     pool.set_metrics_service(metrics_service.clone());
     install_placement(&pool, &config.placement);
 
-    // Runtime settings load BEFORE their consumers register, so a stored
+    // Runtime settings load BEFORE their consumers register, so a served
     // setting (e.g. `tinfoil_trust.router_sigstore = false`) governs the very
-    // first verification. A store that is down leaves the fail-closed initial
-    // value until the retried load succeeds.
+    // first verification. A cloud-platform that is down leaves the fail-closed
+    // initial value (and the process not ready) until the retried load succeeds.
     let tinfoil_trust = new_tinfoil_trust_handle();
-    let admin_settings = build_admin_settings(
-        Arc::new(
-            database::repositories::PostgresAdminSettingsRepository::new(database.pool().clone()),
-        ),
+    let runtime = runtime_settings::start(
         &pool,
         tinfoil_trust.clone(),
+        cloud_platform,
+        metrics_service.clone(),
     )
     .await;
 
@@ -739,41 +766,7 @@ pub async fn init_inference_providers(
     )
     .await;
 
-    (pool, admin_settings)
-}
-
-/// The Tinfoil trust handle before any stored row is applied: version 0 with
-/// `router_sigstore` and admin model pins off, so both fail closed until the stored
-/// value has loaded.
-fn new_tinfoil_trust_handle() -> services::attestation::tinfoil_trust::TinfoilTrustHandle {
-    Arc::new(arc_swap::ArcSwap::from_pointee(
-        services::admin_settings::Versioned {
-            version: 0,
-            value: services::attestation::tinfoil_trust::TinfoilTrust::fail_closed_initial(),
-        },
-    ))
-}
-
-/// Builds the admin settings service with every key registered in listing
-/// order (`placement`, `attested_3p`, `tinfoil_trust`), each publishing into
-/// its owner's handle, then loads once and starts the periodic reload. A
-/// failing store keeps the defaults and never panics.
-pub(crate) async fn build_admin_settings(
-    repository: Arc<dyn services::admin_settings::AdminSettingsRepository>,
-    pool: &services::inference_provider_pool::InferenceProviderPool,
-    tinfoil_trust: services::attestation::tinfoil_trust::TinfoilTrustHandle,
-) -> Arc<services::admin_settings::AdminSettingsService> {
-    use services::admin_settings::{AdminSettingsService, Attested3pKey, PlacementKey};
-    use services::attestation::tinfoil_trust::TinfoilTrustKey;
-    let service = Arc::new(
-        AdminSettingsService::builder(repository)
-            .register::<PlacementKey>(pool.placement_tuning())
-            .register::<Attested3pKey>(pool.attested_3p_disabled())
-            .register::<TinfoilTrustKey>(tinfoil_trust)
-            .build(),
-    );
-    service.clone().start().await;
-    service
+    (pool, runtime)
 }
 
 /// Initialize inference provider pool with mock providers for testing
@@ -1042,6 +1035,9 @@ pub fn build_app_with_config_and_options(
     // hammer /v1/health, but short enough that real outages surface quickly.
     let health_routes = Router::new()
         .route("/health", get(health_check))
+        .with_state(routes::health::HealthState {
+            runtime_config: domain_services.runtime_config.clone(),
+        })
         .layer(cache_control_layer("public, max-age=5"));
 
     // Create metrics state for HTTP metrics middleware

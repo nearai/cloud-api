@@ -36,6 +36,8 @@ pub struct StackOptions {
     pub internal_usage_max_discount: Option<f64>,
     /// Bill an estimate for a stream that ended without the provider's usage (on by default).
     pub estimate_incomplete_streams: Option<bool>,
+    /// How the runtime configuration is first loaded and retried while nothing has loaded.
+    pub runtime_config: cp_client::RuntimeConfigOptions,
 }
 
 impl Default for StackOptions {
@@ -52,6 +54,13 @@ impl Default for StackOptions {
             internal_usage_token: None,
             internal_usage_max_discount: None,
             estimate_incomplete_streams: None,
+            // Quick, so a stack whose first load fails becomes ready within a test's wait.
+            runtime_config: cp_client::RuntimeConfigOptions {
+                request_deadline: Duration::from_secs(2),
+                initial_attempts: 2,
+                initial_pause: Duration::from_millis(20),
+                not_ready_retry: Duration::from_millis(100),
+            },
             models: vec![CatalogModelFixture::listed(
                 E2E_QWEN_MODEL_NAME,
                 QWEN_INPUT_COST,
@@ -137,6 +146,7 @@ impl Stack {
             catalog_ttl: options.client.catalog_ttl,
             catalog_max_stale: options.client.catalog_max_stale,
             check_api_key_ttl: options.client.check_api_key_ttl,
+            runtime_config: options.runtime_config,
         };
         let services = api::init_domain_services_with_cloud_platform(
             database.clone(),

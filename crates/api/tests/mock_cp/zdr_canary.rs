@@ -504,6 +504,31 @@ async fn request_and_response_content_never_leaves_through_logs_or_outbound_call
         "log capture holds the completed line of the refused key"
     );
 
+    // The runtime configuration the service loaded carries a credential-shaped value that
+    // starts with the canary prefix, so every search below also covers it. Positive controls:
+    // the configuration was loaded and its load was logged and counted.
+    assert!(crate::cp::RUNTIME_CONFIG_SECRET.starts_with(PREFIX));
+    assert!(
+        !stack
+            .cp
+            .calls("GET", "/v1/internal/runtime-config")
+            .await
+            .is_empty(),
+        "the runtime configuration was loaded"
+    );
+    assert!(
+        logged.contains("Runtime config applied"),
+        "the load of the runtime configuration is in the log capture"
+    );
+    assert!(
+        stack
+            .metrics
+            .get_metrics()
+            .iter()
+            .any(|m| m.name == "cloud_api.runtime_config.refresh"),
+        "the load of the runtime configuration was counted"
+    );
+
     let sink = stack.usage.offered.lock().unwrap().join("\n");
     assert!(!sink.is_empty());
     assert!(

@@ -555,11 +555,11 @@ mod tests {
         let runtime = crate::runtime_settings::start(
             &pool,
             trust.clone(),
-            Some(&platform),
+            &platform,
             Arc::new(services::metrics::MockMetricsService),
         )
         .await;
-        assert!(runtime.config.as_ref().unwrap().is_ready());
+        assert!(runtime.config.is_ready());
         let verifier = TinfoilPolicyVerifier::new(TinfoilPins::default(), trust);
         verifier.verify_router(&router_bundle()).map(|r| r.source)
     }
@@ -584,11 +584,11 @@ mod tests {
         let runtime = crate::runtime_settings::start(
             &pool,
             trust.clone(),
-            Some(&platform),
+            &platform,
             Arc::new(services::metrics::MockMetricsService),
         )
         .await;
-        let config = runtime.config.clone().unwrap();
+        let config = runtime.config.clone();
         let verifier = TinfoilPolicyVerifier::new(TinfoilPins::default(), trust.clone());
         // Cloud-platform down: no panic, not ready, and the Sigstore path stays off.
         assert!(!config.is_ready());
@@ -629,7 +629,7 @@ mod tests {
         let _runtime = crate::runtime_settings::start(
             &pool,
             trust.clone(),
-            Some(&platform),
+            &platform,
             Arc::new(services::metrics::MockMetricsService),
         )
         .await;

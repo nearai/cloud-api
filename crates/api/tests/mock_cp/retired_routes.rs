@@ -292,5 +292,14 @@ async fn admin_credentials_open_nothing_and_leave_no_admin_trace() {
             );
         }
     }
-    assert!(stack.cp.requests().await.is_empty());
+    // Nothing reached the platform but the process's own load of its runtime configuration.
+    assert_eq!(stack.cp.mark().await, 1);
+    assert_eq!(
+        stack
+            .cp
+            .calls("GET", "/v1/internal/runtime-config")
+            .await
+            .len(),
+        1
+    );
 }

@@ -1,0 +1,12 @@
+# Reviewed log lines for scripts/check_zdr_logging.py: `path:<macro text>`.
+# Each logs an error from this service itself (task join, catalog read, certificate load,
+# backend poll), not an upstream provider answer. The list should only shrink.
+crates/api/src/routes/completions/chat_auto_redact.rs:tracing::error!( error = %e, model = auto_redact::DEFAULT_PII_MODEL, "auto_redact: could not resolve PII model; classify usage not recorded" )
+crates/api/src/routes/completions/chat_auto_redact.rs:tracing::error!(error = %e, "auto_redact: invalid API key id; classify usage not recorded")
+crates/api/src/routes/completions/chat_auto_redact.rs:tracing::error!(error = %e, "auto_redact: failed to record classify usage")
+crates/api/src/routes/completions/models.rs:tracing::error!(error = %e, "Failed to get models for the internal catalog")
+crates/api/src/routes/completions/models.rs:tracing::error!(error = %e, "Failed to list model access for the internal document")
+crates/inference_providers/src/attested/tinfoil/session.rs:tracing::warn!(error = %e, "check_models task failed; closing all models")
+crates/inference_providers/src/attested/tinfoil/session.rs:tracing::warn!(error = %e, "verify_router task failed")
+crates/inference_providers/src/rotation.rs:debug!(error = %e, url = %url, "backend count fetch failed")
+crates/inference_providers/src/spki_verifier.rs:tracing::warn!("error loading native root cert: {err}")

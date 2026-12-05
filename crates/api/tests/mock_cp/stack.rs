@@ -157,7 +157,6 @@ impl Stack {
             Arc::new(config),
             api::AppBuildOptions {
                 start_database_encryption_recovery: false,
-                start_usage_budget_expiry: false,
             },
         );
         Self {

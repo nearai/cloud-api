@@ -197,135 +197,6 @@ pub struct UsageServiceImpl {
 }
 
 impl UsageServiceImpl {
-    /// The admission policy of every organization: the built-in default.
-    fn admission_policy() -> budget::policy::AdmissionPolicy {
-        Default::default()
-    }
-
-    async fn reserve_budget(
-        &self,
-        id: Uuid,
-        identity: BillingIdentity,
-        bounds: budget::UsageFeatures,
-        requested_mode: budget::policy::AdmissionMode,
-        path: &'static str,
-    ) -> Result<budget::BudgetAdmission, UsageError> {
-        use budget::{metrics, policy::AdmissionMode};
-        let policy = Self::admission_policy();
-        let mode = policy.mode.combined(requested_mode);
-        let started = std::time::Instant::now();
-        let mut audit_error = None;
-        let result = async {
-            let mut admission = budget::BudgetAdmission {
-                id: None,
-                mode,
-                estimated_amount: None,
-            };
-            if mode == AdmissionMode::Off {
-                return Ok(admission);
-            }
-            let quote_started = std::time::Instant::now();
-            let quote = async {
-                let estimate = bounds.estimate()?;
-                let pricing = if let Some(pricing) = bounds
-                    .pricing
-                    .as_ref()
-                    .filter(|p| p.id == identity.model_id)
-                {
-                    pricing.clone()
-                } else {
-                    self.model_repository
-                        .get_model_by_id(identity.model_id)
-                        .await
-                        .map_err(|e| UsageError::InternalError(e.to_string()))?
-                        .ok_or_else(|| UsageError::ModelNotFound(identity.model_id.to_string()))?
-                };
-                estimate.quote(&pricing)
-            }
-            .await;
-            metrics::duration(
-                self.metrics_service.as_ref(),
-                path,
-                mode,
-                "estimate",
-                quote_started.elapsed(),
-            );
-            let amount = match quote {
-                Ok(amount) => amount,
-                Err(error) if mode == AdmissionMode::Audit => {
-                    audit_error = Some(metrics::error_reason(&error));
-                    return Ok(admission);
-                }
-                Err(error) => return Err(error),
-            };
-            admission.estimated_amount = Some(amount);
-            if id.as_u128().is_multiple_of(100) {
-                tracing::info!(event = "usage_admission_estimate",
-                    organization_id = %identity.organization_id, model_id = %identity.model_id,
-                    inference_type = bounds.inference_type.as_str(),
-                    mode = metrics::mode_label(mode), path, estimated_nano_usd = amount,
-                    estimator_version = budget::ESTIMATOR_VERSION, sample_rate = 0.01,
-                    "Admission estimate sample");
-            }
-            if mode == AdmissionMode::Audit {
-                return Ok(admission);
-            }
-            let reservation = budget::BudgetReservation {
-                id,
-                amount,
-                identity,
-                inference_type: bounds.inference_type,
-                estimator_version: budget::ESTIMATOR_VERSION,
-                organization_max_unsettled: policy.organization_max_unsettled,
-                key_max_unsettled: policy.key_max_unsettled,
-                reservation_ttl_seconds: policy.reservation_ttl_seconds,
-            };
-            let db_started = std::time::Instant::now();
-            let reserved = self.usage_repository.admit_budget(&reservation).await;
-            metrics::duration(
-                self.metrics_service.as_ref(),
-                path,
-                mode,
-                "reserve",
-                db_started.elapsed(),
-            );
-            reserved?;
-            admission.id = Some(id);
-            Ok(admission)
-        }
-        .await;
-        let (outcome, reason) = match &result {
-            Err(error) => ("rejected", metrics::error_reason(error)),
-            Ok(_) if audit_error.is_some() => {
-                ("estimate_failed", audit_error.unwrap_or("unavailable"))
-            }
-            Ok(_) => (
-                match mode {
-                    AdmissionMode::Off => "off",
-                    AdmissionMode::Audit => "estimated",
-                    AdmissionMode::Enforce => "admitted",
-                },
-                "none",
-            ),
-        };
-        metrics::decision(
-            self.metrics_service.as_ref(),
-            path,
-            mode,
-            &bounds,
-            outcome,
-            reason,
-        );
-        metrics::duration(
-            self.metrics_service.as_ref(),
-            path,
-            mode,
-            "total",
-            started.elapsed(),
-        );
-        result
-    }
-
     pub fn new(
         usage_repository: Arc<dyn UsageRepository>,
         model_repository: Arc<dyn ModelRepository>,
@@ -482,12 +353,13 @@ impl UsageServiceImpl {
 
 #[async_trait::async_trait]
 impl UsageServiceTrait for UsageServiceImpl {
+    /// Nothing is measured for a hold that is never placed.
     fn measure_admission(&self, _organization_id: Uuid) -> bool {
-        Self::admission_policy().mode != budget::policy::AdmissionMode::Off
+        false
     }
 
     async fn mark_budget_unknown(&self, organization_id: Uuid, id: Uuid) -> Result<(), UsageError> {
-        let grace = Self::admission_policy().unknown_outcome_ttl_seconds;
+        let grace = budget::policy::AdmissionPolicy::default().unknown_outcome_ttl_seconds;
         tokio::time::timeout(
             std::time::Duration::from_secs(2),
             self.usage_repository
@@ -506,39 +378,15 @@ impl UsageServiceTrait for UsageServiceImpl {
         .map_err(|_| UsageError::InternalError("Budget release timed out".into()))?
         .map_err(|_| UsageError::InternalError("Budget release failed".into()))
     }
-    async fn expire_budgets(&self) -> Result<u64, UsageError> {
-        self.usage_repository
-            .expire_budgets()
-            .await
-            .map_err(|_| UsageError::InternalError("Usage budget expiry failed".into()))
-    }
-
+    /// An inference request is admitted without a hold.
     async fn admit(
         &self,
-        identity: BillingIdentity,
-        bounds: budget::UsageFeatures,
+        _identity: BillingIdentity,
+        _bounds: budget::UsageFeatures,
     ) -> Result<Option<Uuid>, UsageError> {
-        self.reserve_budget(
-            Uuid::new_v4(),
-            identity,
-            bounds,
-            budget::policy::AdmissionMode::Enforce,
-            "cloud_api",
-        )
-        .await
-        .map(|result| result.id)
+        Ok(None)
     }
 
-    async fn admit_external(
-        &self,
-        identity: BillingIdentity,
-        bounds: budget::UsageFeatures,
-        report_id: Uuid,
-        mode: budget::policy::AdmissionMode,
-    ) -> Result<budget::BudgetAdmission, UsageError> {
-        self.reserve_budget(report_id, identity, bounds, mode, "direct_proxy")
-            .await
-    }
     async fn record_usage(
         &self,
         request: RecordUsageServiceRequest,

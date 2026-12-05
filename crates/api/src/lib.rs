@@ -119,14 +119,12 @@ pub struct DomainServices {
 #[derive(Clone, Copy, Debug)]
 pub struct AppBuildOptions {
     pub start_database_encryption_recovery: bool,
-    pub start_usage_budget_expiry: bool,
 }
 
 impl Default for AppBuildOptions {
     fn default() -> Self {
         Self {
             start_database_encryption_recovery: true,
-            start_usage_budget_expiry: true,
         }
     }
 }
@@ -478,10 +476,6 @@ pub async fn init_domain_services_with_cloud_platform(
         limits_repository_for_usage as Arc<dyn services::usage::OrganizationLimitsRepository>,
         metrics_service.clone(),
     );
-    // Inference requests place no monetary hold.
-    let usage_service = Arc::new(services::usage_holds_off::NoHoldUsageService::new(
-        usage_service,
-    )) as Arc<dyn services::usage::UsageServiceTrait + Send + Sync>;
 
     // Create organization limit repository for completion service rate limiting
     // With the platform API deciding, the limit comes from its answer: no database source.
@@ -936,31 +930,6 @@ pub fn build_app_with_config_and_options(
         .auth_state_middleware
         .clone()
         .with_platform(domain_services.admission.clone());
-    if build_options.start_usage_budget_expiry {
-        // Release expired holds even when no new request arrives for their organization.
-        let budget_service = domain_services.usage_service.clone();
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            interval.tick().await;
-            loop {
-                interval.tick().await;
-                match tokio::time::timeout(
-                    std::time::Duration::from_secs(20),
-                    budget_service.expire_budgets(),
-                )
-                .await
-                {
-                    Ok(Ok(expired)) => {
-                        if expired > 0 {
-                            tracing::info!(expired, "Expired usage budgets");
-                        }
-                    }
-                    _ => tracing::warn!("Usage budget expiry unavailable"),
-                }
-            }
-        });
-    }
     // Initialize OHTTP gateway (RFC 9458) if OHTTP_ENABLED=true.
     // The gateway key is deterministically derived from the same dstack KMS Ed25519 seed
     // used for chat-completion signing — all instances share the same HPKE public key.
@@ -1040,8 +1009,7 @@ pub fn build_app_with_config_and_options(
         domain_services.cloud_platform_check_api_key.clone(),
     );
 
-    let internal_routes =
-        build_internal_routes(app_state.clone(), domain_services.admission.clone());
+    let internal_routes = build_internal_routes(app_state.clone());
 
     let response_routes = build_response_routes(
         app_state.clone(),
@@ -1576,26 +1544,11 @@ pub fn build_gateway_routes(
 /// `GET /internal/model-access` (which organizations may use each unlisted
 /// model, for a gateway lane that enforces access itself). Further internal
 /// endpoints can be added here without touching the sk-auth stack.
-pub fn build_internal_routes(
-    app_state: AppState,
-    admission: Option<Arc<middleware::authorize::Admission>>,
-) -> Router {
+pub fn build_internal_routes(app_state: AppState) -> Router {
     Router::new()
         .route(
             "/internal/usage",
             post(crate::routes::internal_usage::record_usage_internal),
-        )
-        .route(
-            "/internal/budget",
-            post(crate::routes::internal_usage::reserve_usage_internal),
-        )
-        .route(
-            "/internal/budget/unknown",
-            post(crate::routes::internal_usage::unknown_usage_internal),
-        )
-        .route(
-            "/internal/budget/release",
-            post(crate::routes::internal_usage::release_usage_internal),
         )
         .route(
             "/internal/models",
@@ -1605,9 +1558,6 @@ pub fn build_internal_routes(
             "/internal/model-access",
             get(crate::routes::completions::model_access_internal),
         )
-        .layer(axum::Extension(routes::internal_usage::InternalAdmission(
-            admission,
-        )))
         .with_state(app_state)
 }
 

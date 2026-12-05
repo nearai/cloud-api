@@ -225,22 +225,6 @@ pub trait UsageServiceTrait: Send + Sync {
         true
     }
 
-    /// Release expired reservations without charging their estimates.
-    async fn expire_budgets(&self) -> Result<u64, UsageError> {
-        Ok(0)
-    }
-    async fn admit_external(
-        &self,
-        _identity: BillingIdentity,
-        _features: super::budget::UsageFeatures,
-        _report_id: Uuid,
-        _mode: super::budget::policy::AdmissionMode,
-    ) -> Result<super::budget::BudgetAdmission, UsageError> {
-        Err(UsageError::InternalError(
-            "external monetary admission is unavailable".into(),
-        ))
-    }
-
     /// Stop counting an abandoned attempt as running while temporarily retaining its funding.
     async fn mark_budget_unknown(
         &self,

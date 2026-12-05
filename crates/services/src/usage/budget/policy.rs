@@ -1,6 +1,5 @@
 //! Admission policy: the mode and the unsettled-execution limits of a hold.
 
-pub(in crate::usage) const ESTIMATOR_VERSION: u32 = 3;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

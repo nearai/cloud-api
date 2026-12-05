@@ -10,12 +10,13 @@
 //! in: it is counted as a failed write (`outcome:failed`, with the `kind` of the failure) and
 //! never fails the request. The signatures-topic fallback replaces this.
 //!
-//! A route that is still producing a signature when its usage is recorded holds a ticket
-//! ([`expect_signature`]); while it does, the route's deferred usage leaves in the background
-//! rather than holding the response ([`super::UsageDeferral::send_unless_signing`]). Only
-//! identifiers are held or counted.
+//! A route that signs its response announces it with a ticket ([`expect_signature`]). From
+//! then until the usage of that chat is recorded, the route's deferred usage leaves in the
+//! background rather than holding the response
+//! ([`super::UsageDeferral::send_unless_signing`]), as it did when the signature rode in the
+//! usage message. Only identifiers are held or counted.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -36,41 +37,68 @@ pub const METRIC_SIGNATURE_WRITE_OUTCOME: &str = "cloud_api.usage_sink.signature
 
 type Key = (Uuid, String);
 
-/// Signatures routes are still producing, per (organization, chat id).
+/// Most chats announced and not yet recorded that are remembered; the oldest is forgotten.
+const MAX_ANNOUNCED: usize = 8_192;
+
+#[derive(Default)]
+struct State {
+    /// Signatures routes are still producing, per (organization, chat id).
+    expected: HashMap<Key, u32>,
+    /// Chats a route announced it would sign, until their usage is recorded.
+    announced: HashSet<Key>,
+    announced_order: VecDeque<Key>,
+}
+
 #[derive(Default)]
 pub(super) struct SignatureOutbox {
-    expected: std::sync::Mutex<HashMap<Key, u32>>,
+    state: std::sync::Mutex<State>,
 }
 
 impl SignatureOutbox {
-    fn expected(&self) -> std::sync::MutexGuard<'_, HashMap<Key, u32>> {
-        self.expected.lock().unwrap_or_else(|p| p.into_inner())
+    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// Notes that a route is producing a signature for `chat_id`.
     fn expect(&self, organization_id: Uuid, chat_id: &str) {
-        *self
-            .expected()
-            .entry((organization_id, chat_id.to_string()))
-            .or_insert(0) += 1;
-    }
-
-    /// Notes that a signature for `chat_id` is stored or will not come.
-    fn settle(&self, organization_id: Uuid, chat_id: &str) {
-        let mut expected = self.expected();
+        let mut state = self.state();
         let key = (organization_id, chat_id.to_string());
-        if let Some(count) = expected.get_mut(&key) {
-            *count -= 1;
-            if *count == 0 {
-                expected.remove(&key);
+        *state.expected.entry(key.clone()).or_insert(0) += 1;
+        if state.announced.insert(key.clone()) {
+            state.announced_order.push_back(key);
+            if state.announced_order.len() > MAX_ANNOUNCED {
+                if let Some(oldest) = state.announced_order.pop_front() {
+                    state.announced.remove(&oldest);
+                }
             }
         }
     }
 
-    /// Whether a route is still producing a signature for `chat_id`.
+    /// Notes that a signature for `chat_id` is stored or will not come.
+    fn settle(&self, organization_id: Uuid, chat_id: &str) {
+        let mut state = self.state();
+        let key = (organization_id, chat_id.to_string());
+        if let Some(count) = state.expected.get_mut(&key) {
+            *count -= 1;
+            if *count == 0 {
+                state.expected.remove(&key);
+            }
+        }
+    }
+
+    /// Whether a route announced a signature for `chat_id` whose usage is not recorded yet.
     pub(super) fn is_signing(&self, organization_id: Uuid, chat_id: &str) -> bool {
-        self.expected()
-            .contains_key(&(organization_id, chat_id.to_string()))
+        let state = self.state();
+        let key = (organization_id, chat_id.to_string());
+        state.expected.contains_key(&key) || state.announced.contains(&key)
+    }
+
+    /// The usage of `chat_id` is being recorded: its announcement ends.
+    pub(super) fn recorded(&self, organization_id: Uuid, chat_id: &str) {
+        let mut state = self.state();
+        let key = (organization_id, chat_id.to_string());
+        // Its place in the order stays until it is the oldest; forgetting it then is a no-op.
+        state.announced.remove(&key);
     }
 }
 

@@ -387,7 +387,7 @@ pub async fn rerank(
                     .into_response();
             }
 
-            let http_response = if response.encrypted_response.is_some() {
+            if response.encrypted_response.is_some() {
                 if let Some(raw_bytes) = response.raw_bytes {
                     Response::builder()
                         .status(StatusCode::OK)
@@ -399,8 +399,7 @@ pub async fn rerank(
                 }
             } else {
                 (StatusCode::OK, ResponseJson(response)).into_response()
-            };
-            http_response
+            }
         }
         Err(e) => {
             if let services::completions::ports::CompletionError::E2eeReplay(msg) = e {

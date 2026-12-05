@@ -1,8 +1,8 @@
 //! Zero-retention canary. A unique token is placed in every content field of the inference
 //! request bodies, in the provider's response and error text, in the API key, in user-supplied
 //! headers and in the request URL query, then every place the service can leak it is searched:
-//! all tracing output (every level and target, `log` records included), the usage queue
-//! messages, the metrics, and everything each outbound mock received (cloud-platform requests
+//! all tracing output (every level and target, `log` records included), the usage and
+//! telemetry records (offered and spilled), the metrics, and everything each outbound mock received (cloud-platform requests
 //! with headers, query and body). The content may reach the inference provider and the client
 //! response, and nothing else; the API key may also reach cloud-platform in the
 //! `key_credential` field of the admission call's body, which is how it is checked, and in the
@@ -508,6 +508,14 @@ async fn request_and_response_content_never_leaves_through_logs_or_outbound_call
     // response ends), then for the log capture to stop growing, before reading either.
     let events = stack.published_exactly(PUBLISHED_EVENTS).await;
     assert_eq!(events.len(), PUBLISHED_EVENTS);
+    let not_billed = events
+        .iter()
+        .filter(|e| e["payload"]["status"] == "not_billed")
+        .count();
+    assert_eq!(
+        not_billed, NOT_BILLED_EVENTS,
+        "each admitted request that failed ends with one not_billed final"
+    );
     let logged = logs.settled().await;
 
     // Positive controls: the provider saw the content, and the log capture holds the known
@@ -562,24 +570,29 @@ async fn request_and_response_content_never_leaves_through_logs_or_outbound_call
         "the load of the runtime configuration was counted"
     );
 
-    let sink = stack
+    // Every record offered to a topic, refused ones included, and every spilled record.
+    let mut records: Vec<String> = stack
         .usage
         .offered
         .lock()
         .unwrap()
         .iter()
-        .map(|(_, body)| body.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(!sink.is_empty());
+        .map(|(_, body)| body.clone())
+        .collect();
+    records.extend(stack.usage.spilled());
+    let sink = records.join("\n");
     assert!(
-        sink.contains("signing_algo"),
-        "positive control: the refused write's signatures rode the usage message"
+        sink.contains("\"type\":\"usage\"") && sink.contains("\"type\":\"telemetry\""),
+        "positive control: usage and telemetry records were published"
+    );
+    assert!(
+        sink.contains("\"status\":\"not_billed\""),
+        "positive control: the failed requests' not_billed finals are searched too"
     );
     assert_eq!(
         t.found_in(&sink),
         Vec::<String>::new(),
-        "usage queue messages carry no content"
+        "usage and telemetry records carry no content"
     );
     assert_eq!(
         t.found_in(&cp_traffic(&stack.cp).await),
@@ -616,5 +629,8 @@ const FIRST_RERANK: &[&str] = &[
     "GET /v1/internal/catalog/model-lookup",
 ];
 const MESSAGES_QUERY_REFUSED: &[&str] = ADMISSION;
-const PUBLISHED_EVENTS: usize = 8;
+/// One final per admitted request: eight billed, and the not_billed finals of the admitted
+/// requests that failed.
+const PUBLISHED_EVENTS: usize = 12;
+const NOT_BILLED_EVENTS: usize = 4;
 const FINISHED_LINES: usize = 12;

@@ -38,7 +38,8 @@ pub(crate) async fn stack() -> Stack {
     stack
 }
 
-/// Each case is one request; `signs` is whether the route attaches signatures.
+/// Each case is one request; `kind` is the product it is admitted and billed as, `signs`
+/// whether the route attaches signatures.
 pub(crate) struct Case {
     pub name: &'static str,
     pub path: &'static str,
@@ -57,28 +58,28 @@ pub(crate) fn cases() -> Vec<Case> {
             name: "chat",
             path: "/v1/chat/completions",
             body: chat,
-            kind: "chat_completion",
+            kind: "chat",
             signs: true,
         },
         Case {
             name: "chat stream",
             path: "/v1/chat/completions",
             body: chat_stream,
-            kind: "chat_completion_stream",
+            kind: "chat",
             signs: true,
         },
         Case {
             name: "text",
             path: "/v1/completions",
             body: json!({"model": MODEL, "prompt": "Hello"}),
-            kind: "chat_completion",
+            kind: "completion",
             signs: true,
         },
         Case {
             name: "text stream",
             path: "/v1/completions",
             body: json!({"model": MODEL, "prompt": "Hello", "stream": true}),
-            kind: "chat_completion_stream",
+            kind: "completion",
             signs: true,
         },
         Case {
@@ -86,21 +87,21 @@ pub(crate) fn cases() -> Vec<Case> {
             path: "/v1/messages?beta=true",
             body: json!({"model": MODEL, "max_tokens": 50,
                 "messages": [{"role": "user", "content": "Hello"}]}),
-            kind: "chat_completion",
+            kind: "chat",
             signs: true,
         },
         Case {
             name: "responses",
             path: "/v1/responses",
             body: json!({"model": MODEL, "input": "Hi", "stream": false, "max_output_tokens": 10}),
-            kind: "chat_completion_stream",
+            kind: "chat",
             signs: true,
         },
         Case {
             name: "score",
             path: "/v1/score",
             body: json!({"model": RERANKER, "text_1": "Hello world", "text_2": "Hi there"}),
-            kind: "score",
+            kind: "embedding",
             signs: false,
         },
         Case {
@@ -108,7 +109,7 @@ pub(crate) fn cases() -> Vec<Case> {
             path: "/v1/rerank",
             body: json!({"model": RERANKER, "query": "capital of France?",
                 "documents": ["Brasilia", "Paris"]}),
-            kind: "rerank",
+            kind: "embedding",
             signs: false,
         },
         Case {
@@ -123,14 +124,14 @@ pub(crate) fn cases() -> Vec<Case> {
             path: "/v1/images/generations",
             body: json!({"model": IMAGE, "prompt": "A sunset", "n": 1,
                 "response_format": "b64_json"}),
-            kind: "image_generation",
+            kind: "image",
             signs: true,
         },
     ]
 }
 
 #[tokio::test]
-async fn every_metered_route_publishes_one_message_with_an_id_of_its_own() {
+async fn every_metered_route_publishes_one_record_under_its_request_id() {
     let stack = stack().await;
     let (key, grant) = stack.tenant("routes").await;
 
@@ -165,21 +166,26 @@ async fn every_metered_route_publishes_one_message_with_an_id_of_its_own() {
             case.name
         );
         let message = &messages[index];
+        assert_eq!(message["payload"]["product"], case.kind, "{}", case.name);
         assert_eq!(
-            message["usage"]["inference_type"], case.kind,
+            (
+                message["header"]["type"].as_str(),
+                message["header"]["schema_version"].as_i64()
+            ),
+            (Some("usage"), Some(3)),
             "{}",
             case.name
         );
         assert_eq!(
-            (message["v"].as_i64(), message["producer"].as_str()),
-            (Some(2), Some("cloud-api")),
-            "{}",
-            case.name
-        );
-        assert_eq!(
-            message["usage"]["organization_id"],
+            message["header"]["org_id"],
             grant.organization_id.to_string(),
             "{}",
+            case.name
+        );
+        assert_eq!(
+            message["payload"]["request_id"],
+            response.header("inference-id").to_str().unwrap(),
+            "{}: the record is the request's",
             case.name
         );
         let writes = stack
@@ -196,13 +202,13 @@ async fn every_metered_route_publishes_one_message_with_an_id_of_its_own() {
             case.name
         );
         assert!(
-            message["usage"]["signatures"].is_null(),
-            "{}: a written signature does not ride the message",
+            !message.to_string().contains("signing_algo"),
+            "{}: a record carries no signature",
             case.name
         );
     }
     let all = stack.published_exactly(cases.len()).await;
-    let mut ids: Vec<&Value> = all.iter().map(|m| &m["usage"]["inference_id"]).collect();
+    let mut ids: Vec<&Value> = all.iter().map(|m| &m["payload"]["request_id"]).collect();
     ids.sort_by_key(|v| v.to_string());
     ids.dedup();
     assert_eq!(ids.len(), cases.len(), "every request has its own id");
@@ -233,8 +239,9 @@ async fn an_audio_transcription_publishes_one_message() {
     assert_eq!(response.status_code(), 200, "{}", response.text());
     crate::request_id::assert_request_id_headers(&response);
     let messages = stack.published_exactly(1).await;
+    assert_eq!(messages[0]["payload"]["product"], "audio");
     assert_eq!(
-        messages[0]["usage"]["inference_type"],
-        "audio_transcription"
+        messages[0]["payload"]["request_id"],
+        response.header("inference-id").to_str().unwrap()
     );
 }

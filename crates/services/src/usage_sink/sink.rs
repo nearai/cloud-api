@@ -296,6 +296,8 @@ pub struct MemorySink {
     pub delay_ms: std::sync::atomic::AtomicU64,
     /// Every topic send fails while this is set.
     pub down: std::sync::atomic::AtomicBool,
+    /// The next this many sends of a usage record fail (telemetry sends are not counted).
+    pub fail_next_usage: std::sync::atomic::AtomicU64,
     /// Records the spill queue accepted.
     pub spilled: std::sync::Mutex<Vec<String>>,
     /// The spill queue refuses every record while this is set.
@@ -349,6 +351,14 @@ impl MemorySink {
                 *pending = None;
                 return Err(SinkError);
             }
+        }
+        if matches!(destination, Destination::Usage | Destination::UsagePriority)
+            && self
+                .fail_next_usage
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+        {
+            return Err(SinkError);
         }
         let left = self.fail_next.load(Ordering::SeqCst);
         if left > 0 {

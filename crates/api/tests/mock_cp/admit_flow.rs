@@ -204,8 +204,15 @@ async fn a_degraded_allow_is_served() {
         .await;
     let response = stack.chat(&api_key, hello()).await;
     assert_eq!(response.status_code(), 200, "{}", response.text());
-    let usage = &stack.published(1).await[0]["usage"];
-    assert_eq!(usage["organization_id"], grant.organization_id.to_string());
+    let record = &stack.published(1).await[0];
+    assert_eq!(
+        record["header"]["org_id"],
+        grant.organization_id.to_string()
+    );
+    assert_eq!(record["payload"]["admission"]["path"], "admitted");
+    // The telemetry record says the admission was degraded.
+    let telemetry = stack.telemetry(1).await;
+    assert_eq!(telemetry[0]["payload"]["admit_status"], "degraded");
 }
 
 /// A request whose body names no model cannot be admitted: its key is checked for identity

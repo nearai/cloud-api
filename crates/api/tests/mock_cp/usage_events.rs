@@ -1,6 +1,8 @@
-//! Usage event emission: what is published, and what happens when the queue refuses it.
+//! Usage records: what an admitted request publishes, keyed by its request id, and what
+//! happens when the topic refuses a record.
 
 use crate::common::E2E_QWEN_MODEL_NAME as MODEL;
+use crate::records::{fixture_cost, qty};
 use crate::stack::Stack;
 use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
@@ -9,15 +11,18 @@ fn hello() -> Value {
     json!({"model": MODEL, "messages": [{"role": "user", "content": "Hello"}]})
 }
 
+/// Acceptance row of the request id (CR2 + CR6): the `Inference-Id` a response carries is the
+/// `request_id` of the usage record it bills, and each request is its own record.
 #[tokio::test]
-async fn each_request_publishes_one_versioned_event_and_only_its_signatures_go_to_the_platform() {
+async fn each_request_publishes_one_final_record_under_its_inference_id() {
     let stack = Stack::start().await;
-    let (key, _) = stack.tenant("events").await;
+    let (key, grant) = stack.tenant("events").await;
     assert_eq!(stack.chat(&key, hello()).await.status_code(), 200);
     // Once the catalog is cached, a request costs the platform one admission call and the
-    // write of its signatures.
+    // write of its signatures; usage never goes to the platform over HTTP.
     let mark = stack.cp.mark().await;
-    assert_eq!(stack.chat(&key, hello()).await.status_code(), 200);
+    let response = stack.chat(&key, hello()).await;
+    assert_eq!(response.status_code(), 200);
     stack
         .cp
         .assert_calls_since(
@@ -28,51 +33,115 @@ async fn each_request_publishes_one_versioned_event_and_only_its_signatures_go_t
             ],
         )
         .await;
-    let events = stack.published(2).await;
-    assert_eq!(events.len(), 2);
-    for event in &events {
-        assert_eq!(
-            (event["v"].as_i64(), event["producer"].as_str()),
-            (Some(2), Some("cloud-api"))
-        );
-        assert_eq!(event["usage"]["model"], MODEL);
-    }
+    let inference_id = response
+        .header("inference-id")
+        .to_str()
+        .unwrap()
+        .to_string();
+    let records = stack.published_exactly(2).await;
+    let record = records
+        .iter()
+        .find(|r| r["payload"]["request_id"] == inference_id.as_str())
+        .expect("the record of the second request carries its Inference-Id");
     assert_ne!(
-        events[0]["usage"]["inference_id"],
-        events[1]["usage"]["inference_id"]
+        records[0]["payload"]["request_id"],
+        records[1]["payload"]["request_id"]
     );
-    // Usage never goes to the platform over HTTP. The signatures were written before each
-    // response ended, so they do not ride on the event.
-    assert!(events.iter().all(|e| e["usage"]["signatures"].is_null()));
+    let header = &record["header"];
+    assert_eq!(header["type"], "usage");
+    assert_eq!(header["schema_version"], 3);
+    assert_eq!(header["org_id"], grant.organization_id.to_string());
+    assert_eq!(header["producer"]["service"], "cloud_api");
+    let payload = &record["payload"];
+    assert_eq!(payload["attempt"], 0);
+    assert_eq!(payload["api_key_id"], grant.api_key_id.to_string());
+    assert_eq!(payload["model_id"], MODEL);
+    assert_eq!(payload["product"], "chat");
+    assert_eq!(payload["status"], "ok");
+    assert_eq!(payload["catalog_version"], 12);
+    assert_eq!(payload["provider_id"], "fixture-provider-0");
+    let admission = &payload["admission"];
+    assert_eq!(admission["path"], "admitted");
+    assert_eq!(admission["final"], true);
+    assert_eq!(admission["billed_attempts"], json!([0]));
+    assert_eq!(admission["est_micro"], 2_000);
+    assert_eq!(admission["reserved_attempt"], Value::Null);
+    assert_eq!(
+        admission["scopes"],
+        json!([{"kind": 0, "id": grant.organization_id.to_string(), "window_id": 0}])
+    );
+    assert!(qty(record, "input_tokens").unwrap() > 0);
+    // The cost is the events crate's, at the price list of the candidate the record names.
+    let (gross, cost) = fixture_cost(record, 0);
+    assert_eq!(payload["gross_nano"], gross);
+    assert_eq!(admission["cost_micro"], cost);
+    // A record carries no signature: those were written to the platform before the end.
+    assert!(!records
+        .iter()
+        .any(|r| r.to_string().contains("signing_algo")));
+    // Each admitted request also sends one telemetry record, keyed the same way.
+    let telemetry = stack.telemetry(2).await;
+    assert!(telemetry
+        .iter()
+        .any(|t| t["payload"]["request_id"] == inference_id.as_str()
+            && t["payload"]["http_status"] == 200));
 }
 
 #[tokio::test]
-async fn a_queue_that_refuses_the_event_does_not_fail_the_client_request() {
+async fn a_record_the_topic_refuses_goes_to_the_spill_queue_and_the_request_succeeds() {
     let stack = Stack::start().await;
-    let (key, _) = stack.tenant("refused").await;
+    let (key, _) = stack.tenant("spilled").await;
     stack.usage.fail_next.store(1, Ordering::SeqCst);
 
     let response = stack.chat(&key, hello()).await;
     assert_eq!(response.status_code(), 200, "{}", response.text());
+    let offered = stack.offered(1).await;
     for _ in 0..200 {
-        if stack.usage.attempts.load(Ordering::SeqCst) > 0 {
+        if !stack.usage.spilled().is_empty() {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
+    let spilled = stack.usage.spilled();
     assert_eq!(
-        stack.usage.attempts.load(Ordering::SeqCst),
+        spilled.len(),
         1,
-        "one attempt, then given up"
+        "one attempt on the topic, then the spill queue"
     );
-    assert!(stack.usage.sent().is_empty());
-    let counted = stack
-        .metrics
-        .get_metrics()
-        .into_iter()
-        .any(|m| m.name == services::usage_sink::METRIC_PUBLISH_EXHAUSTED);
-    assert!(counted, "the lost event is counted");
-    // The signature was written before the response returned, whatever the queue did.
+    // The spill queue gets the record's bytes unchanged.
+    assert_eq!(
+        crate::records::checked(&spilled[0]),
+        offered[0],
+        "the spilled record is the one the topic refused"
+    );
+    assert!(stack
+        .usage
+        .sent_to(services::usage_sink::Destination::Usage)
+        .is_empty());
+}
+
+#[tokio::test]
+async fn a_record_neither_the_topic_nor_the_spill_queue_takes_is_counted_and_the_request_goes_on() {
+    let stack = Stack::start().await;
+    let (key, _) = stack.tenant("refused").await;
+    stack.usage.down.store(true, Ordering::SeqCst);
+    stack.usage.spill_down.store(true, Ordering::SeqCst);
+
+    let response = stack.chat(&key, hello()).await;
+    assert_eq!(response.status_code(), 200, "{}", response.text());
+    let mut counted = false;
+    for _ in 0..200 {
+        counted = stack.metrics.get_metrics().into_iter().any(|m| {
+            m.name == services::usage_sink::METRIC_PUBLISH_EXHAUSTED
+                && m.tags.contains(&"destination:usage".to_string())
+        });
+        if counted {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(counted, "the lost record is counted");
+    // The signature was written before the response returned, whatever the topic did.
     let id = response.json::<Value>()["id"].as_str().unwrap().to_string();
     let read = stack
         .server
@@ -82,48 +151,38 @@ async fn a_queue_that_refuses_the_event_does_not_fail_the_client_request() {
     assert_eq!(read.status_code(), 200, "{}", read.text());
 }
 
-/// The message names the tier of the provider that served the request, so the ledger can
-/// tell attested capacity from a third party's.
+/// The topic follows the admission tier: a `near` request goes to the priority topic.
 #[tokio::test]
-async fn the_event_names_the_tier_of_the_provider_that_served_the_request() {
-    use crate::cp::CatalogModelFixture;
-    use crate::stack::StackOptions;
-    use inference_providers::{mock::MockProvider, ProviderTier};
-    use std::sync::Arc;
+async fn a_near_request_publishes_to_the_priority_topic() {
+    use crate::admit::AdmitAnswer;
+    use cp_client::admit::Tier;
+    use services::usage_sink::Destination;
 
-    const ATTESTED: &str = "attribution/attested-model";
-    let stack = Stack::start_with(StackOptions {
-        models: vec![
-            CatalogModelFixture::listed(MODEL, 1_000_000, 2_000_000),
-            CatalogModelFixture::listed(ATTESTED, 1_000_000, 2_000_000),
-        ],
-        ..StackOptions::default()
-    })
-    .await;
+    let stack = Stack::start().await;
+    // A key the platform admits at the `near` tier only.
+    let key = crate::cp::key("near");
+    let grant = crate::cp::GrantFixture::tenant();
+    let mut near = grant.admitted();
+    near.tier = Tier::Near;
     stack
-        .pool
-        .register_provider(
-            ATTESTED.to_string(),
-            Arc::new(MockProvider::new_accept_all().with_tier(ProviderTier::Near)),
-        )
+        .cp
+        .admit_for(&key, AdmitAnswer::Allow(Box::new(near)))
         .await;
-    let (key, _) = stack.tenant("attribution").await;
-
     assert_eq!(stack.chat(&key, hello()).await.status_code(), 200);
-    let mut attested = hello();
-    attested["model"] = json!(ATTESTED);
-    assert_eq!(stack.chat(&key, attested).await.status_code(), 200);
+    let records = stack.published_exactly(1).await;
+    assert_eq!(records[0]["payload"]["admission"]["tier"], "near");
+    assert_eq!(stack.usage.sent_to(Destination::UsagePriority).len(), 1);
+    assert!(stack.usage.sent_to(Destination::Usage).is_empty());
+}
 
-    let events = stack.published(2).await;
-    let tiers: Vec<_> = events
-        .iter()
-        .map(|e| {
-            (
-                e["usage"]["model"].as_str().unwrap(),
-                e["usage"]["served_provider_tier"].clone(),
-            )
-        })
-        .collect();
-    assert!(tiers.contains(&(MODEL, json!("non_attested"))), "{tiers:?}");
-    assert!(tiers.contains(&(ATTESTED, json!("near"))), "{tiers:?}");
+/// The record names the route candidate it was priced at, never the pool's own provider
+/// tier (the version 3 record has no field for it).
+#[tokio::test]
+async fn the_record_names_the_provider_of_the_candidate_it_is_priced_at() {
+    let stack = Stack::start().await;
+    let (key, _) = stack.tenant("attribution").await;
+    assert_eq!(stack.chat(&key, hello()).await.status_code(), 200);
+    let records = stack.published_exactly(1).await;
+    assert_eq!(records[0]["payload"]["provider_id"], "fixture-provider-0");
+    assert!(!records[0].to_string().contains("served_provider"));
 }

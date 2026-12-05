@@ -290,6 +290,11 @@ impl Stack {
         events
     }
 
+    /// How many usage records the topics have been offered, refused ones included.
+    pub fn usage_offers(&self) -> usize {
+        usage_records(&self.usage.offered.lock().unwrap()).len()
+    }
+
     /// The telemetry records published so far, once at least `count` have arrived (one per
     /// admitted request, after its response), each checked like a usage record.
     pub async fn telemetry(&self, count: usize) -> Vec<serde_json::Value> {

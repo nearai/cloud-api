@@ -322,12 +322,11 @@ pub async fn embeddings(
             }
 
             // Return raw response bytes
-            let response = Response::builder()
+            Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(response_bytes))
-                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
-            response
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
         }
         Err(e) => {
             if let services::completions::ports::CompletionError::E2eeReplay(msg) = e {

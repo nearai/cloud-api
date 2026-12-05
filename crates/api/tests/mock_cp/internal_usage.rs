@@ -1,8 +1,8 @@
 //! `POST /v1/internal/usage`: usage reported by a trusted gateway with the shared service
-//! token. Only what is decided before the report's model is looked up is covered here: the
-//! service token and the validation of the body. Pricing and publishing resolve the model by
-//! id through the local database (`ModelRepository::get_model_by_id` is not served by the
-//! platform), so those paths have no end-to-end test.
+//! token. With the usage destination installed, cloud-api has no price for a report that was
+//! not admitted and writes no usage rows, so after the service token, the body, its ids and
+//! its discount are checked, the report is refused as the contract refuses it on a deployment
+//! where the route is not configured (503 `endpoint_disabled`), and nothing is published.
 
 use crate::common::E2E_QWEN_MODEL_NAME as MODEL;
 use crate::stack::{Stack, StackOptions};
@@ -55,7 +55,7 @@ fn chat_report(extra: Value) -> Value {
 }
 
 #[tokio::test]
-async fn an_invalid_report_keeps_its_client_error_and_publishes_nothing() {
+async fn a_report_past_the_checks_is_refused_as_disabled_and_publishes_nothing() {
     let stack = stack().await;
     let no_id = {
         let mut body = chat_report(json!({}));
@@ -63,40 +63,32 @@ async fn an_invalid_report_keeps_its_client_error_and_publishes_nothing() {
         body
     };
     let cases = [
+        (chat_report(json!({})), 503, "a valid report"),
         (
             chat_report(json!({"input_tokens": 0, "output_tokens": 0})),
-            400,
+            503,
             "zero tokens",
         ),
-        (chat_report(json!({"id": ""})), 400, "empty id"),
         (no_id, 400, "missing id"),
-        (
-            report(json!({"type": "embedding", "model": MODEL, "input_tokens": 0, "id": "r"})),
-            400,
-            "zero input tokens",
-        ),
-        (
-            report(json!({"type": "audio_transcription", "model": MODEL,
-                "duration_seconds": 0, "id": "r"})),
-            400,
-            "zero duration",
-        ),
         (
             chat_report(json!({"organization_id": "not-a-uuid"})),
             400,
             "organization id",
         ),
-        (
-            chat_report(json!({"input_tokens": 30, "cache_read_tokens": 100})),
-            400,
-            "more cached than prompt tokens",
-        ),
     ];
     for (body, status, why) in cases {
         let response = send(&stack, &body).await;
         assert_eq!(response.status_code(), status, "{why}: {}", response.text());
+        if status == 503 {
+            assert_eq!(
+                response.json::<Value>()["error"]["type"],
+                "endpoint_disabled",
+                "{why}"
+            );
+        }
     }
     assert!(stack.usage.sent().is_empty());
+    assert!(stack.usage.spilled().is_empty());
 }
 
 #[tokio::test]

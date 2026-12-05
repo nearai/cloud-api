@@ -60,6 +60,9 @@ pub async fn plan(
             "Usage record carries unsupported state".to_string(),
         ));
     }
+    if let Some(chat_id) = request.provider_request_id.as_deref() {
+        router.signatures.recorded(request.organization_id, chat_id);
+    }
     let usage = AttemptUsage::from_request(&request, model_name, record::now());
     match ticket.usage().record(usage) {
         Ok(records) => Ok(Plan::Publish {

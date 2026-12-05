@@ -7,6 +7,7 @@
 //! the usage queue and the cloud-platform "configured" flag are process-wide).
 
 mod admission;
+mod admit;
 mod attestation_auth;
 mod billing_records;
 mod check_api_key;

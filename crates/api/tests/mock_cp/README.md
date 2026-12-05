@@ -17,6 +17,7 @@ subscriber are process-wide, and nextest gives each test its own process.
 | `cp.rs` | `MockCp` (wiremock) and one typed fixture per call cloud-api makes: key admission (`POST /v1/check_api_key`, full and identity scope), catalog (`models`, `model-lookup`, `model-names`, `model-access`), chat signatures (`GET`, `PUT`; the mock stores what is written and answers reads from it), and the runtime configuration (`GET /v1/internal/runtime-config`: a strong `ETag`, `304` on a held tag, `no-store`; a test serves a new document, fails it or slows it through `MockCp::runtime_config`). A unit test decodes each fixture with the production type. |
 | `stack.rs` | Builds the app: uninitialized pool, platform client pointed at the mock, mock inference provider, in-memory usage queue. |
 | `admission.rs` | Verdicts: valid, revoked, no credit, outage, timeout, malformed answer, model allow-list, identity scope, an inactive key, workspace or organization. |
+| `admit.rs` | The admit fixture: `POST /v1/admission/admit` answered from the events crate's wire types (`cp_client::admit`), never from copies. See "The admit fixture" below. |
 | `check_api_key.rs` | `POST /v1/check_api_key`: the platform's verdict and ids, refusals, and that key checks do not count against the per-key inference limit. |
 | `attestation_auth.rs` | Which attestation routes need a key, and the identity scope of the optional key. |
 | `completions.rs` | Chat, streamed chat, text completions, aliases, model list, error codes. |
@@ -59,3 +60,27 @@ ported streaming, billing, privacy and usage route tests send every request thro
   (`e2e_all`) were deleted. The catalog and pool code they exercised
   keeps its unit tests beside the code; end-to-end cover returns when routing comes from the
   admission answer.
+
+## The admit fixture
+
+Nothing in cloud-api calls `admit` yet; the fixture is what later slices drive. Its own tests (in
+`admit.rs`) are the proof that it matches the contract.
+
+- Mount answers with `MockCp::admit(answer)` (every call) or `MockCp::admit_sequence(answers)` (in
+  order, the last repeating: a fault on the first replica, then an allow on the second).
+  `AdmitAnswer` is `Allow(body)`, `Deny(code)`, `ServerError(status)` (a 5xx with no contract
+  `code`: a fault) or `Timeout(delay)` (a 200 that arrives after the client's per-attempt
+  timeout). `refused_uri()` is a URL nothing listens on, for the connect-error fault.
+- Bodies are built with the events types: `route(n)` (1..n candidates, each with `endpoint_ref`,
+  `provider_type`, `upstream_model`, `attested`, limits and `price_idx`), `allowed`, `degraded`
+  (`degraded_allow`), `dup` and `denied(code)`. A `Deny` answer uses the status of
+  `ErrorCode::http_status`, so every code of the status table (401, 402, 403, 404, 409, 429, 400,
+  503 including `no_route`, `admission_rebuilding` and `admission_unavailable`) is one line.
+- Every answer carries the request's own `request_id`. A request the contract refuses (a body past
+  4 KiB, a `holder_hint` past 128 bytes, an attempt past the wire bound, a body that does not
+  decode as the request type, so also a product that is not in the registry) is answered
+  `400 invalid_request` and does not use up an answer. The two size limits are constants of the
+  fixture: the events crate does not enforce them in `AdmitRequest::is_valid`.
+- Requests are recorded: `admit_requests_since(mark)` returns them decoded and
+  `assert_one_admit_since(mark)` pins exactly one admit call. The mock does not check the service
+  token; read it with `bearers("POST", ADMIT_PATH)`.

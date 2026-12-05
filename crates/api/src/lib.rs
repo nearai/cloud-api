@@ -106,7 +106,7 @@ pub struct DomainServices {
     pub aml_service: Arc<services::aml::AmlService>,
     pub admin_settings_service: Arc<services::admin_settings::AdminSettingsService>,
     /// The gateway key-check verdicts, present when cloud-platform is configured.
-    pub cloud_platform_check_api_key: Option<Arc<database::cp_client::ApiKeyVerdicts>>,
+    pub cloud_platform_check_api_key: Option<Arc<cp_client::ApiKeyVerdicts>>,
     /// The platform key and credit decision, present when cloud-platform is configured.
     pub admission: Option<Arc<middleware::authorize::Admission>>,
     /// The usage repository behind the local spend-limit check.
@@ -185,7 +185,7 @@ pub fn init_auth_services(database: Arc<Database>, config: &ApiConfig) -> AuthCo
             api_key_repository,
             &config.auth,
             // API keys are authenticated by the platform API when it is configured.
-            !matches!(database::cp_client::CpClientConfig::from_env(), Ok(Some(_))),
+            !matches!(cp_client::CpClientConfig::from_env(), Ok(Some(_))),
         ))
     };
 
@@ -263,7 +263,7 @@ pub async fn init_domain_services_with_pool(
 ) -> DomainServices {
     // Cloud-platform: configured by CLOUD_PLATFORM_URL and CLOUD_PLATFORM_API_KEY_FILE.
     // Unconfigured, none of it is built and the local repositories serve every read.
-    let cp_config = database::cp_client::CpClientConfig::from_env()
+    let cp_config = cp_client::CpClientConfig::from_env()
         .unwrap_or_else(|error| panic!("cloud-platform configuration: {error}"));
     let cloud_platform = cloud_platform::build(cp_config.as_ref(), metrics_service.clone())
         .unwrap_or_else(|error| panic!("cloud-platform client: {error:#}"));
@@ -345,7 +345,7 @@ pub async fn init_domain_services_with_cloud_platform(
     ));
 
     if cloud_platform.is_some() {
-        database::cp_client::client::mark_configured();
+        cp_client::client::mark_configured();
     }
     let cloud_platform_catalog =
         cloud_platform::catalog_models(cloud_platform.as_ref(), Some(metrics_service.clone()));
@@ -1496,7 +1496,7 @@ pub fn build_gateway_routes(
     app_state: AppState,
     auth_state_middleware: &AuthState,
     usage_state: middleware::UsageState,
-    cloud_platform_verdicts: Option<Arc<database::cp_client::ApiKeyVerdicts>>,
+    cloud_platform_verdicts: Option<Arc<cp_client::ApiKeyVerdicts>>,
 ) -> Router {
     if let Some(verdicts) = cloud_platform_verdicts {
         // cloud-platform decides: the local key and credit checks do not run on this route.

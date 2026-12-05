@@ -61,6 +61,7 @@ crates/
 ├── api/                  # HTTP routes and server (Axum)
 ├── services/             # domain logic; each domain declares its traits in ports.rs
 ├── database/             # repositories implementing those traits
+├── cp_client/            # cloud-platform HTTP client and the adapters over its routes
 ├── config/               # environment-based configuration
 └── inference_providers/  # inference backend abstraction (vLLM and attested providers)
 ```

@@ -4,7 +4,7 @@
 //! both set, the catalog, the chat-signature read and `/v1/check_api_key` are
 //! served by the cloud-platform adapters. A chat-signature read that
 //! cloud-platform cannot answer fails; it never falls back to the local read
-//! (see `database::cp_client::signature`).
+//! (see `cp_client::signature`).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,7 +14,7 @@ use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use database::cp_client::{
+use cp_client::{
     ApiKeyVerdicts, CatalogModels, ChatSignatureReads, CpClient, CpClientConfig, Verdict,
 };
 use services::attestation::ports::AttestationRepository;

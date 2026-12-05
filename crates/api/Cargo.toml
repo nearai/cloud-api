@@ -22,6 +22,7 @@ tokio-postgres = "0.7.18"
 anyhow = "1.0"
 config = { path = "../config" }
 database = { path = "../database" }
+cp_client = { path = "../cp_client" }
 services = { path = "../services" }
 arc-swap = "1.9.1"
 inference_providers = { path = "../inference_providers", features = ["openapi"] }

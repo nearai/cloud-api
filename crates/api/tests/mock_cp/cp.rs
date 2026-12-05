@@ -436,7 +436,7 @@ mod tests {
         let grant = GrantFixture::tenant()
             .allowed_models(&["m"])
             .concurrent_limit(3);
-        let decoded: database::cp_client::Grant = serde_json::from_value(grant.json()).unwrap();
+        let decoded: cp_client::Grant = serde_json::from_value(grant.json()).unwrap();
         assert_eq!(decoded.organization_id, grant.organization_id.to_string());
         assert_eq!(decoded.allowed_models, Some(vec!["m".to_string()]));
         assert_eq!(decoded.concurrent_limit, Some(3));

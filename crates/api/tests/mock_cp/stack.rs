@@ -9,7 +9,7 @@ use crate::common::{test_config, E2E_QWEN_MODEL_NAME};
 use crate::cp::{key, CatalogModelFixture, GrantFixture, MockCp};
 use api::cloud_platform::CloudPlatform;
 use api::middleware::authorize::AuthorizeConfig;
-use database::cp_client::{CpClient, CpClientConfig};
+use cp_client::{CpClient, CpClientConfig};
 use database::{Database, DbPool};
 use services::metrics::capturing::CapturingMetricsService;
 use services::usage_sink::{install_from_config, MemorySink, UsageSinkConfig};

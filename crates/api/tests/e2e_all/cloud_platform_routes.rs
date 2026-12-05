@@ -13,12 +13,12 @@ const CP_VALID: &str = "sk-c0ffee00c0ffee00c0ffee00c0ffee00";
 const CP_UNKNOWN: &str = "sk-dead0000dead0000dead0000dead0000";
 const VERDICT: &str = r#"{"valid":true,"organization_id":"o","workspace_id":"w","api_key_id":"k"}"#;
 
-fn cp_client(server: &MockServer) -> Arc<database::cp_client::CpClient> {
+fn cp_client(server: &MockServer) -> Arc<cp_client::CpClient> {
     Arc::new(
-        database::cp_client::CpClient::new(
+        cp_client::CpClient::new(
             &server.uri(),
             Some("sk-service".to_string()),
-            &database::cp_client::CpClientConfig::default(),
+            &cp_client::CpClientConfig::default(),
             None,
         )
         .unwrap(),
@@ -49,12 +49,13 @@ async fn check_api_key_is_cloud_platforms_verdict_and_grants_use_the_callers_key
 
     let client = cp_client(&cp);
     let (server, _db) = setup_test_server_with_domain_services(|domain, _db| {
-        domain.cloud_platform_check_api_key = Some(Arc::new(
-            database::cp_client::ApiKeyVerdicts::new(client.clone(), Duration::from_secs(60)),
-        ));
+        domain.cloud_platform_check_api_key = Some(Arc::new(cp_client::ApiKeyVerdicts::new(
+            client.clone(),
+            Duration::from_secs(60),
+        )));
         domain.models_service = Arc::new(services::models::ModelsServiceImpl::new(
             domain.inference_provider_pool.clone(),
-            Arc::new(database::cp_client::CatalogModels::new(
+            Arc::new(cp_client::CatalogModels::new(
                 client.clone(),
                 Duration::from_secs(30),
                 Duration::from_secs(300),
@@ -64,7 +65,7 @@ async fn check_api_key_is_cloud_platforms_verdict_and_grants_use_the_callers_key
     })
     .await;
     // Request scopes copy the caller's key only when the client is configured.
-    database::cp_client::client::mark_configured();
+    cp_client::client::mark_configured();
 
     // /v1/check_api_key: cloud-platform's verdict, body byte for byte.
     let response = server
@@ -134,7 +135,7 @@ async fn platform_authenticated_server(
     let client = cp_client(cp);
     let (server, database) = setup_test_server_with_domain_services(|domain, _db| {
         domain.admission = Some(Arc::new(api::middleware::authorize::Admission::new(
-            Arc::new(database::cp_client::Authorizer::new(
+            Arc::new(cp_client::Authorizer::new(
                 client.clone(),
                 Duration::from_secs(1),
             )),
@@ -389,7 +390,7 @@ async fn a_platform_refusal_is_402_before_any_provider_call_on_every_metered_rou
         |config| config.external_providers.enable_anthropic_messages = true,
         |domain, _db| {
             domain.admission = Some(Arc::new(api::middleware::authorize::Admission::new(
-                Arc::new(database::cp_client::Authorizer::new(
+                Arc::new(cp_client::Authorizer::new(
                     client.clone(),
                     Duration::from_secs(1),
                 )),
@@ -490,7 +491,7 @@ async fn the_platform_decides_on_the_credential_authentication_resolved() {
         |config| config.external_providers.enable_anthropic_messages = true,
         |domain, _db| {
             domain.admission = Some(Arc::new(api::middleware::authorize::Admission::new(
-                Arc::new(database::cp_client::Authorizer::new(
+                Arc::new(cp_client::Authorizer::new(
                     client.clone(),
                     Duration::from_secs(1),
                 )),

@@ -10,16 +10,20 @@ fn hello() -> Value {
 }
 
 #[tokio::test]
-async fn each_request_publishes_one_versioned_event_and_nothing_goes_to_the_platform() {
+async fn each_request_publishes_one_versioned_event_and_only_its_signatures_go_to_the_platform() {
     let stack = Stack::start().await;
     let (key, _) = stack.tenant("events").await;
     assert_eq!(stack.chat(&key, hello()).await.status_code(), 200);
-    // Once the catalog is cached, a request costs the platform one admission call.
+    // Once the catalog is cached, a request costs the platform one admission call and the
+    // write of its signatures.
     let mark = stack.cp.mark().await;
     assert_eq!(stack.chat(&key, hello()).await.status_code(), 200);
     stack
         .cp
-        .assert_calls_since(mark, &["POST /v1/check_api_key"])
+        .assert_calls_since(
+            mark,
+            &["POST /v1/check_api_key", "PUT /v1/internal/chat-signatures"],
+        )
         .await;
     let events = stack.published(2).await;
     assert_eq!(events.len(), 2);
@@ -34,22 +38,22 @@ async fn each_request_publishes_one_versioned_event_and_nothing_goes_to_the_plat
         events[0]["usage"]["inference_id"],
         events[1]["usage"]["inference_id"]
     );
-    // Usage never goes to the platform over HTTP: the signature write is not issued either,
-    // because the signatures ride on the event.
-    assert!(stack
-        .cp
-        .calls("PUT", "/v1/internal/chat-signatures")
-        .await
-        .is_empty());
+    // Usage never goes to the platform over HTTP. The signatures were written before each
+    // response ended, so they do not ride on the event.
+    assert!(events.iter().all(|e| e["usage"]["signatures"].is_null()));
 }
 
 #[tokio::test]
-async fn a_queue_that_refuses_the_event_does_not_fail_the_client_request() {
+async fn a_queue_that_refuses_the_event_of_a_stream_does_not_fail_the_client_request() {
     let stack = Stack::start().await;
     let (key, _) = stack.tenant("refused").await;
     stack.usage.fail_next.store(1, Ordering::SeqCst);
 
-    let response = stack.chat(&key, hello()).await;
+    // A stream's record is written after its last byte, so the refusal comes too late to
+    // change the answer.
+    let mut body = hello();
+    body["stream"] = json!(true);
+    let response = stack.chat(&key, body).await;
     assert_eq!(response.status_code(), 200, "{}", response.text());
     for _ in 0..200 {
         if stack.usage.attempts.load(Ordering::SeqCst) > 0 {

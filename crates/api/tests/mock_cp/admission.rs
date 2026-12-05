@@ -30,13 +30,21 @@ async fn an_admitted_key_reaches_the_provider_with_the_platforms_identity() {
     // one usage is attributed to.
     assert_eq!(
         stack.cp.bearers("POST", "/v1/check_api_key").await,
-        vec![api_key]
+        vec![api_key.clone()]
     );
     let usage = &stack.published(1).await[0]["usage"];
     assert_eq!(usage["organization_id"], grant.organization_id.to_string());
     assert_eq!(usage["workspace_id"], grant.workspace_id.to_string());
     assert_eq!(usage["api_key_id"], grant.api_key_id.to_string());
     stack.cp.assert_only_calls(0, TODAY_PER_REQUEST_CALLS).await;
+
+    // Once the catalog is cached, a request costs the platform exactly one admission call.
+    let mark = stack.cp.mark().await;
+    assert_eq!(stack.chat(&api_key, hello()).await.status_code(), 200);
+    stack
+        .cp
+        .assert_calls_since(mark, &["POST /v1/check_api_key"])
+        .await;
 }
 
 #[tokio::test]
@@ -48,6 +56,10 @@ async fn a_revoked_or_unknown_key_is_401_and_no_provider_call_is_made() {
     let response = stack.chat(&revoked, hello()).await;
     assert_eq!(response.status_code(), 401);
     assert_eq!(error_type(&response), "invalid_api_key");
+    stack
+        .cp
+        .assert_calls_since(0, &["POST /v1/check_api_key"])
+        .await;
     assert_eq!(stack.provider.chat_completion_call_count(), 0);
     assert!(
         stack.usage.sent().is_empty(),
@@ -103,14 +115,14 @@ async fn a_platform_outage_is_503_never_401() {
 #[tokio::test]
 async fn a_platform_that_answers_too_slowly_is_503_and_fails_closed() {
     let stack = Stack::start_with(StackOptions {
-        authorize_timeout: Duration::from_millis(100),
+        authorize_timeout: Duration::from_millis(200),
         ..StackOptions::default()
     })
     .await;
     let slow = key("slow");
     stack
         .cp
-        .grant_after(&slow, &GrantFixture::tenant(), Duration::from_millis(600))
+        .grant_after(&slow, &GrantFixture::tenant(), Duration::from_secs(2))
         .await;
 
     let response = stack.chat(&slow, hello()).await;

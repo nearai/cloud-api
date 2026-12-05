@@ -19,7 +19,7 @@ async fn each_request_publishes_one_versioned_event_and_nothing_goes_to_the_plat
     assert_eq!(stack.chat(&key, hello()).await.status_code(), 200);
     stack
         .cp
-        .assert_only_calls(mark, &["POST /v1/check_api_key"])
+        .assert_calls_since(mark, &["POST /v1/check_api_key"])
         .await;
     let events = stack.published(2).await;
     assert_eq!(events.len(), 2);

@@ -22,7 +22,6 @@ pub const TODAY_PER_REQUEST_CALLS: &[&str] = &[
     "GET /v1/internal/catalog/models",
     "GET /v1/internal/catalog/model-names",
     "GET /v1/internal/catalog/model-access",
-    "PUT /v1/internal/chat-signatures",
 ];
 
 /// A well formed key (`sk-` and 32 more characters) from a short label.
@@ -356,6 +355,17 @@ impl MockCp {
             extra.is_empty(),
             "unexpected outbound calls {extra:?} (allowed {allowed:?})"
         );
+    }
+
+    /// Fails unless the calls made after `mark` are exactly `expected` (order ignored, a
+    /// repeated call counted each time). The allow-list above bounds what a request may call;
+    /// this pins how many times, so a second admission or a per-item lookup (N+1) fails.
+    pub async fn assert_calls_since(&self, mark: usize, expected: &[&str]) {
+        let mut made = self.outbound_since(mark).await;
+        let mut expected: Vec<String> = expected.iter().map(|c| c.to_string()).collect();
+        made.sort();
+        expected.sort();
+        assert_eq!(made, expected, "cloud-platform calls made since the mark");
     }
 
     /// The bearer token each matching request carried, in arrival order.

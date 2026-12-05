@@ -6,11 +6,20 @@
 //! response, and nothing else.
 //!
 //! Positive controls keep the test honest: the provider did receive the marker, the client
-//! did get it back, and the log capture is not empty.
+//! did get it back, and the log capture holds the known per-request line of the request.
+//!
+//! Paths exercised: chat completions (plain, streamed, provider failure before the stream,
+//! provider failure in the middle of a stream), text completions and the Anthropic
+//! `/v1/messages` envelope. Not exercised: `/v1/responses` and the other routes that read or
+//! write conversations, which need the database and stay in the database tier; embeddings,
+//! images, audio, rerank and score. A new route that carries request content needs a case here.
+//!
+//! Metrics are searched through the capturing metrics service: names, tags and values.
 
 use crate::cp::MockCp;
-use crate::stack::Stack;
+use crate::stack::{Stack, StackOptions};
 use inference_providers::mock::{ResponseTemplate, ToolCall};
+use inference_providers::CompletionError;
 use serde_json::{json, Value};
 use std::io::Write;
 use std::sync::{Arc, Mutex};
@@ -99,8 +108,12 @@ async fn request_and_response_content_never_leaves_through_logs_or_outbound_call
     .expect("one process per test: run with cargo nextest");
 
     let marker = format!("ZDRCANARY{}", uuid::Uuid::new_v4().simple());
-    let stack = Stack::start().await;
-    let (key, _) = stack.tenant("canary").await;
+    let stack = Stack::start_with(StackOptions {
+        enable_anthropic_messages: true,
+        ..StackOptions::default()
+    })
+    .await;
+    let (key, grant) = stack.tenant("canary").await;
     stack
         .provider
         .set_default_response(
@@ -135,12 +148,56 @@ async fn request_and_response_content_never_leaves_through_logs_or_outbound_call
         .await;
     assert_eq!(response.status_code(), 200, "{}", response.text());
 
+    // The Anthropic envelope, plain and streamed, with the marker in the system prompt, the
+    // messages and the tool definitions.
+    for stream in [false, true] {
+        let response = stack
+            .server
+            .post("/v1/messages")
+            .add_header("x-api-key", &key)
+            .add_header("Authorization", format!("Bearer {key}"))
+            .add_header("anthropic-version", "2023-06-01")
+            .add_header("User-Agent", crate::stack::MOCK_USER_AGENT)
+            .json(&json!({
+                "model": crate::common::E2E_QWEN_MODEL_NAME, "stream": stream, "max_tokens": 64,
+                "system": format!("system {marker}"),
+                "messages": [{"role": "user", "content": format!("question {marker}")}],
+                "tools": [{"name": "lookup", "description": format!("desc {marker}"),
+                    "input_schema": {"type": "object", "properties": {format!("p{marker}"): {"type": "string"}}}}],
+            }))
+            .await;
+        assert_eq!(response.status_code(), 200, "{}", response.text());
+    }
+
+    // The provider failing in the middle of a stream, with the marker in its error text.
+    stack
+        .provider
+        .set_default_response(
+            ResponseTemplate::new(format!("answer {marker}")).with_stream_error_after(
+                1,
+                CompletionError::CompletionError(format!("upstream echoed {marker}")),
+            ),
+        )
+        .await;
+    let mut streamed = content_fields(&marker);
+    streamed["stream"] = json!(true);
+    let response = stack.chat(&key, streamed).await;
+    assert_eq!(
+        response.status_code(),
+        200,
+        "the stream starts before it fails"
+    );
+
     // The provider failing on a request that carries the marker is logged by kind only.
     stack
         .provider
-        .set_error_override(Some(inference_providers::CompletionError::CompletionError(
-            format!("upstream echoed {marker}"),
-        )))
+        .set_default_response(ResponseTemplate::new("fine"))
+        .await;
+    stack
+        .provider
+        .set_error_override(Some(CompletionError::CompletionError(format!(
+            "upstream echoed {marker}"
+        ))))
         .await;
     let response = stack.chat(&key, content_fields(&marker)).await;
     assert!(response.status_code().is_server_error() || response.status_code().is_client_error());
@@ -151,13 +208,20 @@ async fn request_and_response_content_never_leaves_through_logs_or_outbound_call
         .assert_only_calls(0, crate::cp::TODAY_PER_REQUEST_CALLS)
         .await;
 
-    // Positive controls: the provider saw the content, and logging was on.
+    // Positive controls: the provider saw the content, and the log capture holds the known
+    // per-request line of this tenant, so an empty or unrelated capture cannot pass.
     let seen = format!("{:?}", stack.provider.last_chat_params().await);
     assert!(seen.contains(&marker), "provider receives the content");
     let logged = logs.text();
-    assert!(logged.len() > 1000, "log capture is live");
+    let org = grant.organization_id.to_string();
+    assert!(
+        logged
+            .lines()
+            .any(|l| l.contains("inference request finished") && l.contains(&org)),
+        "log capture holds the request-finished line of this organization"
+    );
 
-    stack.published(3).await;
+    stack.published(4).await;
     let sink = stack.usage.offered.lock().unwrap().join("\n");
     assert!(!sink.is_empty());
     assert!(
@@ -171,5 +235,14 @@ async fn request_and_response_content_never_leaves_through_logs_or_outbound_call
     assert!(
         !logged.contains(&marker),
         "tracing output carries no content"
+    );
+    let metrics = stack.metrics.get_metrics();
+    assert!(
+        !metrics.is_empty(),
+        "positive control: metrics were recorded"
+    );
+    assert!(
+        !format!("{metrics:?}").contains(&marker),
+        "metric names, tags and values carry no content"
     );
 }

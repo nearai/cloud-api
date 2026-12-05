@@ -20,10 +20,12 @@ subscriber are process-wide, and nextest gives each test its own process.
 | `completions.rs` | Chat, streamed chat, text completions, aliases, model list, error codes. |
 | `usage_events.rs` | Event shape and emission, a refusing queue. |
 | `signatures.rs` | Signatures on the event, reads with the caller's key. |
-| `zdr_canary.rs` | A marker in every content field must not reach logs or any outbound call. |
+| `zdr_canary.rs` | A marker in every content field must not reach logs, metrics or any outbound call (chat, streamed and failing chat, text completions, `/v1/messages`). Its header lists the paths it does not cover. |
 
 `MockCp::assert_only_calls` checks the platform calls made per request against an allow-list
 (`TODAY_PER_REQUEST_CALLS`). Shrink the list as calls are removed from the request path.
+`MockCp::assert_calls_since` pins the exact calls of one request, so a repeated admission or a
+per-item lookup (N+1) fails.
 
 ## Seams
 

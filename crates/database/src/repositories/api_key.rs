@@ -1,14 +1,13 @@
 use crate::bounded_timestamp::BoundedTimestamp;
 use crate::models::ApiKey;
 use crate::pool::DbPool;
-use crate::repositories::usage_hourly::with_usage_rows;
-use crate::repositories::utils::{key_spend_totals_unavailable, map_db_error};
+use crate::repositories::utils::map_db_error;
 use crate::retry_db;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use jiff::Timestamp;
 use services::common::{extract_api_key_prefix, generate_api_key, hash_api_key, RepositoryError};
-use services::workspace::ports::{ApiKeyOrderBy, ApiKeyOrderDirection, CreateApiKeyRequest};
+use services::workspace::ports::CreateApiKeyRequest;
 use tokio_postgres::types::Type;
 use tracing::debug;
 use uuid::Uuid;
@@ -208,233 +207,6 @@ impl ApiKeyRepository {
         Ok(())
     }
 
-    /// Count API keys for a workspace
-    pub async fn count_by_workspace(&self, workspace_id: Uuid) -> Result<i64, RepositoryError> {
-        let row = retry_db!("count_api_keys_by_workspace", {
-            let client = self
-                .pool
-                .get()
-                .await
-                .context("Failed to get database connection")
-                .map_err(RepositoryError::PoolError)?;
-
-            client
-            .query_one(
-                "SELECT COUNT(*) as count FROM api_keys WHERE workspace_id = $1 AND deleted_at IS NULL",
-                &[&workspace_id],
-            )
-            .await
-            .map_err(map_db_error)
-        })?;
-
-        Ok(row.get::<_, i64>("count"))
-    }
-
-    /// List API keys for a workspace with usage data
-    /// This is the primary method to list API keys, using an efficient JOIN query
-    pub async fn list_by_workspace_paginated(
-        &self,
-        workspace_id: Uuid,
-        limit: i64,
-        offset: i64,
-        order_by: Option<ApiKeyOrderBy>,
-        order_direction: Option<ApiKeyOrderDirection>,
-    ) -> Result<Vec<ApiKey>, RepositoryError> {
-        let order_by = order_by.unwrap_or(ApiKeyOrderBy::CreatedAt);
-        let order_direction = order_direction.unwrap_or(ApiKeyOrderDirection::Desc);
-
-        let order_by_column = match order_by {
-            ApiKeyOrderBy::CreatedAt => "ak.created_at",
-            ApiKeyOrderBy::Usage => "usage",
-        };
-        let order_dir = match order_direction {
-            ApiKeyOrderDirection::Asc => "ASC",
-            ApiKeyOrderDirection::Desc => "DESC",
-        };
-        let tie_breaker = match order_by {
-            ApiKeyOrderBy::CreatedAt => ", ak.id ASC",
-            ApiKeyOrderBy::Usage => ", ak.created_at DESC, ak.id ASC",
-        };
-
-        let rows = retry_db!("list_api_keys_by_workspace_paginated", {
-            let client = self
-                .pool
-                .get()
-                .await
-                .context("Failed to get database connection")
-                .map_err(RepositoryError::PoolError)?;
-
-            const HISTORY: &str = "
-                SELECT api_key_id, SUM(total_cost)::BIGINT AS usage FROM (
-                    SELECT api_key_id, total_cost FROM usage_rows WHERE workspace_id = $1
-                    UNION ALL
-                    SELECT api_key_id, total_cost FROM organization_service_usage_log WHERE workspace_id = $1
-                ) charges GROUP BY api_key_id";
-            let page = |source: &str| {
-                with_usage_rows(
-                    "'-infinity'::timestamptz",
-                    "'infinity'::timestamptz",
-                    &format!(
-                        "SELECT ak.id, ak.key_hash, ak.key_prefix, ak.name, ak.workspace_id,
-                            ak.created_by_user_id, ak.created_at, ak.expires_at, ak.last_used_at,
-                            ak.is_active, ak.deleted_at, ak.spend_limit, COALESCE(spend.usage, 0)::BIGINT AS usage
-                     FROM api_keys ak
-                     LEFT JOIN ({source}) spend ON spend.api_key_id = ak.id
-                     WHERE ak.workspace_id = $1 AND ak.deleted_at IS NULL
-                     ORDER BY {order_by_column} {order_dir}{tie_breaker}
-                     LIMIT $2 OFFSET $3"
-                    ),
-                )
-            };
-            let source = format!(
-                "WITH status AS MATERIALIZED (SELECT public.api_key_spend_ready() AS ready)
-                 SELECT api_key_id, inference_cost + service_cost AS usage FROM public.api_key_spend_totals
-                 WHERE workspace_id = $1 AND (SELECT ready FROM status)
-                 UNION ALL
-                 SELECT * FROM ({HISTORY}) history WHERE NOT (SELECT ready FROM status)"
-            );
-            let params: &[&(dyn tokio_postgres::types::ToSql + Sync)] =
-                &[&workspace_id, &limit, &offset];
-            match client.query(&page(&source), params).await {
-                Err(err) if key_spend_totals_unavailable(&err) => client
-                    .query(&page(HISTORY), params)
-                    .await
-                    .map_err(map_db_error),
-                result => result.map_err(map_db_error),
-            }
-        })?;
-
-        rows.into_iter()
-            .map(|row| {
-                self.row_to_api_key_with_usage(row)
-                    .map_err(RepositoryError::DataConversionError)
-            })
-            .collect()
-    }
-
-    /// Soft delete an API key (sets deleted_at timestamp)
-    pub async fn revoke(&self, id: Uuid) -> Result<bool, RepositoryError> {
-        let rows_affected = retry_db!("revoke_api_key", {
-            let client = self
-                .pool
-                .get()
-                .await
-                .context("Failed to get database connection")
-                .map_err(RepositoryError::PoolError)?;
-
-            client
-                .execute(
-                    "UPDATE api_keys SET deleted_at = NOW() WHERE id = $1 AND deleted_at IS NULL",
-                    &[&id],
-                )
-                .await
-                .map_err(map_db_error)
-        })?;
-
-        Ok(rows_affected > 0)
-    }
-
-    /// Update spend limit for an API key
-    pub async fn update_spend_limit(
-        &self,
-        id: Uuid,
-        spend_limit: Option<i64>,
-    ) -> Result<ApiKey, RepositoryError> {
-        let row = retry_db!("update_api_key_spend_limit", {
-            let client = self
-                .pool
-                .get()
-                .await
-                .context("Failed to get database connection")
-                .map_err(RepositoryError::PoolError)?;
-
-            client
-                .query_one(
-                    "UPDATE api_keys SET spend_limit = $1 WHERE id = $2 RETURNING *",
-                    &[&spend_limit, &id],
-                )
-                .await
-                .map_err(map_db_error)
-        })?;
-
-        debug!("Updated spend limit for API key: {}", id);
-        self.row_to_api_key(row)
-            .map_err(RepositoryError::DataConversionError)
-    }
-
-    /// Update an API key (name, expires_at, and/or spend_limit)
-    pub async fn update(
-        &self,
-        id: Uuid,
-        name: Option<String>,
-        expires_at: Option<Option<Timestamp>>,
-        spend_limit: Option<Option<i64>>,
-        is_active: Option<bool>,
-    ) -> Result<ApiKey, RepositoryError> {
-        // Build dynamic UPDATE query based on provided fields
-        let mut updates = Vec::new();
-        let mut params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = Vec::new();
-        let mut param_idx = 1;
-
-        if let Some(ref n) = name {
-            updates.push(format!("name = ${param_idx}"));
-            params.push(n);
-            param_idx += 1;
-        }
-
-        if let Some(ref exp) = expires_at {
-            updates.push(format!("expires_at = ${param_idx}"));
-            params.push(exp);
-            param_idx += 1;
-        }
-
-        if let Some(ref spend) = spend_limit {
-            updates.push(format!("spend_limit = ${param_idx}"));
-            params.push(spend);
-            param_idx += 1;
-        }
-
-        if let Some(ref is_active) = is_active {
-            updates.push(format!("is_active = ${param_idx}"));
-            params.push(is_active);
-            param_idx += 1;
-        }
-
-        if updates.is_empty() {
-            // No fields to update, just return the existing key
-            return self
-                .get_by_id(id)
-                .await?
-                .ok_or_else(|| RepositoryError::NotFound("API key".to_string()));
-        }
-
-        let query = format!(
-            "UPDATE api_keys SET {} WHERE id = ${} RETURNING *",
-            updates.join(", "),
-            param_idx
-        );
-
-        params.push(&id);
-
-        let row = retry_db!("update_api_key", {
-            let client = self
-                .pool
-                .get()
-                .await
-                .context("Failed to get database connection")
-                .map_err(RepositoryError::PoolError)?;
-
-            client
-                .query_one(&query, &params[..])
-                .await
-                .map_err(map_db_error)
-        })?;
-
-        debug!("Updated API key: {}", id);
-        self.row_to_api_key(row)
-            .map_err(RepositoryError::DataConversionError)
-    }
-
     // Helper function to convert database row to ApiKey (without usage data)
     fn row_to_api_key(&self, row: tokio_postgres::Row) -> Result<ApiKey> {
         Ok(ApiKey {
@@ -457,26 +229,6 @@ impl ApiKeyRepository {
     }
 
     // Helper function to convert database row to ApiKey (with usage data from JOIN)
-    fn row_to_api_key_with_usage(&self, row: tokio_postgres::Row) -> Result<ApiKey> {
-        Ok(ApiKey {
-            id: row.get("id"),
-            key_hash: row.get("key_hash"),
-            key_prefix: row.get("key_prefix"),
-            name: row.get("name"),
-            workspace_id: row.get("workspace_id"),
-            created_by_user_id: row.get("created_by_user_id"),
-            created_at: row.get("created_at"),
-            expires_at: row
-                .try_get::<_, Option<BoundedTimestamp>>("expires_at")?
-                .map(|t| t.0),
-            last_used_at: row.get("last_used_at"),
-            is_active: row.get("is_active"),
-            deleted_at: row.get("deleted_at"),
-            spend_limit: row.get("spend_limit"),
-            usage: row.get("usage"),
-        })
-    }
-
     /// Get all active key hashes for Bloom Filter initialization
     pub async fn get_all_active_key_hashes(&self) -> Result<Vec<String>, RepositoryError> {
         let rows = retry_db!("get_all_active_key_hashes", {
@@ -547,49 +299,6 @@ impl services::workspace::ports::ApiKeyRepository for ApiKeyRepository {
         Ok(maybe_api_key.map(|db_api_key| db_apikey_to_workspace_service(None, db_api_key)))
     }
 
-    async fn create(
-        &self,
-        request: services::workspace::CreateApiKeyRequest,
-    ) -> Result<services::workspace::ApiKey, RepositoryError> {
-        let (key, db_api_key) = self.create(request).await?;
-        Ok(db_apikey_to_workspace_service(Some(key), db_api_key))
-    }
-
-    async fn get_by_id(
-        &self,
-        id: services::workspace::ApiKeyId,
-    ) -> Result<Option<services::workspace::ApiKey>, RepositoryError> {
-        let uuid = Uuid::parse_str(&id.0)
-            .context("Invalid UUID format")
-            .map_err(RepositoryError::DataConversionError)?;
-        let maybe_api_key = self.get_by_id(uuid).await?;
-        Ok(maybe_api_key.map(|db_api_key| db_apikey_to_workspace_service(None, db_api_key)))
-    }
-
-    async fn list_by_workspace_paginated(
-        &self,
-        workspace_id: services::workspace::WorkspaceId,
-        limit: i64,
-        offset: i64,
-        order_by: Option<services::workspace::ApiKeyOrderBy>,
-        order_direction: Option<services::workspace::ApiKeyOrderDirection>,
-    ) -> Result<Vec<services::workspace::ApiKey>, RepositoryError> {
-        let api_keys = self
-            .list_by_workspace_paginated(workspace_id.0, limit, offset, order_by, order_direction)
-            .await?;
-        Ok(api_keys
-            .into_iter()
-            .map(|db_api_key| db_apikey_to_workspace_service(None, db_api_key))
-            .collect())
-    }
-
-    async fn delete(&self, id: services::workspace::ApiKeyId) -> Result<bool, RepositoryError> {
-        let uuid = Uuid::parse_str(&id.0)
-            .context("Invalid UUID format")
-            .map_err(RepositoryError::DataConversionError)?;
-        self.revoke(uuid).await
-    }
-
     async fn update_last_used(
         &self,
         id: services::workspace::ApiKeyId,
@@ -598,49 +307,6 @@ impl services::workspace::ports::ApiKeyRepository for ApiKeyRepository {
             .context("Invalid UUID format")
             .map_err(RepositoryError::DataConversionError)?;
         self.update_last_used(uuid).await
-    }
-
-    async fn update_spend_limit(
-        &self,
-        id: services::workspace::ApiKeyId,
-        spend_limit: Option<i64>,
-    ) -> Result<services::workspace::ApiKey, RepositoryError> {
-        let uuid = Uuid::parse_str(&id.0)
-            .context("Invalid UUID format")
-            .map_err(RepositoryError::DataConversionError)?;
-        let db_api_key = self.update_spend_limit(uuid, spend_limit).await?;
-        Ok(db_apikey_to_workspace_service(None, db_api_key))
-    }
-
-    async fn update(
-        &self,
-        id: services::workspace::ApiKeyId,
-        name: Option<String>,
-        expires_at: Option<Option<Timestamp>>,
-        spend_limit: Option<Option<i64>>,
-        is_active: Option<bool>,
-    ) -> Result<services::workspace::ApiKey, RepositoryError> {
-        let uuid = Uuid::parse_str(&id.0)
-            .context("Invalid UUID format")
-            .map_err(RepositoryError::DataConversionError)?;
-        let db_api_key = self
-            .update(uuid, name, expires_at, spend_limit, is_active)
-            .await?;
-        Ok(db_apikey_to_workspace_service(None, db_api_key))
-    }
-
-    async fn count_by_workspace(
-        &self,
-        workspace_id: services::workspace::WorkspaceId,
-    ) -> Result<i64, RepositoryError> {
-        self.count_by_workspace(workspace_id.0).await
-    }
-
-    async fn revoke(&self, id: services::workspace::ApiKeyId) -> Result<bool, RepositoryError> {
-        let uuid = Uuid::parse_str(&id.0)
-            .context("Invalid UUID format")
-            .map_err(RepositoryError::DataConversionError)?;
-        self.revoke(uuid).await
     }
 
     async fn get_all_active_key_hashes(&self) -> Result<Vec<String>, RepositoryError> {

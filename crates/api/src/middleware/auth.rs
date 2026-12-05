@@ -1113,9 +1113,7 @@ mod tests {
         use services::models::{resolve_model_cached, ModelCaller, ModelsRepository};
         use services::organization::{Organization, OrganizationId};
         use services::workspace::{
-            ApiKey, ApiKeyId, ApiKeyOrderBy, ApiKeyOrderDirection, ApiKeyRepository,
-            CreateApiKeyRequest, Workspace, WorkspaceId, WorkspaceOrderBy, WorkspaceOrderDirection,
-            WorkspaceRepository,
+            ApiKey, ApiKeyId, ApiKeyRepository, Workspace, WorkspaceId, WorkspaceRepository,
         };
         use tower::ServiceExt;
         use uuid::Uuid;
@@ -1154,50 +1152,8 @@ mod tests {
                     usage: None,
                 }))
             }
-            async fn create(&self, _: CreateApiKeyRequest) -> Result<ApiKey, RepositoryError> {
-                unimplemented!()
-            }
-            async fn get_by_id(&self, _: ApiKeyId) -> Result<Option<ApiKey>, RepositoryError> {
-                unimplemented!()
-            }
-            async fn list_by_workspace_paginated(
-                &self,
-                _: WorkspaceId,
-                _: i64,
-                _: i64,
-                _: Option<ApiKeyOrderBy>,
-                _: Option<ApiKeyOrderDirection>,
-            ) -> Result<Vec<ApiKey>, RepositoryError> {
-                unimplemented!()
-            }
-            async fn delete(&self, _: ApiKeyId) -> Result<bool, RepositoryError> {
-                unimplemented!()
-            }
             async fn update_last_used(&self, _: ApiKeyId) -> Result<(), RepositoryError> {
                 Ok(())
-            }
-            async fn update_spend_limit(
-                &self,
-                _: ApiKeyId,
-                _: Option<i64>,
-            ) -> Result<ApiKey, RepositoryError> {
-                unimplemented!()
-            }
-            async fn update(
-                &self,
-                _: ApiKeyId,
-                _: Option<String>,
-                _: Option<Option<Timestamp>>,
-                _: Option<Option<i64>>,
-                _: Option<bool>,
-            ) -> Result<ApiKey, RepositoryError> {
-                unimplemented!()
-            }
-            async fn count_by_workspace(&self, _: WorkspaceId) -> Result<i64, RepositoryError> {
-                unimplemented!()
-            }
-            async fn revoke(&self, _: ApiKeyId) -> Result<bool, RepositoryError> {
-                unimplemented!()
             }
             async fn get_all_active_key_hashes(&self) -> Result<Vec<String>, RepositoryError> {
                 Ok(vec![])
@@ -1217,13 +1173,6 @@ mod tests {
             async fn get_by_id(
                 &self,
                 _: WorkspaceId,
-            ) -> Result<Option<Workspace>, RepositoryError> {
-                unimplemented!()
-            }
-            async fn get_by_name(
-                &self,
-                _: Uuid,
-                _: &str,
             ) -> Result<Option<Workspace>, RepositoryError> {
                 unimplemented!()
             }
@@ -1256,37 +1205,6 @@ mod tests {
                         updated_at: Timestamp::now(),
                     },
                 )))
-            }
-            async fn list_by_organization(
-                &self,
-                _: OrganizationId,
-            ) -> Result<Vec<Workspace>, RepositoryError> {
-                unimplemented!()
-            }
-            async fn list_by_organization_paginated(
-                &self,
-                _: OrganizationId,
-                _: i64,
-                _: i64,
-                _: Option<WorkspaceOrderBy>,
-                _: Option<WorkspaceOrderDirection>,
-            ) -> Result<Vec<Workspace>, RepositoryError> {
-                unimplemented!()
-            }
-            async fn create(
-                &self,
-                _: String,
-                _: Option<String>,
-                _: OrganizationId,
-                _: services::auth::UserId,
-            ) -> Result<Workspace, RepositoryError> {
-                unimplemented!()
-            }
-            async fn count_by_organization(
-                &self,
-                _: OrganizationId,
-            ) -> Result<i64, RepositoryError> {
-                unimplemented!()
             }
         }
 

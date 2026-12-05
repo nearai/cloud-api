@@ -321,10 +321,7 @@ impl AuthService {
 mod tests {
     use super::*;
     use crate::common::RepositoryError;
-    use crate::workspace::{
-        ApiKey, ApiKeyId, ApiKeyOrderBy, ApiKeyOrderDirection, ApiKeyRepository,
-        CreateApiKeyRequest, WorkspaceId,
-    };
+    use crate::workspace::{ApiKey, ApiKeyId, ApiKeyRepository};
     use bloomfilter::Bloom;
     use jiff::Timestamp;
     use std::sync::atomic::AtomicBool;
@@ -409,49 +406,7 @@ mod tests {
         async fn validate(&self, _: String) -> Result<Option<ApiKey>, RepositoryError> {
             unimplemented!()
         }
-        async fn create(&self, _: CreateApiKeyRequest) -> Result<ApiKey, RepositoryError> {
-            unimplemented!()
-        }
-        async fn get_by_id(&self, _: ApiKeyId) -> Result<Option<ApiKey>, RepositoryError> {
-            unimplemented!()
-        }
-        async fn list_by_workspace_paginated(
-            &self,
-            _: WorkspaceId,
-            _: i64,
-            _: i64,
-            _: Option<ApiKeyOrderBy>,
-            _: Option<ApiKeyOrderDirection>,
-        ) -> Result<Vec<ApiKey>, RepositoryError> {
-            unimplemented!()
-        }
-        async fn delete(&self, _: ApiKeyId) -> Result<bool, RepositoryError> {
-            unimplemented!()
-        }
         async fn update_last_used(&self, _: ApiKeyId) -> Result<(), RepositoryError> {
-            unimplemented!()
-        }
-        async fn update_spend_limit(
-            &self,
-            _: ApiKeyId,
-            _: Option<i64>,
-        ) -> Result<ApiKey, RepositoryError> {
-            unimplemented!()
-        }
-        async fn update(
-            &self,
-            _: ApiKeyId,
-            _: Option<String>,
-            _: Option<Option<jiff::Timestamp>>,
-            _: Option<Option<i64>>,
-            _: Option<bool>,
-        ) -> Result<ApiKey, RepositoryError> {
-            unimplemented!()
-        }
-        async fn count_by_workspace(&self, _: WorkspaceId) -> Result<i64, RepositoryError> {
-            unimplemented!()
-        }
-        async fn revoke(&self, _: ApiKeyId) -> Result<bool, RepositoryError> {
             unimplemented!()
         }
         async fn get_all_active_key_hashes(&self) -> Result<Vec<String>, RepositoryError> {

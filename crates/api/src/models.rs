@@ -2331,43 +2331,6 @@ pub struct ModelListResponse {
     pub total: i64,
 }
 
-/// Platform service (admin CRUD) — single item
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
-pub struct AdminServiceResponse {
-    pub id: uuid::Uuid,
-    #[serde(rename = "serviceName")]
-    pub service_name: String,
-    #[serde(rename = "displayName")]
-    pub display_name: String,
-    pub description: Option<String>,
-    pub unit: ServiceUnit,
-    /// Price per unit in nano-USD (scale 9).
-    #[serde(rename = "costPerUnit")]
-    pub cost_per_unit: i64,
-    #[serde(rename = "isActive")]
-    pub is_active: bool,
-    #[serde(rename = "createdAt")]
-    pub created_at: Timestamp,
-    #[serde(rename = "updatedAt")]
-    pub updated_at: Timestamp,
-}
-
-impl From<services::admin::PlatformServiceInfo> for AdminServiceResponse {
-    fn from(info: services::admin::PlatformServiceInfo) -> Self {
-        AdminServiceResponse {
-            id: info.id,
-            service_name: info.service_name,
-            display_name: info.display_name,
-            description: info.description,
-            unit: info.unit,
-            cost_per_unit: info.cost_per_unit,
-            is_active: info.is_active,
-            created_at: info.created_at,
-            updated_at: info.updated_at,
-        }
-    }
-}
-
 /// Model with pricing information for admin listing
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct AdminModelWithPricing {

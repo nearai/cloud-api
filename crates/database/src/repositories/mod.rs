@@ -28,7 +28,6 @@ pub mod organization_staking_farm_sources;
 pub mod organization_usage;
 pub mod retry;
 pub mod session;
-pub mod usage_hourly;
 pub mod usage_repository_impl;
 pub mod user;
 pub mod utils;

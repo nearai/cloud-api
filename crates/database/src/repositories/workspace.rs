@@ -1,16 +1,8 @@
-use crate::{
-    models::{CreateWorkspaceRequest, Workspace},
-    pool::DbPool,
-    repositories::utils::map_db_error,
-    retry_db,
-};
+use crate::{models::Workspace, pool::DbPool, repositories::utils::map_db_error, retry_db};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use jiff::Timestamp;
 use services::common::RepositoryError;
-use services::workspace::{WorkspaceOrderBy, WorkspaceOrderDirection};
 use tokio_postgres::types::Type;
-use tracing::debug;
 use uuid::Uuid;
 
 pub struct WorkspaceRepository {
@@ -20,75 +12,6 @@ pub struct WorkspaceRepository {
 impl WorkspaceRepository {
     pub fn new(pool: DbPool) -> Self {
         Self { pool }
-    }
-
-    /// Create a new workspace
-    pub async fn create(
-        &self,
-        request: CreateWorkspaceRequest,
-        organization_id: Uuid,
-        created_by_user_id: Uuid,
-    ) -> Result<Workspace, RepositoryError> {
-        let id = Uuid::new_v4();
-        let now = Timestamp::now();
-
-        let row = retry_db!("create_workspace", {
-            let client = self
-                .pool
-                .get()
-                .await
-                .context("Failed to get database connection")
-                .map_err(RepositoryError::PoolError)?;
-
-            // The membership check happens in the service layer, in a separate
-            // statement. Lock the active organization here as well: an unlocked
-            // EXISTS can read the pre-delete version under READ COMMITTED while
-            // deletion holds an uncommitted FOR UPDATE lock. Waiting on FOR SHARE
-            // makes this statement recheck the active flag after that deletion
-            // commits, so it cannot leave an active workspace under a deleted org.
-            // The foreign key alone does not catch it because the soft-deleted
-            // parent row still exists.
-            client
-                .query_opt(
-                    r#"
-                INSERT INTO workspaces (
-                    id, name, description, organization_id,
-                    created_by_user_id, created_at, updated_at, is_active
-                )
-                SELECT $1, $2, $3, $4, $5, $6, $7, true
-                WHERE EXISTS (
-                    SELECT 1
-                    FROM organizations
-                    WHERE id = $4 AND is_active = true
-                    FOR SHARE
-                )
-                RETURNING *
-                "#,
-                    &[
-                        &id,
-                        &request.name,
-                        &request.description,
-                        &organization_id,
-                        &created_by_user_id,
-                        &now,
-                        &now,
-                    ],
-                )
-                .await
-                .map_err(map_db_error)
-        })?;
-
-        let row = row.ok_or_else(|| {
-            RepositoryError::NotFound("active organization for new workspace".to_string())
-        })?;
-
-        debug!(
-            "Created workspace: {} for org: {} by user: {}",
-            id, organization_id, created_by_user_id
-        );
-
-        self.row_to_workspace(row)
-            .map_err(RepositoryError::DataConversionError)
     }
 
     /// Get a workspace by ID
@@ -117,139 +40,6 @@ impl WorkspaceRepository {
             )),
             None => Ok(None),
         }
-    }
-
-    /// Get a workspace by name within an organization
-    pub async fn get_by_name(
-        &self,
-        organization_id: Uuid,
-        name: &str,
-    ) -> Result<Option<Workspace>, RepositoryError> {
-        let row = retry_db!("get_workspace_by_name_within_organization", {
-            let client = self
-                .pool
-                .get()
-                .await
-                .context("Failed to get database connection")
-                .map_err(RepositoryError::PoolError)?;
-
-            client
-            .query_opt(
-                "SELECT * FROM workspaces WHERE organization_id = $1 AND name = $2 AND is_active = true",
-                &[&organization_id, &name],
-            )
-            .await
-            .map_err(map_db_error)
-        })?;
-
-        match row {
-            Some(row) => Ok(Some(
-                self.row_to_workspace(row)
-                    .map_err(RepositoryError::DataConversionError)?,
-            )),
-            None => Ok(None),
-        }
-    }
-
-    /// Count workspaces for an organization
-    pub async fn count_by_organization(
-        &self,
-        organization_id: Uuid,
-    ) -> Result<i64, RepositoryError> {
-        let row = retry_db!("count_workspaces_for_organization", {
-            let client = self
-                .pool
-                .get()
-                .await
-                .context("Failed to get database connection")
-                .map_err(RepositoryError::PoolError)?;
-
-            client
-            .query_one(
-                "SELECT COUNT(*) as count FROM workspaces WHERE organization_id = $1 AND is_active = true",
-                &[&organization_id],
-            )
-            .await
-            .map_err(map_db_error)
-        })?;
-
-        Ok(row.get::<_, i64>("count"))
-    }
-
-    /// List workspaces for an organization
-    pub async fn list_by_organization(
-        &self,
-        organization_id: Uuid,
-    ) -> Result<Vec<Workspace>, RepositoryError> {
-        let rows = retry_db!("list_workspaces_for_organization", {
-            let client = self
-                .pool
-                .get()
-                .await
-                .context("Failed to get database connection")
-                .map_err(RepositoryError::PoolError)?;
-
-            client
-            .query(
-                "SELECT * FROM workspaces WHERE organization_id = $1 AND is_active = true ORDER BY created_at ASC",
-                &[&organization_id],
-            )
-            .await
-            .map_err(map_db_error)
-        })?;
-
-        rows.into_iter()
-            .map(|row| {
-                self.row_to_workspace(row)
-                    .map_err(RepositoryError::DataConversionError)
-            })
-            .collect()
-    }
-
-    /// List workspaces for an organization with pagination
-    pub async fn list_by_organization_paginated(
-        &self,
-        organization_id: Uuid,
-        limit: i64,
-        offset: i64,
-        order_by: Option<WorkspaceOrderBy>,
-        order_direction: Option<WorkspaceOrderDirection>,
-    ) -> Result<Vec<Workspace>, RepositoryError> {
-        let order_by = order_by.unwrap_or(WorkspaceOrderBy::CreatedAt);
-        let order_direction = order_direction.unwrap_or(WorkspaceOrderDirection::Asc);
-
-        let order_by_column = match order_by {
-            WorkspaceOrderBy::CreatedAt => "created_at",
-        };
-
-        let order_dir = match order_direction {
-            WorkspaceOrderDirection::Asc => "ASC",
-            WorkspaceOrderDirection::Desc => "DESC",
-        };
-
-        let rows = retry_db!("list_workspaces_for_organization_with_pagination", {
-            let client = self
-                .pool
-                .get()
-                .await
-                .context("Failed to get database connection")
-                .map_err(RepositoryError::PoolError)?;
-
-            client
-            .query(
-                &format!("SELECT * FROM workspaces WHERE organization_id = $1 AND is_active = true ORDER BY {order_by_column} {order_dir} LIMIT $2 OFFSET $3"),
-                &[&organization_id, &limit, &offset],
-            )
-            .await
-            .map_err(map_db_error)
-        })?;
-
-        rows.into_iter()
-            .map(|row| {
-                self.row_to_workspace(row)
-                    .map_err(RepositoryError::DataConversionError)
-            })
-            .collect()
     }
 
     /// Helper function to convert database row to Workspace
@@ -369,17 +159,6 @@ impl services::workspace::ports::WorkspaceRepository for WorkspaceRepository {
         }
     }
 
-    async fn get_by_name(
-        &self,
-        organization_id: Uuid,
-        workspace_name: &str,
-    ) -> Result<Option<services::workspace::Workspace>, RepositoryError> {
-        match self.get_by_name(organization_id, workspace_name).await? {
-            Some(db_workspace) => Ok(Some(db_workspace_to_workspace_service(db_workspace))),
-            None => Ok(None),
-        }
-    }
-
     async fn get_workspace_with_organization(
         &self,
         workspace_id: services::workspace::WorkspaceId,
@@ -397,61 +176,6 @@ impl services::workspace::ports::WorkspaceRepository for WorkspaceRepository {
             ))),
             None => Ok(None),
         }
-    }
-
-    async fn list_by_organization(
-        &self,
-        organization_id: services::organization::OrganizationId,
-    ) -> Result<Vec<services::workspace::Workspace>, RepositoryError> {
-        let workspaces = self.list_by_organization(organization_id.0).await?;
-        Ok(workspaces
-            .into_iter()
-            .map(db_workspace_to_workspace_service)
-            .collect())
-    }
-
-    async fn list_by_organization_paginated(
-        &self,
-        organization_id: services::organization::OrganizationId,
-        limit: i64,
-        offset: i64,
-        order_by: Option<WorkspaceOrderBy>,
-        order_direction: Option<WorkspaceOrderDirection>,
-    ) -> Result<Vec<services::workspace::Workspace>, RepositoryError> {
-        let workspaces = self
-            .list_by_organization_paginated(
-                organization_id.0,
-                limit,
-                offset,
-                order_by,
-                order_direction,
-            )
-            .await?;
-        Ok(workspaces
-            .into_iter()
-            .map(db_workspace_to_workspace_service)
-            .collect())
-    }
-
-    async fn create(
-        &self,
-        name: String,
-        description: Option<String>,
-        organization_id: services::organization::OrganizationId,
-        created_by_user_id: services::auth::ports::UserId,
-    ) -> Result<services::workspace::Workspace, RepositoryError> {
-        let request = crate::models::CreateWorkspaceRequest { name, description };
-        let db_workspace = self
-            .create(request, organization_id.0, created_by_user_id.0)
-            .await?;
-        Ok(db_workspace_to_workspace_service(db_workspace))
-    }
-
-    async fn count_by_organization(
-        &self,
-        organization_id: services::organization::OrganizationId,
-    ) -> Result<i64, RepositoryError> {
-        self.count_by_organization(organization_id.0).await
     }
 }
 

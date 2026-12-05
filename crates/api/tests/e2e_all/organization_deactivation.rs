@@ -1,4 +1,4 @@
-//! An inactive organization must not authenticate API keys or gain new children.
+//! An inactive organization must not authenticate API keys or gain new API keys.
 //!
 //! The organization is deactivated with SQL: the tests cover the guards that
 //! sit below any route, not how an organization comes to be inactive.
@@ -72,54 +72,6 @@ async fn test_cached_api_key_is_rejected_after_organization_deactivation() {
         401,
         "a cached key must not authenticate after parent deactivation: {}",
         response.text()
-    );
-}
-
-/// A workspace must not be insertable under an inactive organization. The
-/// service-layer membership check reads `organization_members`, which
-/// deactivation does not touch, so only the insert's own guard stops the orphan.
-#[tokio::test]
-async fn test_workspace_cannot_be_created_under_inactive_organization() {
-    let (server, database) = setup_test_server_with_database().await;
-    let org = create_org(&server).await;
-    let organization_id = uuid::Uuid::parse_str(&org.id).expect("organization id");
-    let user_id = uuid::Uuid::parse_str(&org.owner_id).expect("owner id");
-
-    deactivate_organization(&database, organization_id).await;
-
-    let repository = database::repositories::WorkspaceRepository::new(database.pool().clone());
-    let result = repository
-        .create(
-            database::models::CreateWorkspaceRequest {
-                name: "raced-orphan".to_string(),
-                description: None,
-            },
-            organization_id,
-            user_id,
-        )
-        .await;
-    assert!(
-        result.is_err(),
-        "the insert itself must refuse an inactive parent org"
-    );
-
-    let client = database
-        .pool()
-        .get()
-        .await
-        .expect("failed to get database connection");
-    let orphans: i64 = client
-        .query_one(
-            "SELECT COUNT(*) FROM workspaces \
-             WHERE organization_id = $1 AND name = 'raced-orphan'",
-            &[&organization_id],
-        )
-        .await
-        .expect("failed to count workspaces")
-        .get(0);
-    assert_eq!(
-        orphans, 0,
-        "no workspace may be written under an inactive org"
     );
 }
 

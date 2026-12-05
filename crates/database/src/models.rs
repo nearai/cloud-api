@@ -195,12 +195,6 @@ pub struct ApiKeyResponse {
     pub expires_at: Option<Timestamp>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-pub struct CreateWorkspaceRequest {
-    pub name: String,
-    pub description: Option<String>,
-}
-
 impl OrganizationRole {}
 
 // ============================================

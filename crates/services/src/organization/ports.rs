@@ -77,6 +77,16 @@ impl Organization {
             }
         }
     }
+
+    /// The models whose long-context tier this organization turned off
+    /// (`long_context_disabled_models`, canonical names). Absent, `null` or
+    /// an empty list: none.
+    ///
+    /// A stored value that is not a list of strings turns it off for every
+    /// model: the setting fails closed.
+    pub fn long_context_disabled_models(&self) -> LongContextDisabledModels {
+        LongContextDisabledModels::from_settings(self.id.0, Some(&self.settings))
+    }
 }
 
 /// The organization setting that lists the models it may use.
@@ -194,13 +204,5 @@ pub enum RemoveOrganizationMemberResult {
 #[cfg_attr(any(test, feature = "test-mocks"), mockall::automock)]
 #[async_trait]
 pub trait OrganizationRepository: Send + Sync {
-    async fn create(
-        &self,
-        request: CreateOrganizationRequest,
-        creator_user_id: Uuid,
-    ) -> Result<Organization, RepositoryError>;
-
     async fn get_by_id(&self, id: Uuid) -> Result<Option<Organization>, RepositoryError>;
-
-    async fn get_by_name(&self, name: &str) -> Result<Option<Organization>, RepositoryError>;
 }

@@ -72,33 +72,6 @@ pub struct CreateApiKeyRequest {
 }
 
 // Error types
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WorkspaceOrderBy {
-    CreatedAt,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WorkspaceOrderDirection {
-    Asc,
-    Desc,
-}
-
-#[derive(Debug, Clone, Copy, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ApiKeyOrderBy {
-    CreatedAt,
-    Usage,
-}
-
-#[derive(Debug, Clone, Copy, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ApiKeyOrderDirection {
-    Asc,
-    Desc,
-}
-
 // Repository trait for workspace data access
 #[async_trait]
 pub trait WorkspaceRepository: Send + Sync {
@@ -107,46 +80,10 @@ pub trait WorkspaceRepository: Send + Sync {
         workspace_id: WorkspaceId,
     ) -> Result<Option<Workspace>, RepositoryError>;
 
-    async fn get_by_name(
-        &self,
-        organization_id: Uuid,
-        workspace_name: &str,
-    ) -> Result<Option<Workspace>, RepositoryError>;
-
     async fn get_workspace_with_organization(
         &self,
         workspace_id: WorkspaceId,
     ) -> Result<Option<(Workspace, crate::organization::Organization)>, RepositoryError>;
-
-    async fn list_by_organization(
-        &self,
-        organization_id: OrganizationId,
-    ) -> Result<Vec<Workspace>, RepositoryError>;
-
-    /// List workspaces for an organization with pagination
-    async fn list_by_organization_paginated(
-        &self,
-        organization_id: OrganizationId,
-        limit: i64,
-        offset: i64,
-        order_by: Option<WorkspaceOrderBy>,
-        order_direction: Option<WorkspaceOrderDirection>,
-    ) -> Result<Vec<Workspace>, RepositoryError>;
-
-    /// Create a new workspace
-    async fn create(
-        &self,
-        name: String,
-        description: Option<String>,
-        organization_id: OrganizationId,
-        created_by_user_id: UserId,
-    ) -> Result<Workspace, RepositoryError>;
-
-    /// Count workspaces for an organization
-    async fn count_by_organization(
-        &self,
-        organization_id: OrganizationId,
-    ) -> Result<i64, RepositoryError>;
 }
 
 // Repository trait for API key data access
@@ -154,43 +91,7 @@ pub trait WorkspaceRepository: Send + Sync {
 pub trait ApiKeyRepository: Send + Sync {
     async fn validate(&self, api_key: String) -> Result<Option<ApiKey>, RepositoryError>;
 
-    async fn create(&self, request: CreateApiKeyRequest) -> Result<ApiKey, RepositoryError>;
-
-    async fn get_by_id(&self, id: ApiKeyId) -> Result<Option<ApiKey>, RepositoryError>;
-
-    async fn list_by_workspace_paginated(
-        &self,
-        workspace_id: WorkspaceId,
-        limit: i64,
-        offset: i64,
-        order_by: Option<ApiKeyOrderBy>,
-        order_direction: Option<ApiKeyOrderDirection>,
-    ) -> Result<Vec<ApiKey>, RepositoryError>;
-
-    async fn delete(&self, id: ApiKeyId) -> Result<bool, RepositoryError>;
-
     async fn update_last_used(&self, id: ApiKeyId) -> Result<(), RepositoryError>;
-
-    async fn update_spend_limit(
-        &self,
-        id: ApiKeyId,
-        spend_limit: Option<i64>,
-    ) -> Result<ApiKey, RepositoryError>;
-
-    async fn update(
-        &self,
-        id: ApiKeyId,
-        name: Option<String>,
-        expires_at: Option<Option<Timestamp>>,
-        spend_limit: Option<Option<i64>>,
-        is_active: Option<bool>,
-    ) -> Result<ApiKey, RepositoryError>;
-
-    /// Count API keys for a workspace
-    async fn count_by_workspace(&self, workspace_id: WorkspaceId) -> Result<i64, RepositoryError>;
-
-    /// Revoke (soft delete) an API key
-    async fn revoke(&self, id: ApiKeyId) -> Result<bool, RepositoryError>;
 
     /// Get all active key hashes (for Bloom Filter initialization)
     async fn get_all_active_key_hashes(&self) -> Result<Vec<String>, RepositoryError>;

@@ -1,17 +1,13 @@
-use crate::models::{
-    CreateOrganizationRequest as DbCreateOrganizationRequest, Organization as DbOrganization,
-};
+use crate::models::Organization as DbOrganization;
 use crate::pool::DbPool;
 use crate::repositories::utils::map_db_error;
 use crate::retry_db;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use jiff::Timestamp;
 use services::auth::ports::UserId;
 use services::common::RepositoryError;
 use services::organization::ports::*;
 use tokio_postgres::types::Type;
-use tracing::debug;
 use uuid::Uuid;
 
 pub struct PgOrganizationRepository {
@@ -73,70 +69,6 @@ impl PgOrganizationRepository {
         })
     }
 
-    /// Create a new organization and add creator as owner - internal method
-    async fn create_internal(
-        &self,
-        request: DbCreateOrganizationRequest,
-        creator_user_id: Uuid,
-    ) -> Result<DbOrganization, RepositoryError> {
-        let id = Uuid::new_v4();
-
-        let row = retry_db!("create_organization_with_owner", {
-            let now = Timestamp::now();
-            let mut client = self
-                .pool
-                .get()
-                .await
-                .context("Failed to get database connection")
-                .map_err(RepositoryError::PoolError)?;
-
-            let transaction = client
-                .transaction()
-                .await
-                .context("Failed to start transaction")
-                .map_err(RepositoryError::DatabaseError)?;
-
-            // Create the organization
-            let row = transaction
-                .query_one(
-                    r#"
-            INSERT INTO organizations (
-                id, name, description,
-                created_at, updated_at, is_active
-            )
-            VALUES ($1, $2, $3, $4, $5, true)
-            RETURNING *
-            "#,
-                    &[&id, &request.name, &request.description, &now, &now],
-                )
-                .await
-                .map_err(map_db_error)?;
-
-            // Add creator as owner
-            transaction
-                .execute(
-                    r#"
-            INSERT INTO organization_members (organization_id, user_id, role, joined_at)
-            VALUES ($1, $2, 'owner', $3)
-            "#,
-                    &[&id, &creator_user_id, &now],
-                )
-                .await
-                .map_err(map_db_error)?;
-
-            transaction.commit().await.map_err(map_db_error)?;
-
-            Ok(row)
-        })?;
-
-        debug!(
-            "Created organization: {} with owner: {}",
-            id, creator_user_id
-        );
-        self.row_to_db_organization(row)
-            .map_err(RepositoryError::DataConversionError)
-    }
-
     /// Get an organization by ID - internal method
     async fn get_by_id_internal(
         &self,
@@ -154,37 +86,6 @@ impl PgOrganizationRepository {
                 .query_opt(
                     "SELECT * FROM organizations WHERE id = $1 AND is_active = true",
                     &[&id],
-                )
-                .await
-                .map_err(map_db_error)
-        })?;
-
-        match row {
-            Some(row) => Ok(Some(
-                self.row_to_db_organization(row)
-                    .map_err(RepositoryError::DataConversionError)?,
-            )),
-            None => Ok(None),
-        }
-    }
-
-    /// Get an organization by name - internal method
-    async fn get_by_name_internal(
-        &self,
-        name: &str,
-    ) -> Result<Option<DbOrganization>, RepositoryError> {
-        let row = retry_db!("get_organization_by_name", {
-            let client = self
-                .pool
-                .get()
-                .await
-                .context("Failed to get database connection")
-                .map_err(RepositoryError::PoolError)?;
-
-            client
-                .query_opt(
-                    "SELECT * FROM organizations WHERE name = $1 AND is_active = true",
-                    &[&name],
                 )
                 .await
                 .map_err(map_db_error)
@@ -219,35 +120,8 @@ impl PgOrganizationRepository {
 
 #[async_trait]
 impl OrganizationRepository for PgOrganizationRepository {
-    async fn create(
-        &self,
-        request: CreateOrganizationRequest,
-        creator_user_id: Uuid,
-    ) -> Result<Organization, RepositoryError> {
-        let db_request = DbCreateOrganizationRequest {
-            name: request.name.clone(),
-            description: request.description,
-        };
-
-        let db_org = self.create_internal(db_request, creator_user_id).await?;
-        self.db_to_domain_organization(db_org)
-            .await
-            .map_err(RepositoryError::DataConversionError)
-    }
-
     async fn get_by_id(&self, id: Uuid) -> Result<Option<Organization>, RepositoryError> {
         match self.get_by_id_internal(id).await? {
-            Some(db_org) => Ok(Some(
-                self.db_to_domain_organization(db_org)
-                    .await
-                    .map_err(RepositoryError::DataConversionError)?,
-            )),
-            None => Ok(None),
-        }
-    }
-
-    async fn get_by_name(&self, name: &str) -> Result<Option<Organization>, RepositoryError> {
-        match self.get_by_name_internal(name).await? {
             Some(db_org) => Ok(Some(
                 self.db_to_domain_organization(db_org)
                     .await

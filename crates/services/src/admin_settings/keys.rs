@@ -55,6 +55,17 @@ impl SettingKey for Attested3pKey {
         Attested3pSettings::default()
     }
 
+    fn validate(value: &Value) -> Result<(), String> {
+        if !value.is_object() {
+            return Err("not an object".to_string());
+        }
+        match value.get("disabled_sources") {
+            None => Ok(()),
+            Some(Value::Array(names)) if names.iter().all(Value::is_string) => Ok(()),
+            Some(_) => Err("disabled_sources is not a list of names".to_string()),
+        }
+    }
+
     fn parse(value: &Value) -> Result<Attested3pSettings, String> {
         Ok(Attested3pSettings::from_served(value))
     }

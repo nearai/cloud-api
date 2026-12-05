@@ -45,7 +45,7 @@ pub fn signed_completion_calls() -> Vec<&'static str> {
 /// it) leave it out, and a test pins it on its own with [`MockCp::calls`] (see
 /// `runtime_config.rs`: one load, one conditional call per poll, none per request). It is
 /// deliberately absent from [`TODAY_PER_REQUEST_CALLS`]. The mock's default document polls
-/// once an hour.
+/// every five minutes (the longest the service accepts).
 pub const RUNTIME_CONFIG_CALL: &str = "GET /v1/internal/runtime-config";
 
 /// A credential-shaped value the default runtime configuration carries. The zero-retention
@@ -287,16 +287,21 @@ impl Respond for ReadStore {
 }
 
 /// The runtime-configuration document the mock serves by default: no settings (every key
-/// takes its default), one hourly poll, and a provider that carries credentials.
+/// takes its default), one poll every five minutes, and a provider that carries credentials.
 pub fn default_runtime_config() -> Value {
-    runtime_config(1, json!({}), 3600)
+    runtime_config(1, json!({}), 300)
 }
 
-/// A runtime-configuration document. `settings` is the section the setting keys read.
+/// A runtime-configuration document. `settings` holds the entries to set; every registered
+/// key must have an entry, so the others are filled with an empty one (their defaults).
 pub fn runtime_config(version: u64, settings: Value, poll_secs: u64) -> Value {
+    let mut section = json!({"attested_3p": {}, "tinfoil_trust": {}});
+    for (key, value) in settings.as_object().expect("settings is an object") {
+        section[key] = value.clone();
+    }
     json!({
         "version": version,
-        "settings": settings,
+        "settings": section,
         "client": {"config_poll_secs": poll_secs},
         "providers": [{
             "provider_id": "fixture-external",
@@ -776,6 +781,7 @@ mod tests {
         );
         let doc: cp_client::runtime_config::RuntimeConfigDoc =
             serde_json::from_value(served).unwrap();
-        assert_eq!(doc.settings.len(), 1);
+        assert_eq!(doc.settings.len(), 2);
+        assert!(doc.settings["attested_3p"]["disabled_sources"].is_array());
     }
 }

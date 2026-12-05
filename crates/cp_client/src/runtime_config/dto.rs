@@ -37,9 +37,10 @@ pub struct RuntimeConfigDoc {
     /// Revision of the document, for logs and metrics. Not interpreted.
     pub version: u64,
     /// Setting values by key (`attested_3p`, `tinfoil_trust`), each the same JSON the
-    /// owner of the key parses. Required: an answer without it is refused, so a
-    /// cloud-platform fault cannot silently reset the kill switches to their defaults.
-    /// A key the section does not carry takes its default.
+    /// owner of the key parses. Required, and every registered key must have an entry in
+    /// the shape its owner reads (an empty entry is the key's defaults, stated): an answer
+    /// that lacks the section, a key or the shape is refused, so a cloud-platform fault
+    /// cannot silently reset the kill switches to their defaults.
     pub settings: Map<String, Value>,
     #[serde(default)]
     pub client: ClientSection,
@@ -101,91 +102,103 @@ impl Default for ClientTunables {
     }
 }
 
+/// The accepted range of each served tunable, inclusive. A value outside it refuses the
+/// WHOLE document (the last good copy stays in force), so a bad or hostile answer can
+/// neither freeze the poll (and with it every served kill switch) nor turn a deadline
+/// into zero or an hour.
+pub mod bounds {
+    use std::ops::RangeInclusive;
+
+    pub const CONFIG_POLL_SECS: RangeInclusive<u64> = 1..=300;
+    pub const ADMIT_ATTEMPT_TIMEOUT_MS: RangeInclusive<u64> = 10..=5_000;
+    pub const ADMIT_ATTEMPTS: RangeInclusive<u32> = 1..=10;
+    pub const ADMIT_TOTAL_BUDGET_MS: RangeInclusive<u64> = 50..=30_000;
+    pub const SIGNATURE_WRITE_DEADLINE_MS: RangeInclusive<u64> = 10..=30_000;
+    pub const SIGNATURE_BREAKER_THRESHOLD: RangeInclusive<u32> = 1..=1_000;
+    pub const SIGNATURE_BREAKER_COOLDOWN_MS: RangeInclusive<u64> = 100..=600_000;
+    pub const CATALOG_CACHE_TTL_SECS: RangeInclusive<u64> = 1..=3_600;
+    pub const MODEL_LIST_CACHE_TTL_SECS: RangeInclusive<u64> = 1..=3_600;
+}
+
 impl ClientSection {
-    /// The tunables in force. A value of zero is refused (it would disable a deadline or
-    /// an attempt count, or turn the poll into a busy loop), naming the field.
+    /// The tunables in force. A value outside its range in [`bounds`] (zero included, and
+    /// anything that would overflow a duration) is refused, naming the field; so is a total
+    /// admission budget shorter than one attempt.
     pub(super) fn resolve(&self) -> Result<ClientTunables, &'static str> {
         let defaults = ClientTunables::default();
-        fn millis(
-            value: Option<u64>,
+        fn pick<T: PartialOrd>(
+            value: Option<T>,
             name: &'static str,
-            default: Duration,
-        ) -> Result<Duration, &'static str> {
+            default: T,
+            range: &std::ops::RangeInclusive<T>,
+        ) -> Result<T, &'static str> {
             match value {
                 None => Ok(default),
-                Some(0) => Err(name),
-                Some(ms) => Ok(Duration::from_millis(ms)),
+                Some(v) if range.contains(&v) => Ok(v),
+                Some(_) => Err(name),
             }
         }
-        fn secs(
-            value: Option<u64>,
-            name: &'static str,
-            default: Duration,
-        ) -> Result<Duration, &'static str> {
-            match value {
-                None => Ok(default),
-                Some(0) => Err(name),
-                Some(s) => Ok(Duration::from_secs(s)),
-            }
-        }
-        fn count(
-            value: Option<u32>,
-            name: &'static str,
-            default: u32,
-        ) -> Result<u32, &'static str> {
-            match value {
-                None => Ok(default),
-                Some(0) => Err(name),
-                Some(n) => Ok(n),
-            }
-        }
-        let config_poll = secs(
+        let config_poll = Duration::from_secs(pick(
             self.config_poll_secs,
             "client.config_poll_secs",
-            defaults.config_poll,
-        )?;
+            defaults.config_poll.as_secs(),
+            &bounds::CONFIG_POLL_SECS,
+        )?);
+        let admit_attempt_timeout = Duration::from_millis(pick(
+            self.admit_attempt_timeout_ms,
+            "client.admit_attempt_timeout_ms",
+            defaults.admit_attempt_timeout.as_millis() as u64,
+            &bounds::ADMIT_ATTEMPT_TIMEOUT_MS,
+        )?);
+        let admit_total_budget = Duration::from_millis(pick(
+            self.admit_total_budget_ms,
+            "client.admit_total_budget_ms",
+            defaults.admit_total_budget.as_millis() as u64,
+            &bounds::ADMIT_TOTAL_BUDGET_MS,
+        )?);
+        if admit_total_budget < admit_attempt_timeout {
+            return Err("client.admit_total_budget_ms");
+        }
         Ok(ClientTunables {
             config_poll,
-            admit_attempt_timeout: millis(
-                self.admit_attempt_timeout_ms,
-                "client.admit_attempt_timeout_ms",
-                defaults.admit_attempt_timeout,
-            )?,
-            admit_attempts: count(
+            admit_attempt_timeout,
+            admit_attempts: pick(
                 self.admit_attempts,
                 "client.admit_attempts",
                 defaults.admit_attempts,
+                &bounds::ADMIT_ATTEMPTS,
             )?,
-            admit_total_budget: millis(
-                self.admit_total_budget_ms,
-                "client.admit_total_budget_ms",
-                defaults.admit_total_budget,
-            )?,
-            signature_write_deadline: millis(
+            admit_total_budget,
+            signature_write_deadline: Duration::from_millis(pick(
                 self.signature_write_deadline_ms,
                 "client.signature_write_deadline_ms",
-                defaults.signature_write_deadline,
-            )?,
-            signature_breaker_threshold: count(
+                defaults.signature_write_deadline.as_millis() as u64,
+                &bounds::SIGNATURE_WRITE_DEADLINE_MS,
+            )?),
+            signature_breaker_threshold: pick(
                 self.signature_breaker_threshold,
                 "client.signature_breaker_threshold",
                 defaults.signature_breaker_threshold,
+                &bounds::SIGNATURE_BREAKER_THRESHOLD,
             )?,
-            signature_breaker_cooldown: millis(
+            signature_breaker_cooldown: Duration::from_millis(pick(
                 self.signature_breaker_cooldown_ms,
                 "client.signature_breaker_cooldown_ms",
-                defaults.signature_breaker_cooldown,
-            )?,
-            catalog_cache_ttl: secs(
+                defaults.signature_breaker_cooldown.as_millis() as u64,
+                &bounds::SIGNATURE_BREAKER_COOLDOWN_MS,
+            )?),
+            catalog_cache_ttl: Duration::from_secs(pick(
                 self.catalog_cache_ttl_secs,
                 "client.catalog_cache_ttl_secs",
-                defaults.catalog_cache_ttl,
-            )?,
-            model_list_cache_ttl: secs(
+                defaults.catalog_cache_ttl.as_secs(),
+                &bounds::CATALOG_CACHE_TTL_SECS,
+            )?),
+            model_list_cache_ttl: Duration::from_secs(pick(
                 self.model_list_cache_ttl_secs,
                 "client.model_list_cache_ttl_secs",
-                defaults.model_list_cache_ttl,
-            )?,
+                defaults.model_list_cache_ttl.as_secs(),
+                &bounds::MODEL_LIST_CACHE_TTL_SECS,
+            )?),
         })
     }
 }
@@ -336,21 +349,110 @@ mod tests {
     }
 
     #[test]
-    fn a_zero_tunable_is_refused_by_name() {
-        for (field, name) in [
-            ("config_poll_secs", "client.config_poll_secs"),
-            ("admit_attempts", "client.admit_attempts"),
+    fn a_tunable_outside_its_range_refuses_the_document_by_name() {
+        // (field, name, lowest accepted, highest accepted)
+        let fields: [(&str, &str, u64, u64); 9] = [
+            ("config_poll_secs", "client.config_poll_secs", 1, 300),
+            (
+                "admit_attempt_timeout_ms",
+                "client.admit_attempt_timeout_ms",
+                10,
+                5_000,
+            ),
+            ("admit_attempts", "client.admit_attempts", 1, 10),
+            (
+                "admit_total_budget_ms",
+                "client.admit_total_budget_ms",
+                50,
+                30_000,
+            ),
             (
                 "signature_write_deadline_ms",
                 "client.signature_write_deadline_ms",
+                10,
+                30_000,
             ),
-        ] {
-            let doc: RuntimeConfigDoc = serde_json::from_str(&format!(
-                r#"{{"version": 1, "settings": {{}}, "client": {{"{field}": 0}}}}"#
+            (
+                "signature_breaker_threshold",
+                "client.signature_breaker_threshold",
+                1,
+                1_000,
+            ),
+            (
+                "signature_breaker_cooldown_ms",
+                "client.signature_breaker_cooldown_ms",
+                100,
+                600_000,
+            ),
+            (
+                "catalog_cache_ttl_secs",
+                "client.catalog_cache_ttl_secs",
+                1,
+                3_600,
+            ),
+            (
+                "model_list_cache_ttl_secs",
+                "client.model_list_cache_ttl_secs",
+                1,
+                3_600,
+            ),
+        ];
+        let with = |field: &str, value: u64| -> RuntimeConfigDoc {
+            // The two admission deadlines are checked against each other: pin the partner
+            // of the one under test where it would otherwise decide the outcome.
+            let partner = match field {
+                "admit_attempt_timeout_ms" => r#", "admit_total_budget_ms": 30000"#,
+                "admit_total_budget_ms" => r#", "admit_attempt_timeout_ms": 10"#,
+                _ => "",
+            };
+            serde_json::from_str(&format!(
+                r#"{{"version": 1, "settings": {{}}, "client": {{"{field}": {value}{partner}}}}}"#
             ))
-            .unwrap();
-            assert_eq!(doc.check().unwrap_err(), name);
+            .unwrap()
+        };
+        for (field, name, low, high) in fields {
+            // The u32 fields cannot hold u64::MAX: that is a decode error, still a refusal.
+            let u32_field = matches!(field, "admit_attempts" | "signature_breaker_threshold");
+            let huge = if u32_field {
+                u64::from(u32::MAX)
+            } else {
+                u64::MAX
+            };
+            for bad in [0, low - 1, high + 1, huge] {
+                assert_eq!(with(field, bad).check().unwrap_err(), name, "{field}={bad}");
+            }
+            for good in [low, high] {
+                with(field, good)
+                    .check()
+                    .unwrap_or_else(|e| panic!("{field}={good} refused: {e}"));
+            }
         }
+    }
+
+    #[test]
+    fn the_admission_budget_must_cover_one_attempt() {
+        let doc: RuntimeConfigDoc = serde_json::from_str(
+            r#"{"version": 1, "settings": {}, "client":
+                {"admit_attempt_timeout_ms": 500, "admit_total_budget_ms": 100}}"#,
+        )
+        .unwrap();
+        assert_eq!(doc.check().unwrap_err(), "client.admit_total_budget_ms");
+    }
+
+    #[test]
+    fn every_bootstrap_default_is_inside_its_range() {
+        let none = ClientSection::default().resolve().unwrap();
+        assert_eq!(none, ClientTunables::default());
+        let t = ClientTunables::default();
+        assert!(bounds::CONFIG_POLL_SECS.contains(&t.config_poll.as_secs()));
+        assert!(bounds::ADMIT_ATTEMPTS.contains(&t.admit_attempts));
+        assert!(bounds::CATALOG_CACHE_TTL_SECS.contains(&t.catalog_cache_ttl.as_secs()));
+        assert!(bounds::MODEL_LIST_CACHE_TTL_SECS.contains(&t.model_list_cache_ttl.as_secs()));
+        assert!(bounds::SIGNATURE_WRITE_DEADLINE_MS
+            .contains(&(t.signature_write_deadline.as_millis() as u64)));
+        assert!(bounds::SIGNATURE_BREAKER_COOLDOWN_MS
+            .contains(&(t.signature_breaker_cooldown.as_millis() as u64)));
+        assert!(bounds::SIGNATURE_BREAKER_THRESHOLD.contains(&t.signature_breaker_threshold));
     }
 
     #[test]

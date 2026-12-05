@@ -129,6 +129,21 @@ impl SettingKey for TinfoilTrustKey {
         TinfoilTrust::default()
     }
 
+    fn validate(value: &Value) -> Result<(), String> {
+        if !value.is_object() {
+            return Err("not an object".to_string());
+        }
+        for field in ["router_sigstore", "admin_model_pins"] {
+            if value.get(field).is_some_and(|v| !v.is_boolean()) {
+                return Err(format!("{field} is not a boolean"));
+            }
+        }
+        if value.get("model_pins").is_some_and(|v| !v.is_array()) {
+            return Err("model_pins is not a list".to_string());
+        }
+        Ok(())
+    }
+
     /// Structural only, no crypto (the verifier of record checks each pin's
     /// bundle). Unknown fields (from a newer cloud-platform) are ignored. An
     /// absent switch uses its default; a wrong-typed switch fails closed

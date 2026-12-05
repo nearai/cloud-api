@@ -12,6 +12,11 @@
 //! - Each poll sends `If-None-Match`; a 304 keeps the state. Any error keeps the last good
 //!   copy and is counted; only an answer that decodes, checks and carries a strong `ETag`
 //!   replaces it.
+//! - A document is refused whole (the last good copy stays) when a `settings` entry for a
+//!   registered key is missing or wrong-typed, when a tunable is outside its range
+//!   ([`bounds`]), or when its `version` is lower than the held one. Every refusal is
+//!   counted by kind, and the age of the last good copy is recorded at every poll
+//!   ([`METRIC_RUNTIME_CONFIG_AGE`]), so an outage that keeps stale trust can be alarmed.
 //! - The `settings` section is applied to the registered setting handles before the new
 //!   snapshot is published, so a reader that sees a version also sees its settings.
 //!
@@ -30,7 +35,8 @@ use services::metrics::MetricsServiceTrait;
 use tokio::sync::watch;
 
 pub use dto::{
-    ClientSection, ClientTunables, ProviderCredentials, ProviderEntry, RuntimeConfigDoc, Snapshot,
+    bounds, ClientSection, ClientTunables, ProviderCredentials, ProviderEntry, RuntimeConfigDoc,
+    Snapshot,
 };
 
 use crate::client::{CallType, CpClient, CpError, Credential};
@@ -40,6 +46,10 @@ pub const RUNTIME_CONFIG_PATH: &str = "/v1/internal/runtime-config";
 
 pub const METRIC_RUNTIME_CONFIG_REFRESH: &str = "cloud_api.runtime_config.refresh";
 pub const METRIC_RUNTIME_CONFIG_VERSION: &str = "cloud_api.runtime_config.version";
+/// Seconds since the last successful load or revalidation, recorded at every poll once a
+/// copy is held. It grows while cloud-platform is down or keeps serving an unusable
+/// document; alarm on it. No labels.
+pub const METRIC_RUNTIME_CONFIG_AGE: &str = "cloud_api.runtime_config.last_good_age_seconds";
 /// A 200 answer whose `Cache-Control` lacked `no-store`.
 pub const METRIC_RUNTIME_CONFIG_CACHEABLE: &str = "cloud_api.runtime_config.cacheable_answer";
 
@@ -82,6 +92,8 @@ pub enum RuntimeConfigError {
     Decode,
     #[error("runtime config answer is invalid")]
     Invalid(&'static str),
+    #[error("runtime config answer is older than the held one")]
+    VersionRollback,
 }
 
 impl RuntimeConfigError {
@@ -93,6 +105,7 @@ impl RuntimeConfigError {
             Self::NoStrongEtag => "no_strong_etag",
             Self::Decode => "decode",
             Self::Invalid(_) => "invalid",
+            Self::VersionRollback => "version_rollback",
         }
     }
 }
@@ -114,6 +127,8 @@ struct Inner {
     snapshot: watch::Sender<Option<Arc<Snapshot>>>,
     /// One refresh at a time, so an older answer is never applied after a newer one.
     refresh: tokio::sync::Mutex<()>,
+    /// When the held copy was last loaded or revalidated.
+    last_good: std::sync::Mutex<Option<std::time::Instant>>,
 }
 
 /// The handle to the loaded runtime config. Cheap to clone. The poll stops when the last
@@ -139,6 +154,7 @@ impl RuntimeConfig {
                 options,
                 snapshot: watch::channel(None).0,
                 refresh: tokio::sync::Mutex::new(()),
+                last_good: std::sync::Mutex::new(None),
             }),
         }
     }
@@ -212,7 +228,10 @@ impl RuntimeConfig {
             )
             .await?;
         match response.status {
-            StatusCode::NOT_MODIFIED if held.is_some() => Ok(Refresh::Unchanged),
+            StatusCode::NOT_MODIFIED if held.is_some() => {
+                self.mark_good();
+                Ok(Refresh::Unchanged)
+            }
             StatusCode::NOT_MODIFIED => Err(RuntimeConfigError::Invalid(
                 "304 answered a request that held no copy",
             )),
@@ -226,11 +245,22 @@ impl RuntimeConfig {
                     .filter(|etag| is_strong(etag))
                     .ok_or(RuntimeConfigError::NoStrongEtag)?;
                 if held.as_ref().is_some_and(|held| held.etag == etag) {
+                    self.mark_good();
                     return Ok(Refresh::Unchanged);
                 }
                 let doc: RuntimeConfigDoc =
                     response.json().map_err(|_| RuntimeConfigError::Decode)?;
                 let client = doc.check().map_err(RuntimeConfigError::Invalid)?;
+                // Every registered key needs its entry, in the shape it reads: an empty or
+                // partial section must not read as "defaults", which would switch off a
+                // served kill switch.
+                self.inner
+                    .settings
+                    .check(&doc.settings)
+                    .map_err(RuntimeConfigError::Invalid)?;
+                if held.as_ref().is_some_and(|held| doc.version < held.version) {
+                    return Err(RuntimeConfigError::VersionRollback);
+                }
                 // Settings first: a reader that sees the snapshot also sees its settings.
                 self.inner.settings.apply(&doc.settings);
                 let snapshot = Snapshot {
@@ -252,15 +282,36 @@ impl RuntimeConfig {
                     );
                 }
                 self.inner.snapshot.send_replace(Some(Arc::new(snapshot)));
+                self.mark_good();
                 Ok(Refresh::Changed)
             }
             status => Err(RuntimeConfigError::Status(status)),
         }
     }
 
-    /// [`Self::refresh`], counted and logged by outcome.
+    fn mark_good(&self) {
+        *self
+            .inner
+            .last_good
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+    }
+
+    /// [`Self::refresh`], counted and logged by outcome, and the age of the last good copy.
     async fn refresh_recorded(&self) -> Result<Refresh, RuntimeConfigError> {
         let result = self.refresh().await;
+        let good_since = *self
+            .inner
+            .last_good
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let (Some(since), Some(metrics)) = (good_since, &self.inner.metrics) {
+            metrics.record_histogram(
+                METRIC_RUNTIME_CONFIG_AGE,
+                since.elapsed().as_secs_f64(),
+                &[],
+            );
+        }
         match &result {
             Ok(Refresh::Changed) => self.count(METRIC_RUNTIME_CONFIG_REFRESH, &["outcome:changed"]),
             Ok(Refresh::Unchanged) => {
@@ -304,6 +355,15 @@ fn is_strong(etag: &str) -> bool {
     etag.len() >= 2 && etag.starts_with('"') && etag.ends_with('"')
 }
 
+/// `base` spread by up to 20% either way, so a fleet that restarts together does not retry
+/// in step.
+fn jittered(base: Duration) -> Duration {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.subsec_nanos());
+    base.mul_f64(0.8 + 0.4 * f64::from(nanos % 1000) / 1000.0)
+}
+
 /// The background poll. It holds only a weak reference, so dropping every handle ends it.
 async fn poll(inner: Weak<Inner>) {
     loop {
@@ -315,7 +375,7 @@ async fn poll(inner: Weak<Inner>) {
             if config.is_ready() {
                 config.client_tunables().config_poll
             } else {
-                config.inner.options.not_ready_retry
+                jittered(config.inner.options.not_ready_retry)
             }
         };
         tokio::time::sleep(wait).await;

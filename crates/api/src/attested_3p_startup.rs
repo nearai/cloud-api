@@ -497,12 +497,17 @@ mod tests {
         .unwrap()
     }
 
-    /// Serves `settings` as the runtime configuration's `settings` section.
+    /// Serves `settings` as the runtime configuration's `settings` section, with an empty
+    /// entry for every registered key it does not set (a document needs all of them).
     fn served(settings: serde_json::Value) -> ResponseTemplate {
+        let mut section = serde_json::json!({"attested_3p": {}, "tinfoil_trust": {}});
+        for (key, value) in settings.as_object().unwrap() {
+            section[key] = value.clone();
+        }
         ResponseTemplate::new(200)
             .insert_header("etag", "\"v1\"")
             .insert_header("cache-control", "no-store")
-            .set_body_json(serde_json::json!({"version": 1, "settings": settings}))
+            .set_body_json(serde_json::json!({"version": 1, "settings": section}))
     }
 
     /// A cloud-platform client for `server`, with startup timing short enough for a test.

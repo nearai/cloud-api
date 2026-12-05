@@ -72,6 +72,20 @@ impl AdminSettingsService {
             .map_or(0, |k| k.version())
     }
 
+    /// Whether a served `settings` section can be applied: every registered key has an
+    /// entry and the entry has the shape the key reads. `Err` carries the name of the first
+    /// key that fails, never a value. An entry for an unregistered key is ignored. The caller
+    /// refuses the whole document on `Err`, so an empty or partial section, or a wrong-typed
+    /// kill switch, never reads as "default".
+    pub fn check(&self, settings: &Map<String, Value>) -> Result<(), &'static str> {
+        for key in &self.keys {
+            if !key.check(settings.get(key.name())) {
+                return Err(key.name());
+            }
+        }
+        Ok(())
+    }
+
     /// Makes a served `settings` section live: every registered key takes its
     /// entry, or its default when the section has none; an entry for an
     /// unregistered key is ignored.
@@ -160,6 +174,66 @@ mod tests {
         svc.apply(&map(json!({"removed_setting": {"x": 1}})));
         assert!(!handle.load().contains(ProviderSource::Tinfoil));
         assert_eq!(svc.version::<Attested3pKey>(), 2);
+    }
+
+    fn both_keys() -> AdminSettingsService {
+        use crate::attestation::tinfoil_trust::{TinfoilTrust, TinfoilTrustKey};
+        AdminSettingsService::builder()
+            .register::<Attested3pKey>(Arc::new(ArcSwap::from_pointee(DisabledSources::default())))
+            .register::<TinfoilTrustKey>(Arc::new(ArcSwap::from_pointee(Versioned {
+                version: 0,
+                value: TinfoilTrust::fail_closed_initial(),
+            })))
+            .build()
+    }
+
+    #[test]
+    fn check_needs_every_registered_key_in_the_shape_it_reads() {
+        let svc = both_keys();
+        let ok = map(json!({"attested_3p": {}, "tinfoil_trust": {}, "other": 1}));
+        assert_eq!(svc.check(&ok), Ok(()));
+        let full = map(json!({
+            "attested_3p": {"disabled_sources": ["tinfoil", "unknown"]},
+            "tinfoil_trust": {"router_sigstore": false, "admin_model_pins": true, "model_pins": []},
+        }));
+        assert_eq!(svc.check(&full), Ok(()));
+
+        // An empty or partial section would read as "defaults": refused.
+        assert_eq!(svc.check(&Map::new()), Err("attested_3p"));
+        assert_eq!(
+            svc.check(&map(json!({"tinfoil_trust": {}}))),
+            Err("attested_3p")
+        );
+        assert_eq!(
+            svc.check(&map(json!({"attested_3p": {}}))),
+            Err("tinfoil_trust")
+        );
+        for bad in [
+            json!(null),
+            json!("tinfoil"),
+            json!(["tinfoil"]),
+            json!(1),
+            json!({"disabled_sources": null}),
+            json!({"disabled_sources": "tinfoil"}),
+            json!({"disabled_sources": [null]}),
+            json!({"disabled_sources": {"tinfoil": true}}),
+        ] {
+            let section = map(json!({"attested_3p": bad, "tinfoil_trust": {}}));
+            assert_eq!(svc.check(&section), Err("attested_3p"), "{bad}");
+        }
+        for bad in [
+            json!(null),
+            json!("x"),
+            json!([]),
+            json!({"router_sigstore": "yes"}),
+            json!({"router_sigstore": null}),
+            json!({"admin_model_pins": 1}),
+            json!({"model_pins": {}}),
+            json!({"model_pins": "none"}),
+        ] {
+            let section = map(json!({"attested_3p": {}, "tinfoil_trust": bad}));
+            assert_eq!(svc.check(&section), Err("tinfoil_trust"), "{bad}");
+        }
     }
 
     #[test]

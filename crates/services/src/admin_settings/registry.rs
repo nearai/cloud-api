@@ -32,6 +32,12 @@ pub trait SettingKey: Send + Sync + 'static {
     /// What the owner's handle holds (e.g. `DisabledSources`).
     type Published: Send + Sync + 'static;
     fn default_value() -> Self::Value;
+    /// Whether a served value has the shape this key reads: the types of the fields it
+    /// knows, not their meaning. A document with a value that fails this is refused as a
+    /// whole and the last good one stays in force, so a wrong-typed kill switch can never
+    /// read as "off". Unknown fields and unknown names inside known lists stay allowed (a
+    /// newer cloud-platform may serve them). The error names no value.
+    fn validate(value: &Value) -> Result<(), String>;
     /// Reads a served value leniently, so a newer cloud-platform's value
     /// cannot reset the fields this binary knows. Runs under the per-key
     /// state lock: cheap, non-blocking, and must not re-enter
@@ -45,6 +51,8 @@ pub trait SettingKey: Send + Sync + 'static {
 /// A key with its type erased, so the service can hold keys of any type.
 pub(super) trait ErasedKey: Send + Sync {
     fn name(&self) -> &'static str;
+    /// Whether the served entry is present and passes [`SettingKey::validate`].
+    fn check(&self, value: Option<&Value>) -> bool;
     /// The per-key version `apply` last published.
     fn version(&self) -> u64;
     /// Makes the served value (or the default, when the section has none)
@@ -85,6 +93,10 @@ impl<K: SettingKey> ErasedKey for Registered<K> {
 
     fn version(&self) -> u64 {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).version
+    }
+
+    fn check(&self, value: Option<&Value>) -> bool {
+        value.is_some_and(|value| K::validate(value).is_ok())
     }
 
     fn apply(&self, value: Option<&Value>) {

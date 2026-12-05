@@ -39,7 +39,7 @@ subscriber are process-wide, and nextest gives each test its own process.
 runtime-configuration load and poll are the process's own calls, not a request's: every per-request
 pin leaves them out (`RUNTIME_CONFIG_CALL`), and `runtime_config.rs` pins them separately against
 the raw request log (one load at startup, one conditional call per poll, none during a request).
-The mock's default document polls hourly, so a poll never lands inside a pinned request.
+The mock's default document polls every five minutes, so a poll never lands inside a pinned request.
 `MockCp::assert_calls_since` pins the exact calls of one request, so a repeated admission or a
 per-item lookup (N+1) fails. `Stack::admitted_once` (and `chat_once`, `post_once`) sends a request
 and pins its calls to one admission plus the catalog reads and signature write allowed today; the

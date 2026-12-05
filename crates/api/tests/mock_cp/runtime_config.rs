@@ -112,7 +112,7 @@ async fn the_process_is_not_ready_until_the_first_load() {
     stack
         .cp
         .runtime_config
-        .serve(runtime_config(5, json!({}), 3600));
+        .serve(runtime_config(5, json!({}), 300));
     eventually(
         Duration::from_secs(5),
         "a retry against the slow platform",
@@ -240,16 +240,54 @@ async fn an_error_or_an_unusable_answer_keeps_the_last_good_copy() {
     .await;
     assert!(chutes_is_disabled(&stack));
 
-    // A document with a zero tunable is refused too.
+    // Documents that would relax the switch or the poll are refused whole, one by one:
+    // a zero poll, a poll of u64::MAX seconds (it would freeze every later change), an
+    // empty `settings` section (it would read as "nothing disabled"), a missing key, and a
+    // wrong-typed kill switch.
+    let invalid = [
+        runtime_config(5, json!({}), 0),
+        json!({"version": 5, "settings": {"attested_3p": {}, "tinfoil_trust": {}},
+            "client": {"config_poll_secs": u64::MAX}}),
+        json!({"version": 5, "settings": {}, "client": {"config_poll_secs": 1}}),
+        json!({"version": 5, "settings": {"tinfoil_trust": {}}}),
+        runtime_config(5, json!({"attested_3p": "chutes"}), 1),
+        runtime_config(5, json!({"attested_3p": {"disabled_sources": null}}), 1),
+        runtime_config(5, json!({"tinfoil_trust": {"router_sigstore": "no"}}), 1),
+    ];
+    for (n, doc) in invalid.into_iter().enumerate() {
+        stack.cp.runtime_config.serve(doc);
+        eventually(Duration::from_secs(5), "the refused document", || async {
+            refreshes(&stack, "error", Some("invalid")) + refreshes(&stack, "error", Some("decode"))
+                > 1 + n
+        })
+        .await;
+        assert!(chutes_is_disabled(&stack), "refused document {n}");
+        assert_eq!(health(&stack).await.0, 200);
+    }
+
+    // An older version is refused and counted, even when it is well formed.
     stack
         .cp
         .runtime_config
-        .serve(runtime_config(5, json!({}), 0));
-    eventually(Duration::from_secs(5), "the invalid document", || async {
-        refreshes(&stack, "error", Some("invalid")) >= 1
+        .serve(runtime_config(2, json!({}), 1));
+    eventually(Duration::from_secs(5), "the older version", || async {
+        refreshes(&stack, "error", Some("version_rollback")) >= 1
     })
     .await;
     assert!(chutes_is_disabled(&stack));
+
+    // While the platform keeps failing, the age of the last good copy is visible.
+    let ages: Vec<f64> = stack
+        .metrics
+        .get_metrics()
+        .into_iter()
+        .filter(|m| m.name == "cloud_api.runtime_config.last_good_age_seconds")
+        .filter_map(|m| match m.value {
+            services::metrics::capturing::MetricValue::Histogram(age) => Some(age),
+            _ => None,
+        })
+        .collect();
+    assert!(ages.len() >= 3 && ages.last() > ages.first(), "{ages:?}");
     assert_eq!(
         refreshes(&stack, "changed", None),
         1,
@@ -404,7 +442,7 @@ async fn a_request_never_reads_the_configuration() {
             "request {round} read the runtime configuration: {raw:?}"
         );
     }
-    // The hourly poll does not fire meanwhile.
+    // The five-minute poll does not fire meanwhile.
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(
         stack

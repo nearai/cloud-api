@@ -11,6 +11,8 @@ In both cases the SNP report chain, the debug policy, the minimum TCB, the bindi
 
 ## Kill switch
 
+> **Note:** Cloud API no longer reads `tinfoil_trust` from its own store: the platform serves it in the runtime configuration Cloud API polls. The `PATCH` commands in this document describe the settings flow as it was and apply only as far as the platform's settings flow accepts them. This wording will change when that flow is final.
+
 Operators can turn the Sigstore path off without a deploy. Routers are then trusted only through the compiled pins. In the commands below, `$ADMIN_API` is the base URL of the admin API and `$ADMIN_TOKEN` an admin token for it:
 
 ```bash

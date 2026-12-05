@@ -9,5 +9,5 @@
 #[path = "../common/mod.rs"]
 mod common;
 mod cp;
-mod zdr_canary;
 mod stack;
+mod zdr_canary;

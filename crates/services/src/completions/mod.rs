@@ -6532,7 +6532,6 @@ mod tests {
     impl crate::attestation::ports::AttestationServiceTrait for SpyAttestationService {
         async fn get_chat_signature(
             &self,
-            _owner: crate::attestation::SignatureOwner,
             _chat_id: &str,
             _signing_algo: Option<String>,
         ) -> Result<crate::attestation::SignatureLookupResult, crate::attestation::AttestationError>

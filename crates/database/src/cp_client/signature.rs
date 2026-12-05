@@ -8,14 +8,14 @@
 //! repository read is not filtered by owner either.
 //!
 //! The read is sent with the caller's own key ([`with_caller_credential`]),
-//! never the service key. When no caller key is in scope, the local read
-//! answers instead.
+//! never the service key, and fails when no caller key is in scope.
 //!
-//! A miss is a 200 whose `signature` is null. That maps to the same
-//! `SignatureNotFound` the local repository returns; the attestation service
-//! then runs its own caller-scoped disconnect check. Signature reads are not
-//! cached. When cloud-platform cannot answer (any client error), the read
-//! falls back to the local repository, which reads the same table.
+//! A miss is a 200 whose `signature` is null. It maps to `SignatureNotFound`,
+//! or to `StreamDisconnected` when the platform reports that the caller's own
+//! stream for the id ended with a client disconnect (`client_disconnected`,
+//! scoped to the key's organization and workspace by the platform). Signature
+//! reads are not cached. When cloud-platform cannot answer (any client error),
+//! the read fails: it is never reported as a miss, and there is no local read.
 //!
 //! Writes go to cloud-platform too (`PUT /v1/internal/chat-signatures`), with the
 //! caller's own key, and never to the local database. A write with no caller key
@@ -35,12 +35,30 @@ use services::attestation::ports::AttestationRepository;
 
 use super::client::{current_caller_credential, CallType, CpClient, CpError, Credential};
 
-/// `GET /v1/internal/chat-signatures/{chat_id}` body. `stop_reason` and any
-/// other field are not read: a miss is reported as not found, with no reason.
+/// The `stop_reason` of a completion that ended with a client disconnect.
+const CLIENT_DISCONNECT_STOP_REASON: &str = "client_disconnect";
+
+/// `GET /v1/internal/chat-signatures/{chat_id}` body. On a miss the platform
+/// adds the caller's own `stop_reason` and `client_disconnected`; any other
+/// field is not read.
 #[derive(Debug, Deserialize)]
 struct SignatureLookupDto {
     #[serde(default)]
     signature: Option<SignatureDto>,
+    #[serde(default)]
+    stop_reason: Option<String>,
+    /// Absent on a hit and from a platform that predates it.
+    #[serde(default)]
+    client_disconnected: Option<bool>,
+}
+
+impl SignatureLookupDto {
+    /// Whether the caller's own stream ended with a client disconnect. The
+    /// flag decides; the stop reason answers only when the flag is absent.
+    fn client_disconnected(&self) -> bool {
+        self.client_disconnected
+            .unwrap_or_else(|| self.stop_reason.as_deref() == Some(CLIENT_DISCONNECT_STOP_REASON))
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -81,16 +99,14 @@ impl SignatureDto {
     }
 }
 
-/// The chat-signature adapter: reads and writes go to cloud-platform; reads fall back to the
-/// local repository when it cannot answer.
+/// The chat-signature adapter: reads and writes go to cloud-platform, and only there.
 pub struct ChatSignatureReads {
-    local: Arc<dyn AttestationRepository>,
     client: Arc<CpClient>,
 }
 
 impl ChatSignatureReads {
-    pub fn new(local: Arc<dyn AttestationRepository>, client: Arc<CpClient>) -> Self {
-        Self { local, client }
+    pub fn new(client: Arc<CpClient>) -> Self {
+        Self { client }
     }
 
     /// Stores `signatures` of `chat_id` for the caller in scope.
@@ -136,12 +152,12 @@ impl ChatSignatureReads {
         }
     }
 
-    /// The stored signature, or `None` for a miss.
+    /// The platform's answer for `chat_id`: a stored signature or a miss.
     async fn remote(
         &self,
         chat_id: &str,
         signing_algo: &str,
-    ) -> Result<Option<ChatSignature>, CpError> {
+    ) -> Result<SignatureLookupDto, CpError> {
         let token = current_caller_credential().ok_or(CpError::NoCallerCredential)?;
         let response = self
             .client
@@ -157,8 +173,7 @@ impl ChatSignatureReads {
         if response.status != StatusCode::OK {
             return Err(CpError::Status(response.status));
         }
-        let lookup: SignatureLookupDto = response.json()?;
-        Ok(lookup.signature.map(SignatureDto::into_signature))
+        response.json()
     }
 }
 
@@ -195,18 +210,16 @@ impl AttestationRepository for ChatSignatureReads {
         chat_id: &str,
         signing_algo: &str,
     ) -> Result<ChatSignature, AttestationError> {
-        match self.remote(chat_id, signing_algo).await {
-            Ok(Some(signature)) => Ok(signature),
-            Ok(None) => Err(not_found(chat_id, signing_algo)),
-            // Both services read the same table, so an outage falls back to
-            // the local read instead of failing the lookup.
-            Err(error) => {
-                tracing::warn!(
-                    error_kind = error.kind(),
-                    "cloud-platform signature read failed; reading locally"
-                );
-                self.local.get_chat_signature(chat_id, signing_algo).await
-            }
+        let lookup = self
+            .remote(chat_id, signing_algo)
+            .await
+            .map_err(|error| AttestationError::InternalError(error.kind().to_string()))?;
+        if lookup.signature.is_none() && lookup.client_disconnected() {
+            return Err(AttestationError::StreamDisconnected);
+        }
+        match lookup.signature {
+            Some(signature) => Ok(signature.into_signature()),
+            None => Err(not_found(chat_id, signing_algo)),
         }
     }
 }
@@ -222,44 +235,8 @@ mod tests {
 
     const CALLER_KEY: &str = "sk-caller";
 
-    /// A local repository that holds at most one signature, readable by any
-    /// caller, like the database read.
-    struct FakeLocal {
-        stored: Option<ChatSignature>,
-        writes: std::sync::atomic::AtomicUsize,
-    }
-
-    #[async_trait]
-    impl AttestationRepository for FakeLocal {
-        async fn add_chat_signature(
-            &self,
-            _: SignatureOwner,
-            _: &str,
-            _: ChatSignature,
-        ) -> Result<(), AttestationError> {
-            self.writes
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Ok(())
-        }
-        async fn get_chat_signature(
-            &self,
-            chat_id: &str,
-            signing_algo: &str,
-        ) -> Result<ChatSignature, AttestationError> {
-            self.stored
-                .clone()
-                .ok_or_else(|| not_found(chat_id, signing_algo))
-        }
-    }
-
-    fn reads(server: &MockServer, local: Option<ChatSignature>) -> ChatSignatureReads {
-        ChatSignatureReads::new(
-            Arc::new(FakeLocal {
-                stored: local,
-                writes: Default::default(),
-            }),
-            Arc::new(client(server)),
-        )
+    fn reads(server: &MockServer) -> ChatSignatureReads {
+        ChatSignatureReads::new(Arc::new(client(server)))
     }
 
     /// A read made inside an API-key request, with the caller's key in scope.
@@ -300,15 +277,13 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        let signature = read(&reads(&server, None), "chatcmpl-1", "ecdsa")
-            .await
-            .unwrap();
+        let signature = read(&reads(&server), "chatcmpl-1", "ecdsa").await.unwrap();
         assert_eq!(signature.signature_kind, Some(SignatureKind::Gateway));
         assert_eq!(signature.signing_address, "0xaddr");
     }
 
     #[tokio::test]
-    async fn a_null_signature_is_the_local_miss() {
+    async fn a_null_signature_is_a_miss() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/v1/internal/chat-signatures/chatcmpl-9"))
@@ -319,7 +294,7 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        let error = read(&reads(&server, None), "chatcmpl-9", "ecdsa")
+        let error = read(&reads(&server), "chatcmpl-9", "ecdsa")
             .await
             .unwrap_err();
         assert!(matches!(error, AttestationError::SignatureNotFound(_)));
@@ -341,9 +316,7 @@ mod tests {
                 .expect(1)
                 .mount(&server)
                 .await;
-            let signature = read(&reads(&server, Some(local_row())), "chatcmpl-1", "ecdsa")
-                .await
-                .unwrap();
+            let signature = read(&reads(&server), "chatcmpl-1", "ecdsa").await.unwrap();
             assert_eq!(
                 signature.signature, "0xsig",
                 "owner_scoped = {owner_scoped:?}"
@@ -352,19 +325,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn without_the_caller_key_cloud_platform_is_not_asked() {
+    async fn without_the_caller_key_cloud_platform_is_not_asked_and_the_read_fails() {
         let server = MockServer::start().await;
         Mock::given(any())
             .respond_with(ResponseTemplate::new(200).set_body_json(found_body()))
             .expect(0)
             .mount(&server)
             .await;
-        let adapter = reads(&server, Some(local_row()));
-        let signature = adapter
+        let error = reads(&server)
             .get_chat_signature("chatcmpl-1", "ecdsa")
             .await
-            .unwrap();
-        assert_eq!(signature.signature, "0xlocal");
+            .unwrap_err();
+        assert!(matches!(error, AttestationError::InternalError(_)));
     }
 
     fn owner() -> SignatureOwner {
@@ -385,7 +357,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_write_goes_to_the_platform_with_the_caller_key_and_never_to_the_database() {
+    async fn a_write_goes_to_the_platform_with_the_caller_key() {
         let server = MockServer::start().await;
         Mock::given(method("PUT"))
             .and(path("/v1/internal/chat-signatures"))
@@ -394,11 +366,7 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        let local = Arc::new(FakeLocal {
-            stored: None,
-            writes: Default::default(),
-        });
-        let adapter = ChatSignatureReads::new(local.clone(), Arc::new(client(&server)));
+        let adapter = reads(&server);
         with_caller_credential(
             CALLER_KEY.to_string(),
             adapter.add_chat_signatures(owner(), "resp_1", vec![gateway_signature()]),
@@ -409,22 +377,16 @@ mod tests {
         let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
         assert_eq!(body[0]["chat_id"], "resp_1");
         assert_eq!(body[0]["signature_kind"], "gateway");
-        assert_eq!(local.writes.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
-    async fn a_write_without_a_caller_key_or_after_a_platform_error_fails_without_a_database_write()
-    {
+    async fn a_write_without_a_caller_key_or_after_a_platform_error_fails() {
         let server = MockServer::start().await;
         Mock::given(method("PUT"))
             .respond_with(ResponseTemplate::new(422))
             .mount(&server)
             .await;
-        let local = Arc::new(FakeLocal {
-            stored: None,
-            writes: Default::default(),
-        });
-        let adapter = ChatSignatureReads::new(local.clone(), Arc::new(client(&server)));
+        let adapter = reads(&server);
         assert!(adapter
             .add_chat_signatures(owner(), "resp_1", vec![gateway_signature()])
             .await
@@ -435,7 +397,6 @@ mod tests {
         )
         .await
         .is_err());
-        assert_eq!(local.writes.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
@@ -447,9 +408,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_json(body))
             .mount(&server)
             .await;
-        let signature = read(&reads(&server, None), "chatcmpl-1", "ecdsa")
-            .await
-            .unwrap();
+        let signature = read(&reads(&server), "chatcmpl-1", "ecdsa").await.unwrap();
         assert_eq!(signature.signature_kind, None);
     }
 
@@ -461,37 +420,88 @@ mod tests {
             .expect(2)
             .mount(&server)
             .await;
-        let adapter = reads(&server, None);
+        let adapter = reads(&server);
         read(&adapter, "chatcmpl-1", "ecdsa").await.unwrap();
         read(&adapter, "chatcmpl-1", "ecdsa").await.unwrap();
     }
 
-    fn local_row() -> ChatSignature {
-        ChatSignature {
-            text: "local:text".to_string(),
-            signature: "0xlocal".to_string(),
-            signing_address: "0xlocaladdr".to_string(),
-            signing_algo: "ecdsa".to_string(),
-            signature_kind: Some(SignatureKind::ProviderTee),
+    fn miss_body(extra: serde_json::Value) -> serde_json::Value {
+        let mut body = json!({"signature": null, "stop_reason": null});
+        for (key, value) in extra.as_object().unwrap() {
+            body[key] = value.clone();
         }
+        body
+    }
+
+    async fn miss(body: serde_json::Value) -> AttestationError {
+        let server = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .expect(1)
+            .mount(&server)
+            .await;
+        read(&reads(&server), "chatcmpl-9", "ecdsa")
+            .await
+            .unwrap_err()
     }
 
     #[tokio::test]
-    async fn an_unavailable_cloud_platform_falls_back_to_the_local_row() {
+    async fn a_miss_with_the_disconnect_flag_is_a_stream_disconnect() {
+        let error = miss(miss_body(json!({
+            "stop_reason": "client_disconnect",
+            "client_disconnected": true
+        })))
+        .await;
+        assert!(matches!(error, AttestationError::StreamDisconnected));
+    }
+
+    #[tokio::test]
+    async fn the_flag_decides_over_the_stop_reason() {
+        let error = miss(miss_body(json!({
+            "stop_reason": "client_disconnect",
+            "client_disconnected": false
+        })))
+        .await;
+        assert!(matches!(error, AttestationError::SignatureNotFound(_)));
+    }
+
+    #[tokio::test]
+    async fn a_miss_without_the_flag_reads_the_stop_reason() {
+        let error = miss(miss_body(json!({"stop_reason": "client_disconnect"}))).await;
+        assert!(matches!(error, AttestationError::StreamDisconnected));
+        let error = miss(miss_body(json!({"stop_reason": "completed"}))).await;
+        assert!(matches!(error, AttestationError::SignatureNotFound(_)));
+    }
+
+    #[tokio::test]
+    async fn a_hit_is_never_a_disconnect() {
+        let mut body = found_body();
+        body["client_disconnected"] = json!(true);
+        let server = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&server)
+            .await;
+        let signature = read(&reads(&server), "chatcmpl-1", "ecdsa").await.unwrap();
+        assert_eq!(signature.signature, "0xsig");
+    }
+
+    #[tokio::test]
+    async fn an_unavailable_cloud_platform_is_an_error_not_a_miss() {
         let server = MockServer::start().await;
         Mock::given(any())
             .respond_with(ResponseTemplate::new(503))
             .expect(1)
             .mount(&server)
             .await;
-        let signature = read(&reads(&server, Some(local_row())), "chatcmpl-1", "ecdsa")
+        let error = read(&reads(&server), "chatcmpl-1", "ecdsa")
             .await
-            .unwrap();
-        assert_eq!(signature.signature, "0xlocal");
+            .unwrap_err();
+        assert!(matches!(error, AttestationError::InternalError(_)));
     }
 
     #[tokio::test]
-    async fn a_timed_out_read_falls_back_to_the_local_row() {
+    async fn a_timed_out_read_is_an_error_not_a_miss() {
         let server = MockServer::start().await;
         Mock::given(any())
             .respond_with(
@@ -501,22 +511,9 @@ mod tests {
             )
             .mount(&server)
             .await;
-        let signature = read(&reads(&server, Some(local_row())), "chatcmpl-1", "ecdsa")
-            .await
-            .unwrap();
-        assert_eq!(signature.signature, "0xlocal");
-    }
-
-    #[tokio::test]
-    async fn an_outage_with_no_local_row_is_the_local_miss() {
-        let server = MockServer::start().await;
-        Mock::given(any())
-            .respond_with(ResponseTemplate::new(503))
-            .mount(&server)
-            .await;
-        let error = read(&reads(&server, None), "chatcmpl-1", "ecdsa")
+        let error = read(&reads(&server), "chatcmpl-1", "ecdsa")
             .await
             .unwrap_err();
-        assert!(matches!(error, AttestationError::SignatureNotFound(_)));
+        assert!(matches!(error, AttestationError::InternalError(_)));
     }
 }

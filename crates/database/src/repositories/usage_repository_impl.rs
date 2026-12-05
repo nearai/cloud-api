@@ -252,14 +252,4 @@ impl services::usage::ports::UsageRepository for OrganizationUsageRepository {
         self.get_costs_by_inference_ids(organization_id, inference_ids)
             .await
     }
-
-    async fn has_client_disconnect_usage(
-        &self,
-        organization_id: Uuid,
-        workspace_id: Uuid,
-        id: &str,
-    ) -> anyhow::Result<bool> {
-        self.has_client_disconnect_usage(organization_id, workspace_id, id)
-            .await
-    }
 }

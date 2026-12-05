@@ -377,11 +377,6 @@ pub async fn init_domain_services_with_cloud_platform(
     // Note: inference_url models and external providers are loaded in init_inference_providers.
     // Periodic refresh is also started there.
 
-    // Prepare usage repository for attestation service (needed to check stop_reason for disconnected streams)
-    let usage_repository_for_attestation = Arc::new(
-        database::repositories::OrganizationUsageRepository::new(database.pool().clone()),
-    ) as Arc<dyn services::usage::UsageRepository>;
-
     // Create models service. It owns the model-resolve cache (models, access
     // decisions on unlisted models, organization model filters) that the
     // attestation and completion services below share, so its invalidation
@@ -426,7 +421,6 @@ pub async fn init_domain_services_with_cloud_platform(
         catalog_models.clone(),
         models_service.model_resolve_cache(),
         metrics_service.clone(),
-        usage_repository_for_attestation,
         config.ita.clone(),
     )
     .await

@@ -21,7 +21,6 @@ mod backend_output_limits;
 mod body_hash_limit;
 mod chat_encryption;
 mod chutes_catalog;
-mod client_disconnect;
 mod cloud_platform_routes;
 mod database_encryption;
 mod deser_error_envelope;

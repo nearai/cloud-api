@@ -40,6 +40,18 @@ pub fn signed_completion_calls() -> Vec<&'static str> {
     calls
 }
 
+/// The runtime-configuration load and poll. It is a background call of the process, never part
+/// of a request, so the per-request pins ([`MockCp::outbound_since`] and everything built on
+/// it) leave it out, and a test pins it on its own with [`MockCp::calls`] (see
+/// `runtime_config.rs`: one load, one conditional call per poll, none per request). It is
+/// deliberately absent from [`TODAY_PER_REQUEST_CALLS`]. The mock's default document polls
+/// every five minutes (the longest the service accepts).
+pub const RUNTIME_CONFIG_CALL: &str = "GET /v1/internal/runtime-config";
+
+/// A credential-shaped value the default runtime configuration carries. The zero-retention
+/// canary checks that it never reaches a log line or a metric (its prefix is the canary's).
+pub const RUNTIME_CONFIG_SECRET: &str = "ZDRCANARYrtcfgsecret0123456789";
+
 /// The most times one non-admission endpoint may be called by one request.
 pub const MAX_PER_ENDPOINT: usize = 2;
 
@@ -274,17 +286,139 @@ impl Respond for ReadStore {
     }
 }
 
+/// The runtime-configuration document the mock serves by default: no settings (every key
+/// takes its default), one poll every five minutes, and a provider that carries credentials.
+pub fn default_runtime_config() -> Value {
+    runtime_config(1, json!({}), 300)
+}
+
+/// A runtime-configuration document. `settings` holds the entries to set; every registered
+/// key must have an entry, so the others are filled with an empty one (their defaults).
+pub fn runtime_config(version: u64, settings: Value, poll_secs: u64) -> Value {
+    let mut section = json!({"attested_3p": {}, "tinfoil_trust": {}});
+    for (key, value) in settings.as_object().expect("settings is an object") {
+        section[key] = value.clone();
+    }
+    json!({
+        "version": version,
+        "settings": section,
+        "client": {"config_poll_secs": poll_secs},
+        "providers": [{
+            "provider_id": "fixture-external",
+            "provider_type": "openai_compatible",
+            "endpoint": "https://api.provider.example.com/v1",
+            "credentials": {"api_key": RUNTIME_CONFIG_SECRET},
+            "config": {
+                "organization_id": "org-fixture",
+                "extra_request_body": {"note": RUNTIME_CONFIG_SECRET},
+            },
+        }],
+    })
+}
+
+enum RuntimeConfigAnswer {
+    Document { doc: Value, etag: String },
+    Status(u16),
+}
+
+struct RuntimeConfigState {
+    answer: RuntimeConfigAnswer,
+    delay: Option<Duration>,
+    /// Counts the documents served, so each gets its own entity tag.
+    served: u64,
+}
+
+/// `GET /v1/internal/runtime-config`, as cloud-platform answers it: the document with a strong
+/// `ETag` and `Cache-Control: no-store`, a `304` when the caller already holds that tag, or
+/// a failure a test chose. A clone shares the state, so a test changes the answer while the
+/// service polls.
+#[derive(Clone)]
+pub struct RuntimeConfigControl(Arc<Mutex<RuntimeConfigState>>);
+
+impl RuntimeConfigControl {
+    fn new() -> Self {
+        let control = Self(Arc::new(Mutex::new(RuntimeConfigState {
+            answer: RuntimeConfigAnswer::Status(503),
+            delay: None,
+            served: 0,
+        })));
+        control.serve(default_runtime_config());
+        control
+    }
+
+    /// From now on the platform serves `doc`, under a new entity tag.
+    pub fn serve(&self, doc: Value) {
+        let mut state = self.0.lock().unwrap();
+        state.served += 1;
+        let etag = format!("\"rc-{}\"", state.served);
+        state.answer = RuntimeConfigAnswer::Document { doc, etag };
+    }
+
+    /// From now on the platform answers `status` (an error) with no document.
+    pub fn fail(&self, status: u16) {
+        self.0.lock().unwrap().answer = RuntimeConfigAnswer::Status(status);
+    }
+
+    /// Every answer arrives only after `delay`.
+    pub fn slow(&self, delay: Duration) {
+        self.0.lock().unwrap().delay = Some(delay);
+    }
+
+    /// Answers arrive at once again.
+    pub fn fast(&self) {
+        self.0.lock().unwrap().delay = None;
+    }
+}
+
+impl Respond for RuntimeConfigControl {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let state = self.0.lock().unwrap();
+        let template = match &state.answer {
+            RuntimeConfigAnswer::Status(status) => ResponseTemplate::new(*status),
+            RuntimeConfigAnswer::Document { doc, etag } => {
+                let held = request
+                    .headers
+                    .get("if-none-match")
+                    .and_then(|v| v.to_str().ok());
+                let template = if held == Some(etag.as_str()) {
+                    ResponseTemplate::new(304)
+                } else {
+                    ResponseTemplate::new(200).set_body_json(doc.clone())
+                };
+                template
+                    .insert_header("etag", etag.as_str())
+                    .insert_header("cache-control", "no-store")
+            }
+        };
+        match state.delay {
+            Some(delay) => template.set_delay(delay),
+            None => template,
+        }
+    }
+}
+
 /// The mock cloud-platform. Mount the answers a test needs, then read back what it received.
 pub struct MockCp {
     server: MockServer,
     signatures: SignatureStore,
+    /// The runtime configuration the platform serves; the default document until a test
+    /// changes it.
+    pub runtime_config: RuntimeConfigControl,
 }
 
 impl MockCp {
     pub async fn start() -> Self {
+        let server = MockServer::start().await;
+        let runtime_config = RuntimeConfigControl::new();
+        Mock::given(method("GET"))
+            .and(path("/v1/internal/runtime-config"))
+            .respond_with(runtime_config.clone())
+            .mount(&server)
+            .await;
         Self {
-            server: MockServer::start().await,
+            server,
             signatures: SignatureStore::default(),
+            runtime_config,
         }
     }
 
@@ -552,13 +686,16 @@ impl MockCp {
         self.requests().await.len()
     }
 
-    /// The `METHOD path` of each cloud-platform call made after `mark`, in arrival order.
+    /// The `METHOD path` of each request-driven cloud-platform call made after `mark`, in
+    /// arrival order. The runtime-configuration load and poll are the process's own, not a
+    /// request's, and are left out ([`RUNTIME_CONFIG_CALL`]); read them with [`Self::calls`].
     pub async fn outbound_since(&self, mark: usize) -> Vec<String> {
         self.requests()
             .await
             .iter()
             .skip(mark)
             .map(|r| format!("{} {}", r.method, r.url.path()))
+            .filter(|call| call != RUNTIME_CONFIG_CALL)
             .collect()
     }
 
@@ -642,5 +779,23 @@ mod tests {
         assert_eq!(decoded.organization_id, grant.organization_id.to_string());
         assert_eq!(decoded.allowed_models, Some(vec!["m".to_string()]));
         assert_eq!(decoded.concurrent_limit, Some(3));
+    }
+
+    /// The runtime-configuration fixture is exactly what the production decoder reads.
+    #[test]
+    fn runtime_config_fixture_decodes_with_the_production_type() {
+        let doc: cp_client::runtime_config::RuntimeConfigDoc =
+            serde_json::from_value(default_runtime_config()).unwrap();
+        assert_eq!(doc.version, 1);
+        assert_eq!(doc.providers.len(), 1);
+        let served = runtime_config(
+            2,
+            json!({"attested_3p": {"disabled_sources": ["chutes"]}}),
+            1,
+        );
+        let doc: cp_client::runtime_config::RuntimeConfigDoc =
+            serde_json::from_value(served).unwrap();
+        assert_eq!(doc.settings.len(), 2);
+        assert!(doc.settings["attested_3p"]["disabled_sources"].is_array());
     }
 }

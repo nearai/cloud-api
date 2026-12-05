@@ -73,6 +73,10 @@ pub fn register_models_service(
     settings.retain(|service| service.strong_count() > 0);
     settings.push(Arc::downgrade(admin_settings));
     drop(settings);
+    let seeded = SEEDED_SETTINGS.lock().expect("seeded settings").clone();
+    if !seeded.is_empty() {
+        admin_settings.apply(&seeded);
+    }
     let mut registered = MODELS_SERVICES.lock().expect("models service registry");
     registered.retain(|service| service.strong_count() > 0);
     registered.push(Arc::downgrade(models_service));
@@ -322,29 +326,44 @@ pub async fn limits_history(org_id: &str) -> usage_views::LimitsHistoryResponse 
     }
 }
 
-/// Patch an admin setting and make it live: store the merged value through one settings
-/// service, then reload every other live settings service the harness built. Each test
-/// server owns its own setting handles, so applying on one service alone would leave the
-/// others stale until their periodic reload.
+/// The settings seeded so far, by key. Servers built later start from them, the way a
+/// server built after a stored setting loaded it.
+static SEEDED_SETTINGS: std::sync::LazyLock<Mutex<serde_json::Map<String, serde_json::Value>>> =
+    std::sync::LazyLock::new(|| Mutex::new(serde_json::Map::new()));
+
+/// Patch a setting and make it live on every settings service the harness built: the
+/// merged value (a `null` field resets it) is applied as cloud-platform's `settings`
+/// section would be. Each test server owns its own setting handles, so every live
+/// service gets the whole seeded section.
 pub async fn seed_admin_setting(key: &str, patch: serde_json::Value) {
+    let serde_json::Value::Object(patch) = patch else {
+        panic!("seeded setting {key} must be a JSON object");
+    };
+    let section = {
+        let mut seeded = SEEDED_SETTINGS.lock().expect("seeded settings");
+        let mut merged = match seeded.get(key) {
+            Some(serde_json::Value::Object(map)) => map.clone(),
+            _ => serde_json::Map::new(),
+        };
+        for (field, value) in patch {
+            if value.is_null() {
+                merged.remove(&field);
+            } else {
+                merged.insert(field, value);
+            }
+        }
+        seeded.insert(key.to_string(), serde_json::Value::Object(merged));
+        seeded.clone()
+    };
     let services: Vec<Arc<AdminSettingsService>> = ADMIN_SETTINGS
         .lock()
         .expect("admin settings registry")
         .iter()
         .filter_map(Weak::upgrade)
         .collect();
-    let (first, rest) = services
-        .split_first()
-        .expect("no admin settings service registered");
-    first
-        .update(key, patch, user_id_for_session(&super::get_session_id()))
-        .await
-        .unwrap_or_else(|e| panic!("Failed to seed admin setting {key}: {e:?}"));
-    for service in rest {
-        assert!(
-            service.reload().await,
-            "Failed to reload admin setting {key}"
-        );
+    assert!(!services.is_empty(), "no admin settings service registered");
+    for service in services {
+        service.apply(&section);
     }
 }
 

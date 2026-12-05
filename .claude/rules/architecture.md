@@ -39,13 +39,16 @@ API errors use `ErrorResponse` (`crates/api/src/models.rs`) with the standard ty
 
 ## Runtime configuration
 
-Runtime-changeable config goes into `admin_settings` as an owner-registered key implementing `SettingKey` (`crates/services/src/admin_settings/registry.rs`), registered via `AdminSettingsService::builder(..).register::<K>(handle)`. Do not add a table, migration, or admin API for it.
+Runtime-changeable config is served by cloud-platform (`GET /v1/internal/runtime-config`, loaded by `crates/cp_client/src/runtime_config`) and applied to owner-registered keys implementing `SettingKey` (`crates/services/src/admin_settings/registry.rs`), registered via `AdminSettingsService::builder().register::<K>(handle)`. Cloud API has no store, table, migration, or admin API for it, and no source of its own: the `settings` section of the document is the only source.
 
 - The owning module defines the key's type, defaults, parsing, and size cap; `admin_settings` knows no key's type.
 - Read values through the published typed handle, never raw JSON.
-- The table is plaintext: no secrets, credentials, or customer data. Signed public trust inputs are fine because the owner verifies them.
-- A key with `deny_unknown_fields` may only gain a field once every running instance has a build that knows it.
-- Consumers that need settings at startup register after the settings service loads.
+- The document is not a secret store for settings: no credentials or customer data in a `settings` value. Signed public trust inputs are fine because the owner verifies them. Provider credentials travel only in the `providers` section, whose credential type has no `Debug` or `Serialize`; neither the document nor any value in it is logged or used as a metric label.
+- Parse leniently: a key may only gain a field that older builds ignore, because a newer cloud-platform can serve a field this build does not know.
+- Until the first load the process is not ready (`/v1/health` answers 503) and every handle keeps the value its owner created it with, so kill switches fail closed. A later failed or refused poll keeps the last good copy.
+- A document is refused whole, and the last good copy stays, when a registered key has no entry in `settings` or the entry has the wrong type (`SettingKey::validate`), when a `client` tunable is outside its range (`cp_client::runtime_config::bounds`; the poll is 1 to 300 seconds), or when its `version` is lower than the held one. Each refusal is counted by kind (`cloud_api.runtime_config.refresh`), and `cloud_api.runtime_config.last_good_age_seconds` grows while no poll succeeds: alarm on it.
+- Consumers that need settings at startup register before the load, so a served value governs the first read.
+- A request never reads the configuration from cloud-platform: it is loaded at startup and polled in the background (`If-None-Match`; a `304` keeps the state).
 - Runtime trust pins for attested backup providers follow `docs/security/attested-provider-runtime-trust.md`.
 
 ## File size

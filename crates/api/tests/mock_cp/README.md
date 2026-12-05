@@ -40,24 +40,3 @@ per-item lookup (N+1) fails.
   and the local fallback for a signature read when the platform cannot answer.
 - Tests that need those, or the management plane (organizations, workspaces, keys, credits,
   OAuth), stay in `e2e_all` with the database.
-
-## Legacy database e2e files that become deletable
-
-Classified by file name and by the routes and helpers each file uses; check each file before deleting.
-
-Deletable once the matching cloud-platform endpoints exist (the routes move, the tests move with
-them): `admin_audit`, `admin_organization_metrics`, `admin_retired_routes`,
-`admin_token_permissions`, `api_keys`, `contact_email`, `credit_types`, `database_encryption` (and
-its directory), `object_encryption` (and its directory), `organization_deactivation`,
-`organization_model_access`, `usage_hourly`, `long_context_access`, `model_pricing_notices`,
-`model_routes`, `usage_admission`, `patroni_failover`.
-
-Deletable once their behavior has an equivalent in this tier (the platform answers admission and
-catalog, so the database setup they use is no longer needed): `check_api_key`, `usage_sink_routes`,
-`usage_recording`, `usage_chat_completions`, `usage_responses`, `billing_record_characterization`,
-`billing_and_models`, `privacy_settlement`, `usage_provider_attribution`, `unlisted_models`,
-`attestation_auth`, `client_disconnect`, `first_stream_event`, `request_priority`.
-
-Stay on the database until the code they cover is DB-free: `files`, `systemone`,
-`tinfoil_provider`, `chutes_catalog`, `external_providers`, `signature_verification`
-(the disconnect check and local fallback), `privacy_signatures`.

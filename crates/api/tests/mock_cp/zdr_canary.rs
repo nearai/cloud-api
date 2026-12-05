@@ -30,7 +30,7 @@
 //! key. NOT covered yet: `/v1/responses` and the other routes that read or write conversations
 //! (they need the database and stay in the database tier), embeddings, images, audio, rerank
 //! and score, model listing, and the signature reads. A new route that carries request content
-//! needs a case here, and this list is mirrored in `.claude/rules/privacy-logging.md`.
+//! needs a case here first.
 //!
 //! The cloud-platform calls are pinned per request as an exact multiset, not a set: a second
 //! admission or a per-item lookup fails, and a call that disappears fails too, so the list only

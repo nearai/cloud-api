@@ -89,7 +89,8 @@ by the deploy pipeline.
 The API has two mutually-exclusive auth methods:
 
 - **Admin auth** (admin access tokens `adm_…`, or a session access token of an
-  admin user) for `/v1/admin/*`.
+  admin user) for `/v1/admin/*`. This service no longer issues either token
+  type; tokens issued earlier are honored until they expire.
 - **API key auth** (`Authorization: Bearer sk-…`) for the data plane:
   chat completions, responses, and attestation.
 

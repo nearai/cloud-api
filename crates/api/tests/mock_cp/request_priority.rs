@@ -1,16 +1,16 @@
-// E2E tests for the organization's scheduler priority on inference requests.
-// The priority (`organizations.request_priority`) is written by the admin API and is
-// seeded here; the kept inference routes must forward the organization's value and
-// ignore whatever the client sends.
+//! The scheduler priority of a request is the organization's, as the platform grants it. The
+//! routes forward it to the provider and ignore whatever the client sends.
 
-use crate::common::*;
+use crate::common::E2E_QWEN_MODEL_NAME as MODEL;
+use crate::cp::{key, GrantFixture};
+use crate::stack::Stack;
 use serde_json::{json, Value};
 
 const ENDPOINTS: [&str; 3] = ["chat/completions", "completions", "responses"];
 
 fn request_body(endpoint: &str, stream: bool) -> Value {
     // Client-sent values must never reach the provider as the priority.
-    let mut body = json!({"model": E2E_QWEN_MODEL_NAME, "stream": stream,
+    let mut body = json!({"model": MODEL, "stream": stream,
         "priority": 999, "request_priority": 999, "max_tokens": 32});
     match endpoint {
         "chat/completions" => {
@@ -26,20 +26,19 @@ fn request_body(endpoint: &str, stream: bool) -> Value {
 }
 
 #[tokio::test]
-async fn priority_flows_through_chat_text_and_responses_and_client_values_are_ignored() {
-    let (server, _, mock, _) = setup_test_server_with_pool().await;
+async fn the_granted_priority_flows_through_chat_text_and_responses_and_client_values_are_ignored()
+{
+    let stack = Stack::start().await;
     for priority in [0, -2, 1000] {
-        // One organization per priority: the key's organization is cached after first use.
-        let org = setup_org_with_credits(&server, 100_000_000_000).await;
-        seeding::seed_request_priority(&org.id, priority).await;
-        let key = get_api_key_for_org(&server, org.id.clone()).await;
+        let api_key = key(&format!("priority{}", priority + 10));
+        let mut grant = GrantFixture::tenant();
+        grant.request_priority = priority;
+        stack.cp.grant(&api_key, &grant).await;
         for endpoint in ENDPOINTS {
             for stream in [false, true] {
-                let response = server
-                    .post(&format!("/v1/{endpoint}"))
-                    .add_header("Authorization", format!("Bearer {key}"))
+                let response = stack
+                    .post(&api_key, &format!("/v1/{endpoint}"), request_body(endpoint, stream))
                     .add_header("X-NearAI-Priority", "-1000")
-                    .json(&request_body(endpoint, stream))
                     .await;
                 assert_eq!(
                     response.status_code(),
@@ -47,7 +46,7 @@ async fn priority_flows_through_chat_text_and_responses_and_client_values_are_ig
                     "{endpoint}: {}",
                     response.text()
                 );
-                let params = mock.last_chat_params().await.unwrap();
+                let params = stack.provider.last_chat_params().await.unwrap();
                 assert_eq!(
                     params.request_priority, priority,
                     "{endpoint} stream={stream}"
@@ -72,30 +71,25 @@ async fn priority_flows_through_chat_text_and_responses_and_client_values_are_ig
 
 #[tokio::test]
 async fn concurrent_requests_of_different_priority_are_not_mixed_up() {
-    let (server, _, mock, _) = setup_test_server_with_pool().await;
-    let org = setup_org_with_credits(&server, 100_000_000_000).await;
-    seeding::seed_request_priority(&org.id, -2).await;
-    let key = get_api_key_for_org(&server, org.id.clone()).await;
-    let other = setup_org_with_credits(&server, 100_000_000_000).await;
-    let other_key = get_api_key_for_org(&server, other.id.clone()).await;
+    let stack = Stack::start().await;
+    let low_key = key("lowpriority");
+    let mut low = GrantFixture::tenant();
+    low.request_priority = -2;
+    stack.cp.grant(&low_key, &low).await;
+    let (other_key, _) = stack.tenant("defaultpriority").await;
 
-    let before = mock.chat_request_priority_log().await.len();
+    let before = stack.provider.chat_request_priority_log().await.len();
     let body = |marker: &str| {
-        json!({"model": E2E_QWEN_MODEL_NAME,
+        json!({"model": MODEL,
             "messages": [{"role": "user", "content": format!("synthetic concurrent test {marker}")}]})
     };
-    let first = server
-        .post("/v1/chat/completions")
-        .add_header("Authorization", format!("Bearer {key}"))
-        .json(&body("org-low"));
-    let second = server
-        .post("/v1/chat/completions")
-        .add_header("Authorization", format!("Bearer {other_key}"))
-        .json(&body("org-default"));
-    let (first, second) = tokio::join!(first, second);
+    let (first, second) = tokio::join!(
+        stack.chat(&low_key, body("org-low")),
+        stack.chat(&other_key, body("org-default"))
+    );
     first.assert_status_ok();
     second.assert_status_ok();
-    let seen = mock.chat_request_priority_log().await[before..].to_vec();
+    let seen = stack.provider.chat_request_priority_log().await[before..].to_vec();
     let priority_for = |marker: &str| {
         let matches: Vec<i32> = seen
             .iter()

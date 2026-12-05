@@ -663,12 +663,13 @@ async fn assert_chutes_stream_signature_routing(near_fallback: bool, leading_con
                 "chutes",
                 "{case}"
             );
-        } else {
-            assert!(
-                response.headers().get("inference-id").is_none(),
-                "{case}: exercise the bounded-peek path without a known chat ID"
-            );
         }
+        // Every response names its request, whether or not a chat ID was seen.
+        assert_eq!(
+            response.headers().get("inference-id"),
+            response.headers().get("x-request-id"),
+            "{case}"
+        );
 
         let params = chutes
             .last_chat_params()

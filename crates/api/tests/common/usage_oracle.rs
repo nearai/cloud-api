@@ -284,6 +284,17 @@ pub async fn billed_costs(org_id: &str, inference_ids: &[Uuid]) -> HashMap<Uuid,
         .collect()
 }
 
+/// The recorded cost of the organization's newest usage row, 0 when it has none. The response
+/// headers carry the request id, not the usage record's id, so a test that made one request
+/// for the organization reads its cost here.
+pub async fn latest_billed_cost(org_id: &str) -> i64 {
+    usage_history(org_id, 1, 0)
+        .await
+        .data
+        .first()
+        .map_or(0, |entry| entry.total_cost)
+}
+
 /// The recorded cost of one inference, 0 when the organization has no usage row for it.
 pub async fn billed_cost(org_id: &str, inference_id: Uuid) -> i64 {
     billed_costs(org_id, &[inference_id])

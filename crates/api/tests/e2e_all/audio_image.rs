@@ -1100,9 +1100,8 @@ async fn test_audio_output_with_encryption_headers() {
         "Expected SSE streaming response"
     );
 
-    // Check for Inference-Id header (used for signature retrieval)
-    let inference_id = response.headers().get("inference-id");
-    println!("Inference-Id header: {:?}", inference_id);
+    // The response names its request in Inference-Id.
+    assert_minted_request_id(&response);
 
     // Allow background tasks to complete
     tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;

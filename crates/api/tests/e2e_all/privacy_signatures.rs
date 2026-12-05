@@ -114,6 +114,19 @@ impl Fixture {
         assert!(self.pool.get_provider_by_chat_id(id).await.is_none());
     }
 
+    /// The inference id of the organization's one usage record.
+    async fn recorded_inference_id(&self) -> uuid::Uuid {
+        let client = self.database.pool().get().await.unwrap();
+        client
+            .query_one(
+                "SELECT inference_id FROM organization_usage_log WHERE organization_id=$1",
+                &[&self.org_id],
+            )
+            .await
+            .unwrap()
+            .get("inference_id")
+    }
+
     async fn check_billing(&self, inference_id: uuid::Uuid, id: Option<&str>, tokens: i32) {
         let client = self.database.pool().get().await.unwrap();
         let rows=client.query("SELECT inference_id, provider_request_id, input_tokens, output_tokens, total_cost FROM organization_usage_log WHERE organization_id=$1", &[&self.org_id]).await.unwrap();
@@ -171,10 +184,7 @@ async fn verify_endpoint(path: &str) {
             let body: Value = response.json();
             assert_eq!(body["id"], id);
             let inference_id = services::completions::hash_inference_id_to_uuid(&id);
-            assert_eq!(
-                response.header("Inference-Id"),
-                inference_id.to_string().as_str()
-            );
+            assert_minted_request_id(&response);
             assert!(!response.headers().contains_key("x-generation-id"));
             assert!(!response.headers().contains_key("x-signature-id"));
             let forwarded = fixture.requests.lock().unwrap()[0].clone();
@@ -221,8 +231,10 @@ async fn missing_or_invalid_upstream_ids_preserve_legacy_results_and_usage() {
             } else {
                 assert!(response.json::<Value>().get("id").is_none());
             }
-            let inference_id =
-                uuid::Uuid::parse_str(response.header("inference-id").to_str().unwrap()).unwrap();
+            assert_minted_request_id(&response);
+            // The usage record keeps its own random identity; the response header is the
+            // request id.
+            let inference_id = fixture.recorded_inference_id().await;
             assert_eq!(inference_id.get_version_num(), 4);
             fixture.check_billing(inference_id, None, 7).await;
             let client = fixture.database.pool().get().await.unwrap();
@@ -246,7 +258,7 @@ async fn upstream_errors_do_not_create_receipts_or_usage() {
         let fixture = Fixture::new(upstream(Some(&id), false), ProviderTier::Near, true).await;
         let response = fixture.post(path, &fixture.request(false)).await;
         assert_eq!(response.status_code(), 422);
-        assert!(!response.headers().contains_key("inference-id"));
+        assert_minted_request_id(&response);
         let client = fixture.database.pool().get().await.unwrap();
         let usage: i64 = client
             .query_one(
@@ -373,12 +385,11 @@ async fn usage_timeout_retries_before_success_with_the_same_billing_id() {
                     tx.rollback().await.unwrap();
                 }
             );
-            // The response can advertise billing only after the retry has
-            // persisted the row under the same inference ID.
+            // The usage row is persisted by the retry under its own inference ID.
             assert_eq!(response.status_code(), 200, "{}", response.text());
             assert!(started.elapsed() >= Duration::from_secs(5));
-            let inference_id =
-                uuid::Uuid::parse_str(response.header("inference-id").to_str().unwrap()).unwrap();
+            assert_minted_request_id(&response);
+            let inference_id = fixture.recorded_inference_id().await;
             if let Some(id) = &id {
                 assert_eq!(
                     inference_id,

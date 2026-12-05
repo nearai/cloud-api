@@ -276,21 +276,15 @@ async fn test_external_provider_billing_recorded() {
         completion_response.text()
     );
 
-    // Extract Inference-Id header
-    let inference_id = completion_response
-        .headers()
-        .get("Inference-Id")
-        .expect("Missing Inference-Id header")
-        .to_str()
-        .unwrap();
-    let inference_uuid = uuid::Uuid::parse_str(inference_id).unwrap();
+    // The response header is the request id; the cost is read from the usage record.
+    assert_minted_request_id(&completion_response);
 
     // Wait for async usage recording
     tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
 
     // The recorded cost
     assert!(
-        usage_oracle::billed_cost(&org.id, inference_uuid).await > 0,
+        usage_oracle::latest_billed_cost(&org.id).await > 0,
         "External provider completion should have positive cost"
     );
 }

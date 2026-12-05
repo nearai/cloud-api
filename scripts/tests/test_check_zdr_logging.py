@@ -1,6 +1,7 @@
 """Cases for the static zero-retention logging guard; no network needed."""
 
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -114,6 +115,87 @@ class TestPaths(unittest.TestCase):
             "crates/a/src/contest/x.rs",
         ]:
             self.assertFalse(guard.is_test_path(Path(path)), path)
+
+
+class FailClosed(unittest.TestCase):
+    def test_unbalanced_or_unparseable_macros_are_findings(self):
+        for code in [
+            'tracing::info!("never closed", a.b;\nfn f() {}',
+            'info!("x"; }',
+            'warn!("a", (b, c);',
+            'info!("unterminated string, request);',
+        ]:
+            reasons = [f[2] for f in guard.scan_text("crates/x/src/lib.rs", code)]
+            self.assertTrue(any("do not balance" in r for r in reasons), code)
+
+    def test_unbalanced_macro_exits_non_zero(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "crates" / "x" / "src"
+            src.mkdir(parents=True)
+            (src / "lib.rs").write_text('fn f() { info!("oops", a.b; }\n')
+            self.assertEqual(guard.main(["--root", tmp]), 1)
+
+    def test_unreadable_file_exits_non_zero(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "crates" / "x" / "src"
+            src.mkdir(parents=True)
+            (src / "lib.rs").write_bytes(b"\xff\xfe fn f() {}")
+            self.assertEqual(guard.main(["--root", tmp]), 1)
+
+    def test_literals_do_not_confuse_the_scan(self):
+        for code in [
+            'info!("quote {}", \'"\');',
+            'info!(r#"raw "quoted" )"#);',
+            'info!("url http://x/y", n);  // trailing )',
+            'info!("a /* not a comment */ b", n);',
+            'let s = "info!(request = ?request"; let t = 1;',
+        ]:
+            self.assertEqual(guard.scan_text("crates/x/src/lib.rs", code), [], code)
+        self.assertTrue(flagged('info!("{}", \'"\'); warn!(request = ?request);'))
+
+    def test_other_bracket_styles_and_multiline_macros(self):
+        for code in [
+            'info! { request = ?request, "x" }',
+            'tracing::debug![request = ?request];',
+            'tracing::info!(\n    org = %org,\n    request = ?request,\n    "handled"\n);',
+            'debug!(\n    "got {:?}",\n    body\n);',
+        ]:
+            self.assertTrue(flagged(code), code)
+        self.assertFalse(flagged('info!(\n    org = %org,\n    count = items.len(),\n    "handled"\n);'))
+
+
+class Instrument(unittest.TestCase):
+    def test_skip_without_skip_all_is_flagged(self):
+        self.assertTrue(flagged("#[instrument(skip(self))]\nasync fn f(&self, request: Req) {}"))
+        self.assertTrue(flagged("#[tracing::instrument(\n    level = \"debug\",\n    skip(a, b)\n)]\nfn f() {}"))
+
+    def test_fields_that_record_content_are_flagged(self):
+        for code in [
+            "#[instrument(skip_all, fields(req = ?request))]\nfn f() {}",
+            "#[instrument(skip_all, fields(m = %request.messages))]\nfn f() {}",
+            "#[instrument(\n    skip_all,\n    fields(\n        org = %org,\n        body = ?body,\n    )\n)]\nfn f() {}",
+            "#[instrument(skip_all, fields(p = prompt))]\nfn f() {}",
+        ]:
+            self.assertTrue(flagged(code), code)
+
+    def test_ret_is_flagged_and_err_in_handler_paths(self):
+        self.assertTrue(flagged("#[instrument(skip_all, ret)]\nfn f() {}"))
+        self.assertFalse(flagged("#[instrument(skip_all, err)]\nfn f() {}"))
+        self.assertTrue(flagged("#[instrument(skip_all, err)]\nfn f() {}", HANDLER))
+
+    def test_cfg_attr_instrument_is_checked(self):
+        self.assertTrue(flagged('#[cfg_attr(feature = "trace", tracing::instrument)]\nfn f() {}'))
+        self.assertFalse(flagged('#[cfg_attr(feature = "trace", tracing::instrument(skip_all))]\nfn f() {}'))
+
+    def test_safe_instrument_forms_pass(self):
+        for code in [
+            "#[instrument(skip_all, fields(org = %org_id, count = items.len()))]\nfn f() {}",
+            "#[tracing::instrument(\n    skip_all,\n    fields(model = %request.model, n = ?arr[0])\n)]\nfn f() {}",
+        ]:
+            self.assertFalse(flagged(code), code)
+
+    def test_unbalanced_attribute_is_a_finding(self):
+        self.assertTrue(flagged("#[instrument(skip_all\nfn f() {}"))
 
 
 class Repository(unittest.TestCase):

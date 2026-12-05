@@ -332,19 +332,6 @@ async fn routes_that_are_not_metered_ask_for_the_identity_scope_only() {
         "placeholder: {}",
         response.text()
     );
-    let response = server
-        .post("/v1/billing/costs")
-        .add_header("Authorization", &auth)
-        .json(&serde_json::json!({"requestIds": [uuid::Uuid::new_v4()]}))
-        .await;
-    assert_ne!(response.status_code(), 402, "billing: {}", response.text());
-    assert_ne!(response.status_code(), 401);
-    let response = server
-        .get("/v1/files")
-        .add_header("Authorization", &auth)
-        .await;
-    assert_ne!(response.status_code(), 402, "files: {}", response.text());
-    assert_ne!(response.status_code(), 401);
 
     // A metered route keeps the full check.
     let response = server

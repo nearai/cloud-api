@@ -31,12 +31,6 @@ async fn server(
     ring: Arc<ObjectKeyRing>,
 ) -> (ObjectTestServer, Arc<database::Database>) {
     let (inner, database) = setup_test_server_with_domain_services(move |services, database| {
-        services.files_service = Arc::new(services::files::FileServiceImpl::new(
-            Arc::new(database::repositories::FileRepository::new(
-                database.pool().clone(),
-            )),
-            storage.clone(),
-        ));
         services.object_encryption_state =
             ObjectEncryptionState::new(database.pool().clone(), storage, ring);
     })
@@ -95,25 +89,21 @@ async fn job(server: &ObjectTestServer, mode: &str) -> Value {
     wait(server, response.json::<Value>()["job_id"].as_str().unwrap()).await
 }
 
-async fn content(server: &TestServer, file_id: &str, key: &str) {
-    let response = server
-        .get(&format!("/v1/files/{file_id}/content"))
-        .add_header("Authorization", format!("Bearer {key}"))
-        .await;
-    assert_eq!(response.status_code(), 200);
-    assert_eq!(response.as_bytes(), b"retained content".as_slice());
+async fn content(storage: &dyn StorageTrait, key: &str) {
+    assert_eq!(
+        storage.download(key).await.unwrap(),
+        b"retained content".as_slice()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn rotation_retains_file_reads_and_verifies_after_previous_key_removal() {
+async fn rotation_retains_object_reads_and_verifies_after_previous_key_removal() {
     let ring = ring();
     let storage = Arc::new(MockStorage::new_with_ring(ring.clone()));
-    let (server, database) = server(storage.clone(), ring.clone()).await;
-    let (api_key, owner) = create_org_and_api_key(&server).await;
-    let repository = database::repositories::FileRepository::new(database.pool().clone());
+    let (server, _database) = server(storage.clone(), ring.clone()).await;
     let mut files = Vec::new();
     for _ in 0..3 {
-        let storage_key = format!("{}/{}", owner.workspace_id, Uuid::new_v4());
+        let storage_key = format!("{}/{}", Uuid::new_v4(), Uuid::new_v4());
         storage
             .seed_raw(
                 &storage_key,
@@ -122,28 +112,15 @@ async fn rotation_retains_file_reads_and_verifies_after_previous_key_removal() {
                 "text/plain",
             )
             .unwrap();
-        let file = repository
-            .create(services::files::CreateFileParams {
-                filename: "rotation.txt".into(),
-                bytes: 16,
-                content_type: "text/plain".into(),
-                purpose: "user_data".into(),
-                storage_key: storage_key.clone(),
-                workspace_id: owner.workspace_id.parse().unwrap(),
-                uploaded_by_api_key_id: owner.id.parse().unwrap(),
-                expires_at: None,
-            })
-            .await
-            .unwrap();
-        files.push((format!("file-{}", file.id), storage_key));
+        files.push(storage_key);
     }
-    content(&server, &files[0].0, &api_key).await;
+    content(storage.as_ref(), &files[0]).await;
     let scan = post(&server, "scan", json!({})).await;
     assert_eq!(scan.status_code(), 200);
     assert_eq!(scan.json::<Value>()["totals"]["by_key_id"]["none"], 3);
     let dry_run = job(&server, "dry_run").await;
     assert_eq!(dry_run["progress"]["total"], 3);
-    for (_, key) in &files {
+    for key in &files {
         assert_eq!(storage.object_key_id(key).await.unwrap(), None);
     }
     let execute = job(&server, "execute").await;
@@ -163,9 +140,9 @@ async fn rotation_retains_file_reads_and_verifies_after_previous_key_removal() {
 
     let write_only = Arc::new(ObjectKeyRing::new("s3-v2".into(), [9; 32], vec![]).unwrap());
     let write_storage = Arc::new(storage.with_key_ring(write_only.clone()));
-    let (new_server, _) = self::server(write_storage, write_only).await;
-    for (file_id, _) in &files {
-        content(&new_server, file_id, &api_key).await;
+    let (new_server, _) = self::server(write_storage.clone(), write_only).await;
+    for key in &files {
+        content(write_storage.as_ref(), key).await;
     }
     let verification = post(&new_server, "verify", json!({})).await;
     let result = wait(

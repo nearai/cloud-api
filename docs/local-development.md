@@ -3,7 +3,7 @@
 This guide walks through running the cloud-api locally and exercising the
 HTTP surface end-to-end with `curl`. It complements the quick-start in the
 top-level [`README.md`](../README.md) by covering the mock-auth flow, the
-full org → workspace → API key path, and how to point local cloud-api at
+API-key path to an inference request, and how to point local cloud-api at
 real inference backends.
 
 > **Privacy note**: cloud-api runs in a TEE in production. The
@@ -88,13 +88,15 @@ by the deploy pipeline.
 
 The API has two mutually-exclusive auth methods:
 
-- **Session auth** (cookies / `Authorization: Bearer rt_…`) for the
-  management plane: organizations, workspaces, users, API keys.
+- **Admin auth** (admin access tokens `adm_…`, or a session access token of an
+  admin user) for `/v1/admin/*`.
 - **API key auth** (`Authorization: Bearer sk-…`) for the data plane:
-  chat completions, responses, temporary File migration access,
-  and attestation.
+  chat completions, responses, and attestation.
 
-### Mock session auth (no real OAuth)
+Account, organization, workspace, API key, usage, billing and sign-in endpoints
+are served by cloud-platform; here they answer `410 Gone`.
+
+### Mock session auth
 
 When `AUTH_MOCK=true`, the API accepts any session token starting with
 `rt_`. The mock service always returns the seeded user
@@ -103,10 +105,10 @@ suffix after `rt_` parses as a UUID, that UUID is used as the effective
 `user_id`; otherwise it falls back to the seeded admin
 (`11111111-1111-1111-1111-111111111111`).
 
-> **Heads-up**: a *random* UUID will pass auth but blow up the moment
-> you create an org — `organization_members.user_id` is a foreign key
-> on `users(id)`, and only the seeded UUID exists in `users`. Use one
-> of the two patterns below.
+> **Heads-up**: a *random* UUID will pass auth but fail any write that
+> references the user — for example `organization_members.user_id` is a
+> foreign key on `users(id)`, and only the seeded UUID exists in `users`.
+> Use one of the two patterns below.
 
 Two ways to mint a token:
 
@@ -145,88 +147,30 @@ Authorization: Bearer $SESSION
 User-Agent: Mock User Agent
 ```
 
-The `User-Agent: Mock User Agent` header is **only** required for
-refresh-token endpoints (`POST /v1/users/me/access-tokens` and the
-auth callback). For ordinary management endpoints, mock auth accepts
-any `rt_…` Bearer regardless of User-Agent. Setting it everywhere is
-harmless and makes the curl examples uniform.
-
-### Real OAuth (optional)
-
-To test the OAuth flow locally, set `AUTH_MOCK=false` and configure
-`GITHUB_CLIENT_ID` / `GITHUB_CLIENT_SECRET` (or the Google equivalents)
-against an OAuth app whose callback URL is
-`http://localhost:3000/v1/auth/callback`. Visit `/v1/auth/login` to start
-the flow.
-
-### Same-email OAuth sign-in
-
-Accounts are identified by their OAuth provider and provider user ID. A new Google
-or GitHub identity automatically links to an existing active account on the other
-provider only when both the incoming identity and the account's original identity
-verify the same email and are authoritative for it. For Google this requires a
-Gmail address or a nonempty `hd` returned by Google's userinfo endpoint for a
-verified Google Workspace account. For a verified third-party Google email without
-`hd`, sign-in returns a conflict with guidance to use the original provider.
-See [Google's email-authority rules](https://developers.google.com/identity/sign-in/web/backend-auth).
-Sign-in then uses the existing account and its resources.
-Existing identities remain authoritative; separately registered accounts are not
-merged. If automatic linking is not allowed, a conflicting email returns `409`
-with `error: "oauth_provider_conflict"`, `existing_provider`, and an
-`error_description` naming the original sign-in method.
-
-Migrated identities with unknown verification or authority require an authoritative,
-verified sign-in through the original provider before automatic linking is available.
-When that evidence is unavailable, continue signing in through the original
-provider. Different-email identities are not linked.
-
-When the login request includes an allowed `frontend_callback`, this conflict
-instead redirects to that callback with the same three fields in the URL
-fragment. Frontend callbacks should check `error` before reading tokens, display
-the description, and offer sign-in with `existing_provider`. Conflict responses
-contain no tokens and do not create a session. Other callback errors retain their
-existing response handling.
+Mock auth accepts any `rt_…` Bearer regardless of User-Agent. Setting the
+header everywhere is harmless and makes the curl examples uniform.
 
 ## 4. End-to-end walkthrough
 
-This sequence creates an organization, workspace, and API key with
-session auth, then makes an inference request with the resulting API key.
-It assumes `make dev` is running and `$SESSION` is exported.
+This sequence makes an inference request with an API key. It assumes
+`make dev` is running.
+
+API keys are created in cloud-platform. A local database has no route that
+creates one: insert the organization, workspace and key rows with SQL (the key
+is stored as its SHA-256 hash; `crates/api/tests/common/seeding.rs` shows the
+rows the tests write) and export the plaintext key:
 
 ```bash
 BASE=http://localhost:3000
-AUTH=(-H "Authorization: Bearer $SESSION" -H "User-Agent: Mock User Agent")
-
-# 1. Confirm the seeded admin is wired up
-curl -s "$BASE/v1/organizations" "${AUTH[@]}" | jq .
-
-# 2. Create an organization
-ORG_ID=$(curl -s "$BASE/v1/organizations" "${AUTH[@]}" \
-  -H 'Content-Type: application/json' \
-  -d '{"name":"local-dev","description":"manual testing"}' \
-  | jq -r .id)
-echo "org=$ORG_ID"
-
-# 3. Reuse the default workspace — `POST /v1/organizations` already
-#    creates one named `default`. Posting another with the same name
-#    would conflict on the (organization_id, name) unique index.
-WS_ID=$(curl -s "$BASE/v1/organizations/$ORG_ID/workspaces" "${AUTH[@]}" \
-  | jq -r '.workspaces[] | select(.name == "default") | .id')
-echo "workspace=$WS_ID"
-
-# 4. Mint an API key — capture the plaintext `key` field, it is shown once.
-API_KEY=$(curl -s "$BASE/v1/workspaces/$WS_ID/api-keys" "${AUTH[@]}" \
-  -H 'Content-Type: application/json' \
-  -d '{"name":"local-test"}' \
-  | jq -r .key)
+API_KEY=sk-...   # the plaintext key whose hash you inserted
 echo "api_key=$API_KEY"
 
-# 5. List models visible to that workspace (note: empty until backends
+# 1. List models visible to that workspace (note: empty until backends
 #    are wired up — see §5).
 curl -s "$BASE/v1/models" \
   -H "Authorization: Bearer $API_KEY" | jq .
 
-# 6. Make a chat completion (also requires backends — see §5).
+# 2. Make a chat completion (also requires backends — see §5).
 curl -s "$BASE/v1/chat/completions" \
   -H "Authorization: Bearer $API_KEY" \
   -H 'Content-Type: application/json' \
@@ -237,8 +181,8 @@ curl -s "$BASE/v1/chat/completions" \
   }' | jq .
 ```
 
-> Newly-created API keys can take up to 10 seconds to be picked up by the
-> in-memory cache. If step 5 returns 401, retry after a short pause.
+> New API keys can take up to 10 seconds to be picked up by the
+> in-memory cache. If step 1 returns 401, retry after a short pause.
 
 ## 5. Wiring up inference backends
 
@@ -297,13 +241,9 @@ Provider refresh runs every 300s by default
 
 | Endpoint                                    | Auth     | Notes                                                       |
 | ------------------------------------------- | -------- | ----------------------------------------------------------- |
-| `POST /v1/organizations`                    | session  | Body: `{"name": "...", "description": "..."}`               |
-| `POST /v1/organizations/{id}/workspaces`    | session  | Same body shape                                             |
-| `POST /v1/workspaces/{id}/api-keys`         | session  | Returns plaintext `key` — store it, it isn't shown again    |
 | `GET  /v1/models`                           | public   | OpenAI-compatible model catalog with pricing metadata       |
 | `POST /v1/chat/completions`                 | API key  | OpenAI-compatible. Add `"stream": true` for SSE             |
 | `POST /v1/responses`                        | API key  | Stateless `store: false` inference; client-managed function/custom tools and namespaces |
-| `GET /v1/files`, `GET /v1/files/{id}`, `GET /v1/files/{id}/content`, `DELETE /v1/files/{id}` | API key | Temporary workspace-scoped migration routes; only per-file deletion remains enabled |
 | `GET  /v1/attestation/report`               | API key  | TEE attestation (503 outside a CVM unless `DEV=true` in debug builds) |
 | `GET  /v1/attestation/ita-token`            | public   | Intel Trust Authority JWT wrapper (requires ITA env vars)   |
 | `GET  /v1/signature/{chat_id}`              | API key  | Per-completion and `resp_*` signature lookup                |
@@ -409,16 +349,7 @@ no longer supported: a request that declares an `mcp` tool returns 400
 remain available.
 
 Responses itself rejects conversation linkage, response history, and file
-input. During the temporary migration/export window, the authenticated,
-workspace-scoped migration routes remain available:
-
-- `GET /v1/files`, `GET /v1/files/{id}`, `GET /v1/files/{id}/content`, and
-  `DELETE /v1/files/{id}`.
-
-These routes preserve existing retrieval behavior and keep per-resource
-deletion available to support existing account deletion; they are not a new
-export API. They send `Cache-Control: no-store`. Upload and every other File
-mutation return `410 Gone`.
+input. The `/v1/files` endpoints are not registered and answer `404`.
 
 ## 7. Troubleshooting
 
@@ -426,10 +357,9 @@ mutation return `410 Gone`.
 The seeder reads `crates/database/src/seed/` relative to the current
 directory. Run `make dev` from the repo root.
 
-**401 on management endpoints with mock auth**
+**401 on admin endpoints with mock auth**
 Confirm `AUTH_MOCK=true` in the local env and that the Bearer token
-starts with `rt_`. The `User-Agent: Mock User Agent` header is only
-required for refresh-token endpoints (e.g. `POST /v1/users/me/access-tokens`).
+starts with `rt_`.
 
 **403 on `/v1/admin/*` with mock auth**
 The seeded mock user is `admin@test.com`. `AUTH_ADMIN_EMAILS` has no default

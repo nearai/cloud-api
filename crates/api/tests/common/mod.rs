@@ -11,6 +11,7 @@ pub mod fake_ita;
 pub mod ita_evidence;
 pub mod ita_server;
 pub mod seeding;
+pub mod usage_oracle;
 pub mod usage_views;
 
 pub use db_setup::MOCK_USER_ID;
@@ -24,7 +25,6 @@ use api::{
 use base64::Engine;
 use config::ApiConfig;
 use database::Database;
-use jiff::Timestamp;
 pub use services::auth::ports::MOCK_USER_AGENT;
 use services::auth::AccessTokenClaims;
 use services::usage::ModelPricing;
@@ -165,26 +165,6 @@ pub fn test_config() -> ApiConfig {
 
 pub fn get_session_id() -> String {
     format!("rt_{MOCK_USER_ID}")
-}
-
-pub async fn get_access_token_from_refresh_token(
-    server: &axum_test::TestServer,
-    refresh_token: String,
-) -> String {
-    let response = server
-        .post("/v1/users/me/access-tokens")
-        .add_header("Authorization", format!("Bearer {refresh_token}"))
-        .add_header("User-Agent", MOCK_USER_AGENT)
-        .await;
-
-    assert_eq!(
-        response.status_code(),
-        200,
-        "Failed to refresh access token"
-    );
-
-    let refresh_response = response.json::<api::models::AccessAndRefreshTokenResponse>();
-    refresh_response.access_token
 }
 
 pub fn use_real_providers() -> bool {
@@ -591,21 +571,21 @@ pub async fn assert_mock_user_in_db(database: &Arc<Database>) {
     assert_eq!(email, "admin@test.com", "shared mock user email changed");
 }
 
-pub async fn create_org(server: &axum_test::TestServer) -> api::models::OrganizationResponse {
+pub async fn create_org(server: &axum_test::TestServer) -> usage_views::OrganizationResponse {
     create_org_with_session(server, &get_session_id()).await
 }
 
 pub async fn create_org_with_session(
     _server: &axum_test::TestServer,
     session_id: &str,
-) -> api::models::OrganizationResponse {
+) -> usage_views::OrganizationResponse {
     seeding::seed_organization(session_id).await
 }
 
 pub async fn setup_org_with_credits(
     server: &axum_test::TestServer,
     amount_nano_dollars: i64,
-) -> api::models::OrganizationResponse {
+) -> usage_views::OrganizationResponse {
     setup_org_with_credits_and_session(server, amount_nano_dollars, &get_session_id()).await
 }
 
@@ -613,7 +593,7 @@ pub async fn setup_org_with_credits_and_session(
     server: &axum_test::TestServer,
     amount_nano_dollars: i64,
     session_id: &str,
-) -> api::models::OrganizationResponse {
+) -> usage_views::OrganizationResponse {
     setup_org_with_credits_and_session_and_email(
         server,
         amount_nano_dollars,
@@ -628,7 +608,7 @@ pub async fn setup_org_with_credits_and_session_and_email(
     amount_nano_dollars: i64,
     session_id: &str,
     email: &str,
-) -> api::models::OrganizationResponse {
+) -> usage_views::OrganizationResponse {
     let org = create_org_with_session(server, session_id).await;
     seeding::seed_credit_limit(
         session_id,
@@ -670,7 +650,7 @@ pub async fn add_credits_with_type(
 pub async fn list_workspaces(
     server: &axum_test::TestServer,
     org_id: String,
-) -> Vec<api::routes::workspaces::WorkspaceResponse> {
+) -> Vec<usage_views::WorkspaceResponse> {
     list_workspaces_with_session(server, org_id, &get_session_id()).await
 }
 
@@ -678,7 +658,7 @@ pub async fn list_workspaces_with_session(
     _server: &axum_test::TestServer,
     org_id: String,
     _session_id: &str,
-) -> Vec<api::routes::workspaces::WorkspaceResponse> {
+) -> Vec<usage_views::WorkspaceResponse> {
     seeding::seed_list_workspaces(&org_id).await
 }
 
@@ -686,7 +666,7 @@ pub async fn create_api_key_in_workspace(
     server: &axum_test::TestServer,
     workspace_id: String,
     name: String,
-) -> api::models::ApiKeyResponse {
+) -> usage_views::ApiKeyResponse {
     create_api_key_in_workspace_with_session(server, workspace_id, name, &get_session_id()).await
 }
 
@@ -695,7 +675,7 @@ pub async fn create_api_key_in_workspace_with_session(
     workspace_id: String,
     name: String,
     session_id: &str,
-) -> api::models::ApiKeyResponse {
+) -> usage_views::ApiKeyResponse {
     seeding::seed_api_key(&workspace_id, name, session_id).await
 }
 
@@ -722,7 +702,7 @@ pub async fn get_api_key_for_org_with_session(
 
 pub async fn create_org_and_api_key(
     server: &axum_test::TestServer,
-) -> (String, api::models::ApiKeyResponse) {
+) -> (String, usage_views::ApiKeyResponse) {
     let org = create_org(server).await;
     let workspaces = list_workspaces(server, org.id.clone()).await;
     let workspace = workspaces.first().unwrap();
@@ -779,14 +759,6 @@ pub fn e2e_qwen_model_pricing_with_cache() -> ModelPricing {
 
 pub async fn setup_glm_model(_server: &axum_test::TestServer) -> String {
     E2E_GLM_MODEL_NAME.to_string()
-}
-
-/// Get or create the web_search platform service (for E2E tests).
-/// Uses cost_per_unit = 1_000_000 nano-USD per request when created.
-pub async fn get_or_create_web_search_service(
-    _server: &axum_test::TestServer,
-) -> api::models::ServiceResponse {
-    seeding::seed_web_search_service().await
 }
 
 pub async fn setup_deepseek_model(_server: &axum_test::TestServer) -> String {
@@ -1255,84 +1227,4 @@ pub mod mock_prompts {
     pub fn build_simple_prompt(user_content: &str) -> String {
         user_content.to_string()
     }
-}
-
-use near_kit::standards::nep413::SignMessageParams;
-use rand::RngExt;
-
-pub const NEAR_TEST_ACCOUNT: &str = "testuser.near";
-
-fn near_test_public_key() -> String {
-    // Use a valid curve point so malformed-key rejection does not mask auth checks.
-    near_kit::signer::SecretKey::ed25519_from_bytes([7; 32])
-        .public_key()
-        .to_string()
-}
-
-fn generate_test_signature() -> String {
-    use base64::prelude::*;
-    let sig_bytes = vec![0u8; 64];
-    BASE64_STANDARD.encode(&sig_bytes)
-}
-
-/// Create NEP-413 nonce with timestamp offset in milliseconds.
-pub fn create_near_test_nonce(timestamp_offset_ms: i64) -> Vec<u8> {
-    let now_ms = Timestamp::now().as_millisecond();
-    let nonce_timestamp_ms = (now_ms + timestamp_offset_ms) as u64;
-    let mut nonce = Vec::with_capacity(32);
-    nonce.extend_from_slice(&nonce_timestamp_ms.to_be_bytes());
-
-    let mut rng = rand::rng();
-    let mut random_bytes = [0u8; 24];
-    rng.fill(&mut random_bytes);
-    nonce.extend_from_slice(&random_bytes);
-
-    nonce
-}
-
-pub fn create_near_test_payload(timestamp_offset_ms: i64) -> SignMessageParams {
-    let nonce = create_near_test_nonce(timestamp_offset_ms);
-
-    SignMessageParams {
-        message: "Sign in to NEAR AI Cloud".to_string(),
-        nonce: nonce.try_into().expect("Nonce should be 32 bytes"),
-        recipient: "cloud.near.ai".to_string(),
-        callback_url: None,
-        state: None,
-    }
-}
-
-pub fn create_near_auth_request_json(
-    account_id: &str,
-    timestamp_offset_ms: i64,
-) -> serde_json::Value {
-    let payload = create_near_test_payload(timestamp_offset_ms);
-
-    serde_json::json!({
-        "signed_message": {
-            "accountId": account_id,
-            "publicKey": near_test_public_key(),
-            "signature": generate_test_signature(),
-        },
-        "payload": {
-            "message": payload.message,
-            "nonce": payload.nonce.to_vec(),
-            "recipient": payload.recipient,
-            "callbackUrl": serde_json::Value::Null,
-        }
-    })
-}
-
-pub async fn test_near_login(
-    server: &axum_test::TestServer,
-    account_id: &str,
-    timestamp_offset_ms: i64,
-) -> axum_test::TestResponse {
-    let request_body = create_near_auth_request_json(account_id, timestamp_offset_ms);
-
-    server
-        .post("/v1/auth/near")
-        .add_header("User-Agent", MOCK_USER_AGENT)
-        .json(&request_body)
-        .await
 }

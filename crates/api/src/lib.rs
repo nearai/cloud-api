@@ -347,11 +347,8 @@ pub async fn init_domain_services_with_cloud_platform(
     if cloud_platform.is_some() {
         database::cp_client::client::mark_configured();
     }
-    let cloud_platform_catalog = cloud_platform::catalog_models(
-        models_repo.clone() as Arc<dyn services::models::ModelsRepository>,
-        cloud_platform.as_ref(),
-        Some(metrics_service.clone()),
-    );
+    let cloud_platform_catalog =
+        cloud_platform::catalog_models(cloud_platform.as_ref(), Some(metrics_service.clone()));
     let catalog_models = cloud_platform::models_repository(
         models_repo.clone() as Arc<dyn services::models::ModelsRepository>,
         cloud_platform_catalog.as_ref(),
@@ -1540,9 +1537,7 @@ pub fn build_gateway_routes(
 /// API-key middleware. Mounted under `/v1/internal/*` after the global
 /// `/v1` nest. Routes: `POST /internal/usage` (inference-proxy's
 /// service-token usage reporter), `GET /internal/models` (the model
-/// catalog including unlisted models, for a gateway lane) and
-/// `GET /internal/model-access` (which organizations may use each unlisted
-/// model, for a gateway lane that enforces access itself). Further internal
+/// catalog including unlisted models, for a gateway lane). Further internal
 /// endpoints can be added here without touching the sk-auth stack.
 pub fn build_internal_routes(app_state: AppState) -> Router {
     Router::new()
@@ -1553,10 +1548,6 @@ pub fn build_internal_routes(app_state: AppState) -> Router {
         .route(
             "/internal/models",
             get(crate::routes::completions::models_internal),
-        )
-        .route(
-            "/internal/model-access",
-            get(crate::routes::completions::model_access_internal),
         )
         .with_state(app_state)
 }

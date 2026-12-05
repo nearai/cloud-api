@@ -52,13 +52,11 @@ pub fn build(
 
 /// The catalog adapter, when configured.
 pub fn catalog_models(
-    local: Arc<dyn ModelsRepository>,
     cloud_platform: Option<&CloudPlatform>,
     metrics: Option<Arc<dyn MetricsServiceTrait>>,
 ) -> Option<Arc<CatalogModels>> {
     cloud_platform.map(|cp| {
         Arc::new(CatalogModels::new(
-            local,
             cp.client.clone(),
             cp.catalog_ttl,
             cp.catalog_max_stale,
@@ -257,7 +255,7 @@ mod tests {
     fn unconfigured_builds_nothing_and_keeps_every_local_implementation() {
         assert!(build(None, metrics()).unwrap().is_none());
         let local_models: Arc<dyn ModelsRepository> = Arc::new(NoModels);
-        assert!(catalog_models(local_models.clone(), None, None).is_none());
+        assert!(catalog_models(None, None).is_none());
         let chosen = models_repository(local_models.clone(), None);
         assert!(Arc::ptr_eq(&chosen, &local_models));
         let local_attestations: Arc<dyn AttestationRepository> = Arc::new(NoAttestations);

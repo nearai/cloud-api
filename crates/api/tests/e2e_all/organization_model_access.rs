@@ -3,8 +3,7 @@
 // An unlisted model (`isListed: false`) is restricted: an organization may use
 // it through this API only while it holds a grant. Everyone else must get
 // exactly the answer a model that does not exist gets. Grants are managed by
-// admins (seeded here by SQL; the admin routes moved to the admin API) and published to trusted
-// services (`GET /v1/internal/model-access`).
+// admins (seeded here by SQL; the admin routes moved to the admin API).
 
 use crate::common::{fake_ita::FakeIta, fake_ita::FakeItaMode, *};
 use api::models::BatchUpdateModelApiRequest;
@@ -802,11 +801,10 @@ fn every_registered_route_has_a_model_access_decision() {
         // Public: the attested providers' trust pins, published for
         // verifiers. It takes no model name and reads no catalog row.
         ("GET", "/attestation/pins"),
-        // Service token: usage is recorded for any model, and the two
-        // documents are for a gateway that enforces access itself.
+        // Service token: usage is recorded for any model, and the catalog
+        // document is for a gateway lane.
         ("POST", "/internal/usage"),
         ("GET", "/internal/models"),
-        ("GET", "/internal/model-access"),
     ];
     /// Routes that take no model name from the caller.
     const NO_MODEL_NAME: &[(&str, &str)] = &[
@@ -1445,14 +1443,6 @@ async fn a_grant_on_an_inactive_model_has_no_effect() {
         granted_organizations(&fixture.database, &fixture.text).await[0],
         org.id
     );
-    // The gateway document keeps the model, with its grants. A lane may
-    // still be serving it, and a model that is missing from the document is
-    // read as unrestricted.
-    assert_eq!(
-        internal_entry(server, &fixture.text).await,
-        Some(json!({ "id": fixture.text, "organization_ids": [org.id] }))
-    );
-
     // Grants on an inactive model can still be managed, so it can be
     // prepared before it is activated and cleaned up after.
     let other = organization(server).await;
@@ -1475,110 +1465,6 @@ async fn a_grant_on_an_inactive_model_has_no_effect() {
             .await
             .status_code(),
         404
-    );
-}
-
-async fn internal_document(server: &axum_test::TestServer) -> Value {
-    let response = server
-        .get("/v1/internal/model-access")
-        .add_header("Authorization", format!("Bearer {INTERNAL_TOKEN}"))
-        .await;
-    assert_eq!(response.status_code(), 200, "{}", response.text());
-    assert_eq!(response.header("cache-control"), "no-store");
-    let document: Value = response.json();
-    assert_eq!(document["object"], "model_access");
-    document
-}
-
-/// The entry of `model` in `GET /v1/internal/model-access`.
-async fn internal_entry(server: &axum_test::TestServer, model: &str) -> Option<Value> {
-    internal_document(server).await["models"]
-        .as_array()
-        .expect("models is an array")
-        .iter()
-        .find(|entry| entry["id"] == model)
-        .cloned()
-}
-
-fn sorted(mut ids: Vec<&str>) -> Vec<&str> {
-    ids.sort_unstable();
-    ids
-}
-
-/// (d) `GET /v1/internal/model-access`: every unlisted model, active or not,
-/// with the active organizations that hold a grant.
-#[tokio::test]
-async fn internal_document_lists_restricted_models_and_their_organizations() {
-    let fixture = setup().await;
-    let server = &fixture.server;
-    let first = organization(server).await;
-    let second = organization(server).await;
-    let model = &fixture.text;
-
-    // Restricted, and nobody may use it: listed with no organizations.
-    assert_eq!(
-        internal_entry(server, model).await,
-        Some(json!({ "id": model, "organization_ids": [] }))
-    );
-
-    grant(server, model, &first.id).await;
-    grant(server, model, &second.id).await;
-    let entry = internal_entry(server, model).await.expect("restricted");
-    assert_eq!(
-        entry.as_object().expect("entry is an object").len(),
-        2,
-        "the entry carries id and organization_ids only: {entry}"
-    );
-    let ids: Vec<&str> = entry["organization_ids"]
-        .as_array()
-        .expect("organization_ids")
-        .iter()
-        .map(|id| id.as_str().expect("an organization id"))
-        .collect();
-    assert_eq!(ids, sorted(vec![first.id.as_str(), second.id.as_str()]));
-
-    revoke(server, model, &first.id).await;
-    assert_eq!(
-        internal_entry(server, model).await,
-        Some(json!({ "id": model, "organization_ids": [second.id] }))
-    );
-
-    // A listed model is unrestricted: it is not in the document, even
-    // though a grant on it exists.
-    grant(server, model, &first.id).await;
-    set_listed(server, model, true).await;
-    assert_eq!(internal_entry(server, model).await, None);
-}
-
-/// (d) Authentication of the internal document: the service token only.
-#[tokio::test]
-async fn internal_document_requires_the_service_token() {
-    let fixture = setup().await;
-    let server = &fixture.server;
-
-    let missing = server.get("/v1/internal/model-access").await;
-    assert_eq!(missing.status_code(), 401, "{}", missing.text());
-
-    let org = organization(server).await;
-    for token in ["not-the-token", &org.api_key, &get_session_id()] {
-        let response = server
-            .get("/v1/internal/model-access")
-            .add_header("Authorization", format!("Bearer {token}"))
-            .add_header("User-Agent", MOCK_USER_AGENT)
-            .await;
-        assert_eq!(response.status_code(), 401, "{}", response.text());
-    }
-
-    // Disabled until the token is configured.
-    let unconfigured = setup_test_server().await;
-    let response = unconfigured
-        .get("/v1/internal/model-access")
-        .add_header("Authorization", format!("Bearer {INTERNAL_TOKEN}"))
-        .await;
-    assert_eq!(response.status_code(), 503, "{}", response.text());
-    assert_eq!(
-        response.json::<Value>()["error"]["type"],
-        "endpoint_disabled"
     );
 }
 

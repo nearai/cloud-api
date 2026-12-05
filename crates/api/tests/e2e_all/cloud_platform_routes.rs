@@ -48,17 +48,13 @@ async fn check_api_key_is_cloud_platforms_verdict_and_grants_use_the_callers_key
         .await;
 
     let client = cp_client(&cp);
-    let (server, _db) = setup_test_server_with_domain_services(|domain, db| {
+    let (server, _db) = setup_test_server_with_domain_services(|domain, _db| {
         domain.cloud_platform_check_api_key = Some(Arc::new(
             database::cp_client::ApiKeyVerdicts::new(client.clone(), Duration::from_secs(60)),
-        ));
-        let local = Arc::new(database::repositories::ModelRepository::new(
-            db.pool().clone(),
         ));
         domain.models_service = Arc::new(services::models::ModelsServiceImpl::new(
             domain.inference_provider_pool.clone(),
             Arc::new(database::cp_client::CatalogModels::new(
-                local,
                 client.clone(),
                 Duration::from_secs(30),
                 Duration::from_secs(300),

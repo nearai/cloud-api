@@ -1282,33 +1282,8 @@ mod tests {
                 None,
             )
             .unwrap();
-            struct NoLocal;
-            #[async_trait]
-            impl ModelsRepository for NoLocal {
-                async fn get_all_active_models(
-                    &self,
-                ) -> anyhow::Result<Vec<services::models::ModelWithPricing>> {
-                    Ok(Vec::new())
-                }
-                async fn get_model_by_name(
-                    &self,
-                    _: &str,
-                ) -> anyhow::Result<Option<services::models::ModelWithPricing>> {
-                    Ok(None)
-                }
-                async fn resolve_and_get_model(
-                    &self,
-                    _: &str,
-                ) -> anyhow::Result<Option<services::models::ModelWithPricing>> {
-                    Ok(None)
-                }
-                async fn get_configured_model_names(&self) -> anyhow::Result<Vec<String>> {
-                    Ok(Vec::new())
-                }
-            }
             let models: Arc<dyn ModelsRepository> =
                 Arc::new(database::cp_client::CatalogModels::new(
-                    Arc::new(NoLocal),
                     Arc::new(client),
                     std::time::Duration::from_secs(30),
                     std::time::Duration::from_secs(300),

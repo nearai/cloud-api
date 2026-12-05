@@ -46,7 +46,7 @@ per-item lookup (N+1) fails.
   touch the pool only when used.
 - Still unconditional in the real binary and not covered here: `init_database` in `main.rs`
   (`Database::from_config(..).expect(..)`), the admin-settings load (the service starts against
-  the closed pool and keeps its defaults), and `list_restricted_model_access` (local read).
+  the closed pool and keeps its defaults).
 - Tests that need those, or the management plane (organizations, workspaces, keys, credits,
   OAuth), stay in `e2e_all` with the database.
 - Priced internal usage reports (`POST /v1/internal/usage` past validation) resolve the model by id

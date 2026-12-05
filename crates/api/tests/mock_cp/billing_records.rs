@@ -445,11 +445,26 @@ async fn the_auto_redact_classify_charge_is_published_and_is_best_effort() {
         .iter()
         .any(|e| e["usage"]["inference_type"] == "chat_completion"));
 
-    let attempts = stack.usage.attempts.load(Ordering::SeqCst);
-    stack.usage.fail_next.store(1, Ordering::SeqCst);
+    // The classify charge is published by a task detached from the response, so it and the
+    // stream's own message reach the queue in either order. Refuse the classify message by its
+    // type, not by position, so the same message is refused on every run.
+    let offered_before = stack.offered(2).await.len();
+    *stack.usage.fail_matching.lock().unwrap() = Some("privacy_classify".to_string());
     let response = chat(true).await;
     assert_eq!(response.status_code(), 200, "{}", response.text());
     assert!(response.text().contains("[DONE]"));
+    // Both messages of the streamed request have been offered once the count has grown by two;
+    // the refused one is not offered again.
+    let offered = stack.offered(offered_before + 2).await;
+    let new_offers = &offered[offered_before..];
+    let classify_offers = new_offers
+        .iter()
+        .filter(|e| e["usage"]["inference_type"] == "privacy_classify")
+        .count();
+    assert_eq!(
+        classify_offers, 1,
+        "the refused classify charge was offered once"
+    );
     let events = stack.published_exactly(3).await;
     assert_eq!(
         events
@@ -457,12 +472,20 @@ async fn the_auto_redact_classify_charge_is_published_and_is_best_effort() {
             .filter(|e| e["usage"]["inference_type"] == "privacy_classify")
             .count(),
         1,
-        "the refused classify charge was not retried"
+        "the refused classify charge was not published, nor retried"
     );
     assert_eq!(
-        stack.usage.attempts.load(Ordering::SeqCst) - attempts,
+        events
+            .iter()
+            .filter(|e| e["usage"]["inference_type"] == "chat_completion_stream")
+            .count(),
+        1,
+        "the stream's own message was published"
+    );
+    assert_eq!(
+        stack.usage.offered.lock().unwrap().len() - offered_before,
         2,
-        "one refused classify message and the stream's own message"
+        "one refused classify message and the stream's own message, no retry"
     );
 }
 

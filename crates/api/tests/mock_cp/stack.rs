@@ -247,6 +247,25 @@ impl Stack {
         );
     }
 
+    /// Waits until the usage sink has been offered at least `count` messages in all, refused
+    /// ones included, and returns every message offered.
+    pub async fn offered(&self, count: usize) -> Vec<serde_json::Value> {
+        for _ in 0..200 {
+            let offered = self.usage.offered.lock().unwrap().clone();
+            if offered.len() >= count {
+                return offered
+                    .iter()
+                    .map(|b| serde_json::from_str(b).unwrap())
+                    .collect();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!(
+            "expected {count} usage messages offered, got {}",
+            self.usage.offered.lock().unwrap().len()
+        );
+    }
+
     /// The usage messages published, once exactly `count` have arrived and no more follow.
     /// A streamed record is written after the response ends, so this waits for it; unlike
     /// [`Self::published`] it fails on a missing event and on an extra one.

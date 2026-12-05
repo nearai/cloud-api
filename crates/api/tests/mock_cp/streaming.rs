@@ -248,6 +248,9 @@ async fn cached_prompt_tokens_reach_the_response_and_the_event_for_chat_and_stre
         body["usage"]["prompt_tokens_details"]["cached_tokens"],
         cache_tokens
     );
+    // The plain request's record is written by a detached task: wait for it, so the streamed
+    // record is the second message.
+    stack.published(1).await;
 
     let response = stack
         .chat_once(

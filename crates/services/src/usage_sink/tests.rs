@@ -1250,3 +1250,31 @@ async fn a_direct_write_is_timed_and_counted_and_its_failure_is_returned() {
         .count();
     assert_eq!(queued, 0);
 }
+
+#[tokio::test]
+async fn a_route_that_wrote_its_signature_still_does_not_wait_for_the_publish() {
+    let installed = install_sink(1);
+    let repository = SignatureQueueRepository::new(Arc::new(HeldSignatures::default()));
+    let org = Uuid::new_v4();
+    let ticket = expect_signature(org, "chat-s").expect("a queue is installed");
+    let usage = crate::test_utils::CapturingUsageService::new();
+    let (result, deferral) = defer_usage(async {
+        record(&usage, chat_request(org, "chat-s"), Some(Uuid::new_v4())).await
+    })
+    .await;
+    result.unwrap();
+    // The signature is written and its ticket is gone before the route sends the record.
+    repository
+        .add_chat_signatures(owner(org), "chat-s", vec![provider_signature("ecdsa")])
+        .await
+        .unwrap();
+    drop(ticket);
+    installed
+        .sink
+        .fail_next
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+    deferral
+        .send_unless_signing()
+        .await
+        .expect("a refused publish is not the response's failure");
+}

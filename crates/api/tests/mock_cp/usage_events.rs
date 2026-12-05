@@ -44,16 +44,12 @@ async fn each_request_publishes_one_versioned_event_and_only_its_signatures_go_t
 }
 
 #[tokio::test]
-async fn a_queue_that_refuses_the_event_of_a_stream_does_not_fail_the_client_request() {
+async fn a_queue_that_refuses_the_event_does_not_fail_the_client_request() {
     let stack = Stack::start().await;
     let (key, _) = stack.tenant("refused").await;
     stack.usage.fail_next.store(1, Ordering::SeqCst);
 
-    // A stream's record is written after its last byte, so the refusal comes too late to
-    // change the answer.
-    let mut body = hello();
-    body["stream"] = json!(true);
-    let response = stack.chat(&key, body).await;
+    let response = stack.chat(&key, hello()).await;
     assert_eq!(response.status_code(), 200, "{}", response.text());
     for _ in 0..200 {
         if stack.usage.attempts.load(Ordering::SeqCst) > 0 {
@@ -73,6 +69,14 @@ async fn a_queue_that_refuses_the_event_of_a_stream_does_not_fail_the_client_req
         .into_iter()
         .any(|m| m.name == services::usage_sink::METRIC_PUBLISH_EXHAUSTED);
     assert!(counted, "the lost event is counted");
+    // The signature was written before the response returned, whatever the queue did.
+    let id = response.json::<Value>()["id"].as_str().unwrap().to_string();
+    let read = stack
+        .server
+        .get(&format!("/v1/signature/{id}?signing_algo=ecdsa"))
+        .add_header("Authorization", format!("Bearer {key}"))
+        .await;
+    assert_eq!(read.status_code(), 200, "{}", read.text());
 }
 
 /// The message names the tier of the provider that served the request, so the ledger can

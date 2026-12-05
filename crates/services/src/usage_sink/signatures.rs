@@ -64,6 +64,9 @@ struct State {
     expected: HashMap<Key, u32>,
     /// Chats a route has said it would sign, until their record claims.
     awaited: HashSet<Key>,
+    /// Awaited chats whose signature was written to the platform, so their record does not
+    /// count it missing.
+    written: HashSet<Key>,
 }
 
 #[derive(Default)]
@@ -139,9 +142,10 @@ impl SignatureOutbox {
     /// does not count it missing. The expectation itself ends when its ticket does.
     pub(super) fn written(&self, organization_id: Uuid, chat_id: &str) {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        state
-            .awaited
-            .remove(&(organization_id, chat_id.to_string()));
+        let key = (organization_id, chat_id.to_string());
+        if state.awaited.contains(&key) {
+            state.written.insert(key);
+        }
     }
 
     /// Notes that a signature for `chat_id` is stored or will not come. Nothing happens for
@@ -159,13 +163,13 @@ impl SignatureOutbox {
         self.changed.notify_waiters();
     }
 
-    /// Whether a route is still producing a signature for `chat_id`.
-    pub(super) fn is_expected(&self, organization_id: Uuid, chat_id: &str) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .expected
-            .contains_key(&(organization_id, chat_id.to_string()))
+    /// Whether a route has announced a signature for `chat_id` and its record has not
+    /// claimed it yet: the signature is being produced, or was and the record is still to
+    /// leave. A route does not wait for the record in either case.
+    pub(super) fn is_signing(&self, organization_id: Uuid, chat_id: &str) -> bool {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let key = (organization_id, chat_id.to_string());
+        state.expected.contains_key(&key) || state.awaited.contains(&key)
     }
 
     /// Waits until no signature is expected for `chat_id`.
@@ -194,7 +198,8 @@ impl SignatureOutbox {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let key = (organization_id, chat_id.to_string());
         state.expected.remove(&key);
-        let awaited = state.awaited.remove(&key);
+        let written = state.written.remove(&key);
+        let awaited = state.awaited.remove(&key) && !written;
         let taken = state
             .pending
             .remove(&key)

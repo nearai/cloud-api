@@ -4,9 +4,8 @@ use axum::{
     middleware::Next,
     response::Response,
 };
-use services::auth::{AuthError, AuthServiceTrait};
 use std::sync::Arc;
-use tracing::{debug, error};
+use tracing::debug;
 
 type AnthropicAuthRejection = (
     StatusCode,
@@ -168,7 +167,7 @@ pub async fn auth_middleware_with_api_key(
     let auth_result = if let Some(auth_value) = auth_header {
         debug!("Found Authorization header");
         if let Some(token) = auth_value.strip_prefix("Bearer ") {
-            authenticate_api_key(&state, token).await
+            authenticate_api_key_with_context(&state, token).await
         } else {
             debug!("Authorization header uses unsupported scheme");
             Err((
@@ -341,147 +340,42 @@ pub async fn anthropic_auth_middleware_with_workspace_context(
     Ok(with_inference_scope(caller_token, policy, tracing, next.run(request)).await)
 }
 
-/// Validate API-key material itself. Callers must still resolve its parent
-/// workspace and organization before accepting it for a request, because the
-/// in-process API-key cache can outlive a workspace or organization deletion.
-async fn validate_api_key_credentials(
-    state: &AuthState,
-    api_key: &str,
-) -> Result<services::workspace::ApiKey, (StatusCode, axum::Json<crate::models::ErrorResponse>)> {
-    let auth_service = &state.auth_service;
-    debug!("Calling auth service to validate API key");
-
-    match auth_service.validate_api_key(api_key.to_string()).await {
-        Ok(api_key) => {
-            debug!(api_key_id = %api_key.id.0, "Authenticated via API key");
-            Ok(api_key)
-        }
-        Err(AuthError::Unauthorized) => {
-            debug!("Invalid or expired API key");
-            Err((
-                StatusCode::UNAUTHORIZED,
-                axum::Json(crate::models::ErrorResponse::new(
-                    "Invalid or expired API key".to_string(),
-                    "invalid_api_key".to_string(),
-                )),
-            ))
-        }
-        Err(_) => {
-            error!("Failed to validate API key");
-            Err((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                axum::Json(crate::models::ErrorResponse::new(
-                    "Failed to validate API key".to_string(),
-                    "internal_server_error".to_string(),
-                )),
-            ))
-        }
-    }
-}
-
-/// Authenticate an API key for a route that needs only the key. The parent
-/// lookup is intentionally still required: a cached key must not remain usable
-/// after its workspace or organization is deactivated.
-async fn authenticate_api_key(
-    state: &AuthState,
-    api_key: &str,
-) -> Result<AuthenticatedApiKey, (StatusCode, axum::Json<crate::models::ErrorResponse>)> {
-    authenticate_api_key_with_context(state, api_key).await
-}
-
 /// Authenticate using API key and resolve workspace/organization context
 async fn authenticate_api_key_with_context(
     state: &AuthState,
     api_key: &str,
 ) -> Result<AuthenticatedApiKey, (StatusCode, axum::Json<crate::models::ErrorResponse>)> {
-    // With the platform API configured, it alone answers: the key, its workspace and
-    // organization, their status and settings, and the credit decision. Nothing is read
-    // from the database and no `last_used_at` is written.
-    if let Some(platform) = &state.platform {
-        if !services::common::is_valid_api_key_format(api_key) {
-            return Err((
-                StatusCode::UNAUTHORIZED,
-                axum::Json(crate::models::ErrorResponse::new(
-                    "Invalid or expired API key".to_string(),
-                    "invalid_api_key".to_string(),
-                )),
-            ));
-        }
-        return platform.authenticate_scoped(api_key, state.scope).await;
+    // The platform API alone answers: the key, its workspace and organization, their
+    // status and settings, and the credit decision. Nothing is read from the database and
+    // no `last_used_at` is written.
+    if !services::common::is_valid_api_key_format(api_key) {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            axum::Json(crate::models::ErrorResponse::new(
+                "Invalid or expired API key".to_string(),
+                "invalid_api_key".to_string(),
+            )),
+        ));
     }
-    // First validate the API key material. The parent lookup below is required
-    // even after a cache hit so deactivated/deleted parents fail closed immediately.
-    let validated_api_key = validate_api_key_credentials(state, api_key).await?;
-
-    debug!(
-        "Resolving workspace and organization for API key: {:?}",
-        validated_api_key.id
-    );
-
-    // Clone workspace_id to avoid partial move
-    let workspace_id = validated_api_key.workspace_id.clone();
-
-    // Get workspace with organization info
-    match state
-        .workspace_repository
-        .get_workspace_with_organization(workspace_id)
+    state
+        .platform
+        .authenticate_scoped(api_key, state.scope)
         .await
-    {
-        Ok(Some((workspace, organization))) => {
-            debug!(
-                "Resolved workspace_id={} organization_id={} workspace_active={} organization_active={} for API key",
-                workspace.id, organization.id, workspace.is_active, organization.is_active
-            );
-            Ok(AuthenticatedApiKey {
-                api_key: validated_api_key,
-                workspace,
-                organization,
-                policy: None,
-            })
-        }
-        Ok(None) => {
-            tracing::warn!("Workspace not found for API key");
-            Err((
-                StatusCode::UNAUTHORIZED,
-                axum::Json(crate::models::ErrorResponse::new(
-                    "Workspace not found for API key".to_string(),
-                    "invalid_api_key".to_string(),
-                )),
-            ))
-        }
-        Err(_) => {
-            error!("Failed to resolve workspace/organization");
-            Err((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                axum::Json(crate::models::ErrorResponse::new(
-                    "Failed to resolve workspace/organization".to_string(),
-                    "internal_server_error".to_string(),
-                )),
-            ))
-        }
-    }
 }
 
 /// State for authentication middleware
 #[derive(Clone)]
 pub struct AuthState {
-    pub auth_service: Arc<dyn AuthServiceTrait>,
-    pub workspace_repository: Arc<dyn services::workspace::WorkspaceRepository>,
-    /// The platform API: when set, API keys are authenticated by it alone.
-    pub platform: Option<Arc<super::authorize::Admission>>,
+    /// The platform API: API keys are authenticated by it alone.
+    pub platform: Arc<super::authorize::Admission>,
     /// What the platform decides for a key on the routes this state guards.
     pub scope: cp_client::Scope,
 }
 
 impl AuthState {
-    pub fn new(
-        auth_service: Arc<dyn AuthServiceTrait>,
-        workspace_repository: Arc<dyn services::workspace::WorkspaceRepository>,
-    ) -> Self {
+    pub fn new(platform: Arc<super::authorize::Admission>) -> Self {
         Self {
-            auth_service,
-            workspace_repository,
-            platform: None,
+            platform,
             scope: cp_client::Scope::Full,
         }
     }
@@ -493,11 +387,6 @@ impl AuthState {
             scope: cp_client::Scope::Identity,
             ..self.clone()
         }
-    }
-
-    pub fn with_platform(mut self, platform: Option<Arc<super::authorize::Admission>>) -> Self {
-        self.platform = platform;
-        self
     }
 }
 
@@ -555,210 +444,5 @@ mod tests {
         assert_eq!(anthropic_auth_token(&headers), Ok("sk-sdk"));
 
         assert!(anthropic_auth_token(&HeaderMap::new()).is_err());
-    }
-
-    mod caller_scope {
-        use super::*;
-        use async_trait::async_trait;
-        use axum::routing::post;
-        use axum::{Extension, Router};
-        use jiff::Timestamp;
-        use services::common::RepositoryError;
-        use services::models::{resolve_model_cached, ModelCaller, ModelsRepository};
-        use services::organization::{Organization, OrganizationId};
-        use services::workspace::{
-            ApiKey, ApiKeyId, ApiKeyRepository, Workspace, WorkspaceId, WorkspaceRepository,
-        };
-        use tower::ServiceExt;
-        use uuid::Uuid;
-        use wiremock::matchers::{header, method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
-        const CALLER: &str = "sk-caller-0123456789abcdef0123456789ab";
-        const UNLISTED: &str = "unlisted/model";
-
-        fn organization_id() -> Uuid {
-            Uuid::from_u128(9)
-        }
-
-        fn workspace_id() -> Uuid {
-            Uuid::from_u128(8)
-        }
-
-        /// Knows one key, `CALLER`.
-        struct OneKey;
-        #[async_trait]
-        impl ApiKeyRepository for OneKey {
-            async fn validate(&self, key: String) -> Result<Option<ApiKey>, RepositoryError> {
-                Ok((key == CALLER).then(|| ApiKey {
-                    id: ApiKeyId("k".to_string()),
-                    key: None,
-                    key_prefix: "sk-calle".to_string(),
-                    name: "k".to_string(),
-                    workspace_id: WorkspaceId(workspace_id()),
-                    created_by_user_id: services::auth::UserId(Uuid::nil()),
-                    created_at: Timestamp::now(),
-                    expires_at: None,
-                    last_used_at: None,
-                    is_active: true,
-                    deleted_at: None,
-                    spend_limit: None,
-                    usage: None,
-                }))
-            }
-            async fn update_last_used(&self, _: ApiKeyId) -> Result<(), RepositoryError> {
-                Ok(())
-            }
-            async fn get_all_active_key_hashes(&self) -> Result<Vec<String>, RepositoryError> {
-                Ok(vec![])
-            }
-            async fn get_active_key_hashes_created_after(
-                &self,
-                _: Timestamp,
-            ) -> Result<Vec<String>, RepositoryError> {
-                Ok(vec![])
-            }
-        }
-
-        /// Every workspace belongs to one active organization.
-        struct OneWorkspace;
-        #[async_trait]
-        impl WorkspaceRepository for OneWorkspace {
-            async fn get_by_id(
-                &self,
-                _: WorkspaceId,
-            ) -> Result<Option<Workspace>, RepositoryError> {
-                unimplemented!()
-            }
-            async fn get_workspace_with_organization(
-                &self,
-                id: WorkspaceId,
-            ) -> Result<Option<(Workspace, Organization)>, RepositoryError> {
-                let owner = services::auth::UserId(Uuid::nil());
-                Ok(Some((
-                    Workspace {
-                        id,
-                        name: "w".to_string(),
-                        description: None,
-                        organization_id: OrganizationId(organization_id()),
-                        created_by_user_id: owner.clone(),
-                        created_at: Timestamp::now(),
-                        updated_at: Timestamp::now(),
-                        is_active: true,
-                        settings: None,
-                    },
-                    Organization {
-                        request_priority: 0,
-                        id: OrganizationId(organization_id()),
-                        name: "o".to_string(),
-                        description: None,
-                        owner_id: owner,
-                        settings: serde_json::json!({}),
-                        is_active: true,
-                        created_at: Timestamp::now(),
-                        updated_at: Timestamp::now(),
-                    },
-                )))
-            }
-        }
-
-        fn auth_state() -> AuthState {
-            AuthState::new(
-                Arc::new(services::auth::MockAuthService {
-                    apikey_repository: Arc::new(OneKey),
-                }),
-                Arc::new(OneWorkspace),
-            )
-        }
-
-        fn unlisted_model_json() -> serde_json::Value {
-            serde_json::json!({
-                "id": Uuid::from_u128(7),
-                "model_name": UNLISTED,
-                "model_display_name": UNLISTED,
-                "model_description": "d",
-                "input_cost_per_token": 1,
-                "output_cost_per_token": 2,
-                "cost_per_image": 0,
-                "context_length": 4096,
-                "verifiable": true,
-                "owned_by": "x",
-                "provider_type": "vllm",
-                "attestation_supported": true,
-                "is_listed": false,
-                "created_at": "2026-01-01T00:00:00Z",
-            })
-        }
-
-        /// Resolves the unlisted model for the authenticated organization, the
-        /// way the native messages route does, with a fresh resolve cache.
-        async fn resolve(
-            axum::extract::State(models): axum::extract::State<Arc<dyn ModelsRepository>>,
-            Extension(key): Extension<AuthenticatedApiKey>,
-        ) -> StatusCode {
-            let cache = services::models::new_model_resolve_cache();
-            let caller = ModelCaller::Organization(key.organization.id.0);
-            match resolve_model_cached(&cache, models.as_ref(), UNLISTED, caller).await {
-                Ok(Some(_)) => StatusCode::OK,
-                Ok(None) => StatusCode::NOT_FOUND,
-                Err(_) => StatusCode::BAD_GATEWAY,
-            }
-        }
-
-        #[tokio::test]
-        async fn native_messages_resolves_a_granted_unlisted_model_with_the_callers_key() {
-            cp_client::client::mark_configured();
-            let server = MockServer::start().await;
-            Mock::given(method("GET"))
-                .and(path("/v1/internal/catalog/model-lookup"))
-                .respond_with(ResponseTemplate::new(200).set_body_json(unlisted_model_json()))
-                .mount(&server)
-                .await;
-            // Only the caller's own key may ask: once per credential form below.
-            Mock::given(method("GET"))
-                .and(path("/v1/internal/catalog/model-access"))
-                .and(header("authorization", format!("Bearer {CALLER}").as_str()))
-                .respond_with(
-                    ResponseTemplate::new(200)
-                        .set_body_json(serde_json::json!({"has_access": true})),
-                )
-                .expect(2)
-                .mount(&server)
-                .await;
-            let client = cp_client::CpClient::new(
-                &server.uri(),
-                Some("sk-service".to_string()),
-                &cp_client::CpClientConfig::default(),
-                None,
-            )
-            .unwrap();
-            let models: Arc<dyn ModelsRepository> = Arc::new(cp_client::CatalogModels::new(
-                Arc::new(client),
-                std::time::Duration::from_secs(30),
-                std::time::Duration::from_secs(300),
-                None,
-            ));
-            let router = Router::new()
-                .route("/v1/messages", post(resolve))
-                .with_state(models)
-                .layer(axum::middleware::from_fn_with_state(
-                    auth_state(),
-                    anthropic_auth_middleware_with_workspace_context,
-                ));
-
-            for (name, value) in [
-                ("x-api-key", CALLER.to_string()),
-                ("authorization", format!("Bearer {CALLER}")),
-            ] {
-                let request = Request::builder()
-                    .method("POST")
-                    .uri("/v1/messages")
-                    .header(name, value)
-                    .body(axum::body::Body::empty())
-                    .unwrap();
-                let response = router.clone().oneshot(request).await.unwrap();
-                assert_eq!(response.status(), StatusCode::OK, "{name}");
-            }
-        }
     }
 }

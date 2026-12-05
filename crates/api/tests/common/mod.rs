@@ -37,7 +37,6 @@ pub fn test_config() -> ApiConfig {
                 .unwrap_or_else(|_| "http://localhost:8000".to_string()),
         },
         auth: config::AuthConfig {
-            mock: true,
             near: config::NearConfig::default(),
         },
         database: config::DatabaseConfig {
@@ -57,7 +56,6 @@ pub fn test_config() -> ApiConfig {
             tls_enabled: false,
             tls_ca_cert_path: None,
             refresh_interval: 30,
-            mock: false,
         },
         otlp: config::OtlpConfig {
             endpoint: std::env::var("TELEMETRY_OTLP_ENDPOINT")

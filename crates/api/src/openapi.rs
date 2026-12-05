@@ -55,7 +55,7 @@ Account, organization, workspace, API key, usage, billing and service endpoints,
         // Response endpoints
         crate::routes::responses::create_response,
         // Gateway endpoints (model gateway integration)
-        crate::routes::gateway::check_api_key,
+        crate::cloud_platform::check_api_key_from_cloud_platform,
         // Health check endpoint
         crate::routes::health::health_check,
         // Attestation endpoints

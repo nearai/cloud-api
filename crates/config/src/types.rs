@@ -641,8 +641,6 @@ pub struct DatabaseConfig {
     pub tls_ca_cert_path: Option<String>,
     /// Interval in seconds for refreshing cluster state
     pub refresh_interval: u64,
-    /// Use mock database for testing (bypasses Patroni discovery and real database)
-    pub mock: bool,
 }
 
 impl std::fmt::Debug for DatabaseConfig {
@@ -661,7 +659,6 @@ impl std::fmt::Debug for DatabaseConfig {
             tls_enabled,
             tls_ca_cert_path,
             refresh_interval,
-            mock,
         } = self;
         f.debug_struct("DatabaseConfig")
             .field("connection_mode", connection_mode)
@@ -677,7 +674,6 @@ impl std::fmt::Debug for DatabaseConfig {
             .field("tls_enabled", tls_enabled)
             .field("tls_ca_cert_path", tls_ca_cert_path)
             .field("refresh_interval", refresh_interval)
-            .field("mock", mock)
             .finish()
     }
 }
@@ -747,7 +743,6 @@ impl DatabaseConfig {
                 .parse()
                 .map_err(|_| "DATABASE_REFRESH_INTERVAL must be a valid number")?,
             password,
-            mock: false, // Default to real database in production
         })
     }
 }
@@ -848,7 +843,6 @@ pub struct DomainConfig {
 // Authentication configuration
 #[derive(Debug, Clone, Default)]
 pub struct AuthConfig {
-    pub mock: bool,
     pub near: NearConfig,
 }
 
@@ -856,10 +850,6 @@ impl AuthConfig {
     /// Load from environment variables
     pub fn from_env() -> Result<Self, String> {
         Ok(Self {
-            mock: env::var("AUTH_MOCK")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(false),
             near: NearConfig::from_env(),
         })
     }
@@ -1568,7 +1558,6 @@ mod tests {
             tls_enabled: true,
             tls_ca_cert_path: None,
             refresh_interval: 30,
-            mock: false,
         }
     }
 

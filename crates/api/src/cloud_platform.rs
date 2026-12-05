@@ -1,10 +1,7 @@
-//! Cloud-platform wiring. The connection settings are the only switch: with
-//! `CLOUD_PLATFORM_URL` and `CLOUD_PLATFORM_API_KEY_FILE` both unset, nothing
-//! here is constructed and every service keeps its local implementation. With
-//! both set, the catalog, the chat-signature read and `/v1/check_api_key` are
-//! served by the cloud-platform adapters. A chat-signature read that
-//! cloud-platform cannot answer fails; it never falls back to the local read
-//! (see `cp_client::signature`).
+//! Cloud-platform wiring. `CLOUD_PLATFORM_URL` and `CLOUD_PLATFORM_API_KEY_FILE` are
+//! required: the catalog, the chat-signature read, the key and credit decision and
+//! `/v1/check_api_key` are served by the cloud-platform adapters. A chat-signature
+//! read that cloud-platform cannot answer fails (see `cp_client::signature`).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,12 +11,8 @@ use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use cp_client::{
-    ApiKeyVerdicts, CatalogModels, ChatSignatureReads, CpClient, CpClientConfig, Verdict,
-};
-use services::attestation::ports::AttestationRepository;
+use cp_client::{ApiKeyVerdicts, CpClient, CpClientConfig, Verdict};
 use services::metrics::MetricsServiceTrait;
-use services::models::ModelsRepository;
 
 use crate::models::ErrorResponse;
 
@@ -31,71 +24,19 @@ pub struct CloudPlatform {
     pub check_api_key_ttl: Duration,
 }
 
-/// Builds the client when the connection settings are present. `Ok(None)` when
-/// they are not, so no cloud-platform code is constructed. Errors name the
-/// setting, never its value.
+/// Builds the client from the connection settings. Errors name the setting,
+/// never its value.
 pub fn build(
-    config: Option<&CpClientConfig>,
+    config: &CpClientConfig,
     metrics: Arc<dyn MetricsServiceTrait>,
-) -> anyhow::Result<Option<CloudPlatform>> {
-    let Some(config) = config else {
-        return Ok(None);
-    };
+) -> anyhow::Result<CloudPlatform> {
     let client = CpClient::from_config(config, Some(metrics))?;
-    Ok(Some(CloudPlatform {
+    Ok(CloudPlatform {
         client: Arc::new(client),
         catalog_ttl: config.catalog_ttl,
         catalog_max_stale: config.catalog_max_stale,
         check_api_key_ttl: config.check_api_key_ttl,
-    }))
-}
-
-/// The catalog adapter, when configured.
-pub fn catalog_models(
-    cloud_platform: Option<&CloudPlatform>,
-    metrics: Option<Arc<dyn MetricsServiceTrait>>,
-) -> Option<Arc<CatalogModels>> {
-    cloud_platform.map(|cp| {
-        Arc::new(CatalogModels::new(
-            cp.client.clone(),
-            cp.catalog_ttl,
-            cp.catalog_max_stale,
-            metrics,
-        ))
     })
-}
-
-/// The models repository: the catalog adapter when configured, else the local one.
-pub fn models_repository(
-    local: Arc<dyn ModelsRepository>,
-    catalog: Option<&Arc<CatalogModels>>,
-) -> Arc<dyn ModelsRepository> {
-    match catalog {
-        Some(catalog) => catalog.clone(),
-        None => local,
-    }
-}
-
-/// The attestation repository: the signature-read adapter when configured, else the local one.
-///
-/// The local fallback is test-only: the production binary requires a platform client
-/// (`main.rs` asserts it at startup), and the local repository cannot report a
-/// disconnected stream.
-pub fn signature_repository(
-    local: Arc<dyn AttestationRepository>,
-    cloud_platform: Option<&CloudPlatform>,
-) -> Arc<dyn AttestationRepository> {
-    match cloud_platform {
-        Some(cp) => Arc::new(ChatSignatureReads::new(cp.client.clone())),
-        None => local,
-    }
-}
-
-/// The key verdicts for `/v1/check_api_key`, when configured.
-pub fn check_api_key_verdicts(
-    cloud_platform: Option<&CloudPlatform>,
-) -> Option<Arc<ApiKeyVerdicts>> {
-    cloud_platform.map(|cp| Arc::new(ApiKeyVerdicts::new(cp.client.clone(), cp.check_api_key_ttl)))
 }
 
 enum BearerError {
@@ -103,7 +44,7 @@ enum BearerError {
     Malformed,
 }
 
-/// The bearer token, read the way the local key middleware reads it.
+/// The bearer token of the `Authorization` header.
 fn bearer_token(headers: &HeaderMap) -> Result<&str, BearerError> {
     let value = headers
         .get(AUTHORIZATION)
@@ -134,9 +75,7 @@ fn verdict_response(verdict: Verdict) -> Response {
         .into_response()
 }
 
-/// The local key path's answer to a key that is not even well formed
-/// (`AuthService::validate_api_key` returns `Unauthorized`, which the key
-/// middleware renders as this 401).
+/// The answer to a key that is not even well formed, the same 401 the key middleware gives.
 fn malformed_key() -> Response {
     (
         StatusCode::UNAUTHORIZED,
@@ -148,13 +87,33 @@ fn malformed_key() -> Response {
         .into_response()
 }
 
-/// `POST /v1/check_api_key` when cloud-platform is configured: cloud-platform's
-/// verdict, with no local key or credit check on this route. An outage with no
-/// fresh verdict, or too many key checks in flight, is a 503, never a 401.
+/// Check API key validity
 ///
-/// A key that fails cloud-api's own format check (`sk-` and 35 characters,
-/// `services::common::is_valid_api_key_format`, the first step of the local
-/// key validation) is refused here without a call, as the local path does.
+/// Answers with cloud-platform's verdict on the provided API key (via Bearer token)
+/// and the organization's credit. An outage with no fresh verdict, or too many key
+/// checks in flight, is a 503, never a 401.
+///
+/// This endpoint is designed for external model gateways to authenticate user
+/// requests before forwarding to inference engines. It is not subject to the
+/// per-key request rate limit of the inference endpoints, so a gateway can call it
+/// once per request; admission control is the gateway's job.
+///
+/// A key that fails the format check (`sk-` and 35 characters,
+/// `services::common::is_valid_api_key_format`) is refused here without a call.
+#[utoipa::path(
+    post,
+    path = "/v1/check_api_key",
+    tag = "Gateway",
+    responses(
+        (status = 200, description = "API key is valid and has sufficient credits", body = crate::routes::gateway::CheckApiKeyResponse),
+        (status = 401, description = "Invalid or missing API key", body = ErrorResponse),
+        (status = 402, description = "Insufficient credits or spend limit exceeded", body = ErrorResponse),
+        (status = 503, description = "The key cannot be verified right now", body = ErrorResponse)
+    ),
+    security(
+        ("api_key" = [])
+    )
+)]
 pub async fn check_api_key_from_cloud_platform(
     State(verdicts): State<Arc<ApiKeyVerdicts>>,
     headers: HeaderMap,
@@ -197,75 +156,8 @@ mod tests {
     use wiremock::matchers::{any, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    struct NoModels;
-
-    #[async_trait::async_trait]
-    impl ModelsRepository for NoModels {
-        async fn get_all_active_models(
-            &self,
-        ) -> anyhow::Result<Vec<services::models::ModelWithPricing>> {
-            Ok(Vec::new())
-        }
-        async fn get_model_by_name(
-            &self,
-            _: &str,
-        ) -> anyhow::Result<Option<services::models::ModelWithPricing>> {
-            Ok(None)
-        }
-        async fn resolve_and_get_model(
-            &self,
-            _: &str,
-        ) -> anyhow::Result<Option<services::models::ModelWithPricing>> {
-            Ok(None)
-        }
-        async fn get_configured_model_names(&self) -> anyhow::Result<Vec<String>> {
-            Ok(Vec::new())
-        }
-    }
-
-    struct NoAttestations;
-
-    #[async_trait::async_trait]
-    impl AttestationRepository for NoAttestations {
-        async fn add_chat_signature(
-            &self,
-            _: services::attestation::SignatureOwner,
-            _: &str,
-            _: services::attestation::models::ChatSignature,
-        ) -> Result<(), services::attestation::models::AttestationError> {
-            Ok(())
-        }
-        async fn get_chat_signature(
-            &self,
-            chat_id: &str,
-            signing_algo: &str,
-        ) -> Result<
-            services::attestation::models::ChatSignature,
-            services::attestation::models::AttestationError,
-        > {
-            Err(
-                services::attestation::models::AttestationError::SignatureNotFound(format!(
-                    "{chat_id}:{signing_algo}"
-                )),
-            )
-        }
-    }
-
     fn metrics() -> Arc<dyn MetricsServiceTrait> {
         Arc::new(CapturingMetricsService::new())
-    }
-
-    #[test]
-    fn unconfigured_builds_nothing_and_keeps_every_local_implementation() {
-        assert!(build(None, metrics()).unwrap().is_none());
-        let local_models: Arc<dyn ModelsRepository> = Arc::new(NoModels);
-        assert!(catalog_models(None, None).is_none());
-        let chosen = models_repository(local_models.clone(), None);
-        assert!(Arc::ptr_eq(&chosen, &local_models));
-        let local_attestations: Arc<dyn AttestationRepository> = Arc::new(NoAttestations);
-        let chosen = signature_repository(local_attestations.clone(), None);
-        assert!(Arc::ptr_eq(&chosen, &local_attestations));
-        assert!(check_api_key_verdicts(None).is_none());
     }
 
     #[test]
@@ -277,7 +169,7 @@ mod tests {
         })
         .unwrap()
         .unwrap();
-        let error = format!("{:#}", build(Some(&config), metrics()).err().unwrap());
+        let error = format!("{:#}", build(&config, metrics()).err().unwrap());
         assert!(error.contains("CLOUD_PLATFORM_API_KEY_FILE"), "{error}");
         assert!(!error.contains("/nonexistent"), "{error}");
     }
@@ -367,7 +259,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refuses_a_malformed_key_as_the_local_path_does_without_calling_cloud_platform() {
+    async fn refuses_a_malformed_key_without_calling_cloud_platform() {
         let server = MockServer::start().await;
         Mock::given(any())
             .respond_with(ResponseTemplate::new(200).set_body_string(VALID))

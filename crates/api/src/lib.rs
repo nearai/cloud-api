@@ -39,14 +39,8 @@ use axum::{
     Router,
 };
 use config::ApiConfig;
-use database::{
-    repositories::{ApiKeyRepository, WorkspaceRepository},
-    Database,
-};
-use services::{
-    auth::{AuthService, AuthServiceTrait, MockAuthService},
-    models::ModelsServiceTrait,
-};
+use database::Database;
+use services::models::ModelsServiceTrait;
 use std::sync::Arc;
 use tower_http::{
     compression::CompressionLayer,
@@ -77,13 +71,6 @@ const RESPONSES_MAX_BODY_SIZE: usize = 2 * 1024 * 1024; // 2 MB
 /// itself must be somewhat smaller.
 pub const MAX_IMAGE_EDIT_BODY_SIZE: usize = 50 * 1024 * 1024; // 50 MiB
 
-/// Service initialization components
-#[derive(Clone)]
-pub struct AuthComponents {
-    pub auth_service: Arc<dyn AuthServiceTrait>,
-    pub auth_state_middleware: AuthState,
-}
-
 #[derive(Clone)]
 pub struct DomainServices {
     pub response_service: Arc<services::ResponseService>,
@@ -95,15 +82,11 @@ pub struct DomainServices {
     /// Validates and prices a usage report that is published instead of stored.
     pub internal_usage_pricing: Arc<dyn services::usage::UsageServiceTrait + Send + Sync>,
     pub metrics_service: Arc<dyn services::metrics::MetricsServiceTrait>,
-    pub staking_farm_service: Arc<services::staking_farm::StakingFarmService>,
-    pub aml_service: Arc<services::aml::AmlService>,
     pub admin_settings_service: Arc<services::admin_settings::AdminSettingsService>,
-    /// The gateway key-check verdicts, present when cloud-platform is configured.
-    pub cloud_platform_check_api_key: Option<Arc<cp_client::ApiKeyVerdicts>>,
-    /// The platform key and credit decision, present when cloud-platform is configured.
-    pub admission: Option<Arc<middleware::authorize::Admission>>,
-    /// The usage repository behind the local spend-limit check.
-    pub usage_repository: Arc<dyn services::usage::UsageRepository>,
+    /// The gateway key-check verdicts.
+    pub cloud_platform_check_api_key: Arc<cp_client::ApiKeyVerdicts>,
+    /// The platform key and credit decision.
+    pub admission: Arc<middleware::authorize::Admission>,
 }
 
 /// Initialize the database connection.
@@ -137,38 +120,6 @@ pub async fn init_database(db_config: &config::DatabaseConfig) -> Arc<Database> 
     });
 
     database
-}
-
-/// Initialize authentication services and middleware
-pub fn init_auth_services(database: Arc<Database>, config: &ApiConfig) -> AuthComponents {
-    let auth_service: Arc<dyn AuthServiceTrait> = if config.auth.mock {
-        // TODO: fix this, it should not use the database pool
-        Arc::new(MockAuthService {
-            apikey_repository: Arc::new(ApiKeyRepository::new(database.pool().clone())),
-        })
-    } else {
-        // Create repository instances
-        let api_key_repository = Arc::new(ApiKeyRepository::new(database.pool().clone()))
-            as Arc<dyn services::workspace::ApiKeyRepository>;
-
-        Arc::new(AuthService::new(
-            api_key_repository,
-            // API keys are authenticated by the platform API when it is configured.
-            !matches!(cp_client::CpClientConfig::from_env(), Ok(Some(_))),
-        ))
-    };
-
-    // Create workspace repository
-    let workspace_repository = Arc::new(WorkspaceRepository::new(database.pool().clone()))
-        as Arc<dyn services::workspace::WorkspaceRepository>;
-
-    // Create AuthState for middleware
-    let auth_state_middleware = AuthState::new(auth_service.clone(), workspace_repository.clone());
-
-    AuthComponents {
-        auth_service,
-        auth_state_middleware,
-    }
 }
 
 /// Initialize domain services
@@ -219,11 +170,14 @@ pub async fn init_domain_services_with_pool(
     metrics_service: Arc<dyn services::metrics::MetricsServiceTrait>,
     admin_settings: Option<Arc<services::admin_settings::AdminSettingsService>>,
 ) -> DomainServices {
-    // Cloud-platform: configured by CLOUD_PLATFORM_URL and CLOUD_PLATFORM_API_KEY_FILE.
-    // Unconfigured, none of it is built and the local repositories serve every read.
+    // Cloud-platform: configured by CLOUD_PLATFORM_URL and CLOUD_PLATFORM_API_KEY_FILE,
+    // both required.
     let cp_config = cp_client::CpClientConfig::from_env()
-        .unwrap_or_else(|error| panic!("cloud-platform configuration: {error}"));
-    let cloud_platform = cloud_platform::build(cp_config.as_ref(), metrics_service.clone())
+        .unwrap_or_else(|error| panic!("cloud-platform configuration: {error}"))
+        .unwrap_or_else(|| {
+            panic!("CLOUD_PLATFORM_URL and CLOUD_PLATFORM_API_KEY_FILE are required")
+        });
+    let cloud_platform = cloud_platform::build(&cp_config, metrics_service.clone())
         .unwrap_or_else(|error| panic!("cloud-platform client: {error:#}"));
     let authorize_config = middleware::authorize::AuthorizeConfig::from_env()
         .unwrap_or_else(|error| panic!("authorize configuration: {error}"));
@@ -249,7 +203,7 @@ pub async fn init_domain_services_with_cloud_platform(
     inference_provider_pool: Arc<services::inference_provider_pool::InferenceProviderPool>,
     metrics_service: Arc<dyn services::metrics::MetricsServiceTrait>,
     admin_settings: Option<Arc<services::admin_settings::AdminSettingsService>>,
-    cloud_platform: Option<cloud_platform::CloudPlatform>,
+    cloud_platform: cloud_platform::CloudPlatform,
     authorize_config: &middleware::authorize::AuthorizeConfig,
 ) -> DomainServices {
     // Give the provider pool the metrics sink so it can emit the per-tier /
@@ -257,37 +211,31 @@ pub async fn init_domain_services_with_cloud_platform(
     // knows which trust tier served each request.
     inference_provider_pool.set_metrics_service(metrics_service.clone());
 
-    // Create shared repositories. The local attestation repository is used only when no
-    // platform client is configured (test-only: production requires one, see main.rs).
-    let attestation_repo = Arc::new(database::PgAttestationRepository::new(
-        database.pool().clone(),
-    ));
+    // The pool and the usage pricing read the local models repository.
     let models_repo = Arc::new(database::repositories::ModelRepository::new(
         database.pool().clone(),
     ));
 
-    if cloud_platform.is_some() {
-        cp_client::client::mark_configured();
-    }
-    let cloud_platform_catalog =
-        cloud_platform::catalog_models(cloud_platform.as_ref(), Some(metrics_service.clone()));
-    let catalog_models = cloud_platform::models_repository(
-        models_repo.clone() as Arc<dyn services::models::ModelsRepository>,
-        cloud_platform_catalog.as_ref(),
-    );
+    cp_client::client::mark_configured();
+    let catalog_models = Arc::new(cp_client::CatalogModels::new(
+        cloud_platform.client.clone(),
+        cloud_platform.catalog_ttl,
+        cloud_platform.catalog_max_stale,
+        Some(metrics_service.clone()),
+    ));
     // A signature waits for the usage message of its chat when a usage queue is installed.
     let signature_repo = Arc::new(services::usage_sink::SignatureQueueRepository::new(
-        cloud_platform::signature_repository(
-            attestation_repo.clone()
-                as Arc<dyn services::attestation::ports::AttestationRepository>,
-            cloud_platform.as_ref(),
-        ),
+        Arc::new(cp_client::ChatSignatureReads::new(
+            cloud_platform.client.clone(),
+        )) as Arc<dyn services::attestation::ports::AttestationRepository>,
     )) as Arc<dyn services::attestation::ports::AttestationRepository>;
-    let cloud_platform_check_api_key =
-        cloud_platform::check_api_key_verdicts(cloud_platform.as_ref());
+    let cloud_platform_check_api_key = Arc::new(cp_client::ApiKeyVerdicts::new(
+        cloud_platform.client.clone(),
+        cloud_platform.check_api_key_ttl,
+    ));
     let admission = middleware::authorize::Admission::build(
         authorize_config,
-        cloud_platform.as_ref(),
+        &cloud_platform,
         metrics_service.clone(),
     );
 
@@ -297,63 +245,38 @@ pub async fn init_domain_services_with_cloud_platform(
     // Create models service. It owns the model-resolve cache (models, access
     // decisions on unlisted models, organization model filters) that the
     // attestation and completion services below share, so its invalidation
-    // reaches all three. The filter source is attached before the cache is
-    // handed out.
+    // reaches all three.
     //
-    // With the platform API deciding every request, the organization's model filter,
-    // concurrency limit and long-context policy come from its answer alone: the database
-    // sources below are wired only when no platform API is configured (tests), and a
+    // The platform API decides every request: the organization's model filter,
+    // concurrency limit and long-context policy come from its answer alone, and a
     // request with no platform decision in scope fails and is counted.
-    let platform_decides = admission.is_some();
-    if platform_decides {
-        services::request_policy::require_policy(metrics_service.clone());
-    }
-    let mut models_service = services::models::ModelsServiceImpl::new(
+    services::request_policy::require_policy(metrics_service.clone());
+    let models_service = Arc::new(services::models::ModelsServiceImpl::new(
         inference_provider_pool.clone(),
         catalog_models.clone(),
-    );
-    if !platform_decides {
-        models_service = models_service.with_organization_model_filter(Arc::new(
-            services::organization_model_filter::OrganizationSettingsModelFilter(Arc::new(
-                database::repositories::PgOrganizationRepository::new(database.pool().clone()),
-            )),
-        ));
-    }
-    let models_service = Arc::new(models_service);
-
-    // Per-organization access to long-context tiers, shared by the
-    // completion and attestation services below.
-    let long_context_access = (!platform_decides).then(|| {
-        Arc::new(services::long_context_access::LongContextAccess::new(
-            Arc::new(database::repositories::PgLongContextAccessRepository::new(
-                database.pool().clone(),
-            )),
-        ))
-    });
+    ));
 
     // Create attestation service
-    let attestation_service = services::attestation::AttestationService::init(
-        signature_repo,
-        inference_provider_pool.clone(),
-        catalog_models.clone(),
-        models_service.model_resolve_cache(),
-        metrics_service.clone(),
-        config.ita.clone(),
-    )
-    .await
-    .unwrap();
-    let attestation_service = Arc::new(match &long_context_access {
-        Some(access) => attestation_service.with_long_context_access(access.clone()),
-        None => attestation_service,
-    });
+    let attestation_service = Arc::new(
+        services::attestation::AttestationService::init(
+            signature_repo,
+            inference_provider_pool.clone(),
+            catalog_models.clone(),
+            models_service.model_resolve_cache(),
+            metrics_service.clone(),
+            config.ita.clone(),
+        )
+        .await
+        .unwrap(),
+    );
 
-    // Prepare repositories for usage service (will be created after workspace service)
+    // Prepare repositories for usage service
     let usage_repository = Arc::new(
         database::repositories::OrganizationUsageRepository::with_accounting_config(
             database.pool().clone(),
             &config.credit_allocation,
         ),
-    );
+    ) as Arc<dyn services::usage::UsageRepository>;
     let limits_repository_for_usage = Arc::new(
         database::repositories::OrganizationLimitsRepository::with_accounting_config(
             database.pool().clone(),
@@ -379,11 +302,9 @@ pub async fn init_domain_services_with_cloud_platform(
         }
     };
 
-    let usage_repository = usage_repository as Arc<dyn services::usage::UsageRepository>;
-
     // Create the usage service
     let usage_service = Arc::new(services::usage::UsageServiceImpl::new(
-        usage_repository.clone(),
+        usage_repository,
         models_repo.clone() as Arc<dyn services::usage::ModelRepository>,
         limits_repository_for_usage.clone()
             as Arc<dyn services::usage::OrganizationLimitsRepository>,
@@ -396,72 +317,25 @@ pub async fn init_domain_services_with_cloud_platform(
         metrics_service.clone(),
     );
 
-    // Create organization limit repository for completion service rate limiting
-    // With the platform API deciding, the limit comes from its answer: no database source.
-    let org_limit_repository: Arc<
-        dyn services::completions::ports::OrganizationConcurrentLimitRepository,
-    > = if platform_decides {
-        Arc::new(services::completions::ports::NoLimitSource)
-    } else {
-        Arc::new(database::repositories::PgOrganizationRepository::new(
-            database.pool().clone(),
-        ))
-    };
-
-    // Create completion service with usage tracking (needs usage_service)
+    // Create completion service with usage tracking (needs usage_service). The platform's
+    // answer carries the organization's concurrency limit: no database source.
     let mut completion_service = services::CompletionServiceImpl::new(
         inference_provider_pool.clone(),
         attestation_service.clone(),
         usage_service.clone(),
         metrics_service.clone(),
         catalog_models.clone(),
-        org_limit_repository,
+        Arc::new(services::completions::ports::NoLimitSource),
     )
     .with_model_resolve_cache(models_service.model_resolve_cache())
     .with_usage_estimate_incomplete_streams(config.usage_estimate_incomplete_streams);
     // Affinity keys only matter to a pool that places requests.
-    if let Some(access) = long_context_access {
-        completion_service = completion_service.with_long_context_access(access);
-    }
     if let Some(affinity_secret) = inference_provider_pool.affinity_secret() {
         completion_service = completion_service.with_affinity_secret(affinity_secret);
     }
     let completion_service = Arc::new(completion_service);
 
     let response_service = Arc::new(services::ResponseService::new(completion_service.clone()));
-
-    let aml_repository = Arc::new(database::repositories::PostgresAmlRepository::new(
-        database.pool().clone(),
-    )) as Arc<dyn services::aml::AmlRepository>;
-    let aml_provider = Arc::new(
-        services::aml::LukkaAmlClient::new(&config.aml)
-            .expect("Failed to initialize Lukka AML client"),
-    ) as Arc<dyn services::aml::AmlProviderClient>;
-    let aml_service = Arc::new(services::aml::AmlService::new(
-        aml_repository,
-        aml_provider,
-        config.aml.clone(),
-    ));
-    let staking_farm_repository = Arc::new(
-        database::repositories::OrganizationStakingFarmSourcesRepository::with_accounting_config(
-            database.pool().clone(),
-            &config.credit_allocation,
-        ),
-    ) as Arc<dyn services::staking_farm::StakingFarmRepository>;
-    let staking_farm_contract_client = Arc::new(
-        services::staking_farm::NearRpcStakingFarmClient::new(
-            config.auth.near.rpc_url.clone(),
-            config.auth.near.network_id.clone(),
-        )
-        .expect("Failed to initialize staking farm NEAR RPC client"),
-    )
-        as Arc<dyn services::staking_farm::StakingFarmContractClient>;
-    let staking_farm_service = Arc::new(services::staking_farm::StakingFarmService::new(
-        staking_farm_repository,
-        staking_farm_contract_client,
-        Some(aml_service.clone()),
-        config.staking_farm.clone(),
-    ));
 
     DomainServices {
         cloud_platform_check_api_key,
@@ -474,10 +348,7 @@ pub async fn init_domain_services_with_cloud_platform(
         usage_service,
         internal_usage_pricing,
         metrics_service,
-        staking_farm_service,
-        aml_service,
         admin_settings_service,
-        usage_repository,
     }
 }
 
@@ -735,17 +606,9 @@ fn build_cors_layer() -> CorsLayer {
 }
 
 /// Build the complete application router with config
-pub fn build_app_with_config(
-    database: Arc<Database>,
-    mut auth_components: AuthComponents,
-    domain_services: DomainServices,
-    config: Arc<ApiConfig>,
-) -> Router {
-    // API keys are authenticated by the platform API when it is configured.
-    auth_components.auth_state_middleware = auth_components
-        .auth_state_middleware
-        .clone()
-        .with_platform(domain_services.admission.clone());
+pub fn build_app_with_config(domain_services: DomainServices, config: Arc<ApiConfig>) -> Router {
+    // API keys are authenticated by the platform API.
+    let auth_state = AuthState::new(domain_services.admission.clone());
     // Initialize OHTTP gateway (RFC 9458) if OHTTP_ENABLED=true.
     // The gateway key is deterministically derived from the same dstack KMS Ed25519 seed
     // used for chat-completion signing — all instances share the same HPKE public key.
@@ -781,49 +644,24 @@ pub fn build_app_with_config(
     let app_state = AppState {
         completion_service: domain_services.completion_service.clone(),
         models_service: domain_services.models_service.clone(),
-        auth_service: auth_components.auth_service.clone(),
         attestation_service: domain_services.attestation_service.clone(),
         usage_service: domain_services.usage_service.clone(),
         internal_usage_pricing: domain_services.internal_usage_pricing.clone(),
         inference_provider_pool: domain_services.inference_provider_pool.clone(),
         metrics_service: domain_services.metrics_service.clone(),
-        aml_service: domain_services.aml_service.clone(),
         config: config.clone(),
         ohttp_gateway,
         ohttp_attestation,
         http_client: reqwest::Client::new(),
     };
 
-    // Create usage state for middleware
-    let api_key_repository = Arc::new(database::repositories::ApiKeyRepository::new(
-        database.pool().clone(),
-    ));
-    let usage_repository = domain_services.usage_repository.clone();
-
-    let usage_state = middleware::UsageState {
-        usage_service: domain_services.usage_service.clone(),
-        staking_farm_service: domain_services.staking_farm_service.clone(),
-        usage_repository,
-        api_key_repository,
-        admission: domain_services.admission.clone(),
-    };
-
     let rate_limit_state = middleware::RateLimitState::default();
 
     // Build individual route groups
-    let completion_routes = build_completion_routes(
-        app_state.clone(),
-        &auth_components.auth_state_middleware,
-        usage_state.clone(),
-        rate_limit_state.clone(),
-    );
+    let completion_routes =
+        build_completion_routes(app_state.clone(), &auth_state, rate_limit_state.clone());
 
-    let gateway_routes = build_gateway_routes(
-        app_state.clone(),
-        &auth_components.auth_state_middleware,
-        usage_state.clone(),
-        domain_services.cloud_platform_check_api_key.clone(),
-    );
+    let gateway_routes = build_gateway_routes(domain_services.cloud_platform_check_api_key.clone());
 
     let internal_routes = build_internal_routes(app_state.clone());
 
@@ -831,21 +669,18 @@ pub fn build_app_with_config(
         app_state.clone(),
         domain_services.response_service,
         domain_services.attestation_service.clone(),
-        &auth_components.auth_state_middleware,
-        usage_state.clone(),
+        &auth_state,
         rate_limit_state.clone(),
     );
-    let unsupported_openai_routes = build_unsupported_openai_routes(
-        &auth_components.auth_state_middleware,
-        rate_limit_state.clone(),
-    );
+    let unsupported_openai_routes =
+        build_unsupported_openai_routes(&auth_state, rate_limit_state.clone());
 
     let removed_read_routes = routes::unsupported::removed_read_routes();
     let removed_write_routes = routes::unsupported::removed_write_routes();
 
     let attestation_routes = build_attestation_routes(
         app_state.clone(),
-        &auth_components.auth_state_middleware,
+        &auth_state,
         domain_services.admin_settings_service.clone(),
     );
 
@@ -947,7 +782,6 @@ fn with_app_fallbacks_and_layers(
 pub fn build_completion_routes(
     app_state: AppState,
     auth_state_middleware: &AuthState,
-    usage_state: middleware::UsageState,
     rate_limit_state: middleware::RateLimitState,
 ) -> Router {
     // Announces a planned model deprecation in response headers. Innermost
@@ -978,10 +812,7 @@ pub fn build_completion_routes(
                 model_deprecation_state.clone(),
                 middleware::model_deprecation_middleware,
             ))
-            .layer(from_fn_with_state(
-                usage_state.clone(),
-                middleware::usage::anthropic_usage_check_middleware,
-            ))
+            .layer(from_fn(middleware::usage::anthropic_usage_check_middleware))
             .layer(from_fn_with_state(
                 rate_limit_state.clone(),
                 middleware::rate_limit::anthropic_api_key_rate_limit_middleware,
@@ -1052,10 +883,7 @@ pub fn build_completion_routes(
             model_deprecation_state.clone(),
             middleware::model_deprecation_middleware,
         ))
-        .layer(from_fn_with_state(
-            usage_state.clone(),
-            middleware::usage_check_middleware,
-        ))
+        .layer(from_fn(middleware::usage_check_middleware))
         .layer(from_fn_with_state(
             rate_limit_state.clone(),
             middleware::api_key_rate_limit_middleware,
@@ -1086,10 +914,7 @@ pub fn build_completion_routes(
             model_deprecation_state.clone(),
             middleware::model_deprecation_middleware,
         ))
-        .layer(from_fn_with_state(
-            usage_state,
-            middleware::usage_check_middleware,
-        ))
+        .layer(from_fn(middleware::usage_check_middleware))
         .layer(from_fn_with_state(
             rate_limit_state.clone(),
             middleware::api_key_rate_limit_middleware,
@@ -1136,7 +961,6 @@ pub fn build_response_routes(
     response_service: Arc<services::ResponseService>,
     attestation_service: Arc<dyn services::attestation::ports::AttestationServiceTrait>,
     auth_state_middleware: &AuthState,
-    usage_state: middleware::UsageState,
     rate_limit_state: middleware::RateLimitState,
 ) -> Router {
     let model_deprecation_state = middleware::ModelDeprecationState {
@@ -1166,10 +990,7 @@ pub fn build_response_routes(
             model_deprecation_state,
             middleware::model_deprecation_middleware,
         ))
-        .layer(from_fn_with_state(
-            usage_state,
-            middleware::usage_check_middleware,
-        ))
+        .layer(from_fn(middleware::usage_check_middleware))
         .layer(from_fn_with_state(
             rate_limit_state.clone(),
             middleware::api_key_rate_limit_middleware,
@@ -1295,8 +1116,8 @@ pub fn build_attestation_routes(
 
 /// Build gateway routes for external model gateways to validate API keys.
 ///
-/// `/v1/check_api_key` runs the same API-key auth and credit (usage) check
-/// middleware as completions, but deliberately not the per-key request
+/// `/v1/check_api_key` answers with cloud-platform's key and credit verdict and
+/// deliberately not the per-key request
 /// limiter (`api_key_rate_limit_middleware`). A gateway validates the caller's
 /// key once per request, before its own admission decision, so key checks
 /// arrive at the caller's full request rate; counting them against the
@@ -1305,35 +1126,14 @@ pub fn build_attestation_routes(
 /// either. Without a per-key cap here, a valid key holder can call this
 /// route at any rate, the same as the other authenticated non-inference
 /// routes; how those routes are bounded is tracked in nearai/cloud-api#1142.
-pub fn build_gateway_routes(
-    app_state: AppState,
-    auth_state_middleware: &AuthState,
-    usage_state: middleware::UsageState,
-    cloud_platform_verdicts: Option<Arc<cp_client::ApiKeyVerdicts>>,
-) -> Router {
-    if let Some(verdicts) = cloud_platform_verdicts {
-        // cloud-platform decides: the local key and credit checks do not run on this route.
-        return Router::new()
-            .route(
-                "/check_api_key",
-                post(cloud_platform::check_api_key_from_cloud_platform),
-            )
-            .with_state(verdicts);
-    }
+pub fn build_gateway_routes(verdicts: Arc<cp_client::ApiKeyVerdicts>) -> Router {
+    // cloud-platform decides: no local key or credit check runs on this route.
     Router::new()
         .route(
             "/check_api_key",
-            post(crate::routes::gateway::check_api_key),
+            post(cloud_platform::check_api_key_from_cloud_platform),
         )
-        .with_state(app_state)
-        .layer(from_fn_with_state(
-            usage_state,
-            middleware::usage_check_middleware,
-        ))
-        .layer(from_fn_with_state(
-            auth_state_middleware.clone(),
-            middleware::auth::auth_middleware_with_workspace_context,
-        ))
+        .with_state(verdicts)
 }
 
 /// Build internal-only routes authenticated by the shared
@@ -2037,174 +1837,6 @@ mod tests {
     }
 
     /// Example of how to set up the application for E2E testing
-    #[tokio::test]
-    #[ignore] // Remove ignore to run with a real database and Patroni cluster
-    async fn test_app_setup() {
-        // Create a test configuration
-        let config = ApiConfig {
-            server: config::ServerConfig {
-                host: "127.0.0.1".to_string(),
-                port: 0, // Use port 0 for testing to get a random available port
-                ohttp_enabled: false,
-            },
-            inference_api_key: Some("test-key".to_string()),
-            internal_usage_token: None,
-            internal_usage_max_discount: config::DEFAULT_INTERNAL_USAGE_MAX_DISCOUNT,
-            min_e2ee_version: config::DEFAULT_MIN_E2EE_VERSION,
-            logging: config::LoggingConfig {
-                level: "info".to_string(),
-                format: "compact".to_string(),
-                modules: std::collections::HashMap::new(),
-            },
-            dstack_client: config::DstackClientConfig {
-                url: "http://localhost:8000".to_string(),
-            },
-            auth: config::AuthConfig {
-                mock: true,
-                near: config::NearConfig::default(),
-            },
-            database: config::DatabaseConfig {
-                connection_mode: config::DatabaseConnectionMode::Patroni,
-                primary_app_id: "postgres-patroni-1".to_string(),
-                gateway_subdomain: "cvm1.near.ai".to_string(),
-                host: None,
-                port: 5432,
-                database: "test_db".to_string(),
-                username: "test_user".to_string(),
-                password: "test_pass".to_string(),
-                max_connections: 5,
-                recycling_method: config::DatabaseRecyclingMethod::Fast,
-                tls_enabled: false,
-                tls_ca_cert_path: None,
-                refresh_interval: 30,
-                mock: false,
-            },
-            otlp: config::OtlpConfig {
-                endpoint: "http://localhost:4317".to_string(),
-                protocol: "grpc".to_string(),
-                instance_id: None,
-                traces_enabled: false,
-                traces_sample_ratio: 0.01,
-            },
-            external_providers: config::ExternalProvidersConfig::default(),
-            staking_farm: config::StakingFarmConfig::default(),
-            aml: config::AmlConfig::default(),
-            usage_estimate_incomplete_streams: true,
-            credit_allocation: config::CreditAllocationConfig::default(),
-            ita: config::ItaAttestationConfig::default(),
-            placement: config::PlacementConfig::default(),
-        };
-
-        // Initialize services
-        let database = init_database(&config.database).await;
-        let auth_components = init_auth_services(database.clone(), &config);
-        let metrics_service = Arc::new(services::metrics::MockMetricsService)
-            as Arc<dyn services::metrics::MetricsServiceTrait>;
-        let domain_services =
-            init_domain_services(database.clone(), &config, metrics_service).await;
-
-        // Build the application
-        let _app =
-            build_app_with_config(database, auth_components, domain_services, Arc::new(config));
-
-        // You can now use `app` with a test server like:
-        // let server = axum_test::TestServer::new(app).unwrap();
-        // let response = server.get("/v1/models").await;
-        // assert_eq!(response.status(), 200);
-    }
-
-    /// Example of testing with custom database configuration
-    #[tokio::test]
-    #[ignore] // Remove ignore when you have a test database with Patroni cluster
-    async fn test_with_custom_database() {
-        // Create custom database config for testing
-        let db_config = config::DatabaseConfig {
-            connection_mode: config::DatabaseConnectionMode::Patroni,
-            primary_app_id: "postgres-patroni-1".to_string(),
-            gateway_subdomain: "cvm1.near.ai".to_string(),
-            port: 5432,
-            host: None,
-            database: "test_db".to_string(),
-            username: "test_user".to_string(),
-            password: "test_pass".to_string(),
-            max_connections: 5,
-            recycling_method: config::DatabaseRecyclingMethod::Fast,
-            tls_enabled: false,
-            tls_ca_cert_path: None,
-            refresh_interval: 30,
-            mock: false,
-        };
-
-        // Initialize database with custom config
-        let database = init_database(&db_config).await;
-
-        // Create a test configuration
-        let config = ApiConfig {
-            server: config::ServerConfig {
-                host: "127.0.0.1".to_string(),
-                port: 0,
-                ohttp_enabled: false,
-            },
-            inference_api_key: Some("test-key".to_string()),
-            internal_usage_token: None,
-            internal_usage_max_discount: config::DEFAULT_INTERNAL_USAGE_MAX_DISCOUNT,
-            min_e2ee_version: config::DEFAULT_MIN_E2EE_VERSION,
-            logging: config::LoggingConfig {
-                level: "info".to_string(),
-                format: "compact".to_string(),
-                modules: std::collections::HashMap::new(),
-            },
-            dstack_client: config::DstackClientConfig {
-                url: "http://localhost:8000".to_string(),
-            },
-            auth: config::AuthConfig {
-                mock: true,
-                near: config::NearConfig::default(),
-            },
-            database: config::DatabaseConfig {
-                connection_mode: config::DatabaseConnectionMode::Patroni,
-                primary_app_id: "postgres-patroni-1".to_string(),
-                gateway_subdomain: "cvm1.near.ai".to_string(),
-                host: None,
-                port: 5432,
-                database: "test_db".to_string(),
-                username: "test_user".to_string(),
-                password: "test_pass".to_string(),
-                max_connections: 5,
-                recycling_method: config::DatabaseRecyclingMethod::Fast,
-                tls_enabled: false,
-                tls_ca_cert_path: None,
-                refresh_interval: 30,
-                mock: false,
-            },
-            otlp: config::OtlpConfig {
-                endpoint: "http://localhost:4317".to_string(),
-                protocol: "grpc".to_string(),
-                instance_id: None,
-                traces_enabled: false,
-                traces_sample_ratio: 0.01,
-            },
-            external_providers: config::ExternalProvidersConfig::default(),
-            staking_farm: config::StakingFarmConfig::default(),
-            aml: config::AmlConfig::default(),
-            usage_estimate_incomplete_streams: true,
-            credit_allocation: config::CreditAllocationConfig::default(),
-            ita: config::ItaAttestationConfig::default(),
-            placement: config::PlacementConfig::default(),
-        };
-
-        let auth_components = init_auth_services(database.clone(), &config);
-        let metrics_service = Arc::new(services::metrics::MockMetricsService)
-            as Arc<dyn services::metrics::MetricsServiceTrait>;
-        let domain_services =
-            init_domain_services(database.clone(), &config, metrics_service).await;
-
-        let _app =
-            build_app_with_config(database, auth_components, domain_services, Arc::new(config));
-
-        // Test the app...
-    }
-
     #[tokio::test]
     async fn cors_preflight_allows_browser_authorization() {
         use axum::http::header::{

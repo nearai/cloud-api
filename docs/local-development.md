@@ -26,10 +26,10 @@ real inference backends.
 docker compose up -d postgres
 
 cp env.example .env
-# env.example ships with AUTH_MOCK=false. Flip it for the walkthrough
-# below — the rest of the defaults already match docker-compose.yml:
-#   AUTH_MOCK=true                          ← change this
+# The defaults already match docker-compose.yml:
 #   POSTGRES_PRIMARY_APP_ID=postgres-test   ← already the default
+# CLOUD_PLATFORM_URL and CLOUD_PLATFORM_API_KEY_FILE are required: the
+# server authenticates every API key through cloud-platform.
 
 make dev
 ```

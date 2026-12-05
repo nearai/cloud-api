@@ -1,10 +1,5 @@
-pub mod analytics;
 pub mod ports;
 
-pub use analytics::{
-    AnalyticsRepository, AnalyticsService, ApiKeyMetrics, MetricsSummary, ModelMetrics,
-    OrganizationMetrics, TimeSeriesMetrics, TimeSeriesPoint, WorkspaceMetrics,
-};
 pub mod infra;
 pub use infra::{InfraService, InfraSummary, ModelGpuAllocation};
 pub use ports::{PlatformServiceInfo, *};

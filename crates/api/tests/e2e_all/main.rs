@@ -9,9 +9,7 @@ use std::io::Write;
 mod common;
 
 mod admin_audit;
-mod admin_metrics_credit_type;
 mod admin_organization_metrics;
-mod admin_provider_attribution_support;
 mod admin_retired_routes;
 mod admin_token_permissions;
 mod anthropic_signatures;

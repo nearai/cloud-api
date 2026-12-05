@@ -61,6 +61,7 @@ crates/
 ├── api/                  # HTTP routes and server (Axum)
 ├── services/             # domain logic; each domain declares its traits in ports.rs
 ├── database/             # repositories implementing those traits
+├── cp_client/            # cloud-platform HTTP client and the adapters over its routes
 ├── config/               # environment-based configuration
 └── inference_providers/  # inference backend abstraction (vLLM and attested providers)
 ```
@@ -97,7 +98,7 @@ The separation is deliberate: administrators operate the platform, programs run 
   - Native requests forward complete replayed `web_search_call` items and `include` unchanged. Provider support determines the returned fields; Cloud preserves source/citation fields instead of stripping them to make providers match. Typed replay accepts completed search markers alongside assistant text and ignores the markers without repeating the search.
   - Generated tool calls finish with `response.output_item.done`; a successful model turn ends with `response.completed`, including when tools await client execution. Reasoning uses `response.reasoning_text.delta`; failures expose `response.error` in `response.failed` and preserve partial usage. Native hosted tools are limited to `web_search`; other builtin/remote tools, file input, and image-generation/editing output models are rejected. MCP tools are no longer supported: any `mcp` tool returns 400 (`param: "tools"`) before model resolution, and cloud-api has no MCP client.
   - Completed-response gateway attestation remains best-effort: when persistence succeeds, `GET /v1/signature/resp_*` returns signatures over request/response digests, not raw content. Interrupted streams create no partial `resp_*` attestation record.
-  - Every stored signature records the organization and workspace of the API key that created it, and only that owner may replace it. `GET /v1/signature/{id}` returns a stored signature to any valid API key, whichever workspace created it, including rows with no owner (stored before owners were recorded), so responses stay verifiable across workspaces. When no signature is stored for the ID but the caller's workspace has a usage row for it that ended with a client disconnect, the route returns 200 with `error_code: "STREAM_DISCONNECTED"`; that check reads only the caller's organization and workspace, so another workspace's disconnect is 404.
+  - Every stored signature records the organization and workspace of the API key that created it, and only that owner may replace it. `GET /v1/signature/{id}` returns a stored signature to any valid API key, whichever workspace created it, including rows with no owner (stored before owners were recorded), so responses stay verifiable across workspaces. When no signature is stored for the ID but cloud-platform reports that the caller's workspace has a stream for it that ended with a client disconnect, the route returns 200 with `error_code: "STREAM_DISCONNECTED"`; cloud-platform scopes that answer to the caller's organization and workspace, so another workspace's disconnect is 404, and a cloud-platform failure is a 5xx, never 404.
   - Named response-history routes (`/v1/responses/{id}`, its `/cancel` and `/input_items` paths) return authenticated `410 Gone`.
 
 Streaming flow:

@@ -13,12 +13,12 @@ const CP_VALID: &str = "sk-c0ffee00c0ffee00c0ffee00c0ffee00";
 const CP_UNKNOWN: &str = "sk-dead0000dead0000dead0000dead0000";
 const VERDICT: &str = r#"{"valid":true,"organization_id":"o","workspace_id":"w","api_key_id":"k"}"#;
 
-fn cp_client(server: &MockServer) -> Arc<database::cp_client::CpClient> {
+fn cp_client(server: &MockServer) -> Arc<cp_client::CpClient> {
     Arc::new(
-        database::cp_client::CpClient::new(
+        cp_client::CpClient::new(
             &server.uri(),
             Some("sk-service".to_string()),
-            &database::cp_client::CpClientConfig::default(),
+            &cp_client::CpClientConfig::default(),
             None,
         )
         .unwrap(),
@@ -48,17 +48,14 @@ async fn check_api_key_is_cloud_platforms_verdict_and_grants_use_the_callers_key
         .await;
 
     let client = cp_client(&cp);
-    let (server, _db) = setup_test_server_with_domain_services(|domain, db| {
-        domain.cloud_platform_check_api_key = Some(Arc::new(
-            database::cp_client::ApiKeyVerdicts::new(client.clone(), Duration::from_secs(60)),
-        ));
-        let local = Arc::new(database::repositories::ModelRepository::new(
-            db.pool().clone(),
-        ));
+    let (server, _db) = setup_test_server_with_domain_services(|domain, _db| {
+        domain.cloud_platform_check_api_key = Some(Arc::new(cp_client::ApiKeyVerdicts::new(
+            client.clone(),
+            Duration::from_secs(60),
+        )));
         domain.models_service = Arc::new(services::models::ModelsServiceImpl::new(
             domain.inference_provider_pool.clone(),
-            Arc::new(database::cp_client::CatalogModels::new(
-                local,
+            Arc::new(cp_client::CatalogModels::new(
                 client.clone(),
                 Duration::from_secs(30),
                 Duration::from_secs(300),
@@ -68,7 +65,7 @@ async fn check_api_key_is_cloud_platforms_verdict_and_grants_use_the_callers_key
     })
     .await;
     // Request scopes copy the caller's key only when the client is configured.
-    database::cp_client::client::mark_configured();
+    cp_client::client::mark_configured();
 
     // /v1/check_api_key: cloud-platform's verdict, body byte for byte.
     let response = server
@@ -138,7 +135,7 @@ async fn platform_authenticated_server(
     let client = cp_client(cp);
     let (server, database) = setup_test_server_with_domain_services(|domain, _db| {
         domain.admission = Some(Arc::new(api::middleware::authorize::Admission::new(
-            Arc::new(database::cp_client::Authorizer::new(
+            Arc::new(cp_client::Authorizer::new(
                 client.clone(),
                 Duration::from_secs(1),
             )),
@@ -393,7 +390,7 @@ async fn a_platform_refusal_is_402_before_any_provider_call_on_every_metered_rou
         |config| config.external_providers.enable_anthropic_messages = true,
         |domain, _db| {
             domain.admission = Some(Arc::new(api::middleware::authorize::Admission::new(
-                Arc::new(database::cp_client::Authorizer::new(
+                Arc::new(cp_client::Authorizer::new(
                     client.clone(),
                     Duration::from_secs(1),
                 )),
@@ -494,7 +491,7 @@ async fn the_platform_decides_on_the_credential_authentication_resolved() {
         |config| config.external_providers.enable_anthropic_messages = true,
         |domain, _db| {
             domain.admission = Some(Arc::new(api::middleware::authorize::Admission::new(
-                Arc::new(database::cp_client::Authorizer::new(
+                Arc::new(cp_client::Authorizer::new(
                     client.clone(),
                     Duration::from_secs(1),
                 )),
@@ -537,90 +534,4 @@ async fn the_platform_decides_on_the_credential_authentication_resolved() {
     // Both headers: the decision is on the `x-api-key` the request is authenticated with.
     assert_eq!(send(Some(refused), Some(funded)).await.status_code(), 402);
     assert_eq!(send(Some(funded), Some(refused)).await.status_code(), 200);
-}
-
-/// The external admission route asks the platform about the end user's key as inference
-/// does, and places no reservation: a refusal has the platform's body, and a key that is not
-/// the billed identity is refused.
-#[tokio::test]
-async fn the_internal_budget_route_applies_the_platform_credit_decision() {
-    let cp = MockServer::start().await;
-    let funded = "sk-0000000000000000000000000000aaaa";
-    let refused = "sk-0000000000000000000000000000cccc";
-    let (org, workspace, api_key) = (
-        uuid::Uuid::new_v4(),
-        uuid::Uuid::new_v4(),
-        uuid::Uuid::new_v4(),
-    );
-    Mock::given(method("POST"))
-        .and(path("/v1/check_api_key"))
-        .and(header("authorization", format!("Bearer {funded}").as_str()))
-        .respond_with(ResponseTemplate::new(200).set_body_string(grant(&format!(
-            r#"{{"organization_id":"{org}","workspace_id":"{workspace}","api_key_id":"{api_key}"}}"#
-        ))))
-        .mount(&cp)
-        .await;
-    Mock::given(method("POST"))
-        .and(path("/v1/check_api_key"))
-        .and(header("authorization", format!("Bearer {refused}").as_str()))
-        .respond_with(ResponseTemplate::new(402).set_body_string(
-            r#"{"error":{"message":"No credits available. Please purchase credits to use the API.","type":"no_credits","param":null,"code":null}}"#,
-        ))
-        .mount(&cp)
-        .await;
-    let client = cp_client(&cp);
-    let (server, _database, _mock) = setup_test_server_with_config_domain_services_and_mock(
-        |config| config.internal_usage_token = Some("test-internal-secret".to_string()),
-        |domain, _db| {
-            domain.admission = Some(Arc::new(api::middleware::authorize::Admission::new(
-                Arc::new(database::cp_client::Authorizer::new(
-                    client.clone(),
-                    Duration::from_secs(1),
-                )),
-                Arc::new(services::metrics::capturing::CapturingMetricsService::new()),
-            )));
-        },
-    )
-    .await;
-    let model = setup_qwen_model(&server).await;
-    let features = services::usage::budget::UsageFeatures::from_json(
-        services::usage::InferenceType::ChatCompletion,
-        &serde_json::json!({"max_tokens": 1}),
-    )
-    .unwrap();
-    let body = serde_json::json!({"id": uuid::Uuid::new_v4(), "model": model,
-        "organization_id": org, "workspace_id": workspace, "api_key_id": api_key,
-        "features": features});
-    let admit = |key: Option<&str>| {
-        let mut request = server
-            .post("/v1/internal/budget")
-            .add_header("Authorization", "Bearer test-internal-secret");
-        if let Some(key) = key {
-            request = request.add_header("x-api-key", key);
-        }
-        request.json(&body)
-    };
-    // No end-user key: nothing to decide on, so not allowed.
-    assert_eq!(admit(None).await.status_code(), 401);
-    // The platform's refusal, with its body.
-    let response = admit(Some(refused)).await;
-    assert_eq!(response.status_code(), 402);
-    assert_eq!(
-        response.json::<serde_json::Value>()["error"]["type"],
-        "no_credits"
-    );
-    // Allowed: no reservation is placed.
-    let response = admit(Some(funded)).await;
-    assert_eq!(response.status_code(), 200, "{}", response.text());
-    assert!(response.json::<serde_json::Value>()["id"].is_null());
-    // A key that is not the identity being billed is refused.
-    let mut other = body.clone();
-    other["organization_id"] = serde_json::json!(uuid::Uuid::new_v4());
-    let response = server
-        .post("/v1/internal/budget")
-        .add_header("Authorization", "Bearer test-internal-secret")
-        .add_header("x-api-key", funded)
-        .json(&other)
-        .await;
-    assert_eq!(response.status_code(), 403);
 }

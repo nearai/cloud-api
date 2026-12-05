@@ -21,7 +21,6 @@ mod backend_output_limits;
 mod body_hash_limit;
 mod chat_encryption;
 mod chutes_catalog;
-mod client_disconnect;
 mod cloud_platform_routes;
 mod database_encryption;
 mod deser_error_envelope;
@@ -39,7 +38,6 @@ mod messages_chat_compat;
 mod model_alias_transparency;
 mod model_deprecation_headers;
 mod model_pricing_notices;
-mod model_routes;
 mod multiturn_tools;
 mod openai_tiered_pricing;
 mod openrouter_compat;
@@ -62,12 +60,12 @@ mod responses_native_search;
 mod responses_stateless;
 mod score;
 mod serving_provider;
+mod settlement_fixture;
 mod signature_verification;
 mod stable_offset_pagination;
 mod systemone;
 mod tinfoil_provider;
 mod unlisted_models;
-mod usage_admission;
 /// Run by nextest's setup script after this E2E binary has already been built.
 /// Keeping bootstrap in the same binary avoids a second cold compile/link in CI.
 #[tokio::test]

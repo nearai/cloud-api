@@ -48,8 +48,7 @@ ported streaming, billing, privacy and usage route tests send every request thro
   touch the pool only when used.
 - Still unconditional in the real binary and not covered here: `init_database` in `main.rs`
   (`Database::from_config(..).expect(..)`), the admin-settings load (the service starts against
-  the closed pool and keeps its defaults), `list_restricted_model_access` (local read),
-  and the local fallback for a signature read when the platform cannot answer.
+  the closed pool and keeps its defaults).
 - Tests that need those, or the management plane (organizations, workspaces, keys, credits,
   OAuth), stay in `e2e_all` with the database.
 - Priced internal usage reports (`POST /v1/internal/usage` past validation) resolve the model by id
@@ -66,12 +65,12 @@ Each remaining file covers code that survives and still reads PostgreSQL, or is 
 - Admin plane (admin token and session middleware, audit, encryption routes):
   `admin_audit`, `admin_organization_metrics`, `admin_token_permissions`, `database_encryption`
   (and its directory), `object_encryption` (and its directory).
-- Catalog, pool and routing code: `model_pricing_notices`, `model_routes`, `unlisted_models`,
+- Catalog, pool and routing code: `model_pricing_notices`, `unlisted_models`,
   `organization_model_access`, `external_providers`, `chutes_catalog`, `tinfoil_provider`,
   `glm52_tier_routing`, `model_alias_transparency`, `model_deprecation_headers`.
 - Database cluster code: `patroni_failover`.
-- Local signature fallback and disconnect check: `client_disconnect`, `signature_verification`,
-  `privacy_signatures`, `anthropic_signatures`.
+- Signature storage and verification through the local repository (the unconfigured wiring):
+  `signature_verification`, `privacy_signatures`, `anthropic_signatures`.
 - Priced internal usage reports: `internal_usage`.
 - Inference routes still driven through local key authentication and the usage database, and
   `systemone`: not yet ported or deleted; they go when the local branches go.

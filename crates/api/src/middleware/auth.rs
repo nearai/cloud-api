@@ -133,8 +133,7 @@ pub struct AuthenticatedApiKey {
 
 impl AuthenticatedApiKey {
     /// The owner recorded with every signature this key creates. Signature
-    /// reads are not limited to it; it only scopes the `STREAM_DISCONNECTED`
-    /// check when no signature is stored.
+    /// reads are not limited to it.
     pub fn signature_owner(&self) -> services::attestation::SignatureOwner {
         services::attestation::SignatureOwner {
             organization_id: self.organization.id.0,
@@ -145,7 +144,7 @@ impl AuthenticatedApiKey {
 /// The caller's API key to carry into cloud-platform reads. Copied only for a
 /// successful key, and only when some cloud-platform area is on.
 fn caller_key(token: Option<&str>) -> Option<String> {
-    if !database::cp_client::client::configured() {
+    if !cp_client::client::configured() {
         return None;
     }
     token.map(str::to_owned)
@@ -169,7 +168,7 @@ async fn with_caller_key(
         }
     };
     match token {
-        Some(token) => database::cp_client::with_caller_credential(token, request).await,
+        Some(token) => cp_client::with_caller_credential(token, request).await,
         None => request.await,
     }
 }
@@ -900,7 +899,7 @@ pub struct AuthState {
     /// The platform API: when set, API keys are authenticated by it alone.
     pub platform: Option<Arc<super::authorize::Admission>>,
     /// What the platform decides for a key on the routes this state guards.
-    pub scope: database::cp_client::Scope,
+    pub scope: cp_client::Scope,
 }
 
 impl AuthState {
@@ -919,7 +918,7 @@ impl AuthState {
             encoding_key,
             admin_tokens_only: false,
             platform: None,
-            scope: database::cp_client::Scope::Full,
+            scope: cp_client::Scope::Full,
         }
     }
 
@@ -927,7 +926,7 @@ impl AuthState {
     /// and fields and never refuses for credit or spend.
     pub fn identity_only(&self) -> Self {
         Self {
-            scope: database::cp_client::Scope::Identity,
+            scope: cp_client::Scope::Identity,
             ..self.clone()
         }
     }
@@ -1258,7 +1257,7 @@ mod tests {
 
         #[tokio::test]
         async fn native_messages_resolves_a_granted_unlisted_model_with_the_callers_key() {
-            database::cp_client::client::mark_configured();
+            cp_client::client::mark_configured();
             let server = MockServer::start().await;
             Mock::given(method("GET"))
                 .and(path("/v1/internal/catalog/model-lookup"))
@@ -1276,45 +1275,19 @@ mod tests {
                 .expect(2)
                 .mount(&server)
                 .await;
-            let client = database::cp_client::CpClient::new(
+            let client = cp_client::CpClient::new(
                 &server.uri(),
                 Some("sk-service".to_string()),
-                &database::cp_client::CpClientConfig::default(),
+                &cp_client::CpClientConfig::default(),
                 None,
             )
             .unwrap();
-            struct NoLocal;
-            #[async_trait]
-            impl ModelsRepository for NoLocal {
-                async fn get_all_active_models(
-                    &self,
-                ) -> anyhow::Result<Vec<services::models::ModelWithPricing>> {
-                    Ok(Vec::new())
-                }
-                async fn get_model_by_name(
-                    &self,
-                    _: &str,
-                ) -> anyhow::Result<Option<services::models::ModelWithPricing>> {
-                    Ok(None)
-                }
-                async fn resolve_and_get_model(
-                    &self,
-                    _: &str,
-                ) -> anyhow::Result<Option<services::models::ModelWithPricing>> {
-                    Ok(None)
-                }
-                async fn get_configured_model_names(&self) -> anyhow::Result<Vec<String>> {
-                    Ok(Vec::new())
-                }
-            }
-            let models: Arc<dyn ModelsRepository> =
-                Arc::new(database::cp_client::CatalogModels::new(
-                    Arc::new(NoLocal),
-                    Arc::new(client),
-                    std::time::Duration::from_secs(30),
-                    std::time::Duration::from_secs(300),
-                    None,
-                ));
+            let models: Arc<dyn ModelsRepository> = Arc::new(cp_client::CatalogModels::new(
+                Arc::new(client),
+                std::time::Duration::from_secs(30),
+                std::time::Duration::from_secs(300),
+                None,
+            ));
             let router = Router::new()
                 .route("/v1/messages", post(resolve))
                 .with_state(models)

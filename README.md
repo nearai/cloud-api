@@ -37,8 +37,8 @@ A Rust-based cloud API for AI model inference and organization administration. P
    - Seeds the database with development data
    - Starts the API server on http://localhost:3000
 
-For an end-to-end walkthrough — mock auth, creating an org/workspace/API key,
-and exercising chat completions with `curl` — see
+For an end-to-end walkthrough — mock admin auth, seeding an API key, and
+exercising chat completions with `curl` — see
 [`docs/local-development.md`](docs/local-development.md).
 
 ## Database schema

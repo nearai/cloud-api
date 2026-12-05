@@ -58,8 +58,9 @@ async fn apply_schema() -> Result<()> {
         let _ = connection.await;
     });
     client
-        .batch_execute(include_str!(
-            "../../../../scripts/test-chat-signature-owner.sql"
+        .batch_execute(concat!(
+            include_str!("../../../../scripts/test-chat-signature-owner.sql"),
+            include_str!("../../../../scripts/test-admin-session-columns.sql"),
         ))
         .await
         .context("apply the test schema bridge")?;

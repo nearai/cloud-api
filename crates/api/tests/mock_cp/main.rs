@@ -8,6 +8,7 @@
 
 mod admission;
 mod attestation_auth;
+mod billing_records;
 mod check_api_key;
 // The shared helpers carry re-exports this tier does not use.
 #[allow(unused_imports)]
@@ -16,6 +17,7 @@ mod common;
 mod completions;
 mod cp;
 mod internal_usage;
+mod privacy_settlement;
 mod request_priority;
 mod retired_routes;
 mod signatures;

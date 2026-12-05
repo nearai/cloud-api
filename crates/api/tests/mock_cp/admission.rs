@@ -199,7 +199,11 @@ async fn routes_that_are_not_metered_ask_for_the_identity_scope() {
 async fn a_grant_for_an_inactive_key_workspace_or_organization_is_401() {
     let stack = Stack::start().await;
     let cases: [(&str, fn(&mut GrantFixture), &str); 3] = [
-        ("inactivekey", |g| g.api_key_active = false, "Invalid or expired API key"),
+        (
+            "inactivekey",
+            |g| g.api_key_active = false,
+            "Invalid or expired API key",
+        ),
         (
             "inactivews",
             |g| g.workspace_active = false,
@@ -221,7 +225,8 @@ async fn a_grant_for_an_inactive_key_workspace_or_organization_is_401() {
         assert_eq!(response.status_code(), 401, "{label}: {}", response.text());
         assert_eq!(error_type(&response), "invalid_api_key", "{label}");
         assert_eq!(
-            response.json::<Value>()["error"]["message"], message,
+            response.json::<Value>()["error"]["message"],
+            message,
             "{label}"
         );
     }

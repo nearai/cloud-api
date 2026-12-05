@@ -168,7 +168,11 @@ async fn every_metered_route_publishes_one_message_under_the_id_it_returns() {
         );
         let message = &messages[index];
         assert_eq!(message["usage"]["inference_id"], id, "{}", case.name);
-        assert_eq!(message["usage"]["inference_type"], case.kind, "{}", case.name);
+        assert_eq!(
+            message["usage"]["inference_type"], case.kind,
+            "{}",
+            case.name
+        );
         assert_eq!(
             (message["v"].as_i64(), message["producer"].as_str()),
             (Some(2), Some("cloud-api")),
@@ -220,5 +224,8 @@ async fn an_audio_transcription_publishes_one_message_under_the_id_it_returns() 
     let id = header(&response, "inference-id");
     let messages = stack.published_exactly(1).await;
     assert_eq!(messages[0]["usage"]["inference_id"], id);
-    assert_eq!(messages[0]["usage"]["inference_type"], "audio_transcription");
+    assert_eq!(
+        messages[0]["usage"]["inference_type"],
+        "audio_transcription"
+    );
 }

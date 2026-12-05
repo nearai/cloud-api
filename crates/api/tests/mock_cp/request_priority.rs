@@ -37,7 +37,11 @@ async fn the_granted_priority_flows_through_chat_text_and_responses_and_client_v
         for endpoint in ENDPOINTS {
             for stream in [false, true] {
                 let response = stack
-                    .post(&api_key, &format!("/v1/{endpoint}"), request_body(endpoint, stream))
+                    .post(
+                        &api_key,
+                        &format!("/v1/{endpoint}"),
+                        request_body(endpoint, stream),
+                    )
                     .add_header("X-NearAI-Priority", "-1000")
                     .await;
                 assert_eq!(

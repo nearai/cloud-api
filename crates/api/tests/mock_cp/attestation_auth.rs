@@ -31,7 +31,10 @@ async fn the_report_is_served_without_a_key_and_its_parameters_are_still_validat
         let response = stack.server.get(&url).await;
         assert_eq!(response.status_code(), 200, "{url}: {}", response.text());
         assert!(
-            response.json::<Value>().get("gateway_attestation").is_some(),
+            response
+                .json::<Value>()
+                .get("gateway_attestation")
+                .is_some(),
             "{url}"
         );
     }
@@ -73,7 +76,11 @@ async fn a_key_that_is_sent_but_not_good_is_a_401_on_the_report() {
             .add_header("Authorization", format!("Bearer {bearer}"))
             .await;
         assert_eq!(response.status_code(), 401, "{why}: {}", response.text());
-        assert_eq!(response.json::<Value>()["error"]["type"], "invalid_api_key", "{why}");
+        assert_eq!(
+            response.json::<Value>()["error"]["type"],
+            "invalid_api_key",
+            "{why}"
+        );
     }
 }
 
@@ -95,7 +102,10 @@ async fn a_valid_key_gets_the_report_through_the_identity_scope_and_is_not_bille
             .add_header("Authorization", format!("Bearer {api_key}"))
             .await;
         assert_eq!(response.status_code(), 200, "{url}: {}", response.text());
-        assert!(response.json::<Value>().get("gateway_attestation").is_some());
+        assert!(response
+            .json::<Value>()
+            .get("gateway_attestation")
+            .is_some());
     }
     // Validation still runs behind the key: a bad nonce is a 400, not a 401.
     let response = stack
@@ -118,7 +128,10 @@ async fn a_valid_key_gets_the_report_through_the_identity_scope_and_is_not_bille
 
     // The key is checked for identity only, so a key that is out of credit still gets a report.
     let broke = key("broke");
-    stack.cp.identity_only(&broke, &GrantFixture::tenant()).await;
+    stack
+        .cp
+        .identity_only(&broke, &GrantFixture::tenant())
+        .await;
     stack.cp.refuse_credit(&broke).await;
     let response = stack
         .server
@@ -142,7 +155,10 @@ async fn the_signature_route_needs_a_key_and_the_ita_token_route_does_not() {
     );
     assert!(stack
         .cp
-        .calls("GET", "/v1/internal/chat-signatures/chatcmpl-does-not-exist")
+        .calls(
+            "GET",
+            "/v1/internal/chat-signatures/chatcmpl-does-not-exist"
+        )
         .await
         .is_empty());
 

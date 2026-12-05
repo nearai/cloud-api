@@ -65,7 +65,10 @@ async fn a_stream_that_did_not_ask_for_usage_carries_none_and_no_usage_only_chun
 
     let mut sent = 0;
     for model in [MODEL, NON_ATTESTED] {
-        for extra in [json!({}), json!({"stream_options": {"include_usage": false}})] {
+        for extra in [
+            json!({}),
+            json!({"stream_options": {"include_usage": false}}),
+        ] {
             let response = stack.chat(&key, stream_body(model, extra.clone())).await;
             assert_eq!(response.status_code(), 200, "{}", response.text());
             let text = response.text();
@@ -146,14 +149,16 @@ async fn a_stream_that_fails_midway_sends_an_error_frame_and_no_clean_usage() {
     let (key, _) = stack.tenant("midfail").await;
     stack
         .provider
-        .set_default_response(ResponseTemplate::new("partial usage then error").with_stream_error_after(
-            2,
-            CompletionError::HttpError {
-                status_code: 503,
-                message: "upstream stream failed".to_string(),
-                is_external: false,
-            },
-        ))
+        .set_default_response(
+            ResponseTemplate::new("partial usage then error").with_stream_error_after(
+                2,
+                CompletionError::HttpError {
+                    status_code: 503,
+                    message: "upstream stream failed".to_string(),
+                    is_external: false,
+                },
+            ),
+        )
         .await;
 
     let response = stack
@@ -192,7 +197,10 @@ async fn a_stream_without_provider_usage_bills_an_estimate_marked_incomplete() {
     assert!(text.contains("hello") && text.contains("[DONE]"));
 
     let usage = &stack.published_exactly(1).await[0]["usage"];
-    assert_eq!(usage["input_tokens"], 5, "5 prompt bytes / 4 plus 4 per message");
+    assert_eq!(
+        usage["input_tokens"], 5,
+        "5 prompt bytes / 4 plus 4 per message"
+    );
     assert_eq!(usage["output_tokens"], 5, "21 streamed bytes / 4");
     assert_eq!(usage["stop_reason"], "incomplete");
 }
@@ -234,7 +242,10 @@ async fn cached_prompt_tokens_reach_the_response_and_the_event_for_chat_and_stre
         .await;
     assert_eq!(response.status_code(), 200, "{}", response.text());
     let body: Value = response.json();
-    assert_eq!(body["usage"]["prompt_tokens_details"]["cached_tokens"], cache_tokens);
+    assert_eq!(
+        body["usage"]["prompt_tokens_details"]["cached_tokens"],
+        cache_tokens
+    );
 
     let response = stack
         .chat(
@@ -249,7 +260,10 @@ async fn cached_prompt_tokens_reach_the_response_and_the_event_for_chat_and_stre
         .filter_map(|chunk| chunk.get("usage").filter(|u| u.is_object()).cloned())
         .next_back()
         .expect("a chunk with usage");
-    assert_eq!(last_usage["prompt_tokens_details"]["cached_tokens"], cache_tokens);
+    assert_eq!(
+        last_usage["prompt_tokens_details"]["cached_tokens"],
+        cache_tokens
+    );
 
     let events = stack.published_exactly(2).await;
     for event in &events {
@@ -259,7 +273,10 @@ async fn cached_prompt_tokens_reach_the_response_and_the_event_for_chat_and_stre
         events[1]["usage"]["input_tokens"], last_usage["prompt_tokens"],
         "the streamed record bills what the final chunk reported"
     );
-    assert_eq!(events[1]["usage"]["output_tokens"], last_usage["completion_tokens"]);
+    assert_eq!(
+        events[1]["usage"]["output_tokens"],
+        last_usage["completion_tokens"]
+    );
 }
 
 /// The Responses API: the cached count is in the response object and in the event, for the
@@ -284,7 +301,10 @@ async fn responses_report_cached_tokens_in_the_object_and_in_the_event() {
     assert_eq!(response.status_code(), 200, "{}", response.text());
     let object: Value = response.json();
     assert_eq!(object["status"], "completed");
-    assert_eq!(object["usage"]["input_tokens_details"]["cached_tokens"], cache_tokens);
+    assert_eq!(
+        object["usage"]["input_tokens_details"]["cached_tokens"],
+        cache_tokens
+    );
 
     let response = stack.post(&key, "/v1/responses", request(true)).await;
     assert_eq!(response.status_code(), 200, "{}", response.text());

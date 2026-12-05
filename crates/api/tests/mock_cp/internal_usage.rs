@@ -63,7 +63,11 @@ async fn an_invalid_report_keeps_its_client_error_and_publishes_nothing() {
         body
     };
     let cases = [
-        (chat_report(json!({"input_tokens": 0, "output_tokens": 0})), 400, "zero tokens"),
+        (
+            chat_report(json!({"input_tokens": 0, "output_tokens": 0})),
+            400,
+            "zero tokens",
+        ),
         (chat_report(json!({"id": ""})), 400, "empty id"),
         (no_id, 400, "missing id"),
         (
@@ -77,7 +81,11 @@ async fn an_invalid_report_keeps_its_client_error_and_publishes_nothing() {
             400,
             "zero duration",
         ),
-        (chat_report(json!({"organization_id": "not-a-uuid"})), 400, "organization id"),
+        (
+            chat_report(json!({"organization_id": "not-a-uuid"})),
+            400,
+            "organization id",
+        ),
         (
             chat_report(json!({"input_tokens": 30, "cache_read_tokens": 100})),
             400,

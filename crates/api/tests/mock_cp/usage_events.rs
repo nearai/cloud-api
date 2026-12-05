@@ -70,3 +70,49 @@ async fn a_queue_that_refuses_the_event_does_not_fail_the_client_request() {
         .any(|m| m.name == services::usage_sink::METRIC_PUBLISH_EXHAUSTED);
     assert!(counted, "the lost event is counted");
 }
+
+/// The message names the tier of the provider that served the request, so the ledger can
+/// tell attested capacity from a third party's.
+#[tokio::test]
+async fn the_event_names_the_tier_of_the_provider_that_served_the_request() {
+    use crate::cp::CatalogModelFixture;
+    use crate::stack::StackOptions;
+    use inference_providers::{mock::MockProvider, ProviderTier};
+    use std::sync::Arc;
+
+    const ATTESTED: &str = "attribution/attested-model";
+    let stack = Stack::start_with(StackOptions {
+        models: vec![
+            CatalogModelFixture::listed(MODEL, 1_000_000, 2_000_000),
+            CatalogModelFixture::listed(ATTESTED, 1_000_000, 2_000_000),
+        ],
+        ..StackOptions::default()
+    })
+    .await;
+    stack
+        .pool
+        .register_provider(
+            ATTESTED.to_string(),
+            Arc::new(MockProvider::new_accept_all().with_tier(ProviderTier::Near)),
+        )
+        .await;
+    let (key, _) = stack.tenant("attribution").await;
+
+    assert_eq!(stack.chat(&key, hello()).await.status_code(), 200);
+    let mut attested = hello();
+    attested["model"] = json!(ATTESTED);
+    assert_eq!(stack.chat(&key, attested).await.status_code(), 200);
+
+    let events = stack.published(2).await;
+    let tiers: Vec<_> = events
+        .iter()
+        .map(|e| {
+            (
+                e["usage"]["model"].as_str().unwrap(),
+                e["usage"]["served_provider_tier"].clone(),
+            )
+        })
+        .collect();
+    assert!(tiers.contains(&(MODEL, json!("non_attested"))), "{tiers:?}");
+    assert!(tiers.contains(&(ATTESTED, json!("near"))), "{tiers:?}");
+}

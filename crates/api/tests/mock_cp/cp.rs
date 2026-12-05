@@ -106,6 +106,8 @@ pub struct CatalogModelFixture {
     pub attestation_supported: bool,
     pub is_listed: bool,
     pub created_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_modalities: Option<Vec<String>>,
 }
 
 impl CatalogModelFixture {
@@ -127,7 +129,14 @@ impl CatalogModelFixture {
             attestation_supported: true,
             is_listed: true,
             created_at: "2026-01-01T00:00:00Z".to_string(),
+            output_modalities: None,
         }
+    }
+
+    /// The kinds of output the model produces (`text`, `decisions`, ...).
+    pub fn output_modalities(mut self, modalities: &[&str]) -> Self {
+        self.output_modalities = Some(modalities.iter().map(|m| m.to_string()).collect());
+        self
     }
 
     pub fn unlisted(mut self) -> Self {

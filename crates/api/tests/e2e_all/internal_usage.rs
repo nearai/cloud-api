@@ -150,7 +150,9 @@ async fn an_image_report_is_priced_per_image() {
     let reporter = reporter().await;
     let model = setup_qwen_image_model(&reporter.server).await;
     let response = reporter
-        .send(&report(json!({"type": "image_generation", "model": model, "image_count": 3})))
+        .send(&report(
+            json!({"type": "image_generation", "model": model, "image_count": 3}),
+        ))
         .await;
     assert_eq!(response.status_code(), 200, "{}", response.text());
     let answer: Value = response.json();
@@ -168,7 +170,9 @@ async fn input_billed_kinds_cost_the_input_rate_only_and_audio_is_billed_per_sec
     let model = setup_qwen_model(&reporter.server).await;
     for kind in ["embedding", "rerank", "score", "privacy_classify"] {
         let response = reporter
-            .send(&report(json!({"type": kind, "model": model, "input_tokens": 100})))
+            .send(&report(
+                json!({"type": kind, "model": model, "input_tokens": 100}),
+            ))
             .await;
         assert_eq!(response.status_code(), 200, "{kind}: {}", response.text());
         let answer: Value = response.json();
@@ -180,14 +184,19 @@ async fn input_billed_kinds_cost_the_input_rate_only_and_audio_is_billed_per_sec
     }
 
     let response = reporter
-        .send(&report(json!({"type": "audio_transcription", "model": model,
-            "duration_seconds": 12})))
+        .send(&report(
+            json!({"type": "audio_transcription", "model": model,
+            "duration_seconds": 12}),
+        ))
         .await;
     assert_eq!(response.status_code(), 200, "{}", response.text());
     let answer: Value = response.json();
     assert_eq!(answer["input_tokens"], 12);
     assert_eq!(answer["total_cost"], 12_000_000i64);
-    assert_eq!(reporter.published(5)[4]["usage"]["type"], "audio_transcription");
+    assert_eq!(
+        reporter.published(5)[4]["usage"]["type"],
+        "audio_transcription"
+    );
 }
 
 #[tokio::test]
@@ -244,7 +253,10 @@ async fn a_report_that_cannot_be_published_gets_a_server_error() {
     reporter.sink.fail_next.store(100, Ordering::SeqCst);
     let response = reporter.send(&chat_report(&model, json!({}))).await;
     assert_eq!(response.status_code(), 500, "{}", response.text());
-    assert_eq!(response.json::<Value>()["error"]["type"], "internal_server_error");
+    assert_eq!(
+        response.json::<Value>()["error"]["type"],
+        "internal_server_error"
+    );
     reporter.published(0);
 }
 

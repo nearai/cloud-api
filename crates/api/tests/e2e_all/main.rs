@@ -18,7 +18,6 @@ mod audio_transcriptions;
 mod auto_redact;
 mod auto_redact_adversarial;
 mod backend_output_limits;
-mod billing_record_characterization;
 mod body_hash_limit;
 mod chat_encryption;
 mod chutes_catalog;
@@ -49,7 +48,6 @@ mod organization_model_access;
 mod patroni_failover;
 mod privacy_classify;
 mod privacy_redact;
-mod privacy_settlement;
 mod privacy_signatures;
 mod provider_errors;
 mod reasoning;
@@ -70,7 +68,6 @@ mod systemone;
 mod tinfoil_provider;
 mod unlisted_models;
 mod usage_admission;
-mod usage_provider_attribution;
 /// Run by nextest's setup script after this E2E binary has already been built.
 /// Keeping bootstrap in the same binary avoids a second cold compile/link in CI.
 #[tokio::test]

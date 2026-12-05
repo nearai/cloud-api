@@ -77,11 +77,17 @@ async fn key_checks_are_not_counted_against_the_per_key_inference_limit() {
         match response.status_code().as_u16() {
             400 => {}
             429 => {
-                assert_eq!(response.json::<Value>()["error"]["type"], "rate_limit_exceeded");
+                assert_eq!(
+                    response.json::<Value>()["error"]["type"],
+                    "rate_limit_exceeded"
+                );
                 first_429 = Some(attempt);
                 break;
             }
-            other => panic!("inference request {attempt}: status {other}: {}", response.text()),
+            other => panic!(
+                "inference request {attempt}: status {other}: {}",
+                response.text()
+            ),
         }
     }
     let first_429 = first_429.expect("the per-key limit is enforced on inference");

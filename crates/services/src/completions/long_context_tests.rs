@@ -341,7 +341,8 @@ async fn the_platforms_policy_decides_long_context_access_without_the_local_repo
     for (why, long_context) in capped {
         let error = with_request_policy(
             policy(long_context),
-            f.service.create_chat_completion(request(organization, 20_000)),
+            f.service
+                .create_chat_completion(request(organization, 20_000)),
         )
         .await
         .err();
@@ -362,7 +363,8 @@ async fn the_platforms_policy_decides_long_context_access_without_the_local_repo
     };
     with_request_policy(
         policy(open),
-        f.service.create_chat_completion(request(organization, 20_000)),
+        f.service
+            .create_chat_completion(request(organization, 20_000)),
     )
     .await
     .expect("served by the long tier");

@@ -215,7 +215,11 @@ async fn retired_routes_are_not_served() {
             .add_header("Authorization", format!("Bearer {api_key}"))
             .json(&serde_json::json!({}))
             .await;
-        assert_eq!(response.status_code(), StatusCode::NOT_FOUND, "{method} {path}");
+        assert_eq!(
+            response.status_code(),
+            StatusCode::NOT_FOUND,
+            "{method} {path}"
+        );
         // The generic fallback body proves no handler matched; a mounted handler that
         // reports "unknown model/org" would also return 404 with a different body.
         let body: serde_json::Value = response.json();

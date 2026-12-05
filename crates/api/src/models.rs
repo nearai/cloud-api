@@ -3045,21 +3045,6 @@ pub struct UpdateOrganizationLimitsResponse {
     pub updated_at: String,
 }
 
-// ============================================
-// Organization Concurrent Limit API Models (Admin)
-// ============================================
-
-// ============================================
-// File Upload Models
-// ============================================
-
-/// Expires after configuration
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
-pub struct ExpiresAfter {
-    pub anchor: String, // "created_at"
-    pub seconds: i64,   // Max: 31536000 (1 year)
-}
-
 #[cfg(test)]
 mod tests {
     use crate::models::*;

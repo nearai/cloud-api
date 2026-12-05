@@ -80,9 +80,7 @@ const RESPONSES_MAX_BODY_SIZE: usize = 2 * 1024 * 1024; // 2 MB
 /// fields. body_hash_middleware buffers the body before auth, so this is the
 /// pre-auth memory bound per request. 50 MiB is a chosen bound for that buffering,
 /// not a verified upstream limit. It applies to the whole multipart body, so the image
-/// itself must be somewhat smaller. It is independent of `MAX_FILE_SIZE`, which
-/// only bounds the file-upload handler (writes return 410 and that router has no
-/// body-limit layer).
+/// itself must be somewhat smaller.
 pub const MAX_IMAGE_EDIT_BODY_SIZE: usize = 50 * 1024 * 1024; // 50 MiB
 
 /// Service initialization components
@@ -562,18 +560,17 @@ pub async fn init_domain_services_with_cloud_platform(
     }
     let completion_service = Arc::new(completion_service);
 
-    // Create S3 storage and FileService for temporary authenticated read views
-    // and retained per-file delete operations.
+    // Create the object storage the object-encryption jobs read and rewrite.
     let object_key_ring = object_storage::resolve_object_ring(&config.s3)
         .await
         .expect("Invalid S3 encryption key configuration");
     let s3_storage: Arc<dyn services::files::storage::StorageTrait> = if config.s3.mock {
-        tracing::info!("Using mock S3 storage for temporary file views and deletes");
+        tracing::info!("Using mock S3 storage for object encryption");
         Arc::new(services::files::storage::MockStorage::new_with_ring(
             object_key_ring.clone(),
         ))
     } else {
-        tracing::info!("Using real S3 storage for temporary file views and deletes");
+        tracing::info!("Using real S3 storage for object encryption");
         let s3_config = aws_config::load_from_env().await;
         let s3_client = aws_sdk_s3::Client::new(&s3_config);
 

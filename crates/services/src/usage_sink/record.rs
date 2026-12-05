@@ -27,9 +27,8 @@ use uuid::Uuid;
 use super::sink::Destination;
 use crate::usage::{InferenceType, RecordUsageServiceRequest, StopReason, TextServiceTier};
 
-/// Leases are off in v1 (spec 3.14 `leases_enabled = false`, the default of the one flag the
-/// platform owns). The value only shapes the header's `partition_key`, which SNS ignores; a
-/// set `holder` is still copied verbatim into the admission object.
+/// Leases are off: the only effect of this value here is the header's `partition_key`, which
+/// SNS ignores. A set `holder` is still copied verbatim into the admission object.
 const LEASES_ENABLED: bool = false;
 
 /// Who produces the records: fixed for the life of the process.

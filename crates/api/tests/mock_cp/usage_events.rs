@@ -11,8 +11,8 @@ fn hello() -> Value {
     json!({"model": MODEL, "messages": [{"role": "user", "content": "Hello"}]})
 }
 
-/// Acceptance row of the request id (CR2 + CR6): the `Inference-Id` a response carries is the
-/// `request_id` of the usage record it bills, and each request is its own record.
+/// The `Inference-Id` a response carries is the `request_id` of the usage record it bills, and
+/// each request is its own record.
 #[tokio::test]
 async fn each_request_publishes_one_final_record_under_its_inference_id() {
     let stack = Stack::start().await;

@@ -294,8 +294,6 @@ jobs:
       if: ${{ needs.changes.outputs.database == 'true' }}
       run: |
         cargo test --locked -p database --test hot_path_typed_queries --test billing_typed_queries --test credit_allocation --test session_rotation --test organization_credit_metrics -- --test-threads=4
-        # Fault injection changes shared table constraints; isolate this binary.
-        cargo test --locked -p database --test credit_transfers -- --test-threads=1
       env:
         PGHOST: localhost
         PGPORT: ${{ job.services.postgres.ports['5432'] }}

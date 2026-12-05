@@ -67,7 +67,3 @@ pub use service::ServiceRepository;
 pub use session::SessionRepository;
 pub use user::UserRepository;
 pub use workspace::WorkspaceRepository;
-
-pub mod credit_transfers;
-
-pub mod organization_credentials;

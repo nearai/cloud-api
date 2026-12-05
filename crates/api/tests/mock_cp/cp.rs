@@ -183,7 +183,6 @@ pub fn signature_fixture(kind: &str) -> Value {
 pub fn signature_miss_fixture(client_disconnected: bool) -> Value {
     json!({
         "signature": null,
-        "stop_reason": if client_disconnected { json!("client_disconnect") } else { Value::Null },
         "client_disconnected": client_disconnected,
     })
 }

@@ -35,29 +35,23 @@ use services::attestation::ports::AttestationRepository;
 
 use super::client::{current_caller_credential, CallType, CpClient, CpError, Credential};
 
-/// The `stop_reason` of a completion that ended with a client disconnect.
-const CLIENT_DISCONNECT_STOP_REASON: &str = "client_disconnect";
-
 /// `GET /v1/internal/chat-signatures/{chat_id}` body. On a miss the platform
-/// adds the caller's own `stop_reason` and `client_disconnected`; any other
-/// field is not read.
+/// adds `client_disconnected` for the caller's own stream; any other field is
+/// not read.
 #[derive(Debug, Deserialize)]
 struct SignatureLookupDto {
     #[serde(default)]
     signature: Option<SignatureDto>,
-    #[serde(default)]
-    stop_reason: Option<String>,
-    /// Absent on a hit and from a platform that predates it.
+    /// Absent on a hit and from a platform that predates it (read as false).
     #[serde(default)]
     client_disconnected: Option<bool>,
 }
 
 impl SignatureLookupDto {
-    /// Whether the caller's own stream ended with a client disconnect. The
-    /// flag decides; the stop reason answers only when the flag is absent.
+    /// Whether the caller's own stream ended with a client disconnect, as the
+    /// platform's flag says; absent is false.
     fn client_disconnected(&self) -> bool {
-        self.client_disconnected
-            .unwrap_or_else(|| self.stop_reason.as_deref() == Some(CLIENT_DISCONNECT_STOP_REASON))
+        self.client_disconnected.unwrap_or(false)
     }
 }
 
@@ -456,7 +450,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_flag_decides_over_the_stop_reason() {
+    async fn only_the_flag_decides_a_disconnect() {
         let error = miss(miss_body(json!({
             "stop_reason": "client_disconnect",
             "client_disconnected": false
@@ -466,10 +460,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_miss_without_the_flag_reads_the_stop_reason() {
+    async fn a_miss_without_the_flag_is_not_a_disconnect() {
         let error = miss(miss_body(json!({"stop_reason": "client_disconnect"}))).await;
-        assert!(matches!(error, AttestationError::StreamDisconnected));
-        let error = miss(miss_body(json!({"stop_reason": "completed"}))).await;
         assert!(matches!(error, AttestationError::SignatureNotFound(_)));
     }
 

@@ -77,14 +77,6 @@ pub(super) fn assert_production_logs_exclude_forbidden_expressions() {
             include_str!("../auth.rs"),
         ),
         (
-            "crates/database/src/repositories/oauth_state.rs",
-            include_str!("../../../../database/src/repositories/oauth_state.rs"),
-        ),
-        (
-            "crates/services/src/auth/oauth.rs",
-            include_str!("../../../../services/src/auth/oauth.rs"),
-        ),
-        (
             "crates/api/src/routes/models.rs",
             include_str!("../../routes/models.rs"),
         ),
@@ -99,10 +91,6 @@ pub(super) fn assert_production_logs_exclude_forbidden_expressions() {
         (
             "crates/services/src/auth/mod.rs",
             include_str!("../../../../services/src/auth/mod.rs"),
-        ),
-        (
-            "crates/services/src/auth/near.rs",
-            include_str!("../../../../services/src/auth/near.rs"),
         ),
         (
             "crates/services/src/completions/mod.rs",

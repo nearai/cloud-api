@@ -8,8 +8,7 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
-use crate::organization::OrganizationRepository;
-use crate::workspace::{ApiKey, ApiKeyRepository, WorkspaceId, WorkspaceRepository};
+use crate::workspace::{ApiKey, ApiKeyRepository};
 
 pub type ApiKeyCache = Cache<String, ApiKey>;
 pub type ApiKeyBloomFilter = Arc<RwLock<Bloom<String>>>;
@@ -119,141 +118,29 @@ pub enum UserRole {
     SuperAdmin,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AuthSession {
-    pub session_id: SessionId,
-    pub user_id: UserId,
-    pub access_token: String,
-    pub refresh_token: Option<String>,
-    pub expires_at: Timestamp,
-    pub created_at: Timestamp,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct OAuthUserInfo {
-    pub provider: String,
-    pub provider_user_id: String,
-    pub email: String,
-    #[serde(default)]
-    pub email_verified: bool,
-    /// Trusted provider evidence that it is authoritative for this mailbox.
-    /// Historical verification alone is insufficient for Google third-party emails.
-    #[serde(default)]
-    pub email_authoritative: bool,
-    pub username: String,
-    pub display_name: Option<String>,
-    pub avatar_url: Option<String>,
-}
-
-impl OAuthUserInfo {
-    pub fn can_auto_link_by_email(&self) -> bool {
-        self.email_verified
-            && self.email_authoritative
-            && matches!(self.provider.as_str(), "google" | "github")
-    }
-}
-
 // Error types
 #[derive(Debug, thiserror::Error)]
 pub enum AuthError {
-    #[error("OAuth error: {0}")]
-    OAuthError(String),
-
-    #[error("Invalid state parameter")]
-    InvalidState,
-
-    #[error("Authentication failed: {0}")]
-    AuthFailed(String),
-
-    #[error("Configuration error: {0}")]
-    ConfigError(String),
-
-    #[error("Network error: {0}")]
-    NetworkError(String),
-
     #[error("Session not found")]
     SessionNotFound,
 
     #[error("User not found")]
     UserNotFound,
 
-    #[error("This email is already registered with {existing_provider}")]
-    OAuthProviderConflict { existing_provider: String },
-
     #[error("Internal error: {0}")]
     InternalError(String),
 
     #[error("Unauthorized")]
     Unauthorized,
-
-    #[error("Invalid user agent")]
-    InvalidUserAgent,
-
-    #[error("User agent is too long (max {0} chars)")]
-    UserAgentTooLong(usize),
 }
 
 // Repository traits
 #[async_trait]
 pub trait UserRepository: Send + Sync {
-    async fn try_link_oauth_identity_by_email(
-        &self,
-        _info: &OAuthUserInfo,
-    ) -> anyhow::Result<Option<User>> {
-        Ok(None)
-    }
-    async fn observe_oauth_identity(
-        &self,
-        _user_id: UserId,
-        _info: &OAuthUserInfo,
-    ) -> anyhow::Result<()> {
-        Ok(())
-    }
-    async fn create(
-        &self,
-        email: String,
-        username: String,
-        display_name: Option<String>,
-        avatar_url: Option<String>,
-    ) -> anyhow::Result<User>;
-
-    async fn create_from_oauth(
-        &self,
-        email: String,
-        username: String,
-        display_name: Option<String>,
-        avatar_url: Option<String>,
-        auth_provider: String,
-        provider_user_id: String,
-    ) -> anyhow::Result<User>;
-
     async fn get_by_id(&self, id: UserId) -> anyhow::Result<Option<User>>;
-
-    async fn get_by_email(&self, email: &str) -> anyhow::Result<Option<User>>;
-
-    async fn get_by_provider(
-        &self,
-        auth_provider: &str,
-        provider_user_id: &str,
-    ) -> anyhow::Result<Option<User>>;
-
-    async fn update_email(&self, id: UserId, email: String) -> anyhow::Result<()>;
-
-    async fn update(
-        &self,
-        id: UserId,
-        display_name: Option<String>,
-        avatar_url: Option<String>,
-    ) -> anyhow::Result<Option<User>>;
-
-    async fn update_last_login(&self, id: UserId) -> anyhow::Result<()>;
-
-    async fn delete(&self, id: UserId) -> anyhow::Result<bool>;
-
-    async fn list(&self, limit: i64, offset: i64) -> anyhow::Result<Vec<User>>;
 }
 
-/// Session for OAuth authentication
+/// A refresh-token session row
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Session {
     pub id: SessionId,
@@ -267,61 +154,12 @@ pub struct Session {
 
 #[async_trait]
 pub trait SessionRepository: Send + Sync {
-    async fn create(
-        &self,
-        user_id: UserId,
-        ip_address: Option<String>,
-        user_agent: String,
-        expires_in_hours: i64,
-    ) -> anyhow::Result<(Session, String)>;
-
-    async fn validate(
-        &self,
-        session_token: SessionToken,
-        user_agent: &str,
-    ) -> anyhow::Result<Option<Session>>;
-
     async fn get_by_id(&self, session_id: SessionId) -> anyhow::Result<Option<Session>>;
-
-    async fn extend(&self, session_id: SessionId, additional_hours: i64) -> anyhow::Result<bool>;
-
-    async fn rotate(
-        &self,
-        session_id: SessionId,
-        old_token: &str,
-        successor_token: &str,
-        expires_in_hours: i64,
-    ) -> anyhow::Result<(Session, String)>;
-
-    async fn revoke(&self, session_id: SessionId) -> anyhow::Result<bool>;
-}
-
-/// Repository for NEAR nonce management (replay protection)
-#[async_trait]
-pub trait NearNonceRepository: Send + Sync {
-    /// Check if a nonce has been used and mark it as used.
-    /// Returns true if the nonce was successfully consumed (first use).
-    /// Returns false if the nonce was already used (replay attack).
-    async fn consume_nonce(&self, nonce_hex: &str) -> anyhow::Result<bool>;
-
-    /// Clean up expired nonces (older than 10 minutes)
-    async fn cleanup_expired_nonces(&self) -> anyhow::Result<u64>;
 }
 
 // Service interfaces
 #[async_trait]
 pub trait AuthServiceTrait: Send + Sync {
-    /// Create a new session for a user
-    async fn create_session(
-        &self,
-        user_id: UserId,
-        ip_address: Option<String>,
-        user_agent: String,
-        encoding_key: String,
-        expires_in_hours: i64,
-        refresh_expires_in_hours: i64,
-    ) -> Result<(String, Session, String), AuthError>;
-
     /// Mint a session access token (JWT). `session_id` binds the token to a
     /// refresh-token session via the `sid` claim; pass `None` only where no
     /// server-side session exists (mock/test flows).
@@ -345,69 +183,23 @@ pub trait AuthServiceTrait: Send + Sync {
         encoding_key: String,
     ) -> Result<ValidatedSessionAccess, AuthError>;
 
-    /// Validate a session token and return the session
-    async fn validate_session_refresh_token(
-        &self,
-        session_token: SessionToken,
-        user_agent: &str,
-    ) -> Result<Option<Session>, AuthError>;
-
-    /// Validate a session token and return the associated user
-    async fn validate_session_refresh(
-        &self,
-        session_token: SessionToken,
-        user_agent: &str,
-    ) -> Result<(Session, User), AuthError>;
-
     /// Get a user by their ID
     async fn get_user_by_id(&self, user_id: UserId) -> Result<User, AuthError>;
 
-    /// Rotate a refresh token session (refresh token rotation)
-    /// This atomically updates the token hash and expiration. The immediate
-    /// predecessor remains valid for a bounded concurrent-request grace window.
-    /// The presented token and its server-derived successor make a concurrent
-    /// retry return the same active successor instead of rotating twice.
-    async fn rotate_session(
-        &self,
-        user_id: UserId,
-        session_id: SessionId,
-        old_token: &str,
-        encoding_key: String,
-        access_token_expires_in_hours: i64,
-        refresh_token_expires_in_hours: i64,
-    ) -> Result<(String, Session, String), AuthError>;
-
-    /// Get or create user from OAuth data
-    async fn get_or_create_oauth_user(&self, oauth_info: OAuthUserInfo) -> Result<User, AuthError>;
-
     /// Validate an API key and return the associated user
     async fn validate_api_key(&self, api_key: String) -> Result<ApiKey, AuthError>;
-
-    /// Check if a user can manage API keys for a workspace
-    async fn can_manage_workspace_api_keys(
-        &self,
-        workspace_id: WorkspaceId,
-        user_id: UserId,
-    ) -> Result<bool, AuthError>;
 }
 
 pub struct AuthService {
     pub user_repository: Arc<dyn UserRepository>,
     pub session_repository: Arc<dyn SessionRepository>,
     pub api_key_repository: Arc<dyn ApiKeyRepository>,
-    pub organization_repository: Arc<dyn OrganizationRepository>,
-    pub workspace_repository: Arc<dyn WorkspaceRepository>,
-    pub organization_service: Arc<dyn crate::organization::OrganizationServiceTrait>,
     pub api_key_cache: ApiKeyCache,
     pub api_key_bloom_filter: ApiKeyBloomFilter,
     pub bloom_filter_ready: BloomFilterReady,
     /// Reject access tokens without a `sid` claim (legacy tokens issued
     /// before session binding). See `AuthConfig::require_session_bound_access_tokens`.
     pub require_session_bound_access_tokens: bool,
-}
-
-pub struct UserService {
-    pub user_repository: Arc<dyn UserRepository>,
 }
 
 // Mock constants for testing
@@ -463,84 +255,10 @@ impl MockAuthService {
         }
         UserId(uuid::Uuid::parse_str(MOCK_USER_ID).expect("Invalid mock user ID"))
     }
-
-    fn create_mock_session(&self, user_id: UserId) -> (String, Session, String) {
-        self.create_mock_session_with_params(
-            user_id,
-            None,
-            MOCK_USER_AGENT.to_string(),
-            "mock_encoding_key".to_string(),
-            1,
-            7 * 24,
-        )
-    }
-
-    fn create_mock_session_with_params(
-        &self,
-        user_id: UserId,
-        ip_address: Option<String>,
-        user_agent: String,
-        encoding_key: String,
-        expires_in_hours: i64,
-        refresh_expires_in_hours: i64,
-    ) -> (String, Session, String) {
-        let expiration =
-            jiff::Timestamp::now() + jiff::SignedDuration::from_hours(expires_in_hours);
-        let session_id = SessionId(uuid::Uuid::new_v4());
-
-        let claims = AccessTokenClaims {
-            sub: user_id.clone(),
-            exp: crate::timestamps::unix_seconds(expiration),
-            iat: jiff::Timestamp::now().as_second(),
-            sid: Some(session_id.clone()),
-        };
-
-        let access_token = jsonwebtoken::encode(
-            &jsonwebtoken::Header::default(),
-            &claims,
-            &jsonwebtoken::EncodingKey::from_secret(encoding_key.as_bytes()),
-        )
-        .unwrap();
-        // Generate token with same format as real session repository
-        let session_token = format!("rt_{}", uuid::Uuid::new_v4().to_string().replace("-", ""));
-        let expires_at =
-            jiff::Timestamp::now() + jiff::SignedDuration::from_hours(refresh_expires_in_hours);
-
-        let session = Session {
-            id: session_id,
-            user_id,
-            token_hash: "mock_token_hash".to_string(),
-            created_at: jiff::Timestamp::now(),
-            expires_at,
-            ip_address: ip_address.or(Some("127.0.0.1".to_string())),
-            user_agent,
-        };
-
-        (access_token, session, session_token)
-    }
 }
 
 #[async_trait]
 impl AuthServiceTrait for MockAuthService {
-    async fn create_session(
-        &self,
-        user_id: UserId,
-        ip_address: Option<String>,
-        user_agent: String,
-        encoding_key: String,
-        expires_in_hours: i64,
-        refresh_expires_in_hours: i64,
-    ) -> Result<(String, Session, String), AuthError> {
-        Ok(self.create_mock_session_with_params(
-            user_id,
-            ip_address,
-            user_agent,
-            encoding_key,
-            expires_in_hours,
-            refresh_expires_in_hours,
-        ))
-    }
-
     fn create_session_access_token(
         &self,
         user_id: UserId,
@@ -617,77 +335,7 @@ impl AuthServiceTrait for MockAuthService {
         }
     }
 
-    async fn validate_session_refresh_token(
-        &self,
-        session_token: SessionToken,
-        user_agent: &str,
-    ) -> Result<Option<Session>, AuthError> {
-        // Accept any token that starts with "rt_"
-        if session_token.0.starts_with("rt_") && user_agent == MOCK_USER_AGENT {
-            let user_id = Self::extract_user_id_from_token(&session_token.0);
-            let mock_user = Self::create_mock_user_with_id(user_id);
-            let (_access_token, refresh_session, _refresh_token) =
-                self.create_mock_session(mock_user.id);
-            Ok(Some(refresh_session))
-        } else {
-            Ok(None)
-        }
-    }
-
-    async fn validate_session_refresh(
-        &self,
-        session_token: SessionToken,
-        user_agent: &str,
-    ) -> Result<(Session, User), AuthError> {
-        let session_token_present = !session_token.0.is_empty();
-        let user_agent_present = !user_agent.is_empty();
-        tracing::debug!(
-            session_token_present,
-            user_agent_present,
-            "MockAuthService::validate_session called"
-        );
-        // Accept any token that starts with "rt_"
-        if session_token.0.starts_with("rt_") && user_agent == MOCK_USER_AGENT {
-            let user_id = Self::extract_user_id_from_token(&session_token.0);
-            let user = Self::create_mock_user_with_id(user_id);
-            let (_, session, _) = self.create_mock_session(user.id.clone());
-            tracing::debug!(user_id = %user.id.0, "MockAuthService returning mock user");
-            Ok((session, user))
-        } else {
-            Err(AuthError::SessionNotFound)
-        }
-    }
-
     async fn get_user_by_id(&self, _user_id: UserId) -> Result<User, AuthError> {
-        Ok(Self::create_mock_user())
-    }
-
-    async fn rotate_session(
-        &self,
-        _user_id: UserId,
-        _session_id: SessionId,
-        _old_token: &str,
-        encoding_key: String,
-        access_token_expires_in_hours: i64,
-        refresh_token_expires_in_hours: i64,
-    ) -> Result<(String, Session, String), AuthError> {
-        // Create a mock session rotation
-        let mock_user = Self::create_mock_user();
-        let (access_token, refresh_session, refresh_token) = self.create_mock_session_with_params(
-            mock_user.id,
-            None,
-            MOCK_USER_AGENT.to_string(),
-            encoding_key,
-            access_token_expires_in_hours,
-            refresh_token_expires_in_hours,
-        );
-        Ok((access_token, refresh_session, refresh_token))
-    }
-
-    async fn get_or_create_oauth_user(
-        &self,
-        _oauth_info: OAuthUserInfo,
-    ) -> Result<User, AuthError> {
         Ok(Self::create_mock_user())
     }
 
@@ -697,13 +345,5 @@ impl AuthServiceTrait for MockAuthService {
             .await
             .unwrap()
             .ok_or(AuthError::Unauthorized)
-    }
-
-    async fn can_manage_workspace_api_keys(
-        &self,
-        _workspace_id: WorkspaceId,
-        _user_id: UserId,
-    ) -> Result<bool, AuthError> {
-        Ok(true) // Mock user can always manage API keys
     }
 }

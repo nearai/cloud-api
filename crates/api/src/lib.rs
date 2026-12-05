@@ -50,7 +50,7 @@ use database::{
     Database,
 };
 use services::{
-    auth::{AuthService, AuthServiceTrait, MockAuthService, OAuthManager},
+    auth::{AuthService, AuthServiceTrait, MockAuthService},
     models::ModelsServiceTrait,
 };
 use std::sync::Arc;
@@ -89,7 +89,6 @@ pub const MAX_IMAGE_EDIT_BODY_SIZE: usize = 50 * 1024 * 1024; // 50 MiB
 #[derive(Clone)]
 pub struct AuthComponents {
     pub auth_service: Arc<dyn AuthServiceTrait>,
-    pub oauth_manager: Arc<OAuthManager>,
     pub auth_state_middleware: AuthState,
     pub organization_service:
         Arc<dyn services::organization::OrganizationServiceTrait + Send + Sync>,
@@ -174,12 +173,12 @@ pub async fn init_database(db_config: &config::DatabaseConfig) -> Arc<Database> 
 
 /// Initialize authentication services and middleware
 pub fn init_auth_services(database: Arc<Database>, config: &ApiConfig) -> AuthComponents {
-    // Create organization-related repositories first (needed for organization_service)
+    // Create the organization repository first (needed for organization_service)
     let organization_repo = Arc::new(PgOrganizationRepository::new(database.pool().clone()));
     let user_repository = Arc::new(UserRepository::new(database.pool().clone()))
         as Arc<dyn services::auth::UserRepository>;
 
-    // Create organization service early (needed by AuthService)
+    // Create the organization service
     let organization_service = Arc::new(services::organization::OrganizationServiceImpl::new(
         organization_repo.clone() as Arc<dyn services::organization::ports::OrganizationRepository>,
     ))
@@ -197,18 +196,10 @@ pub fn init_auth_services(database: Arc<Database>, config: &ApiConfig) -> AuthCo
         let api_key_repository = Arc::new(ApiKeyRepository::new(database.pool().clone()))
             as Arc<dyn services::workspace::ApiKeyRepository>;
 
-        // Create AuthService with workspace repository
-        let workspace_repository_for_auth =
-            Arc::new(WorkspaceRepository::new(database.pool().clone()))
-                as Arc<dyn services::workspace::WorkspaceRepository>;
-
         Arc::new(AuthService::new(
             user_repository,
             session_repository,
             api_key_repository,
-            organization_repo as Arc<dyn services::organization::ports::OrganizationRepository>,
-            workspace_repository_for_auth,
-            organization_service.clone(),
             &config.auth,
             // API keys are authenticated by the platform API when it is configured.
             !matches!(database::cp_client::CpClientConfig::from_env(), Ok(Some(_))),
@@ -219,18 +210,12 @@ pub fn init_auth_services(database: Arc<Database>, config: &ApiConfig) -> AuthCo
     let workspace_repository = Arc::new(WorkspaceRepository::new(database.pool().clone()))
         as Arc<dyn services::workspace::WorkspaceRepository>;
 
-    // Create OAuth manager and state repository
-    tracing::info!("Setting up OAuth providers");
-    let oauth_manager = create_oauth_manager(config);
-
     // Create admin access token repository
     let admin_access_token_repository =
         Arc::new(AdminAccessTokenRepository::new(database.pool().clone()));
 
     // Create AuthState for middleware
-    let oauth_manager_arc = Arc::new(oauth_manager);
     let auth_state_middleware = AuthState::new(
-        oauth_manager_arc.clone(),
         auth_service.clone(),
         workspace_repository.clone(),
         admin_access_token_repository,
@@ -241,38 +226,9 @@ pub fn init_auth_services(database: Arc<Database>, config: &ApiConfig) -> AuthCo
 
     AuthComponents {
         auth_service,
-        oauth_manager: oauth_manager_arc,
         auth_state_middleware,
         organization_service,
     }
-}
-
-/// Create OAuth manager from configuration
-pub fn create_oauth_manager(config: &ApiConfig) -> OAuthManager {
-    let github_config = config
-        .auth
-        .github
-        .clone()
-        .map(config::OAuthProviderConfig::from);
-    let google_config = config
-        .auth
-        .google
-        .clone()
-        .map(config::OAuthProviderConfig::from);
-
-    let manager = OAuthManager::new(github_config, google_config).unwrap_or_else(|_| {
-        tracing::error!("Failed to create OAuth manager");
-        std::process::exit(1);
-    });
-
-    if config.auth.github.is_some() {
-        tracing::info!("GitHub OAuth configured");
-    }
-    if config.auth.google.is_some() {
-        tracing::info!("Google OAuth configured");
-    }
-
-    manager
 }
 
 /// Initialize domain services
@@ -2526,13 +2482,10 @@ mod tests {
             auth: config::AuthConfig {
                 mock: true,
                 encoding_key: "mock_encoding_key".to_string(),
-                github: None,
-                google: None,
                 near: config::NearConfig::default(),
                 admin_emails: vec![],
                 require_session_bound_access_tokens: false,
                 admin_tokens_only: false,
-                login_email_domains: Vec::new(),
             },
             database: config::DatabaseConfig {
                 connection_mode: config::DatabaseConnectionMode::Patroni,
@@ -2654,13 +2607,10 @@ mod tests {
             auth: config::AuthConfig {
                 mock: true,
                 encoding_key: "mock_encoding_key".to_string(),
-                github: None,
-                google: None,
                 near: config::NearConfig::default(),
                 admin_emails: vec![],
                 require_session_bound_access_tokens: false,
                 admin_tokens_only: false,
-                login_email_domains: Vec::new(),
             },
             database: config::DatabaseConfig {
                 connection_mode: config::DatabaseConnectionMode::Patroni,

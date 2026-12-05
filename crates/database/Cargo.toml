@@ -54,7 +54,6 @@ zeroize = { version = "1.8.2", features = ["derive"] }
 rand = "0.10.1"
 
 # For User-Agent normalization
-regex = "1.12"
 
 # For Patroni discovery
 reqwest = { version = "0.12", features = ["json"] }

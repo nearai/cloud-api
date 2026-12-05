@@ -7,7 +7,7 @@ use axum::{
 };
 use database::models::AdminAccessTokenPermission;
 use database::User as DbUser;
-use services::auth::{AuthError, AuthServiceTrait, OAuthManager};
+use services::auth::{AuthError, AuthServiceTrait};
 use std::sync::Arc;
 use tracing::{debug, error};
 
@@ -728,8 +728,7 @@ async fn authenticate_session_access(
                 ));
             }
             Err(AuthError::SessionNotFound) | Err(AuthError::UserNotFound) => {
-                debug!("Session not found in auth service, trying OAuth manager");
-                // Fall through to OAuth manager
+                debug!("Session not found in auth service");
             }
             Err(_) => {
                 error!("Failed to validate session via auth service");
@@ -889,7 +888,6 @@ async fn authenticate_api_key_with_context(
 /// State for authentication middleware
 #[derive(Clone)]
 pub struct AuthState {
-    pub oauth_manager: Arc<OAuthManager>,
     pub auth_service: Arc<dyn AuthServiceTrait>,
     pub workspace_repository: Arc<dyn services::workspace::WorkspaceRepository>,
     pub admin_access_token_repository: Arc<database::repositories::AdminAccessTokenRepository>,
@@ -907,7 +905,6 @@ pub struct AuthState {
 
 impl AuthState {
     pub fn new(
-        oauth_manager: Arc<OAuthManager>,
         auth_service: Arc<dyn AuthServiceTrait>,
         workspace_repository: Arc<dyn services::workspace::WorkspaceRepository>,
         admin_access_token_repository: Arc<database::repositories::AdminAccessTokenRepository>,
@@ -915,7 +912,6 @@ impl AuthState {
         encoding_key: String,
     ) -> Self {
         Self {
-            oauth_manager,
             auth_service,
             workspace_repository,
             admin_access_token_repository,
@@ -1310,7 +1306,6 @@ mod tests {
 
         fn auth_state() -> AuthState {
             AuthState::new(
-                Arc::new(OAuthManager::new(None, None).unwrap()),
                 Arc::new(services::auth::MockAuthService {
                     apikey_repository: Arc::new(OneKey),
                 }),

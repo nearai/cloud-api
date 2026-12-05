@@ -489,11 +489,18 @@ pub(super) async fn chat_completions_inner(
         // The model lookup can reach the platform; it runs under this request's id.
         let caller_credential = services::caller_credential::current_caller_credential();
         let request_id = services::request_id::current_request_id();
+        // Taken here: the request's usage does not follow the spawn on its own.
+        let usage_ticket = services::usage_sink::ticket();
         tokio::spawn(services::detached::track(
             services::caller_credential::with_carried(caller_credential, request_id, async move {
                 if tokio::time::timeout(
                     AUTO_REDACT_BILL_TIMEOUT,
-                    bill_auto_redact_classify(&app_state, &api_key, auto_redact_classify_tokens),
+                    bill_auto_redact_classify(
+                        &app_state,
+                        &api_key,
+                        auto_redact_classify_tokens,
+                        usage_ticket,
+                    ),
                 )
                 .await
                 .is_err()

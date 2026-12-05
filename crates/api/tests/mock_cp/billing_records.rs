@@ -426,42 +426,104 @@ async fn a_response_without_billable_units_is_a_502() {
     }
 }
 
-/// With auto-redact on, the classify pass is counted but has no record: the request has one
-/// record, the chat's, priced at its admitted model.
+/// The companion key of a request's auto-redact classify pass (spec v1.5.4 producer
+/// pricing): `UUIDv5(NS_COMPANION, lower(request_id) ":auto_redact_classify")`.
+fn classify_companion_id(request_id: &str) -> String {
+    let ns = Uuid::parse_str("3f7c1e86-5a2d-4b90-9c3e-6d1a8b4f2e07").unwrap();
+    Uuid::new_v5(&ns, format!("{request_id}:auto_redact_classify").as_bytes()).to_string()
+}
+
+/// P7: with auto-redact on, a chat publishes its own record and the classify pass's companion
+/// record, keyed by the rule, unadmitted, at the classify model, with no producer price.
 #[tokio::test]
-async fn the_auto_redact_classify_pass_is_counted_and_not_billed_separately() {
+async fn an_auto_redact_chat_publishes_its_record_and_a_classify_companion() {
     let stack = stack().await;
     let (key, _) = stack.tenant("autoredact").await;
-    let chat = |stream: bool| {
-        stack
+    for stream in [false, true] {
+        let before = stack.published(0).await.len();
+        let response = stack
             .chat(
                 &key,
                 json!({"model": MODEL, "stream": stream, "messages": [{"role": "user",
                     "content": "Please reach out to alice@example.com"}]}),
             )
             .add_header("x-auto-redact", "on")
-    };
-
-    let response = chat(false).await;
-    assert_eq!(response.status_code(), 200, "{}", response.text());
-    let response = chat(true).await;
-    assert_eq!(response.status_code(), 200, "{}", response.text());
-    assert!(response.text().contains("[DONE]"));
-    let events = stack.published_exactly(2).await;
-    for event in &events {
-        assert_eq!(event["payload"]["model_id"], MODEL);
-        assert_eq!(event["payload"]["status"], "ok");
+            .await;
+        assert_eq!(response.status_code(), 200, "{}", response.text());
+        let _ = response.text();
+        let request_id = response
+            .header("inference-id")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let records = stack.published(before + 2).await;
+        let parent = records
+            .iter()
+            .find(|r| r["payload"]["request_id"] == request_id.as_str())
+            .expect("the chat's own record");
+        assert_eq!(parent["payload"]["model_id"], MODEL);
+        assert_eq!(parent["payload"]["admission"]["path"], "admitted");
+        let companion = records
+            .iter()
+            .find(|r| r["payload"]["request_id"] == classify_companion_id(&request_id).as_str())
+            .expect("the classify companion");
+        let payload = &companion["payload"];
+        assert_eq!(payload["attempt"], 0);
+        assert_eq!(payload["model_id"], PRIVACY);
+        assert_eq!(payload["product"], "chat");
+        assert_eq!(payload["status"], "ok");
+        assert!(qty(companion, "input_tokens").unwrap() > 0);
+        assert_eq!(payload["gross_nano"], 0);
+        assert_eq!(
+            payload["admission"],
+            json!({"path": "unadmitted", "tier": parent["payload"]["admission"]["tier"],
+                "final": true, "billed_attempts": [0], "est_micro": 0, "cost_micro": 0,
+                "scopes": [], "holder": null, "reserved_attempt": null})
+        );
     }
-    let unpriced = stack
-        .metrics
-        .get_metrics()
-        .into_iter()
-        .filter(|m| {
-            m.name == services::usage_sink::METRIC_PUBLISH_EXHAUSTED
-                && m.tags == vec!["result:auto_redact_classify_unpriced".to_string()]
-        })
-        .count();
-    assert_eq!(unpriced, 2);
+    stack.published_exactly(4).await;
+    // The old "skipped and counted" outcome is gone.
+    assert!(!stack.metrics.get_metrics().into_iter().any(|m| m
+        .tags
+        .contains(&"result:auto_redact_classify_unpriced".to_string())));
+}
+
+/// P8: the completion fails after the classify pass: the companion is still published, and
+/// the request ends with its own `not_billed` final.
+#[tokio::test]
+async fn a_failed_completion_still_publishes_its_classify_companion() {
+    let stack = stack().await;
+    let (key, _) = stack.tenant("autoredactfail").await;
+    stack
+        .provider
+        .set_stream_error_override(Some(inference_providers::CompletionError::HttpError {
+            status_code: 500,
+            message: "upstream failed".to_string(),
+            is_external: false,
+        }))
+        .await;
+    let response = stack
+        .chat(
+            &key,
+            json!({"model": MODEL, "stream": true, "messages": [{"role": "user",
+                "content": "Please reach out to alice@example.com"}]}),
+        )
+        .add_header("x-auto-redact", "on")
+        .await;
+    assert_ne!(response.status_code(), 200, "{}", response.text());
+    let request_id = response
+        .header("inference-id")
+        .to_str()
+        .unwrap()
+        .to_string();
+    let records = stack.published_exactly(2).await;
+    assert!(records.iter().any(|r| r["payload"]["request_id"]
+        == classify_companion_id(&request_id).as_str()
+        && r["payload"]["status"] == "ok"));
+    assert!(records
+        .iter()
+        .any(|r| r["payload"]["request_id"] == request_id.as_str()
+            && r["payload"]["status"] == "not_billed"));
 }
 
 async fn decisions_stack() -> Stack {

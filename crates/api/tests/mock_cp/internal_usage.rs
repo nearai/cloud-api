@@ -1,8 +1,6 @@
 //! `POST /v1/internal/usage`: usage reported by a trusted gateway with the shared service
-//! token. With the usage destination installed, cloud-api has no price for a report that was
-//! not admitted and writes no usage rows, so after the service token, the body, its ids and
-//! its discount are checked, the report is refused as the contract refuses it on a deployment
-//! where the route is not configured (503 `endpoint_disabled`), and nothing is published.
+//! token. The platform prices and records it: after the token, cloud-api forwards the report
+//! as it was received and relays the platform's answer; nothing is priced or published here.
 
 use crate::common::E2E_QWEN_MODEL_NAME as MODEL;
 use crate::stack::{Stack, StackOptions};
@@ -54,65 +52,88 @@ fn chat_report(extra: Value) -> Value {
     body
 }
 
-#[tokio::test]
-async fn a_report_past_the_checks_is_refused_as_disabled_and_publishes_nothing() {
-    let stack = stack().await;
-    let no_id = {
-        let mut body = chat_report(json!({}));
-        body.as_object_mut().unwrap().remove("id");
-        body
-    };
-    let cases = [
-        (chat_report(json!({})), 503, "a valid report"),
-        (
-            chat_report(json!({"input_tokens": 0, "output_tokens": 0})),
-            503,
-            "zero tokens",
-        ),
-        (no_id, 400, "missing id"),
-        (
-            chat_report(json!({"organization_id": "not-a-uuid"})),
-            400,
-            "organization id",
-        ),
-    ];
-    for (body, status, why) in cases {
-        let response = send(&stack, &body).await;
-        assert_eq!(response.status_code(), status, "{why}: {}", response.text());
-        if status == 503 {
-            assert_eq!(
-                response.json::<Value>()["error"]["type"],
-                "endpoint_disabled",
-                "{why}"
-            );
-        }
-    }
-    assert!(stack.usage.sent().is_empty());
-    assert!(stack.usage.spilled().is_empty());
+/// The platform's next answer to `POST /v1/internal/usage`: `status` with `body`, once.
+async fn platform_answers(stack: &Stack, status: u16, body: Value) {
+    use wiremock::matchers::{method, path};
+    stack
+        .cp
+        .mount(
+            wiremock::Mock::given(method("POST"))
+                .and(path("/v1/internal/usage"))
+                .respond_with(wiremock::ResponseTemplate::new(status).set_body_json(body))
+                .up_to_n_times(1),
+        )
+        .await;
 }
 
+/// P10: once the token is checked, the report is forwarded byte for byte with its
+/// `Authorization` and `Content-Type`, and the platform's status and body come back unchanged.
 #[tokio::test]
-async fn a_discount_outside_what_a_reporter_may_carry_is_refused() {
+async fn a_report_is_forwarded_as_received_and_the_platforms_answer_relayed() {
     let stack = stack().await;
-    for (discount, why) in [
-        (json!(1.0), "100% off"),
-        (json!(-0.1), "negative"),
-        (json!(0.12345), "finer than a basis point"),
-        (json!("0.2"), "a string"),
-    ] {
-        let response = send(&stack, &chat_report(json!({"discount_to_user": discount}))).await;
-        assert_eq!(response.status_code(), 400, "{why}: {}", response.text());
-    }
+    let answer = json!({"type": "chat_completion", "id": "row-1", "total_cost": 123});
+    platform_answers(&stack, 200, answer.clone()).await;
+    // Not reformatted on the way: odd spacing and key order are kept.
+    let raw = format!(
+        "{{ \"type\":\"chat_completion\",  \"model\":\"{MODEL}\",\"input_tokens\":100,\"output_tokens\":50,\"id\":\"r-1\",\"organization_id\":\"{}\",\"workspace_id\":\"{}\",\"api_key_id\":\"{}\",\"discount_to_user\":0.25 }}",
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4()
+    );
+    let response = stack
+        .server
+        .post("/v1/internal/usage")
+        .add_header("Authorization", format!("Bearer {TOKEN}"))
+        .add_header("Content-Type", "application/json; charset=utf-8")
+        .bytes(raw.clone().into())
+        .await;
+    assert_eq!(response.status_code(), 200, "{}", response.text());
+    assert_eq!(response.json::<Value>(), answer);
+    let calls = stack.cp.calls("POST", "/v1/internal/usage").await;
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].body, raw.as_bytes());
+    assert_eq!(
+        calls[0].headers.get("authorization").unwrap(),
+        &format!("Bearer {TOKEN}")
+    );
+    assert_eq!(
+        calls[0].headers.get("content-type").unwrap(),
+        "application/json; charset=utf-8"
+    );
+    // Nothing is recorded or published here.
     assert!(stack.usage.sent().is_empty());
+
+    // A refusal of the platform is relayed as it is.
+    let stack_refusal = json!({"error": {"message": "bad", "type": "validation_error"}});
+    platform_answers(&stack, 400, stack_refusal.clone()).await;
+    let response = send(&stack, &chat_report(json!({}))).await;
+    assert_eq!(response.status_code(), 400);
+    assert_eq!(response.json::<Value>(), stack_refusal);
 }
 
+/// P10: a platform that cannot be reached is a 503 `usage_unavailable`.
 #[tokio::test]
-async fn a_discount_above_the_operators_ceiling_is_refused() {
-    let stack = stack_with(Some(0.1)).await;
-    let above = send(&stack, &chat_report(json!({"discount_to_user": 0.2}))).await;
-    assert_eq!(above.status_code(), 400, "{}", above.text());
-    assert!(above.text().contains("exceeds the configured maximum"));
-
+async fn an_unreachable_platform_is_503_usage_unavailable() {
+    let stack = stack().await;
+    use wiremock::matchers::{method, path};
+    // Slower than the client's write deadline: the platform is not reached in time.
+    stack
+        .cp
+        .mount(
+            wiremock::Mock::given(method("POST"))
+                .and(path("/v1/internal/usage"))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200)
+                        .set_delay(std::time::Duration::from_secs(5)),
+                ),
+        )
+        .await;
+    let response = send(&stack, &chat_report(json!({}))).await;
+    assert_eq!(response.status_code(), 503, "{}", response.text());
+    assert_eq!(
+        response.json::<Value>()["error"]["type"],
+        "usage_unavailable"
+    );
     assert!(stack.usage.sent().is_empty());
 }
 

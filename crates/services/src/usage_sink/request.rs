@@ -121,6 +121,10 @@ impl RequestUsage {
         self.facts.request_id
     }
 
+    pub(super) fn facts(&self) -> &AdmissionFacts {
+        &self.facts
+    }
+
     pub fn organization_id(&self) -> Uuid {
         self.facts.allowed.org_id.0
     }

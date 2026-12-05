@@ -620,6 +620,36 @@ impl CpClient {
         }
     }
 
+    /// A `POST` of `body` to `segments` with the caller's `authorization` header value and
+    /// `content_type` exactly as received (not the service token), for a route this process
+    /// only relays. Every answer is returned with its status, 5xx included; `Err` when the
+    /// platform cannot be reached or the answer is past `limit`. No breaker: the relay has no
+    /// fallback of its own.
+    pub async fn forward_raw(
+        &self,
+        segments: &[&str],
+        authorization: &str,
+        content_type: Option<&str>,
+        body: Bytes,
+        limit: usize,
+    ) -> Result<(u16, Bytes), CpError> {
+        let url = self.url(segments, &[])?;
+        let mut request = self
+            .http
+            .post(url)
+            .timeout(self.write_timeout)
+            .header(reqwest::header::AUTHORIZATION, authorization)
+            .header("x-request-id", current_request_id().to_string())
+            .body(body);
+        if let Some(content_type) = content_type {
+            request = request.header(reqwest::header::CONTENT_TYPE, content_type);
+        }
+        let response = request.send().await.map_err(classify)?;
+        let status = response.status().as_u16();
+        let body = read_body(response, limit).await?;
+        Ok((status, body))
+    }
+
     /// Current state of every breaker, for health reporting.
     pub fn breaker_states(&self) -> Vec<(&'static str, BreakerState)> {
         CallType::ALL

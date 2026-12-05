@@ -509,6 +509,103 @@ pub fn usage_record(
     })
 }
 
+/// Namespace of a companion record's `request_id` (spec v1.5.4 producer pricing, §2.1
+/// `NS_COMPANION`). Defined here until the events crate carries it; this is the only copy.
+pub const NS_COMPANION: Uuid = Uuid::from_u128(0x3f7c1e86_5a2d_4b90_9c3e_6d1a8b4f2e07);
+
+/// A charge of a request billed at another model than the one it was admitted for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompanionKind {
+    /// The privacy classify pass auto-redact runs before a completion.
+    AutoRedactClassify,
+}
+
+impl CompanionKind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::AutoRedactClassify => "auto_redact_classify",
+        }
+    }
+}
+
+/// `request_id` of a companion record:
+/// `UUIDv5(NS_COMPANION, lower(request_id) ":" kind)`.
+pub fn companion_request_id(request_id: Uuid, kind: CompanionKind) -> Uuid {
+    Uuid::new_v5(
+        &NS_COMPANION,
+        format!("{}:{}", request_id.hyphenated(), kind.name()).as_bytes(),
+    )
+}
+
+/// The companion record of a request: its own key at the admitted attempt, billed at
+/// `model_id` for `meters`, unadmitted (release never touches the request's reservation),
+/// final, with no producer price (the ledger prices it from its catalog).
+pub fn companion_record(
+    producer: &Producer,
+    facts: &AdmissionFacts,
+    kind: CompanionKind,
+    model_id: &str,
+    meters: Vec<MeterLine>,
+) -> Result<Built, BuildError> {
+    let allowed = &facts.allowed;
+    let org_id = allowed.org_id.0;
+    let request_id = companion_request_id(facts.request_id, kind);
+    let occurred_at = now();
+    let mut payload = UsagePayload {
+        request_id: request_id.into(),
+        attempt: facts.first_attempt,
+        dp: allowed.admission.dp.clone(),
+        api_key_id: Some(allowed.api_key_id),
+        workspace_id: Some(allowed.identity.workspace_id),
+        product: facts.product,
+        model_id: model_id.to_string(),
+        provider_id: None,
+        provider_service_tier: None,
+        requested_service_tier: None,
+        stop_reason: Some(ev::StopReason::Completed),
+        status: UsageStatus::Ok,
+        outcome: Outcome::Completed,
+        billing_basis: BillingBasis::Actual,
+        parts: 1,
+        meters,
+        catalog_version: allowed.catalog_version,
+        gross_nano: 0,
+        admission: Admission {
+            path: AdmissionPath::Unadmitted,
+            tier: allowed.tier,
+            is_final: true,
+            billed_attempts: Some(vec![facts.first_attempt]),
+            est_micro: 0,
+            cost_micro: 0,
+            scopes: Vec::new(),
+            holder: None,
+            reserved_attempt: None,
+        },
+        receipt: None,
+        ttft_ms: None,
+        duration_ms: None,
+        itl_ms: None,
+    };
+    payload.admission.cost_micro = payload.cost_micro().ok_or(BuildError::Overflow)?;
+    if !payload.admission.is_consistent() || !payload.admission_cost_matches() {
+        return Err(BuildError::Inconsistent);
+    }
+    let partition_key = usage_partition_key(&org_id, None, LEASES_ENABLED);
+    let mut header = producer.header(EventType::Usage, org_id, partition_key, occurred_at);
+    header.emitted_at = now();
+    let destination = Destination::of_topic(topic_for(&payload.admission));
+    let body = encode(RecordKind::Usage, &UsageRecord { header, payload })?;
+    Ok(Built {
+        destination,
+        body,
+        request_id,
+        attempt: Some(facts.first_attempt),
+        org_id,
+        usage: true,
+        is_final: true,
+    })
+}
+
 /// The error class of a request's answer, from its status and the final's status. Never
 /// upstream text.
 fn error_type(http_status: u16, final_status: UsageStatus) -> ErrorType {

@@ -437,3 +437,56 @@ fn a_producer_value_outside_the_manifest_is_named_and_never_echoed() {
     let producer = Producer::new("prod", "api-1", "api-1", &"a".repeat(40)).unwrap();
     assert!(producer.incarnation().starts_with("api-1:"));
 }
+
+/// The companion key follows the spec's rule (UUIDv5 under `NS_COMPANION` of the lower-case
+/// request id and the kind).
+#[test]
+fn the_companion_key_follows_the_rule() {
+    let expected = Uuid::new_v5(
+        &Uuid::parse_str("3f7c1e86-5a2d-4b90-9c3e-6d1a8b4f2e07").unwrap(),
+        format!("{}:auto_redact_classify", REQUEST.hyphenated()).as_bytes(),
+    );
+    assert_eq!(
+        companion_request_id(REQUEST, CompanionKind::AutoRedactClassify),
+        expected
+    );
+}
+
+/// P9: a request admitted at attempt 1 (a client re-admit) gets its companion at attempt 1,
+/// a key of its own, unadmitted, final, with no producer price.
+#[test]
+fn a_companion_is_at_the_admitted_attempt_and_never_touches_the_reservation() {
+    let facts = facts(1, 1, Tier::Near);
+    let meters = vec![MeterLine {
+        meter: Meter::InputTokens,
+        qty: 42,
+        unit: MeterUnit::Token,
+    }];
+    let built = companion_record(
+        &test_producer(),
+        &facts,
+        CompanionKind::AutoRedactClassify,
+        "openai/privacy-filter",
+        meters.clone(),
+    )
+    .unwrap();
+    let record = usage_of(&built.body);
+    let payload = &record.payload;
+    assert_eq!(
+        payload.request_id.0,
+        companion_request_id(REQUEST, CompanionKind::AutoRedactClassify)
+    );
+    assert_eq!(payload.attempt, 1);
+    assert_eq!(payload.model_id, "openai/privacy-filter");
+    assert_eq!(payload.meters, meters);
+    assert_eq!(payload.gross_nano, 0);
+    let admission = &payload.admission;
+    assert_eq!(admission.path, AdmissionPath::Unadmitted);
+    assert_eq!(admission.tier, Tier::Near);
+    assert!(admission.is_final);
+    assert_eq!(admission.billed_attempts, Some(vec![1]));
+    assert_eq!((admission.est_micro, admission.cost_micro), (0, 0));
+    assert!(admission.scopes.is_empty());
+    assert_eq!(admission.reserved_attempt, None);
+    assert_eq!(built.destination, Destination::UsagePriority);
+}

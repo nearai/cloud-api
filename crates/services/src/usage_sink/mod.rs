@@ -21,6 +21,7 @@
 mod batch;
 pub mod record;
 mod recorder;
+pub mod reports;
 pub mod request;
 mod signatures;
 mod sink;
@@ -34,7 +35,11 @@ use crate::metrics::consts::{get_environment, TAG_ENVIRONMENT};
 use crate::metrics::MetricsServiceTrait;
 
 pub use record::{AdmissionFacts, AttemptUsage, BuildError, Built, Producer};
-pub use recorder::{defer_usage, execute, plan, record, record_with_attempts, Plan, UsageDeferral};
+pub use recorder::{
+    defer_usage, execute, plan, record, record_classify_companion, record_with_attempts, Plan,
+    UsageDeferral,
+};
+pub use reports::{ForwardedAnswer, Unreachable, UsageReportForwarder};
 pub use request::{
     current_request_usage, ticket, with_request_usage, AttemptOutcome, AttemptSink, NoAttemptSink,
     RecordError, RequestUsage, UsageTicket,

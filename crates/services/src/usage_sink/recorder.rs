@@ -318,3 +318,46 @@ impl Drop for UsageDeferral {
         }));
     }
 }
+
+/// Records the auto-redact classify pass of `ticket`'s request as its companion record:
+/// `input_tokens` of `model_name` (the classify model), published on a task of its own even if
+/// the completion later fails. It does not touch the request's own attempts or final.
+pub async fn record_classify_companion(
+    ticket: &UsageTicket,
+    model_name: &str,
+    input_tokens: u64,
+) -> Result<(), UsageError> {
+    let Some(router) = installed() else {
+        return Err(UsageError::InternalError(
+            "Usage sink is not available".to_string(),
+        ));
+    };
+    let meters = vec![cloud_platform_events::v3::MeterLine {
+        meter: cloud_platform_events::registry::Meter::InputTokens,
+        qty: input_tokens,
+        unit: cloud_platform_events::registry::MeterUnit::Token,
+    }];
+    let usage = ticket.usage();
+    let built = match record::companion_record(
+        &router.producer,
+        usage.facts(),
+        record::CompanionKind::AutoRedactClassify,
+        model_name,
+        meters,
+    ) {
+        Ok(built) => built,
+        Err(error) => {
+            router.count_build_failure(
+                usage.facts(),
+                usage.facts().first_attempt,
+                "companion",
+                &error,
+            );
+            return Err(UsageError::InternalError(
+                "Companion record was not built".to_string(),
+            ));
+        }
+    };
+    let request_id = built.request_id;
+    publish_plan(&[built], request_id, usage.organization_id(), None).await
+}

@@ -21,4 +21,6 @@ pub struct AppState {
     pub ohttp_attestation: Option<OhttpAttestation>,
     /// HTTP client used exclusively for OHTTP loopback requests to self.
     pub http_client: reqwest::Client,
+    /// Relays `POST /v1/internal/usage` to the platform.
+    pub usage_reports: Arc<dyn services::usage_sink::UsageReportForwarder>,
 }

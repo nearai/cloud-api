@@ -892,6 +892,8 @@ pub struct MockProvider {
     /// The tracing context each inference call saw, in call order, so tests
     /// can assert which tenant ids a self-hosted backend would receive.
     tracing_calls: Arc<std::sync::Mutex<Vec<TracingCall>>>,
+    /// The JSON each non-chat inference call would send upstream, by operation.
+    request_bodies: Arc<std::sync::Mutex<Vec<(&'static str, serde_json::Value)>>>,
 }
 
 /// One inference call and the tracing context in scope when it was made.
@@ -1033,6 +1035,7 @@ impl MockProvider {
             chat_id_override: None,
             attestation_signing_algos: Arc::new(std::sync::Mutex::new(Vec::new())),
             tracing_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+            request_bodies: Arc::new(std::sync::Mutex::new(Vec::new())),
             responses_handler: None,
             attestation_reports_handler: None,
             systemone_handler: None,
@@ -1079,6 +1082,7 @@ impl MockProvider {
             chat_id_override: None,
             attestation_signing_algos: Arc::new(std::sync::Mutex::new(Vec::new())),
             tracing_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+            request_bodies: Arc::new(std::sync::Mutex::new(Vec::new())),
             responses_handler: None,
             attestation_reports_handler: None,
             systemone_handler: None,
@@ -1123,6 +1127,7 @@ impl MockProvider {
             chat_id_override: None,
             attestation_signing_algos: Arc::new(std::sync::Mutex::new(Vec::new())),
             tracing_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+            request_bodies: Arc::new(std::sync::Mutex::new(Vec::new())),
             responses_handler: None,
             attestation_reports_handler: None,
             systemone_handler: None,
@@ -1205,6 +1210,25 @@ impl MockProvider {
                 operation,
                 context: crate::tracing_context::current_tracing_context(),
             });
+    }
+
+    fn record_body(&self, operation: &'static str, body: serde_json::Value) {
+        self.request_bodies
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((operation, body));
+    }
+
+    /// The JSON the last call of `operation` (`image_generation`, `score`, `rerank`,
+    /// `embeddings_raw`, `privacy_classify_raw`) would have sent upstream.
+    pub fn last_request_body(&self, operation: &str) -> Option<serde_json::Value> {
+        self.request_bodies
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .rev()
+            .find(|(op, _)| *op == operation)
+            .map(|(_, body)| body.clone())
     }
 
     pub async fn last_chat_params(&self) -> Option<ChatCompletionParams> {
@@ -1827,6 +1851,10 @@ impl crate::InferenceProvider for MockProvider {
         _request_hash: String,
     ) -> Result<ImageGenerationResponseWithBytes, ImageGenerationError> {
         self.record_tracing("image_generation");
+        self.record_body(
+            "image_generation",
+            serde_json::to_value(&params).unwrap_or_default(),
+        );
         if let Some(ref error) = self.config.lock().await.image_generation_error_override {
             return Err(error.clone());
         }
@@ -1915,6 +1943,7 @@ impl crate::InferenceProvider for MockProvider {
         _request_hash: String,
     ) -> Result<ScoreResponse, ScoreError> {
         self.record_tracing("score");
+        self.record_body("score", serde_json::to_value(&params).unwrap_or_default());
         if let Some(ref error) = self.config.lock().await.score_error_override {
             return Err(error.clone());
         }
@@ -1946,6 +1975,7 @@ impl crate::InferenceProvider for MockProvider {
 
     async fn rerank(&self, params: RerankParams) -> Result<RerankResponse, RerankError> {
         self.record_tracing("rerank");
+        self.record_body("rerank", serde_json::to_value(&params).unwrap_or_default());
         if let Some(ref error) = self.config.lock().await.rerank_error_override {
             return Err(error.clone());
         }
@@ -2001,10 +2031,14 @@ impl crate::InferenceProvider for MockProvider {
 
     async fn embeddings_raw(
         &self,
-        _body: bytes::Bytes,
+        body: bytes::Bytes,
         _extra: std::collections::HashMap<String, serde_json::Value>,
     ) -> Result<bytes::Bytes, EmbeddingError> {
         self.record_tracing("embeddings_raw");
+        self.record_body(
+            "embeddings_raw",
+            serde_json::from_slice(&body).unwrap_or_default(),
+        );
         let tokens = {
             let config = self.config.lock().await;
             if let Some(ref error) = config.embedding_error_override {
@@ -2041,6 +2075,10 @@ impl crate::InferenceProvider for MockProvider {
         _extra: std::collections::HashMap<String, serde_json::Value>,
     ) -> Result<bytes::Bytes, PrivacyClassifyError> {
         self.record_tracing("privacy_classify_raw");
+        self.record_body(
+            "privacy_classify_raw",
+            serde_json::from_slice(&body).unwrap_or_default(),
+        );
         if let Some(handler) = &self.privacy_classify_handler {
             return handler(body);
         }

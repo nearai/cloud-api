@@ -7,9 +7,9 @@ when constructing the lookup path. Both `signing_algo=ecdsa` and
 
 - `id` is the classifier's response ID. Classify preserves the entire upstream
   response body byte for byte. Redact carries that ID into its final JSON.
-- `Inference-Id` is the request id (`docs/request-id.md`), not the billing key. The usage
-  record is keyed by `hash_inference_id_to_uuid(id)` and stores the original ID as
-  `provider_request_id`.
+- `Inference-Id` is the request id (`docs/request-id.md`), and it is the billing key: the
+  usage record is keyed by the request id and its attempt. The classifier's `id` is not
+  sent with the usage record.
 - No `X-Generation-Id`, separate signature ID, or second redaction ID is added.
 
 Privacy uses the same ID and lookup contract as other inference endpoints:
@@ -30,12 +30,12 @@ and the response hash covers the final redacted JSON, including its ID, rather
 than the classifier's spans.
 
 After inference succeeds, usage settlement and receipt storage continue if the
-client disconnects during finalization. The initial usage write and signature
-storage each have a five-second deadline. A usage write failure or timeout
-preserves the successful response and retries billing asynchronously with the
-same usage record ID, including the random fallback ID. The database's per-org
-idempotency key prevents that retry from charging twice if the original write
-later commits. A signature failure or timeout also preserves the response;
+client disconnects during finalization. The route waits five seconds for each.
+The usage record is published on a task of its own with its whole retry budget
+(its topic, then the spill queue), so a wait that ends first preserves the
+successful response and the charge lands when the publish ends. Every copy of a
+record carries the same bytes, and the platform deduplicates on the request id
+and attempt, so a resend never charges twice. A signature failure or timeout also preserves the response;
 neither path replays inference. A successful signature write is visible when
 the HTTP response completes; clients must fail verification if the receipt
 cannot be retrieved or validated. A timed-out database write may finish later,

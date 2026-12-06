@@ -499,3 +499,17 @@ async fn a_privacy_receipt_is_written_with_the_callers_key_before_the_response()
     assert!(signature_rows(&message).is_empty());
     assert_eq!(count(&stack, WRITE_OUTCOME, &["outcome:ok"]), 1);
 }
+
+#[tokio::test]
+async fn a_client_that_leaves_during_the_signature_write_still_has_its_usage_recorded_once() {
+    let stack = stack_with(CpClientConfig::default()).await;
+    let (key, _) = stack.tenant("leaves").await;
+    // The write outlasts the client: the request is dropped while the signature is stored.
+    stack.cp.signature_writes_slow(Duration::from_secs(3)).await;
+
+    let left = tokio::time::timeout(Duration::from_millis(100), stack.chat(&key, chat())).await;
+    assert!(left.is_err(), "the client left before the response");
+
+    let messages = stack.published_exactly(1).await;
+    assert_eq!(messages.len(), 1);
+}

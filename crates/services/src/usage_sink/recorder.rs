@@ -277,6 +277,25 @@ impl UsageDeferral {
         self.send().await
     }
 
+    /// Records the kept record again, as [`record`] would have: sent now, or kept by an
+    /// enclosing [`defer_usage`]. For a route that kept the record to be safe from a
+    /// cancellation and then goes on as if it had just recorded it. `Ok` when none was kept.
+    pub async fn release(self, usage: &dyn UsageServiceTrait) -> Result<(), UsageError> {
+        match self.take() {
+            Some(held) => {
+                record_with_attempts(
+                    usage,
+                    held.request,
+                    held.minted,
+                    &held.model_name,
+                    held.attempts_cap,
+                )
+                .await
+            }
+            None => Ok(()),
+        }
+    }
+
     /// Sends the kept record, with the signatures that exist now. `Ok` when none was kept.
     pub async fn send(self) -> Result<(), UsageError> {
         match self.take() {

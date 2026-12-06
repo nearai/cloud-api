@@ -384,6 +384,31 @@ async fn a_cancelled_request_with_no_usage_is_billed_the_admission_estimate() {
     );
 }
 
+/// A cancel estimate bills the input line only. When the candidate's admitted list has no
+/// input price, that line is unpriced and the request is not floored at the whole
+/// reservation: the floor is for the extra dimensions, and a request that produced nothing
+/// must not book the output reservation.
+#[tokio::test]
+async fn a_cancel_estimate_with_no_input_price_is_not_floored_at_the_reservation() {
+    use cloud_platform_events::registry::Meter;
+    let installed = install_sink(1);
+    let mut facts = facts(1, 0, Tier::Headroom);
+    facts.allowed.admission.prices[0].retain(|price| price.meter != Meter::InputTokens);
+    let usage = RequestUsage::new(installed.router.clone(), facts);
+    usage.set_http_status(502);
+    usage.mark_dispatched();
+    usage.owe_estimate(CancelKind::PreFirstByte);
+    drop(usage);
+    let published = usage_records(&installed.sink, 1).await;
+    crate::detached::join().await;
+    let payload = &published[0].payload;
+    assert_eq!(payload.status, UsageStatus::ClientCancelled);
+    assert_eq!(payload.meters.len(), 1);
+    assert_eq!(payload.meters[0].meter, Meter::InputTokens);
+    assert_eq!(payload.gross_nano, 0);
+    assert_eq!(payload.admission.cost_micro, 0);
+}
+
 /// The cancel and the completion race: whichever builds the final first wins. A cancel that
 /// is marked and then completed by the provider's usage bills the provider's usage, never the
 /// estimate on top of it, and a mark after the final only counts it.

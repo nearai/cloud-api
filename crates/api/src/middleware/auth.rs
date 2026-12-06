@@ -7,8 +7,13 @@ use axum::{
 use std::sync::Arc;
 use tracing::debug;
 
+use super::admission_ctx::RequestAdmission;
+use super::admit_input::{self, RouteFamily};
+use super::authorize::{invalid_key, AuthRejection};
+
 type AnthropicAuthRejection = (
     StatusCode,
+    axum::http::HeaderMap,
     axum::Json<crate::models::AnthropicErrorResponse>,
 );
 
@@ -34,17 +39,32 @@ fn anthropic_auth_rejection(
     message: impl Into<String>,
 ) -> AnthropicAuthRejection {
     // A 402 for credit or spend keeps the type the usage check gave it.
-    let error_type = if status == StatusCode::UNAUTHORIZED {
-        "authentication_error"
-    } else {
-        super::usage::anthropic_refusal_type(status)
+    let error_type = match status {
+        StatusCode::UNAUTHORIZED => "authentication_error",
+        StatusCode::NOT_FOUND => "not_found_error",
+        StatusCode::TOO_MANY_REQUESTS => "rate_limit_error",
+        _ => super::usage::anthropic_refusal_type(status),
     };
     (
         status,
+        axum::http::HeaderMap::new(),
         axum::Json(crate::models::AnthropicErrorResponse::new(
             error_type, message,
         )),
     )
+}
+
+/// A key-middleware refusal in the Anthropic envelope, keeping its `Retry-After`.
+fn anthropic_from(rejection: AuthRejection) -> AnthropicAuthRejection {
+    let (status, mut headers, body) =
+        anthropic_auth_rejection(rejection.status, rejection.body.error.message);
+    if let Some(secs) = rejection.retry_after_secs {
+        headers.insert(
+            axum::http::header::RETRY_AFTER,
+            axum::http::HeaderValue::from(secs),
+        );
+    }
+    (status, headers, body)
 }
 
 /// Authenticated API key with workspace and organization context
@@ -153,7 +173,7 @@ pub async fn auth_middleware_with_api_key(
     State(state): State<AuthState>,
     request: Request,
     next: Next,
-) -> Result<Response, (StatusCode, axum::Json<crate::models::ErrorResponse>)> {
+) -> Result<Response, AuthRejection> {
     let auth_header = request
         .headers()
         .get("authorization")
@@ -167,34 +187,33 @@ pub async fn auth_middleware_with_api_key(
     let auth_result = if let Some(auth_value) = auth_header {
         debug!("Found Authorization header");
         if let Some(token) = auth_value.strip_prefix("Bearer ") {
-            authenticate_api_key_with_context(&state, token).await
+            authenticate_api_key_with_context(&state, token, admit_source(&request)).await
         } else {
             debug!("Authorization header uses unsupported scheme");
-            Err((
+            Err(AuthRejection::new(
                 StatusCode::UNAUTHORIZED,
-                axum::Json(crate::models::ErrorResponse::new(
-                    "Invalid authorization header format".to_string(),
-                    "invalid_auth_header".to_string(),
-                )),
+                "Invalid authorization header format",
+                "invalid_auth_header",
             ))
         }
     } else {
-        Err((
+        Err(AuthRejection::new(
             StatusCode::UNAUTHORIZED,
-            axum::Json(crate::models::ErrorResponse::new(
-                "Missing authorization header".to_string(),
-                "missing_auth_header".to_string(),
-            )),
+            "Missing authorization header",
+            "missing_auth_header",
         ))
     };
 
     match auth_result {
-        Ok(authenticated) => {
+        Ok((authenticated, admission)) => {
             // Clone request to add extension
             debug!(api_key_id = %authenticated.api_key.id.0, "Adding API key to request");
             let caller_token = caller_key(bearer(auth_header));
             let policy = authenticated.policy.clone();
             let mut request = request;
+            if let Some(admission) = admission {
+                request.extensions_mut().insert(admission);
+            }
             request.extensions_mut().insert(authenticated.api_key);
             Ok(with_caller_key(caller_token, policy, next.run(request)).await)
         }
@@ -207,7 +226,7 @@ pub async fn auth_middleware_with_workspace_context(
     State(state): State<AuthState>,
     request: Request,
     next: Next,
-) -> Result<Response, (StatusCode, axum::Json<crate::models::ErrorResponse>)> {
+) -> Result<Response, AuthRejection> {
     let auth_header = request
         .headers()
         .get("authorization")
@@ -221,35 +240,34 @@ pub async fn auth_middleware_with_workspace_context(
     let auth_result = if let Some(auth_value) = auth_header {
         debug!("Found Authorization header");
         if let Some(token) = auth_value.strip_prefix("Bearer ") {
-            authenticate_api_key_with_context(&state, token).await
+            authenticate_api_key_with_context(&state, token, admit_source(&request)).await
         } else {
             debug!("Authorization header uses unsupported scheme");
-            Err((
+            Err(AuthRejection::new(
                 StatusCode::UNAUTHORIZED,
-                axum::Json(crate::models::ErrorResponse::new(
-                    "Invalid authorization header format".to_string(),
-                    "invalid_auth_header".to_string(),
-                )),
+                "Invalid authorization header format",
+                "invalid_auth_header",
             ))
         }
     } else {
-        Err((
+        Err(AuthRejection::new(
             StatusCode::UNAUTHORIZED,
-            axum::Json(crate::models::ErrorResponse::new(
-                "Missing authorization header".to_string(),
-                "missing_auth_header".to_string(),
-            )),
+            "Missing authorization header",
+            "missing_auth_header",
         ))
     };
 
     match auth_result {
-        Ok(authenticated_api_key) => {
+        Ok((authenticated_api_key, admission)) => {
             debug!("Adding authenticated API key with workspace context to request");
             let caller_token = caller_key(bearer(auth_header));
             let tracing = tracing_context_for(&request, &authenticated_api_key);
             record_tenant_on_span(&authenticated_api_key);
             let policy = authenticated_api_key.policy.clone();
             let mut request = request;
+            if let Some(admission) = admission {
+                request.extensions_mut().insert(admission);
+            }
             request.extensions_mut().insert(authenticated_api_key);
             Ok(with_inference_scope(caller_token, policy, tracing, next.run(request)).await)
         }
@@ -268,7 +286,7 @@ pub async fn optional_auth_middleware_with_workspace_context(
     State(state): State<AuthState>,
     request: Request,
     next: Next,
-) -> Result<Response, (StatusCode, axum::Json<crate::models::ErrorResponse>)> {
+) -> Result<Response, AuthRejection> {
     if !request.headers().contains_key("authorization") {
         debug!("No Authorization header, serving anonymously");
         return Ok(next.run(request).await);
@@ -303,8 +321,8 @@ pub async fn filtered_catalog_middleware(
     };
     // Authenticating the key counts as using it, like any other call with it:
     // a key-cache miss updates `last_used_at`.
-    match authenticate_api_key_with_context(&state, &token).await {
-        Ok(api_key) if api_key.organization.allowed_models().is_some() => {
+    match authenticate_api_key_with_context(&state, &token, Err("identity")).await {
+        Ok((api_key, _)) if api_key.organization.allowed_models().is_some() => {
             let caller_token = caller_key(Some(&token));
             let policy = api_key.policy.clone();
             let mut request = request;
@@ -323,44 +341,111 @@ pub async fn anthropic_auth_middleware_with_workspace_context(
     next: Next,
 ) -> Result<Response, AnthropicAuthRejection> {
     let token = anthropic_auth_token(request.headers())
-        .map_err(|message| anthropic_auth_rejection(StatusCode::UNAUTHORIZED, message))?;
+        .map_err(|message| anthropic_auth_rejection(StatusCode::UNAUTHORIZED, message))?
+        .to_owned();
+    let token = token.as_str();
 
-    let authenticated = authenticate_api_key_with_context(&state, token)
-        .await
-        .map_err(|(status, axum::Json(error))| {
-            anthropic_auth_rejection(status, error.error.message)
-        })?;
+    let (authenticated, admission) =
+        authenticate_api_key_with_context(&state, token, admit_source(&request))
+            .await
+            .map_err(anthropic_from)?;
 
     let caller_token = caller_key(Some(token));
     let tracing = tracing_context_for(&request, &authenticated);
     record_tenant_on_span(&authenticated);
     let policy = authenticated.policy.clone();
     let mut request = request;
+    if let Some(admission) = admission {
+        request.extensions_mut().insert(admission);
+    }
     request.extensions_mut().insert(authenticated);
     Ok(with_inference_scope(caller_token, policy, tracing, next.run(request)).await)
 }
 
-/// Authenticate using API key and resolve workspace/organization context
+/// Authenticates the key of `request`. On a metered route (an [`AuthMode::Admit`] state) this
+/// is the request's one admission call, and its admission comes back with the key context; on
+/// any other route it is the key's identity only.
 async fn authenticate_api_key_with_context(
     state: &AuthState,
     api_key: &str,
-) -> Result<AuthenticatedApiKey, (StatusCode, axum::Json<crate::models::ErrorResponse>)> {
-    // The platform API alone answers: the key, its workspace and organization, their
-    // status and settings, and the credit decision. Nothing is read from the database and
-    // no `last_used_at` is written.
+    source: Result<AdmitSource, &'static str>,
+) -> Result<(AuthenticatedApiKey, Option<Arc<RequestAdmission>>), AuthRejection> {
+    // The platform API alone answers. Nothing is read from the database and no
+    // `last_used_at` is written.
     if !services::common::is_valid_api_key_format(api_key) {
-        return Err((
-            StatusCode::UNAUTHORIZED,
-            axum::Json(crate::models::ErrorResponse::new(
-                "Invalid or expired API key".to_string(),
-                "invalid_api_key".to_string(),
-            )),
-        ));
+        return Err(invalid_key());
     }
-    state
-        .platform
-        .authenticate_scoped(api_key, state.scope)
+    if state.mode == AuthMode::Identity {
+        return Ok((state.platform.identify(api_key).await?, None));
+    }
+    // A metered request is admitted or refused: it never goes on without an admission.
+    let source = source.map_err(|reason| {
+        state.platform.count_unadmitted(reason);
+        AuthRejection::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Internal server error",
+            "internal_server_error",
+        )
+    })?;
+    let input = admit_input::read(source.family, source.content_type.as_deref(), &source.body)
         .await
+        .map_err(|refused| {
+            state.platform.count_unadmitted(refused.reason);
+            AuthRejection::of(refused.status, refused.body)
+        })?;
+    let (authenticated, admission) = state
+        .platform
+        .admit(api_key, source.request_id, &input)
+        .await?;
+    Ok((authenticated, Some(admission)))
+}
+
+/// What a metered request's admission is read from, copied out of the request before any
+/// await: its id, route family, content type and buffered body.
+struct AdmitSource {
+    request_id: uuid::Uuid,
+    family: RouteFamily,
+    content_type: Option<String>,
+    body: bytes::Bytes,
+}
+
+/// Why a request on a metered route has nothing to admit from: a fixed label
+/// (`no_request_id`, `unmatched_path`, `no_body`), each a wiring fault.
+fn admit_source(request: &Request) -> Result<AdmitSource, &'static str> {
+    let extensions = request.extensions();
+    let request_id = extensions
+        .get::<super::request_correlation::RequestCorrelation>()
+        .ok_or("no_request_id")?
+        .request_id;
+    let path = extensions
+        .get::<axum::extract::OriginalUri>()
+        .map_or_else(|| request.uri().path(), |uri| uri.0.path());
+    let family = RouteFamily::of_path(path).ok_or("unmatched_path")?;
+    let body = extensions
+        .get::<super::body_hash::RequestBodyHash>()
+        .ok_or("no_body")?
+        .body_bytes
+        .clone();
+    let content_type = request
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    Ok(AdmitSource {
+        request_id,
+        family,
+        content_type,
+        body,
+    })
+}
+
+/// How the key of a request is decided.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthMode {
+    /// A metered route: one admission call decides the key, credit, model and route.
+    Admit,
+    /// A route that is not metered: the key's identity only, never a credit refusal.
+    Identity,
 }
 
 /// State for authentication middleware
@@ -368,15 +453,15 @@ async fn authenticate_api_key_with_context(
 pub struct AuthState {
     /// The platform API: API keys are authenticated by it alone.
     pub platform: Arc<super::authorize::Admission>,
-    /// What the platform decides for a key on the routes this state guards.
-    pub scope: cp_client::Scope,
+    /// How the routes this state guards are decided.
+    pub mode: AuthMode,
 }
 
 impl AuthState {
     pub fn new(platform: Arc<super::authorize::Admission>) -> Self {
         Self {
             platform,
-            scope: cp_client::Scope::Full,
+            mode: AuthMode::Admit,
         }
     }
 
@@ -384,7 +469,7 @@ impl AuthState {
     /// and fields and never refuses for credit or spend.
     pub fn identity_only(&self) -> Self {
         Self {
-            scope: cp_client::Scope::Identity,
+            mode: AuthMode::Identity,
             ..self.clone()
         }
     }
@@ -400,7 +485,7 @@ mod tests {
     #[test]
     fn an_anthropic_402_keeps_the_body_the_usage_check_gave() {
         let message = "Insufficient credits";
-        let (status, axum::Json(body)) =
+        let (status, _, axum::Json(body)) =
             anthropic_auth_rejection(StatusCode::PAYMENT_REQUIRED, message);
         assert_eq!(status, StatusCode::PAYMENT_REQUIRED);
         let today = crate::models::AnthropicErrorResponse::new(
@@ -412,9 +497,10 @@ mod tests {
             serde_json::to_value(&today).unwrap()
         );
         assert_eq!(body.error.type_, "invalid_request_error");
-        let (_, axum::Json(unauthorized)) = anthropic_auth_rejection(StatusCode::UNAUTHORIZED, "x");
+        let (_, _, axum::Json(unauthorized)) =
+            anthropic_auth_rejection(StatusCode::UNAUTHORIZED, "x");
         assert_eq!(unauthorized.error.type_, "authentication_error");
-        let (_, axum::Json(outage)) =
+        let (_, _, axum::Json(outage)) =
             anthropic_auth_rejection(StatusCode::SERVICE_UNAVAILABLE, "x");
         assert_eq!(outage.error.type_, "api_error");
     }

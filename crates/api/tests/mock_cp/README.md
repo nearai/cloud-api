@@ -14,16 +14,17 @@ subscriber are process-wide, and nextest gives each test its own process.
 
 | File | Role |
 |---|---|
-| `cp.rs` | `MockCp` (wiremock) and one typed fixture per call cloud-api makes: key admission (`POST /v1/check_api_key`, full and identity scope), catalog (`models`, `model-lookup`, `model-names`, `model-access`), chat signatures (`GET`, `PUT`; the mock stores what is written and answers reads from it), and the runtime configuration (`GET /v1/internal/runtime-config`: a strong `ETag`, `304` on a held tag, `no-store`; a test serves a new document, fails it or slows it through `MockCp::runtime_config`). A unit test decodes each fixture with the production type. |
+| `cp.rs` | `MockCp` (wiremock) and one typed fixture per call cloud-api makes: key checks (`POST /v1/check_api_key`: the identity scope of routes that are not metered, and the full check the gateways read through cloud-api's own route; `MockCp::grant` also answers the key's admit calls), catalog (`models`, `model-lookup`, `model-names`, `model-access`), chat signatures (`GET`, `PUT`; the mock stores what is written and answers reads from it), and the runtime configuration (`GET /v1/internal/runtime-config`: a strong `ETag`, `304` on a held tag, `no-store`; a test serves a new document, fails it or slows it through `MockCp::runtime_config`). A unit test decodes each fixture with the production type. |
 | `stack.rs` | Builds the app: uninitialized pool, platform client pointed at the mock, mock inference provider, in-memory usage queue. |
-| `admission.rs` | Verdicts: valid, revoked, no credit, outage, timeout, malformed answer, model allow-list, identity scope, an inactive key, workspace or organization. |
+| `admission.rs` | Admission verdicts tenants meet: valid (usage carries the admitted ids), revoked, no credit, outage, timeout, an allow that does not decode, a model the key may not use, identity scope, inactive. |
+| `admit_flow.rs` | The admission client: every contract status is one call, never retried, mapped to today's refusal; faults retried with the same request; 503 within the budget; the breaker counts faults only; `degraded_allow`; a body without a model; the 4 KiB limit; the attempt count from the runtime configuration; each route's product, model and counts. |
 | `admit.rs` | The admit fixture: `POST /v1/admission/admit` answered from the events crate's wire types (`cp_client::admit`), never from copies. See "The admit fixture" below. |
 | `check_api_key.rs` | `POST /v1/check_api_key`: the platform's verdict and ids, refusals, and that key checks do not count against the per-key inference limit. |
 | `attestation_auth.rs` | Which attestation routes need a key, and the identity scope of the optional key. |
 | `completions.rs` | Chat, streamed chat, text completions, aliases, model list, error codes. |
 | `streaming.rs` | Usage chunks of a stream (none unless asked, one final chunk, none after an error), the estimate for a stream without provider usage, cached tokens, the first upstream chunk and error. |
 | `request_id.rs` | The response `x-request-id` and `Inference-Id` are one server-minted UUIDv7 on every route family (success, stream, 4xx, 410 stubs), a client `x-request-id` is ignored, every platform call (including the signature write at the end of a stream) and the provider carry the minted id, and CORS exposes both headers. |
-| `request_priority.rs` | The granted priority reaches the provider; the client's does not. |
+| `request_priority.rs` | The priority admission grants (`dispatch.request_priority`) reaches the provider; the client's does not. |
 | `usage_events.rs` | Event shape and emission, a refusing queue, the serving provider's tier. |
 | `usage_routes.rs` | Every metered route publishes one message under the id it returns, with its signatures, and makes one admission call. |
 | `billing_records.rs` | The unit and id of each non-chat route's message, retry or fail-closed on a refused message, the zero-unit 502, the auto-redact charge, System One. |
@@ -63,8 +64,12 @@ ported streaming, billing, privacy and usage route tests send every request thro
 
 ## The admit fixture
 
-Nothing in cloud-api calls `admit` yet; the fixture is what later slices drive. Its own tests (in
-`admit.rs`) are the proof that it matches the contract.
+Every metered request calls `admit` once (`admit_flow.rs`); `MockCp::admit_for(key, answer)` and
+`admit_sequence_for` answer the calls of one key (matched on the body's `key_credential`), and
+`MockCp::grant` mounts an allow for the tenant. Its bodies are the events crate's contract
+fixtures (feature `fixtures`): the 200 variants with the route a test needs, and the denial of
+each code as the fixture has it. The fixture's own tests (in `admit.rs`) decode every contract
+fixture with the types cloud-api reads and check that the mock serves them.
 
 - Mount answers with `MockCp::admit(answer)` (every call) or `MockCp::admit_sequence(answers)` (in
   order, the last repeating: a fault on the first replica, then an allow on the second).

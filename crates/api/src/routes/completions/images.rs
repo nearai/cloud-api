@@ -33,8 +33,8 @@ pub async fn image_generations(
         api_key.api_key.id
     );
     debug!(
-        "Image generation request: model={}, org={}, workspace={}",
-        request.model, api_key.organization.id, api_key.workspace.id.0
+        "Image generation request: org={}, workspace={}",
+        api_key.organization.id, api_key.workspace.id.0
     );
 
     // Extract and validate encryption headers before body validation so E2EE v4
@@ -611,8 +611,8 @@ pub async fn image_edits(
     requested_model.set(&request.model);
 
     debug!(
-        "Image edit request: model={}, org={}, workspace={}",
-        request.model, api_key.organization.id, api_key.workspace.id.0
+        "Image edit request: org={}, workspace={}",
+        api_key.organization.id, api_key.workspace.id.0
     );
 
     // Validate the request

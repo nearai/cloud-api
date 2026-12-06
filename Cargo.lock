@@ -109,6 +109,7 @@ dependencies = [
  "base64 0.23.1",
  "bhttp",
  "bytes",
+ "cloud-platform-events",
  "config",
  "cp_client",
  "database",
@@ -1204,7 +1205,7 @@ dependencies = [
 [[package]]
 name = "cloud-platform-events"
 version = "3.3.0"
-source = "git+https://github.com/nearai/cloud-platform-events?rev=d29ba38#d29ba38b5f21f1eeb1ca7d7b7352d43112908404"
+source = "git+https://github.com/nearai/cloud-platform-events?rev=47250d8#47250d8720c94be2e95bf31fbfd0eb24b64f1dca"
 dependencies = [
  "jiff",
  "serde",

@@ -1,27 +1,94 @@
-//! Where the key and credit decision for an API-key request comes from: always the
-//! platform API, called with the caller's own credential. Its answer is the key, its
-//! workspace and organization, their status and settings, and the credit decision. When it
-//! cannot answer (error, timeout, open breaker) the request gets 503.
+//! Where the key decision for an API-key request comes from: always the platform API.
 //!
-//! The per-key request limiter is not part of this decision and stays local. A platform
-//! API answer is turned into the status and body the local checks gave for the same case.
+//! - A metered request (inference) is decided by one admission call
+//!   (`POST /v1/admission/admit`, [`Admission::admit`]): the key, the credit, spend, rate and
+//!   concurrency checks, the model access and the route, in one answer. Its 200 body becomes
+//!   the request's [`RequestAdmission`]; a denial becomes the response the local checks gave
+//!   for the same case.
+//! - A request on a route that is not metered asks for the key's identity only
+//!   (`POST /v1/check_api_key?scope=identity`, [`Admission::identify`]), which never refuses
+//!   for credit or spend.
+//!
+//! When the platform cannot answer (faults on every attempt, timeout, open breaker) the request
+//! gets 503. The per-key request limiter is not part of this decision and stays local.
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::http::StatusCode;
+use axum::http::{header::RETRY_AFTER, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::Json;
-use cp_client::{Authorization, Authorizer, CpError, Grant, Scope};
+use cp_client::admit::{AdmitAllowed, AdmitDenied, ErrorCode};
+use cp_client::admit_client::retry_after_secs;
+use cp_client::{
+    AdmitCall, AdmitClient, AdmitError, AdmitOutcome, Authorization, Authorizer, CpError, Grant,
+};
 use services::metrics::MetricsServiceTrait;
+use uuid::Uuid;
 
+use super::admission_ctx::RequestAdmission;
+use super::admit_input::AdmitInput;
 use super::auth::AuthenticatedApiKey;
 use crate::models::ErrorResponse;
 
-/// The rejection shape of the key middleware.
-pub type AuthRejection = (StatusCode, Json<ErrorResponse>);
+/// A refusal of the key middleware: status, body and, for a refusal the platform gave a retry
+/// hint, `Retry-After` in seconds.
+#[derive(Debug, Clone)]
+pub struct AuthRejection {
+    pub status: StatusCode,
+    pub body: ErrorResponse,
+    pub retry_after_secs: Option<u64>,
+}
+
+impl AuthRejection {
+    pub fn new(status: StatusCode, message: &str, error_type: &str) -> Self {
+        Self::of(
+            status,
+            ErrorResponse::new(message.to_string(), error_type.to_string()),
+        )
+    }
+
+    pub fn of(status: StatusCode, body: ErrorResponse) -> Self {
+        Self {
+            status,
+            body,
+            retry_after_secs: None,
+        }
+    }
+
+    fn retry_after(mut self, secs: Option<u64>) -> Self {
+        self.retry_after_secs = secs;
+        self
+    }
+}
+
+impl IntoResponse for AuthRejection {
+    fn into_response(self) -> Response {
+        let mut response = (self.status, Json(self.body)).into_response();
+        if let Some(secs) = self.retry_after_secs {
+            response
+                .headers_mut()
+                .insert(RETRY_AFTER, HeaderValue::from(secs));
+        }
+        response
+    }
+}
 
 pub const METRIC_AUTHORIZE_CP_ERRORS: &str = "cloud_api.authorize.cp_errors";
+/// One admission per metered request, by outcome (`allowed`, `denied`, `unavailable`,
+/// `unusable`, `invalid_request`) and, for a denial, its contract code.
+pub const METRIC_ADMIT_OUTCOME: &str = "cloud_api.admit.outcome";
+/// A metered request refused before admission, by reason: its body names no single model
+/// (`no_model`, `duplicate_model`, `malformed_body`, `malformed_form`) or the request lacks
+/// what admission reads (`no_request_id`, `unmatched_path`, `no_body`). No ids.
+pub const METRIC_ADMIT_UNADMITTED: &str = "cloud_api.admit.unadmitted";
+/// An admission served as `degraded_allow` (the budget store was down). No labels.
+pub const METRIC_ADMIT_DEGRADED_ALLOW: &str = "cloud_api.admit.degraded_allow";
+/// Route candidates the admit answer named with a provider type this build does not know.
+pub const METRIC_ADMIT_ROUTE_UNKNOWN_PROVIDER: &str = "cloud_api.admit.route_unknown_provider";
 
+/// The deadline of the identity check (`check_api_key`). The admission call's timing comes
+/// from the runtime configuration instead.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthorizeConfig {
     pub timeout: Duration,
@@ -58,9 +125,10 @@ impl AuthorizeConfig {
     }
 }
 
-/// The platform decision for requests.
+/// The platform's decisions for requests.
 pub struct Admission {
     authorizer: Arc<Authorizer>,
+    admit: AdmitClient,
     metrics: Arc<dyn MetricsServiceTrait>,
 }
 
@@ -68,39 +136,102 @@ impl Admission {
     pub fn build(
         config: &AuthorizeConfig,
         cloud_platform: &crate::cloud_platform::CloudPlatform,
+        runtime_config: &cp_client::RuntimeConfig,
+        instance_id: Option<&str>,
         metrics: Arc<dyn MetricsServiceTrait>,
     ) -> Arc<Self> {
+        let runtime_config = runtime_config.clone();
         Arc::new(Self::new(
             Arc::new(Authorizer::new(
                 cloud_platform.client.clone(),
                 config.timeout,
             )),
+            AdmitClient::new(
+                cloud_platform.client.clone(),
+                Arc::new(move || runtime_config.client_tunables()),
+                AdmitClient::new_incarnation(instance_id),
+            ),
             metrics,
         ))
     }
 
-    pub fn new(authorizer: Arc<Authorizer>, metrics: Arc<dyn MetricsServiceTrait>) -> Self {
+    pub fn new(
+        authorizer: Arc<Authorizer>,
+        admit: AdmitClient,
+        metrics: Arc<dyn MetricsServiceTrait>,
+    ) -> Self {
         Self {
             authorizer,
+            admit,
             metrics,
         }
     }
 
-    /// Authenticates one API key with the platform API: its grant, or the rejection the
-    /// local checks gave for the same case (401 for a key that is not valid, 402 for a
-    /// refused credit or spend check) and 503 when the platform cannot answer.
-    pub async fn authenticate(&self, bearer: &str) -> Result<AuthenticatedApiKey, AuthRejection> {
-        self.authenticate_scoped(bearer, Scope::Full).await
-    }
-
-    /// [`Self::authenticate`] for a route that is not metered: with [`Scope::Identity`] the
-    /// platform answers the key and its fields and never refuses for credit or spend.
-    pub async fn authenticate_scoped(
+    /// Admits one metered request: the key context and the admission, or the refusal the
+    /// local checks gave for the same case, or 503 when the platform cannot answer.
+    pub async fn admit(
         &self,
         bearer: &str,
-        scope: Scope,
-    ) -> Result<AuthenticatedApiKey, AuthRejection> {
-        let authorization = match self.authorizer.authorize_scoped(bearer, scope).await {
+        request_id: Uuid,
+        input: &AdmitInput,
+    ) -> Result<(AuthenticatedApiKey, Arc<RequestAdmission>), AuthRejection> {
+        let call = AdmitCall {
+            request_id,
+            key_credential: bearer,
+            product: input.family.product(),
+            model: &input.model,
+            input_bytes: input.input_bytes,
+            max_tokens: input.max_tokens,
+            input_tokens_est: Some(input.input_tokens_est),
+        };
+        match self.admit.admit(&call).await {
+            Ok(AdmitOutcome::Allowed(allowed)) => {
+                self.count_admit("allowed", None);
+                if allowed.decision == cp_client::admit::Decision::DegradedAllow {
+                    self.metrics
+                        .record_count(METRIC_ADMIT_DEGRADED_ALLOW, 1, &[]);
+                }
+                if allowed.route_unknown_provider > 0 {
+                    self.metrics.record_count(
+                        METRIC_ADMIT_ROUTE_UNKNOWN_PROVIDER,
+                        i64::from(allowed.route_unknown_provider),
+                        &[],
+                    );
+                }
+                let authenticated = authenticated_from_admit(&allowed);
+                Ok((
+                    authenticated,
+                    Arc::new(RequestAdmission::new(*allowed, 0, request_id)),
+                ))
+            }
+            Ok(AdmitOutcome::Denied { denial, .. }) => {
+                self.count_admit("denied", Some(denial.code));
+                Err(refusal(&denial, input, request_id))
+            }
+            Err(error) => {
+                let outcome = match &error {
+                    AdmitError::InvalidRequest => "invalid_request",
+                    AdmitError::Unavailable { .. } => "unavailable",
+                    AdmitError::Unusable { .. } => "unusable",
+                };
+                self.count_admit(outcome, None);
+                tracing::warn!(
+                    outcome,
+                    error_kind = error.kind(),
+                    "Admission gave no decision"
+                );
+                Err(match error {
+                    AdmitError::InvalidRequest => invalid_request(),
+                    AdmitError::Unavailable { .. } | AdmitError::Unusable { .. } => unavailable(),
+                })
+            }
+        }
+    }
+
+    /// The identity of a key on a route that is not metered, or 401, or 503 when the platform
+    /// cannot answer.
+    pub async fn identify(&self, bearer: &str) -> Result<AuthenticatedApiKey, AuthRejection> {
+        let authorization = match self.authorizer.authorize(bearer).await {
             Ok(authorization) => authorization,
             Err(error) => {
                 self.count_cp_error(&error);
@@ -108,7 +239,7 @@ impl Admission {
             }
         };
         match authorization {
-            Authorization::Allowed(grant) => match authenticated_from(grant) {
+            Authorization::Allowed(grant) => match authenticated_from(*grant) {
                 Some(decided) => decided,
                 None => {
                     // An answer whose ids are not UUIDs cannot be used.
@@ -116,23 +247,30 @@ impl Admission {
                     Err(unavailable())
                 }
             },
-            Authorization::PaymentRequired(body) => {
-                match serde_json::from_slice::<ErrorResponse>(&body) {
-                    Ok(parsed) => Err((StatusCode::PAYMENT_REQUIRED, Json(parsed))),
-                    Err(_) => {
-                        self.count_cp_error(&CpError::Decode);
-                        Err(unavailable())
-                    }
-                }
-            }
-            Authorization::Unauthorized => Err((
-                StatusCode::UNAUTHORIZED,
-                Json(ErrorResponse::new(
-                    "Invalid or expired API key".to_string(),
-                    "invalid_api_key".to_string(),
-                )),
-            )),
+            Authorization::Unauthorized => Err(invalid_key()),
         }
+    }
+
+    fn count_admit(&self, outcome: &str, code: Option<ErrorCode>) {
+        let outcome_tag = format!("outcome:{outcome}");
+        match code {
+            Some(code) => {
+                let code_tag = format!("code:{}", code_label(code));
+                self.metrics
+                    .record_count(METRIC_ADMIT_OUTCOME, 1, &[&outcome_tag, &code_tag]);
+            }
+            None => self
+                .metrics
+                .record_count(METRIC_ADMIT_OUTCOME, 1, &[&outcome_tag]),
+        }
+    }
+
+    /// Counts a metered request refused before admission. `reason` is one of the fixed labels
+    /// of [`METRIC_ADMIT_UNADMITTED`].
+    pub fn count_unadmitted(&self, reason: &'static str) {
+        let reason_tag = format!("reason:{reason}");
+        self.metrics
+            .record_count(METRIC_ADMIT_UNADMITTED, 1, &[&reason_tag]);
     }
 
     fn count_cp_error(&self, error: &CpError) {
@@ -143,9 +281,182 @@ impl Admission {
     }
 }
 
-/// The identities and settings of an allowed request. A rejection when the answer reports
-/// the key, its workspace or its organization as not active (the status the local lookup
-/// checked), and `None` when an id in the answer is not a UUID.
+/// The response a denial gives the caller: the status and text cloud-api gave for the same
+/// case before admission decided it, with the platform's retry hint where it gave one. The
+/// contract's own text ([`ErrorCode::message`]) is not shown: no code's text is today's.
+fn refusal(denial: &AdmitDenied, input: &AdmitInput, request_id: Uuid) -> AuthRejection {
+    let retry = retry_after_secs(denial);
+    match denial.code {
+        ErrorCode::InvalidKey | ErrorCode::KeyRevoked | ErrorCode::Inactive => invalid_key(),
+        ErrorCode::BudgetExhausted | ErrorCode::Debt => AuthRejection::new(
+            StatusCode::PAYMENT_REQUIRED,
+            "No credits available. Please purchase credits to use the API.",
+            "no_credits",
+        ),
+        ErrorCode::InsufficientBudget => AuthRejection::new(
+            StatusCode::PAYMENT_REQUIRED,
+            "Credit limit exceeded. Please purchase more credits.",
+            "insufficient_credits",
+        ),
+        ErrorCode::LimitZero => AuthRejection::new(
+            StatusCode::PAYMENT_REQUIRED,
+            "No spending limit configured. Please contact support to set up credits.",
+            "no_limit_configured",
+        ),
+        ErrorCode::ModelNotAllowed | ErrorCode::ModelNotFound => {
+            let (status, body) = input.family.model_refusal(&input.model);
+            AuthRejection::of(status, body)
+        }
+        ErrorCode::ContextLengthExceeded => match denial.context_limit {
+            // The long-context check's own refusal, word for word.
+            Some(limit) => AuthRejection::of(
+                StatusCode::BAD_REQUEST,
+                ErrorResponse::from(
+                    services::completions::CompletionError::ContextLengthExceeded { limit },
+                ),
+            ),
+            None => AuthRejection::of(
+                StatusCode::BAD_REQUEST,
+                ErrorResponse::with_code(
+                    ErrorCode::ContextLengthExceeded.message().to_string(),
+                    "invalid_request_error".to_string(),
+                    "context_length_exceeded".to_string(),
+                ),
+            ),
+        },
+        ErrorCode::RateLimited => AuthRejection::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Rate limit exceeded",
+            "rate_limit_exceeded",
+        )
+        .retry_after(retry),
+        ErrorCode::ConcurrencyLimited => AuthRejection::of(
+            StatusCode::TOO_MANY_REQUESTS,
+            ErrorResponse::new(
+                format!(
+                    "Concurrent request limit exceeded for model {}.",
+                    input.model
+                ),
+                "rate_limit_exceeded".to_string(),
+            ),
+        )
+        .retry_after(retry),
+        ErrorCode::InvalidRequest => invalid_request(),
+        ErrorCode::RequestIdReused | ErrorCode::AttemptReused | ErrorCode::RequestIdConflict => {
+            // A producer bug: this process reused an id. Own ids only; never dispatched.
+            tracing::error!(
+                request_id = %request_id,
+                code = code_label(denial.code),
+                "Admission refused a reused request id"
+            );
+            AuthRejection::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Internal server error",
+                "internal_server_error",
+            )
+        }
+        // No route now, the organization is being rebuilt, or (never returned as a decision)
+        // unavailable: transient, retry later.
+        ErrorCode::NoRoute | ErrorCode::AdmissionRebuilding | ErrorCode::AdmissionUnavailable => {
+            unavailable().retry_after(retry)
+        }
+        // A code added to the contract after this build: refuse, never dispatch.
+        _ => unavailable(),
+    }
+}
+
+/// The contract's own name of a code: a closed set, safe as a label.
+fn code_label(code: ErrorCode) -> &'static str {
+    match code {
+        ErrorCode::InvalidKey => "invalid_key",
+        ErrorCode::KeyRevoked => "key_revoked",
+        ErrorCode::Inactive => "inactive",
+        ErrorCode::BudgetExhausted => "budget_exhausted",
+        ErrorCode::Debt => "debt",
+        ErrorCode::LimitZero => "limit_zero",
+        ErrorCode::InsufficientBudget => "insufficient_budget",
+        ErrorCode::RequestIdReused => "request_id_reused",
+        ErrorCode::AttemptReused => "attempt_reused",
+        ErrorCode::RequestIdConflict => "request_id_conflict",
+        ErrorCode::RateLimited => "rate_limited",
+        ErrorCode::ConcurrencyLimited => "concurrency_limited",
+        ErrorCode::AdmissionRebuilding => "admission_rebuilding",
+        ErrorCode::AdmissionUnavailable => "admission_unavailable",
+        ErrorCode::InvalidRequest => "invalid_request",
+        ErrorCode::ModelNotAllowed => "model_not_allowed",
+        ErrorCode::ModelNotFound => "model_not_found",
+        ErrorCode::NoRoute => "no_route",
+        ErrorCode::ContextLengthExceeded => "context_length_exceeded",
+        _ => "unknown",
+    }
+}
+
+/// The key context of an admitted request, built from the admit answer alone: the
+/// organization, key, workspace and creating user from its identity, the scheduling priority
+/// from its dispatch fields. Model access, concurrency and the long-context limit were
+/// decided by admission, so the policy in scope allows every model and the long-context
+/// tier. A fallback to another provider is allowed only when the route names more than one
+/// candidate (the platform resolves the route with the organization's fallback setting).
+fn authenticated_from_admit(allowed: &AdmitAllowed) -> AuthenticatedApiKey {
+    use services::organization::{Organization, OrganizationId};
+    use services::request_policy::RequestPolicy;
+    use services::workspace::{ApiKey, ApiKeyId, Workspace, WorkspaceId};
+
+    let organization_id = allowed.org_id.0;
+    let workspace_id = allowed.identity.workspace_id.0;
+    let creator = services::auth::UserId(allowed.identity.created_by_user_id.0);
+    let epoch = jiff::Timestamp::UNIX_EPOCH;
+    let mut settings = serde_json::Map::new();
+    settings.insert(
+        "fallback_enabled".into(),
+        serde_json::json!(allowed.route.len() > 1),
+    );
+    let policy = RequestPolicy::default();
+    AuthenticatedApiKey {
+        api_key: ApiKey {
+            id: ApiKeyId(allowed.api_key_id.0.to_string()),
+            key: None,
+            key_prefix: String::new(),
+            name: String::new(),
+            workspace_id: WorkspaceId(workspace_id),
+            created_by_user_id: creator.clone(),
+            created_at: epoch,
+            expires_at: None,
+            last_used_at: None,
+            is_active: true,
+            deleted_at: None,
+            spend_limit: None,
+            usage: None,
+        },
+        workspace: Workspace {
+            id: WorkspaceId(workspace_id),
+            name: String::new(),
+            description: None,
+            organization_id: OrganizationId(organization_id),
+            created_by_user_id: creator.clone(),
+            created_at: epoch,
+            updated_at: epoch,
+            is_active: true,
+            settings: None,
+        },
+        organization: Organization {
+            request_priority: allowed.dispatch.request_priority,
+            id: OrganizationId(organization_id),
+            name: String::new(),
+            description: None,
+            owner_id: creator,
+            settings: serde_json::Value::Object(settings),
+            is_active: true,
+            created_at: epoch,
+            updated_at: epoch,
+        },
+        policy: Some(Arc::new(policy)),
+    }
+}
+
+/// The identities and settings of a key on a route that is not metered. A rejection when the
+/// answer reports the key, its workspace or its organization as not active (the status the
+/// local lookup checked), and `None` when an id in the answer is not a UUID.
 fn authenticated_from(grant: Grant) -> Option<Result<AuthenticatedApiKey, AuthRejection>> {
     use services::organization::{Organization, OrganizationId};
     use services::request_policy::{LongContextPolicy, RequestPolicy};
@@ -155,20 +466,15 @@ fn authenticated_from(grant: Grant) -> Option<Result<AuthenticatedApiKey, AuthRe
     let workspace_id = uuid::Uuid::parse_str(&grant.workspace_id).ok()?;
     let api_key_id = uuid::Uuid::parse_str(&grant.api_key_id).ok()?;
     let creator = services::auth::UserId(uuid::Uuid::parse_str(&grant.created_by_user_id).ok()?);
-    let rejected = |message: &str| {
-        Some(Err((
-            StatusCode::UNAUTHORIZED,
-            Json(ErrorResponse::new(
-                message.to_string(),
-                "invalid_api_key".to_string(),
-            )),
-        )))
-    };
     if !grant.api_key_active {
-        return rejected("Invalid or expired API key");
+        return Some(Err(invalid_key()));
     }
     if !grant.workspace_active || !grant.organization_active {
-        return rejected("Workspace not found for API key");
+        return Some(Err(AuthRejection::new(
+            StatusCode::UNAUTHORIZED,
+            "Workspace not found for API key",
+            "invalid_api_key",
+        )));
     }
     let epoch = jiff::Timestamp::UNIX_EPOCH;
     let mut settings = serde_json::Map::new();
@@ -184,7 +490,6 @@ fn authenticated_from(grant: Grant) -> Option<Result<AuthenticatedApiKey, AuthRe
             .allowed_models
             .as_ref()
             .map(|models| Arc::new(models.iter().cloned().collect())),
-        concurrent_limit: grant.concurrent_limit,
         long_context: LongContextPolicy {
             disabled_models: grant.long_context_disabled_models.iter().cloned().collect(),
             disabled_all: grant.long_context_disabled_all,
@@ -233,275 +538,30 @@ fn authenticated_from(grant: Grant) -> Option<Result<AuthenticatedApiKey, AuthRe
     }))
 }
 
+pub(super) fn invalid_key() -> AuthRejection {
+    AuthRejection::new(
+        StatusCode::UNAUTHORIZED,
+        "Invalid or expired API key",
+        "invalid_api_key",
+    )
+}
+
+fn invalid_request() -> AuthRejection {
+    AuthRejection::new(
+        StatusCode::BAD_REQUEST,
+        "Invalid request",
+        "invalid_request_error",
+    )
+}
+
 fn unavailable() -> AuthRejection {
-    (
+    AuthRejection::new(
         StatusCode::SERVICE_UNAVAILABLE,
-        Json(ErrorResponse::new(
-            "Key verification is temporarily unavailable".to_string(),
-            "service_unavailable".to_string(),
-        )),
+        "Key verification is temporarily unavailable",
+        "service_unavailable",
     )
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use axum::response::IntoResponse;
-    use services::metrics::capturing::CapturingMetricsService;
-    use wiremock::matchers::any;
-    use wiremock::{Mock, MockServer, ResponseTemplate};
-
-    #[test]
-    fn the_timeout_defaults_to_one_second_and_bad_values_name_the_setting() {
-        let config = AuthorizeConfig::from_lookup(|_| None).unwrap();
-        assert_eq!(config.timeout, Duration::from_millis(1000));
-        let config = AuthorizeConfig::from_lookup(|name| {
-            (name == "ADMISSION_AUTHORIZE_TIMEOUT_MS").then(|| "250".to_string())
-        })
-        .unwrap();
-        assert_eq!(config.timeout, Duration::from_millis(250));
-        for bad in ["0", "60001", "secret-looking"] {
-            let error = AuthorizeConfig::from_lookup(|name| {
-                (name == "ADMISSION_AUTHORIZE_TIMEOUT_MS").then(|| bad.to_string())
-            })
-            .unwrap_err();
-            assert!(error.contains("ADMISSION_AUTHORIZE_TIMEOUT_MS"), "{error}");
-            assert!(!error.contains("secret-looking"), "{error}");
-        }
-    }
-
-    fn local_reject(status: StatusCode, message: &str, kind: &str) -> AuthRejection {
-        (
-            status,
-            Json(ErrorResponse::new(message.to_string(), kind.to_string())),
-        )
-    }
-
-    async fn body_of(rejection: AuthRejection) -> (StatusCode, Vec<u8>) {
-        let response = rejection.into_response();
-        let status = response.status();
-        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        (status, bytes.to_vec())
-    }
-
-    fn setup(server: &MockServer, timeout: Duration) -> (Admission, Arc<CapturingMetricsService>) {
-        let metrics = Arc::new(CapturingMetricsService::new());
-        let client = Arc::new(
-            cp_client::CpClient::new(
-                &server.uri(),
-                Some("sk-service".to_string()),
-                &cp_client::CpClientConfig::default(),
-                None,
-            )
-            .unwrap(),
-        );
-        (
-            Admission::new(Arc::new(Authorizer::new(client, timeout)), metrics.clone()),
-            metrics,
-        )
-    }
-
-    const ORG: &str = "11111111-1111-4111-8111-111111111111";
-    const WORKSPACE: &str = "22222222-2222-4222-8222-222222222222";
-    const KEY: &str = "33333333-3333-4333-8333-333333333333";
-    fn full_answer(extra: serde_json::Value) -> String {
-        let mut body = serde_json::json!({
-            "valid": true,
-            "organization_id": ORG, "workspace_id": WORKSPACE, "api_key_id": KEY,
-            "spend_limit": null, "concurrent_limit": null, "allowed_models": null,
-            "fallback_enabled": true, "request_priority": 0,
-            "created_by_user_id": "44444444-4444-4444-8444-444444444444",
-            "api_key_active": true, "workspace_active": true, "organization_active": true,
-            "long_context_disabled_models": [], "long_context_disabled_all": false,
-            "blocked_model_names": []
-        });
-        for (key, value) in extra.as_object().unwrap() {
-            body[key] = value.clone();
-        }
-        body.to_string()
-    }
-
-    fn allowed() -> String {
-        full_answer(serde_json::json!({}))
-    }
-
-    /// Every refusal the local checks produce, as (status, message, type).
-    fn local_refusals() -> Vec<(StatusCode, &'static str, &'static str)> {
-        vec![
-            (
-                StatusCode::PAYMENT_REQUIRED,
-                "No credits available. Please purchase credits to use the API.",
-                "no_credits",
-            ),
-            (
-                StatusCode::PAYMENT_REQUIRED,
-                "Credit limit exceeded. Spent: $2.00, Limit: $1.00. Please purchase more credits.",
-                "insufficient_credits",
-            ),
-            (
-                StatusCode::PAYMENT_REQUIRED,
-                "API key spend limit exceeded. Spent: $2.00, Limit: $1.00",
-                "api_key_limit_exceeded",
-            ),
-            (
-                StatusCode::PAYMENT_REQUIRED,
-                "No spending limit configured. Please contact support to set up credits.",
-                "no_limit_configured",
-            ),
-        ]
-    }
-
-    async fn serve(server: &MockServer, template: ResponseTemplate) {
-        Mock::given(any())
-            .respond_with(template)
-            .mount(server)
-            .await;
-    }
-
-    #[tokio::test]
-    async fn each_cp_outcome_gives_the_status_and_body_the_local_path_gives() {
-        {
-            for (status, message, kind) in local_refusals() {
-                let server = MockServer::start().await;
-                let local = local_reject(status, message, kind);
-                let wire = serde_json::to_string(&local.1 .0).unwrap();
-                serve(&server, ResponseTemplate::new(402).set_body_string(wire)).await;
-                let (admission, _) = setup(&server, Duration::from_secs(1));
-                let got = admission.authenticate("sk-a").await.unwrap_err();
-                assert_eq!(body_of(got).await, body_of(local).await, "{kind}");
-            }
-
-            let server = MockServer::start().await;
-            serve(
-                &server,
-                ResponseTemplate::new(200).set_body_string(allowed()),
-            )
-            .await;
-            let (admission, _) = setup(&server, Duration::from_secs(1));
-            let granted = admission.authenticate("sk-a").await.unwrap();
-            assert_eq!(granted.organization.id.0.to_string(), ORG);
-            assert_eq!(granted.workspace.id.0.to_string(), WORKSPACE);
-            assert_eq!(granted.api_key.id.0, KEY);
-
-            let server = MockServer::start().await;
-            serve(&server, ResponseTemplate::new(401)).await;
-            let (admission, _) = setup(&server, Duration::from_secs(1));
-            let got = admission.authenticate("sk-a").await.unwrap_err();
-            let local = local_reject(
-                StatusCode::UNAUTHORIZED,
-                "Invalid or expired API key",
-                "invalid_api_key",
-            );
-            assert_eq!(body_of(got).await, body_of(local).await);
-        }
-    }
-
-    #[tokio::test]
-    async fn the_answer_becomes_the_request_identity_and_settings() {
-        let server = MockServer::start().await;
-        serve(
-            &server,
-            ResponseTemplate::new(200).set_body_string(full_answer(serde_json::json!({
-                "spend_limit": 900, "concurrent_limit": 4, "allowed_models": ["m1"],
-                "fallback_enabled": false, "request_priority": 3,
-                "long_context_disabled_models": ["x"]
-            }))),
-        )
-        .await;
-        let (admission, _) = setup(&server, Duration::from_secs(1));
-        let granted = admission.authenticate("sk-a").await.unwrap();
-        assert_eq!(granted.api_key.spend_limit, Some(900));
-        assert_eq!(
-            granted.api_key.created_by_user_id.0.to_string(),
-            "44444444-4444-4444-8444-444444444444"
-        );
-        assert!(!granted.organization.fallback_enabled());
-        assert_eq!(granted.organization.request_priority, 3);
-        assert_eq!(
-            granted.organization.allowed_models(),
-            Some(["m1".to_string()].into_iter().collect())
-        );
-        let policy = granted.policy.expect("a policy");
-        assert_eq!(policy.concurrent_limit, Some(4));
-        assert!(!policy.long_context.allows("x"));
-        assert!(policy.long_context.allows("y"));
-        assert!(policy.allowed_models.as_ref().unwrap().contains("m1"));
-    }
-
-    #[tokio::test]
-    async fn an_answer_with_ids_that_are_not_uuids_is_unusable() {
-        let server = MockServer::start().await;
-        serve(
-            &server,
-            ResponseTemplate::new(200)
-                .set_body_string(full_answer(serde_json::json!({"organization_id": "o"}))),
-        )
-        .await;
-        let (admission, _) = setup(&server, Duration::from_secs(1));
-        let got = admission.authenticate("sk-a").await.unwrap_err();
-        assert_eq!(got.0, StatusCode::SERVICE_UNAVAILABLE);
-    }
-
-    #[tokio::test]
-    async fn an_inactive_key_workspace_or_organization_is_the_401_the_local_lookup_gave() {
-        for (field, message) in [
-            ("api_key_active", "Invalid or expired API key"),
-            ("workspace_active", "Workspace not found for API key"),
-            ("organization_active", "Workspace not found for API key"),
-        ] {
-            let server = MockServer::start().await;
-            serve(
-                &server,
-                ResponseTemplate::new(200)
-                    .set_body_string(full_answer(serde_json::json!({ field: false }))),
-            )
-            .await;
-            let (admission, _) = setup(&server, Duration::from_secs(1));
-            let got = admission.authenticate("sk-a").await.unwrap_err();
-            assert_eq!(got.0, StatusCode::UNAUTHORIZED, "{field}");
-            assert_eq!(got.1 .0.error.message, message);
-            assert_eq!(got.1 .0.error.r#type, "invalid_api_key");
-        }
-    }
-
-    #[tokio::test]
-    async fn an_answer_missing_a_field_gives_503() {
-        let server = MockServer::start().await;
-        serve(
-            &server,
-            ResponseTemplate::new(200).set_body_string(
-                r#"{"valid":true,"organization_id":"11111111-1111-4111-8111-111111111111",
-                "workspace_id":"22222222-2222-4222-8222-222222222222",
-                "api_key_id":"33333333-3333-4333-8333-333333333333"}"#,
-            ),
-        )
-        .await;
-        let (admission, _) = setup(&server, Duration::from_secs(1));
-        let got = admission.authenticate("sk-a").await.unwrap_err();
-        assert_eq!(got.0, StatusCode::SERVICE_UNAVAILABLE);
-    }
-
-    #[tokio::test]
-    async fn a_platform_that_cannot_answer_gives_503() {
-        for template in [
-            ResponseTemplate::new(500),
-            ResponseTemplate::new(200).set_body_string("not json"),
-            ResponseTemplate::new(402).set_body_string("not json"),
-            ResponseTemplate::new(429),
-            ResponseTemplate::new(200).set_delay(Duration::from_secs(5)),
-        ] {
-            let server = MockServer::start().await;
-            serve(&server, template).await;
-            let (admission, metrics) = setup(&server, Duration::from_millis(100));
-            let got = admission.authenticate("sk-a").await.unwrap_err();
-            assert_eq!(got.0, StatusCode::SERVICE_UNAVAILABLE);
-            assert_eq!(got.1 .0.error.r#type, "service_unavailable");
-            assert!(metrics
-                .get_metrics()
-                .iter()
-                .any(|m| m.name == METRIC_AUTHORIZE_CP_ERRORS));
-        }
-    }
-}
+#[path = "authorize_tests.rs"]
+mod tests;

@@ -1,5 +1,5 @@
-//! The scheduler priority of a request is the organization's, as the platform grants it. The
-//! routes forward it to the provider and ignore whatever the client sends.
+//! The scheduler priority of a request is the one admission grants (`dispatch.request_priority`).
+//! The routes forward it to the provider and ignore whatever the client sends.
 
 use crate::common::E2E_QWEN_MODEL_NAME as MODEL;
 use crate::cp::{key, GrantFixture};

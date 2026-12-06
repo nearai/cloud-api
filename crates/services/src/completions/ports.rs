@@ -9,9 +9,6 @@ use std::sync::{
 };
 use uuid::Uuid;
 
-/// Default concurrent request limit per organization per model
-pub const DEFAULT_CONCURRENT_LIMIT: u32 = 64;
-
 /// RAII lease for one organization/model concurrency slot.
 ///
 /// Routes that bypass the typed completion request path can hold this guard
@@ -202,17 +199,6 @@ pub trait OrganizationConcurrentLimitRepository: Send + Sync {
     async fn get_concurrent_limit(&self, org_id: Uuid) -> Result<Option<u32>, anyhow::Error>;
 }
 
-/// The organization concurrency limit has no database source when the platform API decides
-/// every request; a request with no decision in scope fails before this is asked.
-pub struct NoLimitSource;
-
-#[async_trait]
-impl OrganizationConcurrentLimitRepository for NoLimitSource {
-    async fn get_concurrent_limit(&self, _org_id: Uuid) -> Result<Option<u32>, anyhow::Error> {
-        anyhow::bail!("the concurrency limit comes from the platform decision")
-    }
-}
-
 #[cfg_attr(test, mockall::automock)]
 #[async_trait]
 pub trait CompletionServiceTrait: Send + Sync {
@@ -364,12 +350,4 @@ pub trait CompletionServiceTrait: Send + Sync {
     fn get_inference_provider_pool(
         &self,
     ) -> std::sync::Arc<crate::inference_provider_pool::InferenceProviderPool>;
-
-    /// Drop the cached concurrent-limit entry for an organization so the next
-    /// request reads the freshly-written value from the repository.
-    ///
-    /// Called by the admin service after a successful PATCH of
-    /// `organizations.concurrent_limit` so admin changes take effect
-    /// immediately instead of waiting for the 5-minute TTL.
-    async fn invalidate_org_concurrent_limit(&self, org_id: Uuid);
 }

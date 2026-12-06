@@ -143,7 +143,7 @@ async fn the_process_is_not_ready_until_the_first_load() {
     let bearers = stack.cp.bearers("GET", "/v1/internal/runtime-config").await;
     assert!(!bearers.is_empty());
     assert!(
-        bearers.iter().all(|b| *b == crate::cp::key("service")),
+        bearers.iter().all(|b| *b == crate::cp::SERVICE_TOKEN),
         "every call carries the service credential"
     );
 }

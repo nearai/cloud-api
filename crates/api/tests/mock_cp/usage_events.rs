@@ -22,7 +22,10 @@ async fn each_request_publishes_one_versioned_event_and_only_its_signatures_go_t
         .cp
         .assert_calls_since(
             mark,
-            &["POST /v1/check_api_key", "PUT /v1/internal/chat-signatures"],
+            &[
+                "POST /v1/admission/admit",
+                "PUT /v1/internal/chat-signatures",
+            ],
         )
         .await;
     let events = stack.published(2).await;

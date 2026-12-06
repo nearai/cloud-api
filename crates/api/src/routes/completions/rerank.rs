@@ -189,8 +189,8 @@ pub async fn rerank(
 ) -> axum::response::Response {
     requested_model.set(&request.model);
     debug!(
-        "Rerank request: model={}, org={}, workspace={}",
-        request.model, api_key.organization.id, api_key.workspace.id.0
+        "Rerank request: org={}, workspace={}",
+        api_key.organization.id, api_key.workspace.id.0
     );
 
     // Extract and validate encryption headers before body validation so E2EE v4

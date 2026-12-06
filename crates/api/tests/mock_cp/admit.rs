@@ -9,27 +9,37 @@
 //! `request_id` in every answer, as the platform does, and records every request so a test pins
 //! the number of admit calls with [`MockCp::admit_requests_since`].
 //!
-//! Nothing in cloud-api calls admit yet: the fixture is exercised by its own tests below.
+//! Every metered request of cloud-api makes one admit call; [`MockCp::admit_for`] answers the
+//! calls of one key (the key travels in the body's `key_credential`).
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use cp_client::admit::{
-    AdmissionGrant, AdmitAllowed, AdmitDenied, AdmitRequest, Decision, DenialReason, DenialStatus,
-    Dispatch, ErrorCode, Id, Meter, MeterPrice, RouteCandidate, RouteLimits, ScopeKind, ScopeRef,
-    ServedProviderType, Status, Tier, ADMIT_PATH,
+    AdmitAllowed, AdmitDenied, AdmitRequest, ErrorCode, Id, RouteCandidate, RouteLimits,
+    ServedProviderType, ADMIT_PATH,
 };
 use serde_json::json;
 use uuid::Uuid;
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{body_partial_json, method, path};
 use wiremock::{Mock, Request, Respond, ResponseTemplate};
 
 use crate::cp::MockCp;
 
-/// The size the contract allows an admit request body.
-pub const ADMIT_MAX_BODY_BYTES: usize = 4096;
-/// The size the contract allows `holder_hint`.
-pub const ADMIT_MAX_HOLDER_HINT_BYTES: usize = 128;
+use cloud_platform_events::admit::fixtures;
+/// The contract's own limits, as the events crate names them.
+pub use cloud_platform_events::admit::{
+    MAX_BODY_BYTES as ADMIT_MAX_BODY_BYTES, MAX_HOLDER_HINT_LEN as ADMIT_MAX_HOLDER_HINT_BYTES,
+};
+
+/// The 200 fixture of the events crate named `name` (`allow`, `allow_dup`, `allow_degraded`).
+pub fn allowed_fixture(name: &str) -> AdmitAllowed {
+    let (_, body) = fixtures::ALLOWED
+        .iter()
+        .find(|(fixture, _)| *fixture == name)
+        .expect("an allow fixture of that name");
+    serde_json::from_str(body).expect("the fixture decodes")
+}
 
 /// One answer the mock gives to an admit call.
 #[derive(Clone, Debug)]
@@ -65,104 +75,50 @@ pub fn route(count: u32) -> Vec<RouteCandidate> {
     (0..count).map(candidate).collect()
 }
 
-/// The allow of `route`: one price list per candidate, in route order. The request id is a
+/// The allow of `route`: the events crate's `allow` fixture with this route and one price
+/// list per candidate (the fixture's first list), in route order. The request id is a
 /// placeholder; the mock echoes the request's.
 pub fn allowed(route: Vec<RouteCandidate>) -> AdmitAllowed {
-    let org = Id(Uuid::from_u128(0x1111_2222_3333_4444_8555_6666_7777_8888));
-    let prices = route
-        .iter()
-        .map(|c| {
-            vec![
-                MeterPrice {
-                    meter: Meter::InputTokens,
-                    price_per_m_nano: 100_000_000 + u64::from(c.price_idx),
-                },
-                MeterPrice {
-                    meter: Meter::OutputTokens,
-                    price_per_m_nano: 400_000_000 + u64::from(c.price_idx),
-                },
-            ]
-        })
-        .collect();
-    AdmitAllowed {
-        decision: Decision::Allow,
-        status: Status::Ok,
-        tier: Tier::Headroom,
-        org_id: org,
-        api_key_id: Id(Uuid::from_u128(0xaaaa_bbbb_cccc_4ddd_8eee_ffff_0000_1111)),
-        dispatch: Dispatch::default(),
-        admission: AdmissionGrant {
-            est_micro: 2_000,
-            est_tokens: 900,
-            prices,
-            dp: "dp1".into(),
-            scopes: vec![ScopeRef {
-                kind: ScopeKind::ORG,
-                id: org,
-                window_id: 0,
-            }],
-            holder: None,
-        },
-        route,
-        catalog_version: 12,
-        receipt: None,
-        request_id: Id(Uuid::nil()),
-        route_unknown_provider: 0,
-    }
+    with_route(allowed_fixture("allow"), route)
 }
 
-/// The allow the budget store being down yields: `degraded_allow`.
+fn with_route(mut body: AdmitAllowed, route: Vec<RouteCandidate>) -> AdmitAllowed {
+    let prices = body.admission.prices[0].clone();
+    body.admission.prices = route.iter().map(|_| prices.clone()).collect();
+    body.route = route;
+    body
+}
+
+/// [`allowed`] for one tenant: its organization and key ids.
+pub fn allowed_for(org_id: Uuid, api_key_id: Uuid, route: Vec<RouteCandidate>) -> AdmitAllowed {
+    let mut body = allowed(route);
+    body.org_id = Id(org_id);
+    body.api_key_id = Id(api_key_id);
+    for scope in &mut body.admission.scopes {
+        scope.id = Id(org_id);
+    }
+    body
+}
+
+/// The allow the budget store being down yields: the `allow_degraded` fixture.
 pub fn degraded(route: Vec<RouteCandidate>) -> AdmitAllowed {
-    AdmitAllowed {
-        decision: Decision::DegradedAllow,
-        ..allowed(route)
-    }
+    with_route(allowed_fixture("allow_degraded"), route)
 }
 
-/// The repeat of a request the platform already admitted: `dup`, still a 200.
+/// The repeat of a request the platform already admitted: the `allow_dup` fixture, a 200.
 pub fn dup(route: Vec<RouteCandidate>) -> AdmitAllowed {
-    AdmitAllowed {
-        status: Status::Dup,
-        ..allowed(route)
-    }
+    with_route(allowed_fixture("allow_dup"), route)
 }
 
-/// The denial of `code`: a fixed text, the outcome class and the retry hint the contract gives
-/// the code.
+/// The denial of `code`: the events crate's fixture for the code, with `request_id`.
 pub fn denied(code: ErrorCode, request_id: Id) -> AdmitDenied {
-    let (status, reason) = match code {
-        ErrorCode::BudgetExhausted | ErrorCode::Debt | ErrorCode::LimitZero => {
-            (Some(DenialStatus::Stop), None)
-        }
-        ErrorCode::InsufficientBudget => (
-            Some(DenialStatus::Insufficient),
-            Some(DenialReason::Pending),
-        ),
-        ErrorCode::RequestIdReused | ErrorCode::AttemptReused => (Some(DenialStatus::Reused), None),
-        ErrorCode::RequestIdConflict => (Some(DenialStatus::Conflict), None),
-        ErrorCode::RateLimited => (Some(DenialStatus::Rate), None),
-        ErrorCode::ConcurrencyLimited => (Some(DenialStatus::Concurrency), None),
-        ErrorCode::AdmissionRebuilding => (Some(DenialStatus::Closed), None),
-        _ => (None, None),
-    };
-    let retry_after_ms = matches!(
-        code,
-        ErrorCode::RateLimited
-            | ErrorCode::ConcurrencyLimited
-            | ErrorCode::AdmissionRebuilding
-            | ErrorCode::NoRoute
-    )
-    .then_some(1000);
-    let name = serde_json::to_value(code).unwrap();
-    AdmitDenied {
-        code,
-        message: name.as_str().unwrap().replace('_', " "),
-        status,
-        scope_idx: None,
-        reason,
-        retry_after_ms,
-        request_id,
-    }
+    let (_, body) = fixtures::DENIED
+        .iter()
+        .find(|(fixture, _)| *fixture == code)
+        .expect("a denial fixture for every code");
+    let mut denial: AdmitDenied = serde_json::from_str(body).expect("the fixture decodes");
+    denial.request_id = Some(request_id);
+    denial
 }
 
 /// A URL nothing listens on: a connection to it is refused (the connect-error fault).
@@ -180,11 +136,7 @@ fn check(request: &Request) -> Result<AdmitRequest, Id> {
         return Err(nil);
     }
     let decoded: AdmitRequest = serde_json::from_slice(&request.body).map_err(|_| nil)?;
-    let hint_too_long = decoded
-        .holder_hint
-        .as_ref()
-        .is_some_and(|hint| hint.len() > ADMIT_MAX_HOLDER_HINT_BYTES);
-    if !decoded.is_valid() || hint_too_long {
+    if !decoded.is_valid() {
         return Err(decoded.request_id);
     }
     Ok(decoded)
@@ -249,7 +201,30 @@ impl MockCp {
                 .respond_with(AdmitResponder {
                     answers,
                     next: AtomicUsize::new(0),
-                }),
+                })
+                // Below the per-key answers: a key's own answer wins.
+                .with_priority(10),
+        )
+        .await;
+    }
+
+    /// Every admit call made with `key` as the caller's credential gets `answer`.
+    pub async fn admit_for(&self, key: &str, answer: AdmitAnswer) {
+        self.admit_sequence_for(key, vec![answer]).await;
+    }
+
+    /// The admit calls made with `key` get `answers` in order; the last answer repeats.
+    pub async fn admit_sequence_for(&self, key: &str, answers: Vec<AdmitAnswer>) {
+        assert!(!answers.is_empty(), "at least one answer");
+        self.mount(
+            Mock::given(method("POST"))
+                .and(path(ADMIT_PATH))
+                .and(body_partial_json(json!({ "key_credential": key })))
+                .respond_with(AdmitResponder {
+                    answers,
+                    next: AtomicUsize::new(0),
+                })
+                .with_priority(5),
         )
         .await;
     }
@@ -282,7 +257,9 @@ impl MockCp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cp_client::admit::{candidate_attempt, Capabilities, Product, MAX_ATTEMPT};
+    use cp_client::admit::{
+        candidate_attempt, Capabilities, Decision, Product, Status, MAX_ATTEMPT,
+    };
     use std::time::Instant;
 
     const REQUEST_ID: &str = "0197a3b2-5c4d-7e8f-9a0b-1c2d3e4f5a6b";
@@ -292,14 +269,49 @@ mod tests {
         AdmitRequest {
             request_id: Id(Uuid::parse_str(REQUEST_ID).unwrap()),
             attempt,
-            incarnation: "instance-1:boot-1".into(),
+            incarnation: "instance-1:0197a3b2-0000-7000-8000-000000000001".into(),
             key_credential: CREDENTIAL.into(),
             product: Product::Chat,
             model: "fixture/model".into(),
             input_bytes: 100,
             max_tokens: Some(64),
             holder_hint: None,
+            input_tokens_est: Some(40),
             capabilities: Capabilities::default(),
+        }
+    }
+
+    /// Every contract fixture of the events crate decodes with the types cloud-api reads
+    /// (re-exported by `cp_client::admit`), and the mock serves the fixture bodies: the 200
+    /// variants and every denial, so the mock cannot drift from the contract.
+    #[tokio::test]
+    async fn every_contract_fixture_decodes_and_the_mock_serves_them() {
+        let fixture_request: AdmitRequest = serde_json::from_str(fixtures::REQUEST).unwrap();
+        assert!(fixture_request.is_valid());
+        for (name, body) in fixtures::ALLOWED {
+            let decoded: AdmitAllowed = serde_json::from_str(body).unwrap();
+            assert!(decoded.route_is_consistent(), "{name}");
+        }
+        assert_eq!(
+            allowed_fixture("allow_degraded").decision,
+            Decision::DegradedAllow
+        );
+        assert_eq!(allowed_fixture("allow_dup").status, Status::Dup);
+        assert_eq!(fixtures::DENIED.len(), ErrorCode::ALL.len());
+        for (code, body) in fixtures::DENIED {
+            let fixture: AdmitDenied = serde_json::from_str(body).unwrap();
+            assert_eq!(fixture.code, *code);
+            let cp = MockCp::start().await;
+            cp.admit(AdmitAnswer::Deny(*code)).await;
+            let served: AdmitDenied = admit(&cp, &request(0)).await.json().await.unwrap();
+            assert_eq!(
+                AdmitDenied {
+                    request_id: fixture.request_id,
+                    ..served
+                },
+                fixture,
+                "{code:?}"
+            );
         }
     }
 
@@ -368,7 +380,7 @@ mod tests {
             let retry_after = response.headers().get("retry-after").cloned();
             let body: AdmitDenied = response.json().await.unwrap();
             assert_eq!(body.code, code);
-            assert_eq!(body.request_id.0.to_string(), REQUEST_ID);
+            assert_eq!(body.request_id.unwrap().0.to_string(), REQUEST_ID);
             assert_eq!(body.retry_after_ms.is_some(), retry_after.is_some());
             if matches!(code.http_status(), 429) {
                 assert!(body.retry_after_ms.is_some(), "{code:?}");

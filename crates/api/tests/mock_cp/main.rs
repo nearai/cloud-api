@@ -8,6 +8,7 @@
 
 mod admission;
 mod admit;
+mod admit_flow;
 mod attestation_auth;
 mod billing_records;
 mod check_api_key;

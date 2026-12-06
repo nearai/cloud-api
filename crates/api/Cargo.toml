@@ -60,6 +60,8 @@ tokio-util = { version = "0.7", features = ["compat", "io"] }
 reqwest = { version = "0.12", features = ["json", "stream"] }
 
 [dev-dependencies]
+# The admit contract fixtures, for the mock platform's answers.
+cloud-platform-events = { git = "https://github.com/nearai/cloud-platform-events", rev = "47250d8", features = ["fixtures"] }
 opentelemetry_sdk = { version = "0.33", features = ["rt-tokio", "trace", "testing"] }
 database = { path = "../database", features = ["test-support"] }
 axum-test = "21"

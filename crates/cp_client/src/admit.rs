@@ -9,9 +9,9 @@
 //! read and counted in [`AdmitAllowed::route_unknown_provider`].
 
 pub use cloud_platform_events::admit::{
-    candidate_attempt, AdmissionGrant, AdmitAllowed, AdmitDenied, AdmitRequest, Capabilities,
-    Decision, DenialReason, DenialStatus, Dispatch, ErrorCode, MeterPrice, RouteCandidate,
-    RouteLimits, Status,
+    candidate_attempt, is_incarnation, AdmissionGrant, AdmitAllowed, AdmitDenied, AdmitRequest,
+    Capabilities, Decision, DenialReason, DenialStatus, Dispatch, ErrorCode, Identity, MeterPrice,
+    RouteCandidate, RouteLimits, Status,
 };
 pub use cloud_platform_events::ids::MAX_ATTEMPT;
 pub use cloud_platform_events::registry::{Meter, Product, ScopeKind, Tier};
@@ -41,6 +41,10 @@ mod tests {
             "decision": "allow", "status": "ok", "tier": "headroom",
             "org_id": "11111111-2222-4333-8444-555555555555",
             "api_key_id": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+            "identity": {
+                "workspace_id": "22222222-3333-4444-8555-666666666666",
+                "created_by_user_id": "33333333-4444-4555-8666-777777777777",
+            },
             "admission": {
                 "est_micro": 1, "est_tokens": 1, "dp": "dp1", "holder": null,
                 "prices": [[{"meter": "input_tokens", "price_per_m_nano": 1}]],

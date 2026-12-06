@@ -68,6 +68,11 @@ pub const METRIC_RECORD_REFUSED: &str = "cloud_api.usage_sink.record_refused";
 /// `reported` (`billed`, `unbilled`).
 pub const METRIC_ATTEMPT_MISMATCH: &str = "cloud_api.usage_sink.attempt_mismatch";
 
+/// Tracked background tasks still running (`detached::live()`: record publishes and other
+/// usage finalizers), recorded as each publish starts and ends. No labels. It grows during a
+/// topic outage (each publish may run its whole budget); alert on it.
+pub const METRIC_PUBLISHES_IN_FLIGHT: &str = "cloud_api.usage_sink.publishes_in_flight";
+
 /// How long a record is retried on its topic before it goes to the spill queue: the spec's
 /// `producer_retry` (T1: `H >= producer_retry + spill_retention + dlq_redrive_window`).
 pub const PRODUCER_RETRY: Duration = Duration::from_secs(30);
@@ -322,6 +327,7 @@ impl UsageSinkRouter {
     /// Publishes `records` together, each with its whole budget. `Err` when a usage record was
     /// neither published nor spilled; a telemetry record never fails the caller.
     async fn publish_all(&self, records: &[Built]) -> Result<(), SinkError> {
+        self.record_in_flight();
         let results = futures::future::join_all(records.iter().map(|built| async move {
             let result = self.publish(built).await;
             if built.is_final {
@@ -330,6 +336,7 @@ impl UsageSinkRouter {
             (built.usage, result)
         }))
         .await;
+        self.record_in_flight();
         if results
             .iter()
             .any(|(usage, result)| *usage && result.is_err())
@@ -361,6 +368,14 @@ impl UsageSinkRouter {
 
     /// Counts each meter `built` sent with no admitted price, by `meter` and `model` (the
     /// catalog name). It should page: the ledger parks a record it cannot price either.
+    fn record_in_flight(&self) {
+        self.metrics.record_histogram(
+            METRIC_PUBLISHES_IN_FLIGHT,
+            crate::detached::live() as f64,
+            &[],
+        );
+    }
+
     fn count_unpriced(&self, built: &record::BuiltUsage) {
         let model = format!("model:{}", built.record.payload.model_id);
         for meter in &built.unpriced {

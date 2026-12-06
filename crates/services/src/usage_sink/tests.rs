@@ -760,3 +760,21 @@ async fn a_pre_response_wait_never_shortens_the_publish_budget() {
     assert_eq!(finals.len(), 1, "one final, spilled after one refusal");
     assert!(installed.sink.sent_to(Destination::Usage).is_empty());
 }
+
+#[tokio::test]
+async fn the_publishes_in_flight_are_recorded_without_labels() {
+    let installed = install_sink(1);
+    installed
+        .router
+        .publish_all(&[usage_built("record-bytes")])
+        .await
+        .unwrap();
+    let recorded: Vec<_> = installed
+        .metrics
+        .get_metrics()
+        .into_iter()
+        .filter(|m| m.name == METRIC_PUBLISHES_IN_FLIGHT)
+        .collect();
+    assert_eq!(recorded.len(), 2, "as the publish starts and as it ends");
+    assert!(recorded.iter().all(|m| m.tags.is_empty()));
+}

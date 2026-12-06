@@ -61,8 +61,7 @@ async fn held(
 /// lets the provider answer.
 async fn client_leaves(stack: &Stack, gate: &Semaphore, request: axum_test::TestRequest) {
     let calls = stack.provider.chat_completion_call_count();
-    let request = std::future::IntoFuture::into_future(request);
-    tokio::pin!(request);
+    let mut request = Box::pin(std::future::IntoFuture::into_future(request));
     let held = async {
         for _ in 0..500 {
             if stack.provider.chat_completion_call_count() > calls {

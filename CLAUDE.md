@@ -104,6 +104,16 @@ Client → CompletionService → Provider Pool → provider → inference server
 
 The engine is streaming-first: tokens reach users in real time, usage is tracked during the stream rather than after, and non-streaming clients get the collected stream.
 
+### Cancelled requests
+
+A client that goes away is billed for what its provider charges, so cancelling is never free provider work.
+
+- A metered request with a usage destination runs on a task of its own (`with_inference_scope`, `crates/api/src/middleware/auth.rs`). When the server drops the handler future, the request still runs to its end, so the usage the provider reports is recorded and published as the request's one final.
+- A cancelled request that ends with no measured usage (the provider failed or reported none, or a stream was dropped before it sent anything) is billed the input-token estimate its admission carried (`AdmissionFacts::input_tokens_est`, the number sent to admit), no output: status `client_cancelled`, outcome `aborted_client`, `billing_basis: input_only`, priced from the admitted prices. A request nobody cancelled that ends with no usage stays `not_billed`.
+- Requests that bill in tokens get the estimate (chat, text, responses, messages, embeddings, rerank, score, privacy). Images and audio bill by count and seconds, have no token estimate, and are billed only for the usage their provider reports.
+- One final per request: it is built under the request's lock (`RequestUsage`), so a cancel and a completion that race cannot both bill; whichever builds it first wins and the other is refused. The final also releases the reservation. The ledger must accept a final that bills input tokens only and no output.
+- `cloud_api.usage_sink.cancelled_billed{kind: pre_first_byte|non_streaming|mid_stream, basis: provider|estimate}` counts each cancel once. `basis:estimate` is the admission estimate; a stream's own byte estimate counts as `provider`.
+
 ### Model discovery
 
 A discovery server is polled (every 5 minutes by default). `GET /models` returns models and their endpoints, and the provider pool updates dynamically, so there are no hardcoded models: capacity scales as servers are added or removed and failed providers drop out. New requests are balanced round-robin; conversations use sticky routing.

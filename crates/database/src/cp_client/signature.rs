@@ -400,13 +400,6 @@ mod tests {
         assert_eq!(signature.signature, "0xlocal");
     }
 
-    fn owner() -> SignatureOwner {
-        SignatureOwner {
-            organization_id: uuid::Uuid::new_v4(),
-            workspace_id: uuid::Uuid::new_v4(),
-        }
-    }
-
     fn gateway_signature() -> ChatSignature {
         ChatSignature {
             text: "a:b".into(),

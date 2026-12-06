@@ -694,6 +694,7 @@ impl AttestationRepository for HeldSignatures {
     }
     async fn get_chat_signature(
         &self,
+        _: SignatureOwner,
         _: &str,
         _: &str,
     ) -> Result<ChatSignature, AttestationError> {

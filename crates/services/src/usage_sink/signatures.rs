@@ -332,10 +332,13 @@ impl AttestationRepository for SignatureQueueRepository {
 
     async fn get_chat_signature(
         &self,
+        owner: SignatureOwner,
         chat_id: &str,
         signing_algo: &str,
     ) -> Result<ChatSignature, AttestationError> {
-        self.inner.get_chat_signature(chat_id, signing_algo).await
+        self.inner
+            .get_chat_signature(owner, chat_id, signing_algo)
+            .await
     }
 }
 

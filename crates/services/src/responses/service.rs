@@ -7,10 +7,7 @@ use uuid::Uuid;
 use crate::common::encryption_headers;
 use crate::completions::ports::CompletionServiceTrait;
 use crate::responses::tools;
-use crate::responses::{citation_tracker, errors, models, ports, transient};
-
-#[path = "search_loop.rs"]
-mod search_loop;
+use crate::responses::{errors, models, ports, transient};
 
 #[cfg(test)]
 #[path = "failure_tests.rs"]
@@ -36,16 +33,10 @@ struct ProcessStreamContext {
     response_repository: Arc<dyn ports::ResponseRepositoryTrait>,
     response_items_repository: Arc<dyn ports::ResponseItemRepositoryTrait>,
     completion_service: Arc<dyn CompletionServiceTrait>,
-    organization_service: Arc<dyn crate::organization::OrganizationServiceTrait>,
-    source_registry: Option<models::SourceRegistry>,
-    search_tools: tools::ToolRegistry,
 }
 
 pub struct ResponseServiceImpl {
     pub completion_service: Arc<dyn CompletionServiceTrait>,
-    pub organization_service: Arc<dyn crate::organization::OrganizationServiceTrait>,
-    pub web_search_provider: Option<Arc<dyn tools::WebSearchProviderTrait>>,
-    pub web_context_search_provider: Option<Arc<dyn tools::WebContextSearchProviderTrait>>,
 }
 
 /// Tag transition states for reasoning content
@@ -57,18 +48,8 @@ enum TagTransition {
 }
 
 impl ResponseServiceImpl {
-    pub fn new(
-        completion_service: Arc<dyn CompletionServiceTrait>,
-        organization_service: Arc<dyn crate::organization::OrganizationServiceTrait>,
-        web_search_provider: Option<Arc<dyn tools::WebSearchProviderTrait>>,
-        web_context_search_provider: Option<Arc<dyn tools::WebContextSearchProviderTrait>>,
-    ) -> Self {
-        Self {
-            completion_service,
-            organization_service,
-            web_search_provider,
-            web_context_search_provider,
-        }
+    pub fn new(completion_service: Arc<dyn CompletionServiceTrait>) -> Self {
+        Self { completion_service }
     }
 }
 
@@ -203,9 +184,6 @@ impl ResponseServiceImpl {
 
         // Clone necessary references for the async task
         let completion_service = self.completion_service.clone();
-        let organization_service = self.organization_service.clone();
-        let web_search_provider = self.web_search_provider.clone();
-        let web_context_search_provider = self.web_context_search_provider.clone();
         let signing_algo_clone = signing_algo.clone();
         let client_pub_key_clone = client_pub_key.clone();
         let model_pub_key_clone = model_pub_key.clone();
@@ -219,15 +197,6 @@ impl ResponseServiceImpl {
         crate::caller_credential::spawn_with_caller_credential(
             inference_providers::tracing_context::scoped(async move {
                 let usage_tracker = crate::responses::service_helpers::UsageTracker::new();
-                let mut search_tools = tools::ToolRegistry::new();
-                if let Some(provider) = web_search_provider {
-                    search_tools.register(Arc::new(tools::WebSearchToolExecutor::new(provider)));
-                }
-                if let Some(provider) = web_context_search_provider {
-                    search_tools
-                        .register(Arc::new(tools::WebContextSearchToolExecutor::new(provider)));
-                }
-
                 let context = ProcessStreamContext {
                     request,
                     model,
@@ -246,9 +215,6 @@ impl ResponseServiceImpl {
                     response_repository,
                     response_items_repository,
                     completion_service,
-                    organization_service,
-                    source_registry: None,
-                    search_tools,
                 };
 
                 if Self::process_response_stream(
@@ -307,17 +273,14 @@ impl ResponseServiceImpl {
         response_items_repository: &Arc<dyn ports::ResponseItemRepositoryTrait>,
         request: &models::CreateResponseRequest,
         organization_id: Uuid,
-        source_registry: Option<&models::SourceRegistry>,
     ) -> Result<crate::responses::service_helpers::ProcessStreamResult, errors::ResponseError> {
         use crate::responses::service_helpers::ToolCallAccumulator;
         use futures::StreamExt;
 
         let mut current_text = String::new();
-        let mut current_reasoning = String::new();
         let mut tool_call_accumulator: ToolCallAccumulator = std::collections::HashMap::new();
         let mut message_item_emitted = false;
         let message_item_id = format!("msg_{}", uuid::Uuid::new_v4().simple());
-        let mut tracker = citation_tracker::CitationTracker::new();
 
         // Reasoning tracking state
         let mut reasoning_buffer = String::new();
@@ -364,7 +327,6 @@ impl ResponseServiceImpl {
                                 {
                                     tracing::debug!("emit_reasoning_delta failed: {}", e);
                                 }
-                                current_reasoning.push_str(&reasoning);
                                 reasoning_buffer.push_str(&reasoning);
                             }
                         }
@@ -376,9 +338,6 @@ impl ResponseServiceImpl {
                                 &mut reasoning_buffer,
                                 &mut inside_reasoning,
                             );
-                        if let Some(reasoning) = &reasoning_delta {
-                            current_reasoning.push_str(reasoning);
-                        }
 
                         // Handle transition from explicit reasoning to content
                         // If we have content, and we were reasoning (but not inside a tag block), close reasoning
@@ -409,10 +368,7 @@ impl ResponseServiceImpl {
                             reasoning_item_emitted = false;
                         }
 
-                        // Feed text (without reasoning tags) to citation tracker for real-time processing
-                        // Returns clean text with citation tags also removed, plus any completed citations
-                        let token_result = tracker.add_token(&text_without_reasoning);
-                        let clean_text = token_result.clean_text;
+                        let clean_text = text_without_reasoning;
 
                         // Handle reasoning tag transitions
                         match tag_transition {
@@ -512,32 +468,6 @@ impl ResponseServiceImpl {
                         if stream_error {
                             break;
                         }
-
-                        // If a citation just closed, emit annotation event immediately
-                        if let Some(completed_citation) = token_result.completed_citation {
-                            if let Some(registry) = source_registry {
-                                if let Some(source) =
-                                    registry.web_sources.get(completed_citation.source_id)
-                                {
-                                    let annotation = models::TextAnnotation::UrlCitation {
-                                        start_index: completed_citation.start_index,
-                                        end_index: completed_citation.end_index,
-                                        title: source.title.clone(),
-                                        url: source.url.clone(),
-                                    };
-                                    if let Err(e) = emitter
-                                        .emit_citation_annotation(
-                                            ctx,
-                                            message_item_id.clone(),
-                                            annotation,
-                                        )
-                                        .await
-                                    {
-                                        tracing::debug!("emit_citation_annotation failed: {}", e);
-                                    }
-                                }
-                            }
-                        }
                     }
 
                     // Update usage from chunk (overwrite; commit at end of stream)
@@ -619,27 +549,23 @@ impl ResponseServiceImpl {
                 ctx,
                 &message_item_id,
                 response_items_repository,
-                source_registry,
-                tracker,
+                current_text.clone(),
             )
             .await?;
         }
 
-        // Parse only declared hosted search calls through the legacy search
-        // parser. Client arguments retain their exact bytes for replay.
+        // Client arguments retain their exact bytes for replay.
         // An interrupted stream may contain incomplete tool arguments; preserve
         // its original failure rather than attempting tool conversion.
-        let (tool_calls_detected, search_calls) = if stream_error {
-            (Vec::new(), Vec::new())
+        let tool_calls_detected = if stream_error {
+            Vec::new()
         } else {
-            search_loop::split_tool_calls(tool_call_accumulator, request)?
+            Self::convert_client_function_calls(tool_call_accumulator, request)?
         };
 
         Ok(crate::responses::service_helpers::ProcessStreamResult {
             text: current_text,
-            reasoning: (!current_reasoning.is_empty()).then_some(current_reasoning),
             tool_calls: tool_calls_detected,
-            search_calls,
             stream_error,
             stream_error_cause,
         })
@@ -687,30 +613,9 @@ impl ResponseServiceImpl {
         ctx: &mut crate::responses::service_helpers::ResponseStreamContext,
         message_item_id: &str,
         response_items_repository: &Arc<dyn ports::ResponseItemRepositoryTrait>,
-        source_registry: Option<&models::SourceRegistry>,
-        citation_tracker: citation_tracker::CitationTracker,
+        clean_text: String,
     ) -> Result<(), errors::ResponseError> {
-        // Finalize citation tracker to get clean text and citations
-        let (clean_text, citations) = citation_tracker.finalize();
-
-        // Convert citations to TextAnnotation::UrlCitation by looking up web sources
-        let annotations = if let Some(registry) = source_registry {
-            citations
-                .into_iter()
-                .filter_map(|citation| {
-                    registry.web_sources.get(citation.source_id).map(|source| {
-                        models::TextAnnotation::UrlCitation {
-                            start_index: citation.start_index,
-                            end_index: citation.end_index,
-                            title: source.title.clone(),
-                            url: source.url.clone(),
-                        }
-                    })
-                })
-                .collect()
-        } else {
-            vec![]
-        };
+        let annotations: Vec<models::TextAnnotation> = Vec::new();
 
         // Build the message item to save
         let item = models::ResponseOutputItem::Message {
@@ -780,7 +685,7 @@ impl ResponseServiceImpl {
     /// Process the response stream - main logic
     async fn process_response_stream(
         tx: futures::channel::mpsc::UnboundedSender<models::ResponseStreamEvent>,
-        mut context: ProcessStreamContext,
+        context: ProcessStreamContext,
         initial_response: models::ResponseObject,
         api_key_uuid: Uuid,
         usage_tracker: Arc<crate::responses::service_helpers::UsageTracker>,
@@ -818,13 +723,7 @@ impl ResponseServiceImpl {
                 .emit_created(&mut ctx, initial_response.clone())
                 .await?;
 
-            let mut messages = Self::build_stateless_messages(
-                &context.request,
-                context.organization_id,
-                context.user_id.clone(),
-                &context.organization_service,
-            )
-            .await?;
+            let messages = Self::build_stateless_messages(&context.request).await?;
 
             // Store request input as response items and keep the IDs created for
             // this request. Input may contain historical assistant messages, so
@@ -852,15 +751,33 @@ impl ResponseServiceImpl {
             let tools = tools::prepare_tools(&context.request);
             let tool_choice = tools::prepare_tool_choice(&context.request);
 
-            search_loop::run(
+            let result = Self::run_completion_once(
                 &mut ctx,
                 &mut emitter,
-                &mut messages,
-                &mut context,
+                &messages,
+                &context,
                 &tools,
                 &tool_choice,
             )
             .await?;
+            if result.stream_error {
+                return Err(result
+                    .stream_error_cause
+                    .unwrap_or(errors::ResponseError::StreamInterrupted));
+            }
+            if !result.text.is_empty() {
+                ctx.next_output_index();
+            }
+            // A stateless client resumes with its own tool results.
+            if !result.tool_calls.is_empty() {
+                Self::emit_client_function_calls(
+                    &mut ctx,
+                    &mut emitter,
+                    &context.response_items_repository,
+                    result.tool_calls,
+                )
+                .await?;
+            }
 
             // The completion layer records a round's usage only when the round
             // reported final usage and a completion ID. Never report success
@@ -1079,6 +996,10 @@ impl ResponseServiceImpl {
             );
         }
 
+        // The round's usage record goes to the queue sink or the database; decided here,
+        // with its id, and carried to the write.
+        let minted_inference_id = crate::usage_sink::mint();
+
         // `session_hint` stays None: /responses does not read or forward
         // `x-session-id` (unlike /chat/completions).
         let completion_request = CompletionRequest {
@@ -1101,6 +1022,7 @@ impl ResponseServiceImpl {
             store: process_context.request.store,
             body_hash: process_context.body_hash.clone(),
             response_id: None,
+            inference_id: minted_inference_id,
             skip_provider_chat_signature: false,
             original_request: None,
             raw_body: None,
@@ -1109,7 +1031,7 @@ impl ResponseServiceImpl {
             extra,
         };
 
-        ctx.begin_completion();
+        ctx.begin_completion_minted(minted_inference_id);
         let mut completion_stream = process_context
             .completion_service
             .create_chat_completion_stream(completion_request)
@@ -1123,7 +1045,6 @@ impl ResponseServiceImpl {
             &process_context.response_items_repository,
             &process_context.request,
             process_context.organization_id,
-            process_context.source_registry.as_ref(),
         )
         .await
     }
@@ -1198,8 +1119,7 @@ impl ResponseServiceImpl {
     /// Convert accumulated provider tool-call chunks into client-managed
     /// function calls without touching their argument bytes.
     ///
-    /// Unlike `tools::convert_tool_calls`, this deliberately does not infer a
-    /// missing name, repair argument JSON, or apply builtin search handling.
+    /// This deliberately does not infer a missing name or repair argument JSON.
     /// Unknown names reach the client so it can return a tool error and continue
     /// its loop. Name/call-ID structure and registered custom-tool input wrappers
     /// are still validated.
@@ -1571,51 +1491,17 @@ impl ResponseServiceImpl {
     ///
     /// Stateless Responses clients carry any prior messages in `input`; this
     /// path deliberately does not resolve a conversation, a prior response, or
-    /// a stored file. Organization policy and request instructions remain part
-    /// of the supported request execution path.
+    /// a stored file.
     async fn build_stateless_messages(
         request: &models::CreateResponseRequest,
-        organization_id: uuid::Uuid,
-        user_id: crate::UserId,
-        organization_service: &Arc<dyn crate::organization::OrganizationServiceTrait>,
     ) -> Result<Vec<crate::completions::ports::CompletionMessage>, errors::ResponseError> {
         use crate::completions::ports::CompletionMessage;
 
         let mut messages = Vec::new();
 
-        let org_system_prompt = match organization_service
-            .get_system_prompt(
-                crate::organization::OrganizationId(organization_id),
-                user_id,
-            )
-            .await
-        {
-            Ok(prompt) => prompt,
-            Err(error) => {
-                tracing::warn!(
-                    error_kind = Self::organization_error_kind(&error),
-                    "Failed to fetch organization system prompt"
-                );
-                None
-            }
-        };
-
-        if let Some(prompt) = org_system_prompt.filter(|prompt| !prompt.is_empty()) {
-            messages.push(CompletionMessage {
-                role: "system".to_string(),
-                content: serde_json::Value::String(prompt),
-                tool_call_id: None,
-                tool_calls: None,
-                reasoning_content: None,
-            });
-        }
-
         messages.push(CompletionMessage {
             role: "system".to_string(),
-            content: serde_json::Value::String(Self::stateless_instruction_content(
-                request,
-                jiff::Timestamp::now(),
-            )),
+            content: serde_json::Value::String(Self::stateless_instruction_content(request)),
             tool_call_id: None,
             tool_calls: None,
             reasoning_content: None,
@@ -1704,14 +1590,9 @@ impl ResponseServiceImpl {
         "Reply in the language of the user's message unless instructed otherwise.";
 
     /// Server-added system text for the typed adapter: the caller's
-    /// `instructions` unchanged, the short language guidance, and the current
-    /// UTC date only when Cloud-hosted search can run, so the model can judge
-    /// result recency. Plain and client-tool requests carry no date.
-    fn stateless_instruction_content(
-        request: &models::CreateResponseRequest,
-        now: jiff::Timestamp,
-    ) -> String {
-        let mut parts: Vec<String> = Vec::with_capacity(3);
+    /// `instructions` unchanged plus the short language guidance.
+    fn stateless_instruction_content(request: &models::CreateResponseRequest) -> String {
+        let mut parts: Vec<String> = Vec::with_capacity(2);
         if let Some(instructions) = request
             .instructions
             .as_deref()
@@ -1720,40 +1601,7 @@ impl ResponseServiceImpl {
             parts.push(instructions.to_string());
         }
         parts.push(Self::STATELESS_LANGUAGE_INSTRUCTION.to_string());
-        if Self::uses_hosted_search(request) {
-            parts.push(format!("Current UTC date: {}.", now.strftime("%Y-%m-%d")));
-        }
         parts.join("\n\n")
-    }
-
-    /// Whether the request declares a Cloud-executed search tool. Matches the
-    /// tool type, not its name: a client function named `web_search` is not
-    /// hosted search.
-    fn uses_hosted_search(request: &models::CreateResponseRequest) -> bool {
-        request.tools.as_ref().is_some_and(|tools| {
-            tools.iter().any(|tool| {
-                matches!(
-                    tool,
-                    models::ResponseTool::WebSearch { .. }
-                        | models::ResponseTool::WebContextSearch {}
-                )
-            })
-        })
-    }
-
-    fn organization_error_kind(error: &crate::organization::OrganizationError) -> &'static str {
-        use crate::organization::OrganizationError;
-        match error {
-            OrganizationError::NotFound => "not_found",
-            OrganizationError::UserNotFound => "user_not_found",
-            OrganizationError::Unauthorized(_) => "unauthorized",
-            OrganizationError::InvalidParams(_) => "invalid_params",
-            OrganizationError::AlreadyExists => "already_exists",
-            OrganizationError::StakingWalletBound => "staking_wallet_bound",
-            OrganizationError::DefaultOrganization => "default_organization",
-            OrganizationError::InternalError(_) => "internal_error",
-            OrganizationError::AlreadyMember => "already_member",
-        }
     }
 
     /// Convert supported text/image request parts without consulting the Files
@@ -2136,7 +1984,7 @@ mod reasoning_replay_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::responses::tools::WEB_SEARCH_TOOL_NAME;
+    const WEB_SEARCH_TOOL_NAME: &str = "web_search";
 
     #[tokio::test]
     async fn reasoning_before_parallel_functions_finishes_with_distinct_output_slots() {
@@ -2218,7 +2066,6 @@ mod tests {
                 &items,
                 &request,
                 Uuid::new_v4(),
-                None,
             )
             .await
             .unwrap();
@@ -2545,8 +2392,8 @@ mod tests {
             store: Some(false),
             background: Some(false),
             tools: Some(vec![models::ResponseTool::Function {
-                // A custom function may intentionally share the legacy builtin
-                // name. It must not receive web-search JSON repair.
+                // A custom function may use any name; its arguments are
+                // returned to the client byte for byte.
                 name: WEB_SEARCH_TOOL_NAME.to_string(),
                 description: None,
                 parameters: None,
@@ -3310,107 +3157,6 @@ mod tests {
     }
 
     #[test]
-    fn test_multiple_web_search_registry_accumulation() {
-        use crate::responses::models::SourceRegistry;
-        use crate::responses::tools::WebSearchResult;
-
-        // Simulate first web search with 3 results
-        let first_search_results = vec![
-            WebSearchResult {
-                title: "First Result".to_string(),
-                url: "https://example.com/1".to_string(),
-                snippet: "First snippet".to_string(),
-            },
-            WebSearchResult {
-                title: "Second Result".to_string(),
-                url: "https://example.com/2".to_string(),
-                snippet: "Second snippet".to_string(),
-            },
-            WebSearchResult {
-                title: "Third Result".to_string(),
-                url: "https://example.com/3".to_string(),
-                snippet: "Third snippet".to_string(),
-            },
-        ];
-
-        // Simulate second web search with 2 results
-        let second_search_results = vec![
-            WebSearchResult {
-                title: "Fourth Result".to_string(),
-                url: "https://example.com/4".to_string(),
-                snippet: "Fourth snippet".to_string(),
-            },
-            WebSearchResult {
-                title: "Fifth Result".to_string(),
-                url: "https://example.com/5".to_string(),
-                snippet: "Fifth snippet".to_string(),
-            },
-        ];
-
-        // First search: registry starts None, should create new registry
-        let mut registry: Option<SourceRegistry> = None;
-        let first_offset = registry.as_ref().map(|r| r.web_sources.len()).unwrap_or(0);
-        assert_eq!(first_offset, 0, "First search should have offset 0");
-
-        // Create registry with first search results
-        if let Some(ref mut reg) = registry {
-            reg.web_sources.extend(first_search_results.clone());
-        } else {
-            registry = Some(SourceRegistry::with_results(first_search_results.clone()));
-        }
-        assert_eq!(
-            registry.as_ref().unwrap().web_sources.len(),
-            3,
-            "Registry should have 3 results after first search"
-        );
-
-        // Second search: registry exists, should accumulate
-        let second_offset = registry.as_ref().map(|r| r.web_sources.len()).unwrap_or(0);
-        assert_eq!(second_offset, 3, "Second search should have offset 3");
-
-        // Accumulate second search results
-        if let Some(ref mut reg) = registry {
-            reg.web_sources.extend(second_search_results.clone());
-        }
-        assert_eq!(
-            registry.as_ref().unwrap().web_sources.len(),
-            5,
-            "Registry should have 5 results after second search"
-        );
-
-        // Verify correct indices
-        let final_registry = registry.unwrap();
-        assert_eq!(
-            final_registry.web_sources[0].title, "First Result",
-            "Index 0 should be first result"
-        );
-        assert_eq!(
-            final_registry.web_sources[1].title, "Second Result",
-            "Index 1 should be second result"
-        );
-        assert_eq!(
-            final_registry.web_sources[2].title, "Third Result",
-            "Index 2 should be third result"
-        );
-        assert_eq!(
-            final_registry.web_sources[3].title, "Fourth Result",
-            "Index 3 should be fourth result"
-        );
-        assert_eq!(
-            final_registry.web_sources[4].title, "Fifth Result",
-            "Index 4 should be fifth result"
-        );
-
-        // Verify that searching for index 0 gets first result
-        assert_eq!(
-            final_registry.web_sources.first().unwrap().url,
-            "https://example.com/1"
-        );
-        // Verify that searching for index 3 gets fourth result
-        assert_eq!(final_registry.web_sources[3].url, "https://example.com/4");
-    }
-
-    #[test]
     fn test_utf8_truncation_does_not_panic() {
         // Regression test: truncation must handle multi-byte UTF-8 characters
         // Bug: byte index 500 falling inside Chinese character '文' (bytes 498..501)
@@ -3582,29 +3328,12 @@ mod tests {
         serde_json::from_value(value).unwrap()
     }
 
-    fn organization_service_returning(
-        result: Result<Option<String>, crate::organization::OrganizationError>,
-    ) -> Arc<dyn crate::organization::OrganizationServiceTrait> {
-        let mut service = crate::organization::MockOrganizationServiceTrait::new();
-        service
-            .expect_get_system_prompt()
-            .times(1)
-            .return_once(move |_, _| result);
-        Arc::new(service)
-    }
-
     async fn stateless_messages(
         request: &models::CreateResponseRequest,
-        organization_service: Arc<dyn crate::organization::OrganizationServiceTrait>,
     ) -> Vec<crate::completions::ports::CompletionMessage> {
-        ResponseServiceImpl::build_stateless_messages(
-            request,
-            Uuid::new_v4(),
-            crate::UserId(Uuid::new_v4()),
-            &organization_service,
-        )
-        .await
-        .unwrap()
+        ResponseServiceImpl::build_stateless_messages(request)
+            .await
+            .unwrap()
     }
 
     fn message_shape(
@@ -3621,7 +3350,7 @@ mod tests {
         let request = stateless_request(serde_json::json!({
             "model": "test", "store": false, "input": "Bonjour"
         }));
-        let messages = stateless_messages(&request, organization_service_returning(Ok(None))).await;
+        let messages = stateless_messages(&request).await;
         assert_eq!(
             message_shape(&messages),
             vec![
@@ -3639,14 +3368,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stateless_client_function_tools_do_not_add_time_context() {
-        // A client function named like the hosted tool is still client-executed.
+    async fn stateless_client_function_tools_add_no_extra_context() {
+        // A client function named like a removed hosted tool stays client-executed.
         let request = stateless_request(serde_json::json!({
             "model": "test", "store": false, "input": "Hi",
             "tools": [{"type": "function", "name": WEB_SEARCH_TOOL_NAME}]
         }));
-        assert!(!ResponseServiceImpl::uses_hosted_search(&request));
-        let messages = stateless_messages(&request, organization_service_returning(Ok(None))).await;
+        let messages = stateless_messages(&request).await;
         assert_eq!(
             messages[0].content,
             serde_json::json!(ResponseServiceImpl::STATELESS_LANGUAGE_INSTRUCTION)
@@ -3654,90 +3382,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stateless_hosted_search_adds_current_utc_date() {
-        let now = "2026-03-04T05:06:07Z".parse::<jiff::Timestamp>().unwrap();
-        for tool in [
-            serde_json::json!({"type": "web_search"}),
-            serde_json::json!({"type": "web_context_search"}),
-        ] {
-            let request = stateless_request(serde_json::json!({
-                "model": "test", "store": false, "input": "Latest news?",
-                "tools": [tool]
-            }));
-            assert!(ResponseServiceImpl::uses_hosted_search(&request));
-            assert_eq!(
-                ResponseServiceImpl::stateless_instruction_content(&request, now),
-                format!(
-                    "{}\n\nCurrent UTC date: 2026-03-04.",
-                    ResponseServiceImpl::STATELESS_LANGUAGE_INSTRUCTION
-                )
-            );
-
-            let messages =
-                stateless_messages(&request, organization_service_returning(Ok(None))).await;
-            assert_eq!(messages.len(), 2);
-            let system = messages[0].content.as_str().unwrap();
-            let prefix = format!(
-                "{}\n\nCurrent UTC date: ",
-                ResponseServiceImpl::STATELESS_LANGUAGE_INSTRUCTION
-            );
-            let date = system
-                .strip_prefix(&prefix)
-                .and_then(|rest| rest.strip_suffix('.'))
-                .unwrap_or_else(|| panic!("unexpected system content: {system}"));
-            assert!(jiff::civil::Date::strptime("%Y-%m-%d", date).is_ok());
-            assert_eq!(messages[1].content, serde_json::json!("Latest news?"));
-        }
-    }
-
-    #[tokio::test]
-    async fn stateless_preserves_organization_and_request_instructions_verbatim() {
-        let organization_prompt = "  Organization policy.\nSecond line.  ";
+    async fn stateless_preserves_request_instructions_verbatim() {
         let instructions = "\tAnswer in French.\n\nUse short sentences.\n";
         let request = stateless_request(serde_json::json!({
             "model": "test", "store": false, "input": "Hello",
             "instructions": instructions
         }));
-        let messages = stateless_messages(
-            &request,
-            organization_service_returning(Ok(Some(organization_prompt.to_string()))),
-        )
-        .await;
+        let messages = stateless_messages(&request).await;
         assert_eq!(
             message_shape(&messages),
             vec![
                 (
                     "system".to_string(),
                     serde_json::json!(format!(
-                        "{organization_prompt}\n\n{instructions}\n\n{}",
+                        "{instructions}\n\n{}",
                         ResponseServiceImpl::STATELESS_LANGUAGE_INSTRUCTION
                     ))
                 ),
                 ("user".to_string(), serde_json::json!("Hello")),
             ]
         );
-    }
-
-    #[tokio::test]
-    async fn stateless_organization_prompt_failure_keeps_request_instructions() {
-        let request = stateless_request(serde_json::json!({
-            "model": "test", "store": false, "input": "Hello",
-            "instructions": "Be brief."
-        }));
-        let messages = stateless_messages(
-            &request,
-            organization_service_returning(Err(
-                crate::organization::OrganizationError::InternalError("synthetic".to_string()),
-            )),
-        )
-        .await;
-        assert_eq!(
-            messages[0].content,
-            serde_json::json!(format!(
-                "Be brief.\n\n{}",
-                ResponseServiceImpl::STATELESS_LANGUAGE_INSTRUCTION
-            ))
-        );
-        assert_eq!(messages.len(), 2);
     }
 }

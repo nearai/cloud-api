@@ -239,6 +239,10 @@ fn tool_name(tool: &Value) -> Result<String, String> {
 /// Client-facing rejection for MCP tools, which are no longer supported.
 pub const MCP_TOOLS_UNSUPPORTED: &str = "MCP tools are no longer supported.";
 
+/// Returned when a typed Responses request declares a hosted search tool.
+pub const HOSTED_SEARCH_TOOLS_UNSUPPORTED: &str =
+    "The web_search and web_context_search hosted tools are no longer supported for this model.";
+
 const TOOL_SEARCH_REQUIRES_NATIVE: &str =
     "tool_search and its replay items require a native Responses backend";
 
@@ -264,16 +268,34 @@ pub fn contains_mcp_tool(body: &Value) -> bool {
         })
 }
 
-fn is_cloud_search(tool: &Value) -> bool {
-    matches!(
-        tool["type"].as_str(),
-        Some("web_search" | "web_context_search")
-    )
+/// Whether a typed (non-native) Responses request declares a hosted
+/// `web_search` or `web_context_search` tool anywhere a tool can be declared:
+/// top-level `tools`, a `namespace`, an `additional_tools` input, or the tools
+/// loaded by a replayed `tool_search_output`.
+pub fn contains_hosted_search_tool(body: &Value) -> bool {
+    fn any_search(tools: &Value) -> bool {
+        tools.as_array().is_some_and(|tools| {
+            tools.iter().any(|tool| {
+                matches!(
+                    tool["type"].as_str(),
+                    Some("web_search" | "web_context_search")
+                ) || tool["type"] == "namespace" && any_search(&tool["tools"])
+            })
+        })
+    }
+    any_search(&body["tools"])
+        || body["input"].as_array().is_some_and(|input| {
+            input.iter().any(|item| {
+                matches!(
+                    item["type"].as_str(),
+                    Some("additional_tools" | "tool_search_output")
+                ) && any_search(&item["tools"])
+            })
+        })
 }
 
 fn visit_tools<'a>(
     tools: &'a [Value],
-    allow_cloud_search: bool,
     mut visitor: impl FnMut(&'a Value, Option<&'a str>) -> Result<(), String>,
 ) -> Result<(), String> {
     for tool in tools {
@@ -295,9 +317,7 @@ fn visit_tools<'a>(
                 visitor(child, Some(name))?;
             }
         } else {
-            if !(matches!(tool["type"].as_str(), Some("function" | "custom"))
-                || allow_cloud_search && is_cloud_search(tool))
-            {
+            if !matches!(tool["type"].as_str(), Some("function" | "custom")) {
                 return Err(format!(
                     "Unsupported Responses tool type '{}'",
                     tool["type"].as_str().unwrap_or("unknown")
@@ -327,7 +347,7 @@ fn validate_native_tool_list(tools: &[Value], declared: bool) -> Result<(), Stri
         {
             continue;
         }
-        visit_tools(std::slice::from_ref(tool), false, |tool, _| {
+        visit_tools(std::slice::from_ref(tool), |tool, _| {
             tool_name(tool).map(|_| ())
         })?;
     }
@@ -442,12 +462,7 @@ pub fn normalize_request(mut body: Value) -> Result<(Value, ClientToolAdapter), 
         }
         visit_tools(
             tools.as_array().ok_or("tools must be an array")?,
-            true,
             |tool, namespace| {
-                if is_cloud_search(tool) {
-                    normalized.push(tool.clone());
-                    return Ok(());
-                }
                 let custom = tool["type"] == "custom";
                 let spec = Tool {
                     name: tool_name(tool)?,
@@ -486,20 +501,6 @@ pub fn normalize_request(mut body: Value) -> Result<(Value, ClientToolAdapter), 
                 Ok(())
             },
         )?;
-        if normalized
-            .iter()
-            .filter(|tool| is_cloud_search(tool))
-            .any(|search| {
-                normalized
-                    .iter()
-                    .any(|tool| tool["type"] == "function" && tool["name"] == search["type"])
-            })
-        {
-            return Err(
-                "A client function conflicts with a configured Cloud search tool of the same name"
-                    .into(),
-            );
-        }
         body["tools"] = json!(normalized);
     }
 
@@ -626,12 +627,7 @@ pub fn normalize_request(mut body: Value) -> Result<(Value, ClientToolAdapter), 
                 custom: (kind == "custom").then_some(CustomFormat::Text),
             };
             let alias = spec.provider_name();
-            let declared_search = kind == "function"
-                && spec.namespace.is_none()
-                && normalized
-                    .iter()
-                    .any(|tool| is_cloud_search(tool) && tool["type"] == alias);
-            if !declared_search && !normalized.iter().any(|tool| tool["name"] == alias) {
+            if !normalized.iter().any(|tool| tool["name"] == alias) {
                 return Err("tool_choice must name a declared tool".into());
             }
             *choice = json!({"type":"function", "function":{"name":alias}});

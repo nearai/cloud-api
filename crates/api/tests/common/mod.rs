@@ -21,23 +21,15 @@ pub use ita_server::{setup_ita_server, setup_ita_server_with_env_policy, ItaServ
 use api::{
     init_auth_services, models::BatchUpdateModelApiRequest, AppBuildOptions, DomainServices,
 };
-use async_trait::async_trait;
 use base64::Engine;
 use config::ApiConfig;
 use database::Database;
 use jiff::Timestamp;
 pub use services::auth::ports::MOCK_USER_AGENT;
 use services::auth::AccessTokenClaims;
-use services::responses::tools::{
-    WebContextSearchParams, WebContextSearchProviderTrait, WebSearchError, WebSearchParams,
-    WebSearchProviderTrait, WebSearchResult,
-};
 use services::usage::ModelPricing;
 use sha2::{Digest, Sha256};
-use std::sync::{
-    atomic::{AtomicUsize, Ordering},
-    Arc, Mutex,
-};
+use std::sync::{Arc, Mutex};
 
 #[cfg(test)]
 use ed25519_dalek::{Signature as Ed25519Signature, VerifyingKey as Ed25519VerifyingKey};
@@ -84,10 +76,6 @@ pub fn test_config() -> ApiConfig {
                 .ok()
                 .and_then(|p| p.parse().ok())
                 .unwrap_or(0),
-            // Tests drive the pricing scheduler's run_once() directly.
-            pricing_change_apply_interval_secs: 0,
-            // Tests drive UsageHourlyScheduler::run_once() directly.
-            usage_hourly_interval_secs: 0,
             ohttp_enabled: false,
         },
         inference_api_key: std::env::var("INFERENCE_API_KEY")
@@ -172,13 +160,6 @@ pub fn test_config() -> ApiConfig {
         credit_allocation: config::CreditAllocationConfig::default(),
         ita: config::ItaAttestationConfig::default(),
         placement: config::PlacementConfig::default(),
-        // Spend-limit e2e tests assert on exact, immediately visible spend, so
-        // every check reads the database.
-        api_key_spend_cache: config::ApiKeySpendCacheConfig::new(
-            config::SpendBudgetMode::Off,
-            config::ApiKeySpendCacheConfig::DEFAULT_BUDGET_MAX_AGE_SECS,
-        )
-        .expect("the default max age is valid"),
     }
 }
 
@@ -290,179 +271,6 @@ async fn build_test_server_components_with_real_providers(
     (server, inference_provider_pool)
 }
 
-/// Mock web search provider for e2e tests. Returns a fixed list of results without calling Brave.
-pub struct MockWebSearchProvider {
-    results: Vec<WebSearchResult>,
-    call_count: Arc<AtomicUsize>,
-}
-
-impl MockWebSearchProvider {
-    pub fn new(results: Vec<WebSearchResult>) -> Self {
-        Self {
-            results,
-            call_count: Arc::new(AtomicUsize::new(0)),
-        }
-    }
-
-    /// Default mock with one placeholder result.
-    pub fn default_results() -> Self {
-        Self::new(vec![WebSearchResult {
-            title: "Mock Result".to_string(),
-            url: "https://example.com/mock".to_string(),
-            snippet: "Snippet from mock web search.".to_string(),
-        }])
-    }
-
-    /// Number of provider invocations observed by this mock.
-    pub fn call_count(&self) -> Arc<AtomicUsize> {
-        self.call_count.clone()
-    }
-}
-
-#[async_trait]
-impl WebSearchProviderTrait for MockWebSearchProvider {
-    async fn search(
-        &self,
-        _params: WebSearchParams,
-    ) -> Result<Vec<WebSearchResult>, WebSearchError> {
-        self.call_count.fetch_add(1, Ordering::SeqCst);
-        Ok(self.results.clone())
-    }
-}
-
-/// Mock web context search provider for Responses e2e tests.
-pub struct MockWebContextSearchProvider {
-    results: Vec<WebSearchResult>,
-    last_params: Arc<Mutex<Option<WebContextSearchParams>>>,
-}
-
-impl MockWebContextSearchProvider {
-    pub fn new(results: Vec<WebSearchResult>) -> Self {
-        Self {
-            results,
-            last_params: Arc::new(Mutex::new(None)),
-        }
-    }
-
-    pub fn default_results() -> Self {
-        Self::new(vec![WebSearchResult {
-            title: "Mock Context Result".to_string(),
-            url: "https://example.com/context".to_string(),
-            snippet: "Longer source context from mock Brave LLM Context search.".to_string(),
-        }])
-    }
-
-    pub fn last_params(&self) -> Arc<Mutex<Option<WebContextSearchParams>>> {
-        self.last_params.clone()
-    }
-}
-
-#[async_trait]
-impl WebContextSearchProviderTrait for MockWebContextSearchProvider {
-    async fn search_context(
-        &self,
-        params: WebContextSearchParams,
-    ) -> Result<Vec<WebSearchResult>, WebSearchError> {
-        let mut guard = self
-            .last_params
-            .lock()
-            .expect("mock context search params lock poisoned");
-        *guard = Some(params);
-        Ok(self.results.clone())
-    }
-}
-
-async fn build_test_server_components_with_search_providers(
-    database: Arc<Database>,
-    config: ApiConfig,
-    web_search_provider: Arc<dyn WebSearchProviderTrait>,
-    web_context_search_provider: Option<Arc<dyn WebContextSearchProviderTrait>>,
-) -> (
-    axum_test::TestServer,
-    Arc<inference_providers::mock::MockProvider>,
-) {
-    assert_mock_user_in_db(&database).await;
-
-    let auth_components = init_auth_services(database.clone(), &config);
-
-    let (inference_provider_pool, mock_provider) =
-        api::init_inference_providers_with_mocks(&config).await;
-    let metrics_service = Arc::new(services::metrics::MockMetricsService);
-    let domain_services = api::init_domain_services_with_pool_and_search_providers(
-        database.clone(),
-        &config,
-        auth_components.organization_service.clone(),
-        inference_provider_pool,
-        metrics_service,
-        web_search_provider,
-        web_context_search_provider,
-    )
-    .await;
-
-    let app = build_app_with_config_and_options(
-        database.clone(),
-        auth_components,
-        domain_services,
-        Arc::new(config),
-        E2E_APP_BUILD_OPTIONS,
-    );
-    (axum_test::TestServer::new(app), mock_provider)
-}
-
-async fn build_test_server_components_with_mock_web_search(
-    database: Arc<Database>,
-    config: ApiConfig,
-    web_search_provider: Arc<dyn WebSearchProviderTrait>,
-) -> axum_test::TestServer {
-    build_test_server_components_with_search_providers(database, config, web_search_provider, None)
-        .await
-        .0
-}
-
-/// Setup test server with mock web search provider (no Brave API calls). Use for web search billing tests.
-pub async fn setup_test_server_with_mock_web_search() -> (axum_test::TestServer, Arc<Database>) {
-    let infra = setup_test_infrastructure().await;
-    let server = build_test_server_components_with_mock_web_search(
-        infra.database.clone(),
-        infra.config,
-        Arc::new(MockWebSearchProvider::default_results()),
-    )
-    .await;
-    (server, infra.database)
-}
-
-pub async fn setup_test_server_with_web_search_provider(
-    web_search_provider: Arc<dyn WebSearchProviderTrait>,
-) -> (axum_test::TestServer, Arc<Database>) {
-    let infra = setup_test_infrastructure().await;
-    let server = build_test_server_components_with_mock_web_search(
-        infra.database.clone(),
-        infra.config,
-        web_search_provider,
-    )
-    .await;
-    (server, infra.database)
-}
-
-pub async fn setup_test_server_with_search_providers(
-    web_search_provider: Arc<dyn WebSearchProviderTrait>,
-    web_context_search_provider: Option<Arc<dyn WebContextSearchProviderTrait>>,
-) -> (
-    axum_test::TestServer,
-    Arc<Database>,
-    Arc<inference_providers::mock::MockProvider>,
-) {
-    let infra = setup_test_infrastructure().await;
-    let (server, mock_provider) = build_test_server_components_with_search_providers(
-        infra.database.clone(),
-        infra.config,
-        web_search_provider,
-        web_context_search_provider,
-    )
-    .await;
-    (server, infra.database, mock_provider)
-}
-
 pub async fn setup_test_server() -> axum_test::TestServer {
     let (server, _, _, _) = setup_test_server_with_pool().await;
     server
@@ -532,6 +340,52 @@ where
         E2E_APP_BUILD_OPTIONS,
     );
     (axum_test::TestServer::new(app), infra.database)
+}
+
+/// [`setup_test_server_with_domain_services`] with a config mutator, also returning the
+/// mock inference provider.
+pub async fn setup_test_server_with_config_domain_services_and_mock<C, F>(
+    mutate_config: C,
+    mutate: F,
+) -> (
+    axum_test::TestServer,
+    Arc<Database>,
+    Arc<inference_providers::mock::MockProvider>,
+)
+where
+    C: FnOnce(&mut config::ApiConfig),
+    F: FnOnce(&mut api::DomainServices, &Arc<Database>),
+{
+    let mut infra = setup_test_infrastructure().await;
+    mutate_config(&mut infra.config);
+    assert_mock_user_in_db(&infra.database).await;
+
+    let auth_components = init_auth_services(infra.database.clone(), &infra.config);
+    let (inference_provider_pool, mock_provider) =
+        api::init_inference_providers_with_mocks(&infra.config).await;
+    let mut domain_services = api::init_domain_services_with_pool(
+        infra.database.clone(),
+        &infra.config,
+        auth_components.organization_service.clone(),
+        inference_provider_pool,
+        Arc::new(services::metrics::MockMetricsService),
+        None,
+    )
+    .await;
+    mutate(&mut domain_services, &infra.database);
+
+    let app = build_app_with_config_and_options(
+        infra.database.clone(),
+        auth_components,
+        domain_services,
+        Arc::new(infra.config),
+        E2E_APP_BUILD_OPTIONS,
+    );
+    (
+        axum_test::TestServer::new(app),
+        infra.database,
+        mock_provider,
+    )
 }
 
 pub async fn setup_test_server_with_database() -> (axum_test::TestServer, Arc<Database>) {
@@ -1480,8 +1334,7 @@ pub mod mock_prompts {
     pub const LANGUAGE_INSTRUCTION: &str =
         "Reply in the language of the user's message unless instructed otherwise.";
 
-    /// Flattened prompt for a typed Responses request without hosted search
-    /// tools (those requests also carry the current UTC date).
+    /// Flattened prompt for a typed Responses request.
     pub fn build_prompt(user_content: &str) -> String {
         format!("{LANGUAGE_INSTRUCTION} {user_content}")
     }

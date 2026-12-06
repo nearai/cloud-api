@@ -191,11 +191,14 @@ pub async fn score(
                 Err(response) => return *response,
             };
 
-            let inference_id = if response.id.trim().is_empty() {
-                uuid::Uuid::new_v4()
-            } else {
-                hash_inference_id_to_uuid(&response.id)
-            };
+            let minted_inference_id = services::usage_sink::mint();
+            let inference_id = minted_inference_id.unwrap_or_else(|| {
+                if response.id.trim().is_empty() {
+                    uuid::Uuid::new_v4()
+                } else {
+                    hash_inference_id_to_uuid(&response.id)
+                }
+            });
 
             let usage_request = services::usage::ports::RecordUsageServiceRequest {
                 input_tokens: token_count,
@@ -216,6 +219,8 @@ pub async fn score(
                 app_state.usage_service.clone(),
                 usage_request,
                 "Score",
+                minted_inference_id,
+                &model.model_name,
             )
             .await
             {

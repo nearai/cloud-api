@@ -62,7 +62,7 @@ const PRIVACY_CLASSIFY_MAX_BODY_SIZE: usize = 256 * 1024; // 256 KB
 // OHTTP outer body is the HPKE-encrypted inner BHTTP request. Set to 32 MB to
 // cover audio-transcription payloads (≤25 MB) plus HPKE overhead, while
 // bounding unauthenticated memory use before the inner request is decrypted.
-const OHTTP_MAX_BODY_SIZE: usize = 32 * 1024 * 1024; // 32 MB
+pub(crate) const OHTTP_MAX_BODY_SIZE: usize = 32 * 1024 * 1024; // 32 MB
 
 // POST /v1/responses sets no DefaultBodyLimit, so axum's 2 MB extractor default
 // is its effective limit. body_hash_middleware needs it as an explicit cap.

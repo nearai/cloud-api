@@ -124,8 +124,89 @@ struct ModelHead {
     max_tokens: Option<serde_json::Value>,
     #[serde(default)]
     max_output_tokens: Option<serde_json::Value>,
+    #[serde(default)]
+    n: Option<serde_json::Value>,
     #[serde(flatten)]
     sized: SizedFields,
+}
+
+impl ModelHead {
+    /// The output the request can ask the engine for, in tokens: the cap the family's handler
+    /// forwards, times the number of choices where the route has them. Admission reserves
+    /// against this, so it reads what the handler reads and nothing else:
+    /// - chat forwards `max_completion_tokens`, else `max_tokens`;
+    /// - text completions forward `max_tokens`, and a `max_completion_tokens` in the body
+    ///   travels on to the engine unread, so the larger of the two bounds the output;
+    /// - responses forward `max_output_tokens`, messages forward `max_tokens`;
+    /// - the other routes have no output cap.
+    ///
+    /// A cap the handler would refuse is not sent, and neither is the request's cap when any
+    /// field that can set it is unusable: the answer is never the next, smaller field.
+    fn output_cap(&self, family: RouteFamily) -> Option<u32> {
+        let cap = match family {
+            RouteFamily::Chat => {
+                match first_set(&[&self.max_completion_tokens, &self.max_tokens])? {
+                    Limit::Usable(cap) => cap,
+                    _ => return None,
+                }
+            }
+            RouteFamily::Text => {
+                let mut cap = None;
+                for field in [&self.max_tokens, &self.max_completion_tokens] {
+                    match Limit::of(field) {
+                        Limit::Absent => {}
+                        Limit::Usable(next) => cap = cap.max(Some(next)),
+                        Limit::Unusable => return None,
+                    }
+                }
+                cap?
+            }
+            RouteFamily::Responses => match first_set(&[&self.max_output_tokens])? {
+                Limit::Usable(cap) => cap,
+                _ => return None,
+            },
+            RouteFamily::Messages => match first_set(&[&self.max_tokens])? {
+                Limit::Usable(cap) => cap,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let choices = match (family, Limit::of(&self.n)) {
+            (RouteFamily::Chat | RouteFamily::Text, Limit::Usable(n)) => n,
+            _ => 1,
+        };
+        Some(cap.saturating_mul(choices))
+    }
+}
+
+/// What one token-count field of a body says.
+enum Limit {
+    /// Not in the body, or null: the handler treats it as unset.
+    Absent,
+    /// A whole number of at least 1, saturated at `u32::MAX` (the handler forwards it as is).
+    Usable(u32),
+    /// Anything else; the handler or the engine refuses it.
+    Unusable,
+}
+
+impl Limit {
+    fn of(value: &Option<serde_json::Value>) -> Self {
+        match value {
+            None | Some(serde_json::Value::Null) => Self::Absent,
+            Some(value) => match value.as_i64().filter(|n| *n >= 1) {
+                Some(n) => Self::Usable(u32::try_from(n).unwrap_or(u32::MAX)),
+                None => Self::Unusable,
+            },
+        }
+    }
+}
+
+/// The first field that is set, as `Option::or` over the handler's fields would pick it.
+fn first_set(fields: &[&Option<serde_json::Value>]) -> Option<Limit> {
+    fields
+        .iter()
+        .map(|field| Limit::of(field))
+        .find(|limit| !matches!(limit, Limit::Absent))
 }
 
 /// The body fields `body_requirement` counts.
@@ -173,14 +254,6 @@ impl SizedFields {
             .collect();
         services::inference_provider_pool::body_requirement(&serde_json::Value::Object(body))
     }
-}
-
-/// A non-negative whole number that fits `u32`; anything else is left for the handler to
-/// refuse and is not sent.
-fn cap(value: Option<&serde_json::Value>) -> Option<u32> {
-    value
-        .and_then(serde_json::Value::as_u64)
-        .and_then(|n| u32::try_from(n).ok())
 }
 
 /// Why a metered request cannot be admitted, and the refusal it gets instead. The reason is a
@@ -233,9 +306,7 @@ pub async fn read(
                 };
                 Unreadable::new("malformed_body", message)
             })?;
-            let max_tokens = cap(head.max_completion_tokens.as_ref())
-                .or(cap(head.max_tokens.as_ref()))
-                .or(cap(head.max_output_tokens.as_ref()));
+            let max_tokens = head.output_cap(family);
             (head.model, max_tokens, head.sized.tokens())
         }
     };
@@ -367,6 +438,110 @@ mod tests {
             assert_eq!(refused.reason, "malformed_body", "{malformed}");
             assert_eq!(refused.status, StatusCode::BAD_REQUEST);
             assert_eq!(refused.body.error.r#type, "invalid_request_error");
+        }
+    }
+
+    /// The cap admission reserves against is the one the family's handler forwards, times the
+    /// choices it asks for. A body that sets a field the handler does not read, or one the
+    /// handler refuses, cannot choose the reservation; an unusable cap is never replaced by a
+    /// smaller field.
+    #[tokio::test]
+    async fn the_admitted_cap_is_the_cap_the_family_forwards() {
+        use RouteFamily::*;
+        let cases: [(RouteFamily, &str, Option<u32>); 22] = [
+            // Chat: `max_completion_tokens`, else `max_tokens`; `max_output_tokens` is no cap.
+            (Chat, r#"{"model":"m","max_tokens":7}"#, Some(7)),
+            (
+                Chat,
+                r#"{"model":"m","max_completion_tokens":5,"max_tokens":9}"#,
+                Some(5),
+            ),
+            (
+                Chat,
+                r#"{"model":"m","max_completion_tokens":null,"max_tokens":9}"#,
+                Some(9),
+            ),
+            (Chat, r#"{"model":"m","max_output_tokens":1}"#, None),
+            // Past `u32` the handler still forwards the value: the cap saturates, it does not
+            // fall through to the smaller field.
+            (
+                Chat,
+                r#"{"model":"m","max_completion_tokens":5000000000,"max_tokens":1}"#,
+                Some(u32::MAX),
+            ),
+            (
+                Chat,
+                r#"{"model":"m","max_completion_tokens":-3,"max_tokens":1}"#,
+                None,
+            ),
+            (
+                Chat,
+                r#"{"model":"m","max_completion_tokens":"9","max_tokens":1}"#,
+                None,
+            ),
+            // Choices multiply the output, saturating.
+            (Chat, r#"{"model":"m","max_tokens":100,"n":10}"#, Some(1000)),
+            (
+                Chat,
+                r#"{"model":"m","max_tokens":4294967295,"n":2}"#,
+                Some(u32::MAX),
+            ),
+            (Chat, r#"{"model":"m","max_tokens":100,"n":0}"#, Some(100)),
+            (Chat, r#"{"model":"m","n":10}"#, None),
+            // Text completions: `max_tokens`; a `max_completion_tokens` reaches the engine in
+            // the body, so the larger of the two is what the output can be.
+            (
+                Text,
+                r#"{"model":"m","max_completion_tokens":1,"max_tokens":100000}"#,
+                Some(100_000),
+            ),
+            (
+                Text,
+                r#"{"model":"m","max_tokens":1,"max_completion_tokens":100000}"#,
+                Some(100_000),
+            ),
+            (
+                Text,
+                r#"{"model":"m","max_tokens":8,"max_completion_tokens":true}"#,
+                None,
+            ),
+            (Text, r#"{"model":"m","max_tokens":50,"n":3}"#, Some(150)),
+            // Responses: `max_output_tokens` only, no choices.
+            (
+                Responses,
+                r#"{"model":"m","max_tokens":1,"max_output_tokens":100000}"#,
+                Some(100_000),
+            ),
+            (
+                Responses,
+                r#"{"model":"m","max_completion_tokens":1,"max_tokens":2,"n":9}"#,
+                None,
+            ),
+            (Responses, r#"{"model":"m","max_output_tokens":2.5}"#, None),
+            // Messages: `max_tokens` only.
+            (
+                Messages,
+                r#"{"model":"m","max_completion_tokens":1,"max_tokens":300}"#,
+                Some(300),
+            ),
+            // Routes with no output cap read none, whatever the body says.
+            (Embeddings, r#"{"model":"m","max_tokens":5}"#, None),
+            (Rerank, r#"{"model":"m","max_output_tokens":5,"n":4}"#, None),
+            (
+                ImageGeneration,
+                r#"{"model":"m","max_tokens":5,"n":4}"#,
+                None,
+            ),
+        ];
+        for (family, body, expected) in cases {
+            let body = bytes::Bytes::from(body);
+            let input = read(family, None, &body).await.unwrap();
+            assert_eq!(
+                input.max_tokens,
+                expected,
+                "{family:?} {}",
+                String::from_utf8_lossy(&body)
+            );
         }
     }
 

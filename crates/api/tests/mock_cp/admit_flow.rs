@@ -439,6 +439,72 @@ async fn every_metered_route_admits_with_its_product_model_and_counts() {
         .all(|b| b == crate::cp::SERVICE_TOKEN));
 }
 
+/// The cap admission reserves is the most the engine can be asked for: what the route's handler
+/// forwards to the provider (its typed cap, or a cap field the body carries on in `extra`),
+/// times the choices. Bodies that set a field the handler does not read, or that set two, give
+/// the same number on both sides.
+#[tokio::test]
+async fn the_admitted_cap_is_what_the_handler_forwards() {
+    let stack = crate::usage_routes::stack().await;
+    let (api_key, _) = stack.tenant("caps").await;
+    let message = json!([{"role": "user", "content": "synthetic test"}]);
+    let cases = [
+        (
+            "chat/completions",
+            json!({"messages": message, "max_tokens": 9, "max_completion_tokens": 5}),
+        ),
+        (
+            "chat/completions",
+            json!({"messages": message, "max_output_tokens": 1000, "max_tokens": 4}),
+        ),
+        (
+            "chat/completions",
+            json!({"messages": message, "max_tokens": 40, "n": 3}),
+        ),
+        (
+            "completions",
+            json!({"prompt": "synthetic test", "max_completion_tokens": 1, "max_tokens": 100}),
+        ),
+        (
+            "completions",
+            json!({"prompt": "synthetic test", "max_tokens": 1, "max_completion_tokens": 100}),
+        ),
+        (
+            "responses",
+            json!({"input": "synthetic test", "max_tokens": 1, "max_output_tokens": 100}),
+        ),
+    ];
+    for (path, mut body) in cases {
+        body["model"] = json!(MODEL);
+        let mark = stack.cp.mark().await;
+        let response = stack
+            .post(&api_key, &format!("/v1/{path}"), body.clone())
+            .await;
+        assert_eq!(response.status_code(), 200, "{path}: {}", response.text());
+        let admits = stack.cp.admit_requests_since(mark).await;
+        assert_eq!(admits.len(), 1, "{path}");
+        let params = stack.provider.last_chat_params().await.unwrap();
+        let forwarded = [
+            params.max_tokens,
+            params.max_completion_tokens,
+            params
+                .extra
+                .get("max_completion_tokens")
+                .and_then(Value::as_i64),
+        ]
+        .into_iter()
+        .flatten()
+        .max()
+        .unwrap_or(0)
+            * params.n.unwrap_or(1);
+        assert_eq!(
+            admits[0].max_tokens.map(i64::from),
+            Some(forwarded),
+            "{path} {body}"
+        );
+    }
+}
+
 /// The audio upload is admitted with the model of its multipart form.
 #[tokio::test]
 async fn an_audio_upload_is_admitted_with_the_model_of_its_form() {

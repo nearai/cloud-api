@@ -311,6 +311,14 @@ impl AttestationRepository for SignatureQueueRepository {
                 .add_chat_signatures(owner, chat_id, signatures)
                 .await;
         };
+        // The platform stores what it is given and the lookups lowercase the algorithm, so
+        // a signature is sent only in the form the usage message would carry it.
+        let (kept, dropped) = select(chat_id, &signatures);
+        report_dropped(&router, owner.organization_id, &dropped);
+        let signatures: Vec<ChatSignature> = kept.into_iter().map(|(held, _)| held).collect();
+        if signatures.is_empty() {
+            return Ok(());
+        }
         let count = signatures.len() as i64;
         if STORE_DIRECTLY.try_with(|_| ()).is_ok() {
             router
@@ -468,6 +476,53 @@ fn to_wire(chat_id: &str, signature: &ChatSignature) -> Result<ev::ChatSignature
     }
 }
 
+/// The signatures of `chat_id` that may be sent, in the wire form: the well-formed ones, at
+/// most [`ev::MAX_SIGNATURES`], the first of each algorithm. Each is paired with the
+/// original it came from. Every other one is dropped, and its reason is returned.
+fn select(
+    chat_id: &str,
+    signatures: &[ChatSignature],
+) -> (Vec<(ChatSignature, ev::ChatSignatureV2)>, Vec<&'static str>) {
+    let mut kept: Vec<(ChatSignature, ev::ChatSignatureV2)> = Vec::new();
+    let mut dropped = Vec::new();
+    for signature in signatures {
+        let reason = match to_wire(chat_id, signature) {
+            Ok(entry)
+                if kept
+                    .iter()
+                    .any(|(_, held)| held.signing_algo == entry.signing_algo) =>
+            {
+                "duplicate"
+            }
+            Ok(_) if kept.len() >= ev::MAX_SIGNATURES => "limit",
+            Ok(entry) => {
+                // The algorithm is stored in the form the lookups use.
+                let mut normalized = signature.clone();
+                normalized.signing_algo = signature.signing_algo.to_ascii_lowercase();
+                kept.push((normalized, entry));
+                continue;
+            }
+            Err(reason) => reason,
+        };
+        dropped.push(reason);
+    }
+    (kept, dropped)
+}
+
+/// Counts each dropped signature by reason. No value goes into a label or a log line.
+fn report_dropped(router: &super::UsageSinkRouter, organization_id: Uuid, dropped: &[&str]) {
+    for reason in dropped {
+        router
+            .metrics
+            .record_count(METRIC_SIGNATURE_DROPPED, 1, &[&format!("kind:{reason}")]);
+        tracing::warn!(
+            %organization_id,
+            error_kind = *reason,
+            "A chat signature was not sent with its usage"
+        );
+    }
+}
+
 /// The signatures to send with the record of `chat_id`: the well-formed ones, at most
 /// [`ev::MAX_SIGNATURES`], one per algorithm. An invalid one is dropped and counted by
 /// reason; the usage is always sent.
@@ -483,31 +538,7 @@ pub(super) fn wire_signatures(
             .record_count(METRIC_SIGNATURE_MISSING, 1, &[]);
         tracing::warn!(%organization_id, "A chat signature did not arrive before its usage was sent");
     }
-    let mut wire: Vec<ev::ChatSignatureV2> = Vec::new();
-    for signature in &claimed {
-        let reason = match to_wire(chat_id, signature) {
-            Ok(entry)
-                if wire
-                    .iter()
-                    .any(|held| held.signing_algo == entry.signing_algo) =>
-            {
-                "duplicate"
-            }
-            Ok(_) if wire.len() >= ev::MAX_SIGNATURES => "limit",
-            Ok(entry) => {
-                wire.push(entry);
-                continue;
-            }
-            Err(reason) => reason,
-        };
-        router
-            .metrics
-            .record_count(METRIC_SIGNATURE_DROPPED, 1, &[&format!("kind:{reason}")]);
-        tracing::warn!(
-            %organization_id,
-            error_kind = reason,
-            "A chat signature was not sent with its usage"
-        );
-    }
-    wire
+    let (kept, dropped) = select(chat_id, &claimed);
+    report_dropped(router, organization_id, &dropped);
+    kept.into_iter().map(|(_, wire)| wire).collect()
 }

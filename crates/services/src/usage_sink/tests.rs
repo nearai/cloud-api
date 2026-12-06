@@ -984,6 +984,70 @@ async fn an_invalid_signature_is_dropped_and_counted_and_the_usage_still_publish
 }
 
 #[tokio::test]
+async fn a_signature_is_normalised_like_a_queued_one_before_the_platform_write() {
+    type Edit = fn(&mut ChatSignature);
+    let upper: Edit = |s| s.signing_algo = "ECDSA".to_string();
+    let unknown: Edit = |s| s.signing_algo = "rsa".to_string();
+    let control: Edit = |s| s.signature = "0xab\ncd".to_string();
+    let other_address: Edit = |s| s.signing_address = "e".repeat(64);
+    let plain: Edit = |_| {};
+    // (case, signatures as (algo, edit), algorithms the platform is sent, in order)
+    type Case<'a> = (&'a str, Vec<(&'a str, Edit)>, Vec<&'a str>);
+    let cases: Vec<Case> = vec![
+        (
+            "a mixed-case algorithm is lowercased",
+            vec![("ecdsa", upper)],
+            vec!["ecdsa"],
+        ),
+        (
+            "an unknown algorithm is not sent",
+            vec![("ecdsa", unknown)],
+            vec![],
+        ),
+        (
+            "a control character is not sent",
+            vec![("ed25519", control)],
+            vec![],
+        ),
+        (
+            "the first of a repeated algorithm is kept",
+            vec![("ecdsa", plain), ("ECDSA", other_address)],
+            vec!["ecdsa"],
+        ),
+        (
+            "the valid ones are sent beside an invalid one",
+            vec![("ed25519", plain), ("ecdsa", control)],
+            vec!["ed25519"],
+        ),
+    ];
+    for (name, signatures, expected) in cases {
+        let _installed = install_sink(5);
+        let inner = Arc::new(HeldSignatures::default());
+        let repository = SignatureQueueRepository::new(inner.clone());
+        let signatures = signatures
+            .into_iter()
+            .map(|(algo, edit)| {
+                let mut signature = provider_signature(algo);
+                edit(&mut signature);
+                signature
+            })
+            .collect();
+        repository
+            .add_chat_signatures(owner(Uuid::new_v4()), "chat-n", signatures)
+            .await
+            .unwrap();
+        let stored: Vec<String> = inner
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, signature)| signature.signing_algo.clone())
+            .collect();
+        assert_eq!(stored, expected, "{name}");
+    }
+}
+
+#[tokio::test]
 async fn the_pre_send_check_follows_the_events_field_rules() {
     let installed = install_sink(5);
     let repository = SignatureQueueRepository::new(Arc::new(HeldSignatures::down("timeout")));

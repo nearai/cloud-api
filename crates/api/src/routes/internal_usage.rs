@@ -92,8 +92,8 @@ pub enum RecordUsageResponse {
 // requires a shared `CLOUD_API_USAGE_TOKEN` service secret and carries the
 // subject identity (`organization_id`, `workspace_id`, `api_key_id`) in
 // the body. The body may also carry `discount_to_user`, the fraction an
-// aggregator lane publishes in its models document; it is applied after
-// catalog pricing and capped by `INTERNAL_USAGE_MAX_DISCOUNT`.
+// aggregator lane publishes in its models document; the platform, which
+// prices the report, applies and bounds it.
 //
 // Threat model:
 // - Anyone holding `CLOUD_API_USAGE_TOKEN` can submit usage rows for any
@@ -134,10 +134,8 @@ pub struct RecordUsageInternalRequest {
     /// Optional provider-side discount as the fraction of the list price the
     /// subject is *not* charged (`0.2` = 20% off), mirroring the
     /// `discount_to_user` an aggregator lane publishes in its models
-    /// document. Applied to every priced component after catalog pricing;
-    /// the list amounts are kept in the row's `billing_details`. Must be in
-    /// `[0, 1)`, be a multiple of `0.0001` (whole basis points) and not
-    /// exceed `INTERNAL_USAGE_MAX_DISCOUNT`. Omitted or `0` bills at list price.
+    /// document. The platform applies it after catalog pricing and bounds it.
+    /// Omitted or `0` bills at list price.
     pub discount_to_user: Option<f64>,
     /// The standard usage payload.
     #[serde(flatten)]

@@ -9,17 +9,12 @@ use uuid::Uuid;
 
 const TOKEN: &str = "internal-usage-service-token";
 
-async fn stack_with(ceiling: Option<f64>) -> Stack {
+async fn stack() -> Stack {
     Stack::start_with(StackOptions {
         internal_usage_token: Some(TOKEN.to_string()),
-        internal_usage_max_discount: ceiling,
         ..StackOptions::default()
     })
     .await
-}
-
-async fn stack() -> Stack {
-    stack_with(None).await
 }
 
 /// The identity the reporter bills, merged into a usage payload.

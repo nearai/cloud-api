@@ -19,12 +19,6 @@ pub struct ApiConfig {
     /// `/v1/internal/usage` endpoint is disabled and returns 503, so reporters
     /// cannot submit usage until an operator sets the secret.
     pub internal_usage_token: Option<String>,
-    /// Ceiling for the `discount_to_user` fraction accepted on
-    /// `POST /v1/internal/usage` (`INTERNAL_USAGE_MAX_DISCOUNT`, default
-    /// [`DEFAULT_INTERNAL_USAGE_MAX_DISCOUNT`]). Rows are never recorded
-    /// below `(1 - ceiling)` of the list price, however a reporter is
-    /// configured; `0` refuses every non-zero discount.
-    pub internal_usage_max_discount: f64,
     /// Minimum E2EE protocol version accepted (`CLOUD_API_MIN_E2EE_VERSION`,
     /// 1..=3, default [`DEFAULT_MIN_E2EE_VERSION`]).
     pub min_e2ee_version: u8,
@@ -52,7 +46,6 @@ impl std::fmt::Debug for ApiConfig {
             server,
             inference_api_key,
             internal_usage_token,
-            internal_usage_max_discount,
             min_e2ee_version,
             logging,
             dstack_client,
@@ -71,7 +64,6 @@ impl std::fmt::Debug for ApiConfig {
             .field("server", server)
             .field("inference_api_key", &redact_opt(inference_api_key))
             .field("internal_usage_token", &redact_opt(internal_usage_token))
-            .field("internal_usage_max_discount", internal_usage_max_discount)
             .field("min_e2ee_version", min_e2ee_version)
             .field("logging", logging)
             .field("dstack_client", dstack_client)
@@ -108,9 +100,6 @@ impl ApiConfig {
             internal_usage_token: env::var("CLOUD_API_USAGE_TOKEN")
                 .ok()
                 .filter(|s| !s.is_empty()),
-            internal_usage_max_discount: parse_internal_usage_max_discount(
-                non_empty_env(INTERNAL_USAGE_MAX_DISCOUNT_ENV).as_deref(),
-            )?,
             min_e2ee_version: parse_min_e2ee_version(
                 non_empty_env(MIN_E2EE_VERSION_ENV).as_deref(),
             )?,
@@ -490,12 +479,6 @@ impl StakingFarmConfig {
     }
 }
 
-/// Env var holding the ceiling for reporter-supplied usage discounts.
-pub const INTERNAL_USAGE_MAX_DISCOUNT_ENV: &str = "INTERNAL_USAGE_MAX_DISCOUNT";
-
-/// Default ceiling for reporter-supplied usage discounts (50% off).
-pub const DEFAULT_INTERNAL_USAGE_MAX_DISCOUNT: f64 = 0.5;
-
 /// Environment variable setting the minimum E2EE protocol version accepted.
 pub const MIN_E2EE_VERSION_ENV: &str = "CLOUD_API_MIN_E2EE_VERSION";
 
@@ -512,29 +495,6 @@ fn parse_min_e2ee_version(raw: Option<&str>) -> Result<u8, String> {
     let value = raw.trim().parse::<u8>().map_err(|_| invalid())?;
     if !matches!(value, 1..=4) {
         return Err(invalid());
-    }
-    Ok(value)
-}
-
-/// Parse `INTERNAL_USAGE_MAX_DISCOUNT`: unset means the default; a set value
-/// must be a finite number in `[0, 1)`.
-fn parse_internal_usage_max_discount(raw: Option<&str>) -> Result<f64, String> {
-    let Some(raw) = raw else {
-        return Ok(DEFAULT_INTERNAL_USAGE_MAX_DISCOUNT);
-    };
-    let invalid =
-        || format!("{INTERNAL_USAGE_MAX_DISCOUNT_ENV} must be a number in the range [0, 1)");
-    let value = raw.trim().parse::<f64>().map_err(|_| invalid())?;
-    if !value.is_finite() || !(0.0..1.0).contains(&value) {
-        return Err(invalid());
-    }
-    // Discounts are compared in basis points, so a ceiling finer than one
-    // basis point would silently allow the next value up.
-    let scaled = value * 10_000.0;
-    if (scaled - scaled.round()).abs() > 1e-6 {
-        return Err(format!(
-            "{INTERNAL_USAGE_MAX_DISCOUNT_ENV} must be a multiple of 0.0001"
-        ));
     }
     Ok(value)
 }
@@ -1580,7 +1540,6 @@ mod tests {
             },
             inference_api_key: Some("sentinel-inference-api-key".to_string()),
             internal_usage_token: Some("sentinel-internal-usage-token".to_string()),
-            internal_usage_max_discount: DEFAULT_INTERNAL_USAGE_MAX_DISCOUNT,
             min_e2ee_version: DEFAULT_MIN_E2EE_VERSION,
             logging: LoggingConfig::default(),
             dstack_client: DstackClientConfig {
@@ -2677,44 +2636,6 @@ impl Default for OtlpConfig {
             instance_id: None,
             traces_enabled: false,
             traces_sample_ratio: DEFAULT_TRACES_SAMPLE_RATIO,
-        }
-    }
-}
-
-#[cfg(test)]
-mod internal_usage_max_discount_tests {
-    use super::{parse_internal_usage_max_discount, DEFAULT_INTERNAL_USAGE_MAX_DISCOUNT};
-
-    #[test]
-    fn unset_uses_the_default() {
-        assert_eq!(
-            parse_internal_usage_max_discount(None).unwrap(),
-            DEFAULT_INTERNAL_USAGE_MAX_DISCOUNT
-        );
-    }
-
-    #[test]
-    fn accepts_values_in_the_unit_interval() {
-        assert_eq!(parse_internal_usage_max_discount(Some("0")).unwrap(), 0.0);
-        assert_eq!(
-            parse_internal_usage_max_discount(Some(" 0.25 ")).unwrap(),
-            0.25
-        );
-        assert_eq!(
-            parse_internal_usage_max_discount(Some("0.9999")).unwrap(),
-            0.9999
-        );
-    }
-
-    #[test]
-    fn rejects_everything_else() {
-        for bad in [
-            "1", "1.5", "-0.1", "nan", "inf", "twenty", "0.12345", "0.10005",
-        ] {
-            assert!(
-                parse_internal_usage_max_discount(Some(bad)).is_err(),
-                "{bad}"
-            );
         }
     }
 }

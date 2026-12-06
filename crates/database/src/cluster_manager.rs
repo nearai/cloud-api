@@ -570,5 +570,5 @@ mod tests {
 
     // The success-path regression test (a startup pool handle following a
     // leader change to a live Postgres) needs a real database and lives in the
-    // e2e suite: crates/api/tests/e2e_all/patroni_failover.rs.
+    // database tests: crates/database/tests/patroni_failover.rs.
 }

@@ -16,16 +16,28 @@ subscriber are process-wide, and nextest gives each test its own process.
 |---|---|
 | `cp.rs` | `MockCp` (wiremock) and one typed fixture per call cloud-api makes: key admission (`POST /v1/check_api_key`, full and identity scope), catalog (`models`, `model-lookup`, `model-names`, `model-access`), chat signatures (`GET`, `PUT`). A unit test decodes each fixture with the production type. |
 | `stack.rs` | Builds the app: uninitialized pool, platform client pointed at the mock, mock inference provider, in-memory usage queue. |
-| `admission.rs` | Verdicts: valid, revoked, no credit, outage, timeout, malformed answer, model allow-list, identity scope. |
+| `admission.rs` | Verdicts: valid, revoked, no credit, outage, timeout, malformed answer, model allow-list, identity scope, an inactive key, workspace or organization. |
+| `check_api_key.rs` | `POST /v1/check_api_key`: the platform's verdict and ids, refusals, and that key checks do not count against the per-key inference limit. |
+| `attestation_auth.rs` | Which attestation routes need a key, and the identity scope of the optional key. |
 | `completions.rs` | Chat, streamed chat, text completions, aliases, model list, error codes. |
-| `usage_events.rs` | Event shape and emission, a refusing queue. |
+| `streaming.rs` | Usage chunks of a stream (none unless asked, one final chunk, none after an error), the estimate for a stream without provider usage, cached tokens, the first upstream chunk and error. |
+| `request_priority.rs` | The granted priority reaches the provider; the client's does not. |
+| `usage_events.rs` | Event shape and emission, a refusing queue, the serving provider's tier. |
+| `usage_routes.rs` | Every metered route publishes one message under the id it returns, with its signatures, and makes one admission call. |
+| `billing_records.rs` | The unit and id of each non-chat route's message, retry or fail-closed on a refused message, the zero-unit 502, the auto-redact charge, System One. |
+| `privacy_settlement.rs` | Error mapping and billed tokens of privacy classify and redact. |
+| `internal_usage.rs` | `POST /v1/internal/usage`: service token and body validation. |
+| `removed_routes.rs` | The announced-removed account and billing endpoints answer 410 through the assembled app, with and without credentials; their CORS preflight matches other routes. |
+| `retired_routes.rs` | Routes removed from the service answer the generic 404. |
 | `signatures.rs` | Signatures on the event, reads with the caller's key. |
-| `zdr_canary.rs` | A token per field (content, key, headers, query) must not reach logs, metrics, the usage queue or any outbound call (chat, streamed and failing chat, text completions, `/v1/messages`, a bad body, an unknown key). Pins each request's platform calls as an exact multiset. Its header lists the paths it does not cover. |
+| `zdr_canary.rs` | A token per field (content, key, headers, query) must not reach logs, metrics, the usage queue or any outbound call (chat, streamed and failing chat, text completions, `/v1/messages`, rerank and a failing rerank, a bad body, an unknown key). Pins each request's platform calls as an exact multiset. Its header lists the paths it does not cover. |
 
 `MockCp::assert_only_calls` checks the platform calls made per request against an allow-list
 (`TODAY_PER_REQUEST_CALLS`). Shrink the list as calls are removed from the request path.
 `MockCp::assert_calls_since` pins the exact calls of one request, so a repeated admission or a
-per-item lookup (N+1) fails.
+per-item lookup (N+1) fails. `Stack::admitted_once` (and `chat_once`, `post_once`) sends a request
+and pins its calls to one admission plus the catalog reads and signature write allowed today; the
+ported streaming, billing, privacy and usage route tests send every request through it.
 
 ## Seams
 
@@ -38,5 +50,11 @@ per-item lookup (N+1) fails.
   (`Database::from_config(..).expect(..)`), the admin-settings load (the service starts against
   the closed pool and keeps its defaults), `list_restricted_model_access` (local read),
   and the local fallback for a signature read when the platform cannot answer.
-- Tests that need those, or the management plane (organizations, workspaces, keys, credits,
-  OAuth), stay in `e2e_all` with the database.
+- The tests that drove the app through local key authentication and the usage database
+  (`e2e_all`) were deleted. The catalog and pool code they exercised
+  keeps its unit tests beside the code; end-to-end cover returns when routing comes from the
+  admission answer.
+
+## Coverage the deleted database tier gave and this tier does not yet
+
+Behaviours that only the deleted Postgres tier exercised end to end and that the mock tier does not yet cover: gateway signatures over the exact JSON/SSE bytes (hash check is by shape only in `signatures.rs`), provider-signature retention, no signature on an E2EE stream without `[DONE]`, pin release on stream drop; encrypted chat (18 tests, helper-level units remain); provider failover and error mapping (kill-switch failover, first-verification hang, 429/500 -> 502/400); body-hash limit, audio, rerank/score, embeddings. ITA token and report routes keep route unit tests.

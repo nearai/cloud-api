@@ -8,7 +8,7 @@
 
 use crate::common::E2E_QWEN_MODEL_NAME as MODEL;
 use crate::records::qty;
-use crate::stack::Stack;
+use crate::stack::{Stack, StackOptions};
 use inference_providers::mock::ResponseTemplate;
 use inference_providers::CompletionError;
 use serde_json::{json, Value};
@@ -118,6 +118,8 @@ fn assert_one_final(record: &Value) {
 /// A cancelled request whose provider reports no usage is billed the input estimate and no
 /// output, as a client abort priced on the input only.
 fn assert_estimate_billed(record: &Value) {
+    // A cancel is never free: the final carries a non-zero input and a non-zero price.
+    assert!(estimate() > 0);
     let payload = &record["payload"];
     assert_eq!(payload["status"], "client_cancelled", "{record}");
     assert_eq!(payload["outcome"], "aborted_client", "{record}");
@@ -201,13 +203,9 @@ async fn a_pre_first_byte_cancel_the_provider_serves_is_billed_once() {
     assert_eq!(counts[0].0, "pre_first_byte");
 }
 
-/// The client closes its connection in the middle of a stream: what was measured is billed as a
-/// client abort, in one final.
-#[tokio::test]
-async fn a_mid_stream_disconnect_is_billed_once() {
-    let stack = Stack::start().await;
-    let (key, _) = stack.tenant("cancel-mid").await;
-    // The provider sends two events and holds the rest, so the client is mid-stream.
+/// Opens a stream over a real connection, reads its first chunk and closes the connection
+/// while the provider holds the rest: the client left in the middle of the stream.
+async fn leave_mid_stream(stack: &Stack, key: &str) {
     let hold = Arc::new(Semaphore::new(0));
     stack
         .provider
@@ -219,7 +217,7 @@ async fn a_mid_stream_disconnect_is_billed_once() {
     let base = stack.listen().await;
     let mut response = reqwest::Client::new()
         .post(format!("{base}/v1/chat/completions"))
-        .bearer_auth(&key)
+        .bearer_auth(key)
         .header("User-Agent", crate::stack::MOCK_USER_AGENT)
         .json(&body(true))
         .send()
@@ -233,12 +231,45 @@ async fn a_mid_stream_disconnect_is_billed_once() {
         .expect("a first chunk");
     assert!(!first.is_empty());
     drop(response);
+}
+
+/// The client closes its connection in the middle of a stream: what was measured is billed as a
+/// client abort, in one final.
+#[tokio::test]
+async fn a_mid_stream_disconnect_is_billed_once() {
+    let stack = Stack::start().await;
+    let (key, _) = stack.tenant("cancel-mid").await;
+    leave_mid_stream(&stack, &key).await;
 
     let records = stack.published_exactly(1).await;
     let record = &records[0];
     assert_eq!(record["payload"]["status"], "client_cancelled", "{record}");
     assert_eq!(record["payload"]["outcome"], "aborted_client", "{record}");
     assert!(qty(record, "input_tokens").unwrap() > 0);
+    assert_one_final(record);
+    assert_eq!(
+        cancelled_counts(&stack, 1).await,
+        vec![("mid_stream".to_string(), "provider".to_string())]
+    );
+}
+
+/// Switching the output estimate off does not make a disconnect free: the input the provider
+/// took is still billed, so a loop of cancels cannot draw provider work for nothing.
+#[tokio::test]
+async fn a_mid_stream_disconnect_with_output_estimates_off_still_bills_the_input() {
+    let stack = Stack::start_with(StackOptions {
+        estimate_incomplete_streams: Some(false),
+        ..StackOptions::default()
+    })
+    .await;
+    let (key, _) = stack.tenant("cancel-mid-off").await;
+    leave_mid_stream(&stack, &key).await;
+
+    let records = stack.published_exactly(1).await;
+    let record = &records[0];
+    assert_eq!(record["payload"]["status"], "client_cancelled", "{record}");
+    assert!(qty(record, "input_tokens").unwrap() > 0, "{record}");
+    assert!(record["payload"]["gross_nano"].as_i64().unwrap() > 0);
     assert_one_final(record);
     assert_eq!(
         cancelled_counts(&stack, 1).await,

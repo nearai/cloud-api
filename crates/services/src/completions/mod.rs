@@ -390,11 +390,15 @@ where
                 )
             }
             None => {
-                // Keep the existing provider-error policy. A stream with no
-                // parsed response gives us no evidence of billable execution.
-                if !self.usage_estimate_incomplete_streams
-                    || self.last_error.is_some()
-                    || (self.last_chat_id.is_none() && self.streamed_output_bytes == 0)
+                // A stream with no parsed response gives us no evidence of billable
+                // execution. Once the provider has answered, what it charges is billed
+                // whatever cut the stream short (a client that left, a provider error): the
+                // input estimate always, and the byte estimate of the output unless it is
+                // switched off. A stream that ended cleanly with no usage report is billed
+                // only while estimates are on.
+                let finished_clean = self.stream_completed && self.last_error.is_none();
+                if (self.last_chat_id.is_none() && self.streamed_output_bytes == 0)
+                    || (finished_clean && !self.usage_estimate_incomplete_streams)
                 {
                     mark_unknown();
                     return;
@@ -407,12 +411,13 @@ where
                     (tokens, _) => tokens,
                 };
                 let input_tokens = i32::try_from(estimated_input).unwrap_or(i32::MAX);
-                let output_tokens = if self.streamed_output_bytes == 0 {
-                    0
-                } else {
-                    i32::try_from(estimate_tokens_from_bytes(self.streamed_output_bytes))
-                        .unwrap_or(i32::MAX)
-                };
+                let output_tokens =
+                    if self.streamed_output_bytes == 0 || !self.usage_estimate_incomplete_streams {
+                        0
+                    } else {
+                        i32::try_from(estimate_tokens_from_bytes(self.streamed_output_bytes))
+                            .unwrap_or(i32::MAX)
+                    };
                 (input_tokens, output_tokens, 0, 0, 0, true)
             }
         };
@@ -3488,6 +3493,48 @@ mod tests {
         assert!(record.payload.admission.is_final);
     }
 
+    /// Switching the output estimate off does not make a dropped stream free: the provider
+    /// had answered, so the input estimate of its admission is billed, with no output.
+    #[tokio::test]
+    async fn a_dropped_stream_with_output_estimates_off_is_billed_the_input_estimate() {
+        let installed = crate::usage_sink::test_support::install_sink(3);
+        let ticket = crate::usage_sink::test_support::test_ticket(&installed);
+        let mut stream =
+            terminal_test_stream(vec![Ok(usage_test_chunk(Some("hello"), None, None, None))]);
+        stream.budget_id = None;
+        stream.organization_id = crate::usage_sink::test_support::ORG;
+        stream.usage_ticket = Some(ticket);
+        stream.estimated_input_tokens = 0;
+        stream.usage_estimate_incomplete_streams = false;
+        assert!(stream.next().await.unwrap().is_ok());
+        drop(stream);
+        let _published = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let sent = installed
+                    .sink
+                    .sent_to(crate::usage_sink::Destination::Usage);
+                if !sent.is_empty() {
+                    return sent;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the final is published");
+        crate::detached::join().await;
+        let sent = installed
+            .sink
+            .sent_to(crate::usage_sink::Destination::Usage);
+        assert_eq!(sent.len(), 1, "exactly one final");
+        let record = crate::usage_sink::test_support::usage_of(&sent[0]);
+        assert_eq!(
+            record.payload.meters[0].qty,
+            crate::usage_sink::test_support::ESTIMATE
+        );
+        assert_eq!(record.payload.meters[1].qty, 0, "no output estimate");
+        assert!(record.payload.admission.is_final);
+    }
+
     #[tokio::test]
     async fn a_stream_record_keys_its_database_row_by_the_provider_id_when_no_destination_is_installed(
     ) {
@@ -3755,7 +3802,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stream_provider_error_after_content_records_no_usage() {
+    async fn stream_provider_error_after_content_bills_the_input_estimate() {
         use crate::test_utils::CapturingUsageService;
 
         let usage_service = Arc::new(CapturingUsageService::new());
@@ -3771,11 +3818,18 @@ mod tests {
         drop(stream);
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        assert!(usage_service.get_requests().is_empty());
+        // The provider had answered: the input estimate is billed whatever cut the stream.
+        let requests = usage_service.get_requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].input_tokens, 7);
+        assert_eq!(
+            requests[0].stop_reason,
+            Some(crate::usage::StopReason::ProviderError)
+        );
     }
 
     #[tokio::test]
-    async fn incomplete_stream_estimate_kill_switch() {
+    async fn incomplete_stream_estimate_kill_switch_keeps_the_input_estimate() {
         use crate::test_utils::CapturingUsageService;
 
         let usage_service = Arc::new(CapturingUsageService::new());
@@ -3786,11 +3840,15 @@ mod tests {
         assert!(stream.next().await.is_some());
         drop(stream);
         tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(usage_service.get_requests().is_empty());
+        // Only the output estimate is switched off: the input the provider took is billed.
+        let requests = usage_service.get_requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].input_tokens, 7);
+        assert_eq!(requests[0].output_tokens, 0);
     }
 
     #[tokio::test]
-    async fn stream_provider_error_after_role_only_chunk_records_no_usage() {
+    async fn stream_provider_error_after_role_only_chunk_bills_the_input_estimate() {
         use crate::test_utils::CapturingUsageService;
 
         let usage_service = Arc::new(CapturingUsageService::new());
@@ -3806,7 +3864,14 @@ mod tests {
         drop(stream);
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        assert!(usage_service.get_requests().is_empty());
+        // The provider had answered: the input estimate is billed whatever cut the stream.
+        let requests = usage_service.get_requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].input_tokens, 7);
+        assert_eq!(
+            requests[0].stop_reason,
+            Some(crate::usage::StopReason::ProviderError)
+        );
     }
 
     #[tokio::test]

@@ -182,6 +182,9 @@ pub(crate) fn verify_internal_usage_token(
     }
 }
 
+/// The largest report body read (the size an extractor would have accepted by default).
+const INTERNAL_USAGE_MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+
 /// Record usage from a trusted internal reporter.
 ///
 /// Auth: `Authorization: Bearer <CLOUD_API_USAGE_TOKEN>`. The endpoint is
@@ -193,17 +196,37 @@ pub(crate) fn verify_internal_usage_token(
 /// unreachable is 503 `usage_unavailable`. Nothing is priced, recorded or published here.
 pub async fn record_usage_internal(
     State(app_state): State<AppState>,
-    headers: HeaderMap,
-    body: axum::body::Bytes,
+    request: axum::extract::Request,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
-    // Auth before anything reads the body, so a disabled endpoint stays 503 and an
-    // unauthenticated caller learns nothing about the body.
+    use http_body_util::BodyExt;
+    let (parts, body) = request.into_parts();
+    let headers = parts.headers;
+    // Auth before anything reads the body (an extractor would buffer it first), so a disabled
+    // endpoint stays 503 and an unauthenticated caller costs no buffering and learns nothing
+    // about the body.
     if let Err(error) =
         verify_internal_usage_token(&headers, app_state.config.internal_usage_token.as_deref())
     {
         return error.into_response();
     }
+    let body = match http_body_util::Limited::new(body, INTERNAL_USAGE_MAX_BODY_BYTES)
+        .collect()
+        .await
+    {
+        Ok(collected) => collected.to_bytes(),
+        Err(e) if e.is::<http_body_util::LengthLimitError>() => {
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                ResponseJson(ErrorResponse::new(
+                    "Request body exceeds the maximum allowed size".to_string(),
+                    "invalid_request_error".to_string(),
+                )),
+            )
+                .into_response();
+        }
+        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+    };
     // The verified header, as received (never logged).
     let Some(authorization) = headers
         .get(axum::http::header::AUTHORIZATION)

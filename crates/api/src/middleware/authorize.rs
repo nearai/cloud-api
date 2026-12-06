@@ -298,6 +298,11 @@ fn refusal(denial: &AdmitDenied, input: &AdmitInput, request_id: Uuid) -> AuthRe
             "No credits available. Please purchase credits to use the API.",
             "no_credits",
         ),
+        ErrorCode::ApiKeyLimitExceeded => AuthRejection::new(
+            StatusCode::PAYMENT_REQUIRED,
+            "API key spend limit exceeded.",
+            "api_key_limit_exceeded",
+        ),
         ErrorCode::InsufficientBudget => AuthRejection::new(
             StatusCode::PAYMENT_REQUIRED,
             "Credit limit exceeded. Please purchase more credits.",
@@ -377,6 +382,7 @@ fn code_label(code: ErrorCode) -> &'static str {
         ErrorCode::KeyRevoked => "key_revoked",
         ErrorCode::Inactive => "inactive",
         ErrorCode::BudgetExhausted => "budget_exhausted",
+        ErrorCode::ApiKeyLimitExceeded => "api_key_limit_exceeded",
         ErrorCode::Debt => "debt",
         ErrorCode::LimitZero => "limit_zero",
         ErrorCode::InsufficientBudget => "insufficient_budget",

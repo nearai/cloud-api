@@ -47,6 +47,7 @@ async fn each_denial_is_one_admit_call_mapped_to_todays_refusal_and_never_dispat
                 402,
                 match code {
                     ErrorCode::LimitZero => "no_limit_configured",
+                    ErrorCode::ApiKeyLimitExceeded => "api_key_limit_exceeded",
                     ErrorCode::InsufficientBudget => "insufficient_credits",
                     _ => "no_credits",
                 },
@@ -86,6 +87,18 @@ async fn each_denial_is_one_admit_call_mapped_to_todays_refusal_and_never_dispat
             retry,
             "{code:?}"
         );
+        if code == ErrorCode::ApiKeyLimitExceeded {
+            // Today's refusal for a key at its limit: type and text (no code field).
+            assert_eq!(
+                response.json::<Value>()["error"],
+                serde_json::json!({
+                    "message": "API key spend limit exceeded.",
+                    "type": "api_key_limit_exceeded",
+                    "param": null,
+                    "code": null
+                })
+            );
+        }
         if code == ErrorCode::ContextLengthExceeded {
             let body = response.json::<Value>();
             assert_eq!(body["error"]["code"], "context_length_exceeded");

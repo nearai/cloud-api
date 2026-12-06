@@ -233,7 +233,7 @@ async fn an_error_or_an_unusable_answer_keeps_the_last_good_copy() {
     stack
         .cp
         .runtime_config
-        .serve(json!({"version": 4, "client": {"config_poll_secs": 1}}));
+        .serve_refused(json!({"version": 4, "client": {"config_poll_secs": 1}}));
     eventually(Duration::from_secs(5), "the refused document", || async {
         refreshes(&stack, "error", Some("decode")) >= 1
     })
@@ -255,7 +255,7 @@ async fn an_error_or_an_unusable_answer_keeps_the_last_good_copy() {
         runtime_config(5, json!({"tinfoil_trust": {"router_sigstore": "no"}}), 1),
     ];
     for (n, doc) in invalid.into_iter().enumerate() {
-        stack.cp.runtime_config.serve(doc);
+        stack.cp.runtime_config.serve_refused(doc);
         eventually(Duration::from_secs(5), "the refused document", || async {
             refreshes(&stack, "error", Some("invalid")) + refreshes(&stack, "error", Some("decode"))
                 > 1 + n
@@ -442,8 +442,9 @@ async fn a_request_never_reads_the_configuration() {
             "request {round} read the runtime configuration: {raw:?}"
         );
     }
-    // The five-minute poll does not fire meanwhile.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // The requests' own background work is done, and none of it read the configuration. (The
+    // five-minute poll is the only other caller, and it is not due.)
+    stack.settled().await;
     assert_eq!(
         stack
             .cp

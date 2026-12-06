@@ -14,7 +14,7 @@ subscriber are process-wide, and nextest gives each test its own process.
 
 | File | Role |
 |---|---|
-| `cp.rs` | `MockCp` (wiremock) and one typed fixture per call cloud-api makes: key admission (`POST /v1/check_api_key`, full and identity scope), catalog (`models`, `model-lookup`, `model-names`, `model-access`), chat signatures (`GET`, `PUT`). A unit test decodes each fixture with the production type. |
+| `cp.rs` | `MockCp` (wiremock) and one typed fixture per call cloud-api makes: key admission (`POST /v1/check_api_key`, full and identity scope), catalog (`models`, `model-lookup`, `model-names`, `model-access`), chat signatures (`GET`, `PUT`; the mock stores what is written and answers reads from it). A unit test decodes each fixture with the production type. |
 | `stack.rs` | Builds the app: uninitialized pool, platform client pointed at the mock, mock inference provider, in-memory usage queue. |
 | `admission.rs` | Verdicts: valid, revoked, no credit, outage, timeout, malformed answer, model allow-list, identity scope, an inactive key, workspace or organization. |
 | `check_api_key.rs` | `POST /v1/check_api_key`: the platform's verdict and ids, refusals, and that key checks do not count against the per-key inference limit. |
@@ -29,6 +29,7 @@ subscriber are process-wide, and nextest gives each test its own process.
 | `internal_usage.rs` | `POST /v1/internal/usage`: service token and body validation. |
 | `removed_routes.rs` | The announced-removed account and billing endpoints answer 410 through the assembled app, with and without credentials; their CORS preflight matches other routes. |
 | `retired_routes.rs` | Routes removed from the service answer the generic 404. |
+| `signature_sync.rs` | Signatures are written with `PUT /v1/internal/chat-signatures` under the caller's key before each signed route's response ends (readable at once through `GET /v1/signature/{id}`, served from what the mock stored); a slow, failing or breaker-open write falls back to the usage message without adding latency past the deadline; a response signature with nowhere to fall back is counted failed. |
 | `signatures.rs` | Signatures on the event, reads with the caller's key. |
 | `zdr_canary.rs` | A token per field (content, key, headers, query) must not reach logs, metrics, the usage queue or any outbound call (chat, streamed and failing chat, text completions, `/v1/messages`, rerank and a failing rerank, a bad body, an unknown key). Pins each request's platform calls as an exact multiset. Its header lists the paths it does not cover. |
 

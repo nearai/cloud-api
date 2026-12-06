@@ -2,7 +2,7 @@
 //! cloud-api does with it, with the inference provider never reached on a refusal.
 
 use crate::common::E2E_QWEN_MODEL_NAME as MODEL;
-use crate::cp::{key, GrantFixture, TODAY_PER_REQUEST_CALLS};
+use crate::cp::{key, signed_completion_calls, GrantFixture};
 use crate::stack::{Stack, StackOptions};
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -36,14 +36,21 @@ async fn an_admitted_key_reaches_the_provider_with_the_platforms_identity() {
     assert_eq!(usage["organization_id"], grant.organization_id.to_string());
     assert_eq!(usage["workspace_id"], grant.workspace_id.to_string());
     assert_eq!(usage["api_key_id"], grant.api_key_id.to_string());
-    stack.cp.assert_only_calls(0, TODAY_PER_REQUEST_CALLS).await;
+    stack
+        .cp
+        .assert_only_calls(0, &signed_completion_calls())
+        .await;
 
-    // Once the catalog is cached, a request costs the platform exactly one admission call.
+    // Once the catalog is cached, a request costs the platform one admission call and the
+    // write of its signatures.
     let mark = stack.cp.mark().await;
     assert_eq!(stack.chat(&api_key, hello()).await.status_code(), 200);
     stack
         .cp
-        .assert_calls_since(mark, &["POST /v1/check_api_key"])
+        .assert_calls_since(
+            mark,
+            &["POST /v1/check_api_key", "PUT /v1/internal/chat-signatures"],
+        )
         .await;
 }
 

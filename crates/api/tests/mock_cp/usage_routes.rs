@@ -1,6 +1,7 @@
 //! Every metered route publishes exactly one usage message per request, and the id the
 //! client sees in the `inference-id` header is the id of that message. The routes that sign
-//! their output carry the signatures in the same message.
+//! their output write the signatures to the platform before the response ends, so their
+//! message does not carry them (`signature_sync` covers the fallback to the message).
 
 use crate::common::E2E_QWEN_MODEL_NAME as MODEL;
 use crate::cp::CatalogModelFixture;
@@ -143,6 +144,7 @@ async fn every_metered_route_publishes_one_message_under_the_id_it_returns() {
 
     let cases = cases();
     for (index, case) in cases.iter().enumerate() {
+        let mark = stack.cp.mark().await;
         // One admission call per request on every metered route, and nothing else after it.
         let response = stack
             .admitted_once(
@@ -189,14 +191,24 @@ async fn every_metered_route_publishes_one_message_under_the_id_it_returns() {
             "{}",
             case.name
         );
-        let signatures = message["usage"]["signatures"].as_array();
-        if case.signs {
-            assert!(
-                signatures.is_some_and(|s| !s.is_empty()),
-                "{}: the message carries its signatures",
-                case.name
-            );
-        }
+        let writes = stack
+            .cp
+            .outbound_since(mark)
+            .await
+            .iter()
+            .filter(|call| call.starts_with("PUT"))
+            .count();
+        assert_eq!(
+            writes > 0,
+            case.signs,
+            "{}: a signing route writes its signatures",
+            case.name
+        );
+        assert!(
+            message["usage"]["signatures"].is_null(),
+            "{}: a written signature does not ride the message",
+            case.name
+        );
     }
     let all = stack.published_exactly(cases.len()).await;
     let mut ids: Vec<&Value> = all.iter().map(|m| &m["usage"]["inference_id"]).collect();

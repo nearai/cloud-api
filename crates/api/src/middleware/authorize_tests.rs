@@ -195,7 +195,7 @@ fn each_code_gives_todays_exact_response() {
     let unavailable = "Key verification is temporarily unavailable";
     let internal = "Internal server error";
     // (code, status, type, message, Retry-After from the denial's 2.5 s hint)
-    let table: [(ErrorCode, u16, &str, &str, Option<u64>); 19] = [
+    let table: [(ErrorCode, u16, &str, &str, Option<u64>); 20] = [
         (
             ErrorCode::InvalidKey,
             401,
@@ -222,6 +222,13 @@ fn each_code_gives_todays_exact_response() {
             402,
             "no_credits",
             "No credits available. Please purchase credits to use the API.",
+            None,
+        ),
+        (
+            ErrorCode::ApiKeyLimitExceeded,
+            402,
+            "api_key_limit_exceeded",
+            "API key spend limit exceeded.",
             None,
         ),
         (

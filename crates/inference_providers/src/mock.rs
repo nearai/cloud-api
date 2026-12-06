@@ -841,6 +841,8 @@ pub struct MockProvider {
     models: Vec<ModelInfo>,
     /// Map of chat_id to (request_hash, response_hash) for signature generation
     signature_hashes: Arc<RwLock<std::collections::HashMap<String, SignatureHashes>>>,
+    /// Signatures in the form a TEE provider returns them, which the usage queue accepts.
+    provider_tee_signatures: Arc<std::sync::atomic::AtomicBool>,
     /// Configuration for conditional responses (thread-safe)
     config: Arc<Mutex<MockConfig>>,
     /// Last chat completion params received (for test assertions)
@@ -999,6 +1001,7 @@ impl MockProvider {
         Self {
             models,
             signature_hashes: Arc::new(RwLock::new(std::collections::HashMap::new())),
+            provider_tee_signatures: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             config: Arc::new(Mutex::new(MockConfig {
                 expectations: Vec::new(),
                 default_response: ResponseTemplate::new("1. 2. 3."),
@@ -1044,6 +1047,7 @@ impl MockProvider {
         Self {
             models: vec![],
             signature_hashes: Arc::new(RwLock::new(std::collections::HashMap::new())),
+            provider_tee_signatures: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             config: Arc::new(Mutex::new(MockConfig {
                 expectations: Vec::new(),
                 default_response: ResponseTemplate::new("1. 2. 3."),
@@ -1087,6 +1091,7 @@ impl MockProvider {
         Self {
             models,
             signature_hashes: Arc::new(RwLock::new(std::collections::HashMap::new())),
+            provider_tee_signatures: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             config: Arc::new(Mutex::new(MockConfig {
                 expectations: Vec::new(),
                 default_response: ResponseTemplate::new("1. 2. 3."),
@@ -1229,6 +1234,13 @@ impl MockProvider {
             .lock()
             .map(|algos| algos.clone())
             .unwrap_or_default()
+    }
+
+    /// Makes `get_signature` answer in the form a TEE provider does: a text of model id and
+    /// two hashes, a hex address and a full-length hex signature.
+    pub fn use_provider_tee_signatures(&self) {
+        self.provider_tee_signatures
+            .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Register request and response hashes for a chat_id
@@ -2105,6 +2117,23 @@ impl crate::InferenceProvider for MockProvider {
     ) -> Result<ChatSignature, CompletionError> {
         self.record_tracing("get_signature");
         let signing_algo = signing_algo.unwrap_or_else(|| "ecdsa".to_string());
+
+        if self
+            .provider_tee_signatures
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            let hashes = self.signature_hashes.read().await;
+            let (request_hash, response_hash) = hashes
+                .get(chat_id)
+                .map(|h| (h.request_hash.clone(), h.response_hash.clone()))
+                .unwrap_or_else(|| ("a".repeat(64), "b".repeat(64)));
+            return Ok(ChatSignature {
+                text: format!("mock-model:{request_hash}:{response_hash}"),
+                signature: format!("0x{}", "c".repeat(130)),
+                signing_address: format!("0x{}", "d".repeat(40)),
+                signing_algo,
+            });
+        }
 
         // Check if we have registered hashes for this chat_id
         let hashes = self.signature_hashes.read().await;

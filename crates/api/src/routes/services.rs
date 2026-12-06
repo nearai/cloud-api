@@ -1,5 +1,4 @@
 //! Public GET /v1/services and GET /v1/services/{service_name} — no auth required.
-//! Used by chat-api to fetch web_search pricing (cost_per_unit).
 
 use crate::models::{ErrorResponse, ServiceListResponse, ServiceResponse};
 use crate::routes::common::{self, validate_limit_offset};
@@ -102,7 +101,7 @@ pub async fn list_services(
     get,
     path = "/v1/services/{service_name}",
     tag = "Services",
-    params(("service_name" = String, Path, description = "Service name (e.g. web_search)")),
+    params(("service_name" = String, Path, description = "Service name")),
     responses(
         (status = 200, description = "Service details", body = ServiceResponse),
         (status = 404, description = "Service not found", body = ErrorResponse),

@@ -306,7 +306,8 @@ pub async fn audio_transcriptions(
                 }
             };
 
-            let inference_id = uuid::Uuid::new_v4();
+            let minted_inference_id = services::usage_sink::mint();
+            let inference_id = minted_inference_id.unwrap_or_else(uuid::Uuid::new_v4);
             let usage_request = services::usage::RecordUsageServiceRequest {
                 budget_id: budget.id().await.ok().flatten(),
                 input_tokens: duration_seconds, // Bill by duration in seconds
@@ -323,17 +324,20 @@ pub async fn audio_transcriptions(
                 )
             };
 
-            // Record usage synchronously - fail the request if usage recording fails
-            if app_state
-                .usage_service
-                .record_usage(usage_request)
-                .await
-                .is_err()
+            // Publish usage synchronously - fail the request if publishing fails
+            if services::usage_sink::record(
+                app_state.usage_service.as_ref(),
+                usage_request,
+                minted_inference_id,
+                &model.model_name,
+            )
+            .await
+            .is_err()
             {
                 tracing::error!(
                     %organization_id,
                     %workspace_id,
-                    "Failed to record audio transcription usage"
+                    "Failed to publish audio transcription usage"
                 );
                 return (
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -350,7 +354,7 @@ pub async fn audio_transcriptions(
                 %organization_id,
                 %workspace_id,
                 duration_seconds,
-                "Audio transcription completed and usage recorded successfully"
+                "Audio transcription completed and usage published"
             );
 
             let response = if requested_response_format.as_deref() == Some("text") {

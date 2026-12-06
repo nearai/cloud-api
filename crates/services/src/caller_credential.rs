@@ -30,9 +30,20 @@ where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
-    match current_caller_credential() {
-        Some(token) => tokio::spawn(with_caller_credential(token, fut)),
-        None => tokio::spawn(fut),
+    // The platform decision of the request travels with the key.
+    match (
+        current_caller_credential(),
+        crate::request_policy::current_request_policy(),
+    ) {
+        (Some(token), Some(policy)) => tokio::spawn(with_caller_credential(
+            token,
+            crate::request_policy::with_request_policy(policy, fut),
+        )),
+        (Some(token), None) => tokio::spawn(with_caller_credential(token, fut)),
+        (None, Some(policy)) => {
+            tokio::spawn(crate::request_policy::with_request_policy(policy, fut))
+        }
+        (None, None) => tokio::spawn(fut),
     }
 }
 

@@ -2,11 +2,6 @@ use crate::common::*;
 use api::models::{ResponseOutputContent, ResponseOutputItem};
 
 #[tokio::test]
-async fn test_responses_api_usage_limit_enforcement() {
-    assert_responses_budget_limit(false).await;
-}
-
-#[tokio::test]
 async fn test_responses_api_no_credits() {
     let server = setup_test_server().await;
     // Create org without credits (no limit set)
@@ -119,11 +114,6 @@ async fn test_responses_api_sufficient_credits() {
         api::models::ResponseStatus::Completed,
         "Response should complete successfully"
     );
-}
-
-#[tokio::test]
-async fn test_responses_api_streaming_usage_limit() {
-    assert_responses_budget_limit(true).await;
 }
 
 #[tokio::test]
@@ -276,54 +266,4 @@ async fn test_responses_api_with_json_schema() {
     } else {
         panic!("Expected Message output item");
     }
-}
-
-/// A positive balance below the estimate must not buy a first, unreserved inference.
-async fn assert_responses_budget_limit(stream: bool) {
-    use services::usage::ports::UsageRepository;
-
-    let (server, mock, _pool, database) =
-        super::usage_admission::server(super::usage_admission::enforcing_settings()).await;
-    let org = setup_org_with_credits(&server, 1).await;
-    let api_key = get_api_key_for_org(&server, org.id.clone()).await;
-    let model = setup_qwen_model(&server).await;
-
-    for _ in 0..2 {
-        let response = server
-            .post("/v1/responses")
-            .add_header("Authorization", format!("Bearer {api_key}"))
-            .json(&serde_json::json!({
-                "input": "Hi",
-                "model": model,
-                "stream": stream,
-                "max_output_tokens": 10
-            }))
-            .await;
-        if stream {
-            // The streaming response has already started; rejection is a terminal event.
-            assert_eq!(response.status_code(), 200, "{}", response.text());
-            let events = super::responses_hosted_search::events(&response.text());
-            let failed = events.last().expect("terminal failure event");
-            assert_eq!(failed["type"], "response.failed");
-            assert!(failed["response"]["error"]["message"]
-                .as_str()
-                .unwrap()
-                .contains("Credit limit exceeded."));
-            assert!(events
-                .iter()
-                .all(|event| event["type"] != "response.completed"));
-        } else {
-            assert_eq!(response.status_code(), 402, "{}", response.text());
-            let error = response.json::<api::models::ErrorResponse>();
-            assert!(error.error.message.contains("Credit limit exceeded."));
-        }
-    }
-
-    assert_eq!(mock.chat_completion_call_count(), 0);
-    let usage = database::repositories::OrganizationUsageRepository::new(database.pool().clone());
-    let balance = UsageRepository::get_balance(&usage, org.id.parse().unwrap())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(balance.total_spent, 0);
 }

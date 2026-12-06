@@ -61,6 +61,9 @@ aws-sdk-s3 = { version = "1.134", default-features = false, features = [
     "default-https-client",
     "rt-tokio",
 ] }
+# Usage messages published to a queue instead of written to the database.
+aws-sdk-sqs = { version = "=1.97.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
+cloud-platform-events = { git = "https://github.com/nearai/cloud-platform-events", tag = "v3.0.0" }
 # Encryption for file storage
 aes-gcm = "0.11"
 # HMAC for session token signing and affinity keys

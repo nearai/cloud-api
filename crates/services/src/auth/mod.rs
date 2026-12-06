@@ -608,6 +608,10 @@ impl AuthService {
         Ok(user)
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The service is assembled from its repositories in one place"
+    )]
     pub fn new(
         user_repository: Arc<dyn UserRepository>,
         session_repository: Arc<dyn SessionRepository>,
@@ -616,6 +620,7 @@ impl AuthService {
         workspace_repository: Arc<dyn WorkspaceRepository>,
         organization_service: Arc<dyn crate::organization::OrganizationServiceTrait>,
         auth_config: &config::AuthConfig,
+        sync_api_keys: bool,
     ) -> Self {
         let api_key_cache: ApiKeyCache = Cache::builder()
             .max_capacity(API_KEY_CACHE_MAX_CAPACITY)
@@ -627,11 +632,14 @@ impl AuthService {
         let api_key_bloom_filter: ApiKeyBloomFilter = Arc::new(RwLock::new(bloom));
         let bloom_filter_ready: BloomFilterReady = Arc::new(AtomicBool::new(false));
 
-        Self::spawn_bloom_filter_sync(
-            api_key_repository.clone(),
-            api_key_bloom_filter.clone(),
-            bloom_filter_ready.clone(),
-        );
+        // With the platform API authenticating API keys, nothing reads the filter.
+        if sync_api_keys {
+            Self::spawn_bloom_filter_sync(
+                api_key_repository.clone(),
+                api_key_bloom_filter.clone(),
+                bloom_filter_ready.clone(),
+            );
+        }
 
         Self {
             user_repository,

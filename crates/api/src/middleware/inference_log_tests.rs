@@ -172,6 +172,7 @@ impl Tenant {
                 created_at: Timestamp::now(),
                 updated_at: Timestamp::now(),
             },
+            policy: None,
         }
     }
 }

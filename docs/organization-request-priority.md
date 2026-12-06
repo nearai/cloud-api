@@ -20,7 +20,7 @@ retain the priority captured when the request began.
 
 Chat completions, legacy text completions, and the typed Responses adapter
 for non-OpenAI models use the same internal metadata, including streaming and
-non-streaming calls, provider retries, and every Cloud-managed search round.
+non-streaming calls, provider retries, and every inference round.
 Native Responses for canonical `openai/` models uses a separate provider-native
 path and does not accept client priority fields. Its `web_search` executes
 upstream within that native request and creates no Cloud tool-loop rounds.

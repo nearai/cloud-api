@@ -7,6 +7,7 @@
 //! The DTOs here hold only the fields cloud-api reads and ignore unknown
 //! fields, so cloud-platform can add fields without breaking cloud-api.
 
+pub mod authorize;
 pub mod cache;
 pub mod catalog;
 pub mod check_api_key;
@@ -14,7 +15,8 @@ pub mod client;
 pub mod config;
 pub mod signature;
 
-pub use catalog::{CatalogModels, InvalidatesCatalog};
+pub use authorize::{Authorization, Authorizer, Grant, Scope};
+pub use catalog::CatalogModels;
 pub use check_api_key::{ApiKeyVerdicts, Verdict};
 pub use client::{
     current_caller_credential, with_caller_credential, with_request_id, BreakerState, CallType,

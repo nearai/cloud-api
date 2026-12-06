@@ -522,3 +522,54 @@ async fn signature_storage_error_keeps_response_and_single_billing() {
         assert!(fixture.pool.get_provider_by_chat_id(&id).await.is_none());
     }
 }
+
+#[tokio::test]
+async fn privacy_receipts_ride_in_the_usage_message_and_are_never_stored() {
+    let id = format!("privacy-{}", uuid::Uuid::new_v4());
+    let fixture = Fixture::new(upstream(Some(&id), false), ProviderTier::Near, false).await;
+    let sink = std::sync::Arc::new(services::usage_sink::MemorySink::default());
+    services::usage_sink::install_from_config(
+        services::usage_sink::UsageSinkConfig {
+            max_attempts: 3,
+            queue_url: "queue-location".into(),
+            credentials_url: "http://127.0.0.1:9912".into(),
+            region: "us-east-1".into(),
+        },
+        sink.clone(),
+        std::sync::Arc::new(services::metrics::capturing::CapturingMetricsService::new()),
+    );
+    let request = fixture.request(false);
+    let response = fixture.post("/v1/privacy/classify", &request).await;
+    assert_eq!(response.status_code(), 200, "{}", response.text());
+    let mut sent = Vec::new();
+    for _ in 0..100 {
+        sent = sink.sent();
+        if !sent.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(sent.len(), 1, "one message");
+    let message: Value = serde_json::from_str(&sent[0]).unwrap();
+    let receipts = message["usage"]["signatures"].as_array().expect("receipts");
+    assert_eq!(receipts.len(), 2);
+    let expected = format!(
+        "{}:{}",
+        compute_sha256(&request),
+        compute_sha256(&response.text())
+    );
+    for receipt in receipts {
+        assert_eq!(receipt["chat_id"], id.as_str());
+        assert_eq!(receipt["text"], expected.as_str());
+    }
+    let client = fixture.database.pool().get().await.unwrap();
+    let stored: i64 = client
+        .query_one(
+            "SELECT count(*) FROM chat_signatures WHERE chat_id = $1",
+            &[&id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(stored, 0, "no database write");
+}

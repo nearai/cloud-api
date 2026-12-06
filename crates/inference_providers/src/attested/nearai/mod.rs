@@ -634,8 +634,34 @@ impl Fleet {
             .unwrap_or_else(|| format!("{}/v1/models", self.config.base_url))
     }
 
+    /// Record verbatim-forwarding capability observed on an inference response.
+    ///
+    /// A response carrying `X-NearAI-Verbatim-Request: 1` always records
+    /// `Supported`. Absent headers only record `Legacy` on successful (`2xx`)
+    /// responses so headerless errors from a front proxy (such as `429` or
+    /// `503`) cannot downgrade a verified `Supported` backend.
+    fn observe_index_inference_response(&self, index: usize, response: &reqwest::Response) {
+        if response_supports_verbatim_request(response) {
+            self.observe_index_verbatim(index, true);
+        } else if response.status().is_success() {
+            self.observe_index_verbatim(index, false);
+        }
+    }
+
+    fn observe_fallback_inference_response(&self, response: &reqwest::Response) {
+        if response_supports_verbatim_request(response) {
+            self.observe_fallback_verbatim(true);
+        } else if response.status().is_success() {
+            self.observe_fallback_verbatim(false);
+        }
+    }
+
     /// Resolve whether `target` supports verbatim request forwarding before
-    /// sending a chat request. When capability is `Unknown` (for example on the
+    /// sending a chat request. The per-response observation (refreshed by every
+    /// chat response) takes precedence over the snapshot taken at verification
+    /// time, so a backend whose proxy was upgraded or rolled back in place is
+    /// followed without clearing its client. The snapshot is used only while the
+    /// observed state is `Unknown`. When capability is `Unknown` (for example on the
     /// fallback client after an inline verification failure or during
     /// channel-binding backoff) and `has_raw_body` is true, probe `GET /v1/models`
     /// once on `target.client` so an upgraded backend receives verbatim bytes
@@ -646,13 +672,13 @@ impl Fleet {
         target: &crate::VerifiedBackendClient,
         has_raw_body: bool,
     ) -> bool {
-        let state = match target.verbatim_request {
-            crate::VerbatimRequestSupport::Supported => return true,
-            crate::VerbatimRequestSupport::Legacy => return false,
-            crate::VerbatimRequestSupport::Unknown => match index {
-                Some(i) => self.index_verbatim(i),
-                None => self.fallback_verbatim_support(),
-            },
+        let observed = match index {
+            Some(i) => self.index_verbatim(i),
+            None => self.fallback_verbatim_support(),
+        };
+        let state = match observed {
+            crate::VerbatimRequestSupport::Unknown => target.verbatim_request,
+            known => known,
         };
         match state {
             crate::VerbatimRequestSupport::Supported => return true,
@@ -682,11 +708,21 @@ impl Fleet {
         {
             if resp.status().is_success() {
                 let supported = response_supports_verbatim_request(&resp);
-                match index {
-                    Some(i) => self.observe_index_verbatim(i, supported),
-                    None => self.observe_fallback_verbatim(supported),
-                }
-                return supported;
+                // `/v1/models` may be answered by a front proxy that never sets
+                // the header, so it is only a hint. Return the resulting
+                // observed state: an inference response observed concurrently
+                // must not be contradicted by the probe.
+                let observed = match index {
+                    Some(i) => {
+                        self.observe_index_verbatim_hint(i, supported);
+                        self.index_verbatim(i)
+                    }
+                    None => {
+                        self.observe_fallback_verbatim_hint(supported);
+                        self.fallback_verbatim_support()
+                    }
+                };
+                return observed.is_supported();
             }
         }
         false
@@ -861,7 +897,12 @@ impl Fleet {
             {
                 Ok(verified) => {
                     if verified.verbatim_request != crate::VerbatimRequestSupport::Unknown {
-                        self.observe_index_verbatim(index, verified.supports_verbatim_request());
+                        // The snapshot may come from a `/v1/models` probe (fast
+                        // path), so it is treated as a hint.
+                        self.observe_index_verbatim_hint(
+                            index,
+                            verified.supports_verbatim_request(),
+                        );
                     }
                     let mut guard = self.index_clients[index]
                         .lock()
@@ -1696,7 +1737,7 @@ impl Fleet {
                 .await;
             let response = match send_res {
                 Ok(r) => {
-                    self.observe_index_verbatim(index, response_supports_verbatim_request(&r));
+                    self.observe_index_inference_response(index, &r);
                     r
                 }
                 Err(e) => {
@@ -1833,7 +1874,7 @@ impl Fleet {
                 .await
             {
                 Ok(r) => {
-                    self.observe_index_verbatim(index, response_supports_verbatim_request(&r));
+                    self.observe_index_inference_response(index, &r);
                     r
                 }
                 Err(e) => match &e {
@@ -2066,6 +2107,10 @@ fn is_token_chunk(chunk: &StreamChunk) -> bool {
 
 #[async_trait]
 impl InferenceProvider for Fleet {
+    fn signature_fetch_timeout(&self) -> Option<Duration> {
+        Some(self.config.control_timeout())
+    }
+
     fn supports_systemone(&self) -> bool {
         true
     }
@@ -2501,8 +2546,9 @@ impl InferenceProvider for Fleet {
             match result {
                 Ok((response, verbatim)) => {
                     match rotation_index {
-                        Some(index) => self.observe_index_verbatim(index, verbatim),
-                        None => self.observe_fallback_verbatim(verbatim),
+                        // Models listings may come from a front proxy: a hint.
+                        Some(index) => self.observe_index_verbatim_hint(index, verbatim),
+                        None => self.observe_fallback_verbatim_hint(verbatim),
                     }
                     responses.push(response);
                 }
@@ -2622,7 +2668,7 @@ impl InferenceProvider for Fleet {
                         Some(&self.fallback_client),
                     )
                     .await?;
-                self.observe_fallback_verbatim(response_supports_verbatim_request(&response));
+                self.observe_fallback_inference_response(&response);
                 let sse_stream: StreamingResult = if is_v4 {
                     Box::pin(crate::new_v4_sse_parser(response.bytes_stream(), true))
                 } else {
@@ -2667,7 +2713,7 @@ impl InferenceProvider for Fleet {
             .await
         {
             Ok(r) => {
-                self.observe_index_verbatim(index, response_supports_verbatim_request(&r));
+                self.observe_index_inference_response(index, &r);
                 Ok(r)
             }
             Err(orig_err)
@@ -2704,7 +2750,7 @@ impl InferenceProvider for Fleet {
                     other => other,
                 };
                 if let Ok(ref r) = retry_res {
-                    self.observe_index_verbatim(index, response_supports_verbatim_request(r));
+                    self.observe_index_inference_response(index, r);
                 }
                 retry_res
             }
@@ -2886,7 +2932,7 @@ impl InferenceProvider for Fleet {
                     .send_with_admission()
                     .await
                     .map_err(map_send_err)?;
-                self.observe_fallback_verbatim(response_supports_verbatim_request(&response));
+                self.observe_fallback_inference_response(&response);
                 if !response.status().is_success() {
                     let status_code = response.status().as_u16();
                     let error_text = response
@@ -2944,7 +2990,7 @@ impl InferenceProvider for Fleet {
         let mut reconnect_orig_err: Option<CompletionError> = None;
         let response = match send(&verified, primary_verbatim)?.await {
             Ok(r) => {
-                self.observe_index_verbatim(index, response_supports_verbatim_request(&r));
+                self.observe_index_inference_response(index, &r);
                 r
             }
             // Connection dropped or fingerprint mismatch on reconnect: clear
@@ -2974,7 +3020,7 @@ impl InferenceProvider for Fleet {
                     )
                     .await;
                 let r = send(&fresh, retry_verbatim)?.await.map_err(map_send_err)?;
-                self.observe_index_verbatim(index, response_supports_verbatim_request(&r));
+                self.observe_index_inference_response(index, &r);
                 r
             }
             Err(e) => return Err(map_send_err(e)),
@@ -3551,6 +3597,10 @@ impl InferenceProvider for Fleet {
 /// to its Fleet, which holds all NEAR-AI model-proxy state and logic.
 #[async_trait]
 impl InferenceProvider for Provider {
+    fn signature_fetch_timeout(&self) -> Option<Duration> {
+        self.fleet.signature_fetch_timeout()
+    }
+
     fn supports_systemone(&self) -> bool {
         true
     }

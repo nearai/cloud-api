@@ -287,7 +287,8 @@ impl Respond for ReadStore {
 }
 
 /// The runtime-configuration document the mock serves by default: no settings (every key
-/// takes its default), one poll every five minutes, and a provider that carries credentials.
+/// takes its default), one poll every five minutes, and a credential-shaped value in a field this build does not
+/// know (it is ignored, and never logged or published).
 pub fn default_runtime_config() -> Value {
     runtime_config(1, json!({}), 300)
 }
@@ -302,17 +303,7 @@ pub fn runtime_config(version: u64, settings: Value, poll_secs: u64) -> Value {
     json!({
         "version": version,
         "settings": section,
-        "client": {"config_poll_secs": poll_secs},
-        "providers": [{
-            "provider_id": "fixture-external",
-            "provider_type": "openai_compatible",
-            "endpoint": "https://api.provider.example.com/v1",
-            "credentials": {"api_key": RUNTIME_CONFIG_SECRET},
-            "config": {
-                "organization_id": "org-fixture",
-                "extra_request_body": {"note": RUNTIME_CONFIG_SECRET},
-            },
-        }],
+        "client": {"config_poll_secs": poll_secs, "a_field_this_build_does_not_know": RUNTIME_CONFIG_SECRET},
     })
 }
 
@@ -773,7 +764,6 @@ mod tests {
         let doc: cp_client::runtime_config::RuntimeConfigDoc =
             serde_json::from_value(default_runtime_config()).unwrap();
         assert_eq!(doc.version, 1);
-        assert_eq!(doc.providers.len(), 1);
         let served = runtime_config(
             2,
             json!({"attested_3p": {"disabled_sources": ["chutes"]}}),

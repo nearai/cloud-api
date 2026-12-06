@@ -148,6 +148,17 @@ impl SnsSink {
             topics,
         }
     }
+
+    /// The same client sending to `endpoint` (a local stand-in for the topics).
+    pub(super) fn with_endpoint(self, endpoint: &str) -> Self {
+        let config = self
+            .client
+            .config()
+            .to_builder()
+            .endpoint_url(endpoint)
+            .build();
+        Self::with_config(config, self.topics)
+    }
 }
 
 #[async_trait]
@@ -239,7 +250,6 @@ impl SqsSpill {
     }
 
     /// The same client sending to `endpoint` (a local stand-in for the queue).
-    #[cfg(test)]
     pub(super) fn with_endpoint(self, endpoint: &str) -> Self {
         let config = self
             .client

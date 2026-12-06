@@ -90,6 +90,9 @@ pub struct UsageSinkConfig {
     /// Base URL of the IMDS-compatible endpoint the AWS clients take their credentials from.
     pub credentials_url: String,
     pub region: String,
+    /// Test and development builds only: one URL both clients send to instead of AWS (a local
+    /// stand-in). Always `None` in a release build.
+    pub test_endpoint_url: Option<String>,
     pub producer: Producer,
     /// The most the shutdown drain waits for records still being published.
     pub drain: Duration,
@@ -115,6 +118,14 @@ impl UsageSinkConfig {
 
     /// Errors name the setting, never its value.
     pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
+        Self::from_lookup_in(get, cfg!(debug_assertions))
+    }
+
+    /// [`Self::from_lookup`], with whether this build accepts the test endpoint stated.
+    fn from_lookup_in(
+        get: impl Fn(&str) -> Option<String>,
+        test_endpoint_allowed: bool,
+    ) -> Result<Self, String> {
         let get = |name: &str| {
             get(name)
                 .map(|value| value.trim().to_string())
@@ -153,6 +164,20 @@ impl UsageSinkConfig {
             &value("USAGE_EVENTS_INSTANCE_ID"),
             &value("USAGE_EVENTS_BUILD"),
         )?;
+        let test_endpoint_url = match get(TEST_ENDPOINT_SETTING) {
+            Some(value) if test_endpoint_allowed => {
+                check_test_endpoint_url(&value)?;
+                Some(value)
+            }
+            Some(_) => {
+                tracing::warn!(
+                    setting = TEST_ENDPOINT_SETTING,
+                    "Test-only setting ignored in a release build"
+                );
+                None
+            }
+            None => None,
+        };
         Ok(Self {
             max_attempts,
             topics: TopicArns {
@@ -163,8 +188,32 @@ impl UsageSinkConfig {
             spill_queue_url: value("USAGE_EVENTS_SPILL_QUEUE_URL"),
             credentials_url,
             region: value("USAGE_EVENTS_REGION"),
+            test_endpoint_url,
             producer,
             drain,
+        })
+    }
+}
+
+const TEST_ENDPOINT_SETTING: &str = "USAGE_EVENTS_TEST_ENDPOINT_URL";
+
+fn check_test_endpoint_url(value: &str) -> Result<(), String> {
+    match url::Url::parse(value) {
+        Ok(url) if matches!(url.scheme(), "http" | "https") && url.host().is_some() => Ok(()),
+        _ => Err(format!(
+            "{TEST_ENDPOINT_SETTING} is not an http or https URL"
+        )),
+    }
+}
+
+impl UsageSinkConfig {
+    /// The topic and spill clients these settings describe.
+    pub fn connect_clients(&self) -> Result<(SnsSink, SqsSpill), String> {
+        let sink = SnsSink::connect(self.topics.clone(), &self.credentials_url, &self.region)?;
+        let spill = SqsSpill::connect(&self.spill_queue_url, &self.credentials_url, &self.region)?;
+        Ok(match &self.test_endpoint_url {
+            Some(endpoint) => (sink.with_endpoint(endpoint), spill.with_endpoint(endpoint)),
+            None => (sink, spill),
         })
     }
 }

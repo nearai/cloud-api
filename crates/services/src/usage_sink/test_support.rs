@@ -42,6 +42,7 @@ pub(crate) fn test_config(max_attempts: u32) -> UsageSinkConfig {
         spill_queue_url: "spill-location".into(),
         credentials_url: "http://127.0.0.1:9912".into(),
         region: "us-east-1".into(),
+        test_endpoint_url: None,
         producer: test_producer(),
         drain: std::time::Duration::from_secs(60),
     }

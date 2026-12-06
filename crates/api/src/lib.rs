@@ -137,16 +137,7 @@ pub fn install_usage_events(
     metrics: Arc<dyn services::metrics::MetricsServiceTrait>,
 ) -> Result<(), String> {
     let config = services::usage_sink::UsageSinkConfig::from_env()?;
-    let sink = services::usage_sink::SnsSink::connect(
-        config.topics.clone(),
-        &config.credentials_url,
-        &config.region,
-    )?;
-    let spill = services::usage_sink::SqsSpill::connect(
-        &config.spill_queue_url,
-        &config.credentials_url,
-        &config.region,
-    )?;
+    let (sink, spill) = config.connect_clients()?;
     services::usage_sink::install_from_config(config, Arc::new(sink), Arc::new(spill), metrics);
     Ok(())
 }

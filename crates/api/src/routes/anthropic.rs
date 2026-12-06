@@ -2297,6 +2297,7 @@ redact-thinking-2026-02-12";
                 spill_queue_url: "spill-location".into(),
                 credentials_url: "http://127.0.0.1:9912".into(),
                 region: "us-east-1".into(),
+                test_endpoint_url: None,
                 producer: services::usage_sink::Producer::new(
                     "dev",
                     "api-test",

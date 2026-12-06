@@ -172,8 +172,8 @@ fn built(body: &str) -> Built {
 }
 
 impl UsageSinkRouter {
-    async fn publish_body(&self, body: &str, attempts: u32) -> Result<(), SinkError> {
-        self.publish(&built(body), Some(attempts)).await
+    async fn publish_body(&self, body: &str) -> Result<(), SinkError> {
+        self.publish(&built(body)).await
     }
 }
 
@@ -228,7 +228,7 @@ fn sizes(batches: &[Vec<String>], keep: impl Fn(&str) -> bool) -> Vec<usize> {
 async fn a_single_message_leaves_as_a_batch_of_one() {
     let sink = FakeSink::open();
     let (router, metrics) = router_with(sink.clone(), 5);
-    router.publish_body("only", 5).await.unwrap();
+    router.publish_body("only").await.unwrap();
     assert_eq!(sink.batches(), vec![vec!["only".to_string()]]);
     let sizes: Vec<(f64, Vec<String>)> = metrics
         .get_metrics()
@@ -318,9 +318,9 @@ async fn only_the_failed_messages_are_retried_with_identical_bytes() {
     sink.fail_message.lock().unwrap().insert("b".into(), 1);
     let (router, _) = router_with(sink.clone(), 5);
     let (a, b, c) = futures::join!(
-        router.publish_body("a", 5),
-        router.publish_body("b", 5),
-        router.publish_body("c", 5)
+        router.publish_body("a"),
+        router.publish_body("b"),
+        router.publish_body("c")
     );
     assert!(a.is_ok() && b.is_ok() && c.is_ok());
     assert_eq!(sink.times_sent("a"), 1);
@@ -333,7 +333,7 @@ async fn a_failed_call_fails_every_entry_and_each_is_retried() {
     let sink = FakeSink::open();
     sink.fail_calls.store(1, Ordering::SeqCst);
     let (router, _) = router_with(sink.clone(), 5);
-    let (a, b) = futures::join!(router.publish_body("a", 5), router.publish_body("b", 5));
+    let (a, b) = futures::join!(router.publish_body("a"), router.publish_body("b"));
     assert!(a.is_ok() && b.is_ok());
     assert_eq!(sink.times_sent("a"), 2);
     assert_eq!(sink.times_sent("b"), 2);
@@ -344,7 +344,7 @@ async fn an_attempt_that_gets_no_answer_times_out_and_retries() {
     let sink = FakeSink::open();
     sink.hang_calls.store(1, Ordering::SeqCst);
     let (router, _) = router_with(sink.clone(), 5);
-    router.publish_body("a", 5).await.unwrap();
+    router.publish_body("a").await.unwrap();
     assert_eq!(sink.times_sent("a"), 1);
 }
 
@@ -353,10 +353,8 @@ async fn attempts_are_still_capped_by_count() {
     let sink = FakeSink::open();
     sink.fail_message.lock().unwrap().insert("a".into(), 100);
     let (router, _) = router_with(sink.clone(), 3);
-    assert!(router.publish_body("a", u32::MAX).await.is_err());
+    assert!(router.publish_body("a").await.is_err());
     assert_eq!(sink.times_sent("a"), 3);
-    assert!(router.publish_body("a", 1).await.is_err());
-    assert_eq!(sink.times_sent("a"), 4);
 }
 
 #[tokio::test]
@@ -364,13 +362,10 @@ async fn a_panicking_batch_fails_its_entries_and_they_retry() {
     let sink = FakeSink::open();
     sink.panic_message.lock().unwrap().insert("boom".into(), 1);
     let (router, _) = router_with(sink.clone(), 5);
-    let (a, b) = futures::join!(
-        router.publish_body("boom", 5),
-        router.publish_body("fine", 5)
-    );
+    let (a, b) = futures::join!(router.publish_body("boom"), router.publish_body("fine"));
     assert!(a.is_ok() && b.is_ok());
     // The dispatcher survived the panic and keeps serving.
-    router.publish_body("later", 5).await.unwrap();
+    router.publish_body("later").await.unwrap();
     assert_eq!(sink.times_sent("later"), 1);
     assert!(sink.times_sent("boom") >= 1);
 }
@@ -384,7 +379,7 @@ fn with_no_dispatcher_an_attempt_is_sent_directly() {
         .enable_time()
         .build()
         .unwrap();
-    runtime.block_on(router.publish_body("direct", 5)).unwrap();
+    runtime.block_on(router.publish_body("direct")).unwrap();
     // One call of its own, counted as a direct send.
     assert_eq!(sink.batches(), vec![vec!["direct".to_string()]]);
     assert_eq!(
@@ -428,7 +423,7 @@ async fn the_drain_flushes_everything_that_was_enqueued() {
     for index in 0..12 {
         let router = router.clone();
         tasks.push(tokio::spawn(crate::detached::track(async move {
-            router.publish_body(&format!("flush-{index}"), 5).await
+            router.publish_body(&format!("flush-{index}")).await
         })));
     }
     let mut drain = Box::pin(crate::detached::join());
@@ -485,7 +480,7 @@ async fn a_burst_runs_many_calls_at_once_up_to_the_cap_and_every_publish_succeed
     for index in 0..total {
         let router = router.clone();
         tasks.push(tokio::spawn(async move {
-            router.publish_body(&format!("burst-{index}"), 5).await
+            router.publish_body(&format!("burst-{index}")).await
         }));
     }
     // Every slot fills while all calls are stuck: far more than the old four at a time.

@@ -36,8 +36,7 @@ use crate::metrics::MetricsServiceTrait;
 
 pub use record::{AdmissionFacts, AttemptUsage, BuildError, Built, Producer};
 pub use recorder::{
-    defer_usage, execute, plan, record, record_classify_companion, record_with_attempts, Plan,
-    UsageDeferral,
+    defer_usage, execute, plan, record, record_classify_companion, Plan, UsageDeferral,
 };
 pub use reports::{ForwardedAnswer, Unreachable, UsageReportForwarder};
 pub use request::{
@@ -241,10 +240,8 @@ impl UsageSinkRouter {
     /// Sends `built` to its topic, retrying by count with the same bytes within
     /// [`PRODUCER_RETRY`]; a usage record that is still not published goes to the spill
     /// queue. `Ok` once the topic or the spill queue accepted it.
-    async fn publish(&self, built: &Built, attempts_cap: Option<u32>) -> Result<(), SinkError> {
-        let attempts = attempts_cap
-            .map_or(self.max_attempts, |cap| cap.min(self.max_attempts))
-            .max(1);
+    async fn publish(&self, built: &Built) -> Result<(), SinkError> {
+        let attempts = self.max_attempts.max(1);
         let on_topic = async {
             for _ in 0..attempts {
                 if self.attempt(built.destination, &built.body).await {
@@ -322,16 +319,11 @@ impl UsageSinkRouter {
             .unwrap_or(false)
     }
 
-    /// Publishes `records` together, each with at most `attempts_cap` topic sends when set.
-    /// `Err` when a usage record was neither published nor spilled; a telemetry record never
-    /// fails the caller.
-    async fn publish_capped(
-        &self,
-        records: &[Built],
-        attempts_cap: Option<u32>,
-    ) -> Result<(), SinkError> {
+    /// Publishes `records` together, each with its whole budget. `Err` when a usage record was
+    /// neither published nor spilled; a telemetry record never fails the caller.
+    async fn publish_all(&self, records: &[Built]) -> Result<(), SinkError> {
         let results = futures::future::join_all(records.iter().map(|built| async move {
-            let result = self.publish(built, attempts_cap).await;
+            let result = self.publish(built).await;
             if built.is_final {
                 self.outcomes.report(built.request_id, result.is_ok());
             }
@@ -363,7 +355,7 @@ impl UsageSinkRouter {
         };
         let router = self.clone();
         handle.spawn(crate::detached::track(async move {
-            let _ = router.publish_capped(&records, None).await;
+            let _ = router.publish_all(&records).await;
         }));
     }
 

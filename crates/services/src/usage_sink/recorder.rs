@@ -93,20 +93,16 @@ pub async fn plan(
     }
 }
 
-/// Carries out `plan` once. `attempts_cap` bounds the topic sends for routes that retry the
-/// whole record themselves and so must keep their total within their existing bound.
-pub async fn execute(
-    usage: &dyn UsageServiceTrait,
-    plan: &Plan,
-    attempts_cap: Option<u32>,
-) -> Result<(), UsageError> {
+/// Carries out `plan` once. A publish always gets its whole budget (the topic retries, then
+/// the spill queue), whatever the caller waits for.
+pub async fn execute(usage: &dyn UsageServiceTrait, plan: &Plan) -> Result<(), UsageError> {
     match plan {
         Plan::Db(request) => usage.record_usage((**request).clone()).await.map(|_| ()),
         Plan::Publish {
             records,
             request_id,
             organization_id,
-        } => publish_plan(records, *request_id, *organization_id, attempts_cap).await,
+        } => publish_plan(records, *request_id, *organization_id).await,
     }
 }
 
@@ -114,7 +110,6 @@ async fn publish_plan(
     records: &[Built],
     request_id: Uuid,
     organization_id: Uuid,
-    attempts_cap: Option<u32>,
 ) -> Result<(), UsageError> {
     if records.is_empty() {
         return Ok(());
@@ -136,7 +131,7 @@ async fn publish_plan(
     };
     let task = runtime.spawn(crate::detached::track({
         let router = router.clone();
-        async move { router.publish_capped(&records, attempts_cap).await }
+        async move { router.publish_all(&records).await }
     }));
     let sent = task.await.unwrap_or(Err(super::SinkError));
     match sent {
@@ -167,17 +162,6 @@ pub async fn record(
     ticket: Option<UsageTicket>,
     model_name: &str,
 ) -> Result<(), UsageError> {
-    record_with_attempts(usage, request, ticket, model_name, None).await
-}
-
-/// [`record`] with the publish attempts capped.
-pub async fn record_with_attempts(
-    usage: &dyn UsageServiceTrait,
-    request: RecordUsageServiceRequest,
-    ticket: Option<UsageTicket>,
-    model_name: &str,
-    attempts_cap: Option<u32>,
-) -> Result<(), UsageError> {
     // A route that signs its response after the service returned holds the record until
     // that signature exists: the first record under [`defer_usage`] is kept for it.
     if installed().is_some() {
@@ -185,7 +169,6 @@ pub async fn record_with_attempts(
             request,
             ticket,
             model_name: model_name.to_string(),
-            attempts_cap,
         };
         if DEFERRED.try_with(|_| ()).is_ok() {
             let rejected = DEFERRED.with(|slot| {
@@ -205,7 +188,7 @@ pub async fn record_with_attempts(
         return held.send(usage).await;
     }
     let plan = plan(request, ticket, model_name).await?;
-    execute(usage, &plan, attempts_cap).await
+    execute(usage, &plan).await
 }
 
 tokio::task_local! {
@@ -217,13 +200,12 @@ struct Held {
     request: RecordUsageServiceRequest,
     ticket: Option<UsageTicket>,
     model_name: String,
-    attempts_cap: Option<u32>,
 }
 
 impl Held {
     async fn send(self, usage: &dyn UsageServiceTrait) -> Result<(), UsageError> {
         let plan = plan(self.request, self.ticket, &self.model_name).await?;
-        execute(usage, &plan, self.attempts_cap).await
+        execute(usage, &plan).await
     }
 
     /// For a record kept while a destination was installed: the plan is a publish and needs
@@ -234,7 +216,7 @@ impl Held {
                 records,
                 request_id,
                 organization_id,
-            } => publish_plan(&records, request_id, organization_id, self.attempts_cap).await,
+            } => publish_plan(&records, request_id, organization_id).await,
             Plan::Db(_) => Err(UsageError::InternalError(
                 "Usage sink is not available".to_string(),
             )),
@@ -359,5 +341,5 @@ pub async fn record_classify_companion(
         }
     };
     let request_id = built.request_id;
-    publish_plan(&[built], request_id, usage.organization_id(), None).await
+    publish_plan(&[built], request_id, usage.organization_id()).await
 }

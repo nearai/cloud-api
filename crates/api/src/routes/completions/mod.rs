@@ -307,8 +307,10 @@ pub(super) async fn record_usage_before_response(
     for attempt in 1..=2 {
         let failure_kind = match tokio::time::timeout(
             Duration::from_secs(USAGE_RECORDING_TIMEOUT_SECS),
-            // One publish per attempt: the two attempts here are the whole retry budget.
-            services::usage_sink::execute(usage_service.as_ref(), &plan, Some(1)),
+            // The publish runs on its own task with its whole budget (topic retries, then the
+            // spill queue, about 55 s); this limit bounds only how long the route waits. A
+            // publish that fails outright inside the limit gets one more try.
+            services::usage_sink::execute(usage_service.as_ref(), &plan),
         )
         .await
         {

@@ -37,7 +37,7 @@ async fn telemetry_count(sink: &MemorySink, count: usize) -> Vec<String> {
 
 /// Publishes what `record` returned, as the recorder does.
 async fn publish(router: &Arc<UsageSinkRouter>, records: Vec<Built>) {
-    router.publish_capped(&records, None).await.unwrap();
+    router.publish_all(&records).await.unwrap();
 }
 
 #[tokio::test]

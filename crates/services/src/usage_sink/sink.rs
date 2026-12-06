@@ -302,6 +302,8 @@ pub struct MemorySink {
     pub spilled: std::sync::Mutex<Vec<String>>,
     /// The spill queue refuses every record while this is set.
     pub spill_down: std::sync::atomic::AtomicBool,
+    /// The spill queue refuses the next this many records.
+    pub spill_fail_next: std::sync::atomic::AtomicU64,
 }
 
 impl MemorySink {
@@ -391,7 +393,13 @@ impl UsageSink for MemorySink {
 #[async_trait]
 impl SpillSink for MemorySink {
     async fn spill(&self, body: &str) -> Result<(), SinkError> {
-        if self.spill_down.load(std::sync::atomic::Ordering::SeqCst) {
+        use std::sync::atomic::Ordering;
+        if self.spill_down.load(Ordering::SeqCst)
+            || self
+                .spill_fail_next
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+        {
             return Err(SinkError);
         }
         self.spilled.lock().unwrap().push(body.to_string());

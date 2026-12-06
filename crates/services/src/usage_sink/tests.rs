@@ -153,7 +153,7 @@ async fn a_retry_sends_the_same_bytes_until_the_topic_takes_them() {
     installed.sink.fail_next.store(2, Ordering::SeqCst);
     installed
         .router
-        .publish(&usage_built("record-bytes"), None)
+        .publish(&usage_built("record-bytes"))
         .await
         .unwrap();
     let offered = installed.sink.offered.lock().unwrap().clone();
@@ -176,7 +176,7 @@ async fn a_usage_record_its_topic_keeps_refusing_goes_to_the_spill_queue_unchang
     installed.sink.down.store(true, Ordering::SeqCst);
     installed
         .router
-        .publish(&usage_built("record-bytes"), None)
+        .publish(&usage_built("record-bytes"))
         .await
         .expect("the spill queue took it");
     assert_eq!(installed.sink.attempts.load(Ordering::SeqCst), 3);
@@ -198,7 +198,7 @@ async fn a_publish_fails_only_when_the_topic_and_the_spill_queue_both_refuse() {
     installed.sink.spill_down.store(true, Ordering::SeqCst);
     assert!(installed
         .router
-        .publish(&usage_built("record-bytes"), None)
+        .publish(&usage_built("record-bytes"))
         .await
         .is_err());
     assert_eq!(
@@ -221,26 +221,9 @@ async fn telemetry_is_never_spilled_and_never_fails_its_request() {
         is_final: false,
         ..usage_built("telemetry-bytes")
     };
-    assert!(installed.router.publish(&telemetry, None).await.is_err());
+    assert!(installed.router.publish(&telemetry).await.is_err());
     assert!(installed.sink.spilled().is_empty());
-    assert!(installed
-        .router
-        .publish_capped(&[telemetry], None)
-        .await
-        .is_ok());
-}
-
-#[tokio::test]
-async fn a_route_that_retries_the_record_itself_caps_the_topic_sends() {
-    let installed = install_sink(5);
-    installed.sink.down.store(true, Ordering::SeqCst);
-    installed.sink.spill_down.store(true, Ordering::SeqCst);
-    assert!(installed
-        .router
-        .publish(&usage_built("record-bytes"), Some(1))
-        .await
-        .is_err());
-    assert_eq!(installed.sink.attempts.load(Ordering::SeqCst), 1);
+    assert!(installed.router.publish_all(&[telemetry]).await.is_ok());
 }
 
 #[tokio::test(start_paused = true)]
@@ -251,7 +234,7 @@ async fn a_topic_that_never_answers_spills_within_the_producer_retry() {
     let started = tokio::time::Instant::now();
     installed
         .router
-        .publish(&usage_built("record-bytes"), None)
+        .publish(&usage_built("record-bytes"))
         .await
         .unwrap();
     assert!(started.elapsed() <= PRODUCER_RETRY + 2 * sink::SEND_TIMEOUT);
@@ -343,8 +326,8 @@ async fn a_plan_executed_twice_sends_identical_bytes() {
         .unwrap();
     installed.sink.fail_next_usage.store(1, Ordering::SeqCst);
     installed.sink.spill_down.store(true, Ordering::SeqCst);
-    assert!(execute(&usage, &planned, Some(1)).await.is_err());
-    assert!(execute(&usage, &planned, Some(1)).await.is_ok());
+    assert!(execute(&usage, &planned).await.is_err());
+    assert!(execute(&usage, &planned).await.is_ok());
     let offered: Vec<_> = installed
         .sink
         .offered
@@ -749,4 +732,31 @@ async fn a_dropped_handler_still_publishes_its_final() {
     let sent = installed.sink.sent_to(Destination::Usage);
     assert_eq!(sent.len(), 1);
     assert!(usage_of(&sent[0]).payload.admission.is_final);
+}
+
+/// A route that records before its response waits 5 s for a plan it executes once: with the
+/// topic hung (11 s per send) and the spill queue refusing once, the publish still gets its
+/// whole budget on its own task, and the request ends with exactly one final, spilled.
+#[tokio::test(start_paused = true)]
+async fn a_pre_response_wait_never_shortens_the_publish_budget() {
+    let installed = install_sink(5);
+    installed.sink.delay_ms.store(11_000, Ordering::SeqCst);
+    installed.sink.spill_fail_next.store(1, Ordering::SeqCst);
+    let usage = crate::test_utils::CapturingUsageService::new();
+    let planned = plan(chat_request(ORG), Some(ticket_of(&installed)), "org/model")
+        .await
+        .unwrap();
+    let waited =
+        tokio::time::timeout(std::time::Duration::from_secs(5), execute(&usage, &planned)).await;
+    assert!(waited.is_err(), "the route stopped waiting at its limit");
+    crate::detached::join().await;
+    let finals: Vec<_> = installed
+        .sink
+        .spilled()
+        .iter()
+        .map(|body| usage_of(body))
+        .filter(|record| record.payload.admission.is_final)
+        .collect();
+    assert_eq!(finals.len(), 1, "one final, spilled after one refusal");
+    assert!(installed.sink.sent_to(Destination::Usage).is_empty());
 }

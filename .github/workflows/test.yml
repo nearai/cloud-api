@@ -298,7 +298,7 @@ jobs:
         PGPASSWORD: postgres
 
     - name: Run the Patroni failover regression
-      run: cargo test --locked -p database --test patroni_failover
+      run: cargo test --locked -p database --features test-support --test patroni_failover
       # No secrets: the test proxies to the CI PostgreSQL service.
       env:
         DATABASE_HOST: localhost

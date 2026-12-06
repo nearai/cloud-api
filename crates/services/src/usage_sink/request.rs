@@ -180,14 +180,21 @@ impl RequestUsage {
         }
         let producer = &self.router.producer;
         let mut out = Vec::with_capacity(billed.len().max(1));
+        // The reservation is the request's: the floor for an unpriced extra-dimension line
+        // goes on the first billed attempt that has one, never on each.
+        let floor_attempt = billed
+            .iter()
+            .copied()
+            .find(|a| record::has_unpriced_extra(&self.facts, *a, state.usage.get(a)));
         for attempt in billed.iter().filter(|a| **a != last) {
-            match record::usage_record(
+            match record::usage_record_floored(
                 producer,
                 &self.facts,
                 *attempt,
                 state.usage.get(attempt),
                 false,
                 &[],
+                floor_attempt == Some(*attempt),
             ) {
                 Ok(built) => {
                     self.router.count_unpriced(&built);
@@ -199,13 +206,14 @@ impl RequestUsage {
                 }
             }
         }
-        match record::usage_record(
+        match record::usage_record_floored(
             producer,
             &self.facts,
             last,
             state.usage.get(&last),
             true,
             &billed,
+            floor_attempt == Some(last),
         ) {
             Ok(built) => {
                 self.router.count_unpriced(&built);

@@ -210,12 +210,27 @@ fn a_meter_with_no_admitted_price_is_sent_left_out_of_the_gross_and_reported() {
     assert_eq!(built.unpriced, vec![Meter::CacheWriteTokens]);
     let record = usage_of(&built.built.body);
     // The line is sent with its quantity; the producer gross covers the priced lines only,
-    // and the cost is the crate's function of that gross (no reason 11).
+    // and the cost is the crate's function of that gross (no reason 11). A token-family
+    // meter is never floored at the estimate: a cache-write or cache-hit chat whose admit
+    // answer lacks the cache price does not report the whole reservation.
     assert_eq!(record.payload.meters, usage.meters);
     let (gross, cost) = crate_cost(&facts, 0, &usage.meters[..2]);
+    assert!(cost < facts.allowed.admission.est_micro);
     assert_eq!(record.payload.gross_nano, gross);
     assert_eq!(record.payload.admission.cost_micro, cost);
     assert!(record.payload.admission_cost_matches());
+    let mut no_cache_price = crate::usage_sink::test_support::facts(1, 0, Tier::Headroom);
+    no_cache_price.allowed.admission.prices[0].retain(|p| p.meter != Meter::CachedInputTokens);
+    let mut hit = chat_usage(100, 5);
+    hit.meters.push(MeterLine {
+        meter: Meter::CachedInputTokens,
+        qty: 80,
+        unit: MeterUnit::Token,
+    });
+    let built = usage_record(&test_producer(), &no_cache_price, 0, Some(&hit), true, &[0]).unwrap();
+    assert_eq!(built.unpriced, vec![Meter::CachedInputTokens]);
+    let (priced, _) = crate_cost(&no_cache_price, 0, &hit.meters[..2]);
+    assert_eq!(usage_of(&built.built.body).payload.gross_nano, priced);
     // A line with no quantity is never reported.
     usage.meters[2].qty = 0;
     let built = usage_record(&test_producer(), &facts, 0, Some(&usage), true, &[0]).unwrap();
@@ -234,6 +249,67 @@ fn a_meter_with_no_admitted_price_is_sent_left_out_of_the_gross_and_reported() {
             UnpricedMeterPolicy::Refuse
         ),
         Err(BuildError::UnpricedMeter(vec![Meter::CacheWriteTokens]))
+    );
+}
+
+/// An image or audio line is sent with its quantity whether or not the admit answer priced it:
+/// unpriced it is reported at the admitted estimate and counted, priced it is in the sum.
+#[test]
+fn an_image_and_an_audio_line_are_sent_priced_or_floored_at_the_estimate() {
+    let unpriced = facts(1, 0, Tier::Headroom);
+    let est_micro = unpriced.allowed.admission.est_micro;
+    let mut priced = facts(1, 0, Tier::Headroom);
+    // Prices that put one image above the estimate and ten seconds of audio below it.
+    for (meter, price_per_m_nano) in [
+        (Meter::Images, 100_000_000_000_000),
+        (Meter::AudioSeconds, 1_000_000),
+    ] {
+        priced.allowed.admission.prices[0].push(cloud_platform_events::admit::MeterPrice {
+            meter,
+            price_per_m_nano,
+        });
+    }
+    let measured = |meter, qty, unit| AttemptUsage {
+        meters: vec![MeterLine { meter, qty, unit }],
+        ..chat_usage(0, 0)
+    };
+    for (meter, qty, unit) in [
+        (Meter::Images, 1, MeterUnit::Image),
+        (Meter::AudioSeconds, 10, MeterUnit::Second),
+    ] {
+        let usage = measured(meter, qty, unit);
+        let built = usage_record(&test_producer(), &unpriced, 0, Some(&usage), true, &[0]).unwrap();
+        assert_eq!(built.unpriced, vec![meter]);
+        let record = usage_of(&built.built.body);
+        assert_eq!(record.payload.meters, usage.meters);
+        assert_eq!(record.payload.admission.cost_micro, est_micro, "{meter:?}");
+
+        let built = usage_record(&test_producer(), &priced, 0, Some(&usage), true, &[0]).unwrap();
+        assert!(built.unpriced.is_empty());
+        let record = usage_of(&built.built.body);
+        let (gross, _) = crate_cost(&priced, 0, &usage.meters);
+        assert_eq!(record.payload.gross_nano, gross, "{meter:?}");
+        assert_eq!(
+            record.payload.admission.cost_micro,
+            money::cost_micro(gross).unwrap()
+        );
+    }
+    // The priced line is the whole cost, above or below the estimate.
+    assert!(
+        crate_cost(
+            &priced,
+            0,
+            &measured(Meter::Images, 1, MeterUnit::Image).meters
+        )
+        .1 > est_micro
+    );
+    assert!(
+        crate_cost(
+            &priced,
+            0,
+            &measured(Meter::AudioSeconds, 10, MeterUnit::Second).meters
+        )
+        .1 < est_micro
     );
 }
 

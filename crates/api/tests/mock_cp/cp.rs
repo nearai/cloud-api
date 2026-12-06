@@ -468,11 +468,22 @@ impl MockCp {
     /// `key` is valid and `grant` is the platform's identity answer for it; its admit calls
     /// are allowed for the same organization and key, with a one-candidate route.
     pub async fn grant(&self, key: &str, grant: &GrantFixture) {
+        self.grant_admitted(key, grant, grant.admitted()).await;
+    }
+
+    /// [`MockCp::grant`] with `admitted` as the allow the key's admit calls get (a test that
+    /// changes the route or the price lists).
+    pub async fn grant_admitted(
+        &self,
+        key: &str,
+        grant: &GrantFixture,
+        admitted: cp_client::admit::AdmitAllowed,
+    ) {
         Self::authorized(key)
             .respond_with(ResponseTemplate::new(200).set_body_json(grant.json()))
             .mount(&self.server)
             .await;
-        self.admit_for(key, AdmitAnswer::Allow(Box::new(grant.admitted())))
+        self.admit_for(key, AdmitAnswer::Allow(Box::new(admitted)))
             .await;
     }
 

@@ -154,6 +154,40 @@ async fn a_switch_after_a_billed_attempt_bills_both_with_one_final() {
     assert_eq!(last.admission.reserved_attempt, Some(0));
 }
 
+/// The reservation is the request's: two billed attempts that each carry an unpriced
+/// extra-dimension line are floored once, so the request books the estimate once.
+#[tokio::test]
+async fn two_billed_attempts_with_unpriced_lines_are_floored_at_the_estimate_once() {
+    use cloud_platform_events::registry::{Meter, MeterUnit};
+    let installed = install_sink(1);
+    let facts = facts(3, 0, Tier::Headroom);
+    let est_nano = i64::try_from(facts.allowed.admission.est_micro).unwrap() * 1000;
+    let usage = RequestUsage::new(installed.router.clone(), facts);
+    for attempt in 0..2 {
+        let mut measured = chat_usage(0, 0);
+        measured.meters = vec![cloud_platform_events::v3::MeterLine {
+            meter: Meter::AudioSeconds,
+            qty: 10,
+            unit: MeterUnit::Second,
+        }];
+        usage.attempt_started(attempt);
+        usage.record(measured).unwrap();
+        usage.attempt_finished(AttemptOutcome {
+            attempt,
+            billed: true,
+        });
+    }
+    usage.request_finished();
+    let published = usage_records(&installed.sink, 2).await;
+    let gross: Vec<i64> = published.iter().map(|r| r.payload.gross_nano).collect();
+    assert_eq!(gross, vec![est_nano, 0]);
+    let cost: u64 = published
+        .iter()
+        .map(|r| r.payload.admission.cost_micro)
+        .sum();
+    assert_eq!(cost, 2_000);
+}
+
 #[tokio::test]
 async fn an_unbilled_last_attempt_ends_with_a_not_billed_final_listing_the_billed_one() {
     let installed = install_sink(1);

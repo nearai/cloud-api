@@ -218,6 +218,7 @@ impl NativeResponsesService {
                 InferenceType::ChatCompletion
             },
             attribution,
+            caller: None,
         };
         account(upstream, stream, billing, guard).await
     }
@@ -279,6 +280,9 @@ struct Billing {
     model_name: String,
     inference_type: InferenceType,
     attribution: ProviderAttribution,
+    /// The caller's key, taken by [`account`] while the request's scope lasts: a stream
+    /// ends after that scope, and its signature write is made with this key.
+    caller: Option<String>,
 }
 /// Preserve native fields; only validate gateway-supported features and policy.
 fn validate(body: &Value) -> Result<(), &'static str> {
@@ -484,7 +488,7 @@ impl Billing {
         );
         let (verdict, recorded) = oneshot::channel();
         // The spawned task leaves the request's scope; its signature write needs the key.
-        let caller = crate::caller_credential::current_caller_credential();
+        let caller = self.caller.clone();
         let done = runtime.spawn(crate::detached::track(async move {
             // The signature joins the usage message, so it is stored first. A response with
             // no usage to record has no message to join and is stored by the platform on
@@ -606,9 +610,10 @@ impl Billing {
 async fn account(
     mut upstream: ResponsesRawResponse,
     stream: bool,
-    billing: Billing,
+    mut billing: Billing,
     guard: ConcurrentRequestGuard,
 ) -> Result<NativeResponse, NativeResponsesError> {
+    billing.caller = crate::caller_credential::current_caller_credential();
     let mut outcome = crate::usage::budget::OutcomeGuard::new(
         billing.usage_service.clone(),
         billing.organization_id,

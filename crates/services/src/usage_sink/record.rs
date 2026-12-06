@@ -351,8 +351,8 @@ fn encode<T: serde::Serialize>(kind: RecordKind, record: &T) -> Result<Arc<str>,
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnpricedMeterPolicy {
     /// Send the record with the line and its quantity, leave the line out of the priced sum,
-    /// report at least the admitted estimate as the gross (`floored_at_estimate`), and count
-    /// it (spec v1.5.4 producer pricing: the producer's gross is advisory, the ledger prices
+    /// and count it; one attempt of the request reports at least the admitted estimate as its
+    /// gross when the line is an extra dimension (`floored_at_estimate`) (spec v1.5.4 producer pricing: the producer's gross is advisory, the ledger prices
     /// every line from its catalog and parks a record it cannot price).
     Publish,
     /// Build no record for the attempt (`BuildError::UnpricedMeter`).
@@ -406,16 +406,47 @@ fn gross_nano(
     Ok((gross, unpriced))
 }
 
-/// The figure an attempt with an unpriced line reports as its gross: at least the admitted
-/// estimate. The release books `admission.cost_micro` as sent, so a line the admit answer has
-/// no price for must not leave the request cheaper than what was reserved for it; the ledger
-/// prices every line itself and its rebase corrects the difference. No price is computed here:
-/// the estimate is a number the admit answer carries. An attempt with every line priced keeps
-/// its priced sum.
-fn floored_at_estimate(gross: i64, unpriced: &[Meter], est_micro: u64) -> Result<i64, BuildError> {
-    if unpriced.is_empty() {
-        return Ok(gross);
+/// Whether a meter is an extra dimension with no token price (images, audio seconds, calls):
+/// a quantity of it the admit answer has no price for is spend the admission never saw. The
+/// token meters (input, output, cache, reasoning) are not: their absence from a price list is
+/// a catalog gap the ledger parks, and flooring them would book the whole reservation on every
+/// request that hit the cache.
+fn is_extra_dimension(meter: Meter) -> bool {
+    matches!(
+        meter,
+        Meter::Images | Meter::AudioSeconds | Meter::SearchCalls | Meter::ToolCalls
+    )
+}
+
+/// Whether the attempt carries a quantity of an extra-dimension meter the candidate's admitted
+/// list has no price for: the attempt the request's floor can attach to
+/// ([`usage_record_floored`]).
+pub fn has_unpriced_extra(
+    facts: &AdmissionFacts,
+    attempt: u16,
+    usage: Option<&AttemptUsage>,
+) -> bool {
+    let allowed = &facts.allowed;
+    let prices = attempt
+        .checked_sub(facts.first_attempt)
+        .and_then(|k| allowed.route.get(usize::from(k)))
+        .and_then(|candidate| allowed.admission.prices.get(candidate.price_idx as usize));
+    match (usage, prices) {
+        (Some(usage), Some(prices)) => {
+            unpriced_meter(&usage.meters, prices, UnpricedMeterPolicy::Publish)
+                .is_ok_and(|unpriced| unpriced.iter().copied().any(is_extra_dimension))
+        }
+        _ => false,
     }
+}
+
+/// The gross of the one attempt of a request that carries the floor: at least the admitted
+/// estimate. The reservation is the request's, and the release books each record's
+/// `admission.cost_micro` as sent, so an unpriced extra-dimension line must not leave the
+/// request cheaper than what was reserved; the ledger prices every line itself and its rebase
+/// corrects the difference. No price is computed here: the estimate is a number the admit
+/// answer carries.
+fn floored_at_estimate(gross: i64, est_micro: u64) -> Result<i64, BuildError> {
     let est_nano = i64::try_from(est_micro)
         .ok()
         .and_then(|micro| micro.checked_mul(1000))
@@ -427,10 +458,8 @@ fn floored_at_estimate(gross: i64, unpriced: &[Meter], est_micro: u64) -> Result
     Ok(floored)
 }
 
-/// The usage record of `attempt`. `usage` is what the attempt measured; `None` builds the
-/// request's `not_billed` final. A final lists `billed` (every billed attempt of the request,
-/// ascending). The cost is the crate's `cost_micro` of the gross at the price list of the
-/// attempt's own route candidate (`admission.prices[route[k].price_idx]`).
+/// The usage record of `attempt` of a request that bills one attempt: it carries the floor
+/// when it has an unpriced extra-dimension line ([`usage_record_floored`]).
 pub fn usage_record(
     producer: &Producer,
     facts: &AdmissionFacts,
@@ -438,6 +467,25 @@ pub fn usage_record(
     usage: Option<&AttemptUsage>,
     is_final: bool,
     billed: &[u16],
+) -> Result<BuiltUsage, BuildError> {
+    let floor = has_unpriced_extra(facts, attempt, usage);
+    usage_record_floored(producer, facts, attempt, usage, is_final, billed, floor)
+}
+
+/// The usage record of `attempt`. `usage` is what the attempt measured; `None` builds the
+/// request's `not_billed` final. A final lists `billed` (every billed attempt of the request,
+/// ascending). The cost is the crate's `cost_micro` of the gross at the price list of the
+/// attempt's own route candidate (`admission.prices[route[k].price_idx]`). `floor` is set on
+/// one attempt of the request at most (the first with [`has_unpriced_extra`]): the reservation
+/// is the request's, so a failover with several such attempts is floored once.
+pub fn usage_record_floored(
+    producer: &Producer,
+    facts: &AdmissionFacts,
+    attempt: u16,
+    usage: Option<&AttemptUsage>,
+    is_final: bool,
+    billed: &[u16],
+    floor: bool,
 ) -> Result<BuiltUsage, BuildError> {
     let allowed = &facts.allowed;
     let k = attempt
@@ -456,8 +504,12 @@ pub fn usage_record(
     let (gross, unpriced) = match usage {
         Some(usage) => {
             let (gross, unpriced) = gross_nano(&usage.meters, prices, UNPRICED_METER_POLICY)?;
-            let floored = floored_at_estimate(gross, &unpriced, allowed.admission.est_micro)?;
-            (floored, unpriced)
+            let gross = if floor {
+                floored_at_estimate(gross, allowed.admission.est_micro)?
+            } else {
+                gross
+            };
+            (gross, unpriced)
         }
         None => (0, Vec::new()),
     };

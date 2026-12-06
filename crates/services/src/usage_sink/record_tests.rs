@@ -209,26 +209,28 @@ fn a_meter_with_no_admitted_price_is_sent_left_out_of_the_gross_and_reported() {
     let built = usage_record(&test_producer(), &facts, 0, Some(&usage), true, &[0]).unwrap();
     assert_eq!(built.unpriced, vec![Meter::CacheWriteTokens]);
     let record = usage_of(&built.built.body);
-    // The line is sent with its quantity. The priced lines cost less than the admitted
-    // estimate here, so the gross is the estimate (the line cannot make the request cheaper
-    // than what was reserved), and the cost is the crate's function of it (no reason 11).
+    // The line is sent with its quantity; the producer gross covers the priced lines only,
+    // and the cost is the crate's function of that gross (no reason 11). A token-family
+    // meter is never floored at the estimate: a cache-write or cache-hit chat whose admit
+    // answer lacks the cache price does not report the whole reservation.
     assert_eq!(record.payload.meters, usage.meters);
-    let (priced, _) = crate_cost(&facts, 0, &usage.meters[..2]);
-    let est_micro = facts.allowed.admission.est_micro;
-    assert!(priced < i64::try_from(est_micro).unwrap() * 1000);
-    assert_eq!(
-        record.payload.gross_nano,
-        i64::try_from(est_micro).unwrap() * 1000
-    );
-    assert_eq!(record.payload.admission.cost_micro, est_micro);
+    let (gross, cost) = crate_cost(&facts, 0, &usage.meters[..2]);
+    assert!(cost < facts.allowed.admission.est_micro);
+    assert_eq!(record.payload.gross_nano, gross);
+    assert_eq!(record.payload.admission.cost_micro, cost);
     assert!(record.payload.admission_cost_matches());
-    // A priced sum above the estimate is kept as it is.
-    let mut big = chat_usage(100_000_000, 0);
-    big.meters.push(usage.meters[2]);
-    let built = usage_record(&test_producer(), &facts, 0, Some(&big), true, &[0]).unwrap();
-    let (priced_big, cost_big) = crate_cost(&facts, 0, &big.meters[..2]);
-    assert!(cost_big > est_micro);
-    assert_eq!(usage_of(&built.built.body).payload.gross_nano, priced_big);
+    let mut no_cache_price = crate::usage_sink::test_support::facts(1, 0, Tier::Headroom);
+    no_cache_price.allowed.admission.prices[0].retain(|p| p.meter != Meter::CachedInputTokens);
+    let mut hit = chat_usage(100, 5);
+    hit.meters.push(MeterLine {
+        meter: Meter::CachedInputTokens,
+        qty: 80,
+        unit: MeterUnit::Token,
+    });
+    let built = usage_record(&test_producer(), &no_cache_price, 0, Some(&hit), true, &[0]).unwrap();
+    assert_eq!(built.unpriced, vec![Meter::CachedInputTokens]);
+    let (priced, _) = crate_cost(&no_cache_price, 0, &hit.meters[..2]);
+    assert_eq!(usage_of(&built.built.body).payload.gross_nano, priced);
     // A line with no quantity is never reported.
     usage.meters[2].qty = 0;
     let built = usage_record(&test_producer(), &facts, 0, Some(&usage), true, &[0]).unwrap();

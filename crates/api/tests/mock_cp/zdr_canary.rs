@@ -160,6 +160,11 @@ impl Capture {
 async fn cp_traffic(cp: &MockCp, model_marker: &str) -> String {
     let mut all = String::new();
     for request in cp.requests().await {
+        // A usage report is relayed to the platform as it was received, its token included:
+        // that is the route's contract. Every other place is searched for it.
+        if request.url.path() == "/v1/internal/usage" {
+            continue;
+        }
         let caller_keyed = (request.method.as_str() == "POST"
             && request.url.path() == "/v1/check_api_key")
             || (request.method.as_str() == "PUT"
@@ -306,6 +311,8 @@ async fn request_and_response_content_never_leaves_through_logs_or_outbound_call
             ),
             CatalogModelFixture::listed(RERANKER, 1_000, 0),
         ],
+        // The reporter's service token carries a token too.
+        internal_usage_token: Some(t.tok("usagetoken")),
         ..StackOptions::default()
     })
     .await;
@@ -502,6 +509,33 @@ async fn request_and_response_content_never_leaves_through_logs_or_outbound_call
         response.status_code().is_client_error(),
         "{}",
         response.status_code()
+    );
+
+    // A usage report whose service token and every body field carry a token: relayed to the
+    // platform as it was received, and never in a log line or a metric.
+    stack
+        .cp
+        .mount(
+            wiremock::Mock::given(wiremock::matchers::method("POST"))
+                .and(wiremock::matchers::path("/v1/internal/usage"))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!({}))),
+        )
+        .await;
+    let report = json!({"type": "chat_completion", "model": t.tok("rmodel"),
+        "input_tokens": 1, "output_tokens": 1, "id": t.tok("rid"),
+        "organization_id": t.tok("rorg"), "workspace_id": t.tok("rws"),
+        "api_key_id": t.tok("rkey")});
+    let response = stack
+        .server
+        .post("/v1/internal/usage")
+        .add_header("Authorization", format!("Bearer {}", t.tok("usagetoken")))
+        .json(&report)
+        .await;
+    assert_eq!(response.status_code(), 200, "{}", response.text());
+    assert_eq!(
+        stack.cp.calls("POST", "/v1/internal/usage").await.len(),
+        1,
+        "positive control: the report reached the platform"
     );
 
     // An unknown API key that carries a token.

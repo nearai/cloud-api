@@ -84,7 +84,7 @@ fn with_billing_inference_id(mut response: Response, inference_id: Uuid) -> Resp
 // lines) consumed while peeking for the first parsed chunk. Real upstreams
 // emit zero before the first data chunk; the cap stops a misbehaving or
 // malicious upstream from stalling response start or growing the stash
-// unbounded. Past the cap we proceed without an Inference-Id header and let
+// unbounded. Past the cap we proceed without the peeked chat id and let
 // the remaining stream (including the buffered control events) flow through.
 const MAX_LEADING_CONTROL_EVENTS: usize = 32;
 
@@ -148,9 +148,9 @@ fn insert_encryption_headers(
     }
 }
 
-// Custom header for exposing the inference ID as a UUID. Shared with the
-// native Anthropic Messages plane so /v1/billing/costs lookups work the same
-// way against both.
+// Header name for the inference id. The ingress middleware overwrites the value
+// with the request id on every response, so a route-set value never reaches the
+// client.
 pub(crate) const HEADER_INFERENCE_ID: &str = "Inference-Id";
 
 // Custom header surfacing which trust tier served a completion.

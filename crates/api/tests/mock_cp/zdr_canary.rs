@@ -20,6 +20,9 @@
 //! The logs are read only after the exact number of expected usage events has been published
 //! and the capture has stopped growing, so tasks detached from the request are covered.
 //!
+//! The client's `x-request-id` is one more token (a well formed UUID, which a service that
+//! honoured it would log or forward): the server mints its own id and never reads the client's.
+//!
 //! Standard output and standard error are not captured: the process-level file descriptors
 //! cannot be swapped without `unsafe` code in a test, the production crates do not print request
 //! values (the static check rejects `println!`/`eprintln!` that format one), and what the
@@ -59,14 +62,19 @@ const PREFIX: &str = "ZDRCANARY";
 /// One token per field and one id per run.
 struct Tokens {
     run: String,
+    /// The client's `x-request-id`: a well formed UUID, so a service that honoured, logged or
+    /// forwarded it would not drop it as malformed. The server mints its own.
+    client_request_id: String,
     issued: Mutex<Vec<String>>,
 }
 
 impl Tokens {
     fn new() -> Self {
+        let client_request_id = uuid::Uuid::new_v4().to_string();
         Self {
             run: uuid::Uuid::new_v4().simple().to_string()[..12].to_string(),
-            issued: Mutex::default(),
+            issued: Mutex::new(vec![client_request_id.clone()]),
+            client_request_id,
         }
     }
 
@@ -203,13 +211,15 @@ fn content_fields(t: &Tokens) -> Value {
 }
 
 /// A POST carrying the token in every client-controlled place outside the body and the URL
-/// query: the key (set by the caller), user-supplied headers, a cookie and a referrer.
+/// query: the key (set by the caller), user-supplied headers (the client request id among
+/// them), a cookie and a referrer.
 fn post(stack: &Stack, path: &str, t: &Tokens) -> axum_test::TestRequest {
     stack
         .server
         .post(path)
         .add_header("User-Agent", MOCK_USER_AGENT)
         .add_header("x-canary-header", t.tok("hdr"))
+        .add_header("x-request-id", &t.client_request_id)
         .add_header("Cookie", format!("session={}", t.tok("cookie")))
         .add_header(
             "Referer",
@@ -298,6 +308,11 @@ async fn request_and_response_content_never_leaves_through_logs_or_outbound_call
     assert!(
         response.text().contains(&answer),
         "positive control: client sees the answer"
+    );
+    // The client's request id is not the one the service used.
+    assert_ne!(
+        response.header("x-request-id").to_str().unwrap(),
+        t.client_request_id
     );
     let mut streamed = content_fields(&t);
     streamed["stream"] = json!(true);

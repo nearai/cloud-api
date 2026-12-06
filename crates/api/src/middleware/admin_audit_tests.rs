@@ -327,9 +327,9 @@ async fn audit_header_carries_the_server_request_id_never_a_client_value() {
     .await;
 
     assert_eq!(response.status(), StatusCode::OK);
-    // x-request-id still echoes the client; the audit header never does.
-    assert_eq!(header(&response, REQUEST_ID_HEADER), client_request_id);
+    // Neither header echoes the client: both carry the server's id.
     let audit_id = header(&response, ADMIN_AUDIT_REQUEST_ID_HEADER);
+    assert_eq!(header(&response, REQUEST_ID_HEADER), audit_id);
     assert!(Uuid::parse_str(&audit_id).is_ok());
     assert_ne!(audit_id, client_request_id);
     assert_ne!(audit_id, spoofed_audit_id);
@@ -337,8 +337,8 @@ async fn audit_header_carries_the_server_request_id_never_a_client_value() {
     assert_eq!(body_text(response).await, "ok");
     assert_eq!(logs.take_single_event()["request_id"], audit_id.as_str());
 
-    // Without a client id, x-request-id is the correlation middleware's own
-    // id, and the audit header is that same id.
+    // Without a client id the audit header is still the correlation
+    // middleware's own id.
     let response = send(
         &app,
         with_session(
@@ -785,8 +785,8 @@ async fn audit_event_is_a_root_event_even_when_the_format_prints_spans() {
         .lines()
         .find(|line| line.contains(ADMIN_AUDIT_EVENT))
         .unwrap_or_else(|| panic!("an audit event: {logs}"));
-    // The request span records the raw path and the client's id; the format
-    // may name the span, but none of its fields reach the audit event.
+    // The request span records the raw path; the format may name the span,
+    // but none of its fields reach the audit event.
     for span_value in [email, client_request_id.as_str(), "path="] {
         assert!(!audit_line.contains(span_value), "{audit_line}");
     }

@@ -21,6 +21,7 @@ subscriber are process-wide, and nextest gives each test its own process.
 | `attestation_auth.rs` | Which attestation routes need a key, and the identity scope of the optional key. |
 | `completions.rs` | Chat, streamed chat, text completions, aliases, model list, error codes. |
 | `streaming.rs` | Usage chunks of a stream (none unless asked, one final chunk, none after an error), the estimate for a stream without provider usage, cached tokens, the first upstream chunk and error. |
+| `request_id.rs` | The response `x-request-id` and `Inference-Id` are one server-minted UUIDv7 on every route family (success, stream, 4xx, 410 stubs), a client `x-request-id` is ignored, every platform call (including the signature write at the end of a stream) and the provider carry the minted id, and CORS exposes both headers. |
 | `request_priority.rs` | The granted priority reaches the provider; the client's does not. |
 | `usage_events.rs` | Event shape and emission, a refusing queue, the serving provider's tier. |
 | `usage_routes.rs` | Every metered route publishes one message under the id it returns, with its signatures, and makes one admission call. |

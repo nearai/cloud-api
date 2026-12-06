@@ -20,16 +20,46 @@
 //!
 //! The telemetry record of the request is published when its last handle is dropped, after
 //! the response status is known.
+//!
+//! A cancelled request (the client went away: [`CancelKind`]) is billed for what its provider
+//! charges. Usage the route measured is its final as always; a cancelled request that ends
+//! with none is billed the input-token estimate its admission carried, as a client abort with
+//! no output (`billing_basis: input_only`). The one final is built under the request's lock,
+//! so a cancel and a completion that race cannot both bill: whichever builds the final first
+//! wins and the other is refused.
 
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 
+use cloud_platform_events::registry::{Product, UsageStatus};
 use cloud_platform_events::v3::UsageRecord;
 use uuid::Uuid;
 
 use super::record::{self, AdmissionFacts, AttemptUsage, BuildError, Built};
-use super::UsageSinkRouter;
+use super::{UsageSinkRouter, METRIC_CANCELLED_BILLED};
+
+/// Where a request was when its client went away.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelKind {
+    /// Before any response byte reached the client, on a request that streams.
+    PreFirstByte,
+    /// Before the response of a request that does not stream.
+    NonStreaming,
+    /// After the response started.
+    MidStream,
+}
+
+impl CancelKind {
+    /// A metric label value.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::PreFirstByte => "pre_first_byte",
+            Self::NonStreaming => "non_streaming",
+            Self::MidStream => "mid_stream",
+        }
+    }
+}
 
 /// What one dispatch attempt ended with, as the dispatch loop reports it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,6 +121,10 @@ struct State {
     /// The final record and its attempt, for the telemetry record.
     last: Option<(u16, UsageRecord)>,
     http_status: Option<u16>,
+    /// The client went away, and where. The first mark wins.
+    cancel: Option<CancelKind>,
+    /// The cancel was counted (`cancelled_billed`): once per request.
+    cancel_counted: bool,
 }
 
 /// The usage of one admitted request.
@@ -162,7 +196,6 @@ impl RequestUsage {
     /// that cannot be built is counted and left out; the error of the final is returned.
     fn close(&self, state: &mut State) -> Result<Vec<Built>, RecordError> {
         state.closed = true;
-        let billed: Vec<u16> = state.usage.keys().copied().collect();
         let last = [
             Some(self.facts.first_attempt),
             state.started,
@@ -173,6 +206,8 @@ impl RequestUsage {
         .flatten()
         .max()
         .unwrap_or(self.facts.first_attempt);
+        let estimated = self.bill_cancel_estimate(state, last);
+        let billed: Vec<u16> = state.usage.keys().copied().collect();
         for (attempt, billed_flag) in &state.finished {
             if *billed_flag != state.usage.contains_key(attempt) {
                 self.router.count_attempt_mismatch(*billed_flag);
@@ -211,6 +246,9 @@ impl RequestUsage {
                 self.router.count_unpriced(&built);
                 out.push(built.built);
                 state.last = Some((last, built.record));
+                if state.usage.contains_key(&last) {
+                    self.count_cancelled(state, if estimated { "estimate" } else { "provider" });
+                }
                 Ok(out)
             }
             Err(error) => {
@@ -241,6 +279,79 @@ impl RequestUsage {
                 }
                 Err(RecordError::Build(error))
             }
+        }
+    }
+
+    /// Bills a cancelled request that measured nothing for `last` at the estimate its
+    /// admission carried. Returns whether it did. A request with no token meter (images,
+    /// audio) has no input-token estimate to bill and is left to its measured usage.
+    fn bill_cancel_estimate(&self, state: &mut State, last: u16) -> bool {
+        if state.cancel.is_none() {
+            // A stream the client dropped records its usage as a client abort.
+            if state
+                .usage
+                .get(&last)
+                .is_some_and(|usage| usage.status == UsageStatus::ClientCancelled)
+            {
+                state.cancel = Some(CancelKind::MidStream);
+            }
+            return false;
+        }
+        let tokens_billed = matches!(
+            self.facts.product,
+            Product::Chat | Product::Completion | Product::Embedding
+        );
+        let candidate = last
+            .checked_sub(self.facts.first_attempt)
+            .and_then(|k| self.facts.allowed.route.get(usize::from(k)));
+        let Some(candidate) = candidate else {
+            return false;
+        };
+        if state.usage.contains_key(&last) || !tokens_billed || self.facts.input_tokens_est == 0 {
+            return false;
+        }
+        state.usage.insert(
+            last,
+            AttemptUsage::cancelled_estimate(
+                &candidate.upstream_model,
+                self.facts.input_tokens_est,
+                record::now(),
+            ),
+        );
+        true
+    }
+
+    /// Counts the cancelled request once, when its final is built.
+    fn count_cancelled(&self, state: &mut State, basis: &str) {
+        let Some(kind) = state.cancel else { return };
+        if state.cancel_counted {
+            return;
+        }
+        state.cancel_counted = true;
+        self.router.metrics.record_count(
+            METRIC_CANCELLED_BILLED,
+            1,
+            &[&format!("kind:{}", kind.label()), &format!("basis:{basis}")],
+        );
+    }
+
+    /// The client went away. A request still open is billed for its measured usage, or the
+    /// admission's input estimate when it measures none, when it ends; one whose final is
+    /// already built is only counted. The first mark of a request wins. Callable from a drop.
+    pub fn mark_cancelled(&self, kind: CancelKind) {
+        let mut state = self.state();
+        if !state.closed {
+            state.cancel.get_or_insert(kind);
+            return;
+        }
+        // The final was built before the cancel was seen: it holds what the route measured.
+        let billed = state
+            .last
+            .as_ref()
+            .is_some_and(|(_, last)| last.payload.status != UsageStatus::NotBilled);
+        if billed {
+            state.cancel.get_or_insert(kind);
+            self.count_cancelled(&mut state, "provider");
         }
     }
 
@@ -309,6 +420,16 @@ impl UsageTicket {
 
     pub(super) fn usage(&self) -> &RequestUsage {
         &self.0
+    }
+
+    /// The client went away; see [`RequestUsage::mark_cancelled`].
+    pub fn mark_cancelled(&self, kind: CancelKind) {
+        self.0.mark_cancelled(kind);
+    }
+
+    /// The input-token estimate the request was admitted with.
+    pub fn input_tokens_est(&self) -> u64 {
+        self.0.facts.input_tokens_est
     }
 }
 

@@ -81,6 +81,8 @@ pub(crate) fn install_sink(max_attempts: u32) -> Installed {
 pub(crate) const ORG: Uuid = Uuid::from_u128(0x1111_2222_3333_4444_8555_6666_7777_8888);
 pub(crate) const KEY: Uuid = Uuid::from_u128(0xaaaa_bbbb_cccc_4ddd_8eee_ffff_0000_1111);
 pub(crate) const WORKSPACE: Uuid = Uuid::from_u128(0x2222_3333_4444_4555_8666_7777_8888_9999);
+/// The input-token estimate [`facts`] admits with.
+pub(crate) const ESTIMATE: u64 = 1_234;
 pub(crate) const REQUEST: Uuid = Uuid::from_u128(0x0197_a3b2_5c4d_7e8f_9a0b_1c2d_3e4f_5a6b);
 
 /// The admission of a chat request at attempt `first`, with `candidates` route candidates.
@@ -130,6 +132,7 @@ pub(crate) fn facts(
         request_id: REQUEST,
         first_attempt: first,
         product: Product::Chat,
+        input_tokens_est: ESTIMATE,
         allowed: AdmitAllowed {
             decision: Decision::Allow,
             status: Status::Ok,
@@ -192,6 +195,7 @@ pub(crate) fn chat_usage(input: u64, output: u64) -> AttemptUsage {
         stop_reason: Some(cloud_platform_events::StopReason::Stop),
         status: UsageStatus::Ok,
         outcome: Outcome::Completed,
+        billing_basis: cloud_platform_events::registry::BillingBasis::Actual,
         ttft_ms: Some(120),
         itl_ms: None,
         occurred_at: record::now(),

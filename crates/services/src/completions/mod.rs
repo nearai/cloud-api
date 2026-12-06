@@ -339,6 +339,15 @@ where
         .entered();
 
         let mark_unknown = || {
+            // A stream the client dropped before the provider reported anything, with no
+            // upstream error, is a cancel: it is billed at the request's admitted estimate
+            // when the request ends.
+            if self.last_usage_stats.is_none() && self.last_error.is_none() && !self.stream_completed
+            {
+                if let Some(ticket) = &self.usage_ticket {
+                    ticket.mark_cancelled(crate::usage_sink::CancelKind::MidStream);
+                }
+            }
             crate::usage::budget::spawn_unknown_outcome(
                 self.usage_service.clone(),
                 organization_id,
@@ -388,7 +397,12 @@ where
                     mark_unknown();
                     return;
                 }
-                let input_tokens = i32::try_from(self.estimated_input_tokens).unwrap_or(i32::MAX);
+                // A caller that gave the stream no estimate bills the one its admission carried.
+                let estimated_input = match (self.estimated_input_tokens, &self.usage_ticket) {
+                    (0, Some(ticket)) => u32::try_from(ticket.input_tokens_est()).unwrap_or(u32::MAX),
+                    (tokens, _) => tokens,
+                };
+                let input_tokens = i32::try_from(estimated_input).unwrap_or(i32::MAX);
                 let output_tokens = if self.streamed_output_bytes == 0 {
                     0
                 } else {

@@ -40,8 +40,8 @@ pub use recorder::{
 };
 pub use reports::{ForwardedAnswer, Unreachable, UsageReportForwarder};
 pub use request::{
-    current_request_usage, ticket, with_request_usage, AttemptOutcome, AttemptSink, NoAttemptSink,
-    RecordError, RequestUsage, UsageTicket,
+    current_request_usage, ticket, with_request_usage, AttemptOutcome, AttemptSink, CancelKind,
+    NoAttemptSink, RecordError, RequestUsage, UsageTicket,
 };
 pub use signatures::{
     expect_signature, settle_signature, store_signatures_directly, SignatureQueueRepository,
@@ -67,6 +67,13 @@ pub const METRIC_RECORD_REFUSED: &str = "cloud_api.usage_sink.record_refused";
 /// An attempt the dispatch loop reported billed with no usage recorded, or the reverse, by
 /// `reported` (`billed`, `unbilled`).
 pub const METRIC_ATTEMPT_MISMATCH: &str = "cloud_api.usage_sink.attempt_mismatch";
+
+/// A request whose client went away, billed when its final was built, by `kind`
+/// (`pre_first_byte`, `non_streaming`, `mid_stream`) and `basis` (`provider`: the usage its
+/// route measured, from the provider or the stream; `estimate`: the admission's input-token
+/// estimate, because nothing was measured). A sustained `estimate` count is cancel traffic
+/// that reaches no provider usage.
+pub const METRIC_CANCELLED_BILLED: &str = "cloud_api.usage_sink.cancelled_billed";
 
 /// Tracked background tasks still running (`detached::live()`: record publishes and other
 /// usage finalizers), recorded as each publish starts and ends. No labels. It grows during a

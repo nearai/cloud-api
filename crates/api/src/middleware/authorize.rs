@@ -206,6 +206,7 @@ impl Admission {
                         0,
                         request_id,
                         input.family.product(),
+                        input.input_tokens_est,
                     )),
                 ))
             }

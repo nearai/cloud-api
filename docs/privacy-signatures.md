@@ -80,22 +80,18 @@ complete finds it. The write has its own deadline,
 `CLOUD_PLATFORM_SIGNATURE_WRITE_TIMEOUT_MS` (default 250 ms), and its own
 breaker: while the breaker is open the write fails at once and adds no latency.
 
-When the write fails or runs out of time, the signature is held for the usage
-message of the same request, which carries it to cloud-platform instead. The
-platform stores one signature per chat id and algorithm and accepts a repeat, so
-a write that lands after its deadline and the copy in the message do not
-conflict. A signature that can be neither written nor held is counted
-(`cloud_api.usage_sink.signature_write_outcome`, `outcome:failed`) and logged
-with the organization id and an error kind only (never the chat id, key or
-signature); the request itself is not failed.
+A usage record carries no signature, so a write that fails or runs out of time
+has no fallback: the signature is lost, counted
+(`cloud_api.usage_sink.signature_write_outcome`, `outcome:failed`, and
+`cloud_api.usage_sink.signature_dropped`, `kind:no_carry`) and logged with the
+organization id and an error kind only (never the chat id, key or signature);
+the request itself is not failed. A write that lands after its deadline is still
+stored by the platform.
 
 Metrics, all under `cloud_api.usage_sink.`: `signature_write_seconds`
 (histogram, label `outcome`), and `signature_write_outcome` (counter) with
-`outcome:ok`, `outcome:fallback_queue` and `outcome:failed`; the last two carry
-`kind:` `timeout`, `breaker_open`, `no_credential`, `refused` (the platform
-answered 4xx) or `server_error`. A signature with no usage message to fall back to
-(a response signature) is written under `CLOUD_PLATFORM_WRITE_TIMEOUT_MS` (default
-1 s) instead of the short deadline.
-`signature_queued` now counts only signatures held after a failed write, and
-`signature_stored_directly` still counts signatures that have no usage message
-(a response signature under an id of its own). Alert on `outcome:failed`.
+`outcome:ok` and `outcome:failed`; the latter carries `kind:` `timeout`,
+`breaker_open`, `no_credential`, `refused` (the platform answered 4xx) or
+`server_error`. A response signature under an id of its own is written under
+`CLOUD_PLATFORM_WRITE_TIMEOUT_MS` (default 1 s) instead of the short deadline,
+and counted in `signature_stored_directly`. Alert on `outcome:failed`.

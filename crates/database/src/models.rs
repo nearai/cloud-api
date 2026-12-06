@@ -110,68 +110,6 @@ pub struct ApiKey {
     pub usage: i64,
 }
 
-/// Session for OAuth authentication
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Session {
-    pub id: Uuid,
-    pub user_id: Uuid,
-    pub token_hash: String, // Store hashed session token
-    pub created_at: Timestamp,
-    pub expires_at: Timestamp,
-    pub ip_address: Option<String>,
-    pub user_agent: String,
-}
-
-/// Immutable permission of an admin access token. Unknown persisted values must
-/// fail validation instead of falling back to the backwards-compatible default.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AdminAccessTokenPermission {
-    ReadOnly,
-    #[default]
-    ReadWrite,
-}
-
-impl AdminAccessTokenPermission {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::ReadOnly => "read_only",
-            Self::ReadWrite => "read_write",
-        }
-    }
-}
-
-impl std::str::FromStr for AdminAccessTokenPermission {
-    type Err = &'static str;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "read_only" => Ok(Self::ReadOnly),
-            "read_write" => Ok(Self::ReadWrite),
-            _ => Err("Invalid admin access token permission"),
-        }
-    }
-}
-
-/// Admin access token for tracking and managing admin access tokens
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AdminAccessToken {
-    pub id: Uuid,
-    pub token_hash: String,
-    pub created_by_user_id: Uuid,
-    pub name: String,
-    pub creation_reason: String,
-    pub created_at: Timestamp,
-    pub expires_at: Timestamp,
-    pub last_used_at: Option<Timestamp>,
-    pub is_active: bool,
-    pub revoked_at: Option<Timestamp>,
-    pub revoked_by_user_id: Option<Uuid>,
-    pub revocation_reason: Option<String>,
-    pub user_agent: Option<String>,
-    pub permission: AdminAccessTokenPermission,
-}
-
 /// Request/Response DTOs
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -193,31 +131,6 @@ pub struct ApiKeyResponse {
     pub name: String,
     pub created_at: Timestamp,
     pub expires_at: Option<Timestamp>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct CreateWorkspaceRequest {
-    pub name: String,
-    pub description: Option<String>,
-}
-
-impl OrganizationRole {
-    pub fn can_manage_organization(&self) -> bool {
-        matches!(self, OrganizationRole::Owner | OrganizationRole::Admin)
-    }
-
-    pub fn can_manage_api_keys(&self) -> bool {
-        // All members can create and manage their own API keys
-        true
-    }
-
-    pub fn can_delete_organization(&self) -> bool {
-        matches!(self, OrganizationRole::Owner)
-    }
-
-    pub fn can_manage_mcp_connectors(&self) -> bool {
-        matches!(self, OrganizationRole::Owner | OrganizationRole::Admin)
-    }
 }
 
 // ============================================
@@ -690,21 +603,6 @@ pub struct RecordUsageRequest {
 // Services & Service Usage (platform-level forwarding billing)
 // ============================================
 
-/// Platform-level service (e.g. web_search). Used for forwarding billing.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Service {
-    pub id: Uuid,
-    pub service_name: String,
-    pub display_name: String,
-    pub description: Option<String>,
-    pub unit: String,
-    /// Price per unit in nano-USD (scale 9).
-    pub cost_per_unit: i64,
-    pub is_active: bool,
-    pub created_at: Timestamp,
-    pub updated_at: Timestamp,
-}
-
 /// One row in organization_service_usage_log (service usage, nano-USD).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OrganizationServiceUsageLog {
@@ -721,64 +619,4 @@ pub struct OrganizationServiceUsageLog {
     pub funded_amount: Option<i64>,
     pub unfunded_amount: Option<i64>,
     pub allocation_policy_version: Option<String>,
-}
-
-// ============================================
-// File Storage Models
-// ============================================
-
-/// File model - stores uploaded file metadata
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct File {
-    pub id: Uuid,
-    pub filename: String,
-    pub bytes: i64,
-    pub content_type: String,
-    pub purpose: String,
-    pub storage_key: String,
-    pub workspace_id: Uuid,
-    pub uploaded_by_api_key_id: Uuid,
-    pub created_at: Timestamp,
-    pub expires_at: Option<Timestamp>,
-}
-
-/// File purpose enum
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "kebab-case")]
-pub enum FilePurpose {
-    Assistants,
-    Batch,
-    FineTune,
-    Vision,
-    UserData,
-    Evals,
-}
-
-impl std::fmt::Display for FilePurpose {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            FilePurpose::Assistants => write!(f, "assistants"),
-            FilePurpose::Batch => write!(f, "batch"),
-            FilePurpose::FineTune => write!(f, "fine-tune"),
-            FilePurpose::Vision => write!(f, "vision"),
-            FilePurpose::UserData => write!(f, "user_data"),
-            FilePurpose::Evals => write!(f, "evals"),
-        }
-    }
-}
-
-impl std::str::FromStr for FilePurpose {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "assistants" => Ok(FilePurpose::Assistants),
-            "batch" => Ok(FilePurpose::Batch),
-            "fine-tune" => Ok(FilePurpose::FineTune),
-            "vision" => Ok(FilePurpose::Vision),
-            "user_data" => Ok(FilePurpose::UserData),
-            "evals" => Ok(FilePurpose::Evals),
-            _ => Err(format!("Invalid file purpose: {s}")),
-        }
-    }
 }

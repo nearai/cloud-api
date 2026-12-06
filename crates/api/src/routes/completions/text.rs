@@ -38,7 +38,6 @@ pub(super) fn convert_text_request_to_service(
 
     ServiceCompletionRequest {
         request_priority,
-        session_hint: None,
         request_id,
         model: request.model.clone(),
         messages: vec![CompletionMessage {
@@ -64,7 +63,7 @@ pub(super) fn convert_text_request_to_service(
         store: None,
         body_hash: body_hash.hash.clone(),
         response_id: None, // Direct text completions API calls don't have a response_id
-        inference_id: services::usage_sink::mint(),
+        usage: services::usage_sink::ticket(),
         skip_provider_chat_signature: false,
         original_request: None,
         raw_body: None,
@@ -129,8 +128,8 @@ pub async fn completions(
         api_key.api_key.id
     );
     debug!(
-        "Request model: {}, stream: {:?}, org: {}, workspace: {}",
-        request.model, request.stream, api_key.organization.id, api_key.workspace.id.0
+        "Request stream: {:?}, org: {}, workspace: {}",
+        request.stream, api_key.organization.id, api_key.workspace.id.0
     );
 
     // Validate the request
@@ -147,8 +146,6 @@ pub async fn completions(
         request_id = %request_id,
         org_id = %api_key.organization.id.0,
         workspace_id = %api_key.workspace.id.0,
-        // Client input: kept local, never exported with the span.
-        requested_model = %request.model,
         // Canonical catalog name, recorded once the request resolves to a
         // catalog model.
         model = tracing::field::Empty,
@@ -166,8 +163,7 @@ pub async fn completions(
 //   - the backend applies its chat template to the prompt, so output is not
 //     identical to a raw completion against the base model;
 //   - the response is synthesized, so unlike /v1/chat/completions it is not
-//     byte-verifiable against attestation (the Inference-Id header still maps
-//     to the provider response id).
+//     byte-verifiable against attestation.
 // Usage tracking/billing is handled inside the completion service, same as chat.
 //
 // E2E encryption and auto-redact are NOT supported here: both rely on the chat
@@ -315,11 +311,14 @@ pub(super) async fn completions_inner(
         body_hash,
         request_id,
     );
-    service_request.session_hint = session_hint_from_headers(&headers);
     // This endpoint always converts the provider's chat-completion payload
     // into the legacy completion format, so a provider signature cannot
     // verify the bytes returned to the client.
-    let minted_inference_id = service_request.inference_id;
+    // The id the usage is recorded under, and the `Inference-Id` of the response.
+    let request_usage_id = service_request
+        .usage
+        .as_ref()
+        .map(|ticket| ticket.request_id());
     service_request.skip_provider_chat_signature = true;
 
     if request.stream == Some(true) {
@@ -339,7 +338,7 @@ pub(super) async fn completions_inner(
                 let mut peekable_stream = Box::pin(stream.peekable());
                 let mut control_skipped = 0usize;
                 let mut stream_chat_id: Option<String> = None;
-                let inference_id = loop {
+                let first_chunk = loop {
                     let is_control = match peekable_stream.as_mut().peek().await {
                         Some(Ok(event)) => {
                             if let Some(chunk) = &event.chunk {
@@ -348,7 +347,7 @@ pub(super) async fn completions_inner(
                                     inference_providers::StreamChunk::Text(c) => c.id.clone(),
                                 })
                                 .filter(|id| !id.is_empty());
-                                break extract_inference_id_from_chunk(chunk);
+                                break Some(());
                             }
                             true
                         }
@@ -363,9 +362,8 @@ pub(super) async fn completions_inner(
                     }
                 };
 
-                let inference_id =
-                    services::usage_sink::exposed_id(minted_inference_id, inference_id);
-                if inference_id.is_none() {
+                let inference_id = request_usage_id;
+                if first_chunk.is_none() {
                     tracing::warn!(
                         organization_id = %api_key.organization.id.0,
                         model = %request.model,
@@ -508,7 +506,12 @@ pub(super) async fn completions_inner(
                         let signature_ticket = signature_ticket.clone();
                         let request_hash = request_hash.clone();
                         let model_name = request.model.clone();
-                        async move {
+                        // The body is polled after the request's scope has ended; the
+                        // signature write at its end is made with the caller's key.
+                        let caller_credential =
+                            services::caller_credential::current_caller_credential();
+                        let request_id = services::request_id::current_request_id();
+                        services::caller_credential::with_carried(caller_credential, request_id, async move {
                             let done = Bytes::from_static(b"data: [DONE]\n\n");
                             let chat_id = public_signature_chat_id.lock().await.clone();
                             let stream_errored = stream_error_count
@@ -561,7 +564,7 @@ pub(super) async fn completions_inner(
                                 .take();
 
                             Ok::<Bytes, Infallible>(done)
-                        }
+                        })
                     }));
 
                 let mut response_builder = Response::builder()
@@ -611,8 +614,7 @@ pub(super) async fn completions_inner(
             }
         }
     } else {
-        // The usage record is held until the signature of the final bytes exists, so both
-        // leave in one message.
+        // The usage record is held until the signature of the final bytes is being written.
         let (completion_result, usage_deferral) = services::usage_sink::defer_usage(
             app_state
                 .completion_service
@@ -622,11 +624,7 @@ pub(super) async fn completions_inner(
         match completion_result {
             Ok(response_with_bytes) => {
                 let chat_id = response_with_bytes.response.id.clone();
-                let inference_id = services::usage_sink::exposed_id(
-                    minted_inference_id,
-                    Some(hash_inference_id_to_uuid(&chat_id)),
-                )
-                .unwrap_or_else(|| hash_inference_id_to_uuid(&chat_id));
+                let inference_id = request_usage_id.unwrap_or_default();
                 let completion = chat_response_to_text_response(response_with_bytes.response);
 
                 let body_bytes = match serde_json::to_vec(&completion) {

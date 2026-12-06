@@ -4,13 +4,11 @@ use super::{
 };
 use crate::middleware::auth::AuthenticatedApiKey;
 use crate::routes::{
-    api::AppState,
-    common::map_domain_error_to_status,
-    completions::{convert_chat_request_to_service, session_hint_from_headers},
+    api::AppState, common::map_domain_error_to_status, completions::convert_chat_request_to_service,
 };
 use axum::{
     body::Body,
-    http::{header, HeaderMap, HeaderValue, StatusCode},
+    http::{header, HeaderValue, StatusCode},
     response::Response,
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -20,7 +18,7 @@ use inference_providers::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use services::completions::{hash_inference_id_to_uuid, CompletionError};
+use services::completions::CompletionError;
 use uuid::Uuid;
 
 mod request;
@@ -69,7 +67,6 @@ pub(super) async fn respond(
     model: &services::models::ModelWithPricing,
     request_id: Uuid,
     signing: MessageSigningContext,
-    headers: &HeaderMap,
     alias: Option<String>,
 ) -> RouteResult<Response> {
     let supports_effort = model
@@ -108,10 +105,10 @@ pub(super) async fn respond(
         .unwrap_or_default();
     drop(request);
     completion.skip_provider_chat_signature = true;
-    completion.session_hint = session_hint_from_headers(headers);
-    let minted_inference_id = completion.inference_id;
+    // The id the usage is recorded under, and the `Inference-Id` of the response.
+    let request_usage_id = completion.usage.as_ref().map(|ticket| ticket.request_id());
 
-    let (mut response, id, serving) = if streaming {
+    let (mut response, _, serving) = if streaming {
         let source = state
             .completion_service
             .create_chat_completion_stream(completion)
@@ -139,7 +136,7 @@ pub(super) async fn respond(
             .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
         (response, id, serving)
     } else {
-        // The usage record is held until the receipt exists, so both leave in one message.
+        // The usage record is held until the receipt is being written.
         let (result, usage_deferral) = services::usage_sink::defer_usage(
             state.completion_service.create_chat_completion(completion),
         )
@@ -172,14 +169,7 @@ pub(super) async fn respond(
             HeaderValue::from_static(serving.label()),
         );
     }
-    add_model_headers(
-        &mut response,
-        alias,
-        services::usage_sink::exposed_id(
-            minted_inference_id,
-            id.as_deref().map(hash_inference_id_to_uuid),
-        ),
-    );
+    add_model_headers(&mut response, alias, request_usage_id);
     Ok(response)
 }
 
@@ -262,7 +252,12 @@ fn read_tool_signature(data: &str) -> RouteResult<ToolSignature> {
 }
 
 fn legacy_tool_id(message_id: &str) -> String {
-    format!("call_{}", hash_inference_id_to_uuid(message_id).simple())
+    // A stable id from the message id, as earlier releases derived it (UUIDv5 under the DNS
+    // namespace), so a replayed conversation keeps its tool call ids.
+    format!(
+        "call_{}",
+        Uuid::new_v5(&Uuid::NAMESPACE_DNS, message_id.as_bytes()).simple()
+    )
 }
 
 fn from_chat(

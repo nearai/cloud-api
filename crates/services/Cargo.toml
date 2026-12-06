@@ -19,7 +19,6 @@ anyhow = "1.0"
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 inference_providers = { path = "../inference_providers" }
-placement = { path = "../placement" }
 tinfoil_provenance = { path = "../tinfoil_provenance" }
 arc-swap = "1.9.1"
 futures = "0.3"
@@ -29,8 +28,6 @@ config = { path = "../config" }
 rand = "0.10"
 rand_core = { version = "0.6", features = ["getrandom"] }
 utoipa = { version = "6.0", features = ["jiff_0_2", "uuid"] }
-# OAuth2 authentication
-oauth2 = { version = "5", features = ["reqwest"] }
 # Keep Linux builds independent of system OpenSSL (previously enabled by near-api).
 reqwest = { version = "0.12", features = ["json", "stream", "native-tls-vendored"] }
 url = "2.5"
@@ -49,22 +46,14 @@ sha3 = "0.12"
 # AWS-LC avoids the affected RustCrypto elliptic-curve dependency chain.
 jsonwebtoken = { version = "11.1.0", features = ["aws_lc_rs"] }
 regex = "1.12"
-# Regional S3 uses SigV4; SigV4a pulls in crypto-bigint affected by RUSTSEC-2026-0387.
 aws-config = { version = "1.8", features = ["behavior-version-latest"] }
-aws-sdk-s3 = { version = "1.134", default-features = false, features = [
-    "http-1x",
-    "default-https-client",
-    "rt-tokio",
-] }
 # Usage messages published to a queue instead of written to the database.
 aws-sdk-sqs = { version = "=1.97.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
-cloud-platform-events = { git = "https://github.com/nearai/cloud-platform-events", tag = "v3.0.0" }
-# Encryption for file storage
-aes-gcm = "0.11"
-# HMAC for session token signing and affinity keys
+# Usage and telemetry records published to SNS topics (the spill queue stays on SQS).
+aws-sdk-sns = { version = "=1.100.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
+cloud-platform-events = { git = "https://github.com/nearai/cloud-platform-events", rev = "47250d8" }
+# HMAC for session token signing
 hmac = "0.13"
-# HKDF for deriving the placement affinity/pin secrets
-hkdf = "0.13"
 sha2 = "0.11"
 # SEV-SNP report verification (attestation/snp.rs). x509-parser's `verify`
 # feature (ring) checks the AMD ARK/ASK/VCEK RSASSA-PSS-SHA384 and ECDSA-P384
@@ -80,7 +69,6 @@ dcap-qvl = { version = "0.5", default-features = false, features = [
     "default-x509",
 ] }
 moka = { version = "0.12.15", features = ["future"] }
-bloomfilter = "3.0.1"
 mockall = { version = "0.15", optional = true }
 base64 = "0.23"
 flate2 = "1"
@@ -93,6 +81,8 @@ test-mocks = ["mockall"]
 tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt"] }
 tokio-test = "0.4"
 async-trait = "0.1"
+# Validates published v3 records against the JSON Schema the events crate generates.
+jsonschema = { version = "0.46", default-features = false }
 futures = "0.3"
 mockall = "0.15"
 wiremock = "0.6"

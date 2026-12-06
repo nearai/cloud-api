@@ -21,7 +21,6 @@ use futures::stream::StreamExt;
 use services::auto_redact::{self, AutoRedactError, RedactionMap, StreamUnredact};
 use services::common::encryption_headers as service_encryption_headers;
 use services::completions::{
-    hash_inference_id_to_uuid,
     ports::{CompletionMessage, CompletionRequest as ServiceCompletionRequest},
     MAX_PROVIDER_DONE_EVENT_BYTES,
 };
@@ -38,14 +37,12 @@ mod chat;
 mod chat_auto_redact;
 mod chat_stream;
 mod models;
-mod provider_choice;
 mod text;
 
 pub use chat::*;
 use chat_auto_redact::*;
 use chat_stream::*;
 pub use models::*;
-use provider_choice::*;
 pub use text::*;
 
 mod audio;
@@ -66,27 +63,11 @@ pub use score::*;
 // Timeout for synchronous usage recording before response is returned
 const USAGE_RECORDING_TIMEOUT_SECS: u64 = 5;
 
-/// Expose the exact identifier recorded with this completed inference so
-/// callers can retrieve its cost without changing the provider's body.
-fn with_billing_inference_id(mut response: Response, inference_id: Uuid) -> Response {
-    if response.status() != StatusCode::OK {
-        return response;
-    }
-    if let Ok(value) = axum::http::HeaderValue::from_str(&inference_id.to_string()) {
-        response.headers_mut().insert(HEADER_INFERENCE_ID, value);
-        response.headers_mut().insert(
-            header::ACCESS_CONTROL_EXPOSE_HEADERS,
-            axum::http::HeaderValue::from_static(HEADER_INFERENCE_ID),
-        );
-    }
-    response
-}
-
 // Upper bound on leading SSE control events (keepalive comments, blank
 // lines) consumed while peeking for the first parsed chunk. Real upstreams
 // emit zero before the first data chunk; the cap stops a misbehaving or
 // malicious upstream from stalling response start or growing the stash
-// unbounded. Past the cap we proceed without an Inference-Id header and let
+// unbounded. Past the cap we proceed without the peeked chat id and let
 // the remaining stream (including the buffered control events) flow through.
 const MAX_LEADING_CONTROL_EVENTS: usize = 32;
 
@@ -150,9 +131,9 @@ fn insert_encryption_headers(
     }
 }
 
-// Custom header for exposing the inference ID as a UUID. Shared with the
-// native Anthropic Messages plane so /v1/billing/costs lookups work the same
-// way against both.
+// Header name for the inference id. The ingress middleware overwrites the value
+// with the request id on every response, so a route-set value never reaches the
+// client.
 pub(crate) const HEADER_INFERENCE_ID: &str = "Inference-Id";
 
 // Custom header surfacing which trust tier served a completion.
@@ -256,7 +237,7 @@ fn build_image_usage_request(
     record: ImageUsageRecord<'_>,
 ) -> services::usage::RecordUsageServiceRequest {
     services::usage::RecordUsageServiceRequest {
-        inference_id: Some(hash_inference_id_to_uuid(record.provider_request_id)),
+        inference_id: Some(services::usage::database_row_id(record.provider_request_id)),
         provider_request_id: Some(record.provider_request_id.to_string()),
         stop_reason: Some(services::usage::StopReason::Completed),
         image_count: Some(record.image_count),
@@ -284,7 +265,7 @@ pub(super) async fn record_usage_before_response(
     usage_service: Arc<dyn services::usage::UsageServiceTrait + Send + Sync>,
     request: services::usage::RecordUsageServiceRequest,
     operation_label: &str,
-    minted_inference_id: Option<Uuid>,
+    usage_ticket: Option<services::usage_sink::UsageTicket>,
     model_name: &str,
 ) -> Result<(), Response> {
     let organization_id = request.organization_id;
@@ -305,7 +286,7 @@ pub(super) async fn record_usage_before_response(
     // Decided and built once: both attempts send the same bytes.
     let planned = tokio::time::timeout(
         Duration::from_secs(USAGE_RECORDING_TIMEOUT_SECS),
-        services::usage_sink::plan(request.clone(), minted_inference_id, model_name),
+        services::usage_sink::plan(request.clone(), usage_ticket, model_name),
     )
     .await;
     let plan = match planned {
@@ -326,8 +307,10 @@ pub(super) async fn record_usage_before_response(
     for attempt in 1..=2 {
         let failure_kind = match tokio::time::timeout(
             Duration::from_secs(USAGE_RECORDING_TIMEOUT_SECS),
-            // One publish per attempt: the two attempts here are the whole retry budget.
-            services::usage_sink::execute(usage_service.as_ref(), &plan, Some(1)),
+            // The publish runs on its own task with its whole budget (topic retries, then the
+            // spill queue, about 55 s); this limit bounds only how long the route waits. A
+            // publish that fails outright inside the limit gets one more try.
+            services::usage_sink::execute(usage_service.as_ref(), &plan),
         )
         .await
         {
@@ -336,6 +319,14 @@ pub(super) async fn record_usage_before_response(
                 return Ok(());
             }
             Ok(Err(_)) => "write_error",
+            // A published record keeps going on its own task past this limit (topic retries,
+            // then the spill queue), so the response is delivered and its charge lands when
+            // that publish ends; sending the same bytes again would only add a copy.
+            Err(_) if plan.is_publish() => {
+                services::usage_sink::count_still_publishing();
+                outcome.disarm();
+                return Ok(());
+            }
             Err(_) => "timeout",
         };
         if attempt == 1 {

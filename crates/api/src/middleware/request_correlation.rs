@@ -54,23 +54,23 @@ impl http_body::Body for SpanBody {
 mod privacy_log_scanner;
 
 pub const REQUEST_ID_HEADER: &str = "x-request-id";
+/// Alias of [`REQUEST_ID_HEADER`] with the same value.
+pub const INFERENCE_ID_HEADER: &str = "inference-id";
 
 #[derive(Debug, Clone, Copy)]
 pub struct RequestCorrelation {
-    /// Chosen by the server for every request: the id in our logs and the one
-    /// sent to providers and cloud-platform.
+    /// Minted here, once per customer request, and never re-minted on an
+    /// internal hop: the id in our logs, in every cloud-platform call, on the
+    /// request to the inference backend and in the response headers.
     pub request_id: Uuid,
 }
 
 pub async fn request_correlation_middleware(mut request: Request<Body>, next: Next) -> Response {
-    // A valid inbound id is echoed in the response and logged next to ours as
-    // `client_request_id`; look a customer-reported id up by that field.
-    let client_request_id = request
-        .headers()
-        .get(REQUEST_ID_HEADER)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| Uuid::parse_str(value).ok());
-    let request_id = Uuid::new_v4();
+    // A client-supplied `x-request-id` is dropped here: it is never read,
+    // logged, forwarded or echoed, so a client cannot choose the id of its
+    // own request. The id is a UUIDv7; nothing parses its time.
+    request.headers_mut().remove(REQUEST_ID_HEADER);
+    let request_id = Uuid::now_v7();
 
     request
         .extensions_mut()
@@ -98,7 +98,6 @@ pub async fn request_correlation_middleware(mut request: Request<Body>, next: Ne
         http.response.status_code = tracing::field::Empty,
         otel.status_code = tracing::field::Empty,
         request_id = %request_id,
-        client_request_id = client_request_id.map(tracing::field::display),
         method = %method,
         path = %path,
         // Filled in by API-key authentication, so every line logged while
@@ -112,8 +111,8 @@ pub async fn request_correlation_middleware(mut request: Request<Body>, next: Ne
     // Only when some cloud-platform area is on: with every flag off the request
     // carries no extra scope.
     let run = async move { next.run(request).await };
-    let mut response = if database::cp_client::client::configured() {
-        database::cp_client::with_request_id(request_id, run)
+    let mut response = if cp_client::client::configured() {
+        cp_client::with_request_id(request_id, run)
             .instrument(span.clone())
             .await
     } else {
@@ -125,14 +124,17 @@ pub async fn request_correlation_middleware(mut request: Request<Body>, next: Ne
         span.record("otel.status_code", "ERROR");
     }
     let trace_id = span.in_scope(inference_providers::tracing_context::current_trace_id);
-    let response_request_id = client_request_id.unwrap_or(request_id);
-    if let Ok(value) = HeaderValue::from_str(&response_request_id.to_string()) {
-        response.headers_mut().insert(REQUEST_ID_HEADER, value);
+    // The ids of the response are ours on every response, whatever a route or
+    // an upstream response set: the body `id` stays the engine's, these do not.
+    if let Ok(value) = HeaderValue::from_str(&request_id.to_string()) {
+        response
+            .headers_mut()
+            .insert(REQUEST_ID_HEADER, value.clone());
+        response.headers_mut().insert(INFERENCE_ID_HEADER, value);
         prevent_request_id_caching(response.headers_mut());
     }
     tracing::debug!(
         request_id = %request_id,
-        client_request_id = client_request_id.map(tracing::field::display),
         method = %method,
         path = %path,
         status = status.as_u16(),
@@ -219,12 +221,15 @@ mod tests {
         }
     }
 
-    async fn served_ids(inbound: Option<&str>) -> (String, Uuid) {
+    async fn served(inbound: Option<&str>) -> (Response, Uuid) {
         let app = Router::new()
             .route(
                 "/id",
                 post(
-                    |axum::Extension(correlation): axum::Extension<RequestCorrelation>| async move {
+                    |axum::Extension(correlation): axum::Extension<RequestCorrelation>,
+                     headers: HeaderMap| async move {
+                        // The handler sees the minted id and no client value.
+                        assert!(!headers.contains_key(REQUEST_ID_HEADER));
                         correlation.request_id.to_string()
                     },
                 ),
@@ -242,34 +247,81 @@ mod tests {
             )
             .await
             .expect("test request should complete");
-        let echoed = response
-            .headers()
-            .get(REQUEST_ID_HEADER)
-            .and_then(|value| value.to_str().ok())
-            .expect("response carries x-request-id")
-            .to_string();
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        let (parts, body) = response.into_parts();
+        let body = axum::body::to_bytes(body, usize::MAX)
             .await
             .expect("body should read");
         let internal = std::str::from_utf8(&body)
             .ok()
             .and_then(|id| Uuid::parse_str(id).ok())
             .expect("handler returns its request id");
-        (echoed, internal)
+        (Response::from_parts(parts, Body::empty()), internal)
+    }
+
+    fn header_text(response: &Response, name: &str) -> String {
+        response
+            .headers()
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_else(|| panic!("response carries {name}"))
+            .to_string()
     }
 
     #[tokio::test]
-    async fn inbound_request_id_is_echoed_and_the_server_id_is_used_inside() {
-        let inbound = Uuid::new_v4().to_string();
-        let (echoed, internal) = served_ids(Some(&inbound)).await;
-        assert_eq!(echoed, inbound);
-        assert_ne!(internal.to_string(), inbound);
+    async fn the_minted_id_is_a_v7_uuid_on_both_headers_and_no_client_value_is_used() {
+        let client_valid = Uuid::new_v4().to_string();
+        let client_v7 = Uuid::now_v7().to_string();
+        for inbound in [
+            None,
+            Some(client_valid.as_str()),
+            Some(client_v7.as_str()),
+            Some("not-a-uuid"),
+            Some(""),
+        ] {
+            let (response, internal) = served(inbound).await;
+            let id = internal.to_string();
+            assert_eq!(header_text(&response, REQUEST_ID_HEADER), id, "{inbound:?}");
+            assert_eq!(
+                header_text(&response, INFERENCE_ID_HEADER),
+                id,
+                "{inbound:?}"
+            );
+            assert_eq!(internal.get_version_num(), 7, "{inbound:?}");
+            if let Some(inbound) = inbound {
+                assert_ne!(id, inbound);
+            }
+        }
+    }
 
-        let (echoed, internal) = served_ids(None).await;
-        assert_eq!(echoed, internal.to_string());
-
-        let (echoed, internal) = served_ids(Some("not-a-uuid")).await;
-        assert_eq!(echoed, internal.to_string());
+    #[tokio::test]
+    async fn a_route_or_upstream_value_never_replaces_the_ids_of_the_response() {
+        let app = Router::new()
+            .route(
+                "/id",
+                post(|| async {
+                    (
+                        [
+                            (REQUEST_ID_HEADER, "upstream-request-id"),
+                            (INFERENCE_ID_HEADER, "route-set-inference-id"),
+                        ],
+                        "ok",
+                    )
+                }),
+            )
+            .layer(from_fn(request_correlation_middleware));
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/id")
+                    .body(Body::empty())
+                    .expect("test request should build"),
+            )
+            .await
+            .expect("test request should complete");
+        let request_id = header_text(&response, REQUEST_ID_HEADER);
+        assert!(Uuid::parse_str(&request_id).is_ok(), "{request_id}");
+        assert_eq!(header_text(&response, INFERENCE_ID_HEADER), request_id);
     }
 
     #[tokio::test]
@@ -323,7 +375,8 @@ mod tests {
             "no-store"
         );
         let captured = logs.contents();
-        assert!(captured.contains(&request_id.to_string()));
+        let minted_id = header_text(&response, REQUEST_ID_HEADER);
+        assert!(captured.contains(&minted_id));
         assert!(captured.contains("method=POST"));
         assert!(captured.contains("path=/v1/invitations/[redacted]"));
         assert!(captured.contains("status=200"));
@@ -333,6 +386,7 @@ mod tests {
             "sk-log-sentinel",
             "spoofed-org-sentinel",
             "USER_AGENT_LOG_SENTINEL",
+            &request_id.to_string(),
             token_path,
             &body_hash,
         ] {

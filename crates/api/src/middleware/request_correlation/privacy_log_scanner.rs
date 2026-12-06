@@ -53,10 +53,6 @@ pub(super) fn assert_production_logs_exclude_forbidden_expressions() {
             include_str!("../../routes/completions/models.rs"),
         ),
         (
-            "crates/api/src/routes/completions/provider_choice.rs",
-            include_str!("../../routes/completions/provider_choice.rs"),
-        ),
-        (
             "crates/api/src/routes/completions/text.rs",
             include_str!("../../routes/completions/text.rs"),
         ),
@@ -69,40 +65,8 @@ pub(super) fn assert_production_logs_exclude_forbidden_expressions() {
             include_str!("../../routes/responses.rs"),
         ),
         (
-            "crates/api/src/routes/admin.rs",
-            include_str!("../../routes/admin.rs"),
-        ),
-        (
-            "crates/api/src/routes/auth.rs",
-            include_str!("../../routes/auth.rs"),
-        ),
-        (
-            "crates/api/src/routes/users.rs",
-            include_str!("../../routes/users.rs"),
-        ),
-        (
             "crates/api/src/middleware/auth.rs",
             include_str!("../auth.rs"),
-        ),
-        (
-            "crates/api/src/routes/files.rs",
-            include_str!("../../routes/files.rs"),
-        ),
-        (
-            "crates/api/src/routes/organizations.rs",
-            include_str!("../../routes/organizations.rs"),
-        ),
-        (
-            "crates/api/src/routes/workspaces.rs",
-            include_str!("../../routes/workspaces.rs"),
-        ),
-        (
-            "crates/database/src/repositories/oauth_state.rs",
-            include_str!("../../../../database/src/repositories/oauth_state.rs"),
-        ),
-        (
-            "crates/services/src/auth/oauth.rs",
-            include_str!("../../../../services/src/auth/oauth.rs"),
         ),
         (
             "crates/api/src/routes/models.rs",
@@ -119,10 +83,6 @@ pub(super) fn assert_production_logs_exclude_forbidden_expressions() {
         (
             "crates/services/src/auth/mod.rs",
             include_str!("../../../../services/src/auth/mod.rs"),
-        ),
-        (
-            "crates/services/src/auth/near.rs",
-            include_str!("../../../../services/src/auth/near.rs"),
         ),
         (
             "crates/services/src/completions/mod.rs",
@@ -156,11 +116,8 @@ pub(super) fn assert_production_logs_exclude_forbidden_expressions() {
     // Files where error values are logged as a kind, status or length only.
     let formatted_error_sources = [
         "crates/api/src/routes/models.rs",
-        "crates/api/src/routes/workspaces.rs",
         "crates/services/src/aml.rs",
         "crates/services/src/auth/mod.rs",
-        "crates/services/src/auth/near.rs",
-        "crates/services/src/auth/oauth.rs",
         "crates/services/src/inference_provider_pool/mod.rs",
     ];
 

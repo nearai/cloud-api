@@ -16,17 +16,6 @@ pub trait MetricsServiceTrait: Send + Sync {
     fn record_histogram(&self, name: &str, value: f64, tags: &[&str]);
 }
 
-/// Lets `PlacementIo::start` take the service's `Arc<dyn MetricsServiceTrait>`
-/// directly (`inference_providers` cannot depend on this crate).
-impl inference_providers::placement_io::PlacementMetrics for dyn MetricsServiceTrait {
-    fn record_count(&self, name: &str, value: i64, tags: &[&str]) {
-        MetricsServiceTrait::record_count(self, name, value, tags)
-    }
-    fn record_histogram(&self, name: &str, value: f64, tags: &[&str]) {
-        MetricsServiceTrait::record_histogram(self, name, value, tags)
-    }
-}
-
 pub struct OtlpMetricsService {
     meter: Meter,
     // Cache instruments to avoid recreating them
@@ -191,7 +180,6 @@ impl MetricsServiceTrait for OtlpMetricsService {
                     "Per-request prefix-cache hit rate (cache-read / prompt tokens)",
                     "percent",
                 ),
-                crate::usage::budget::metrics::DURATION => ("Admission stage duration", "s"),
                 _ => ("Value distribution", ""),
             };
 
@@ -206,15 +194,7 @@ impl MetricsServiceTrait for OtlpMetricsService {
                 builder
             };
 
-            if name == crate::usage::budget::metrics::DURATION {
-                builder
-                    .with_boundaries(vec![
-                        0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0,
-                    ])
-                    .build()
-            } else {
-                builder.build()
-            }
+            builder.build()
         });
 
         let kv_tags = Self::parse_tags(tags);

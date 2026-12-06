@@ -1,6 +1,4 @@
-use super::provider_attribution_tests::{
-    completion_request, test_model, StaticOrganizationLimitRepository,
-};
+use super::provider_attribution_tests::{completion_request, test_model};
 use super::*;
 use crate::inference_provider_pool::InferenceProviderPool;
 use crate::metrics::capturing::CapturingMetricsService;
@@ -129,7 +127,6 @@ fn service(repo: Arc<CountingModelsRepository>) -> CompletionServiceImpl {
         Arc::new(CapturingUsageService::new()),
         Arc::new(CapturingMetricsService::new()),
         repo,
-        Arc::new(StaticOrganizationLimitRepository),
     )
 }
 
@@ -452,7 +449,6 @@ async fn a_granted_organization_is_served_an_unlisted_model() {
         Arc::new(CapturingUsageService::new()),
         Arc::new(CapturingMetricsService::new()),
         repo.clone(),
-        Arc::new(StaticOrganizationLimitRepository),
     );
 
     // The provider is there, yet an organization without a grant is refused.
@@ -552,7 +548,6 @@ async fn a_platform_model_is_resolved_as_a_trusted_caller() {
         Arc::new(CapturingUsageService::new()),
         Arc::new(CapturingMetricsService::new()),
         repo,
-        Arc::new(StaticOrganizationLimitRepository),
     );
 
     // Named by a request, both are refused: the organization holds no grant.

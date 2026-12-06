@@ -1,0 +1,468 @@
+//! The admission client end to end: one `POST /v1/admission/admit` per metered request, before
+//! dispatch. Every contract denial is one call, never retried, mapped to the response cloud-api
+//! gave for the same case, and nothing reaches the provider; a fault is retried on the next
+//! attempt with the same request, within the budget the runtime configuration sets; the
+//! breaker opens on faults only.
+
+use std::time::{Duration, Instant};
+
+use crate::admit::AdmitAnswer;
+use crate::common::E2E_QWEN_MODEL_NAME as MODEL;
+use crate::cp::{key, runtime_config, CatalogModelFixture, GrantFixture, MockCp, ADMISSION_CALL};
+use crate::stack::{Stack, StackOptions, QWEN_INPUT_COST, QWEN_OUTPUT_COST};
+use cp_client::admit::{AdmitAllowed, Decision, ErrorCode, Product};
+use serde_json::{json, Value};
+
+fn hello() -> Value {
+    json!({"model": MODEL, "messages": [{"role": "user", "content": "Hello"}], "max_tokens": 32})
+}
+
+fn error_type(response: &axum_test::TestResponse) -> String {
+    response.json::<Value>()["error"]["type"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// The request id the service minted for `response`.
+fn request_id(response: &axum_test::TestResponse) -> String {
+    response
+        .header("x-request-id")
+        .to_str()
+        .unwrap()
+        .to_string()
+}
+
+/// Every denial of the contract (its events fixture): one admit call and nothing else, never
+/// retried, the status and error type the local checks gave for the same case, the platform's
+/// retry hint where today's response had one, and no provider call or usage. The exact texts
+/// are pinned per code in `authorize_tests.rs`.
+#[tokio::test]
+async fn each_denial_is_one_admit_call_mapped_to_todays_refusal_and_never_dispatched() {
+    let stack = Stack::start().await;
+    let expected = |code: ErrorCode| -> (u16, &'static str) {
+        match code.http_status() {
+            401 => (401, "invalid_api_key"),
+            402 => (
+                402,
+                match code {
+                    ErrorCode::LimitZero => "no_limit_configured",
+                    ErrorCode::InsufficientBudget => "insufficient_credits",
+                    _ => "no_credits",
+                },
+            ),
+            403 | 404 | 400 => (400, "invalid_request_error"),
+            409 => (500, "internal_server_error"),
+            429 => (429, "rate_limit_exceeded"),
+            _ => (503, "service_unavailable"),
+        }
+    };
+    for (index, code) in ErrorCode::ALL.into_iter().enumerate() {
+        if code.is_fault() {
+            continue;
+        }
+        let api_key = key(&format!("denied{index}"));
+        stack.cp.admit_for(&api_key, AdmitAnswer::Deny(code)).await;
+        let mark = stack.cp.mark().await;
+        let response = stack.chat(&api_key, hello()).await;
+        stack.cp.assert_calls_since(mark, &[ADMISSION_CALL]).await;
+        let (status, kind) = expected(code);
+        assert_eq!(
+            response.status_code(),
+            status,
+            "{code:?}: {}",
+            response.text()
+        );
+        assert_eq!(error_type(&response), kind, "{code:?}");
+        let hinted = matches!(code.http_status(), 429 | 503);
+        let retry = crate::admit::denied(code, cp_client::admit::Id(uuid::Uuid::nil()))
+            .retry_after_ms
+            .filter(|_| hinted)
+            .map(|ms| ms.div_ceil(1000).max(1).to_string());
+        assert_eq!(
+            response
+                .maybe_header("retry-after")
+                .map(|v| v.to_str().unwrap().to_string()),
+            retry,
+            "{code:?}"
+        );
+        if code == ErrorCode::ContextLengthExceeded {
+            let body = response.json::<Value>();
+            assert_eq!(body["error"]["code"], "context_length_exceeded");
+            assert!(body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("This request needs more context than this model allows"));
+        }
+    }
+    assert_eq!(stack.provider.chat_completion_call_count(), 0);
+    assert!(stack.usage.sent().is_empty());
+}
+
+/// A fault (a 5xx without a code, the coded `admission_unavailable`, an answer slower than the
+/// attempt's deadline) is retried with the same request id and attempt, and the allow of the
+/// next attempt is used.
+#[tokio::test]
+async fn a_fault_is_retried_with_the_same_request_and_the_next_allow_is_used() {
+    let stack = Stack::start().await;
+    let faults = [
+        AdmitAnswer::ServerError(500),
+        AdmitAnswer::Deny(ErrorCode::AdmissionUnavailable),
+        AdmitAnswer::Timeout(Duration::from_secs(2)),
+    ];
+    for (index, fault) in faults.into_iter().enumerate() {
+        let api_key = key(&format!("fault{index}"));
+        let grant = GrantFixture::tenant();
+        stack
+            .cp
+            .admit_sequence_for(
+                &api_key,
+                vec![fault, AdmitAnswer::Allow(Box::new(grant.admitted()))],
+            )
+            .await;
+        let mark = stack.cp.mark().await;
+        let response = stack.chat(&api_key, hello()).await;
+        assert_eq!(response.status_code(), 200, "{index}: {}", response.text());
+        let admits = stack.cp.admit_requests_since(mark).await;
+        assert_eq!(admits.len(), 2, "{index}");
+        assert_eq!(admits[0], admits[1], "{index}: one request, sent twice");
+        assert_eq!(admits[0].attempt, 0);
+        assert_eq!(admits[0].request_id.0.to_string(), request_id(&response));
+    }
+}
+
+/// When every attempt faults the caller gets 503 within the budget, after the configured
+/// number of attempts (bootstrap: 3 attempts, 300 ms together).
+#[tokio::test]
+async fn when_every_attempt_faults_the_caller_gets_503_within_the_budget() {
+    let stack = Stack::start().await;
+    let api_key = key("alwaysdown");
+    stack
+        .cp
+        .admit_for(&api_key, AdmitAnswer::ServerError(503))
+        .await;
+    let mark = stack.cp.mark().await;
+    let started = Instant::now();
+    let response = stack.chat(&api_key, hello()).await;
+    assert_eq!(response.status_code(), 503);
+    assert_eq!(error_type(&response), "service_unavailable");
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(stack.cp.admit_requests_since(mark).await.len(), 3);
+    assert_eq!(stack.provider.chat_completion_call_count(), 0);
+}
+
+/// Denials never open the breaker; faults do, and an open breaker refuses without a call.
+#[tokio::test]
+async fn the_breaker_counts_faults_only() {
+    let stack = Stack::start().await;
+    let limited = key("limited");
+    stack
+        .cp
+        .admit_for(&limited, AdmitAnswer::Deny(ErrorCode::RateLimited))
+        .await;
+    // More denials than the breaker's threshold (5 consecutive failures).
+    for _ in 0..8 {
+        assert_eq!(stack.chat(&limited, hello()).await.status_code(), 429);
+    }
+    let (admitted, _) = stack.tenant("admitted").await;
+    assert_eq!(stack.chat(&admitted, hello()).await.status_code(), 200);
+
+    let down = key("down");
+    stack
+        .cp
+        .admit_for(&down, AdmitAnswer::ServerError(500))
+        .await;
+    // Three faulted attempts each: the second request opens the breaker.
+    for _ in 0..2 {
+        assert_eq!(stack.chat(&down, hello()).await.status_code(), 503);
+    }
+    let mark = stack.cp.mark().await;
+    let response = stack.chat(&admitted, hello()).await;
+    assert_eq!(response.status_code(), 503, "the breaker is open");
+    assert!(stack.cp.admit_requests_since(mark).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_degraded_allow_is_served() {
+    let stack = Stack::start().await;
+    let api_key = key("degraded");
+    let grant = GrantFixture::tenant();
+    let body = AdmitAllowed {
+        decision: Decision::DegradedAllow,
+        ..grant.admitted()
+    };
+    stack
+        .cp
+        .admit_for(&api_key, AdmitAnswer::Allow(Box::new(body)))
+        .await;
+    let response = stack.chat(&api_key, hello()).await;
+    assert_eq!(response.status_code(), 200, "{}", response.text());
+    let record = &stack.published(1).await[0];
+    assert_eq!(
+        record["header"]["org_id"],
+        grant.organization_id.to_string()
+    );
+    assert_eq!(record["payload"]["admission"]["path"], "admitted");
+    // The telemetry record says the admission was degraded.
+    let telemetry = stack.telemetry(1).await;
+    assert_eq!(telemetry[0]["payload"]["admit_status"], "degraded");
+    let degraded: Vec<_> = stack
+        .metrics
+        .get_metrics()
+        .into_iter()
+        .filter(|m| m.name == "cloud_api.admit.degraded_allow")
+        .collect();
+    assert_eq!(degraded.len(), 1, "a degraded allow is counted");
+    assert!(degraded[0].tags.is_empty(), "with no ids or labels");
+}
+
+/// A request whose body names no single model cannot be admitted, so it is refused with the
+/// route's 400 before admission: no platform call, no handler, no provider call. The key is
+/// not checked, so a bad key with such a body gets the 400 too.
+#[tokio::test]
+async fn a_body_without_a_model_is_refused_before_admission() {
+    let stack = Stack::start().await;
+    let (api_key, _) = stack.tenant("nomodel").await;
+    let unknown = key("unknownnomodel");
+    stack.cp.reject_key(&unknown).await;
+    for caller in [&api_key, &unknown] {
+        for body in [
+            json!({"messages": [{"role": "user", "content": "Hello"}]}),
+            json!({"model": 7}),
+        ] {
+            let mark = stack.cp.mark().await;
+            let response = stack.chat(caller, body).await;
+            assert_eq!(response.status_code(), 400, "{}", response.text());
+            assert_eq!(error_type(&response), "invalid_request_error");
+            stack.cp.assert_calls_since(mark, &[]).await;
+        }
+    }
+    assert_eq!(stack.provider.chat_completion_call_count(), 0);
+    assert!(stack
+        .metrics
+        .get_metrics()
+        .iter()
+        .any(|m| m.name == "cloud_api.admit.unadmitted"
+            && m.tags.iter().any(|t| t == "reason:malformed_body")));
+}
+
+/// The upload handlers keep the last `model` field of a form. A form with two is refused
+/// before admission, so the model admission prices and checks is always the model served.
+#[tokio::test]
+async fn a_form_with_two_model_fields_is_refused_before_admission() {
+    let stack = crate::usage_routes::stack().await;
+    let (api_key, _) = stack.tenant("twomodels").await;
+    let form = |first: &str, second: &str| {
+        axum_test::multipart::MultipartForm::new()
+            .add_text("model", first)
+            .add_part(
+                "file",
+                axum_test::multipart::Part::bytes(vec![0u8; 1024])
+                    .file_name("test.mp3")
+                    .mime_type("audio/mpeg"),
+            )
+            .add_part(
+                "image",
+                axum_test::multipart::Part::bytes(vec![0u8; 1024])
+                    .file_name("a.png")
+                    .mime_type("image/png"),
+            )
+            .add_text("prompt", "edit")
+            .add_text("model", second)
+    };
+    for path in ["/v1/audio/transcriptions", "/v1/images/edits"] {
+        let mark = stack.cp.mark().await;
+        let response = stack
+            .server
+            .post(path)
+            .add_header("Authorization", format!("Bearer {api_key}"))
+            .multipart(form(crate::usage_routes::AUDIO, crate::usage_routes::IMAGE))
+            .await;
+        assert_eq!(response.status_code(), 400, "{path}: {}", response.text());
+        assert_eq!(error_type(&response), "invalid_request_error", "{path}");
+        assert!(
+            stack.cp.admit_requests_since(mark).await.is_empty(),
+            "{path}"
+        );
+        stack.cp.assert_calls_since(mark, &[]).await;
+    }
+    assert_eq!(stack.provider.chat_completion_call_count(), 0);
+    assert!(
+        stack.usage.sent().is_empty(),
+        "nothing served, nothing billed"
+    );
+}
+
+/// A request the contract would refuse (a body past 4 KiB) is refused here, with no call.
+#[tokio::test]
+async fn a_request_past_the_contract_limit_is_400_without_a_call() {
+    let stack = Stack::start().await;
+    let (api_key, _) = stack.tenant("huge").await;
+    let mut body = hello();
+    body["model"] = json!("m".repeat(5_000));
+    let mark = stack.cp.mark().await;
+    let response = stack.chat(&api_key, body).await;
+    assert_eq!(response.status_code(), 400);
+    assert_eq!(error_type(&response), "invalid_request_error");
+    stack.cp.assert_calls_since(mark, &[]).await;
+}
+
+/// The attempt count comes from the runtime configuration and changes without a restart.
+#[tokio::test]
+async fn the_attempt_budget_follows_the_runtime_config_without_a_restart() {
+    let with_attempts = |version: u64, attempts: u32| {
+        let mut doc = runtime_config(version, json!({}), 1);
+        doc["client"]["admit_attempts"] = json!(attempts);
+        doc["client"]["admit_attempt_timeout_ms"] = json!(100);
+        doc["client"]["admit_total_budget_ms"] = json!(1000);
+        doc
+    };
+    let cp = MockCp::start().await;
+    let options = StackOptions {
+        models: vec![CatalogModelFixture::listed(
+            MODEL,
+            QWEN_INPUT_COST,
+            QWEN_OUTPUT_COST,
+        )],
+        ..StackOptions::default()
+    };
+    cp.catalog(&options.models).await;
+    cp.accept_signature_writes().await;
+    cp.runtime_config.serve(with_attempts(1, 1));
+    let stack = Stack::build(cp, options).await;
+    let down = key("budget");
+    stack
+        .cp
+        .admit_for(&down, AdmitAnswer::ServerError(500))
+        .await;
+
+    let mark = stack.cp.mark().await;
+    assert_eq!(stack.chat(&down, hello()).await.status_code(), 503);
+    assert_eq!(stack.cp.admit_requests_since(mark).await.len(), 1);
+
+    // Wait for the poll to apply the new document (no request in between: faults count
+    // against the breaker), then one request makes the new number of attempts.
+    stack.cp.runtime_config.serve(with_attempts(2, 4));
+    let applied = || {
+        stack
+            .metrics
+            .get_metrics()
+            .iter()
+            .filter(|m| m.name == "cloud_api.runtime_config.refresh")
+            .filter(|m| m.tags.iter().any(|t| t == "outcome:changed"))
+            .count()
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while applied() < 2 {
+        assert!(Instant::now() < deadline, "the new document never applied");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let mark = stack.cp.mark().await;
+    assert_eq!(stack.chat(&down, hello()).await.status_code(), 503);
+    assert_eq!(stack.cp.admit_requests_since(mark).await.len(), 4);
+}
+
+/// Every metered route makes its one admit call with the route's product, the model as
+/// written, the body's length and the requested cap, the caller's key in the body and
+/// cloud-api's service token on the call.
+#[tokio::test]
+async fn every_metered_route_admits_with_its_product_model_and_counts() {
+    let stack = crate::usage_routes::stack().await;
+    let (api_key, _) = stack.tenant("products").await;
+    let product = |name: &str| match name {
+        "text" | "text stream" => Product::Completion,
+        "score" | "rerank" | "embeddings" => Product::Embedding,
+        "images" => Product::Image,
+        _ => Product::Chat,
+    };
+    for case in crate::usage_routes::cases() {
+        let mark = stack.cp.mark().await;
+        let response = stack
+            .post(&api_key, case.path, case.body.clone())
+            .add_header("x-api-key", &api_key)
+            .add_header("anthropic-version", "2023-06-01")
+            .await;
+        assert_eq!(
+            response.status_code(),
+            200,
+            "{}: {}",
+            case.name,
+            response.text()
+        );
+        let _ = response.text();
+        let admits = stack.cp.admit_requests_since(mark).await;
+        assert_eq!(admits.len(), 1, "{}", case.name);
+        let admit = &admits[0];
+        assert_eq!(admit.product, product(case.name), "{}", case.name);
+        assert_eq!(
+            admit.model,
+            case.body["model"].as_str().unwrap(),
+            "{}",
+            case.name
+        );
+        assert_eq!(
+            admit.input_bytes,
+            serde_json::to_vec(&case.body).unwrap().len() as u64,
+            "{}",
+            case.name
+        );
+        let cap = ["max_tokens", "max_output_tokens"]
+            .iter()
+            .find_map(|field| case.body[*field].as_u64())
+            .map(|n| n as u32);
+        assert_eq!(admit.max_tokens, cap, "{}", case.name);
+        // The estimate counts the body's text fields, never the model or the cap.
+        let mut sized = case.body.clone();
+        for field in ["model", "max_tokens", "max_output_tokens", "stream", "n"] {
+            sized.as_object_mut().unwrap().remove(field);
+        }
+        assert_eq!(
+            admit.input_tokens_est,
+            Some(services::inference_provider_pool::body_requirement(&sized)),
+            "{}",
+            case.name
+        );
+        assert_eq!(admit.key_credential, api_key, "{}", case.name);
+        assert_eq!(admit.attempt, 0);
+        assert_eq!(admit.request_id.0.to_string(), request_id(&response));
+        assert_eq!(admit.holder_hint, None);
+    }
+    assert!(stack
+        .cp
+        .bearers("POST", "/v1/admission/admit")
+        .await
+        .iter()
+        .all(|b| b == crate::cp::SERVICE_TOKEN));
+}
+
+/// The audio upload is admitted with the model of its multipart form.
+#[tokio::test]
+async fn an_audio_upload_is_admitted_with_the_model_of_its_form() {
+    let stack = crate::usage_routes::stack().await;
+    let (api_key, _) = stack.tenant("audioform").await;
+    let response = stack
+        .server
+        .post("/v1/audio/transcriptions")
+        .add_header("Authorization", format!("Bearer {api_key}"))
+        .multipart(
+            axum_test::multipart::MultipartForm::new()
+                .add_part(
+                    "file",
+                    axum_test::multipart::Part::bytes(vec![0u8; 1024])
+                        .file_name("test.mp3")
+                        .mime_type("audio/mpeg"),
+                )
+                .add_text("model", crate::usage_routes::AUDIO),
+        )
+        .await;
+    assert_eq!(response.status_code(), 200, "{}", response.text());
+    let admits = stack.cp.admit_requests_since(0).await;
+    assert_eq!(admits.len(), 1);
+    assert_eq!(admits[0].product, Product::Audio);
+    assert_eq!(admits[0].model, crate::usage_routes::AUDIO);
+    assert_eq!(admits[0].max_tokens, None);
+}

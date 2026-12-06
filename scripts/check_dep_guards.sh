@@ -7,6 +7,8 @@
 # 2. The CI tooling crates `tinfoil_sync` and `chutes_sync` must never appear in
 #    the normal dependency tree of `api` or `services`. Guard 2 reads the normal
 #    (runtime) tree only, because dev-dependencies never ship.
+# 3. `redis` must not appear anywhere in the workspace dependency graph (any
+#    dependency kind, any target): cloud-api keeps no Redis or Valkey client.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -59,6 +61,24 @@ for guarded in "${GUARDED_CRATES[@]}"; do
     fi
   done
 done
+
+# --- Guard 3: no redis client anywhere in the workspace -------------------
+set +e
+out=$(cargo tree --workspace -e all -i redis 2>&1)
+status=$?
+set -e
+if [[ $status -ne 0 ]]; then
+  # `cargo tree -i X` errors when X is not in the graph: that is a pass.
+  if ! grep -q "did not match any packages" <<<"$out"; then
+    echo "ERROR: 'cargo tree --workspace -i redis' failed unexpectedly:" >&2
+    echo "$out" >&2
+    fail=1
+  fi
+elif [[ $(grep -c . <<<"$out") -gt 0 ]]; then
+  echo "ERROR: the workspace depends on 'redis':" >&2
+  echo "$out" >&2
+  fail=1
+fi
 
 if [[ $fail -ne 0 ]]; then
   echo "Dependency guards FAILED." >&2

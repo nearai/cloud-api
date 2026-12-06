@@ -7,7 +7,6 @@ use super::{
     ita::{ita_client_error_class, ItaClient, ProviderPoolModelAttestationCollector},
     AttestationError, AttestationRepository, AttestationService, DstackGatewayQuoteCollector,
     InferenceProviderPool, MetricsServiceTrait, ModelResolveCache, ModelsRepository,
-    UsageRepository,
 };
 
 /// Default TTL (seconds) for the no-nonce attestation-report cache. Reports for
@@ -23,7 +22,6 @@ impl AttestationService {
         models_repository: Arc<dyn ModelsRepository>,
         model_resolve_cache: ModelResolveCache,
         metrics_service: Arc<dyn MetricsServiceTrait>,
-        usage_repository: Arc<dyn UsageRepository>,
         ita_config: ItaAttestationConfig,
     ) -> Result<Self, AttestationError> {
         #[cfg(not(debug_assertions))]
@@ -126,7 +124,6 @@ impl AttestationService {
             models_repository,
             model_resolve_cache,
             metrics_service,
-            usage_repository,
             vpc_info,
             tls_cert_fingerprint,
             ed25519_signing_key: Arc::new(ed25519_signing_key),

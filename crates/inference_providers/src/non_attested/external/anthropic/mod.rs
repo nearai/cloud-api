@@ -674,7 +674,7 @@ mod tests {
 
     fn make_params(temperature: Option<f32>, top_p: Option<f32>) -> ChatCompletionParams {
         ChatCompletionParams {
-            placement: Default::default(),
+            routing: Default::default(),
             request_priority: 0,
             model: "claude-sonnet-4-5-20250514".to_string(),
             messages: vec![crate::ChatMessage {

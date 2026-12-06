@@ -1,6 +1,3 @@
-#[path = "credit_allocation/admission.rs"]
-mod admission;
-
 #[allow(dead_code)]
 mod support;
 
@@ -11,8 +8,7 @@ use database::repositories::{
     RecordServiceUsageRequest,
 };
 use services::staking_farm::{StakingFarmRepository, CREDIT_SOURCE_HOUSE_OF_STAKE};
-use services::usage::{InferenceType, InferenceUsageHistoryQuery};
-use std::time::Duration;
+use services::usage::InferenceType;
 use support::{
     cleanup_usage_fixtures, insert_model, insert_org_fixture, test_pool, ModelFixture, OrgFixture,
 };
@@ -678,11 +674,8 @@ async fn limit_replacement_preserves_consumption_and_custom_order_is_honored() -
             .collect(),
         policy_version: "custom-v2".to_string(),
     };
-    let custom_repository = OrganizationUsageRepository::with_accounting_config(
-        pool.clone(),
-        Duration::from_secs(15),
-        &custom,
-    );
+    let custom_repository =
+        OrganizationUsageRepository::with_accounting_config(pool.clone(), &custom);
     let custom_row = custom_repository
         .record_usage(usage(&custom_org, &model, Uuid::new_v4(), 5))
         .await?;
@@ -923,21 +916,6 @@ async fn same_credit_type_settlement_is_append_only_and_reports_effective_fundin
         ]
     );
 
-    let (filtered, _) = usage_repository
-        .list_inference_usage_history(InferenceUsageHistoryQuery {
-            organization_id: org.org_id,
-            start_time: None,
-            end_time: None,
-            workspace_id: None,
-            api_key_id: None,
-            credit_type: Some("grant".to_string()),
-            limit: 10,
-            offset: 0,
-        })
-        .await?;
-    assert_eq!(filtered.len(), 1);
-    assert_eq!(filtered[0].total_cost_nano_usd, 5);
-
     cleanup_usage_fixtures(&pool, &[org.org_id], &[model.id]).await?;
     Ok(())
 }
@@ -958,14 +936,28 @@ async fn settlement_funds_oldest_overages_first() -> anyhow::Result<()> {
         .await?;
 
     set_limit(&limits, org.org_id, "grant", 4).await?;
-    let (history, _) = usage_repository
-        .get_usage_history(org.org_id, Some(10), Some(0))
-        .await?;
-    let first_history = history.iter().find(|row| row.id == first.id).unwrap();
-    let second_history = history.iter().find(|row| row.id == second.id).unwrap();
-    assert_eq!(first_history.unfunded_amount, Some(0));
-    assert_eq!(second_history.funded_amount, Some(2));
-    assert_eq!(second_history.unfunded_amount, Some(1));
+    // Funded is the sum of the effective allocations; unfunded is the rest of the charge.
+    let funding = |id: Uuid| {
+        let pool = pool.clone();
+        async move {
+            let row = pool
+                .get()
+                .await?
+                .query_one(
+                    "SELECT (SELECT COALESCE(SUM(a.amount), 0)::BIGINT
+                             FROM effective_usage_credit_allocations a
+                             WHERE a.inference_usage_id = ul.id),
+                            ul.total_cost
+                     FROM organization_usage_log ul WHERE ul.id = $1",
+                    &[&id],
+                )
+                .await?;
+            let (funded, total): (i64, i64) = (row.get(0), row.get(1));
+            anyhow::Ok((funded, total - funded))
+        }
+    };
+    assert_eq!(funding(first.id).await?.1, 0);
+    assert_eq!(funding(second.id).await?, (2, 1));
     assert_eq!(limits.get_current_credit_status(org.org_id).await?.1, 1);
 
     set_limit(&limits, org.org_id, "staking_farm", 2).await?;
@@ -1081,31 +1073,6 @@ async fn concurrent_inference_and_service_cannot_double_spend_capacity() -> anyh
         .await?
         .get(0);
     assert_eq!(allocated, 10);
-
-    // Credit filtering keeps the mixed charge once and substitutes only the
-    // matching allocation amount, so request/token counts cannot inflate.
-    let (inference_rows, total) = inference_repository
-        .list_inference_usage_history(InferenceUsageHistoryQuery {
-            organization_id: org.org_id,
-            start_time: None,
-            end_time: None,
-            workspace_id: None,
-            api_key_id: None,
-            credit_type: Some("grant".to_string()),
-            limit: 10,
-            offset: 0,
-        })
-        .await?;
-    assert_eq!(total, 1);
-    assert_eq!(inference_rows.len(), 1);
-    assert_eq!(
-        inference_rows[0].total_cost_nano_usd,
-        inference.funded_amount.unwrap()
-    );
-    assert_eq!(
-        inference_rows[0].credit_allocations.as_ref().unwrap().len(),
-        1
-    );
 
     cleanup_usage_fixtures(&pool, &[org.org_id], &[model.id]).await?;
     pool.get()

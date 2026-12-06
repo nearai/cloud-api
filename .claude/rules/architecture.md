@@ -10,7 +10,7 @@ paths:
 `crates/api/src/routes/` (HTTP adapters) call service traits; services in `crates/services/src/<domain>/` hold domain logic and depend only on traits declared in that domain's `ports.rs`; `crates/database/src/repositories/` implements those traits. This keeps services testable with fakes (SQL, cache, or mock implementations of the same trait) and free of Axum and SQL types.
 
 - Services take `Arc<dyn SomeRepository>`, never a concrete database type. `crates/services/` does not import the `database` crate.
-- New routes call a service trait, not a repository. Some existing route modules (admin, auth, services) still hold concrete repositories in their state; do not add more, and move logic into a service when you change one of them substantially.
+- New routes call a service trait, not a repository.
 - New persistence goes behind a trait in the owning domain's `ports.rs`, implemented in `crates/database/src/repositories/`.
 - New service: `crates/services/src/<name>/` with `ports.rs` plus `mod.rs`/`service.rs`, exported from `crates/services/src/lib.rs`.
 - New endpoint: handler in `crates/api/src/routes/`, wired into the matching `build_*_routes` function in `crates/api/src/lib.rs`, with `utoipa` annotations so it appears in the OpenAPI spec.
@@ -23,7 +23,7 @@ Most changes fit something the repo already does. Extend it rather than adding a
 |---|---|
 | New inference backend | implement `InferenceProvider` (`crates/inference_providers/src/lib.rs`), validated and built by `create_external_provider` in `crates/services/src/inference_provider_pool/mod.rs`; `ProviderSource` is the closed list of backends |
 | New per-chunk streaming side effect (metrics, billing) | the `InterceptStream` wrapper in `crates/services/src/completions/mod.rs` |
-| New routing or placement policy | its own module beside `crates/services/src/inference_provider_pool/context_routing.rs`, not a flag inside the pool's `mod.rs` |
+| New routing policy | its own module beside `crates/services/src/inference_provider_pool/context_routing.rs`, not a flag inside the pool's `mod.rs` |
 | New state with a closed set of values | a Rust enum with a strict parser; see `.claude/rules/database.md` |
 | Many related parameters | a context struct, as `ProcessStreamContext` does in `crates/services/src/responses/service.rs` |
 
@@ -39,13 +39,16 @@ API errors use `ErrorResponse` (`crates/api/src/models.rs`) with the standard ty
 
 ## Runtime configuration
 
-Runtime-changeable config goes into `admin_settings` as an owner-registered key implementing `SettingKey` (`crates/services/src/admin_settings/registry.rs`), registered via `AdminSettingsService::builder(..).register::<K>(handle)`. Do not add a table, migration, or admin API for it.
+Runtime-changeable config is served by cloud-platform (`GET /v1/internal/runtime-config`, loaded by `crates/cp_client/src/runtime_config`) and applied to owner-registered keys implementing `SettingKey` (`crates/services/src/admin_settings/registry.rs`), registered via `AdminSettingsService::builder().register::<K>(handle)`. Cloud API has no store, table, migration, or admin API for it, and no source of its own: the `settings` section of the document is the only source.
 
 - The owning module defines the key's type, defaults, parsing, and size cap; `admin_settings` knows no key's type.
 - Read values through the published typed handle, never raw JSON.
-- The table is plaintext: no secrets, credentials, or customer data. Signed public trust inputs are fine because the owner verifies them.
-- A key with `deny_unknown_fields` may only gain a field once every running instance has a build that knows it.
-- Consumers that need settings at startup register after the settings service loads.
+- The document is not a secret store for settings: no credentials or customer data in a `settings` value. Signed public trust inputs are fine because the owner verifies them. Provider credentials and endpoints are never in it: they stay in the process environment. Neither the document nor any value in it is logged or used as a metric label.
+- Parse leniently: a key may only gain a field that older builds ignore, because a newer cloud-platform can serve a field this build does not know.
+- Until the first load the process is not ready (`/v1/health` answers 503) and every handle keeps the value its owner created it with, so kill switches fail closed. A later failed or refused poll keeps the last good copy.
+- A document is refused whole, and the last good copy stays, when a registered key has no entry in `settings` or the entry has the wrong type (`SettingKey::validate`), when a `client` tunable is outside its range (`cp_client::runtime_config::bounds`; the poll is 1 to 300 seconds), or when its `version` is lower than the held one. Each refusal is counted by kind (`cloud_api.runtime_config.refresh`), and `cloud_api.runtime_config.last_good_age_seconds` grows while no poll succeeds: alarm on it.
+- Consumers that need settings at startup register before the load, so a served value governs the first read.
+- A request never reads the configuration from cloud-platform: it is loaded at startup and polled in the background (`If-None-Match`; a `304` keeps the state).
 - Runtime trust pins for attested backup providers follow `docs/security/attested-provider-runtime-trust.md`.
 
 ## File size

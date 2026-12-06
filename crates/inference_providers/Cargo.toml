@@ -12,7 +12,6 @@ openapi = ["dep:utoipa"]
 [dependencies]
 utoipa = { version = "6", optional = true }
 anthropic_compat = { path = "../anthropic_compat" }
-placement = { path = "../placement" }
 async-trait = "0.1"
 base64 = "0.23"
 bytes = "1.11"
@@ -20,17 +19,14 @@ jiff = { version = "0.2.46", default-features = false, features = ["std", "serde
 uuid = { version = "1", features = ["v4"] }
 futures-core = "0.3"
 http = "1"
-serde = { version = "1.0", features = ["derive"] }
+serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = { version = "1.0", features = ["raw_value"] }
 tokio-stream = "0.1"
 tokio = { version = "1.50", features = ["full"] }
 thiserror = "2.0"
 reqwest = { version = "0.12", features = ["json", "stream", "multipart", "rustls-tls-native-roots"] }
 rustls = { version = "0.23.46", features = ["aws-lc-rs", "ring"] }
-# Placement Valkey IO; xxhash-rust uses the permissive Boost license (BSL-1.0).
-redis = { version = "1.6", default-features = false, features = ["tokio-comp", "tokio-rustls-comp", "connection-manager", "streams"] }
 arc-swap = "1.9.1"
-rand = "0.10"
 rustls-native-certs = "0.8"
 x509-parser = "0.18"
 ring = "0.17"
@@ -66,7 +62,6 @@ tokio-test = "0.4"
 dotenvy = "0.15.7"
 serial_test = "4.0"
 wiremock = "0.6"
-ed25519-dalek = "3.0"
 rcgen = "0.14"
 tokio-rustls = "0.26"
 webpki-roots = "1"

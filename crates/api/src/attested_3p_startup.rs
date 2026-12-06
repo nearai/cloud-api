@@ -236,8 +236,8 @@ async fn register_chutes(
         tracing::warn!(
             models = ?cfg.chutes_models,
             "ENABLE_CHUTES is off but CHUTES_MODELS is set; if any of these have an active \
-             catalog row, requests will surface provider errors — deactivate them via \
-             the admin API's PATCH /v1/admin/models or re-enable ENABLE_CHUTES"
+             catalog row, requests will surface provider errors — deactivate them in \
+             the model catalog or re-enable ENABLE_CHUTES"
         );
     }
     registered
@@ -252,10 +252,10 @@ async fn register_chutes(
 /// synthesized id can't be billed — so the row must genuinely exist.
 ///
 /// Idempotent and non-clobbering: if a row already exists (operator pre-seeded
-/// it with real pricing/metadata via the admin API) we leave it untouched. We
+/// it with real pricing/metadata in the model catalog) we leave it untouched. We
 /// only INSERT when missing (and a `seed` is given), INACTIVE with **zero
-/// pricing** — the operator must set real per-token rates via
-/// the admin API's `PATCH /v1/admin/models` before serving paid traffic, which we warn about.
+/// pricing** — the operator must set real per-token rates in
+/// the model catalog before serving paid traffic, which we warn about.
 ///
 /// With `seed: None` and no existing row, nothing is seeded and `None` is
 /// returned (3P-only models are out of scope).
@@ -288,13 +288,13 @@ pub async fn ensure_attested_3p_catalog_row(
                 tracing::warn!(
                     model = %model_name,
                     "{label} model has a DISABLED catalog row (is_active=false); requests will \
-                     404 by design — re-enable via the admin API's PATCH /v1/admin/models if that's unintended"
+                     404 by design — re-enable it in the model catalog if that's unintended"
                 );
             } else if !existing.attestation_supported {
                 tracing::warn!(
                     model = %model_name,
                     "{label} model has an existing catalog row with attestation_supported=false; \
-                     E2EE/signature handling may misbehave — fix via the admin API's PATCH /v1/admin/models"
+                     E2EE/signature handling may misbehave — fix it in the model catalog"
                 );
             } else if existing.supported_sampling_parameters.is_empty()
                 && existing.supported_features.is_empty()
@@ -309,8 +309,8 @@ pub async fn ensure_attested_3p_catalog_row(
                     model = %model_name,
                     "{label} model has an existing catalog row with EMPTY supported_features \
                      and supported_sampling_parameters — OpenRouter-style routers will refuse \
-                     to route tool calls to it; backfilled by migration V0060, or set via \
-                     the admin API's PATCH /v1/admin/models"
+                     to route tool calls to it; backfilled by migration V0060, or set it in \
+                     the model catalog"
                 );
             } else {
                 tracing::info!(model = %model_name, "{label} model already in catalog");
@@ -332,7 +332,7 @@ pub async fn ensure_attested_3p_catalog_row(
                 model_display_name: Some(display_name.to_string()),
                 model_description: Some(seed.description.to_string()),
                 // Generous default; operator should set the model's real context
-                // window via the admin API. Not enforced as a hard reject here.
+                // window in the model catalog. Not enforced as a hard reject here.
                 context_length: Some(128_000),
                 verifiable: Some(true),
                 attestation_supported: Some(true),
@@ -341,7 +341,7 @@ pub async fn ensure_attested_3p_catalog_row(
                 // `is_ready` is pure display metadata and does NOT gate). Seeding
                 // inactive makes it *impossible* to serve — and therefore bill at
                 // the zero default pricing — until an operator explicitly sets real
-                // per-token rates AND flips is_active=true (one admin PATCH). This
+                // per-token rates AND flips is_active=true in the model catalog. This
                 // closes the unpriced-serving window rather than merely warning.
                 is_active: Some(false),
                 is_ready: Some(Some(false)),
@@ -352,8 +352,8 @@ pub async fn ensure_attested_3p_catalog_row(
                 // OpenRouter-style routers gate tool/function-calling on these two
                 // arrays; leaving them empty (the SQL default) silently advertises a
                 // model as supporting *nothing*, so routers refuse to route tool
-                // calls to it. Operators can still override via PATCH
-                // /v1/admin/models. Both lists are restricted to OpenRouter's fixed
+                // calls to it. Operators can still override them in the
+                // model catalog. Both lists are restricted to OpenRouter's fixed
                 // vocabulary (asserted by a unit test) so the seeded row would pass
                 // the same admin write-path validation.
                 supported_sampling_parameters: Some(
@@ -382,12 +382,12 @@ pub async fn ensure_attested_3p_catalog_row(
                     tracing::warn!(
                         model = %model_name,
                         "Seeded {label} catalog row as INACTIVE with zero pricing — set real \
-                         per-token rates AND is_active=true via the admin API's PATCH /v1/admin/models to serve \
+                         per-token rates AND is_active=true in the model catalog to serve \
                          (kept inactive so paid traffic can't be billed at $0). The seed \
                          advertises `tools`/`json_mode`: verify this model family actually \
                          supports tool-calling (per-family parser + compatible chat \
-                         template) before activating, and clear `supported_features` via the \
-                         same PATCH if it doesn't"
+                         template) before activating, and clear `supported_features` in \
+                         the model catalog if it doesn't"
                     );
                     Some(ProviderPoolRole::Primary)
                 }
@@ -405,7 +405,7 @@ pub async fn ensure_attested_3p_catalog_row(
                     tracing::error!(
                         model = %model_name, error = %e,
                         "Failed to seed {label} catalog row; requests for this model will 404 \
-                         until a row exists (create it via the admin API's PATCH /v1/admin/models)"
+                         until a row exists (create it in the model catalog)"
                     );
                     Some(ProviderPoolRole::Fallback)
                 }
@@ -480,39 +480,15 @@ mod tests {
 
     // --- settings load before consumers register ---
 
+    use crate::cloud_platform::CloudPlatform;
     use inference_providers::attested::tinfoil::verifier_port::{
         AtcBundle, PinSource, TinfoilVerifier, TinfoilVerifyError,
     };
-    use services::admin_settings::{AdminSettingsRepository, StoredSetting};
     use services::attestation::tinfoil::TinfoilPolicyVerifier;
     use services::attestation::tinfoil_pins::TinfoilPins;
-
-    /// A settings store: rows are served as stored, or every read fails.
-    struct FakeRepo {
-        rows: Vec<StoredSetting>,
-        fail: bool,
-    }
-
-    #[async_trait::async_trait]
-    impl AdminSettingsRepository for FakeRepo {
-        async fn get_all(&self) -> anyhow::Result<Vec<StoredSetting>> {
-            if self.fail {
-                anyhow::bail!("settings store is down");
-            }
-            Ok(self.rows.clone())
-        }
-        async fn get(&self, key: &str) -> anyhow::Result<Option<StoredSetting>> {
-            Ok(self.get_all().await?.into_iter().find(|r| r.key == key))
-        }
-        async fn upsert(
-            &self,
-            _key: &str,
-            _value: serde_json::Value,
-            _by_user: uuid::Uuid,
-        ) -> anyhow::Result<StoredSetting> {
-            anyhow::bail!("read-only fake")
-        }
-    }
+    use std::time::Duration;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn router_bundle() -> AtcBundle {
         serde_json::from_str(include_str!(
@@ -521,112 +497,115 @@ mod tests {
         .unwrap()
     }
 
-    /// Runs the production startup helper against `repo`, then verifies the
-    /// recorded router (no compiled router pin) through a verifier that shares
+    /// Serves `settings` as the runtime configuration's `settings` section, with an empty
+    /// entry for every registered key it does not set (a document needs all of them).
+    fn served(settings: serde_json::Value) -> ResponseTemplate {
+        let mut section = serde_json::json!({"attested_3p": {}, "tinfoil_trust": {}});
+        for (key, value) in settings.as_object().unwrap() {
+            section[key] = value.clone();
+        }
+        ResponseTemplate::new(200)
+            .insert_header("etag", "\"v1\"")
+            .insert_header("cache-control", "no-store")
+            .set_body_json(serde_json::json!({"version": 1, "settings": section}))
+    }
+
+    /// A cloud-platform client for `server`, with startup timing short enough for a test.
+    fn platform(server: &MockServer, initial_attempts: u32) -> CloudPlatform {
+        let client = cp_client::CpClient::new(
+            &server.uri(),
+            Some("sk-service".to_string()),
+            &cp_client::CpClientConfig::default(),
+            None,
+        )
+        .unwrap();
+        CloudPlatform {
+            client: Arc::new(client),
+            catalog_ttl: Duration::from_secs(30),
+            catalog_max_stale: Duration::from_secs(300),
+            check_api_key_ttl: Duration::from_secs(60),
+            runtime_config: cp_client::RuntimeConfigOptions {
+                request_deadline: Duration::from_secs(2),
+                initial_attempts,
+                initial_pause: Duration::from_millis(10),
+                not_ready_retry: Duration::from_millis(50),
+            },
+        }
+    }
+
+    async fn serve(server: &MockServer, template: ResponseTemplate) {
+        Mock::given(method("GET"))
+            .and(path(cp_client::runtime_config::RUNTIME_CONFIG_PATH))
+            .respond_with(template)
+            .mount(server)
+            .await;
+    }
+
+    /// Runs the production startup helper against a cloud-platform serving `settings`, then
+    /// verifies the recorded router (no compiled router pin) through a verifier that shares
     /// the handle, as `register_tinfoil_with` wires it.
-    async fn first_verify_with(repo: FakeRepo) -> Result<PinSource, TinfoilVerifyError> {
-        let fail = repo.fail;
+    async fn first_verify_with(
+        settings: serde_json::Value,
+    ) -> Result<PinSource, TinfoilVerifyError> {
+        let server = MockServer::start().await;
+        serve(&server, served(settings)).await;
         let pool = InferenceProviderPool::new(None, ExternalProvidersConfig::default());
         let trust = crate::new_tinfoil_trust_handle();
-        let settings = crate::build_admin_settings(Arc::new(repo), &pool, trust.clone()).await;
+        let platform = platform(&server, 1);
+        let runtime = crate::runtime_settings::start(
+            &pool,
+            trust.clone(),
+            &platform,
+            Arc::new(services::metrics::MockMetricsService),
+        )
+        .await;
+        assert!(runtime.config.is_ready());
         let verifier = TinfoilPolicyVerifier::new(TinfoilPins::default(), trust);
-        if !fail {
-            let keys: Vec<_> = settings
-                .get_all()
-                .await
-                .unwrap()
-                .into_iter()
-                .map(|v| v.key)
-                .collect();
-            assert_eq!(
-                keys,
-                [
-                    "placement",
-                    "attested_3p",
-                    "tinfoil_trust",
-                    "usage_admission"
-                ]
-            );
-        }
         verifier.verify_router(&router_bundle()).map(|r| r.source)
     }
 
-    fn stored(key: &str, value: serde_json::Value) -> StoredSetting {
-        StoredSetting {
-            key: key.to_string(),
-            value,
-            updated_by_user_id: None,
-            updated_at: jiff::Timestamp::now(),
-        }
-    }
-
     #[tokio::test]
-    async fn stored_router_sigstore_false_is_honoured_by_first_verify() {
-        let repo = FakeRepo {
-            rows: vec![stored(
-                "tinfoil_trust",
-                serde_json::json!({"router_sigstore": false}),
-            )],
-            fail: false,
-        };
+    async fn served_router_sigstore_false_is_honoured_by_first_verify() {
         assert_eq!(
-            first_verify_with(repo).await.unwrap_err(),
+            first_verify_with(serde_json::json!({"tinfoil_trust": {"router_sigstore": false}}))
+                .await
+                .unwrap_err(),
             TinfoilVerifyError::UnknownRouterMeasurement
         );
     }
 
-    /// A settings store whose reads can be switched on after startup.
-    struct FlakyRepo {
-        up: Arc<std::sync::atomic::AtomicBool>,
-    }
-
-    #[async_trait::async_trait]
-    impl AdminSettingsRepository for FlakyRepo {
-        async fn get_all(&self) -> anyhow::Result<Vec<StoredSetting>> {
-            if self.up.load(std::sync::atomic::Ordering::SeqCst) {
-                Ok(vec![])
-            } else {
-                anyhow::bail!("settings store is down")
-            }
-        }
-        async fn get(&self, key: &str) -> anyhow::Result<Option<StoredSetting>> {
-            Ok(self.get_all().await?.into_iter().find(|r| r.key == key))
-        }
-        async fn upsert(
-            &self,
-            _key: &str,
-            _value: serde_json::Value,
-            _by_user: uuid::Uuid,
-        ) -> anyhow::Result<StoredSetting> {
-            anyhow::bail!("read-only fake")
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn settings_store_down_at_startup_fails_closed_then_recovers() {
-        let up = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    #[tokio::test]
+    async fn cloud_platform_down_at_startup_fails_closed_then_recovers() {
+        let server = MockServer::start().await;
+        serve(&server, ResponseTemplate::new(503)).await;
         let pool = InferenceProviderPool::new(None, ExternalProvidersConfig::default());
         let trust = crate::new_tinfoil_trust_handle();
-        let _settings = crate::build_admin_settings(
-            Arc::new(FlakyRepo { up: up.clone() }),
+        let platform = platform(&server, 1);
+        let runtime = crate::runtime_settings::start(
             &pool,
             trust.clone(),
+            &platform,
+            Arc::new(services::metrics::MockMetricsService),
         )
         .await;
+        let config = runtime.config.clone();
         let verifier = TinfoilPolicyVerifier::new(TinfoilPins::default(), trust.clone());
-        // Store down: no panic, and the Sigstore path stays off.
+        // Cloud-platform down: no panic, not ready, and the Sigstore path stays off.
+        assert!(!config.is_ready());
         assert_eq!(
             verifier.verify_router(&router_bundle()).unwrap_err(),
             TinfoilVerifyError::UnknownRouterMeasurement
         );
         assert_eq!(trust.load().version, 0);
 
-        // The store recovers; the startup retry loads it within 30 s.
-        up.store(true, std::sync::atomic::Ordering::SeqCst);
-        tokio::time::sleep(
-            services::admin_settings::INITIAL_LOAD_RETRY + std::time::Duration::from_secs(1),
-        )
-        .await;
+        // It recovers; the background retry loads it.
+        server.reset().await;
+        serve(&server, served(serde_json::json!({}))).await;
+        let mut loaded = config.subscribe();
+        tokio::time::timeout(Duration::from_secs(10), loaded.wait_for(|s| s.is_some()))
+            .await
+            .expect("the retry loads the configuration")
+            .unwrap();
         assert_eq!(trust.load().version, 1);
         assert!(trust.load().value.router_sigstore);
         assert_eq!(
@@ -635,16 +614,25 @@ mod tests {
         );
     }
 
-    /// Drives `register_tinfoil_with` against a settings store and returns the
-    /// verifier it built (the session constructor refuses, so nothing is
-    /// registered and nothing touches the network or the database).
-    async fn verifier_from_register(repo: FakeRepo) -> Arc<TinfoilPolicyVerifier> {
+    /// Drives `register_tinfoil_with` after the settings loaded and returns the verifier it
+    /// built (the session constructor refuses, so nothing is registered and nothing touches
+    /// the network or the database).
+    async fn verifier_from_register(settings: serde_json::Value) -> Arc<TinfoilPolicyVerifier> {
+        let server = MockServer::start().await;
+        serve(&server, served(settings)).await;
         let pool = Arc::new(InferenceProviderPool::new(
             None,
             ExternalProvidersConfig::default(),
         ));
         let trust = crate::new_tinfoil_trust_handle();
-        let _settings = crate::build_admin_settings(Arc::new(repo), &pool, trust.clone()).await;
+        let platform = platform(&server, 1);
+        let _runtime = crate::runtime_settings::start(
+            &pool,
+            trust.clone(),
+            &platform,
+            Arc::new(services::metrics::MockMetricsService),
+        )
+        .await;
         let cfg = ExternalProvidersConfig {
             tinfoil_api_key: Some("k".to_string()),
             tinfoil_models: parse_attested_3p_models("TINFOIL_MODELS", "m-tf=glm-5-3@1048576"),
@@ -673,24 +661,16 @@ mod tests {
 
     #[tokio::test]
     async fn register_tinfoil_with_uses_preloaded_trust_handle() {
-        let off = FakeRepo {
-            rows: vec![stored(
-                "tinfoil_trust",
-                serde_json::json!({"router_sigstore": false}),
-            )],
-            fail: false,
-        };
-        let verifier = verifier_from_register(off).await;
+        let verifier = verifier_from_register(
+            serde_json::json!({"tinfoil_trust": {"router_sigstore": false}}),
+        )
+        .await;
         assert_eq!(
             verifier.verify_router(&router_bundle()).unwrap_err(),
             TinfoilVerifyError::UnknownRouterMeasurement
         );
 
-        let unseeded = FakeRepo {
-            rows: vec![],
-            fail: false,
-        };
-        let verifier = verifier_from_register(unseeded).await;
+        let verifier = verifier_from_register(serde_json::json!({})).await;
         assert_eq!(
             verifier.verify_router(&router_bundle()).unwrap().source,
             PinSource::SigstoreAtc

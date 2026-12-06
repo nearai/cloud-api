@@ -1,29 +1,29 @@
-//! Groups usage messages into queue batches.
+//! Groups records into topic batches.
 //!
 //! The router hands every attempt to a small bounded queue. A few collector tasks take
-//! whatever is waiting (never longer than one await), and send it in one batch call that
+//! whatever is waiting for one topic (never longer than one await), and send it in one
+//! `PublishBatch` call that
 //! runs on its own task, so a slow call never stops the collectors from taking more work.
 //! At most [`MAX_IN_FLIGHT_BATCHES`] calls run at once. Each message's own result goes back
 //! to the attempt that is waiting for it. There is no timer and no linger: a lone message
 //! is a batch of one, and batches only grow while the queue is busy.
 //!
 //! A message whose attempt has already given up is dropped when a collector reaches it:
-//! that attempt failed and its publish retries with a fresh message.
+//! that attempt failed and its publish retries with the same bytes.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot, Mutex, Semaphore};
 
-use super::sink::{SinkError, UsageSink, SEND_TIMEOUT};
+use super::sink::{Destination, SinkError, UsageSink, SEND_TIMEOUT};
 use crate::metrics::consts::{get_environment, TAG_ENVIRONMENT};
 use crate::metrics::MetricsServiceTrait;
 
-/// Most messages in one batch call (the queue's own limit).
-pub(super) const SQS_BATCH_MAX_MESSAGES: usize = 10;
-/// Most summed message bytes in one batch call. A conservative cap, below what the queue
-/// accepts today.
-pub(super) const SQS_BATCH_MAX_BYTES: usize = 262_144;
+/// Most messages in one batch call (the topic's own `PublishBatch` limit).
+pub(super) const BATCH_MAX_MESSAGES: usize = 10;
+/// Most summed message bytes in one batch call (the topic's own `PublishBatch` limit).
+pub(super) const BATCH_MAX_BYTES: usize = 262_144;
 /// Messages that may wait for a dispatcher.
 pub(super) const QUEUE_CAPACITY: usize = 1024;
 /// Tasks that collect batches. Collecting is cheap (no await beyond the queue), so a few
@@ -59,6 +59,7 @@ impl Shared {
 }
 
 struct Item {
+    destination: Destination,
     body: Arc<str>,
     done: oneshot::Sender<bool>,
 }
@@ -95,12 +96,20 @@ impl Batcher {
         Self { queue }
     }
 
-    /// Puts `body` in line. The receiver yields whether the message was accepted by the
-    /// queue; it yields `false` when the batch failed or its task went away.
-    pub(super) async fn enqueue(&self, body: Arc<str>) -> Result<oneshot::Receiver<bool>, Closed> {
+    /// Puts `body` in line for `destination`. The receiver yields whether the topic accepted
+    /// the message; it yields `false` when the batch failed or its task went away.
+    pub(super) async fn enqueue(
+        &self,
+        destination: Destination,
+        body: Arc<str>,
+    ) -> Result<oneshot::Receiver<bool>, Closed> {
         let (done, result) = oneshot::channel();
         self.queue
-            .send(Item { body, done })
+            .send(Item {
+                destination,
+                body,
+                done,
+            })
             .await
             .map_err(|_| Closed)?;
         Ok(result)
@@ -108,18 +117,22 @@ impl Batcher {
 
     /// One attempt: in line, then sent in a batch. `Ok(sent)`, or `Err(Closed)` when the
     /// caller should send directly.
-    pub(super) async fn submit(&self, body: Arc<str>) -> Result<bool, Closed> {
-        let result = self.enqueue(body).await?;
+    pub(super) async fn submit(
+        &self,
+        destination: Destination,
+        body: Arc<str>,
+    ) -> Result<bool, Closed> {
+        let result = self.enqueue(destination, body).await?;
         // A dropped sender means the message was dropped unsent or its task died.
         Ok(result.await.unwrap_or(false))
     }
 }
 
 async fn collect(receiver: Arc<Mutex<mpsc::Receiver<Item>>>, shared: Arc<Shared>) {
-    // The message that did not fit the previous batch starts the next one.
+    // The message that did not fit the previous batch (by size or topic) starts the next one.
     let mut carry: Option<Item> = None;
     loop {
-        let mut batch: Vec<Item> = Vec::with_capacity(SQS_BATCH_MAX_MESSAGES);
+        let mut batch: Vec<Item> = Vec::with_capacity(BATCH_MAX_MESSAGES);
         let mut bytes = 0usize;
         {
             // A carried message is ready to go, so it never waits behind a collector that
@@ -139,15 +152,19 @@ async fn collect(receiver: Arc<Mutex<mpsc::Receiver<Item>>>, shared: Arc<Shared>
                     (first, Some(queue))
                 }
             };
+            let destination = first.destination;
             bytes += first.body.len();
             batch.push(first);
             while let Some(queue) = queue.as_mut() {
-                if batch.len() >= SQS_BATCH_MAX_MESSAGES {
+                if batch.len() >= BATCH_MAX_MESSAGES {
                     break;
                 }
                 match queue.try_recv() {
                     Ok(item) if !shared.is_live(&item) => {}
-                    Ok(item) if bytes + item.body.len() <= SQS_BATCH_MAX_BYTES => {
+                    Ok(item)
+                        if item.destination == destination
+                            && bytes + item.body.len() <= BATCH_MAX_BYTES =>
+                    {
                         bytes += item.body.len();
                         batch.push(item);
                     }
@@ -183,9 +200,12 @@ async fn send_batch(
     batch: Vec<Item>,
     _permit: tokio::sync::OwnedSemaphorePermit,
 ) {
+    let Some(destination) = batch.first().map(|item| item.destination) else {
+        return;
+    };
     let bodies: Vec<Arc<str>> = batch.iter().map(|item| item.body.clone()).collect();
     // The call runs on its own task, so a panic in it fails this batch only.
-    let mut call = tokio::spawn(async move { sink.send_batch(&bodies).await });
+    let mut call = tokio::spawn(async move { sink.send_batch(destination, &bodies).await });
     // A panicked or hung call, or an answer that does not line up with the batch, fails
     // every message of the batch; each one is retried by its own attempt loop.
     let results = match tokio::time::timeout(BATCH_CALL_TIMEOUT, &mut call).await {

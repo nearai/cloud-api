@@ -48,8 +48,9 @@ OpenAI Responses API return their Chat Completions error on `/v1/messages`.
 
 Successful `POST /v1/messages` responses support `GET /v1/signature/{message_id}`.
 Use the JSON response's `id`, or `message_start.message.id` for SSE. The
-`Inference-Id` response header is the existing UUIDv5 billing lookup key derived
-from that full message ID; it is not the signature lookup key. No additional
+`Inference-Id` response header is the request id (`docs/request-id.md`); it is neither
+the signature lookup key nor the usage record's ID, which stays the UUIDv5 derived from
+that full message ID. No additional
 generation or signature ID is introduced.
 
 Both `?signing_algo=ecdsa` and `?signing_algo=ed25519` are supported. The receipt
@@ -77,11 +78,10 @@ Errors, streams without a complete terminal event, and cancellations before that
 event do not produce complete-response receipts. A missing/invalid message ID,
 malformed or repeated start event, or an SSE event exceeding 256 KiB also prevents
 receipt creation. Existing response and usage handling remain available; no
-replacement response ID is invented. The bounded initial ID peek can omit the
-`Inference-Id` header if the ID arrives late; billing and signature lookup still
+replacement response ID is invented. The bounded initial ID peek no longer affects headers; billing and signature lookup
 use the eventual message ID when available. Once the first `message_start` is
 observed, a missing or invalid ID ends the peek immediately: the response keeps
-streaming without a receipt or `Inference-Id`.
+streaming without a receipt.
 
 As with Chat Completions, signature storage failure does not replay inference or
 replace an otherwise successful response. Verification must fail if a receipt

@@ -225,22 +225,6 @@ pub trait UsageServiceTrait: Send + Sync {
         true
     }
 
-    /// Release expired reservations without charging their estimates.
-    async fn expire_budgets(&self) -> Result<u64, UsageError> {
-        Ok(0)
-    }
-    async fn admit_external(
-        &self,
-        _identity: BillingIdentity,
-        _features: super::budget::UsageFeatures,
-        _report_id: Uuid,
-        _mode: super::budget::policy::AdmissionMode,
-    ) -> Result<super::budget::BudgetAdmission, UsageError> {
-        Err(UsageError::InternalError(
-            "external monetary admission is unavailable".into(),
-        ))
-    }
-
     /// Stop counting an abandoned attempt as running while temporarily retaining its funding.
     async fn mark_budget_unknown(
         &self,
@@ -349,22 +333,6 @@ pub trait UsageRepository: Send + Sync {
         organization_id: Uuid,
         inference_ids: Vec<Uuid>,
     ) -> anyhow::Result<Vec<InferenceCost>>;
-
-    /// Whether a usage row of `organization_id` and `workspace_id` for `id`
-    /// ended with [`StopReason::ClientDisconnect`]. `id` matches the row's
-    /// `provider_request_id`; a `resp_<uuid>` id also matches its `response_id`.
-    /// Rows of any other organization or workspace never match.
-    ///
-    /// The default answers `false`, so an implementation without the lookup
-    /// reports every missing signature as not found.
-    async fn has_client_disconnect_usage(
-        &self,
-        _organization_id: Uuid,
-        _workspace_id: Uuid,
-        _id: &str,
-    ) -> anyhow::Result<bool> {
-        Ok(false)
-    }
 }
 
 #[async_trait::async_trait]
@@ -940,7 +908,6 @@ pub enum UsageError {
     InternalError(String),
     LimitExceeded(String),
     CapacityExceeded,
-    AdmissionPolicyUnavailable,
     Unauthorized(String),
     NotFound(String),
     CostCalculationOverflow(String),
@@ -954,7 +921,6 @@ impl std::fmt::Display for UsageError {
             UsageError::ModelNotFound(msg) => write!(f, "Model not found: {msg}"),
             UsageError::InternalError(msg) => write!(f, "Internal error: {msg}"),
             UsageError::LimitExceeded(msg) => write!(f, "Limit exceeded: {msg}"),
-            UsageError::AdmissionPolicyUnavailable => write!(f, "Admission policy unavailable"),
             UsageError::CapacityExceeded => write!(f, "Too many unsettled executions"),
             UsageError::Unauthorized(msg) => write!(f, "Unauthorized: {msg}"),
             UsageError::NotFound(msg) => write!(f, "Not found: {msg}"),

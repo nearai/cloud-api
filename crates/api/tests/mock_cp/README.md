@@ -48,8 +48,7 @@ ported streaming, billing, privacy and usage route tests send every request thro
   touch the pool only when used.
 - Still unconditional in the real binary and not covered here: `init_database` in `main.rs`
   (`Database::from_config(..).expect(..)`), the admin-settings load (the service starts against
-  the closed pool and keeps its defaults), `list_restricted_model_access` (local read),
-  and the local fallback for a signature read when the platform cannot answer.
+  the closed pool and keeps its defaults).
 - The tests that drove the app through local key authentication and the usage database
   (`e2e_all`) were deleted. The catalog and pool code they exercised
   keeps its unit tests beside the code; end-to-end cover returns when routing comes from the

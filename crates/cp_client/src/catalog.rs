@@ -22,8 +22,7 @@
 //!
 //! Model access is answered only for the end caller's own API key, so it needs
 //! the caller credential in scope ([`with_caller_credential`]). Without one the
-//! read fails. `list_restricted_model_access` has no route and always reads the
-//! local database.
+//! read fails.
 //!
 //! [`with_caller_credential`]: super::client::with_caller_credential
 
@@ -35,9 +34,7 @@ use jiff::Timestamp;
 use reqwest::{Method, StatusCode};
 use serde::Deserialize;
 use services::metrics::MetricsServiceTrait;
-use services::models::{
-    ModelWithPricing, ModelsRepository, RestrictedModelAccess, UpcomingModelPricing,
-};
+use services::models::{ModelWithPricing, ModelsRepository, UpcomingModelPricing};
 use services::usage::TextPricingProfile;
 use uuid::Uuid;
 
@@ -193,7 +190,6 @@ impl CatalogModelDto {
 
 /// The `ModelsRepository` adapter for the catalog area.
 pub struct CatalogModels {
-    local: Arc<dyn ModelsRepository>,
     client: Arc<CpClient>,
     ttl: Duration,
     metrics: Option<Arc<dyn MetricsServiceTrait>>,
@@ -204,26 +200,17 @@ pub struct CatalogModels {
 
 impl CatalogModels {
     pub fn new(
-        local: Arc<dyn ModelsRepository>,
         client: Arc<CpClient>,
         ttl: Duration,
         max_stale: Duration,
         metrics: Option<Arc<dyn MetricsServiceTrait>>,
     ) -> Self {
-        Self::with_outer_hold(
-            local,
-            client,
-            ttl,
-            max_stale,
-            OUTER_RESOLVE_CACHE_TTL,
-            metrics,
-        )
+        Self::with_outer_hold(client, ttl, max_stale, OUTER_RESOLVE_CACHE_TTL, metrics)
     }
 
     /// `outer_hold` is how long the outer cache keeps a resolved answer; production
     /// passes [`OUTER_RESOLVE_CACHE_TTL`].
     fn with_outer_hold(
-        local: Arc<dyn ModelsRepository>,
         client: Arc<CpClient>,
         ttl: Duration,
         max_stale: Duration,
@@ -231,7 +218,6 @@ impl CatalogModels {
         metrics: Option<Arc<dyn MetricsServiceTrait>>,
     ) -> Self {
         Self {
-            local,
             client,
             ttl,
             metrics,
@@ -416,11 +402,6 @@ impl ModelsRepository for CatalogModels {
             }
         }
     }
-
-    async fn list_restricted_model_access(&self) -> anyhow::Result<Vec<RestrictedModelAccess>> {
-        // No cloud-platform route lists grants; this read stays local.
-        self.local.list_restricted_model_access().await
-    }
 }
 
 #[cfg(test)]
@@ -428,39 +409,10 @@ mod tests {
     use super::super::client::tests::client;
     use super::super::client::with_caller_credential;
     use super::*;
-    use async_trait::async_trait;
     use serde_json::json;
     use services::metrics::capturing::CapturingMetricsService;
     use wiremock::matchers::{header, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
-
-    /// A local repository with fixed answers.
-    struct FakeLocal {
-        models: Vec<ModelWithPricing>,
-        access: bool,
-    }
-
-    #[async_trait]
-    impl ModelsRepository for FakeLocal {
-        async fn get_all_active_models(&self) -> anyhow::Result<Vec<ModelWithPricing>> {
-            Ok(self.models.clone())
-        }
-        async fn get_model_by_name(&self, name: &str) -> anyhow::Result<Option<ModelWithPricing>> {
-            Ok(self.models.iter().find(|m| m.model_name == name).cloned())
-        }
-        async fn resolve_and_get_model(
-            &self,
-            name: &str,
-        ) -> anyhow::Result<Option<ModelWithPricing>> {
-            self.get_model_by_name(name).await
-        }
-        async fn get_configured_model_names(&self) -> anyhow::Result<Vec<String>> {
-            Ok(self.models.iter().map(|m| m.model_name.clone()).collect())
-        }
-        async fn organization_has_model_access(&self, _: Uuid, _: Uuid) -> anyhow::Result<bool> {
-            Ok(self.access)
-        }
-    }
 
     fn model_id() -> Uuid {
         Uuid::from_u128(7)
@@ -489,26 +441,23 @@ mod tests {
 
     fn adapter(
         server: &MockServer,
-        local: Vec<ModelWithPricing>,
         ttl: Duration,
         metrics: Option<Arc<CapturingMetricsService>>,
     ) -> CatalogModels {
-        adapter_bounded(server, local, ttl, Duration::from_secs(300), metrics)
+        adapter_bounded(server, ttl, Duration::from_secs(300), metrics)
     }
 
     fn adapter_bounded(
         server: &MockServer,
-        local: Vec<ModelWithPricing>,
         ttl: Duration,
         max_stale: Duration,
         metrics: Option<Arc<CapturingMetricsService>>,
     ) -> CatalogModels {
-        adapter_with_outer_hold(server, local, ttl, max_stale, Duration::ZERO, metrics)
+        adapter_with_outer_hold(server, ttl, max_stale, Duration::ZERO, metrics)
     }
 
     fn adapter_with_outer_hold(
         server: &MockServer,
-        local: Vec<ModelWithPricing>,
         ttl: Duration,
         max_stale: Duration,
         outer_hold: Duration,
@@ -517,10 +466,6 @@ mod tests {
         let metrics: Option<Arc<dyn MetricsServiceTrait>> =
             metrics.map(|m| m as Arc<dyn MetricsServiceTrait>);
         CatalogModels::with_outer_hold(
-            Arc::new(FakeLocal {
-                models: local,
-                access: true,
-            }),
             Arc::new(client(server)),
             ttl,
             max_stale,
@@ -539,7 +484,7 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        let catalog = adapter(&server, vec![], Duration::from_secs(30), None);
+        let catalog = adapter(&server, Duration::from_secs(30), None);
         assert!(catalog
             .get_model_by_name("missing")
             .await
@@ -562,7 +507,7 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        let catalog = adapter(&server, vec![], Duration::from_secs(30), None);
+        let catalog = adapter(&server, Duration::from_secs(30), None);
         assert!(catalog
             .resolve_and_get_model("new")
             .await
@@ -587,7 +532,7 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        let catalog = adapter(&server, vec![], Duration::from_secs(30), None);
+        let catalog = adapter(&server, Duration::from_secs(30), None);
         for _ in 0..3 {
             let models = catalog.get_all_active_models().await.unwrap();
             assert_eq!(models[0].context_length, 200);
@@ -609,12 +554,7 @@ mod tests {
             .mount(&server)
             .await;
         let metrics = Arc::new(CapturingMetricsService::new());
-        let catalog = adapter(
-            &server,
-            vec![],
-            Duration::from_millis(20),
-            Some(metrics.clone()),
-        );
+        let catalog = adapter(&server, Duration::from_millis(20), Some(metrics.clone()));
         assert_eq!(
             catalog.get_all_active_models().await.unwrap()[0].context_length,
             200
@@ -637,7 +577,7 @@ mod tests {
             .expect(5)
             .mount(&server)
             .await;
-        let catalog = adapter(&server, vec![], Duration::from_secs(30), None);
+        let catalog = adapter(&server, Duration::from_secs(30), None);
         for _ in 0..6 {
             assert!(catalog.get_all_active_models().await.is_err());
         }
@@ -655,7 +595,7 @@ mod tests {
             .expect(2)
             .mount(&server)
             .await;
-        let catalog = adapter(&server, vec![], Duration::from_secs(30), None);
+        let catalog = adapter(&server, Duration::from_secs(30), None);
         let org = Uuid::from_u128(9);
 
         // No caller key in scope: fail without calling cloud-platform.
@@ -695,7 +635,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(503))
             .mount(&server)
             .await;
-        let catalog = adapter(&server, vec![], Duration::from_millis(50), None);
+        let catalog = adapter(&server, Duration::from_millis(50), None);
         let org = Uuid::from_u128(9);
         let check = || async {
             with_caller_credential("sk-caller".to_string(), async {
@@ -724,7 +664,6 @@ mod tests {
             .await;
         let catalog = adapter_bounded(
             &server,
-            vec![],
             Duration::from_millis(50),
             Duration::from_millis(150),
             None,
@@ -752,7 +691,7 @@ mod tests {
             .up_to_n_times(1)
             .mount(&server)
             .await;
-        let catalog = adapter(&server, vec![], Duration::from_secs(30), None);
+        let catalog = adapter(&server, Duration::from_secs(30), None);
         let answer = with_caller_credential("sk-caller".to_string(), async {
             catalog
                 .organization_has_model_access(Uuid::from_u128(9), model_id())
@@ -794,7 +733,6 @@ mod tests {
         // so the lookup stops before the bound itself.
         let catalog = adapter_with_outer_hold(
             &server,
-            vec![],
             Duration::from_millis(10),
             Duration::from_millis(400),
             Duration::from_millis(50),

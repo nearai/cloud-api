@@ -491,6 +491,79 @@ async fn the_spill_client_sends_the_record_unchanged_and_reads_its_entry() {
     assert!(body.contains(r#"{\"record\":1}"#), "{body}");
 }
 
+/// The test endpoint is a test-and-development setting: a release build ignores it, and a
+/// build that accepts it takes only an http or https URL.
+#[test]
+fn the_test_endpoint_is_accepted_only_where_the_build_allows_it() {
+    let pairs = with(
+        settings(),
+        "USAGE_EVENTS_TEST_ENDPOINT_URL",
+        "http://127.0.0.1:4566",
+    );
+    let config = UsageSinkConfig::from_lookup_in(lookup(pairs.clone()), true).unwrap();
+    assert_eq!(
+        config.test_endpoint_url.as_deref(),
+        Some("http://127.0.0.1:4566")
+    );
+    let config = UsageSinkConfig::from_lookup_in(lookup(pairs), false).unwrap();
+    assert_eq!(config.test_endpoint_url, None);
+    let config = UsageSinkConfig::from_lookup_in(lookup(settings()), true).unwrap();
+    assert_eq!(config.test_endpoint_url, None);
+
+    let error = UsageSinkConfig::from_lookup_in(
+        lookup(with(
+            settings(),
+            "USAGE_EVENTS_TEST_ENDPOINT_URL",
+            "secret-looking",
+        )),
+        true,
+    )
+    .unwrap_err();
+    assert_eq!(
+        error,
+        "USAGE_EVENTS_TEST_ENDPOINT_URL is not an http or https URL"
+    );
+}
+
+/// With the test endpoint set, the clients built from the settings send both the topic call and
+/// the spill call to it, still signed with the credentials endpoint's keys.
+#[tokio::test]
+async fn the_clients_built_from_settings_send_to_the_test_endpoint() {
+    use wiremock::matchers::{body_string_contains, header, method};
+    use wiremock::{Mock, ResponseTemplate};
+
+    let server = credentials_endpoint().await;
+    Mock::given(method("POST"))
+        .and(body_string_contains("Action=PublishBatch"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"<PublishBatchResponse xmlns="http://sns.amazonaws.com/doc/2010-03-31/"><PublishBatchResult><Successful><member><Id>0</Id><MessageId>m-0</MessageId></member></Successful><Failed/></PublishBatchResult><ResponseMetadata><RequestId>r</RequestId></ResponseMetadata></PublishBatchResponse>"#,
+        ))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(header("x-amz-target", "AmazonSQS.SendMessageBatch"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"Successful":[{"Id":"0","MessageId":"m-0","MD5OfMessageBody":"0cc175b9c0f1b6a831c399e269772661"}],"Failed":[]}"#,
+        ))
+        .mount(&server)
+        .await;
+    let pairs = with(settings(), "USAGE_EVENTS_CREDENTIALS_URL", &server.uri());
+    let pairs = with(pairs, "USAGE_EVENTS_TEST_ENDPOINT_URL", &server.uri());
+    let config = UsageSinkConfig::from_lookup_in(lookup(pairs), true).unwrap();
+    let (sink, spill) = config.connect_clients().unwrap();
+
+    let bodies: Vec<Arc<str>> = vec![Arc::from("a")];
+    assert_eq!(
+        sink.send_batch(Destination::Usage, &bodies).await,
+        vec![Ok(())]
+    );
+    assert_eq!(spill.spill("{\"record\":1}").await, Ok(()));
+    let posts = posts(&server).await;
+    assert_eq!(posts.len(), 2, "{posts:?}");
+    assert!(posts[0].1.contains("Action=PublishBatch"), "{}", posts[0].1);
+    assert!(posts[1].1.contains(r#"{\"record\":1}"#), "{}", posts[1].1);
+}
+
 // ---- chat signatures: written, never carried ----
 
 use crate::attestation::ports::AttestationRepository;

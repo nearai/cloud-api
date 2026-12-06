@@ -361,8 +361,21 @@ impl RuntimeConfigControl {
         control
     }
 
-    /// From now on the platform serves `doc`, under a new entity tag.
+    /// From now on the platform serves `doc`, under a new entity tag. The document must be one
+    /// the production decoder reads: a fixture that does not decode is a test of nothing, so
+    /// it panics here. A document that is refused on purpose goes through [`Self::serve_refused`].
     pub fn serve(&self, doc: Value) {
+        if let Err(error) =
+            serde_json::from_value::<cp_client::runtime_config::RuntimeConfigDoc>(doc.clone())
+        {
+            panic!("the mock serves a runtime configuration the production type cannot decode: {error}");
+        }
+        self.serve_refused(doc);
+    }
+
+    /// [`Self::serve`] for a document the service must refuse (it may not decode, or break a
+    /// range or a setting's shape): served as given.
+    pub fn serve_refused(&self, doc: Value) {
         let mut state = self.0.lock().unwrap();
         state.served += 1;
         let etag = format!("\"rc-{}\"", state.served);

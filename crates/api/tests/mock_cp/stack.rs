@@ -272,13 +272,23 @@ impl Stack {
         );
     }
 
+    /// Waits until no tracked background task is running: the record publishes and the other
+    /// finalizers that outlive a response. Bounded, so a task that never ends fails the test
+    /// with a message instead of hanging it.
+    pub async fn settled(&self) {
+        tokio::time::timeout(Duration::from_secs(10), services::detached::join())
+            .await
+            .expect("tracked background tasks were still running after 10 s");
+    }
+
     /// The usage records published, once exactly `count` have arrived and no more follow.
     /// A streamed record is written after the response ends, so this waits for it; unlike
     /// [`Self::published`] it fails on a missing record and on an extra one.
     pub async fn published_exactly(&self, count: usize) -> Vec<serde_json::Value> {
         let events = self.published(count).await;
-        // A late extra record would be one the test did not expect.
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        // A late extra record would come from a task still publishing, and every publish is
+        // tracked: once none is running nothing more can arrive.
+        self.settled().await;
         assert_eq!(
             usage_records(&self.usage.sent.lock().unwrap()).len(),
             count,

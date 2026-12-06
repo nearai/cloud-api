@@ -32,7 +32,7 @@ use crate::admit::{allowed_for, route, AdmitAnswer};
 use crate::common::E2E_QWEN_MODEL_NAME as MODEL;
 use crate::cp::{
     key, signature_fixture, signature_miss_fixture, CatalogModelFixture, GrantFixture, MockCp,
-    RUNTIME_CONFIG_CALL, RUNTIME_CONFIG_SECRET, SERVICE_TOKEN,
+    RUNTIME_CONFIG_CALL, SERVICE_TOKEN,
 };
 use crate::stack::Stack;
 
@@ -242,7 +242,7 @@ async fn the_signature_fixtures_are_read_by_the_production_adapter() {
 }
 
 /// The runtime-configuration fixture as the platform's route serves it: the production type
-/// decodes the body, the provider credential is carried, and the answer has the strong entity
+/// decodes the body, and the answer has the strong entity
 /// tag and `no-store` the service requires.
 #[tokio::test]
 async fn the_runtime_configuration_fixture_is_the_served_document() {
@@ -264,11 +264,7 @@ async fn the_runtime_configuration_fixture_is_the_served_document() {
     for setting in ["attested_3p", "tinfoil_trust"] {
         assert!(doc.settings[setting].is_object(), "{setting} has an entry");
     }
-    assert_eq!(doc.providers.len(), 1);
-    assert_eq!(
-        doc.providers[0].credentials.as_ref().unwrap().expose(),
-        RUNTIME_CONFIG_SECRET
-    );
+    assert_eq!(doc.client.config_poll_secs, Some(300));
 }
 
 /// A document the production type cannot decode is not servable by the mock (a refused one

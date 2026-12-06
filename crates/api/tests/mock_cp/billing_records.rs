@@ -273,6 +273,105 @@ async fn each_route_publishes_the_unit_it_bills_under_its_request_id() {
     stack.published_exactly(8).await;
 }
 
+/// An image or audio line the admit answer has no price for is still published with its
+/// quantity: it is counted by meter, priced by the platform's ledger, and the record reports
+/// at least the admitted estimate as its cost. Once the admit answer lists the price, the same request carries it in
+/// the gross and the cost.
+#[tokio::test]
+async fn an_image_and_an_audio_line_are_published_whether_or_not_admit_priced_them() {
+    use cp_client::admit::Meter;
+    let stack = stack().await;
+
+    let unpriced_key = crate::cp::key("unpricedmeters");
+    let grant = crate::cp::GrantFixture::tenant();
+    let mut admitted = grant.admitted();
+    for list in &mut admitted.admission.prices {
+        list.retain(|price| !matches!(price.meter, Meter::Images | Meter::AudioSeconds));
+    }
+    stack
+        .cp
+        .grant_admitted(&unpriced_key, &grant, admitted)
+        .await;
+    assert_eq!(
+        ImageGeneration
+            .send(&stack, &unpriced_key)
+            .await
+            .status_code(),
+        200
+    );
+    assert_eq!(Audio.send(&stack, &unpriced_key).await.status_code(), 200);
+    let records = stack.published(2).await;
+    assert_eq!(qty(&records[0], "images"), Some(1), "{}", records[0]);
+    assert_eq!(
+        qty(&records[1], "audio_seconds"),
+        Some(10),
+        "{}",
+        records[1]
+    );
+    // The unpriced line cannot make the request cheaper than what was reserved for it: the
+    // release books the record's cost, so it is at least the admitted estimate.
+    for record in &records {
+        let est_micro = record["payload"]["admission"]["est_micro"]
+            .as_u64()
+            .unwrap();
+        assert!(est_micro > 0, "{record}");
+        assert_eq!(
+            record["payload"]["admission"]["cost_micro"], est_micro,
+            "{record}"
+        );
+        assert_eq!(
+            record["payload"]["gross_nano"],
+            est_micro * 1000,
+            "{record}"
+        );
+    }
+    let mut counted: Vec<Vec<String>> = stack
+        .metrics
+        .get_metrics()
+        .into_iter()
+        .filter(|m| m.name == services::usage_sink::METRIC_UNPRICED_METER)
+        .map(|m| m.tags)
+        .collect();
+    counted.sort();
+    let model = |name: &str| format!("model:{name}");
+    assert_eq!(
+        counted,
+        vec![
+            vec!["meter:audio_seconds".to_string(), model(AUDIO)],
+            vec!["meter:images".to_string(), model(IMAGE)],
+        ]
+    );
+
+    // The same requests once the admit answer lists both prices.
+    let (priced_key, _) = stack.tenant("pricedmeters").await;
+    assert_eq!(
+        ImageGeneration
+            .send(&stack, &priced_key)
+            .await
+            .status_code(),
+        200
+    );
+    assert_eq!(Audio.send(&stack, &priced_key).await.status_code(), 200);
+    let records = stack.published(4).await;
+    for (record, meter) in records[2..].iter().zip(["images", "audio_seconds"]) {
+        let (gross, cost) = crate::records::fixture_cost(record);
+        assert!(gross > 0 && cost > 0, "{record}");
+        assert_eq!(record["payload"]["gross_nano"], gross, "{record}");
+        assert_eq!(
+            record["payload"]["admission"]["cost_micro"], cost,
+            "{record}"
+        );
+        assert!(qty(record, meter).is_some(), "{record}");
+    }
+    let still_counted = stack
+        .metrics
+        .get_metrics()
+        .into_iter()
+        .filter(|m| m.name == services::usage_sink::METRIC_UNPRICED_METER)
+        .count();
+    assert_eq!(still_counted, 2, "a priced line is not counted");
+}
+
 /// One refused record, with the spill queue down too: the routes that retry answer 200 with
 /// the one record published by the second attempt; the routes that fail closed answer 500 and
 /// publish nothing.

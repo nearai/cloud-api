@@ -333,7 +333,7 @@ pub struct Built {
 pub struct BuiltUsage {
     pub built: Built,
     pub record: UsageRecord,
-    /// The meters sent with a quantity and no admitted price (left out of the gross).
+    /// The meters sent with a quantity and no admitted price (left out of the priced sum).
     pub unpriced: Vec<Meter>,
 }
 
@@ -350,9 +350,10 @@ fn encode<T: serde::Serialize>(kind: RecordKind, record: &T) -> Result<Arc<str>,
 /// What the producer does with a line whose meter has a quantity but no admitted price.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnpricedMeterPolicy {
-    /// Send the record with the line and its quantity, leave the line out of the producer's
-    /// gross, and count it (spec v1.5.4 producer pricing: the producer's gross is advisory,
-    /// the ledger prices every line from its catalog and parks a record it cannot price).
+    /// Send the record with the line and its quantity, leave the line out of the priced sum,
+    /// report at least the admitted estimate as the gross (`floored_at_estimate`), and count
+    /// it (spec v1.5.4 producer pricing: the producer's gross is advisory, the ledger prices
+    /// every line from its catalog and parks a record it cannot price).
     Publish,
     /// Build no record for the attempt (`BuildError::UnpricedMeter`).
     Refuse,
@@ -363,7 +364,7 @@ pub const UNPRICED_METER_POLICY: UnpricedMeterPolicy = UnpricedMeterPolicy::Publ
 
 /// The unpriced-meter rule: the meters of `meters` that have a quantity and no price in the
 /// candidate's admitted list. Under [`UnpricedMeterPolicy::Publish`] they are returned (sent,
-/// left out of the gross, counted by the caller); under `Refuse` the record is not built. A
+/// left out of the priced sum, counted by the caller); under `Refuse` the record is not built. A
 /// meter with no price and no quantity adds nothing to any gross and is never reported.
 fn unpriced_meter(
     meters: &[MeterLine],
@@ -383,9 +384,8 @@ fn unpriced_meter(
     }
 }
 
-/// The producer's gross of `meters`: the events crate's line rounding and sum over the lines
-/// the candidate's admitted list prices, and the meters it did not price
-/// ([`unpriced_meter`]).
+/// The priced sum of `meters`: the events crate's line rounding and sum over the lines the
+/// candidate's admitted list prices, and the meters it did not price ([`unpriced_meter`]).
 fn gross_nano(
     meters: &[MeterLine],
     prices: &[ev::admit::MeterPrice],
@@ -404,6 +404,27 @@ fn gross_nano(
         return Err(BuildError::Overflow);
     }
     Ok((gross, unpriced))
+}
+
+/// The figure an attempt with an unpriced line reports as its gross: at least the admitted
+/// estimate. The release books `admission.cost_micro` as sent, so a line the admit answer has
+/// no price for must not leave the request cheaper than what was reserved for it; the ledger
+/// prices every line itself and its rebase corrects the difference. No price is computed here:
+/// the estimate is a number the admit answer carries. An attempt with every line priced keeps
+/// its priced sum.
+fn floored_at_estimate(gross: i64, unpriced: &[Meter], est_micro: u64) -> Result<i64, BuildError> {
+    if unpriced.is_empty() {
+        return Ok(gross);
+    }
+    let est_nano = i64::try_from(est_micro)
+        .ok()
+        .and_then(|micro| micro.checked_mul(1000))
+        .ok_or(BuildError::Overflow)?;
+    let floored = gross.max(est_nano);
+    if !money::is_json_safe(floored) {
+        return Err(BuildError::Overflow);
+    }
+    Ok(floored)
 }
 
 /// The usage record of `attempt`. `usage` is what the attempt measured; `None` builds the
@@ -433,7 +454,11 @@ pub fn usage_record(
         .ok_or(BuildError::Attempt)?;
     let first = attempt == facts.first_attempt;
     let (gross, unpriced) = match usage {
-        Some(usage) => gross_nano(&usage.meters, prices, UNPRICED_METER_POLICY)?,
+        Some(usage) => {
+            let (gross, unpriced) = gross_nano(&usage.meters, prices, UNPRICED_METER_POLICY)?;
+            let floored = floored_at_estimate(gross, &unpriced, allowed.admission.est_micro)?;
+            (floored, unpriced)
+        }
         None => (0, Vec::new()),
     };
     let occurred_at = usage.map_or_else(now, |usage| usage.occurred_at);

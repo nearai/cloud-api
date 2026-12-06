@@ -86,8 +86,8 @@ pub fn allowed(route: Vec<RouteCandidate>) -> AdmitAllowed {
 fn with_route(mut body: AdmitAllowed, route: Vec<RouteCandidate>) -> AdmitAllowed {
     let mut prices = body.admission.prices[0].clone();
     // The fixture prices tokens; the routes this tier drives also meter cached and
-    // cache-write tokens, images and audio seconds, and a usage record is only built when
-    // every metered line has an admitted price.
+    // cache-write tokens, images and audio seconds. A line with no admitted price is still
+    // published and reported at no less than the admitted estimate, so the fixture lists them all.
     for (meter, price_per_m_nano) in [
         (Meter::CachedInputTokens, 27_000_000),
         (Meter::CacheWriteTokens, 337_500_000),

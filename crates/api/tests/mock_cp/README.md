@@ -19,6 +19,7 @@ subscriber are process-wide, and nextest gives each test its own process.
 | `admission.rs` | Admission verdicts tenants meet: valid (usage carries the admitted ids), revoked, no credit, outage, timeout, an allow that does not decode, a model the key may not use, identity scope, inactive. |
 | `admit_flow.rs` | The admission client: every contract status is one call, never retried, mapped to today's refusal; faults retried with the same request; 503 within the budget; the breaker counts faults only; `degraded_allow`; a body without a model; the 4 KiB limit; the attempt count from the runtime configuration; each route's product, model and counts. |
 | `admit.rs` | The admit fixture: `POST /v1/admission/admit` answered from the events crate's wire types (`cp_client::admit`), never from copies. See "The admit fixture" below. |
+| `contract.rs` | The fixtures against the contract's own types: the key check against every field `cp_client::Grant` reads, the catalog and signature fixtures through the production adapters, the runtime-configuration document as the route serves it (a document the production type cannot decode is not servable: `serve_refused` is for one refused on purpose), a published record inside the topic's queue delivery envelope and bare on the spill queue, and a catalog version past 2^53 - 1 (no record can be built; the request is served and the failure counted). |
 | `check_api_key.rs` | `POST /v1/check_api_key`: the platform's verdict and ids, refusals, and that key checks do not count against the per-key inference limit. |
 | `attestation_auth.rs` | Which attestation routes need a key, and the identity scope of the optional key. |
 | `completions.rs` | Chat, streamed chat, text completions, aliases, model list, error codes. |
@@ -43,6 +44,7 @@ runtime-configuration load and poll are the process's own calls, not a request's
 pin leaves them out (`RUNTIME_CONFIG_CALL`), and `runtime_config.rs` pins them separately against
 the raw request log (one load at startup, one conditional call per poll, none during a request).
 The mock's default document polls every five minutes, so a poll never lands inside a pinned request.
+Tests wait for background work with `Stack::settled` (no tracked task running, bounded), never a fixed sleep: `published_exactly` uses it to catch a late extra record.
 `MockCp::assert_calls_since` pins the exact calls of one request, so a repeated admission or a
 per-item lookup (N+1) fails. `Stack::admitted_once` (and `chat_once`, `post_once`) sends a request
 and pins its calls to one admission plus the catalog reads and signature write allowed today; the

@@ -17,6 +17,7 @@ mod check_api_key;
 #[path = "../common/mod.rs"]
 mod common;
 mod completions;
+mod contract;
 mod cp;
 mod internal_usage;
 mod privacy_settlement;

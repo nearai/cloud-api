@@ -1362,3 +1362,90 @@ fn a_failed_write_is_labelled_from_a_fixed_set() {
         "server_error"
     );
 }
+
+async fn wait_for_sent(installed: &test_support::Installed, count: usize) {
+    for _ in 0..200 {
+        if installed.sink.sent().len() >= count {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_caller_dropped_during_the_release_publish_still_has_its_record_published_once() {
+    let installed = install_sink(5);
+    let org = Uuid::new_v4();
+    let usage = crate::test_utils::CapturingUsageService::new();
+    let (result, deferral) = defer_usage(async {
+        record(&usage, chat_request(org, "chat-rel"), Some(Uuid::new_v4())).await
+    })
+    .await;
+    result.unwrap();
+    // The release is still waiting for a signature when the caller leaves.
+    let ticket = expect_signature(org, "chat-rel").expect("a queue is installed");
+    let left = tokio::time::timeout(
+        std::time::Duration::from_millis(50),
+        deferral.release(&usage),
+    )
+    .await;
+    assert!(left.is_err(), "the caller left during the publish");
+    drop(ticket);
+    wait_for_sent(&installed, 1).await;
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    assert_eq!(installed.sink.sent().len(), 1, "published once");
+}
+
+#[tokio::test]
+async fn a_nested_deferral_released_into_an_outer_one_is_sent_once() {
+    let installed = install_sink(5);
+    let org = Uuid::new_v4();
+    let usage = crate::test_utils::CapturingUsageService::new();
+    let ((), outer) = defer_usage(async {
+        let (result, inner) = defer_usage(async {
+            record(&usage, chat_request(org, "chat-nest"), Some(Uuid::new_v4())).await
+        })
+        .await;
+        result.unwrap();
+        assert!(
+            installed.sink.sent().is_empty(),
+            "kept by the inner deferral"
+        );
+        inner.release(&usage).await.unwrap();
+        assert!(
+            installed.sink.sent().is_empty(),
+            "kept by the outer deferral"
+        );
+    })
+    .await;
+    outer.send_unless_signing().await.unwrap();
+    wait_for_sent(&installed, 1).await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(installed.sink.sent().len(), 1);
+}
+
+#[tokio::test]
+async fn a_task_that_panics_before_release_with_a_ticket_held_publishes_once() {
+    let installed = install_sink(5);
+    let org = Uuid::new_v4();
+    let usage = Arc::new(crate::test_utils::CapturingUsageService::new());
+    let ticket = expect_signature(org, "chat-panic").expect("a queue is installed");
+    let task = tokio::spawn(async move {
+        let _ticket = ticket;
+        let (result, _deferral) = defer_usage(async {
+            record(
+                usage.as_ref(),
+                chat_request(org, "chat-panic"),
+                Some(Uuid::new_v4()),
+            )
+            .await
+        })
+        .await;
+        result.unwrap();
+        panic!("the route failed before releasing the record");
+    });
+    assert!(task.await.is_err());
+    wait_for_sent(&installed, 1).await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(installed.sink.sent().len(), 1);
+}

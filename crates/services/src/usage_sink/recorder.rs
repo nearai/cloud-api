@@ -282,6 +282,16 @@ impl UsageDeferral {
     /// cancellation and then goes on as if it had just recorded it. `Ok` when none was kept.
     pub async fn release(self, usage: &dyn UsageServiceTrait) -> Result<(), UsageError> {
         match self.take() {
+            // With no enclosing deferral the record is published now. That runs as its own
+            // task, so a caller that is dropped during the publish does not lose it.
+            Some(held) if DEFERRED.try_with(|_| ()).is_err() => {
+                let sent = crate::detached::spawn_tracked(held.send_published());
+                sent.await.unwrap_or_else(|_| {
+                    Err(UsageError::InternalError(
+                        "Failed to publish usage".to_string(),
+                    ))
+                })
+            }
             Some(held) => {
                 record_with_attempts(
                     usage,

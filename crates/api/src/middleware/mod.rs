@@ -6,6 +6,7 @@
 pub mod admin_audit;
 pub(crate) mod admin_policy;
 pub mod auth;
+pub mod authorize;
 pub mod body_hash;
 pub mod inference_log;
 pub mod metrics;

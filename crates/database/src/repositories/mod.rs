@@ -35,7 +35,6 @@ mod organization_usage_reporting;
 mod reporting_query;
 pub mod retry;
 pub mod service;
-pub mod service_usage_repository_impl;
 pub mod session;
 pub mod usage_hourly;
 pub mod usage_repository_impl;
@@ -66,13 +65,9 @@ pub use organization_service_usage::{
 pub use organization_staking_farm_sources::OrganizationStakingFarmSourcesRepository;
 pub use organization_usage::OrganizationUsageRepository;
 pub use service::ServiceRepository;
-pub use service_usage_repository_impl::ServiceUsageRepositoryImpl;
 pub use session::SessionRepository;
-pub use usage_hourly::UsageHourlyRepositoryImpl;
 pub use user::UserRepository;
 pub use workspace::WorkspaceRepository;
-
-pub mod organization_usage_discount;
 
 pub mod credit_transfers;
 

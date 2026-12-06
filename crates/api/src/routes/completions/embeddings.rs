@@ -282,7 +282,8 @@ pub async fn embeddings(
                 Err(response) => return *response,
             };
 
-            let inference_id = uuid::Uuid::new_v4();
+            let minted_inference_id = services::usage_sink::mint();
+            let inference_id = minted_inference_id.unwrap_or_else(uuid::Uuid::new_v4);
             let usage_request = services::usage::RecordUsageServiceRequest {
                 input_tokens: token_count,
                 inference_id: Some(inference_id),
@@ -298,11 +299,14 @@ pub async fn embeddings(
                 )
             };
 
-            if app_state
-                .usage_service
-                .record_usage(usage_request)
-                .await
-                .is_err()
+            if services::usage_sink::record(
+                app_state.usage_service.as_ref(),
+                usage_request,
+                minted_inference_id,
+                &model.model_name,
+            )
+            .await
+            .is_err()
             {
                 tracing::error!("Failed to record embeddings usage");
                 return (

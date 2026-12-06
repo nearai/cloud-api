@@ -1187,3 +1187,74 @@ async fn systemone_backend_receives_no_tenant_ids() {
         );
     }
 }
+
+#[tokio::test]
+async fn systemone_receipts_ride_in_the_usage_message_and_are_never_stored() {
+    let upstream = MockServer::start().await;
+    let raw = serde_json::to_string_pretty(&result(None)).unwrap();
+    Mock::given(method("POST"))
+        .and(path("/v1/systemone"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("x-typesafe-request-id", "shared-trace-id")
+                .set_body_raw(raw.clone(), "application/json"),
+        )
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    let (server, _, _, database) = setup_test_server_with_pool().await;
+    let (_model, alias) = catalog(
+        &server,
+        Some(json!({
+            "backend":"typesafe","base_url":format!("{}/v1",upstream.uri()),
+            "model_name":"jev-1.13.0","api_key":"fixture-typesafe-key"
+        })),
+        true,
+    )
+    .await;
+    let key = auth(&server).await;
+    let sink = std::sync::Arc::new(services::usage_sink::MemorySink::default());
+    services::usage_sink::install_from_config(
+        services::usage_sink::UsageSinkConfig {
+            max_attempts: 3,
+            queue_url: "queue-location".into(),
+            credentials_url: "http://127.0.0.1:9912".into(),
+            region: "us-east-1".into(),
+        },
+        sink.clone(),
+        std::sync::Arc::new(services::metrics::capturing::CapturingMetricsService::new()),
+    );
+    let request_text = serde_json::to_string_pretty(&request(&alias)).unwrap();
+    let response = server
+        .post("/v1/systemone")
+        .add_header("Authorization", format!("Bearer {key}"))
+        .add_header("Content-Type", "application/json")
+        .bytes(Bytes::from(request_text.clone()))
+        .await;
+    assert_eq!(response.status_code(), 200, "{}", response.text());
+    let id = response
+        .header("x-generation-id")
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let sent = sink.sent();
+    assert_eq!(sent.len(), 1, "one message, sent before the response");
+    let message: Value = serde_json::from_str(&sent[0]).unwrap();
+    let receipts = message["usage"]["signatures"].as_array().expect("receipts");
+    assert_eq!(receipts.len(), 2);
+    let expected = format!("{}:{}", compute_sha256(&request_text), compute_sha256(&raw));
+    for receipt in receipts {
+        assert_eq!(receipt["chat_id"], id.as_str());
+        assert_eq!(receipt["text"], expected.as_str());
+    }
+    let client = database.pool().get().await.unwrap();
+    let stored: i64 = client
+        .query_one(
+            "SELECT count(*) FROM chat_signatures WHERE chat_id = $1",
+            &[&id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(stored, 0, "no database write");
+}

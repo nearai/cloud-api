@@ -15,7 +15,7 @@ async fn usage_by_model_combines_hourly_counts_with_recent_requests() {
     use crate::usage_hourly::{insert_raw, recompute_usage_hours};
 
     let fixture = setup_platform_provider_usage_fixture().await;
-    let hour = services::usage::trunc_hour(Timestamp::now() - SignedDuration::from_hours(24));
+    let hour = crate::usage_hourly::trunc_hour(Timestamp::now() - SignedDuration::from_hours(24));
     // Two requests collapse into one aggregate row; count requests, not rows.
     for _ in 0..2 {
         insert_raw(&fixture, hour, 100, 10, None, None, Some("external")).await;

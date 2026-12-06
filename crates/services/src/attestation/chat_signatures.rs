@@ -130,6 +130,13 @@ impl AttestationService {
             return Ok(());
         }
 
+        // With no caller deadline the fetch is bounded by the provider client's own
+        // configured timeout (no new number); a stream passes its own deadline.
+        let fetch_deadline = fetch_deadline.or_else(|| {
+            provider
+                .signature_fetch_timeout()
+                .map(|timeout| tokio::time::Instant::now() + timeout)
+        });
         let environment = get_environment();
         let env_tag = format!("{TAG_ENVIRONMENT}:{environment}");
         // Fetch both algorithms independently. A slow or unavailable legacy

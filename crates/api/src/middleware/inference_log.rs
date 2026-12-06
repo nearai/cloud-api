@@ -61,6 +61,7 @@ pub async fn inference_log_middleware(
         // The deferred lookup runs outside the request's scope; an unlisted
         // model's access check needs the caller's key there too.
         caller_credential: services::caller_credential::current_caller_credential(),
+        request_policy: services::request_policy::current_request_policy(),
         started: Instant::now(),
         status: None,
         outcome: Outcome::Pending,
@@ -93,6 +94,7 @@ struct RequestLog {
     models_service: Arc<dyn ModelsServiceTrait>,
     /// For the model lookup only.
     caller_credential: Option<String>,
+    request_policy: Option<std::sync::Arc<services::request_policy::RequestPolicy>>,
     started: Instant,
     status: Option<u16>,
     outcome: Outcome,
@@ -123,12 +125,21 @@ impl Drop for RequestLog {
         };
         let models_service = self.models_service.clone();
         let caller_credential = self.caller_credential.take();
+        let request_policy = self.request_policy.take();
         runtime.spawn(async move {
             let lookup = tokio::time::timeout(
                 MODEL_LOOKUP_TIMEOUT,
                 models_service
                     .resolve_and_get_model(&requested, ModelCaller::Organization(line.org_id)),
             );
+            let lookup = async move {
+                match request_policy {
+                    Some(policy) => {
+                        services::request_policy::with_request_policy(policy, lookup).await
+                    }
+                    None => lookup.await,
+                }
+            };
             let resolved = match caller_credential {
                 Some(token) => {
                     services::caller_credential::with_caller_credential(token, lookup).await

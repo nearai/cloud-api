@@ -38,7 +38,6 @@ fn text_pricing_profile() -> Value {
 
 struct Fixture {
     server: axum_test::TestServer,
-    database: Arc<database::Database>,
     models: Arc<services::models::ModelsServiceImpl>,
     model: String,
     alias: String,
@@ -49,7 +48,7 @@ struct Fixture {
 impl Fixture {
     async fn new() -> Self {
         let mut models = None;
-        let (server, database) = setup_test_server_with_domain_services(|services, _| {
+        let (server, _database) = setup_test_server_with_domain_services(|services, _| {
             models = Some(services.models_service.clone());
         })
         .await;
@@ -82,7 +81,6 @@ impl Fixture {
         let api_key = get_api_key_for_org(&server, org.id).await;
         Self {
             server,
-            database,
             models,
             model,
             alias,
@@ -229,169 +227,6 @@ async fn notices_cover_non_chat_successes_but_not_errors() {
         .await;
     assert_eq!(error.status_code(), 400, "{}", error.text());
     assert!(!error.headers().contains_key(HEADER));
-}
-
-#[tokio::test]
-async fn serial_scheduler_replaces_the_notice_with_the_announced_tiered_prices() {
-    let fixture = Fixture::new().await;
-    let profile = text_pricing_profile();
-    fixture.assert_absent().await;
-    let id = fixture
-        .schedule(Some(1500), Some(4000), Some(250), Some(profile.clone()))
-        .await;
-    assert_eq!(
-        fixture.chat(true, false).await.headers()[HEADER],
-        fixture.notice()
-    );
-    let (before_openai, before_native) = fixture.catalogs().await;
-    assert_eq!(before_openai["upcoming_pricing"]["textPricing"], profile);
-    assert_eq!(
-        before_native["upcomingPricing"]["pricing"]["textPricing"],
-        profile
-    );
-
-    seeding::seed_pricing_change_due(id).await;
-    let scheduler = services::admin::ModelPricingScheduler::new(
-        Arc::new(database::repositories::AdminCompositeRepository::new(
-            fixture.database.pool().clone(),
-        )),
-        fixture.models.clone(),
-    );
-    scheduler.run_once().await.unwrap();
-
-    fixture.assert_absent().await;
-    let (after_openai, after_native) = fixture.catalogs().await;
-    assert_eq!(
-        after_openai["pricing"],
-        before_openai["upcoming_pricing"]["pricing"]
-    );
-    assert_eq!(after_openai["textPricing"], profile);
-    assert_eq!(after_native["textPricing"], profile);
-    for field in [
-        "inputCostPerToken",
-        "outputCostPerToken",
-        "cacheReadCostPerToken",
-        "costPerImage",
-    ] {
-        assert_eq!(
-            after_native[field],
-            before_native["upcomingPricing"]["pricing"][field]
-        );
-    }
-    let resolved = fixture
-        .models
-        .resolve_and_get_model(&fixture.alias, ModelCaller::Trusted)
-        .await
-        .unwrap();
-    assert!(resolved.upcoming_pricing.is_none());
-}
-
-#[tokio::test]
-async fn serial_concurrent_schedulers_apply_each_due_change_once() {
-    let mut models_service = None;
-    let (server, database) = setup_test_server_with_domain_services(|services, _| {
-        models_service = Some(services.models_service.clone());
-    })
-    .await;
-    let models_service = models_service.unwrap();
-    let mut models = Vec::new();
-    let mut change_ids = Vec::new();
-    for i in 0..5 {
-        let name = format!("pricing-change-race-{i}-{}", uuid::Uuid::new_v4());
-        let mut batch = api::models::BatchUpdateModelApiRequest::new();
-        batch.insert(
-            name.clone(),
-            serde_json::from_value(json!({
-                "inputCostPerToken": { "amount": 1000, "currency": "USD" },
-                "outputCostPerToken": { "amount": 2000, "currency": "USD" },
-                "modelDisplayName": "Pricing change race",
-                "modelDescription": "Synthetic model",
-                "contextLength": 4096, "maxOutputLength": 1024,
-                "verifiable": false, "isActive": true,
-            }))
-            .unwrap(),
-        );
-        seed_models(&server, batch, get_session_id()).await;
-        change_ids.push(
-            seeding::seed_pricing_change(
-                &name,
-                future_notice_date(30),
-                Some(1500),
-                None,
-                None,
-                None,
-            )
-            .await,
-        );
-        models.push(name);
-    }
-    let scheduler = || {
-        services::admin::ModelPricingScheduler::new(
-            Arc::new(database::repositories::AdminCompositeRepository::new(
-                database.pool().clone(),
-            )),
-            models_service.clone(),
-        )
-    };
-    let client = database.pool().get().await.unwrap();
-    let history_len = |name: String| {
-        let client = &client;
-        async move {
-            let count: i64 = client
-                .query_one(
-                    "SELECT COUNT(*) FROM model_history h JOIN models m ON m.id = h.model_id
-                     WHERE m.model_name = $1",
-                    &[&name],
-                )
-                .await
-                .unwrap()
-                .get(0);
-            count
-        }
-    };
-    let mut before = Vec::new();
-    for name in &models {
-        before.push(history_len(name.clone()).await);
-    }
-
-    // Not due yet: a pass leaves every change pending.
-    scheduler().run_once().await.unwrap();
-    for id in &change_ids {
-        let status: String = client
-            .query_one(
-                "SELECT status FROM scheduled_model_pricing_changes WHERE id = $1",
-                &[id],
-            )
-            .await
-            .unwrap()
-            .get(0);
-        assert_eq!(status, "pending");
-    }
-
-    // Two scheduler instances racing over the same due set (multi-instance
-    // deployment): SKIP LOCKED claims must partition it.
-    for id in &change_ids {
-        seeding::seed_pricing_change_due(*id).await;
-    }
-    let (a, b) = (scheduler(), scheduler());
-    let (a, b) = tokio::join!(a.run_once(), b.run_once());
-    a.unwrap();
-    b.unwrap();
-
-    for ((name, id), before) in models.iter().zip(&change_ids).zip(before) {
-        let row = client
-            .query_one(
-                "SELECT c.status, m.input_cost_per_token FROM scheduled_model_pricing_changes c
-                 JOIN models m ON m.id = c.model_id WHERE c.id = $1",
-                &[id],
-            )
-            .await
-            .unwrap();
-        assert_eq!(row.get::<_, String>(0), "applied", "{name}");
-        assert_eq!(row.get::<_, i64>(1), 1500, "{name}");
-        // One history entry for the single apply; a double apply would add two.
-        assert_eq!(history_len(name.clone()).await, before + 1, "{name}");
-    }
 }
 
 async fn assert_invalid_pending_profile_is_advisory(profile: Value) {

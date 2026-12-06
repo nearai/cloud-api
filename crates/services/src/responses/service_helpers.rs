@@ -132,11 +132,18 @@ impl ResponseStreamContext {
 
     /// Start a new inference while retaining usage from earlier rounds. Usage
     /// chunks are cumulative within one provider stream, not across rounds.
+    #[cfg(test)]
     pub fn begin_completion(&mut self) {
+        self.begin_completion_minted(None);
+    }
+
+    /// [`Self::begin_completion`] for a round whose usage record was minted for the queue
+    /// sink under `minted`.
+    pub fn begin_completion_minted(&mut self, minted: Option<uuid::Uuid>) {
         self.completed_input_tokens = self.total_input_tokens;
         self.completed_output_tokens = self.total_output_tokens;
         self.completed_cached_tokens = self.total_cached_tokens;
-        self.billing.begin_round();
+        self.billing.begin_round_minted(minted);
     }
 
     /// Replace the current round's usage without counting repeated chunks twice.
@@ -537,37 +544,6 @@ impl EventEmitter {
         self.send(event).await
     }
 
-    /// Emit output_text.annotation.added event for a citation
-    pub async fn emit_citation_annotation(
-        &mut self,
-        ctx: &mut ResponseStreamContext,
-        item_id: String,
-        annotation: models::TextAnnotation,
-    ) -> Result<(), errors::ResponseError> {
-        let event = models::ResponseStreamEvent {
-            event_type: "response.output_text.annotation.added".to_string(),
-            sequence_number: Some(ctx.next_sequence()),
-            response: None,
-            output_index: Some(ctx.output_item_index),
-            content_index: Some(0),
-            item: None,
-            item_id: Some(item_id),
-            part: None,
-            arguments: None,
-            delta: None,
-            text: None,
-            error: None,
-            status_code: None,
-            logprobs: None,
-            obfuscation: None,
-            annotation_index: Some(0), // Start with index 0 for first annotation
-            annotation: Some(annotation),
-            conversation_title: None,
-            usage: None,
-        };
-        self.send(event).await
-    }
-
     /// Emit reasoning item.added event
     pub async fn emit_reasoning_started(
         &mut self,
@@ -698,28 +674,6 @@ impl EventEmitter {
             .await
             .map_err(|_e| errors::ResponseError::InternalError("Failed to send event".to_string()))
     }
-
-    /// Send a raw event - useful for custom event types
-    pub async fn send_raw(
-        &mut self,
-        event: models::ResponseStreamEvent,
-    ) -> Result<(), errors::ResponseError> {
-        self.send(event).await
-    }
-}
-
-/// Information about a detected tool call from the LLM
-#[derive(Debug, Clone)]
-pub struct ToolCallInfo {
-    /// The tool call ID from the LLM (e.g., "toolu_xxx" for Anthropic, "call_xxx" for OpenAI)
-    /// Used to match tool results back to the original tool call
-    pub id: Option<String>,
-    pub tool_type: String,
-    pub query: String,
-    /// Additional parameters parsed from the tool call arguments
-    pub params: Option<serde_json::Value>,
-    /// Thought signature for Gemini 3 models (required for tool calls to work correctly)
-    pub thought_signature: Option<String>,
 }
 
 /// A custom function call that Cloud returns verbatim for the client to run.
@@ -735,15 +689,6 @@ pub struct ClientManagedFunctionCall {
     pub thought_signature: Option<String>,
 }
 
-/// A declared hosted search call plus the parsed model arguments used in the
-/// in-memory Chat transcript. Client-managed tool arguments never enter this parser.
-#[derive(Debug, Clone)]
-pub struct HostedSearchCall {
-    pub call: ToolCallInfo,
-    pub name: String,
-    pub arguments: String,
-}
-
 /// Result of processing a completion stream
 ///
 /// Contains the accumulated text, detected tool calls, and stream status.
@@ -751,12 +696,8 @@ pub struct HostedSearchCall {
 pub struct ProcessStreamResult {
     /// The accumulated text content from the stream
     pub text: String,
-    /// Model reasoning required when continuing this inference with tool results.
-    pub reasoning: Option<String>,
     /// Tool calls detected in the stream
     pub tool_calls: Vec<ClientManagedFunctionCall>,
-    /// Cloud-managed search calls, kept separate from client-executed functions.
-    pub search_calls: Vec<HostedSearchCall>,
     /// Whether the stream terminated with an error (client disconnect, network error, etc.)
     /// When true, the response may be incomplete and the agent loop should stop.
     pub stream_error: bool,

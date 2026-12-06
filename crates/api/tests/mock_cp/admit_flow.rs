@@ -311,6 +311,23 @@ async fn a_request_past_the_contract_limit_is_400_without_a_call() {
     stack.cp.assert_calls_since(mark, &[]).await;
 }
 
+/// A route with a small body limit enforces it before the key is looked at: a body past the
+/// privacy routes' 256 KiB is refused with 413 and no platform call, whoever sends it, instead
+/// of being buffered and parsed up to the shared 25 MiB first.
+#[tokio::test]
+async fn a_privacy_body_past_its_limit_is_413_before_any_call() {
+    let stack = Stack::start().await;
+    let stranger = key("nobody");
+    let body = json!({"model": MODEL, "input": ["x".repeat(300 * 1024)]});
+    for path in ["/v1/privacy/classify", "/v1/privacy/redact"] {
+        let mark = stack.cp.mark().await;
+        let response = stack.post(&stranger, path, body.clone()).await;
+        assert_eq!(response.status_code(), 413, "{path}");
+        assert_eq!(error_type(&response), "invalid_request_error");
+        stack.cp.assert_calls_since(mark, &[]).await;
+    }
+}
+
 /// The attempt count comes from the runtime configuration and changes without a restart.
 #[tokio::test]
 async fn the_attempt_budget_follows_the_runtime_config_without_a_restart() {

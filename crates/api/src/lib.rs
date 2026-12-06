@@ -853,84 +853,74 @@ pub fn build_completion_routes(
         Router::new()
     };
 
+    // The middleware stack every metered inference route runs through, outermost first: body
+    // buffering (capped at `body_limit`), authentication and admission, the request log, the
+    // per-key limit, the usage check, the deprecation notice. `body_hash` buffers before auth
+    // runs, so `body_limit` is the memory a caller with any well-formed key can make one
+    // request cost before admission answers; it must be the largest limit of the routes it
+    // wraps, and the routes' own `DefaultBodyLimit` still applies through their extractors.
+    let metered = |routes: Router<AppState>, body_limit: usize| -> Router {
+        routes
+            .with_state(app_state.clone())
+            .layer(from_fn_with_state(
+                model_deprecation_state.clone(),
+                middleware::model_deprecation_middleware,
+            ))
+            .layer(from_fn(middleware::usage_check_middleware))
+            .layer(from_fn_with_state(
+                rate_limit_state.clone(),
+                middleware::api_key_rate_limit_middleware,
+            ))
+            .layer(from_fn_with_state(
+                inference_log_state.clone(),
+                middleware::inference_log_middleware,
+            ))
+            .layer(from_fn_with_state(
+                auth_state_middleware.clone(),
+                middleware::auth::auth_middleware_with_workspace_context,
+            ))
+            .layer(from_fn_with_state(
+                middleware::BodyHashLimit(body_limit),
+                middleware::body_hash_middleware,
+            ))
+    };
+
     // Text-based inference routes (chat/completions, image generation, audio transcription, rerank, score).
     // The shared 25 MiB cap accommodates inline multimodal JSON payloads.
-    let text_inference_routes = Router::new()
-        .route("/chat/completions", post(chat_completions))
-        .route("/completions", post(completions))
-        .route("/images/generations", post(image_generations))
-        .route("/audio/transcriptions", post(audio_transcriptions))
-        .route("/rerank", post(rerank))
-        .route("/embeddings", post(embeddings))
-        .route("/score", post(score))
-        .route("/systemone", post(routes::systemone::systemone))
-        // Override the router-level audio limit (25 MB) for privacy/classify: this is a
-        // text-only endpoint, so a 256 KB cap is more appropriate.
-        .route(
-            "/privacy/classify",
-            post(privacy_classify).layer(DefaultBodyLimit::max(PRIVACY_CLASSIFY_MAX_BODY_SIZE)),
-        )
-        // /privacy/redact runs a classify call under the hood, so the same
-        // 256 KB cap applies.
-        .route(
-            "/privacy/redact",
-            post(privacy_redact).layer(DefaultBodyLimit::max(PRIVACY_CLASSIFY_MAX_BODY_SIZE)),
-        )
-        .layer(DefaultBodyLimit::max(AUDIO_TRANSCRIPTION_MAX_BODY_SIZE))
-        .with_state(app_state.clone())
-        .layer(from_fn_with_state(
-            model_deprecation_state.clone(),
-            middleware::model_deprecation_middleware,
-        ))
-        .layer(from_fn(middleware::usage_check_middleware))
-        .layer(from_fn_with_state(
-            rate_limit_state.clone(),
-            middleware::api_key_rate_limit_middleware,
-        ))
-        .layer(from_fn_with_state(
-            inference_log_state.clone(),
-            middleware::inference_log_middleware,
-        ))
-        .layer(from_fn_with_state(
-            auth_state_middleware.clone(),
-            middleware::auth::auth_middleware_with_workspace_context,
-        ))
-        // body_hash buffers before auth runs, so cap it at the largest route
-        // limit in this group. Smaller per-route limits (privacy) still apply
-        // through their extractors.
-        .layer(from_fn_with_state(
-            middleware::BodyHashLimit(AUDIO_TRANSCRIPTION_MAX_BODY_SIZE),
-            middleware::body_hash_middleware,
-        ));
+    let text_inference_routes = metered(
+        Router::new()
+            .route("/chat/completions", post(chat_completions))
+            .route("/completions", post(completions))
+            .route("/images/generations", post(image_generations))
+            .route("/audio/transcriptions", post(audio_transcriptions))
+            .route("/rerank", post(rerank))
+            .route("/embeddings", post(embeddings))
+            .route("/score", post(score))
+            .route("/systemone", post(routes::systemone::systemone))
+            .layer(DefaultBodyLimit::max(AUDIO_TRANSCRIPTION_MAX_BODY_SIZE)),
+        AUDIO_TRANSCRIPTION_MAX_BODY_SIZE,
+    );
+
+    // The privacy routes are text only (the model context is small), so they get their own
+    // stack with a 256 KiB cap in place of the 25 MiB the group above buffers. /privacy/redact
+    // runs a classify call under the hood, so the same cap applies.
+    let privacy_routes = metered(
+        Router::new()
+            .route("/privacy/classify", post(privacy_classify))
+            .route("/privacy/redact", post(privacy_redact))
+            .layer(DefaultBodyLimit::max(PRIVACY_CLASSIFY_MAX_BODY_SIZE)),
+        PRIVACY_CLASSIFY_MAX_BODY_SIZE,
+    );
 
     // File-based inference routes (image edits)
     // Apply MAX_IMAGE_EDIT_BODY_SIZE only to endpoints that accept file uploads.
     // body_hash_middleware buffers before auth, so it is capped at the same limit.
-    let file_inference_routes = Router::new()
-        .route("/images/edits", post(image_edits))
-        .with_state(app_state.clone())
-        .layer(from_fn_with_state(
-            model_deprecation_state.clone(),
-            middleware::model_deprecation_middleware,
-        ))
-        .layer(from_fn(middleware::usage_check_middleware))
-        .layer(from_fn_with_state(
-            rate_limit_state.clone(),
-            middleware::api_key_rate_limit_middleware,
-        ))
-        .layer(from_fn_with_state(
-            inference_log_state,
-            middleware::inference_log_middleware,
-        ))
-        .layer(from_fn_with_state(
-            auth_state_middleware.clone(),
-            middleware::auth::auth_middleware_with_workspace_context,
-        ))
-        .layer(from_fn_with_state(
-            middleware::BodyHashLimit(MAX_IMAGE_EDIT_BODY_SIZE),
-            middleware::body_hash_middleware,
-        ))
-        .layer(DefaultBodyLimit::max(MAX_IMAGE_EDIT_BODY_SIZE));
+    let file_inference_routes = metered(
+        Router::new()
+            .route("/images/edits", post(image_edits))
+            .layer(DefaultBodyLimit::max(MAX_IMAGE_EDIT_BODY_SIZE)),
+        MAX_IMAGE_EDIT_BODY_SIZE,
+    );
 
     let metadata_routes = Router::new()
         .route("/models", get(models))
@@ -949,6 +939,7 @@ pub fn build_completion_routes(
 
     Router::new()
         .merge(text_inference_routes)
+        .merge(privacy_routes)
         .merge(file_inference_routes)
         .merge(metadata_routes)
         .merge(anthropic_routes)

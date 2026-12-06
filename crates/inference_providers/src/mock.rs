@@ -242,6 +242,10 @@ impl ToolCall {
 pub struct ResponseTemplate {
     content: String,
     completion_gate: Option<Arc<tokio::sync::Semaphore>>,
+    /// Fail the call, once any completion gate is released, with this error and no usage.
+    error_after_gate: Option<CompletionError>,
+    /// Hold a stream after this many events until the gate is released.
+    stream_pause: Option<(usize, Arc<tokio::sync::Semaphore>)>,
     reasoning_content: Option<String>,
     /// Simulate client disconnect after N chunks (stream ends without final usage chunk)
     disconnect_after_chunks: Option<usize>,
@@ -271,6 +275,8 @@ impl ResponseTemplate {
         Self {
             content: content.into(),
             completion_gate: None,
+            error_after_gate: None,
+            stream_pause: None,
             reasoning_content: None,
             disconnect_after_chunks: None,
             stream_error_after_chunks: None,
@@ -297,12 +303,34 @@ impl ResponseTemplate {
         self
     }
 
-    async fn wait_for_completion(&self) {
+    /// Fail the call with `error`, after the completion gate (if any) is released: the
+    /// provider took the request and then failed without reporting usage.
+    pub fn with_error_after_gate(mut self, error: CompletionError) -> Self {
+        self.error_after_gate = Some(error);
+        self
+    }
+
+    /// Hold a stream before its event number `events` (counting from zero) until `gate` is
+    /// released: a stream that is half sent, for a client that leaves in the middle of it.
+    pub fn with_stream_pause_after(
+        mut self,
+        events: usize,
+        gate: Arc<tokio::sync::Semaphore>,
+    ) -> Self {
+        self.stream_pause = Some((events, gate));
+        self
+    }
+
+    async fn wait_for_completion(&self) -> Result<(), CompletionError> {
         if let Some(gate) = &self.completion_gate {
             gate.acquire()
                 .await
                 .expect("test gate remains open")
                 .forget();
+        }
+        match &self.error_after_gate {
+            Some(error) => Err(error.clone()),
+            None => Ok(()),
         }
     }
 
@@ -1603,7 +1631,7 @@ impl crate::InferenceProvider for MockProvider {
                 .unwrap_or_else(|| config.default_response.clone())
         };
 
-        response_template.wait_for_completion().await;
+        response_template.wait_for_completion().await?;
 
         // Calculate input tokens from messages (rough estimate: 1 word ≈ 1 token)
         let input_tokens: i32 = params
@@ -1708,6 +1736,22 @@ impl crate::InferenceProvider for MockProvider {
                 .chain(stream_error.into_iter().map(Err)),
         );
 
+        if let Some((paused_at, gate)) = response_template.stream_pause.clone() {
+            use futures_util::StreamExt as _;
+            let paused = stream.enumerate().then(move |(index, event)| {
+                let gate = gate.clone();
+                async move {
+                    if index == paused_at {
+                        gate.acquire()
+                            .await
+                            .expect("test gate remains open")
+                            .forget();
+                    }
+                    event
+                }
+            });
+            return Ok(Box::pin(paused));
+        }
         Ok(Box::pin(stream))
     }
 
@@ -1766,7 +1810,7 @@ impl crate::InferenceProvider for MockProvider {
         // Ensure at least some input tokens for very short messages
         let input_tokens = input_tokens.max(6);
 
-        response_template.wait_for_completion().await;
+        response_template.wait_for_completion().await?;
 
         // Keep a stable chat_id for both the response and signature registration.
         let response = response_template.generate_response(

@@ -342,7 +342,9 @@ where
             // A stream the client dropped before the provider reported anything, with no
             // upstream error, is a cancel: it is billed at the request's admitted estimate
             // when the request ends.
-            if self.last_usage_stats.is_none() && self.last_error.is_none() && !self.stream_completed
+            if self.last_usage_stats.is_none()
+                && self.last_error.is_none()
+                && !self.stream_completed
             {
                 if let Some(ticket) = &self.usage_ticket {
                     ticket.mark_cancelled(crate::usage_sink::CancelKind::MidStream);
@@ -399,7 +401,9 @@ where
                 }
                 // A caller that gave the stream no estimate bills the one its admission carried.
                 let estimated_input = match (self.estimated_input_tokens, &self.usage_ticket) {
-                    (0, Some(ticket)) => u32::try_from(ticket.input_tokens_est()).unwrap_or(u32::MAX),
+                    (0, Some(ticket)) => {
+                        u32::try_from(ticket.input_tokens_est()).unwrap_or(u32::MAX)
+                    }
                     (tokens, _) => tokens,
                 };
                 let input_tokens = i32::try_from(estimated_input).unwrap_or(i32::MAX);
@@ -3440,6 +3444,48 @@ mod tests {
         assert_eq!(record.payload.meters[0].qty, 42);
         assert_eq!(record.payload.meters[1].qty, 11);
         assert!(service.get_requests().is_empty(), "exactly one writer");
+    }
+
+    /// A client that drops a stream before the provider sent anything is billed what its
+    /// provider charges for the input: the estimate the request was admitted with.
+    #[tokio::test]
+    async fn a_stream_dropped_before_any_chunk_is_billed_the_admission_estimate() {
+        use cloud_platform_events::registry::{BillingBasis, UsageStatus};
+
+        let installed = crate::usage_sink::test_support::install_sink(3);
+        let ticket = crate::usage_sink::test_support::test_ticket(&installed);
+        let mut stream = terminal_test_stream(vec![]);
+        stream.budget_id = None;
+        stream.organization_id = crate::usage_sink::test_support::ORG;
+        stream.usage_ticket = Some(ticket);
+        drop(stream);
+        let _published = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let sent = installed
+                    .sink
+                    .sent_to(crate::usage_sink::Destination::Usage);
+                if !sent.is_empty() {
+                    return sent;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the final is published");
+        crate::detached::join().await;
+        let sent = installed
+            .sink
+            .sent_to(crate::usage_sink::Destination::Usage);
+        assert_eq!(sent.len(), 1, "exactly one final");
+        let record = crate::usage_sink::test_support::usage_of(&sent[0]);
+        assert_eq!(record.payload.status, UsageStatus::ClientCancelled);
+        assert_eq!(record.payload.billing_basis, BillingBasis::InputOnly);
+        assert_eq!(
+            record.payload.meters[0].qty,
+            crate::usage_sink::test_support::ESTIMATE
+        );
+        assert_eq!(record.payload.meters.len(), 1, "no output is billed");
+        assert!(record.payload.admission.is_final);
     }
 
     #[tokio::test]

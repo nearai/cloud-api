@@ -11,6 +11,7 @@ mod admit;
 mod admit_flow;
 mod attestation_auth;
 mod billing_records;
+mod cancelled;
 mod check_api_key;
 // The shared helpers carry re-exports this tier does not use.
 #[allow(unused_imports)]

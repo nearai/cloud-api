@@ -168,6 +168,7 @@ fn input(family: RouteFamily) -> AdmitInput {
         input_bytes: 10,
         max_tokens: None,
         input_tokens_est: 3,
+        stream: false,
     }
 }
 

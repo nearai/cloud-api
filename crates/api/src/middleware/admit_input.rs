@@ -111,6 +111,9 @@ pub struct AdmitInput {
     /// The tokens the request needs from the context window, estimated from the body as the
     /// long-context check estimated it (`body_requirement`).
     pub input_tokens_est: u64,
+    /// Whether the body asked for a streamed response (`"stream": true`). Read only to say
+    /// where a cancelled request was; it changes nothing the request does.
+    pub stream: bool,
 }
 
 /// The fields read from a JSON body: the model, the output cap and what the input estimate
@@ -124,6 +127,8 @@ struct ModelHead {
     max_tokens: Option<serde_json::Value>,
     #[serde(default)]
     max_output_tokens: Option<serde_json::Value>,
+    #[serde(default)]
+    stream: Option<serde_json::Value>,
     #[serde(flatten)]
     sized: SizedFields,
 }
@@ -217,10 +222,10 @@ pub async fn read(
             .to_ascii_lowercase()
             .starts_with("multipart/form-data")
     });
-    let (model, max_tokens, input_tokens_est) = match multipart {
+    let (model, max_tokens, input_tokens_est, stream) = match multipart {
         Some(content_type) => {
             let (model, sized) = multipart_model(content_type, body).await?;
-            (model, None, sized.tokens())
+            (model, None, sized.tokens(), false)
         }
         None => {
             // The JSON extractor's own wording, in the envelope the routes give it. A
@@ -236,7 +241,8 @@ pub async fn read(
             let max_tokens = cap(head.max_completion_tokens.as_ref())
                 .or(cap(head.max_tokens.as_ref()))
                 .or(cap(head.max_output_tokens.as_ref()));
-            (head.model, max_tokens, head.sized.tokens())
+            let stream = head.stream == Some(serde_json::Value::Bool(true));
+            (head.model, max_tokens, head.sized.tokens(), stream)
         }
     };
     Ok(AdmitInput {
@@ -245,6 +251,7 @@ pub async fn read(
         input_bytes,
         max_tokens,
         input_tokens_est,
+        stream,
     })
 }
 
@@ -331,6 +338,15 @@ mod tests {
         assert_eq!(input.model, "org/m");
         assert_eq!(input.max_tokens, Some(64));
         assert_eq!(input.input_bytes, body.len() as u64);
+        assert!(!input.stream);
+        let streamed = bytes::Bytes::from(r#"{"model":"org/m","stream":true}"#);
+        let input = read(RouteFamily::Chat, Some("application/json"), &streamed)
+            .await
+            .unwrap();
+        assert!(input.stream);
+        let input = read(RouteFamily::Chat, Some("application/json"), &body)
+            .await
+            .unwrap();
         // The estimate counts the messages, not the model or the cap.
         let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(

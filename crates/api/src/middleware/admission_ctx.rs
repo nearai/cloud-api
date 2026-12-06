@@ -30,6 +30,8 @@ pub struct RequestAdmission {
     /// The request's usage, which builds and publishes its records; `None` in a process with
     /// no usage destination.
     pub usage: Option<Arc<services::usage_sink::RequestUsage>>,
+    /// Whether the request asked for a streamed response.
+    pub streams: bool,
 }
 
 impl RequestAdmission {
@@ -42,6 +44,7 @@ impl RequestAdmission {
         request_id: Uuid,
         product: Product,
         input_tokens_est: u64,
+        streams: bool,
     ) -> Self {
         let usage = services::usage_sink::request_usage(services::usage_sink::AdmissionFacts {
             request_id,
@@ -60,6 +63,7 @@ impl RequestAdmission {
             request_id,
             sink,
             usage,
+            streams,
         }
     }
 }

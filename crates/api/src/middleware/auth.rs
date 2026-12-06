@@ -170,19 +170,20 @@ async fn with_inference_scope(
         return run_in_scope(token, policy, tracing, None, request).await;
     };
     let gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let streams = admission.is_some_and(|admission| admission.streams);
     let task = {
         let gone = gone.clone();
         let request_id = services::request_id::current_request_id();
         let span = tracing::Span::current();
         services::detached::spawn_tracked(tracing::Instrument::instrument(
             services::request_id::with_optional_request_id(request_id, async move {
-                let response = run_in_scope(token, policy, tracing, Some(usage.clone()), request)
-                    .await;
+                let response =
+                    run_in_scope(token, policy, tracing, Some(usage.clone()), request).await;
                 if gone.load(std::sync::atomic::Ordering::SeqCst) {
                     // The client left before the response: say where, before the response (a
                     // stream) is dropped with nobody to send it to, so what that drop
                     // records is billed as a cancel.
-                    usage.mark_cancelled(if is_event_stream(&response) {
+                    usage.mark_cancelled(if streams {
                         services::usage_sink::CancelKind::PreFirstByte
                     } else {
                         services::usage_sink::CancelKind::NonStreaming
@@ -217,14 +218,6 @@ impl Drop for ClientGone {
             gone.store(true, std::sync::atomic::Ordering::SeqCst);
         }
     }
-}
-
-fn is_event_stream(response: &Response) -> bool {
-    response
-        .headers()
-        .get(axum::http::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.starts_with("text/event-stream"))
 }
 
 async fn run_in_scope(

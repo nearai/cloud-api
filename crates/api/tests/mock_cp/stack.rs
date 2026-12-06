@@ -71,6 +71,7 @@ impl Default for StackOptions {
 
 pub struct Stack {
     pub server: axum_test::TestServer,
+    router: axum::Router,
     pub cp: MockCp,
     pub pool: Arc<services::inference_provider_pool::InferenceProviderPool>,
     pub provider: Arc<inference_providers::mock::MockProvider>,
@@ -172,13 +173,30 @@ impl Stack {
         .await;
         let router = api::build_app_with_config(services, Arc::new(config));
         Self {
-            server: axum_test::TestServer::new(router),
+            server: axum_test::TestServer::new(router.clone()),
+            router,
             cp,
             pool,
             provider,
             usage,
             metrics,
         }
+    }
+
+    /// Serves the app on a loopback port, for a test that needs a real connection (a client
+    /// that closes it mid-response). Returns the base URL.
+    pub async fn listen(&self) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a loopback port");
+        let address = listener.local_addr().expect("a bound address");
+        let router = self.router.clone();
+        tokio::spawn(async move {
+            axum::serve(listener, router)
+                .await
+                .expect("the test server runs");
+        });
+        format!("http://{address}")
     }
 
     /// A key the platform accepts, with a fresh tenant behind it.

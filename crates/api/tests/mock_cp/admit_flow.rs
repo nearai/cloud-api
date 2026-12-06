@@ -324,6 +324,23 @@ async fn a_request_past_the_contract_limit_is_400_without_a_call() {
     stack.cp.assert_calls_since(mark, &[]).await;
 }
 
+/// A route with a small body limit enforces it before the key is looked at: a body past the
+/// privacy routes' 256 KiB is refused with 413 and no platform call, whoever sends it, instead
+/// of being buffered and parsed up to the shared 25 MiB first.
+#[tokio::test]
+async fn a_privacy_body_past_its_limit_is_413_before_any_call() {
+    let stack = Stack::start().await;
+    let stranger = key("nobody");
+    let body = json!({"model": MODEL, "input": ["x".repeat(300 * 1024)]});
+    for path in ["/v1/privacy/classify", "/v1/privacy/redact"] {
+        let mark = stack.cp.mark().await;
+        let response = stack.post(&stranger, path, body.clone()).await;
+        assert_eq!(response.status_code(), 413, "{path}");
+        assert_eq!(error_type(&response), "invalid_request_error");
+        stack.cp.assert_calls_since(mark, &[]).await;
+    }
+}
+
 /// The attempt count comes from the runtime configuration and changes without a restart.
 #[tokio::test]
 async fn the_attempt_budget_follows_the_runtime_config_without_a_restart() {
@@ -450,6 +467,72 @@ async fn every_metered_route_admits_with_its_product_model_and_counts() {
         .await
         .iter()
         .all(|b| b == crate::cp::SERVICE_TOKEN));
+}
+
+/// The cap admission reserves is the most the engine can be asked for: what the route's handler
+/// forwards to the provider (its typed cap, or a cap field the body carries on in `extra`),
+/// times the choices. Bodies that set a field the handler does not read, or that set two, give
+/// the same number on both sides.
+#[tokio::test]
+async fn the_admitted_cap_is_what_the_handler_forwards() {
+    let stack = crate::usage_routes::stack().await;
+    let (api_key, _) = stack.tenant("caps").await;
+    let message = json!([{"role": "user", "content": "synthetic test"}]);
+    let cases = [
+        (
+            "chat/completions",
+            json!({"messages": message, "max_tokens": 9, "max_completion_tokens": 5}),
+        ),
+        (
+            "chat/completions",
+            json!({"messages": message, "max_output_tokens": 1000, "max_tokens": 4}),
+        ),
+        (
+            "chat/completions",
+            json!({"messages": message, "max_tokens": 40, "n": 3}),
+        ),
+        (
+            "completions",
+            json!({"prompt": "synthetic test", "max_completion_tokens": 1, "max_tokens": 100}),
+        ),
+        (
+            "completions",
+            json!({"prompt": "synthetic test", "max_tokens": 1, "max_completion_tokens": 100}),
+        ),
+        (
+            "responses",
+            json!({"input": "synthetic test", "max_tokens": 1, "max_output_tokens": 100}),
+        ),
+    ];
+    for (path, mut body) in cases {
+        body["model"] = json!(MODEL);
+        let mark = stack.cp.mark().await;
+        let response = stack
+            .post(&api_key, &format!("/v1/{path}"), body.clone())
+            .await;
+        assert_eq!(response.status_code(), 200, "{path}: {}", response.text());
+        let admits = stack.cp.admit_requests_since(mark).await;
+        assert_eq!(admits.len(), 1, "{path}");
+        let params = stack.provider.last_chat_params().await.unwrap();
+        let forwarded = [
+            params.max_tokens,
+            params.max_completion_tokens,
+            params
+                .extra
+                .get("max_completion_tokens")
+                .and_then(Value::as_i64),
+        ]
+        .into_iter()
+        .flatten()
+        .max()
+        .unwrap_or(0)
+            * params.n.unwrap_or(1);
+        assert_eq!(
+            admits[0].max_tokens.map(i64::from),
+            Some(forwarded),
+            "{path} {body}"
+        );
+    }
 }
 
 /// The audio upload is admitted with the model of its multipart form.

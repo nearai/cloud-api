@@ -97,9 +97,9 @@ impl ApiConfig {
             // cloud-api). Operators set both to the same secret string;
             // unsetting either side disables the new reporting path
             // without breaking anything.
-            internal_usage_token: env::var("CLOUD_API_USAGE_TOKEN")
-                .ok()
-                .filter(|s| !s.is_empty()),
+            internal_usage_token: parse_internal_usage_token(
+                env::var("CLOUD_API_USAGE_TOKEN").ok().as_deref(),
+            )?,
             min_e2ee_version: parse_min_e2ee_version(
                 non_empty_env(MIN_E2EE_VERSION_ENV).as_deref(),
             )?,
@@ -476,6 +476,22 @@ impl StakingFarmConfig {
         config.enabled =
             config.enabled && !config.contract_id.is_empty() && !config.farm_product_id.is_empty();
         config
+    }
+}
+
+/// The shortest `CLOUD_API_USAGE_TOKEN` accepted. The token is a shared secret checked in
+/// constant time, so a short one is the only way to guess it.
+pub const MIN_INTERNAL_USAGE_TOKEN_LEN: usize = 32;
+
+/// Parse `CLOUD_API_USAGE_TOKEN`: unset or empty disables the endpoint; a set value must be at
+/// least [`MIN_INTERNAL_USAGE_TOKEN_LEN`] bytes. The error never carries the value.
+fn parse_internal_usage_token(raw: Option<&str>) -> Result<Option<String>, String> {
+    match raw {
+        None | Some("") => Ok(None),
+        Some(token) if token.len() >= MIN_INTERNAL_USAGE_TOKEN_LEN => Ok(Some(token.to_string())),
+        Some(_) => Err(format!(
+            "CLOUD_API_USAGE_TOKEN must be at least {MIN_INTERNAL_USAGE_TOKEN_LEN} bytes"
+        )),
     }
 }
 
@@ -2665,5 +2681,24 @@ mod min_e2ee_version_tests {
         for bad in ["0", "5", "-1", "v3", "abc", ""] {
             assert!(parse_min_e2ee_version(Some(bad)).is_err(), "{bad}");
         }
+    }
+}
+
+#[cfg(test)]
+mod internal_usage_token_tests {
+    use super::{parse_internal_usage_token, MIN_INTERNAL_USAGE_TOKEN_LEN};
+
+    #[test]
+    fn unset_or_empty_disables_the_endpoint_and_a_short_token_is_refused() {
+        assert_eq!(parse_internal_usage_token(None), Ok(None));
+        assert_eq!(parse_internal_usage_token(Some("")), Ok(None));
+        let short = "x".repeat(MIN_INTERNAL_USAGE_TOKEN_LEN - 1);
+        let error = parse_internal_usage_token(Some(&short)).unwrap_err();
+        assert!(!error.contains(&short), "the error never carries the value");
+        let enough = "x".repeat(MIN_INTERNAL_USAGE_TOKEN_LEN);
+        assert_eq!(
+            parse_internal_usage_token(Some(&enough)),
+            Ok(Some(enough.clone()))
+        );
     }
 }

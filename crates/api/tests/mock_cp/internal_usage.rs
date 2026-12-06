@@ -175,6 +175,24 @@ async fn the_route_answers_only_to_the_service_token() {
     assert!(stack.usage.sent().is_empty());
 }
 
+/// The token is checked before the body is read: a body past the limit is 401 for a stranger,
+/// who costs no buffering, and 413 only for the holder of the token.
+#[tokio::test]
+async fn a_body_past_the_limit_is_read_only_for_the_token_holder() {
+    let stack = stack().await;
+    let big = chat_report(json!({"padding": "x".repeat(3 * 1024 * 1024)}));
+    let stranger = stack
+        .server
+        .post("/v1/internal/usage")
+        .add_header("Authorization", "Bearer wrong-secret")
+        .json(&big)
+        .await;
+    assert_eq!(stranger.status_code(), 401);
+    let holder = send(&stack, &big).await;
+    assert_eq!(holder.status_code(), 413);
+    assert!(stack.usage.sent().is_empty());
+}
+
 #[tokio::test]
 async fn without_a_configured_token_the_route_is_disabled_before_anything_is_read() {
     let stack = Stack::start().await;

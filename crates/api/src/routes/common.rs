@@ -761,6 +761,27 @@ pub(crate) fn usage_execution(
     ))
 }
 
+/// Keys of a client's JSON body that would choose an engine's scheduling priority or its
+/// request id. Both come from the platform's admission and the engine; a client's are dropped.
+const CLIENT_ENGINE_CONTROL_KEYS: [&str; 4] = ["priority", "request_priority", "rid", "request_id"];
+
+/// A body that goes upstream as the client sent it, without those keys. A body that has none of
+/// them, or is not a JSON object, is returned byte for byte; routes whose body is rebuilt from
+/// typed fields never carry them and need no call.
+pub(crate) fn strip_client_engine_control(body: bytes::Bytes) -> bytes::Bytes {
+    let Ok(serde_json::Value::Object(mut fields)) = serde_json::from_slice(&body) else {
+        return body;
+    };
+    let mut removed = false;
+    for key in CLIENT_ENGINE_CONTROL_KEYS {
+        removed |= fields.remove(key).is_some();
+    }
+    if !removed {
+        return body;
+    }
+    serde_json::to_vec(&fields).map_or(body, bytes::Bytes::from)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1259,6 +1280,27 @@ mod tests {
             let before = body.clone();
             mirror_reasoning_usage(&mut body);
             assert_eq!(body, before);
+        }
+    }
+
+    #[test]
+    fn client_engine_control_keys_are_dropped_and_other_bytes_are_left_alone() {
+        let stripped = strip_client_engine_control(bytes::Bytes::from_static(
+            br#"{"model":"m","input":["a"],"rid":"x","request_id":"y","priority":1,"request_priority":2,"threshold":0.5}"#,
+        ));
+        let value: serde_json::Value = serde_json::from_slice(&stripped).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({"model": "m", "input": ["a"], "threshold": 0.5})
+        );
+
+        for untouched in [
+            br#"{"model":"m",  "input":"a"}"#.as_slice(),
+            b"not json",
+            b"[1, 2]",
+        ] {
+            let body = bytes::Bytes::copy_from_slice(untouched);
+            assert_eq!(strip_client_engine_control(body.clone()), body);
         }
     }
 }

@@ -224,7 +224,7 @@ fn a_meter_with_no_admitted_price_is_sent_left_out_of_the_gross_and_reported() {
     assert!(record.payload.admission_cost_matches());
     // A priced sum above the estimate is kept as it is.
     let mut big = chat_usage(100_000_000, 0);
-    big.meters.push(usage.meters[2].clone());
+    big.meters.push(usage.meters[2]);
     let built = usage_record(&test_producer(), &facts, 0, Some(&big), true, &[0]).unwrap();
     let (priced_big, cost_big) = crate_cost(&facts, 0, &big.meters[..2]);
     assert!(cost_big > est_micro);

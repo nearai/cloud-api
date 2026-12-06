@@ -64,6 +64,7 @@ pub(super) fn convert_text_request_to_service(
         store: None,
         body_hash: body_hash.hash.clone(),
         response_id: None, // Direct text completions API calls don't have a response_id
+        inference_id: services::usage_sink::mint(),
         skip_provider_chat_signature: false,
         original_request: None,
         raw_body: None,
@@ -318,6 +319,7 @@ pub(super) async fn completions_inner(
     // This endpoint always converts the provider's chat-completion payload
     // into the legacy completion format, so a provider signature cannot
     // verify the bytes returned to the client.
+    let minted_inference_id = service_request.inference_id;
     service_request.skip_provider_chat_signature = true;
 
     if request.stream == Some(true) {
@@ -361,6 +363,8 @@ pub(super) async fn completions_inner(
                     }
                 };
 
+                let inference_id =
+                    services::usage_sink::exposed_id(minted_inference_id, inference_id);
                 if inference_id.is_none() {
                     tracing::warn!(
                         organization_id = %api_key.organization.id.0,
@@ -384,6 +388,12 @@ pub(super) async fn completions_inner(
                 let public_signature_chat_id =
                     Arc::new(tokio::sync::Mutex::new(stream_chat_id.clone()));
                 let stream_error_count = Arc::new(std::sync::atomic::AtomicU32::new(0));
+                // Held while the tail may still sign; dropped with the stream if it never
+                // gets there.
+                let signature_ticket: Arc<
+                    std::sync::Mutex<Option<services::usage_sink::SignatureTicket>>,
+                > = Arc::new(std::sync::Mutex::new(None));
+                let signature_ticket_for_chunks = signature_ticket.clone();
                 let attestation_service = app_state.attestation_service.clone();
                 let signature_owner = api_key.signature_owner();
 
@@ -405,6 +415,7 @@ pub(super) async fn completions_inner(
                         let public_signature_hasher = public_signature_hasher_for_chunks.clone();
                         let public_signature_chat_id = public_signature_chat_id_for_chunks.clone();
                         let stream_error_count = stream_error_count_for_chunks.clone();
+                        let signature_ticket = signature_ticket_for_chunks.clone();
                         async move {
                             match result {
                                 // Control lines (blank/comment/[DONE]) carry no
@@ -424,6 +435,21 @@ pub(super) async fn completions_inner(
                                     };
                                     let mut stored_chat_id = public_signature_chat_id.lock().await;
                                     if stored_chat_id.is_none() {
+                                        // The stream tail may sign the public bytes: the
+                                        // usage record of this chat waits for it.
+                                        if legacy_gateway_signature_enabled {
+                                            if let Some(ticket) =
+                                                services::usage_sink::expect_signature(
+                                                    organization_id,
+                                                    &chat_id,
+                                                )
+                                            {
+                                                *signature_ticket
+                                                    .lock()
+                                                    .unwrap_or_else(|p| p.into_inner()) =
+                                                    Some(ticket);
+                                            }
+                                        }
                                         *stored_chat_id = Some(chat_id);
                                     }
                                     drop(stored_chat_id);
@@ -478,6 +504,7 @@ pub(super) async fn completions_inner(
                         let public_signature_hasher = public_signature_hasher.clone();
                         let public_signature_chat_id = public_signature_chat_id.clone();
                         let stream_error_count = stream_error_count.clone();
+                        let signature_ticket = signature_ticket.clone();
                         let request_hash = request_hash.clone();
                         let model_name = request.model.clone();
                         async move {
@@ -526,6 +553,11 @@ pub(super) async fn completions_inner(
                                     );
                                 }
                             }
+
+                            signature_ticket
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .take();
 
                             Ok::<Bytes, Infallible>(done)
                         }
@@ -578,14 +610,22 @@ pub(super) async fn completions_inner(
             }
         }
     } else {
-        match app_state
-            .completion_service
-            .create_chat_completion(service_request)
-            .await
-        {
+        // The usage record is held until the signature of the final bytes exists, so both
+        // leave in one message.
+        let (completion_result, usage_deferral) = services::usage_sink::defer_usage(
+            app_state
+                .completion_service
+                .create_chat_completion(service_request),
+        )
+        .await;
+        match completion_result {
             Ok(response_with_bytes) => {
                 let chat_id = response_with_bytes.response.id.clone();
-                let inference_id = hash_inference_id_to_uuid(&chat_id);
+                let inference_id = services::usage_sink::exposed_id(
+                    minted_inference_id,
+                    Some(hash_inference_id_to_uuid(&chat_id)),
+                )
+                .unwrap_or_else(|| hash_inference_id_to_uuid(&chat_id));
                 let completion = chat_response_to_text_response(response_with_bytes.response);
 
                 let body_bytes = match serde_json::to_vec(&completion) {
@@ -641,6 +681,17 @@ pub(super) async fn completions_inner(
                         .attestation_service
                         .release_chat_signature_pin(&chat_id)
                         .await;
+                }
+
+                if let Err(error) = usage_deferral.send_unless_signing().await {
+                    let domain_error = services::completions::ports::CompletionError::InternalError(
+                        format!("Failed to record usage: {error}"),
+                    );
+                    return (
+                        map_domain_error_to_status(&domain_error),
+                        ResponseJson::<ErrorResponse>(domain_error.into()),
+                    )
+                        .into_response();
                 }
 
                 let mut response_builder = Response::builder()

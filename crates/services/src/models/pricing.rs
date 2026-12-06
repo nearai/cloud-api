@@ -38,7 +38,7 @@ impl UpcomingModelPricing {
             .filter(|change| change.status == ScheduledPricingChangeStatus::Pending)
             .min_by_key(|change| change.effective_at)?;
 
-        // Like ModelPricingScheduler, omitted fields retain the live value,
+        // Like applying a due change, omitted fields retain the live value,
         // which may differ from the historical snapshot captured at confirm.
         // A pending row remains a notice even if its date is overdue: wall
         // clock time alone does not mean the scheduler has applied the price.

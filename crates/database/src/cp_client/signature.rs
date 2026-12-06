@@ -17,12 +17,9 @@
 //! cached. When cloud-platform cannot answer (any client error), the read
 //! falls back to the local repository, which reads the same table.
 //!
-//! This relies on the shared database. cloud-api writes `chat_signatures`
-//! locally, and cloud-platform reads the same table (cloud-platform owns it;
-//! see `crates/schema/ownership.toml` in cloud-platform). A signature cloud-api
-//! stores is therefore visible to cloud-platform's read. Do not configure the
-//! client if the two services are ever given separate databases, unless the
-//! writes also go to cloud-platform (`PUT /v1/internal/chat-signatures`).
+//! Writes go to cloud-platform too (`PUT /v1/internal/chat-signatures`), with the
+//! caller's own key, and never to the local database. A write with no caller key
+//! in scope fails.
 //!
 //! [`with_caller_credential`]: super::client::with_caller_credential
 
@@ -84,8 +81,8 @@ impl SignatureDto {
     }
 }
 
-/// The chat-signature read adapter. Writes and the other `AttestationRepository`
-/// methods are the local repository's.
+/// The chat-signature adapter: reads and writes go to cloud-platform; reads fall back to the
+/// local repository when it cannot answer.
 pub struct ChatSignatureReads {
     local: Arc<dyn AttestationRepository>,
     client: Arc<CpClient>,
@@ -94,6 +91,49 @@ pub struct ChatSignatureReads {
 impl ChatSignatureReads {
     pub fn new(local: Arc<dyn AttestationRepository>, client: Arc<CpClient>) -> Self {
         Self { local, client }
+    }
+
+    /// Stores `signatures` of `chat_id` for the caller in scope.
+    async fn put(&self, chat_id: &str, signatures: &[ChatSignature]) -> Result<(), CpError> {
+        let token = current_caller_credential().ok_or(CpError::NoCallerCredential)?;
+        let body = serde_json::Value::Array(
+            signatures
+                .iter()
+                .map(|signature| {
+                    let mut row = serde_json::json!({
+                        "chat_id": chat_id,
+                        "signing_algo": signature.signing_algo,
+                        "text": signature.text,
+                        "signature": signature.signature,
+                        "signing_address": signature.signing_address,
+                    });
+                    if let Some(kind) = signature.signature_kind {
+                        row["signature_kind"] = match kind {
+                            SignatureKind::ProviderTee => "provider_tee",
+                            SignatureKind::Gateway => "gateway",
+                        }
+                        .into();
+                    }
+                    row
+                })
+                .collect(),
+        );
+        let response = self
+            .client
+            .send(
+                CallType::SignatureWrite,
+                Method::PUT,
+                &["v1", "internal", "chat-signatures"],
+                &[],
+                Credential::Caller(&token),
+                Some(&body),
+            )
+            .await?;
+        if response.status.is_success() {
+            Ok(())
+        } else {
+            Err(CpError::Status(response.status))
+        }
     }
 
     /// The stored signature, or `None` for a miss.
@@ -134,20 +174,20 @@ impl AttestationRepository for ChatSignatureReads {
         chat_id: &str,
         signature: ChatSignature,
     ) -> Result<(), AttestationError> {
-        self.local
-            .add_chat_signature(owner, chat_id, signature)
+        self.add_chat_signatures(owner, chat_id, vec![signature])
             .await
     }
 
     async fn add_chat_signatures(
         &self,
-        owner: SignatureOwner,
+        _owner: SignatureOwner,
         chat_id: &str,
         signatures: Vec<ChatSignature>,
     ) -> Result<(), AttestationError> {
-        self.local
-            .add_chat_signatures(owner, chat_id, signatures)
+        // The platform takes the owner from the caller's key.
+        self.put(chat_id, &signatures)
             .await
+            .map_err(|error| AttestationError::InternalError(error.kind().to_string()))
     }
 
     async fn get_chat_signature(
@@ -186,6 +226,7 @@ mod tests {
     /// caller, like the database read.
     struct FakeLocal {
         stored: Option<ChatSignature>,
+        writes: std::sync::atomic::AtomicUsize,
     }
 
     #[async_trait]
@@ -196,6 +237,8 @@ mod tests {
             _: &str,
             _: ChatSignature,
         ) -> Result<(), AttestationError> {
+            self.writes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(())
         }
         async fn get_chat_signature(
@@ -211,7 +254,10 @@ mod tests {
 
     fn reads(server: &MockServer, local: Option<ChatSignature>) -> ChatSignatureReads {
         ChatSignatureReads::new(
-            Arc::new(FakeLocal { stored: local }),
+            Arc::new(FakeLocal {
+                stored: local,
+                writes: Default::default(),
+            }),
             Arc::new(client(server)),
         )
     }
@@ -319,6 +365,77 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(signature.signature, "0xlocal");
+    }
+
+    fn owner() -> SignatureOwner {
+        SignatureOwner {
+            organization_id: uuid::Uuid::new_v4(),
+            workspace_id: uuid::Uuid::new_v4(),
+        }
+    }
+
+    fn gateway_signature() -> ChatSignature {
+        ChatSignature {
+            text: "a:b".into(),
+            signature: "0xsig".into(),
+            signing_address: "0xaddr".into(),
+            signing_algo: "ecdsa".into(),
+            signature_kind: Some(SignatureKind::Gateway),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_write_goes_to_the_platform_with_the_caller_key_and_never_to_the_database() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/v1/internal/chat-signatures"))
+            .and(header("authorization", "Bearer sk-caller"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let local = Arc::new(FakeLocal {
+            stored: None,
+            writes: Default::default(),
+        });
+        let adapter = ChatSignatureReads::new(local.clone(), Arc::new(client(&server)));
+        with_caller_credential(
+            CALLER_KEY.to_string(),
+            adapter.add_chat_signatures(owner(), "resp_1", vec![gateway_signature()]),
+        )
+        .await
+        .unwrap();
+        let requests = server.received_requests().await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(body[0]["chat_id"], "resp_1");
+        assert_eq!(body[0]["signature_kind"], "gateway");
+        assert_eq!(local.writes.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_write_without_a_caller_key_or_after_a_platform_error_fails_without_a_database_write()
+    {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .respond_with(ResponseTemplate::new(422))
+            .mount(&server)
+            .await;
+        let local = Arc::new(FakeLocal {
+            stored: None,
+            writes: Default::default(),
+        });
+        let adapter = ChatSignatureReads::new(local.clone(), Arc::new(client(&server)));
+        assert!(adapter
+            .add_chat_signatures(owner(), "resp_1", vec![gateway_signature()])
+            .await
+            .is_err());
+        assert!(with_caller_credential(
+            CALLER_KEY.to_string(),
+            adapter.add_chat_signatures(owner(), "resp_1", vec![gateway_signature()]),
+        )
+        .await
+        .is_err());
+        assert_eq!(local.writes.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

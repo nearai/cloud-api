@@ -1,6 +1,6 @@
 use axum::{
     extract::{Request, State},
-    http::{header::RETRY_AFTER, HeaderMap, HeaderValue, StatusCode},
+    http::{HeaderMap, StatusCode},
     middleware::Next,
     response::Response,
 };
@@ -12,7 +12,7 @@ use super::auth::AuthenticatedApiKey;
 use crate::models::{AnthropicErrorResponse, ErrorResponse};
 use crate::routes::common::format_amount;
 
-/// A rejected usage check: status, headers (`Retry-After` on a 429) and body.
+/// A rejected usage check: status, headers and body.
 pub type UsageRejection = (StatusCode, HeaderMap, axum::Json<ErrorResponse>);
 
 fn without_headers((status, body): (StatusCode, axum::Json<ErrorResponse>)) -> UsageRejection {
@@ -58,9 +58,35 @@ impl StakingFarmPreflightSync for services::staking_farm::StakingFarmService {
 pub struct UsageState {
     pub usage_service: Arc<dyn UsageServiceTrait + Send + Sync>,
     pub staking_farm_service: Arc<services::staking_farm::StakingFarmService>,
-    /// Answers the API key spend-limit check (see `services::api_key_spend`).
-    pub spend_cache: services::api_key_spend::ApiKeySpendCache,
+    /// Reads the API key's spend for the local spend-limit check.
+    pub usage_repository: Arc<dyn services::usage::UsageRepository>,
     pub api_key_repository: Arc<database::repositories::ApiKeyRepository>,
+    /// The platform decision. The server binary refuses to start without a platform
+    /// client; unset (tests only), the local checks decide.
+    pub admission: Option<Arc<super::authorize::Admission>>,
+}
+
+/// The key and credit decision for a request. With the platform API configured the key
+/// middleware already asked it (one call answers the key and the credit check), so there
+/// is nothing left to decide here; otherwise (tests) the local checks decide.
+async fn decide_usage(
+    state: &UsageState,
+    api_key: &AuthenticatedApiKey,
+) -> Result<(), UsageRejection> {
+    match &state.admission {
+        Some(_) => Ok(()),
+        None => check_usage_for_api_key(state, api_key).await,
+    }
+}
+
+/// The Anthropic error type of a refusal: a server error is `api_error`, anything else
+/// (a 402 for credit or spend) `invalid_request_error`.
+pub(super) fn anthropic_refusal_type(status: StatusCode) -> &'static str {
+    if status.is_server_error() {
+        "api_error"
+    } else {
+        "invalid_request_error"
+    }
 }
 
 pub async fn check_usage_for_api_key(
@@ -77,7 +103,12 @@ pub async fn check_usage_for_api_key(
 
     // First, check API key spend limit if one is set
     if let Some(api_key_limit) = api_key.api_key.spend_limit {
-        check_api_key_spend_limit(&state.spend_cache, &api_key_id.0, api_key_limit).await?;
+        check_api_key_spend_limit(
+            state.usage_repository.as_ref(),
+            &api_key_id.0,
+            api_key_limit,
+        )
+        .await?;
     }
 
     check_organization_usage_after_staking_preflight(
@@ -89,17 +120,12 @@ pub async fn check_usage_for_api_key(
     .map_err(without_headers)
 }
 
-/// Rejects with 402 when the key's spend has reached `limit`, and with 429
-/// plus `Retry-After` when the local budget has no headroom left for this
-/// process until its next reading (`services::api_key_spend`). The spend can
-/// lag the database by the budget's overshoot bound. A failed read is a 500.
+/// Rejects with 402 when the key's spend has reached `limit`. A failed read is a 500.
 async fn check_api_key_spend_limit(
-    spend_cache: &services::api_key_spend::ApiKeySpendCache,
+    usage_repository: &dyn services::usage::UsageRepository,
     api_key_id: &str,
     api_key_limit: i64,
 ) -> Result<(), UsageRejection> {
-    use services::api_key_spend::Decision;
-
     let api_key_uuid = uuid::Uuid::parse_str(api_key_id).map_err(|_| {
         tracing::error!("Failed to parse API key ID");
         without_headers((
@@ -111,8 +137,8 @@ async fn check_api_key_spend_limit(
         ))
     })?;
 
-    let decision = spend_cache
-        .check(api_key_uuid, api_key_limit)
+    let spend = usage_repository
+        .get_api_key_spend(api_key_uuid)
         .await
         .map_err(|_| {
             tracing::error!("Failed to get API key spend");
@@ -124,48 +150,34 @@ async fn check_api_key_spend_limit(
                 )),
             ))
         })?;
+    judge_api_key_spend(spend, api_key_limit)
+}
 
-    match decision {
-        Decision::OverLimit {
-            spend: api_key_spend,
-        } => {
-            warn!(
-                "API key exceeded spend limit. Spent: {}, Limit: {}",
-                format_amount(api_key_spend),
-                format_amount(api_key_limit)
-            );
-            Err(without_headers((
-                StatusCode::PAYMENT_REQUIRED,
-                axum::Json(ErrorResponse::new(
-                    format!(
-                        "API key spend limit exceeded. Spent: {}, Limit: {}",
-                        format_amount(api_key_spend),
-                        format_amount(api_key_limit)
-                    ),
-                    "api_key_limit_exceeded".to_string(),
-                )),
-            )))
-        }
-        Decision::Throttle { retry_after_secs } => {
-            debug!(retry_after_secs, "API key spend budget used up for now");
-            let mut headers = HeaderMap::new();
-            headers.insert(RETRY_AFTER, HeaderValue::from(retry_after_secs));
-            Err((
-                StatusCode::TOO_MANY_REQUESTS,
-                headers,
-                axum::Json(ErrorResponse::new(
-                    format!(
-                        "API key is close to its spend limit. Try again in {retry_after_secs} seconds."
-                    ),
-                    "rate_limit_exceeded".to_string(),
-                )),
-            ))
-        }
-        Decision::Admit => {
-            debug!("API key within spend limit");
-            Ok(())
-        }
+#[allow(
+    clippy::result_large_err,
+    reason = "Returns the complete HTTP rejection, like the other usage checks"
+)]
+fn judge_api_key_spend(spend: i64, api_key_limit: i64) -> Result<(), UsageRejection> {
+    if spend >= api_key_limit {
+        warn!(
+            "API key exceeded spend limit. Spent: {}, Limit: {}",
+            format_amount(spend),
+            format_amount(api_key_limit)
+        );
+        return Err(without_headers((
+            StatusCode::PAYMENT_REQUIRED,
+            axum::Json(ErrorResponse::new(
+                format!(
+                    "API key spend limit exceeded. Spent: {}, Limit: {}",
+                    format_amount(spend),
+                    format_amount(api_key_limit)
+                ),
+                "api_key_limit_exceeded".to_string(),
+            )),
+        )));
     }
+    debug!("API key within spend limit");
+    Ok(())
 }
 
 async fn check_organization_usage_after_staking_preflight(
@@ -269,7 +281,7 @@ pub async fn usage_check_middleware(
             ))
         })?;
 
-    check_usage_for_api_key(&state, api_key).await?;
+    decide_usage(&state, api_key).await?;
     Ok(next.run(request).await)
 }
 
@@ -294,28 +306,25 @@ pub async fn anthropic_usage_check_middleware(
             )
         })?;
 
-    check_usage_for_api_key(&state, api_key).await.map_err(
-        |(status, headers, axum::Json(error))| {
-            let error_type = if status.is_server_error() {
-                "api_error"
-            } else if status == StatusCode::TOO_MANY_REQUESTS {
-                "rate_limit_error"
-            } else {
-                "invalid_request_error"
-            };
+    decide_usage(&state, api_key)
+        .await
+        .map_err(|(status, headers, axum::Json(error))| {
             (
                 status,
                 headers,
-                axum::Json(AnthropicErrorResponse::new(error_type, error.error.message)),
+                axum::Json(AnthropicErrorResponse::new(
+                    anthropic_refusal_type(status),
+                    error.error.message,
+                )),
             )
-        },
-    )?;
+        })?;
     Ok(next.run(request).await)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::http::header::RETRY_AFTER;
     use services::usage::{
         InferenceCost, InferenceUsageHistoryQuery, InferenceUsageReportRow,
         OrganizationBalanceInfo, OrganizationCreditLimit, OrganizationLimit, RecordUsageApiRequest,
@@ -522,95 +531,103 @@ mod tests {
         assert_eq!(events.lock().unwrap().as_slice(), &["staking", "usage"]);
     }
 
+    /// A repository whose only answer is the spend of an API key, or a failed read.
     struct FixedSpend(Result<i64, ()>);
 
     #[async_trait::async_trait]
-    impl services::api_key_spend::ports::ApiKeySpendSource for FixedSpend {
-        async fn api_key_spend(&self, _id: Uuid) -> anyhow::Result<i64> {
+    impl services::usage::UsageRepository for FixedSpend {
+        async fn record_usage(
+            &self,
+            _request: services::usage::RecordUsageDbRequest,
+        ) -> anyhow::Result<UsageLogEntry> {
+            anyhow::bail!("unused")
+        }
+        async fn get_balance(
+            &self,
+            _organization_id: Uuid,
+        ) -> anyhow::Result<Option<OrganizationBalanceInfo>> {
+            Ok(None)
+        }
+        async fn get_usage_history(
+            &self,
+            _organization_id: Uuid,
+            _limit: Option<i64>,
+            _offset: Option<i64>,
+        ) -> anyhow::Result<(Vec<UsageLogEntry>, i64)> {
+            Ok((Vec::new(), 0))
+        }
+        async fn get_usage_history_by_api_key(
+            &self,
+            _api_key_id: Uuid,
+            _credit_type: Option<&str>,
+            _limit: Option<i64>,
+            _offset: Option<i64>,
+        ) -> anyhow::Result<(Vec<UsageLogEntry>, i64)> {
+            Ok((Vec::new(), 0))
+        }
+        async fn get_api_key_spend(&self, _api_key_id: Uuid) -> anyhow::Result<i64> {
             self.0.map_err(|_| anyhow::anyhow!("database down"))
         }
-    }
-
-    /// The budget is on when `budget` is true, and off otherwise.
-    fn spend_cache(
-        spend: Result<i64, ()>,
-        budget: bool,
-    ) -> services::api_key_spend::ApiKeySpendCache {
-        services::api_key_spend::ApiKeySpendCache::new(
-            Arc::new(FixedSpend(spend)),
-            Arc::new(services::metrics::capturing::CapturingMetricsService::new()),
-            Arc::new(services::api_key_spend::ports::SystemClock),
-            budget.then_some(60),
-        )
-    }
-
-    /// The 402 body is the one clients saw before the budget, for a spend at
-    /// the limit and over it, with the budget on and off.
-    #[tokio::test]
-    async fn spend_at_or_over_the_limit_is_402_with_the_same_body() {
-        let id = Uuid::new_v4().to_string();
-        for budget in [false, true] {
-            for spend in [5_000_000_000, 7_500_000_000] {
-                let cache = spend_cache(Ok(spend), budget);
-                let (status, headers, axum::Json(body)) =
-                    check_api_key_spend_limit(&cache, &id, 5_000_000_000)
-                        .await
-                        .unwrap_err();
-                assert_eq!(status, StatusCode::PAYMENT_REQUIRED);
-                assert!(headers.get(RETRY_AFTER).is_none());
-                assert_eq!(body.error.r#type, "api_key_limit_exceeded");
-                assert_eq!(
-                    body.error.message,
-                    format!(
-                        "API key spend limit exceeded. Spent: {}, Limit: {}",
-                        format_amount(spend),
-                        format_amount(5_000_000_000)
-                    )
-                );
-            }
+        async fn get_costs_by_inference_ids(
+            &self,
+            _organization_id: Uuid,
+            _inference_ids: Vec<Uuid>,
+        ) -> anyhow::Result<Vec<InferenceCost>> {
+            Ok(Vec::new())
+        }
+        async fn get_usage_by_model(
+            &self,
+            _organization_id: Uuid,
+            _start_date: jiff::Timestamp,
+            _end_date: Option<jiff::Timestamp>,
+        ) -> anyhow::Result<Vec<UsageByModelEntry>> {
+            Ok(Vec::new())
+        }
+        async fn list_inference_usage_history(
+            &self,
+            _query: InferenceUsageHistoryQuery,
+        ) -> anyhow::Result<(Vec<InferenceUsageReportRow>, i64)> {
+            Ok((Vec::new(), 0))
         }
     }
 
     #[tokio::test]
     async fn spend_under_the_limit_passes_and_a_failed_read_is_a_500() {
         let id = Uuid::new_v4().to_string();
-        for budget in [false, true] {
-            check_api_key_spend_limit(&spend_cache(Ok(4_999_999_999), budget), &id, 5_000_000_000)
+        check_api_key_spend_limit(&FixedSpend(Ok(4_999_999_999)), &id, 5_000_000_000)
+            .await
+            .unwrap();
+        let (status, _, axum::Json(body)) =
+            check_api_key_spend_limit(&FixedSpend(Err(())), &id, 5_000_000_000)
                 .await
-                .unwrap();
-            let (status, _, axum::Json(body)) =
-                check_api_key_spend_limit(&spend_cache(Err(()), budget), &id, 5_000_000_000)
-                    .await
-                    .unwrap_err();
-            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-            assert_eq!(body.error.message, "Failed to check API key spend");
-        }
-        let (status, _, _) = check_api_key_spend_limit(&spend_cache(Ok(0), true), "not-a-uuid", 1)
+                .unwrap_err();
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body.error.message, "Failed to check API key spend");
+        let (status, _, _) = check_api_key_spend_limit(&FixedSpend(Ok(0)), "not-a-uuid", 1)
             .await
             .unwrap_err();
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
     }
 
-    #[tokio::test]
-    async fn budget_throttle_is_429_with_retry_after() {
-        let key = Uuid::new_v4();
-        // Spend 950 of 1000 is inside the 5% band: the slice is 12 (25% of
-        // the 50 left), and using it leaves 38.
-        let cache = spend_cache(Ok(950), true);
-        let id = key.to_string();
-        check_api_key_spend_limit(&cache, &id, 1_000).await.unwrap();
-        cache.record_cost(key, 12).await;
-        let (status, headers, axum::Json(body)) = check_api_key_spend_limit(&cache, &id, 1_000)
-            .await
-            .unwrap_err();
-        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
-        let retry_after: u64 = headers
-            .get(RETRY_AFTER)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse().ok())
-            .expect("Retry-After in whole seconds");
-        assert!(retry_after >= 1);
-        assert_eq!(body.error.r#type, "rate_limit_exceeded");
-        assert!(body.error.message.contains(&retry_after.to_string()));
+    /// The 402 body is the one clients have always seen, for a spend at the limit and
+    /// over it; a spend under the limit passes.
+    #[test]
+    fn spend_at_or_over_the_limit_is_402_with_the_same_body() {
+        for spend in [5_000_000_000, 7_500_000_000] {
+            let (status, headers, axum::Json(body)) =
+                judge_api_key_spend(spend, 5_000_000_000).unwrap_err();
+            assert_eq!(status, StatusCode::PAYMENT_REQUIRED);
+            assert!(headers.get(RETRY_AFTER).is_none());
+            assert_eq!(body.error.r#type, "api_key_limit_exceeded");
+            assert_eq!(
+                body.error.message,
+                format!(
+                    "API key spend limit exceeded. Spent: {}, Limit: {}",
+                    format_amount(spend),
+                    format_amount(5_000_000_000)
+                )
+            );
+        }
+        judge_api_key_spend(4_999_999_999, 5_000_000_000).unwrap();
     }
 }

@@ -109,6 +109,7 @@ pub(super) async fn respond(
     drop(request);
     completion.skip_provider_chat_signature = true;
     completion.session_hint = session_hint_from_headers(headers);
+    let minted_inference_id = completion.inference_id;
 
     let (mut response, id, serving) = if streaming {
         let source = state
@@ -138,17 +139,26 @@ pub(super) async fn respond(
             .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
         (response, id, serving)
     } else {
-        let result = state
-            .completion_service
-            .create_chat_completion(completion)
-            .await
-            .map_err(service_error)?;
+        // The usage record is held until the receipt exists, so both leave in one message.
+        let (result, usage_deferral) = services::usage_sink::defer_usage(
+            state.completion_service.create_chat_completion(completion),
+        )
+        .await;
+        let result = result.map_err(service_error)?;
         let message = from_chat(&result.response, model, show_thinking, &stop_sequences)?;
         let bytes = serde_json::to_vec(&message).map_err(|_| upstream("Invalid chat response"))?;
         let id = result.response.id;
         signing
             .store(id.clone(), signatures::body_hash(&bytes))
             .await;
+        usage_deferral
+            .send_unless_signing()
+            .await
+            .map_err(|error| {
+                service_error(CompletionError::InternalError(format!(
+                    "Failed to record usage: {error}"
+                )))
+            })?;
         let mut response = Response::new(Body::from(bytes));
         response.headers_mut().insert(
             header::CONTENT_TYPE,
@@ -165,7 +175,10 @@ pub(super) async fn respond(
     add_model_headers(
         &mut response,
         alias,
-        id.as_deref().map(hash_inference_id_to_uuid),
+        services::usage_sink::exposed_id(
+            minted_inference_id,
+            id.as_deref().map(hash_inference_id_to_uuid),
+        ),
     );
     Ok(response)
 }

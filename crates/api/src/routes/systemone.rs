@@ -107,10 +107,23 @@ pub async fn systemone(
         None
     };
     request.model = model.model_name.clone();
-    let long_context_allowed = state
+    let long_context_allowed = match state
         .completion_service
-        .long_context_allowed(api_key.organization.id.0, &model.model_name)
-        .await;
+        .try_long_context_allowed(api_key.organization.id.0, &model.model_name)
+        .await
+    {
+        Ok(allowed) => allowed,
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse::new(
+                    "Internal error".to_string(),
+                    "internal_server_error".to_string(),
+                )),
+            )
+                .into_response();
+        }
+    };
     if let Some(limit) = state
         .inference_provider_pool
         .systemone_long_context_limit_exceeded(&request, long_context_allowed)
@@ -182,10 +195,12 @@ pub async fn systemone(
     // Once inference succeeds, finalize billing and signature pins even if the
     // client disconnects while waiting for persistence.
     let signature_owner = api_key.signature_owner();
-    let finalize = tokio::spawn(without_tracing_context(async move {
+    let finalize = services::detached::spawn_tracked(without_tracing_context(async move {
         let _slot = slot;
         let decision_id = &served.decision_id;
-        let inference_id = hash_inference_id_to_uuid(decision_id);
+        let minted_inference_id = services::usage_sink::mint();
+        let inference_id =
+            minted_inference_id.unwrap_or_else(|| hash_inference_id_to_uuid(decision_id));
         let usage = &served.response.response.usage;
         let usage_request = RecordUsageServiceRequest {
             budget_id: budget.id().await.ok().flatten(),
@@ -239,15 +254,17 @@ pub async fn systemone(
                 tracing::error!("System One signature finalization failed or timed out");
             }
         };
-        let (_, billing_result) = tokio::join!(
-            signature,
-            completions::record_usage_before_response(
-                state.usage_service,
-                usage_request,
-                "System One"
-            ),
-        );
-        if let Err(response) = billing_result {
+        // The signature is stored first: it leaves in the usage message of this response.
+        signature.await;
+        if let Err(response) = completions::record_usage_before_response(
+            state.usage_service,
+            usage_request,
+            "System One",
+            minted_inference_id,
+            &model.model_name,
+        )
+        .await
+        {
             return response;
         }
         let tier = serving_from_attribution(&served.provider_attribution).label();

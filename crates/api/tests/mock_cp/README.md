@@ -59,3 +59,7 @@ ported streaming, billing, privacy and usage route tests send every request thro
   (`e2e_all`) were deleted. The catalog and pool code they exercised
   keeps its unit tests beside the code; end-to-end cover returns when routing comes from the
   admission answer.
+
+## Coverage the deleted database tier gave and this tier does not yet
+
+Behaviours that only the deleted Postgres tier exercised end to end and that the mock tier does not yet cover: gateway signatures over the exact JSON/SSE bytes (hash check is by shape only in `signatures.rs`), provider-signature retention, no signature on an E2EE stream without `[DONE]`, pin release on stream drop; encrypted chat (18 tests, helper-level units remain); provider failover and error mapping (kill-switch failover, first-verification hang, 429/500 -> 502/400); body-hash limit, audio, rerank/score, embeddings. ITA token and report routes keep route unit tests.

@@ -477,6 +477,8 @@ pub fn usage_record(
         meters: usage.map_or_else(Vec::new, |usage| usage.meters.clone()),
         catalog_version: allowed.catalog_version,
         gross_nano: gross,
+        // Only the legacy worker's records carry a provider discount.
+        provider_discount_bp: None,
         admission,
         receipt: allowed.receipt.clone(),
         ttft_ms: usage.and_then(|usage| usage.ttft_ms),
@@ -570,6 +572,7 @@ pub fn companion_record(
         meters,
         catalog_version: allowed.catalog_version,
         gross_nano: 0,
+        provider_discount_bp: None,
         admission: Admission {
             path: AdmissionPath::Unadmitted,
             tier: allowed.tier,

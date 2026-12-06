@@ -301,23 +301,6 @@ fn model_with_openrouter_slug_emits_nested_object() {
     );
 }
 
-fn make_chat_chunk(id: &str) -> inference_providers::StreamChunk {
-    inference_providers::StreamChunk::Chat(inference_providers::models::ChatCompletionChunk {
-        id: id.to_string(),
-        object: "chat.completion.chunk".to_string(),
-        created: 1234567890,
-        model: "test-model".to_string(),
-        system_fingerprint: None,
-        choices: vec![],
-        usage: None,
-        service_tier: None,
-        prompt_token_ids: None,
-        modality: None,
-        v4_frame_kind: None,
-        extra: Default::default(),
-    })
-}
-
 fn chat_request_with_include_usage(include_usage: Option<bool>) -> ChatCompletionRequest {
     let mut extra = std::collections::HashMap::new();
     if let Some(include_usage) = include_usage {
@@ -949,45 +932,6 @@ fn default_chat_stream_strips_usage_from_terminal_choice_chunk() {
         false
     ));
     assert!(final_choice_chunk.usage.is_none());
-}
-
-#[test]
-fn test_extract_inference_id_from_chunk_valid() {
-    let chunk = make_chat_chunk("chatcmpl-123abc");
-    let uuid1 = extract_inference_id_from_chunk(&chunk);
-    // UUID should be deterministic - same input produces same UUID
-    let uuid2 = extract_inference_id_from_chunk(&chunk);
-    assert_eq!(uuid1, uuid2);
-}
-
-#[test]
-fn test_extract_inference_id_from_chunk_deterministic() {
-    let chunk1 = make_chat_chunk("chatcmpl-test123");
-    let chunk2 = make_chat_chunk("chatcmpl-test123");
-    let uuid1 = extract_inference_id_from_chunk(&chunk1);
-    let uuid2 = extract_inference_id_from_chunk(&chunk2);
-    assert_eq!(uuid1, uuid2);
-}
-
-#[test]
-fn test_extract_inference_id_from_chunk_different_ids() {
-    let chunk1 = make_chat_chunk("chatcmpl-abc123");
-    let chunk2 = make_chat_chunk("chatcmpl-xyz789");
-    let uuid1 = extract_inference_id_from_chunk(&chunk1);
-    let uuid2 = extract_inference_id_from_chunk(&chunk2);
-    assert_ne!(uuid1, uuid2);
-}
-
-#[test]
-fn test_extract_inference_id_from_chunk_empty_id() {
-    // Given: Chutes omitted its provider inference id at the parsing boundary.
-    let chunk = make_chat_chunk("");
-
-    // When: the route derives the optional public inference id.
-    let result = extract_inference_id_from_chunk(&chunk);
-
-    // Then: absence stays absent instead of becoming a hash of the empty string.
-    assert_eq!(result, None);
 }
 
 fn empty_delta() -> inference_providers::models::ChatDelta {

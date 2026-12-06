@@ -10,10 +10,8 @@ pub mod completions;
 pub mod conversations;
 pub mod detached;
 pub mod email;
-pub mod encryption_keys;
 mod key_fingerprint;
 pub use key_fingerprint::key_fingerprint;
-pub mod files;
 pub mod id_prefixes;
 pub mod inference_provider_pool;
 pub mod lifecycle;
@@ -22,13 +20,13 @@ pub mod metrics;
 pub mod models;
 pub mod organization;
 pub mod organization_model_filter;
+pub mod request_id;
 pub mod request_policy;
 pub mod responses;
 pub mod service_usage;
 pub mod staking_farm;
 pub mod timestamps;
 pub mod usage;
-pub mod usage_holds_off;
 pub mod usage_sink;
 pub mod workspace;
 
@@ -38,5 +36,3 @@ pub use responses::service::ResponseServiceImpl as ResponseService;
 
 #[cfg(test)]
 mod test_utils;
-
-pub mod organization_credits;

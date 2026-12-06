@@ -126,6 +126,7 @@ impl Drop for RequestLog {
         let models_service = self.models_service.clone();
         let caller_credential = self.caller_credential.take();
         let request_policy = self.request_policy.take();
+        let request_id = self.request_id;
         runtime.spawn(async move {
             let lookup = tokio::time::timeout(
                 MODEL_LOOKUP_TIMEOUT,
@@ -140,12 +141,9 @@ impl Drop for RequestLog {
                     None => lookup.await,
                 }
             };
-            let resolved = match caller_credential {
-                Some(token) => {
-                    services::caller_credential::with_caller_credential(token, lookup).await
-                }
-                None => lookup.await,
-            };
+            let resolved =
+                services::caller_credential::with_carried(caller_credential, request_id, lookup)
+                    .await;
             let model = resolved
                 .ok()
                 .and_then(Result::ok)

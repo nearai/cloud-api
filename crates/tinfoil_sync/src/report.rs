@@ -8,6 +8,9 @@ const BODY_BUDGET: usize = 60_000;
 
 /// Shown when the run produced admin pins. Fixed text, so it is not sanitised.
 const APPLY_SECTION: &str = "\n## Apply without a deploy\n\n\
+**Note:** cloud-api no longer reads this setting from its own store. The platform serves it in \
+the runtime configuration that cloud-api polls, so the steps below apply only as far as the \
+platform's settings flow accepts them. This wording will change when that flow is final.\n\n\
 `tinfoil-admin-pins.json` in this run's audit artifact is a ready-to-PATCH body \
 for the model releases above that this run saw live, each carrying its Sigstore bundle (the admin API \
 verifies every bundle at PATCH, and cloud-api verifies it again on load).\n\n\
@@ -200,6 +203,7 @@ mod tests {
         let md = render_markdown(&[added(Some("m"), "v2")], &[], "2026-10-07", true);
         assert!(md.contains("## Apply without a deploy"));
         assert!(md.contains("tinfoil-admin-pins.json"));
+        assert!(md.contains("served in") || md.contains("serves it in"));
         assert!(md.contains("replaces the whole `model_pins` list"));
         assert!(md.contains("GET /v1/admin/settings/tinfoil_trust"));
         assert!(md.contains(

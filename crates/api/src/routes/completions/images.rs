@@ -33,8 +33,8 @@ pub async fn image_generations(
         api_key.api_key.id
     );
     debug!(
-        "Image generation request: model={}, org={}, workspace={}",
-        request.model, api_key.organization.id, api_key.workspace.id.0
+        "Image generation request: org={}, workspace={}",
+        api_key.organization.id, api_key.workspace.id.0
     );
 
     // Extract and validate encryption headers before body validation so E2EE v4
@@ -202,26 +202,13 @@ pub async fn image_generations(
             }
 
             // Store attestation signature for image generation (same pattern as chat completions)
-            let attestation_service = app_state.attestation_service.clone();
-            let image_id_for_sig = response_with_bytes.response.id.clone();
-            let signature_owner = api_key.signature_owner();
-            // The usage record of this image waits for the signature.
-            let signature_ticket = services::usage_sink::expect_signature(
-                signature_owner.organization_id,
-                &image_id_for_sig,
-            );
-            inference_providers::tracing_context::spawn_with_tracing_context(async move {
-                let _signature_ticket = signature_ticket;
-                if attestation_service
-                    .store_chat_signature_from_provider(signature_owner, &image_id_for_sig)
-                    .await
-                    .is_err()
-                {
-                    tracing::warn!("Image generation: signature storage failed");
-                } else {
-                    tracing::debug!("Stored signature for image generation");
-                }
-            });
+            store_provider_signature_before_response(
+                app_state.attestation_service.clone(),
+                api_key.signature_owner(),
+                response_with_bytes.response.id.clone(),
+                "image_generation",
+            )
+            .await;
 
             // Record usage for image generation
             let organization_id = api_key.organization.id.0;
@@ -274,14 +261,12 @@ pub async fn image_generations(
                 }
             };
 
-            let minted_inference_id = services::usage_sink::mint();
-            let inference_id = minted_inference_id.unwrap_or_else(|| {
-                if provider_request_id.trim().is_empty() {
-                    Uuid::new_v4()
-                } else {
-                    hash_inference_id_to_uuid(&provider_request_id)
-                }
-            });
+            let usage_ticket = services::usage_sink::ticket();
+            let inference_id = match &usage_ticket {
+                Some(ticket) => ticket.request_id(),
+                None if provider_request_id.trim().is_empty() => Uuid::new_v4(),
+                None => services::usage::database_row_id(&provider_request_id),
+            };
 
             let mut usage_request = build_image_usage_request(ImageUsageRecord {
                 organization_id,
@@ -299,7 +284,7 @@ pub async fn image_generations(
                 usage_service,
                 usage_request,
                 "Image generation",
-                minted_inference_id,
+                usage_ticket,
                 &model.model_name,
             )
             .await
@@ -309,14 +294,11 @@ pub async fn image_generations(
 
             // Return the exact bytes from the provider for hash verification
             // This ensures clients can hash the response and compare with attestation endpoints
-            with_billing_inference_id(
-                Response::builder()
-                    .status(StatusCode::OK)
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(response_with_bytes.raw_bytes))
-                    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
-                inference_id,
-            )
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(response_with_bytes.raw_bytes))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
         }
         Err(e) => {
             if let inference_providers::ImageGenerationError::E2eeReplay(msg) = &e {
@@ -624,8 +606,8 @@ pub async fn image_edits(
     requested_model.set(&request.model);
 
     debug!(
-        "Image edit request: model={}, org={}, workspace={}",
-        request.model, api_key.organization.id, api_key.workspace.id.0
+        "Image edit request: org={}, workspace={}",
+        api_key.organization.id, api_key.workspace.id.0
     );
 
     // Validate the request
@@ -734,26 +716,13 @@ pub async fn image_edits(
             let response_with_bytes = attributed_response.response;
             let provider_attribution = attributed_response.provider_attribution;
             // Store attestation signature for image edit (same pattern as image generation)
-            let attestation_service = app_state.attestation_service.clone();
-            let image_id_for_sig = response_with_bytes.response.id.clone();
-            let signature_owner = api_key.signature_owner();
-            // The usage record of this image waits for the signature.
-            let signature_ticket = services::usage_sink::expect_signature(
-                signature_owner.organization_id,
-                &image_id_for_sig,
-            );
-            inference_providers::tracing_context::spawn_with_tracing_context(async move {
-                let _signature_ticket = signature_ticket;
-                if attestation_service
-                    .store_chat_signature_from_provider(signature_owner, &image_id_for_sig)
-                    .await
-                    .is_err()
-                {
-                    tracing::warn!("Image edit: signature storage failed");
-                } else {
-                    tracing::debug!("Stored signature for image edit");
-                }
-            });
+            store_provider_signature_before_response(
+                app_state.attestation_service.clone(),
+                api_key.signature_owner(),
+                response_with_bytes.response.id.clone(),
+                "image_edit",
+            )
+            .await;
 
             // Record usage for image edit
             let organization_id = api_key.organization.id.0;
@@ -806,14 +775,12 @@ pub async fn image_edits(
                 }
             };
 
-            let minted_inference_id = services::usage_sink::mint();
-            let inference_id = minted_inference_id.unwrap_or_else(|| {
-                if provider_request_id.trim().is_empty() {
-                    Uuid::new_v4()
-                } else {
-                    hash_inference_id_to_uuid(&provider_request_id)
-                }
-            });
+            let usage_ticket = services::usage_sink::ticket();
+            let inference_id = match &usage_ticket {
+                Some(ticket) => ticket.request_id(),
+                None if provider_request_id.trim().is_empty() => Uuid::new_v4(),
+                None => services::usage::database_row_id(&provider_request_id),
+            };
 
             let mut usage_request = build_image_usage_request(ImageUsageRecord {
                 organization_id,
@@ -831,7 +798,7 @@ pub async fn image_edits(
                 usage_service,
                 usage_request,
                 "Image edit",
-                minted_inference_id,
+                usage_ticket,
                 &model.model_name,
             )
             .await
@@ -841,14 +808,11 @@ pub async fn image_edits(
 
             // Return the exact bytes from the provider for hash verification
             // This ensures clients can hash the response and compare with attestation endpoints
-            with_billing_inference_id(
-                Response::builder()
-                    .status(StatusCode::OK)
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(response_with_bytes.raw_bytes))
-                    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
-                inference_id,
-            )
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(response_with_bytes.raw_bytes))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
         }
         Err(e) => {
             // Map error to appropriate status code and sanitized message
@@ -888,5 +852,55 @@ pub async fn image_edits(
             )
                 .into_response()
         }
+    }
+}
+
+/// Stores the provider's signature of `id` before the response is returned, so a client
+/// that fetches it as soon as it has the response finds it. The usage record of the image
+/// waits for it. The store runs as its own task, with the caller's key and the request's
+/// ids, and is awaited: it finishes if the client leaves first. The provider fetch is
+/// bounded like the end of a stream, and a store that runs out of time releases the
+/// routing pin it had taken.
+async fn store_provider_signature_before_response(
+    attestation_service: Arc<dyn services::attestation::ports::AttestationServiceTrait>,
+    owner: services::attestation::SignatureOwner,
+    id: String,
+    operation: &'static str,
+) {
+    let ticket = services::usage_sink::expect_signature(owner.organization_id, &id);
+    let store = async move {
+        let _ticket = ticket;
+        match tokio::time::timeout(
+            SIGNATURE_STORE_TIMEOUT,
+            attestation_service.store_stream_chat_signature_from_provider(owner, &id),
+        )
+        .await
+        {
+            Ok(Ok(())) => tracing::debug!(operation, "Stored chat signature"),
+            Ok(Err(error)) => tracing::warn!(
+                operation,
+                error_kind = error.kind(),
+                "Image signature storage failed"
+            ),
+            Err(_elapsed) => {
+                tracing::warn!(
+                    operation,
+                    error_kind = "signature_store_timeout",
+                    "Image signature storage failed"
+                );
+                // A timeout cancels the store before it releases the routing pin.
+                attestation_service.release_chat_signature_pin(&id).await;
+            }
+        }
+    };
+    let stored = inference_providers::tracing_context::spawn_with_tracing_context(
+        services::caller_credential::with_carried(
+            services::caller_credential::current_caller_credential(),
+            services::request_id::current_request_id(),
+            store,
+        ),
+    );
+    if stored.await.is_err() {
+        tracing::error!(operation, "Image signature task failed");
     }
 }

@@ -87,8 +87,8 @@ pub(crate) fn convert_chat_request_to_service(
         store: None,
         body_hash,
         response_id: None, // Direct chat completions API calls don't have a response_id
-        // Decided with the id: the queue sink for this record, or the database write.
-        inference_id: services::usage_sink::mint(),
+        // The admitted request's usage, which the record is taken against.
+        usage: services::usage_sink::ticket(),
         skip_provider_chat_signature: false,
         original_request,
         raw_body: None,
@@ -179,7 +179,7 @@ pub async fn chat_completions(
     Extension(correlation): Extension<RequestCorrelation>,
     headers: header::HeaderMap,
     requested_model: RequestedModel,
-    OpenAiJson(mut request): OpenAiJson<ChatCompletionRequest>,
+    OpenAiJson(request): OpenAiJson<ChatCompletionRequest>,
 ) -> axum::response::Response {
     // Extract and validate encryption headers, enforce min_e2ee_version, and record metrics
     // before body validation so E2EE v4 envelopes without plaintext `messages` are accepted
@@ -193,7 +193,7 @@ pub async fn chat_completions(
         Err(err) => return err.into_response(),
     };
 
-    let named_provider = if encryption_headers.is_e2ee_v4() {
+    if encryption_headers.is_e2ee_v4() {
         if let Err(err) =
             crate::routes::common::validate_e2ee_v4_outer_envelope(&body_hash.body_bytes, true)
         {
@@ -215,34 +215,20 @@ pub async fn chat_completions(
                 .into_response();
         }
         requested_model.set(&request.model);
-        None
     } else {
-        // A provider the request names makes it a request for that provider's
-        // catalog entry, before anything reads or records the model.
-        let named_provider = match apply_provider_choice(
-            &app_state,
-            ModelCaller::Organization(api_key.organization.id.0),
-            &mut request,
-        )
-        .await
-        {
-            Ok(named) => named,
-            Err(response) => return response,
-        };
         requested_model.set(&request.model);
         // Validate the request
         if let Err(error) = request.validate_request() {
             return (StatusCode::BAD_REQUEST, ResponseJson(error)).into_response();
         }
-        named_provider
-    };
+    }
     debug!(
         "Chat completions request from api key: {:?}",
         api_key.api_key.id
     );
     debug!(
-        "Request model: {}, stream: {:?}, org: {}, workspace: {}",
-        request.model, request.stream, api_key.organization.id, api_key.workspace.id.0
+        "Request stream: {:?}, org: {}, workspace: {}",
+        request.stream, api_key.organization.id, api_key.workspace.id.0
     );
 
     let request_id = correlation.request_id;
@@ -260,8 +246,6 @@ pub async fn chat_completions(
         request_id = %request_id,
         org_id = %api_key.organization.id.0,
         workspace_id = %api_key.workspace.id.0,
-        // Client input: kept local, never exported with the span.
-        requested_model = %request.model,
         // Canonical catalog name, recorded once the request resolves to a
         // known model this organization may use.
         model = tracing::field::Empty,
@@ -274,7 +258,6 @@ pub async fn chat_completions(
         headers,
         request,
         request_id,
-        named_provider,
         encryption_headers,
     )
     .instrument(span)
@@ -293,7 +276,6 @@ pub(super) async fn chat_completions_inner(
     headers: header::HeaderMap,
     request: ChatCompletionRequest,
     request_id: Uuid,
-    named_provider: Option<NamedProvider>,
     encryption_headers: crate::routes::common::EncryptionHeaders,
 ) -> axum::response::Response {
     let request_hash = body_hash.hash.clone();
@@ -302,15 +284,7 @@ pub(super) async fn chat_completions_inner(
         .extra
         .contains_key(auto_redact::AUTO_REDACT_BODY_FIELD);
 
-    // A named provider's rewrite, on the JSON a provider adapter may read.
-    let original_request = serde_json::from_slice::<serde_json::Value>(&body_hash.body_bytes)
-        .ok()
-        .map(|mut original| {
-            if let Some(named) = &named_provider {
-                rewrite_original(&mut original, named);
-            }
-            original
-        });
+    let original_request = serde_json::from_slice::<serde_json::Value>(&body_hash.body_bytes).ok();
 
     // Convert HTTP request to service parameters
     // Note: Names are not passed - high-cardinality data is tracked via database, not metrics
@@ -497,17 +471,29 @@ pub(super) async fn chat_completions_inner(
     if auto_redact_requested {
         let app_state = app_state.clone();
         let api_key = api_key.clone();
-        tokio::spawn(services::detached::track(async move {
-            if tokio::time::timeout(
-                AUTO_REDACT_BILL_TIMEOUT,
-                bill_auto_redact_classify(&app_state, &api_key, auto_redact_classify_tokens),
-            )
-            .await
-            .is_err()
-            {
-                tracing::error!("auto_redact: classify billing timed out; usage not recorded");
-            }
-        }));
+        // The model lookup can reach the platform; it runs under this request's id.
+        let caller_credential = services::caller_credential::current_caller_credential();
+        let request_id = services::request_id::current_request_id();
+        // Taken here: the request's usage does not follow the spawn on its own.
+        let usage_ticket = services::usage_sink::ticket();
+        tokio::spawn(services::detached::track(
+            services::caller_credential::with_carried(caller_credential, request_id, async move {
+                if tokio::time::timeout(
+                    AUTO_REDACT_BILL_TIMEOUT,
+                    bill_auto_redact_classify(
+                        &app_state,
+                        &api_key,
+                        auto_redact_classify_tokens,
+                        usage_ticket,
+                    ),
+                )
+                .await
+                .is_err()
+                {
+                    tracing::error!("auto_redact: classify billing timed out; usage not recorded");
+                }
+            }),
+        ));
     }
     // Treat auto-redact as effectively *enabled* only when the detector
     // actually minted placeholders. A request that opts in but contains no
@@ -529,7 +515,6 @@ pub(super) async fn chat_completions_inner(
     // to an attested NEAR backend; sign those requests at the Gateway so every
     // published receipt matches the exact bytes exchanged with the client.
     let request_body_mutated_by_gateway = alias_canonical.is_some()
-        || named_provider.is_some()
         || auto_redact_enabled
         || auto_redact_body_field_present
         || messages_have_cache_control(&request.messages)
@@ -570,7 +555,11 @@ pub(super) async fn chat_completions_inner(
     // Never publish a provider signature over bytes that this route rewrites.
     // The actual provider can additionally require Gateway signing once the
     // stream starts, even if no public bytes need rewriting.
-    let minted_inference_id = service_request.inference_id;
+    // The id the usage is recorded under, and the `Inference-Id` of the response.
+    let request_usage_id = service_request
+        .usage
+        .as_ref()
+        .map(|ticket| ticket.request_id());
     service_request.skip_provider_chat_signature =
         gateway_signature_enabled || public_response_rewritten;
     // Defer an upstream terminator whenever this route would otherwise relay it
@@ -613,7 +602,7 @@ pub(super) async fn chat_completions_inner(
                 // Raw chat_id string captured alongside the hashed UUID so we can
                 // look up the serving-provider tier from the pool's chat_id mapping.
                 let mut stream_chat_id: Option<String> = None;
-                let inference_id = loop {
+                let first_chunk = loop {
                     let is_control = match peekable_stream.as_mut().peek().await {
                         Some(Ok(event)) => {
                             if let Some(chunk) = &event.chunk {
@@ -623,7 +612,7 @@ pub(super) async fn chat_completions_inner(
                                     inference_providers::StreamChunk::Text(c) => c.id.clone(),
                                 })
                                 .filter(|id| !id.is_empty());
-                                break extract_inference_id_from_chunk(chunk);
+                                break Some(());
                             }
                             true
                         }
@@ -639,9 +628,7 @@ pub(super) async fn chat_completions_inner(
                     }
                 };
 
-                // A minted id is the header id, known before the first chunk.
-                let inference_id =
-                    services::usage_sink::exposed_id(minted_inference_id, inference_id);
+                let inference_id = request_usage_id;
 
                 // The model may have fallen back to Chutes, which attests its
                 // deployment but does not sign individual responses. Decide
@@ -681,7 +668,7 @@ pub(super) async fn chat_completions_inner(
                 // signs under the canonical model name anyway.
                 let alias_served = alias_canonical.is_some();
 
-                if inference_id.is_none() {
+                if first_chunk.is_none() {
                     tracing::warn!(
                         organization_id = %api_key.organization.id.0,
                         model = %request.model,
@@ -1142,7 +1129,12 @@ pub(super) async fn chat_completions_inner(
                             let organization_id = api_key.organization.id.0;
                             let model_name = request.model.clone();
                             let request_hash = request_hash.clone();
-                            async move {
+                            // The body is polled after the request's scope has ended; the
+                            // signature write at its end is made with the caller's key.
+                            let caller_credential =
+                                services::caller_credential::current_caller_credential();
+                            let request_id = services::request_id::current_request_id();
+                            services::caller_credential::with_carried(caller_credential, request_id, async move {
                                 let mut combined: Vec<u8> = Vec::new();
                                 let error_count_final =
                                     stream_error_count.load(std::sync::atomic::Ordering::Relaxed);
@@ -1340,7 +1332,7 @@ pub(super) async fn chat_completions_inner(
                                 } else {
                                     Some(Ok::<Bytes, Infallible>(Bytes::from(combined)))
                                 }
-                            }
+                            })
                         })
                         .filter_map(std::future::ready),
                     );
@@ -1374,15 +1366,6 @@ pub(super) async fn chat_completions_inner(
                     response_builder =
                         response_builder.header(HEADER_SERVING_PROVIDER, serving.label());
                     exposed_headers.push(HEADER_SERVING_PROVIDER);
-                }
-
-                // Name the provider the request chose, when it chose one.
-                if let Some(value) = named_provider
-                    .as_ref()
-                    .and_then(|named| header::HeaderValue::from_str(&named.provider).ok())
-                {
-                    response_builder = response_builder.header(HEADER_MODEL_PROVIDER, value);
-                    exposed_headers.push(HEADER_MODEL_PROVIDER);
                 }
 
                 // Announce alias substitution so it is never silent (issue #573).
@@ -1419,7 +1402,7 @@ pub(super) async fn chat_completions_inner(
         }
     } else {
         // Call the non-streaming completion service. Its usage record is held until the
-        // signature of the final bytes exists, so both leave in one message.
+        // signature of the final bytes is being written.
         let (completion, usage_deferral) = services::usage_sink::defer_usage(
             app_state
                 .completion_service
@@ -1428,11 +1411,7 @@ pub(super) async fn chat_completions_inner(
         .await;
         match completion {
             Ok(mut response_with_bytes) => {
-                // Extract inference ID from response ID (reuse same hashing as usage tracking)
-                let inference_id = services::usage_sink::exposed_id(
-                    minted_inference_id,
-                    Some(hash_inference_id_to_uuid(&response_with_bytes.response.id)),
-                );
+                let inference_id = request_usage_id;
 
                 // When auto-redact is enabled, we substitute placeholders back to
                 // originals and re-serialize. The provider's raw_bytes are over the
@@ -1571,15 +1550,6 @@ pub(super) async fn chat_completions_inner(
                 response_builder = response_builder
                     .header(HEADER_SERVING_PROVIDER, response_with_bytes.serving.label());
                 exposed_headers.push(HEADER_SERVING_PROVIDER);
-
-                // Name the provider the request chose, when it chose one.
-                if let Some(value) = named_provider
-                    .as_ref()
-                    .and_then(|named| header::HeaderValue::from_str(&named.provider).ok())
-                {
-                    response_builder = response_builder.header(HEADER_MODEL_PROVIDER, value);
-                    exposed_headers.push(HEADER_MODEL_PROVIDER);
-                }
 
                 // Announce alias substitution so it is never silent (issue #573).
                 // Guarded HeaderValue construction: a header-invalid byte in a

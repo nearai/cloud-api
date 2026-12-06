@@ -44,6 +44,13 @@ pub enum AttestationError {
     /// another owner, or with no owner. The existing row is left unchanged.
     #[error("Signature is already stored for another owner")]
     OwnerConflict,
+
+    /// No signature is stored for the id, and the platform reports that the
+    /// caller's own stream for it ended with a client disconnect. Only a
+    /// repository reading from the platform returns it; the service turns it
+    /// into the `STREAM_DISCONNECTED` answer, so it never reaches a route.
+    #[error("Stream disconnected before a signature was stored")]
+    StreamDisconnected,
 }
 
 impl AttestationError {
@@ -64,6 +71,7 @@ impl AttestationError {
             AttestationError::ItaBadUpstream { .. } => "ita_bad_upstream",
             AttestationError::ItaInvalidEvidence { .. } => "ita_invalid_evidence",
             AttestationError::OwnerConflict => "owner_conflict",
+            AttestationError::StreamDisconnected => "stream_disconnected",
         }
     }
 }
@@ -124,10 +132,8 @@ impl SignatureKind {
 /// Taken only from the authenticated API key, never from request content.
 /// Every signature write stores it, and only that owner may replace a stored
 /// signature. Reads are not restricted to it: any API key can verify a stored
-/// signature, including rows stored before the owner was recorded. On a read,
-/// the caller's owner only scopes the `STREAM_DISCONNECTED` check for a
-/// missing signature. It is kept separate from [`ChatSignature`], which is
-/// returned to customers.
+/// signature, including rows stored before the owner was recorded. It is kept
+/// separate from [`ChatSignature`], which is returned to customers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SignatureOwner {
     pub organization_id: uuid::Uuid,

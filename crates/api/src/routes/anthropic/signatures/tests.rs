@@ -67,7 +67,6 @@ impl AttestationServiceTrait for ReceiptStore {
 
     async fn get_chat_signature(
         &self,
-        _: SignatureOwner,
         _: &str,
         _: Option<String>,
     ) -> Result<SignatureLookupResult, AttestationError> {
@@ -495,12 +494,8 @@ async fn json_signs_verbatim_success_only_and_keeps_billing_id() {
             Some(receipt_context(&store)),
         )
         .await;
-        if signed {
-            assert_eq!(
-                response.headers()["inference-id"],
-                services::completions::hash_inference_id_to_uuid("msg_receipt").to_string()
-            );
-        }
+        // The route sets no id of its own: the request id middleware answers it.
+        assert!(response.headers().get("inference-id").is_none());
         assert_eq!(
             to_bytes(response.into_body(), 4096).await.unwrap(),
             raw.as_slice()
@@ -534,8 +529,8 @@ async fn multiline_events_keep_signature_and_billing_ids_in_sync_and_ignore_trai
         Some(receipt_context(&store)),
     )
     .await;
-    let inference_id = services::completions::hash_inference_id_to_uuid("msg_multiline");
-    assert_eq!(response.headers()["inference-id"], inference_id.to_string());
+    let inference_id = services::usage::database_row_id("msg_multiline");
+    assert!(response.headers().get("inference-id").is_none());
     assert_eq!(
         to_bytes(response.into_body(), 4096).await.unwrap(),
         expected
@@ -594,9 +589,7 @@ async fn signed_stream_disconnect_and_error_still_bill_without_creating_receipts
         let recorded = wait_for_recorded_usage(&usage).await;
         assert_eq!(
             recorded.inference_id,
-            Some(services::completions::hash_inference_id_to_uuid(
-                "msg_receipt"
-            ))
+            Some(services::usage::database_row_id("msg_receipt"))
         );
         assert_eq!(recorded.input_tokens, 3);
         assert_eq!(

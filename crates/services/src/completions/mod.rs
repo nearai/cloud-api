@@ -12,7 +12,6 @@ use crate::usage::{
     UsageServiceTrait,
 };
 use inference_providers::{ChatMessage, MessageRole, SSEEvent, StreamChunk, StreamingResult};
-use moka::future::Cache;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use uuid::Uuid;
@@ -52,12 +51,6 @@ fn is_sse_event_separator(event: &SSEEvent) -> bool {
             .raw_bytes
             .iter()
             .all(|byte| matches!(*byte, b'\r' | b'\n'))
-}
-
-/// Hash inference ID to UUID deterministically using MD5 (v5)
-/// Takes the full ID including prefix (e.g., "chatcmpl-abc123") and returns a stable UUID
-pub fn hash_inference_id_to_uuid(full_id: &str) -> Uuid {
-    Uuid::new_v5(&Uuid::NAMESPACE_DNS, full_id.as_bytes())
 }
 
 /// Get input bucket tag based on token count for metrics breakdown
@@ -175,9 +168,9 @@ where
     v4_saw_abort: bool,
     /// Response ID when called from Responses API (for usage tracking FK)
     response_id: Option<ResponseId>,
-    /// Id minted for this usage record when it goes to the queue sink; `None` keeps the
-    /// database write and its id.
-    minted_inference_id: Option<Uuid>,
+    /// The usage of the admitted request this stream bills; `None` keeps the database write
+    /// (a process with no usage destination).
+    usage_ticket: Option<crate::usage_sink::UsageTicket>,
     /// Canonical name of the model that served the request, for the usage message.
     model_name: String,
     /// Last finish_reason from provider (e.g., "stop", "length", "tool_calls")
@@ -203,6 +196,9 @@ where
     /// signature fetch runs while the response body is polled, after the
     /// request's own scope has ended.
     tracing_context: Option<inference_providers::tracing_context::TracingContext>,
+    /// The caller's API key, captured with the ids above: the signature write at the end
+    /// of the stream runs outside the request's scope and is made with this key.
+    caller_credential: Option<String>,
 }
 
 impl<S> InterceptStream<S>
@@ -299,6 +295,12 @@ where
                 }
             }
         };
+        // The write of the signature is made with the caller's own key.
+        let store = crate::caller_credential::with_carried(
+            self.caller_credential.clone(),
+            Some(self.request_id),
+            store,
+        );
         // Re-enter the request's ids so the fetch carries them upstream.
         match self.tracing_context {
             Some(context) => Box::pin(inference_providers::tracing_context::with_tracing_context(
@@ -412,14 +414,17 @@ where
             }
         };
 
-        let minted_inference_id = self.minted_inference_id;
+        let usage_ticket = self.usage_ticket.clone();
         let model_name = self.model_name.clone();
-        let inference_id = minted_inference_id.unwrap_or_else(|| {
-            chat_id
+        // The id the usage is recorded under: the request's; the database write of a process
+        // with no usage destination keys its row as before.
+        let inference_id = match &usage_ticket {
+            Some(ticket) => ticket.request_id(),
+            None => chat_id
                 .as_deref()
-                .map(hash_inference_id_to_uuid)
-                .unwrap_or_else(Uuid::new_v4)
-        });
+                .map(crate::usage::database_row_id)
+                .unwrap_or_else(Uuid::new_v4),
+        };
         let budget_id = self.budget_id;
 
         // Create span with full context for async task
@@ -567,7 +572,7 @@ where
                             crate::usage_sink::record(
                                 usage_service.as_ref(),
                                 usage_request,
-                                minted_inference_id,
+                                usage_ticket,
                                 &model_name,
                             )
                             .await?;
@@ -925,32 +930,15 @@ pub struct CompletionServiceImpl {
     pub usage_service: Arc<dyn UsageServiceTrait + Send + Sync>,
     pub metrics_service: Arc<dyn MetricsServiceTrait>,
     pub models_repository: Arc<dyn ModelsRepository>,
-    concurrent_counts: Cache<(Uuid, Uuid), Arc<AtomicU32>>,
-    concurrent_limit: u32,
     usage_estimate_incomplete_streams: bool,
-    /// Cache for per-organization concurrent limits (5-minute TTL)
-    org_concurrent_limits: Cache<Uuid, u32>,
     /// Cache of model resolution and of access decisions on unlisted models
     /// (30 s TTL), shared with `ModelsServiceImpl` so admin invalidation
     /// clears it.
     model_resolve_cache: crate::models::ModelResolveCache,
-    /// Repository for fetching organization concurrent limits
-    organization_limit_repository: Arc<dyn ports::OrganizationConcurrentLimitRepository>,
     /// Per-organization access to long-context tiers. `None` until
     /// `with_long_context_access`: every organization may use them.
     long_context_access: Option<Arc<crate::long_context_access::LongContextAccess>>,
 }
-
-/// TTL for organization concurrent limit cache (5 minutes)
-const ORG_LIMIT_CACHE_TTL_SECS: u64 = 300;
-
-/// TTL for concurrent count cache entries (10 minutes).
-/// Safety net: if a counter gets stuck (e.g., due to a panic or proxy not propagating
-/// client disconnection), the entry expires and is replaced with a fresh zero counter.
-///
-/// Trade-off: if legitimate long-running requests are still in-flight when the TTL fires,
-/// the limit can be temporarily exceeded until those old requests complete.
-const CONCURRENT_COUNT_TTL_SECS: u64 = 600;
 
 /// Compute a prefix hash from the first PREFIX_HASH_MESSAGES messages for cache-hit routing.
 /// We only hash text content (not image URLs) since only text lands in the KV cache.
@@ -1023,34 +1011,18 @@ impl CompletionServiceImpl {
         usage_service: Arc<dyn UsageServiceTrait + Send + Sync>,
         metrics_service: Arc<dyn MetricsServiceTrait>,
         models_repository: Arc<dyn ModelsRepository>,
-        organization_limit_repository: Arc<dyn ports::OrganizationConcurrentLimitRepository>,
     ) -> Self {
-        let concurrent_counts = Cache::builder()
-            .max_capacity(100_000)
-            .time_to_live(Duration::from_secs(CONCURRENT_COUNT_TTL_SECS))
-            .build();
-
-        // Cache for per-organization concurrent limits with 5-minute TTL
-        let org_concurrent_limits = Cache::builder()
-            .time_to_live(Duration::from_secs(ORG_LIMIT_CACHE_TTL_SECS))
-            .max_capacity(10_000)
-            .build();
-
         Self {
             inference_provider_pool,
             attestation_service,
             usage_service,
             metrics_service,
             models_repository,
-            concurrent_counts,
-            concurrent_limit: DEFAULT_CONCURRENT_LIMIT,
             usage_estimate_incomplete_streams: true,
-            org_concurrent_limits,
             // Private until `with_model_resolve_cache` shares the one owned by
             // `ModelsServiceImpl`; a private cache is NOT cleared by
             // `invalidate_models_cache`, so production wiring must call it.
             model_resolve_cache: crate::models::new_model_resolve_cache(),
-            organization_limit_repository,
             long_context_access: None,
         }
     }
@@ -1428,45 +1400,6 @@ impl CompletionServiceImpl {
             return true;
         }
         false
-    }
-
-    /// Get the concurrent request limit for an organization (cached)
-    async fn get_org_concurrent_limit(
-        &self,
-        organization_id: Uuid,
-    ) -> Result<u32, ports::CompletionError> {
-        let default_limit = self.concurrent_limit;
-        // The platform's answer for this request: no limit, or 0, is the default.
-        if let Some(policy) = crate::request_policy::current_request_policy() {
-            return Ok(match policy.concurrent_limit {
-                Some(limit) if limit > 0 => limit,
-                _ => default_limit,
-            });
-        }
-        if crate::request_policy::policy_missing("concurrent_limit") {
-            return Err(ports::CompletionError::InternalError(
-                "No platform decision for this request".to_string(),
-            ));
-        }
-        let repo = self.organization_limit_repository.clone();
-
-        Ok(self
-            .org_concurrent_limits
-            .get_with(organization_id, async move {
-                match repo.get_concurrent_limit(organization_id).await {
-                    Ok(Some(limit)) if limit > 0 => limit,
-                    Ok(_) => default_limit, // Use default if NULL or 0
-                    Err(_) => {
-                        tracing::warn!(
-                            organization_id = %organization_id,
-                            error_kind = "limit_lookup_failed",
-                            "Failed to fetch org concurrent limit, using default"
-                        );
-                        default_limit
-                    }
-                }
-            })
-            .await)
     }
 
     /// Create low-cardinality metric tags for a request
@@ -1979,50 +1912,16 @@ impl CompletionServiceImpl {
         Ok(Some(requested))
     }
 
+    /// The concurrency slot of a request. Admission enforces the organization's concurrency
+    /// (`concurrency_limited`), so nothing is counted or refused here: the slot is a private
+    /// counter its guard releases. The slot plumbing goes with dispatch from the route.
     async fn try_acquire_concurrent_slot(
         &self,
-        organization_id: Uuid,
-        model_id: Uuid,
-        model_name: &str,
+        _organization_id: Uuid,
+        _model_id: Uuid,
+        _model_name: &str,
     ) -> Result<Arc<AtomicU32>, ports::CompletionError> {
-        // Get the dynamic limit for this organization (cached with 5-min TTL)
-        let limit = self.get_org_concurrent_limit(organization_id).await?;
-
-        let counter = self
-            .concurrent_counts
-            .get_with((organization_id, model_id), async {
-                Arc::new(AtomicU32::new(0))
-            })
-            .await;
-
-        loop {
-            let current = counter.load(Ordering::Acquire);
-            if current >= limit {
-                tracing::warn!(
-                    organization_id = %organization_id,
-                    model_id = %model_id,
-                    model_name = %model_name,
-                    current_count = current,
-                    limit = limit,
-                    "Organization concurrent request limit exceeded for model"
-                );
-                let msg = format!(
-                    "Concurrent request limit exceeded for model {}. Organization limit: {} concurrent requests per model.",
-                    model_name, limit
-                );
-                self.record_error(
-                    &ports::CompletionError::RateLimitExceeded(msg.clone()),
-                    Some(model_name),
-                );
-                return Err(ports::CompletionError::RateLimitExceeded(msg));
-            }
-            if counter
-                .compare_exchange_weak(current, current + 1, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                return Ok(counter);
-            }
-        }
+        Ok(Arc::new(AtomicU32::new(1)))
     }
 
     // CLIPPY-ALLOW: InterceptStream construction needs the full tracing, billing, timing, and concurrency context at one ownership boundary.
@@ -2043,7 +1942,7 @@ impl CompletionServiceImpl {
         estimated_input_tokens: Option<u32>,
         concurrent_counter: Option<Arc<AtomicU32>>,
         response_id: Option<ResponseId>,
-        minted_inference_id: Option<Uuid>,
+        usage_ticket: Option<crate::usage_sink::UsageTicket>,
         attestation_supported: bool,
         store_provider_chat_signature: bool,
         provider_attribution: crate::usage::ProviderAttribution,
@@ -2100,7 +1999,7 @@ impl CompletionServiceImpl {
             v4_saw_end: false,
             v4_saw_abort: false,
             response_id,
-            minted_inference_id,
+            usage_ticket,
             model_name,
             last_finish_reason: None,
             last_error: None,
@@ -2113,6 +2012,7 @@ impl CompletionServiceImpl {
             provider_service_tier: None,
             latency_reporter,
             tracing_context: inference_providers::tracing_context::current_tracing_context(),
+            caller_credential: crate::caller_credential::current_caller_credential(),
         };
         Box::pin(intercepted_stream)
     }
@@ -2389,7 +2289,8 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
                 request.response_id.clone(),
                 // A stored response keeps the database write.
                 request
-                    .inference_id
+                    .usage
+                    .clone()
                     .filter(|_| request.response_id.is_none()),
                 model.attestation_supported,
                 !request.skip_provider_chat_signature,
@@ -2626,28 +2527,55 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
             };
             // The usage record of this chat waits for the signature.
             let ticket = crate::usage_sink::expect_signature(organization_id, chat_id.as_str());
-            inference_providers::tracing_context::spawn_with_tracing_context(
-                async move {
-                    let _ticket = ticket;
-                    match attestation_service
-                        .store_chat_signature_from_provider(owner, chat_id.as_str())
-                        .await
-                    {
-                        Err(e) => {
-                            tracing::error!(
-                                %organization_id,
-                                model = %model_name,
-                                error_kind = e.kind(),
-                                "Failed to store chat signature"
-                            );
-                        }
-                        Ok(()) => {
-                            tracing::debug!("Stored chat signature");
-                        }
+            // The signature is stored before the response is returned, so a client that
+            // fetches it as soon as it has the response finds it. The task is awaited,
+            // and runs to its end if the client leaves first. The fetch has the deadline
+            // a stream's end has.
+            let store = async move {
+                let _ticket = ticket;
+                match tokio::time::timeout(
+                    STREAM_SIGNATURE_STORE_TIMEOUT,
+                    attestation_service
+                        .store_stream_chat_signature_from_provider(owner, chat_id.as_str()),
+                )
+                .await
+                {
+                    Ok(Ok(())) => {
+                        tracing::debug!("Stored chat signature");
+                    }
+                    Ok(Err(e)) => {
+                        tracing::error!(
+                            %organization_id,
+                            model = %model_name,
+                            error_kind = e.kind(),
+                            "Failed to store chat signature"
+                        );
+                    }
+                    Err(_elapsed) => {
+                        tracing::error!(
+                            %organization_id,
+                            model = %model_name,
+                            error_kind = "signature_store_timeout",
+                            "Failed to store chat signature"
+                        );
+                        // A timeout cancels the store before it releases the routing pin.
+                        attestation_service
+                            .release_chat_signature_pin(chat_id.as_str())
+                            .await;
                     }
                 }
-                .instrument(tracing::Span::current()),
+            }
+            .instrument(tracing::Span::current());
+            let stored = inference_providers::tracing_context::spawn_with_tracing_context(
+                crate::caller_credential::with_carried(
+                    crate::caller_credential::current_caller_credential(),
+                    crate::request_id::current_request_id(),
+                    store,
+                ),
             );
+            if stored.await.is_err() {
+                tracing::error!(%organization_id, "Chat signature task failed");
+            }
         }
 
         // Record metrics with low-cardinality tags only
@@ -2694,21 +2622,18 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
         let input_tokens = response_with_bytes.response.usage.prompt_tokens;
         let output_tokens = response_with_bytes.response.usage.completion_tokens;
         let cache_read_tokens = response_with_bytes.response.usage.cached_tokens();
-        // Hash the full chat ID to UUID for storage, falling back to a fresh
-        // UUID if a provider returned an empty ID so billing records cannot collide.
         let provider_request_id = response_with_bytes.response.id.clone();
-        // Minted at request start for the queue sink (never for a stored response); the
-        // database write keeps the id derived from the provider's.
-        let minted_inference_id = request
-            .inference_id
+        // Taken at request start (never for a stored response). The database write of a
+        // process with no usage destination keys its row as before.
+        let usage_ticket = request
+            .usage
+            .clone()
             .filter(|_| request.response_id.is_none());
-        let inference_id = minted_inference_id.unwrap_or_else(|| {
-            if provider_request_id.trim().is_empty() {
-                Uuid::new_v4()
-            } else {
-                hash_inference_id_to_uuid(&provider_request_id)
-            }
-        });
+        let inference_id = match &usage_ticket {
+            Some(ticket) => ticket.request_id(),
+            None if provider_request_id.trim().is_empty() => Uuid::new_v4(),
+            None => crate::usage::database_row_id(&provider_request_id),
+        };
         let budget_id = budget
             .id()
             .await
@@ -2772,7 +2697,7 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
                     crate::usage::ports::InferenceType::ChatCompletion,
                 )
             },
-            minted_inference_id,
+            usage_ticket,
             &model.model_name,
         )
         .await
@@ -3102,10 +3027,6 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
     ) -> std::sync::Arc<crate::inference_provider_pool::InferenceProviderPool> {
         self.inference_provider_pool.clone()
     }
-
-    async fn invalidate_org_concurrent_limit(&self, org_id: Uuid) {
-        self.org_concurrent_limits.invalidate(&org_id).await;
-    }
 }
 
 pub use ports::*;
@@ -3217,7 +3138,7 @@ mod tests {
             v4_saw_end: false,
             v4_saw_abort: false,
             response_id: None,
-            minted_inference_id: None,
+            usage_ticket: None,
             model_name: "test-model".to_string(),
             last_finish_reason: None,
             last_error: None,
@@ -3230,6 +3151,7 @@ mod tests {
             provider_service_tier: None,
             latency_reporter: None,
             tracing_context: None,
+            caller_credential: None,
         }
     }
 
@@ -3384,11 +3306,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_minted_stream_record_is_published_under_its_minted_id() {
+    async fn a_stream_record_is_published_as_its_requests_final() {
         use crate::test_utils::CapturingUsageService;
 
         let installed = crate::usage_sink::test_support::install_sink(3);
-        let minted = Uuid::new_v4();
+        let ticket = crate::usage_sink::test_support::test_ticket(&installed);
+        let request_id = ticket.request_id();
         let service = Arc::new(CapturingUsageService::new());
         let mut stream = terminal_test_stream(vec![Ok(usage_test_chunk(
             Some("hello"),
@@ -3398,12 +3321,15 @@ mod tests {
         ))]);
         stream.usage_service = service.clone();
         stream.budget_id = None;
-        stream.minted_inference_id = Some(minted);
+        stream.organization_id = crate::usage_sink::test_support::ORG;
+        stream.usage_ticket = Some(ticket);
         assert!(stream.next().await.unwrap().is_ok());
         drop(stream);
         let sent = tokio::time::timeout(Duration::from_secs(2), async {
             loop {
-                let sent = installed.sink.sent();
+                let sent = installed
+                    .sink
+                    .sent_to(crate::usage_sink::Destination::Usage);
                 if !sent.is_empty() {
                     return sent;
                 }
@@ -3413,22 +3339,18 @@ mod tests {
         .await
         .expect("the record is published");
         assert_eq!(sent.len(), 1);
-        let cloud_platform_events::ParsedMessage::UsageV2(message) =
-            cloud_platform_events::parse_message(sent[0].as_bytes()).unwrap()
-        else {
-            panic!("version 2 message");
-        };
-        // The id minted at request start, not the one derived from the provider's.
-        assert_eq!(message.usage.inference_id, minted.to_string());
-        assert_eq!(
-            message.usage.inference_type,
-            cloud_platform_events::InferenceType::ChatCompletionStream
-        );
+        let record = crate::usage_sink::test_support::usage_of(&sent[0]);
+        // Keyed by the request, not by the provider's id.
+        assert_eq!(record.payload.request_id.0, request_id);
+        assert!(record.payload.admission.is_final);
+        assert_eq!(record.payload.meters[0].qty, 42);
+        assert_eq!(record.payload.meters[1].qty, 11);
         assert!(service.get_requests().is_empty(), "exactly one writer");
     }
 
     #[tokio::test]
-    async fn a_stream_record_without_a_minted_id_keeps_the_derived_id_when_no_queue_is_installed() {
+    async fn a_stream_record_keys_its_database_row_by_the_provider_id_when_no_destination_is_installed(
+    ) {
         use crate::test_utils::CapturingUsageService;
 
         let service = Arc::new(CapturingUsageService::new());
@@ -3445,7 +3367,7 @@ mod tests {
         let requests = recorded_usage(&service).await;
         assert_eq!(
             requests[0].inference_id,
-            Some(hash_inference_id_to_uuid("chat-usage-test"))
+            Some(crate::usage::database_row_id("chat-usage-test"))
         );
     }
 
@@ -3540,7 +3462,7 @@ mod tests {
         );
         assert_eq!(
             requests[0].inference_id,
-            Some(hash_inference_id_to_uuid("chat-usage-test"))
+            Some(crate::usage::database_row_id("chat-usage-test"))
         );
         assert_eq!(
             requests[0].stop_reason,
@@ -4412,7 +4334,7 @@ mod tests {
             v4_saw_end: false,
             v4_saw_abort: false,
             response_id: None,
-            minted_inference_id: None,
+            usage_ticket: None,
             model_name: "test-model".to_string(),
             last_finish_reason: None,
             last_error: None,
@@ -4425,6 +4347,7 @@ mod tests {
             provider_service_tier: None,
             latency_reporter: None,
             tracing_context: None,
+            caller_credential: None,
         };
 
         // Consume both provider chunks, then verify the usage dimensions captured
@@ -4599,7 +4522,7 @@ mod tests {
             v4_saw_end: false,
             v4_saw_abort: false,
             response_id: None,
-            minted_inference_id: None,
+            usage_ticket: None,
             model_name: "test-model".to_string(),
             last_finish_reason: None,
             last_error: None,
@@ -4612,6 +4535,7 @@ mod tests {
             provider_service_tier: None,
             latency_reporter: None,
             tracing_context: None,
+            caller_credential: None,
         };
         let _ = intercept_stream.collect::<Vec<_>>().await;
         // Wait for the fire-and-forget usage/metrics task spawned in Drop to finish.
@@ -4769,7 +4693,7 @@ mod tests {
             v4_saw_end: false,
             v4_saw_abort: false,
             response_id: None,
-            minted_inference_id: None,
+            usage_ticket: None,
             model_name: "test-model".to_string(),
             last_finish_reason: None,
             last_error: None,
@@ -4782,6 +4706,7 @@ mod tests {
             provider_service_tier: None,
             latency_reporter: None,
             tracing_context: None,
+            caller_credential: None,
         };
 
         // Consume the stream
@@ -4911,7 +4836,7 @@ mod tests {
             v4_saw_end: false,
             v4_saw_abort: false,
             response_id: None,
-            minted_inference_id: None,
+            usage_ticket: None,
             model_name: "test-model".to_string(),
             last_finish_reason: None,
             last_error: None,
@@ -4924,6 +4849,7 @@ mod tests {
             provider_service_tier: None,
             latency_reporter: None,
             tracing_context: None,
+            caller_credential: None,
         };
 
         let _ = intercept_stream.collect::<Vec<_>>().await;
@@ -4940,148 +4866,6 @@ mod tests {
             req.avg_itl_ms.is_none(),
             "avg_itl_ms should be None for single chunk, got {:?}",
             req.avg_itl_ms
-        );
-    }
-
-    #[tokio::test]
-    async fn test_concurrent_limit_state() {
-        let cache: Cache<(Uuid, Uuid), Arc<AtomicU32>> =
-            Cache::builder().max_capacity(1000).build();
-
-        let org_id = Uuid::new_v4();
-        let model_id = Uuid::new_v4();
-        let key = (org_id, model_id);
-        let limit: u32 = 3;
-
-        let mut counters = Vec::new();
-        for i in 0..3 {
-            let counter = cache
-                .get_with(key, async { Arc::new(AtomicU32::new(0)) })
-                .await;
-            loop {
-                let current = counter.load(Ordering::Acquire);
-                assert!(
-                    current < limit,
-                    "Request {} should be under limit, got count {}",
-                    i,
-                    current
-                );
-                if counter
-                    .compare_exchange_weak(
-                        current,
-                        current + 1,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    )
-                    .is_ok()
-                {
-                    break;
-                }
-            }
-            counters.push(counter);
-        }
-
-        // 4th request should be over limit
-        let counter = cache
-            .get_with(key, async { Arc::new(AtomicU32::new(0)) })
-            .await;
-        let current = counter.load(Ordering::Acquire);
-        assert!(
-            current >= limit,
-            "4th request should be over limit, got count {}",
-            current
-        );
-
-        // Release one slot
-        counters[0].fetch_sub(1, Ordering::Release);
-
-        // Now another request should succeed
-        let counter = cache
-            .get_with(key, async { Arc::new(AtomicU32::new(0)) })
-            .await;
-        let current = counter.load(Ordering::Acquire);
-        assert!(
-            current < limit,
-            "Request after release should succeed, got count {}",
-            current
-        );
-    }
-
-    #[tokio::test]
-    async fn test_concurrent_limit_different_orgs_and_models_independent() {
-        let cache: Cache<(Uuid, Uuid), Arc<AtomicU32>> =
-            Cache::builder().max_capacity(1000).build();
-
-        let org1 = Uuid::new_v4();
-        let org2 = Uuid::new_v4();
-        let model_a = Uuid::new_v4();
-        let model_b = Uuid::new_v4();
-
-        // Fill up org1 + model_a's limit
-        let counter1 = cache
-            .get_with((org1, model_a), async { Arc::new(AtomicU32::new(0)) })
-            .await;
-        counter1.fetch_add(64, Ordering::AcqRel);
-
-        // org1 + model_b should still be able to make requests (different model)
-        let counter2 = cache
-            .get_with((org1, model_b), async { Arc::new(AtomicU32::new(0)) })
-            .await;
-        let current = counter2.load(Ordering::Acquire);
-        assert_eq!(
-            current, 0,
-            "org1+model_b should start at 0, got {}",
-            current
-        );
-
-        // org2 + model_a should still be able to make requests (different org)
-        let counter3 = cache
-            .get_with((org2, model_a), async { Arc::new(AtomicU32::new(0)) })
-            .await;
-        let current = counter3.load(Ordering::Acquire);
-        assert_eq!(
-            current, 0,
-            "org2+model_a should start at 0, got {}",
-            current
-        );
-    }
-
-    /// Mirrors the cache shape used by `CompletionServiceImpl::org_concurrent_limits`
-    /// and `get_org_concurrent_limit`: `moka::future::Cache<Uuid, u32>` populated
-    /// via `get_with` (load-on-miss with the closure return becoming the cached
-    /// value). Asserts that `Cache::invalidate(&key)` forces the next `get_with`
-    /// call to re-run its loader — which is exactly the contract
-    /// `invalidate_org_concurrent_limit` relies on for admin PATCHes to take
-    /// effect immediately instead of waiting for the 5-minute TTL.
-    #[tokio::test]
-    async fn test_org_concurrent_limit_cache_invalidates() {
-        let cache: Cache<Uuid, u32> = Cache::builder()
-            .time_to_live(Duration::from_secs(ORG_LIMIT_CACHE_TTL_SECS))
-            .max_capacity(10_000)
-            .build();
-
-        let org_id = Uuid::new_v4();
-
-        // First load: repo returns 64 (default).
-        let v = cache.get_with(org_id, async { 64u32 }).await;
-        assert_eq!(v, 64);
-
-        // Second call with a different loader return — should still hit the
-        // cached 64 because the entry is alive.
-        let v = cache.get_with(org_id, async { 2u32 }).await;
-        assert_eq!(
-            v, 64,
-            "stale cached value should survive without invalidate"
-        );
-
-        // Simulate admin PATCH writing a new limit to the DB and the service
-        // invalidating the cache. After this, the next get_with must re-load.
-        cache.invalidate(&org_id).await;
-
-        let v = cache.get_with(org_id, async { 2u32 }).await;
-        assert_eq!(
-            v, 2,
-            "after invalidate, next get_with should run the loader and pick up the new value"
         );
     }
 
@@ -5133,7 +4917,7 @@ mod tests {
                 v4_saw_end: false,
                 v4_saw_abort: false,
                 response_id: None,
-                minted_inference_id: None,
+                usage_ticket: None,
                 model_name: "test-model".to_string(),
                 last_finish_reason: None,
                 last_error: None,
@@ -5146,6 +4930,7 @@ mod tests {
                 provider_service_tier: None,
                 latency_reporter: None,
                 tracing_context: None,
+                caller_credential: None,
             };
             // InterceptStream goes out of scope here and Drop is called
         }
@@ -6303,7 +6088,6 @@ mod tests {
     impl crate::attestation::ports::AttestationServiceTrait for SpyAttestationService {
         async fn get_chat_signature(
             &self,
-            _owner: crate::attestation::SignatureOwner,
             _chat_id: &str,
             _signing_algo: Option<String>,
         ) -> Result<crate::attestation::SignatureLookupResult, crate::attestation::AttestationError>

@@ -27,11 +27,6 @@ use crate::{
     inference_provider_pool::InferenceProviderPool,
     metrics::MetricsServiceTrait,
     models::{ModelWithPricing, ModelsRepository},
-    usage::{
-        InferenceCost, InferenceUsageHistoryQuery, InferenceUsageReportRow,
-        OrganizationBalanceInfo, RecordUsageDbRequest, UsageByModelEntry, UsageLogEntry,
-        UsageRepository,
-    },
 };
 
 /// One stored row. `owner` is `None` for a row stored before owners were
@@ -232,69 +227,6 @@ impl MetricsServiceTrait for NoopMetricsService {
     fn record_histogram(&self, _name: &str, _value: f64, _tags: &[&str]) {}
 }
 
-struct NoopUsageRepository;
-
-#[async_trait]
-impl UsageRepository for NoopUsageRepository {
-    async fn record_usage(&self, _request: RecordUsageDbRequest) -> anyhow::Result<UsageLogEntry> {
-        anyhow::bail!("unused")
-    }
-
-    async fn get_balance(
-        &self,
-        _organization_id: Uuid,
-    ) -> anyhow::Result<Option<OrganizationBalanceInfo>> {
-        Ok(None)
-    }
-
-    async fn get_usage_history(
-        &self,
-        _organization_id: Uuid,
-        _limit: Option<i64>,
-        _offset: Option<i64>,
-    ) -> anyhow::Result<(Vec<UsageLogEntry>, i64)> {
-        Ok((Vec::new(), 0))
-    }
-
-    async fn get_usage_history_by_api_key(
-        &self,
-        _api_key_id: Uuid,
-        _credit_type: Option<&str>,
-        _limit: Option<i64>,
-        _offset: Option<i64>,
-    ) -> anyhow::Result<(Vec<UsageLogEntry>, i64)> {
-        Ok((Vec::new(), 0))
-    }
-
-    async fn get_api_key_spend(&self, _api_key_id: Uuid) -> anyhow::Result<i64> {
-        Ok(0)
-    }
-
-    async fn get_costs_by_inference_ids(
-        &self,
-        _organization_id: Uuid,
-        _inference_ids: Vec<Uuid>,
-    ) -> anyhow::Result<Vec<InferenceCost>> {
-        Ok(Vec::new())
-    }
-
-    async fn get_usage_by_model(
-        &self,
-        _organization_id: Uuid,
-        _start_date: jiff::Timestamp,
-        _end_date: Option<jiff::Timestamp>,
-    ) -> anyhow::Result<Vec<UsageByModelEntry>> {
-        Ok(Vec::new())
-    }
-
-    async fn list_inference_usage_history(
-        &self,
-        _query: InferenceUsageHistoryQuery,
-    ) -> anyhow::Result<(Vec<InferenceUsageReportRow>, i64)> {
-        Ok((Vec::new(), 0))
-    }
-}
-
 /// Pool with a chat_id already pinned to a recording `MockProvider`, matching
 /// the state a gateway-signed stream is in when its end-of-stream tail runs.
 async fn pool_with_pinned_chat(chat_id: &str) -> (Arc<InferenceProviderPool>, Arc<MockProvider>) {
@@ -320,7 +252,6 @@ pub(super) fn lifecycle_service(
         models_repository: Arc::new(EmptyModelsRepository),
         model_resolve_cache: crate::models::new_model_resolve_cache(),
         metrics_service: Arc::new(NoopMetricsService),
-        usage_repository: Arc::new(NoopUsageRepository),
         vpc_info: None,
         tls_cert_fingerprint: None,
         ed25519_signing_key: Arc::new(ed25519_signing_key),
@@ -572,7 +503,7 @@ async fn owner_can_read_its_signature() {
 
     for algo in ["ecdsa", "ed25519"] {
         match service
-            .get_chat_signature(owner(), chat_id, Some(algo.to_string()))
+            .get_chat_signature(chat_id, Some(algo.to_string()))
             .await
         {
             Ok(SignatureLookupResult::Found(signature)) => {
@@ -591,34 +522,6 @@ fn assert_found_text(result: Result<SignatureLookupResult, AttestationError>, te
     }
 }
 
-/// Signatures are public verification material: any workspace holding the id
-/// can read one, whichever workspace stored it.
-#[tokio::test]
-async fn another_owner_can_read_the_signature() {
-    let chat_id = "chatcmpl-owner-other-read";
-    let repository = RecordingRepository::default();
-    let service = service_without_pins(&repository);
-    store_gateway(&service, owner(), chat_id).await;
-
-    assert_found_text(
-        service
-            .get_chat_signature(other_owner(), chat_id, None)
-            .await,
-        "req-hash:resp-hash",
-    );
-    // Same organization, different workspace.
-    let sibling_workspace = SignatureOwner {
-        workspace_id: Uuid::from_u128(99),
-        ..owner()
-    };
-    assert_found_text(
-        service
-            .get_chat_signature(sibling_workspace, chat_id, Some("ed25519".to_string()))
-            .await,
-        "req-hash:resp-hash",
-    );
-}
-
 #[tokio::test]
 async fn legacy_signature_without_owner_is_readable() {
     let chat_id = "chatcmpl-owner-legacy";
@@ -635,16 +538,7 @@ async fn legacy_signature_without_owner_is_readable() {
     );
     let service = service_without_pins(&repository);
 
-    assert_found_text(
-        service.get_chat_signature(owner(), chat_id, None).await,
-        "legacy",
-    );
-    assert_found_text(
-        service
-            .get_chat_signature(other_owner(), chat_id, None)
-            .await,
-        "legacy",
-    );
+    assert_found_text(service.get_chat_signature(chat_id, None).await, "legacy");
 }
 
 #[tokio::test]
@@ -670,19 +564,16 @@ async fn another_owner_cannot_replace_a_stored_signature() {
         assert_eq!(row_owner, Some(owner()), "ownership must not move");
         assert_eq!(signature.text, "req-hash:resp-hash", "content unchanged");
     }
-    // The other owner still reads the original signature, not its own.
+    // A read returns the original signature, not the rejected one.
     assert_found_text(
-        service
-            .get_chat_signature(other_owner(), chat_id, None)
-            .await,
+        service.get_chat_signature(chat_id, None).await,
         "req-hash:resp-hash",
     );
 }
 
-/// A provider that never signs keeps the existing `SIGNATURE_UNSUPPORTED`
-/// answer for every caller, as signature reads are not owner-scoped.
+/// A provider that never signs keeps the existing `SIGNATURE_UNSUPPORTED` answer.
 #[tokio::test]
-async fn pinned_provider_without_signatures_is_unsupported_for_any_caller() {
+async fn pinned_provider_without_signatures_is_unsupported() {
     let chat_id = "chatcmpl-owner-unsupported";
     let pool = Arc::new(InferenceProviderPool::new(
         None,
@@ -693,13 +584,11 @@ async fn pinned_provider_without_signatures_is_unsupported_for_any_caller() {
         .await;
     let service = lifecycle_service(Arc::new(RecordingRepository::default()), pool);
 
-    for caller in [owner(), other_owner()] {
-        match service.get_chat_signature(caller, chat_id, None).await {
-            Ok(SignatureLookupResult::Unavailable { error_code, .. }) => {
-                assert_eq!(error_code, SIGNATURE_UNSUPPORTED);
-            }
-            _ => panic!("expected SIGNATURE_UNSUPPORTED"),
+    match service.get_chat_signature(chat_id, None).await {
+        Ok(SignatureLookupResult::Unavailable { error_code, .. }) => {
+            assert_eq!(error_code, SIGNATURE_UNSUPPORTED);
         }
+        _ => panic!("expected SIGNATURE_UNSUPPORTED"),
     }
 }
 
@@ -718,8 +607,6 @@ async fn ordinary_miss_is_not_found() {
     let service = lifecycle_service(Arc::new(RecordingRepository::default()), pool);
 
     for chat_id in ["chatcmpl-owner-unknown", pinned_chat_id] {
-        for caller in [owner(), other_owner()] {
-            assert_not_found(service.get_chat_signature(caller, chat_id, None).await);
-        }
+        assert_not_found(service.get_chat_signature(chat_id, None).await);
     }
 }

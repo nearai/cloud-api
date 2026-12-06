@@ -673,8 +673,9 @@ fn usage_not_recorded_response() -> axum::response::Response {
         .into_response()
 }
 
-/// Keep `Inference-Id` as one UUID for existing clients. A completed
-/// multi-round JSON response also exposes every usage-row ID in order.
+/// Set the usage-row ids of a response. The ingress middleware overwrites
+/// `Inference-Id` with the request id, so only `Inference-Ids` (every usage-row
+/// id of a completed multi-round JSON response, in order) reaches the client.
 fn insert_inference_id_header(headers: &mut HeaderMap, inference_ids: &[Uuid]) {
     let Some(first_id) = inference_ids.first() else {
         return;
@@ -935,6 +936,7 @@ fn signed_response_sse_stream(
     // The body is polled outside the request's scope; the platform stores the response
     // signature with the caller's key, so it is taken here.
     let caller = services::caller_credential::current_caller_credential();
+    let request_id = services::request_id::current_request_id();
     Box::pin(futures::stream::unfold(
         state,
         move |(mut stream, mut adapter, mut signature_state, ended)| {
@@ -993,13 +995,7 @@ fn signed_response_sse_stream(
                         request_hash,
                         response_hash,
                     );
-                    match caller {
-                        Some(token) => {
-                            services::caller_credential::with_caller_credential(token, persist)
-                                .await
-                        }
-                        None => persist.await,
-                    }
+                    services::caller_credential::with_carried(caller, request_id, persist).await;
                 }
 
                 Some((
@@ -1050,7 +1046,7 @@ pub async fn response_history_gone() -> axum::response::Response {
     responses(
         (
             status = 200,
-            description = "Polymorphic success response. For non-OpenAI models, the typed adapter returns ResponseObject metadata with client-managed function/custom call items, and optional namespaces as JSON for non-streaming requests. Canonical openai/ models forward the provider-native response shape, including native reasoning, web_search_call items, and search citations or sources returned by the provider. Streaming requests use text/event-stream on either path. Inference-Id is one UUID for POST /v1/billing/costs. A response whose usage cannot be confirmed is returned as a server error or ends with response.failed.",
+            description = "Polymorphic success response. For non-OpenAI models, the typed adapter returns ResponseObject metadata with client-managed function/custom call items, and optional namespaces as JSON for non-streaming requests. Canonical openai/ models forward the provider-native response shape, including native reasoning, web_search_call items, and search citations or sources returned by the provider. Streaming requests use text/event-stream on either path. Inference-Id is the request id of the call, the same as x-request-id. A response whose usage cannot be confirmed is returned as a server error or ends with response.failed.",
             content(
                 (serde_json::Value = "application/json"),
                 ("text/event-stream")
@@ -1453,7 +1449,6 @@ mod tests {
     impl AttestationServiceTrait for RecordingAttestationService {
         async fn get_chat_signature(
             &self,
-            _owner: SignatureOwner,
             _chat_id: &str,
             _signing_algo: Option<String>,
         ) -> Result<SignatureLookupResult, AttestationError> {
@@ -1959,64 +1954,6 @@ mod tests {
             unimplemented!()
         }
 
-        async fn get_balance(
-            &self,
-            _organization_id: Uuid,
-        ) -> Result<Option<services::usage::OrganizationBalanceInfo>, services::usage::UsageError>
-        {
-            unimplemented!()
-        }
-
-        async fn get_usage_history(
-            &self,
-            _organization_id: Uuid,
-            _limit: Option<i64>,
-            _offset: Option<i64>,
-        ) -> Result<(Vec<services::usage::UsageLogEntry>, i64), services::usage::UsageError>
-        {
-            unimplemented!()
-        }
-
-        async fn get_limit(
-            &self,
-            _organization_id: Uuid,
-        ) -> Result<Option<services::usage::OrganizationLimit>, services::usage::UsageError>
-        {
-            unimplemented!()
-        }
-
-        async fn get_credit_limits(
-            &self,
-            _organization_id: Uuid,
-        ) -> Result<Vec<services::usage::OrganizationCreditLimit>, services::usage::UsageError>
-        {
-            unimplemented!()
-        }
-
-        async fn get_usage_history_by_api_key(
-            &self,
-            _api_key_id: Uuid,
-            _credit_type: Option<&str>,
-            _limit: Option<i64>,
-            _offset: Option<i64>,
-        ) -> Result<(Vec<services::usage::UsageLogEntry>, i64), services::usage::UsageError>
-        {
-            unimplemented!()
-        }
-
-        async fn get_api_key_usage_history_with_permissions(
-            &self,
-            _workspace_id: Uuid,
-            _api_key_id: Uuid,
-            _user_id: Uuid,
-            _credit_type: Option<&str>,
-            _limit: Option<i64>,
-            _offset: Option<i64>,
-        ) -> Result<(Vec<services::usage::UsageLogEntry>, i64), services::usage::UsageError>
-        {
-            unimplemented!()
-        }
-
         async fn get_costs_by_inference_ids(
             &self,
             organization_id: Uuid,
@@ -2047,27 +1984,10 @@ mod tests {
                 })
                 .collect())
         }
-
-        async fn get_usage_by_model(
-            &self,
-            _organization_id: Uuid,
-            _start_date: jiff::Timestamp,
-            _end_date: Option<jiff::Timestamp>,
-        ) -> Result<Vec<services::usage::UsageByModelEntry>, services::usage::UsageError> {
-            unimplemented!()
-        }
-
-        async fn list_inference_usage_history(
-            &self,
-            _query: services::usage::InferenceUsageHistoryQuery,
-        ) -> Result<(Vec<services::usage::InferenceUsageReportRow>, i64), services::usage::UsageError>
-        {
-            unimplemented!()
-        }
     }
 
     fn inference_id(provider_id: &str) -> Uuid {
-        services::completions::hash_inference_id_to_uuid(provider_id)
+        services::usage::database_row_id(provider_id)
     }
 
     /// Billing for a response served by two inference rounds.

@@ -8,11 +8,11 @@ use utoipa::{Modify, OpenApi};
 #[openapi(
     info(
         title = "NEAR AI Cloud API",
-        description = "A comprehensive cloud API for AI model inference, temporary confidential-data migration views, and organization administration.\n\n## Authentication\n\nThis API supports four authentication methods:\n\n1. **Access Token (JWT)**: Use `Authorization: Bearer <jwt_token>` with a short-lived JWT access token for most API endpoints. Obtain this by calling POST /users/me/access_tokens with a refresh token.\n2. **Refresh Token**: Use `Authorization: Bearer <refresh_token>` (prefix: `rt_`) only with POST /users/me/access_tokens to create new JWT access tokens. Obtained from OAuth login.\n3. **API Key (Programmatic Access)**: Use `Authorization: Bearer sk-<api_key>` with an API key (prefix: `sk-`).\n4. **Admin Access Token**: Use `Authorization: Bearer adm_<token>` with approved admin operations. `read_only` permits explicitly approved reads across organizations; `read_write` preserves admin-token write access.\n\nClick the **Authorize** button above to configure authentication.
+        description = "A cloud API for AI model inference.\n\n## Authentication\n\nInference endpoints authenticate with an API key: `Authorization: Bearer sk-<api_key>` (prefix: `sk-`).\n\nClick the **Authorize** button above to configure authentication.
 
-## Deprecations
+## Removed endpoints
 
-Operations marked deprecated (account, organization, workspace, API key, usage, billing, service pricing, staking and admin endpoints) are moving to cloud-platform at the same path. Feature-request and catalog-administration endpoints have moved and are no longer served here. The cloud-platform base URL has not been published yet, and behaviour may differ in edge cases. Inference and content endpoints (chat completions, responses, conversations, embeddings, images, audio, files, attestation) are unaffected.",
+Account, organization, workspace, API key, usage, billing and service endpoints, together with sign-in and access-token creation, are served by cloud-platform at the same paths. This API answers them with `410 Gone`. The Files endpoints are retired and answer `404`. `POST /v1/check_api_key` is deprecated and is moving to cloud-platform. Inference endpoints (chat completions, responses, embeddings, images, audio, attestation) are served here.",
         version = "1.0.0",
         contact(
             name = "NEAR AI Team",
@@ -31,29 +31,12 @@ Operations marked deprecated (account, organization, workspace, API key, usage, 
         (name = "Score", description = "Text similarity scoring endpoints"),
         (name = "Privacy", description = "Privacy classification (PII span detection) endpoints"),
         (name = "Models", description = "Public model catalog and information"),
-        (name = "Files", description = "Temporary authenticated, workspace-scoped migration access for export and account deletion. Only `GET /v1/files`, `GET /v1/files/{file_id}`, `GET /v1/files/{file_id}/content`, and `DELETE /v1/files/{file_id}` are available. Upload and every other mutation return `410 Gone`; this surface will be removed after data migration. Migration responses use `Cache-Control: no-store`."),
         (name = "Responses", description = "Stateless response inference. Both paths normalize omitted or null `store` to `false` and reject `store: true`. Raw request/response content, response items, and history are not persisted. Clients must include any prior context in each request. Canonical `openai/` models use one upstream native Responses request after alias resolution. Other models use the typed adapter.\n\nBoth paths accept client-managed `function` and `custom` tools, including tools grouped in a `namespace`, and leading developer `additional_tools` declarations. Cloud returns calls without executing them; clients replay each `function_call` or `custom_tool_call` with its matching output and caller-managed history. Preserve `call_id`, names, namespaces, raw arguments or custom input, and provider metadata such as `thought_signature`. The typed replay path accepts assistant `output_text` parts and plaintext `reasoning` items, using reasoning content or its summary as prior assistant context. Encrypted-only reasoning requires a native Responses backend. The typed adapter supports text custom tools and the Codex `exec` Lark source grammar; other grammars require a native backend.\n\nEach generated item has its own `output_index`. Tool calls finish with `response.output_item.done`; a successful model turn ends with `response.completed`, including when tools await client execution. Reasoning uses `response.reasoning_text.delta`; failures expose `response.error` in `response.failed` and preserve partial usage.\n\nThe typed adapter does not execute search: a request that declares `web_search` or `web_context_search` returns 400 with `param: \"tools\"`. On the typed path, completed `web_search_call` output markers may accompany replayed assistant text. Native Responses accepts top-level `web_search`, executed by the upstream provider without a Cloud search loop, and a top-level `tool_search` tool with `execution: \"client\"`. Replayed `tool_search_call` and `tool_search_output` items are forwarded unchanged; tools loaded by a `tool_search_output` must be client-managed `function`, `custom`, or `namespace` tools. Hosted tool search and typed-adapter `tool_search` are rejected. Complete native `web_search_call` replay items, search configuration, and `include` are forwarded unchanged; provider-returned search citations and sources retain their native shape. `file_search`, `code_interpreter`, and `computer` are unsupported. MCP tools are no longer supported: a request that declares an `mcp` tool returns 400 with `param: \"tools\"`. Image-generation/editing models are rejected on both paths. Use `/v1/images/*` for image generation/editing. Existing completed-response gateway attestation is preserved best-effort: when the signature write succeeds, `GET /v1/signature/resp_*` retrieves signatures over SHA-256 request/response digests, never raw content. Interrupted streams create no `resp_*` attestation record or legacy disconnect fallback. Responses rejects conversation linkage, response history, and file input; the separate Conversation and File endpoints are not part of Responses inference."),
-        (name = "Organizations", description = "Organization management"),
-        (name = "Workspaces", description = "Workspace and API key management"),
-        (name = "Users", description = "User profile and token management"),
-        (name = "Usage", description = "Usage tracking and billing information"),
-        (name = "Billing", description = "Billing costs endpoint (HuggingFace integration)"),
         (name = "Health", description = "Health check endpoints"),
         (name = "Attestation", description = "Attestation and verification endpoints"),
         (name = "Gateway", description = "Model gateway integration endpoints"),
-        (name = "Admin", description = "Administrative endpoints (admin access required)"),
-        (name = "Services", description = "Public platform services and their pricing"),
     ),
     paths(
-        crate::database_encryption::get_keys,
-        crate::object_encryption::get_keys,
-        crate::object_encryption::scan,
-        crate::object_encryption::create_job,
-        crate::object_encryption::get_job,
-        crate::object_encryption::cancel_job,
-        crate::object_encryption::verify,
-        crate::database_encryption::create_job,
-        crate::database_encryption::verify,
         // Chat completion endpoints (most important for users)
         crate::routes::completions::chat_completions,
         crate::routes::completions::image_generations,
@@ -69,44 +52,10 @@ Operations marked deprecated (account, organization, workspace, API key, usage, 
         // Model endpoints (public model catalog)
         crate::routes::models::list_models,
         crate::routes::models::get_model_by_name,
-        // Temporary File migration routes
-        crate::routes::files::list_files,
-        crate::routes::files::get_file,
-        crate::routes::files::get_file_content,
-        crate::routes::files::delete_file,
         // Response endpoints
         crate::routes::responses::create_response,
-        // Organization endpoints
-        crate::routes::organizations::list_organizations,
-        crate::routes::organizations::create_organization,
-        // Workspace endpoints
-        crate::routes::workspaces::create_workspace,
-        crate::routes::workspaces::list_organization_workspaces,
-        crate::routes::workspaces::create_workspace_api_key,
-        crate::routes::workspaces::list_workspace_api_keys,
-        crate::routes::workspaces::revoke_workspace_api_key,
-        crate::routes::workspaces::update_api_key_spend_limit,
-        crate::routes::workspaces::update_workspace_api_key,
-        // Users endpoints
-        crate::routes::users::create_access_token,
-        // Usage endpoints
-        crate::routes::usage::get_organization_balance,
-        crate::routes::usage::get_organization_usage_history,
-        crate::routes::usage::get_organization_usage_by_model,
-        crate::routes::usage::get_api_key_usage_history,
-        crate::routes::usage::get_user_organization_metrics,
-        crate::routes::usage::get_user_organization_timeseries,
         // Gateway endpoints (model gateway integration)
-        crate::routes::gateway::check_api_key,
-        // Billing endpoints (HuggingFace integration)
-        crate::routes::billing::get_billing_costs,
-        // Admin endpoints (less frequently used)
-        crate::routes::credit_transfers::create,
-        crate::routes::credit_transfers::history,
-        crate::routes::credit_transfers::capacity,
-        crate::routes::admin::get_infra_summary,
-        crate::routes::services::list_services,
-        crate::routes::services::get_service_by_name,
+        crate::cloud_platform::check_api_key_from_cloud_platform,
         // Health check endpoint
         crate::routes::health::health_check,
         // Attestation endpoints
@@ -119,13 +68,6 @@ Operations marked deprecated (account, organization, workspace, API key, usage, 
         schemas(
             // Health check models
             crate::routes::health::HealthResponse,
-            // List query parameter enums: utoipa does not collect types used only in `params`
-            crate::routes::organizations::OrganizationOrderBy,
-            crate::routes::organizations::OrganizationOrderDirection,
-            crate::routes::workspaces::WorkspaceOrderBy,
-            crate::routes::workspaces::WorkspaceOrderDirection,
-            crate::routes::workspaces::ApiKeyOrderBy,
-            crate::routes::workspaces::ApiKeyOrderDirection,
             // Core API models
             ChatCompletionRequest, ChatCompletionResponse, Message, CompletionUsage,
             CompletionRequest, CompletionPrompt, StopSequences, CompletionResponse,
@@ -140,22 +82,6 @@ Operations marked deprecated (account, organization, workspace, API key, usage, 
             RerankRequest, RerankResponse, RerankResult, RerankUsage,
             // Score models
             ScoreRequest, ScoreResponse,
-            // Organization models
-            CreateOrganizationRequest, OrganizationResponse,
-            CreateApiKeyRequest, ApiKeyResponse,
-            UpdateApiKeySpendLimitRequest, UpdateApiKeyRequest,
-            // Workspace models
-            crate::routes::workspaces::CreateWorkspaceRequest,
-            crate::routes::workspaces::WorkspaceResponse,
-            MemberRole,
-            // Users models
-            UserResponse,
-            RefreshTokenResponse,
-            AccessAndRefreshTokenResponse,
-            PublicUserResponse,
-            AdminUserResponse,
-            // Temporary File migration models
-            FileUploadResponse, FileListResponse, FileDeleteResponse,
             // Response models
             crate::routes::responses::StatelessCreateResponseRequestSchema, ResponseObject,
             // Attestation models
@@ -172,119 +98,19 @@ Operations marked deprecated (account, organization, workspace, API key, usage, 
             // Model pricing models
             ModelListResponse, ModelWithPricing, UpcomingPricing,
             DecimalPrice, ModelMetadata, CreditType,
-            ServiceResponse, ServiceListResponse,
-            // Usage tracking models
-            crate::routes::usage::OrganizationBalanceResponse,
-            crate::routes::usage::UsageHistoryResponse,
-            crate::routes::usage::UsageHistoryEntryResponse,
-            crate::routes::usage::UsageByModelResponse,
-            crate::routes::usage::UsageByModelEntryResponse,
             crate::routes::internal_usage::RecordUsageResponse,
-            crate::routes::usage::UserOrganizationMetrics,
-            crate::routes::usage::UserMetricsSummary,
-            crate::routes::usage::UserModelMetrics,
-            crate::routes::usage::UserWorkspaceMetrics,
-            crate::routes::usage::UserTimeSeriesMetrics,
-            crate::routes::usage::UserTimeSeriesPoint,
             // Gateway models
             crate::routes::gateway::CheckApiKeyResponse,
-            // Billing models (HuggingFace integration)
-            crate::routes::billing::BillingCostsRequest,
-            crate::routes::billing::BillingCostsResponse,
-            crate::routes::billing::RequestCost,
             // Organization metrics (admin)
-            services::admin::InfraSummary,
-            services::admin::ModelGpuAllocation,
         ),
     ),
     modifiers(
         &SecurityAddon,
-        &AdminPermissionsAddon,
         &DeprecatedRoutesAddon
     )
     // No servers - let client determine the URL dynamically
 )]
 pub struct ApiDoc;
-
-/// Keep endpoint permission documentation tied to the authorization registry.
-struct AdminPermissionsAddon;
-
-impl Modify for AdminPermissionsAddon {
-    fn modify(&self, openapi: &mut utoipa::openapi::OpenApi) {
-        use crate::middleware::admin_policy::{admin_operation, AdminOperation};
-        use axum::http::Method;
-        use utoipa::openapi::security::SecurityRequirement;
-        use utoipa::openapi::{ContentBuilder, Ref, RefOr, ResponseBuilder};
-
-        if let Some(components) = openapi.components.as_mut() {
-            components.add_security_scheme(
-                "admin_token",
-                SecurityScheme::Http(
-                    HttpBuilder::new()
-                        .scheme(HttpAuthScheme::Bearer)
-                        .bearer_format("adm_")
-                        .description(Some("Opaque admin access token. Permission is immutable and applies across organizations: read_only allows approved reads; read_write allows admin mutations. Both require the creator to remain an admin. Usage bookkeeping and audit logging remain enabled."))
-                        .build(),
-                ),
-            );
-        }
-        for (path, item) in &mut openapi.paths.paths {
-            if !path.starts_with("/v1/admin/") {
-                continue;
-            }
-            for (method, operation) in [
-                (Method::GET, &mut item.get),
-                (Method::HEAD, &mut item.head),
-                (Method::POST, &mut item.post),
-                (Method::PUT, &mut item.put),
-                (Method::PATCH, &mut item.patch),
-                (Method::DELETE, &mut item.delete),
-                (Method::OPTIONS, &mut item.options),
-                (Method::TRACE, &mut item.trace),
-            ] {
-                let Some(operation) = operation else { continue };
-                let policy = admin_operation(&method, path);
-                let description = match policy {
-                    AdminOperation::Read => "Admin permissions: admin session, read_write token, or read_only token. Approved read across organizations; does not mutate business state.",
-                    AdminOperation::Write => "Admin permissions: admin session or read_write token. A read_only token receives HTTP 403 with error.type insufficient_permissions before the handler runs.",
-                };
-                let existing = operation.description.get_or_insert_default();
-                if !existing.is_empty() {
-                    existing.push_str("\n\n");
-                }
-                existing.push_str(description);
-                operation.security = Some(vec![
-                    SecurityRequirement::new("session_token", Vec::<String>::new()),
-                    SecurityRequirement::new("admin_token", Vec::<String>::new()),
-                ]);
-
-                let forbidden = "Missing admin privileges (forbidden) or insufficient token permission (insufficient_permissions).";
-                let response = operation
-                    .responses
-                    .responses
-                    .entry("403".to_string())
-                    .or_insert_with(|| {
-                        ResponseBuilder::new()
-                            .description("")
-                            .content(
-                                "application/json",
-                                ContentBuilder::new()
-                                    .schema(Some(Ref::from_schema_name("ErrorResponse")))
-                                    .build(),
-                            )
-                            .build()
-                            .into()
-                    });
-                if let RefOr::T(response) = response {
-                    if !response.description.is_empty() {
-                        response.description.push(' ');
-                    }
-                    response.description.push_str(forbidden);
-                }
-            }
-        }
-    }
-}
 
 /// Security configuration for OpenAPI
 pub struct SecurityAddon;
@@ -292,28 +118,6 @@ pub struct SecurityAddon;
 impl Modify for SecurityAddon {
     fn modify(&self, openapi: &mut utoipa::openapi::OpenApi) {
         if let Some(components) = openapi.components.as_mut() {
-            // Access Token (JWT) authentication - primary method for user authentication
-            components.add_security_scheme(
-                "session_token",
-                SecurityScheme::Http(
-                    HttpBuilder::new()
-                        .scheme(HttpAuthScheme::Bearer)
-                        .bearer_format("JWT")
-                        .description(Some("JWT access token for user authentication (Authorization: Bearer <jwt_token>). Create via POST /users/me/access_tokens."))
-                        .build(),
-                ),
-            );
-            // Refresh Token authentication - only for creating access tokens
-            components.add_security_scheme(
-                "refresh_token",
-                SecurityScheme::Http(
-                    HttpBuilder::new()
-                        .scheme(HttpAuthScheme::Bearer)
-                        .bearer_format("refresh_token")
-                        .description(Some("Long-lived refresh token from OAuth login (Authorization: Bearer rt_<token>). Use only with POST /users/me/access_tokens."))
-                        .build(),
-                ),
-            );
             // API Key authentication (Programmatic access)
             components.add_security_scheme(
                 "api_key",
@@ -327,169 +131,14 @@ impl Modify for SecurityAddon {
                         .build(),
                 ),
             );
-            components.add_security_scheme(
-                "organization_credential",
-                SecurityScheme::Http(
-                    HttpBuilder::new()
-                        .scheme(HttpAuthScheme::Bearer)
-                        .bearer_format("oc_")
-                        .description(Some("Organization-owned credential with explicit credits:read and/or credits:transfer permissions; never valid for inference"))
-                        .build(),
-                ),
-            );
         }
 
-        // Set global security requirement - endpoints need at least one of these
-        openapi.security = Some(vec![
-            // Allow JWT Access Token (primary for users)
-            utoipa::openapi::security::SecurityRequirement::new(
-                "session_token",
-                Vec::<String>::new(),
-            ),
-            // OR API key
-            utoipa::openapi::security::SecurityRequirement::new("api_key", Vec::<String>::new()),
-        ]);
+        // Set global security requirement
+        openapi.security = Some(vec![utoipa::openapi::security::SecurityRequirement::new(
+            "api_key",
+            Vec::<String>::new(),
+        )]);
     }
 }
 
 // Server URL will be determined dynamically on the client side
-
-#[cfg(test)]
-mod admin_token_permission_tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn database_encryption_schema_exposes_rotation_requests_and_keys() {
-        let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
-        let schemas = &doc["components"]["schemas"];
-        for (path, schema) in [
-            ("/v1/admin/database-encryption/jobs", "CreateJobRequest"),
-            ("/v1/admin/database-encryption/verify", "VerifyRequest"),
-        ] {
-            assert_eq!(
-                doc["paths"][path]["post"]["requestBody"]["content"]["application/json"]["schema"]
-                    ["$ref"],
-                format!("#/components/schemas/{schema}")
-            );
-            assert_eq!(
-                schemas[schema]["properties"]["scope"]["$ref"],
-                "#/components/schemas/Scope"
-            );
-            assert!(doc["paths"][path]["post"]["security"]
-                .as_array()
-                .unwrap()
-                .contains(&json!({"admin_token": []})));
-        }
-        for schema in ["CreateJobRequest", "VerifyRequest", "JobOptions"] {
-            let delay = &schemas[schema]["properties"]["batch_delay_ms"];
-            assert_eq!(delay["minimum"].as_f64(), Some(0.0));
-            assert_eq!(delay["maximum"].as_f64(), Some(10000.0));
-        }
-        assert_eq!(
-            schemas["CreateJobRequest"]["properties"]["actions"]["items"]["type"],
-            "string"
-        );
-        assert_eq!(
-            schemas["Scope"]["properties"]["options"]["$ref"],
-            "#/components/schemas/JobOptions"
-        );
-        assert_eq!(
-            doc["paths"]["/v1/admin/database-encryption/keys"]["get"]["responses"]["200"]
-                ["content"]["application/json"]["schema"]["$ref"],
-            "#/components/schemas/KeysResponse"
-        );
-        let keys = &schemas["KeysResponse"];
-        assert_eq!(keys["properties"]["write_key_id"]["type"], "string");
-        assert_eq!(keys["properties"]["read_key_ids"]["type"], "array");
-        assert_eq!(
-            keys["properties"]["read_key_ids"]["items"]["type"],
-            "string"
-        );
-        assert_eq!(keys["properties"]["fingerprints"]["type"], "object");
-        assert_eq!(
-            keys["properties"]["fingerprints"]["additionalProperties"]["type"],
-            "string"
-        );
-        assert_eq!(keys["properties"]["write_enabled"]["type"], "boolean");
-        for field in [
-            "write_key_id",
-            "read_key_ids",
-            "fingerprints",
-            "write_enabled",
-        ] {
-            assert!(keys["required"].as_array().unwrap().contains(&json!(field)));
-        }
-    }
-
-    #[test]
-    fn object_encryption_schema_keeps_permissions_and_job_shapes_distinct() {
-        let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
-        for (path, method) in [
-            ("keys", "get"),
-            ("scan", "post"),
-            ("jobs", "post"),
-            ("jobs/{id}", "get"),
-            ("jobs/{id}/cancel", "post"),
-            ("verify", "post"),
-        ] {
-            let operation = &doc["paths"][format!("/v1/admin/object-encryption/{path}")][method];
-            assert!(operation.is_object(), "missing {method} {path}");
-            assert!(operation["security"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|value| value.get("session_token").is_some()));
-            assert!(operation["security"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|value| value.get("admin_token").is_some()));
-        }
-        for schema in [
-            "ObjectCreateJobRequest",
-            "ObjectVerifyRequest",
-            "ObjectEncryptionOptions",
-        ] {
-            let delay = &doc["components"]["schemas"][schema]["properties"]["batch_delay_ms"];
-            assert_eq!(delay["minimum"].as_f64(), Some(0.0));
-            assert_eq!(delay["maximum"].as_f64(), Some(10000.0));
-        }
-        assert!(doc["components"]["schemas"]["JobResponse"].is_object());
-        assert!(doc["components"]["schemas"]["ObjectJobResponse"].is_object());
-        let scan_response = &doc["paths"]["/v1/admin/object-encryption/scan"]["post"]["responses"]
-            ["200"]["content"]["application/json"]["schema"];
-        assert_eq!(
-            scan_response["$ref"],
-            "#/components/schemas/ObjectScanResponse"
-        );
-        assert_eq!(
-            doc["components"]["schemas"]["ObjectScanResponse"]["properties"]["cursor"]["$ref"],
-            "#/components/schemas/SignedScanCursor"
-        );
-        let scan_cursor = &doc["components"]["schemas"]["SignedScanCursor"];
-        for field in ["version", "key_id", "state", "tag"] {
-            assert!(scan_cursor["properties"][field].is_object());
-        }
-    }
-
-    #[test]
-    fn admin_authorization_is_documented() {
-        let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
-        let (path, method) = ("/v1/admin/platform/infra-summary", "get");
-        let operation = &doc["paths"][path][method];
-        assert!(
-            operation["description"]
-                .as_str()
-                .unwrap()
-                .contains("read_only token"),
-            "{method} {path}"
-        );
-        assert!(operation["responses"].get("403").is_some());
-        assert!(operation["security"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|s| s.get("admin_token").is_some()));
-    }
-}

@@ -18,25 +18,20 @@ This document provides comprehensive architecture views of the NEAR AI Cloud API
 
 The NEAR AI Cloud API is a **multi-tenant AI inference platform** running in a **Trusted Execution Environment (TEE)** that provides:
 
-1. **Management Plane** (Session Auth via OAuth)
-   - Organization, workspace, and team management
-   - API key lifecycle management
-   - Usage tracking and billing
-
-2. **Data Plane** (API Key Auth)
+1. **Data Plane** (API Key Auth)
    - OpenAI-compatible chat completions
    - Stateless Responses compatibility API
-   - Temporary File views and retained per-resource deletion
    - TEE attestation
+
+Account, organization, workspace, API key, usage, billing and sign-in endpoints are served by cloud-platform; this service answers them with `410 Gone`.
 
 ### Authentication Model
 
 | Use Case | Auth Method | Endpoints |
 |----------|-------------|-----------|
-| **Interactive Management** | Session Token (OAuth) | `/v1/organizations/*`, `/v1/workspaces/*`, `/v1/users/*` |
 | **AI Inference** | API Key (Bearer Token) | `/v1/chat/completions`, `/v1/responses` |
 
-> **Important**: These authentication methods are **mutually exclusive**. Management operations require OAuth session tokens, while AI operations require workspace-scoped API keys.
+> **Important**: AI operations require workspace-scoped API keys.
 
 ### Key Features
 
@@ -60,30 +55,23 @@ graph TB
     end
     
     %% External Actors
-    WebApp["<b>Web Application</b><br/>[Browser/SPA]<br/><br/>Interactive UI for<br/>managing organizations<br/>and viewing legacy migration data"]
+    WebApp["<b>Web Application</b><br/>[Browser/SPA]<br/><br/>Interactive UI that<br/>calls the Cloud API<br/>with API keys"]
     
     APIClient["<b>API Client</b><br/>[External Application]<br/><br/>Third-party applications<br/>using API keys for<br/>programmatic access"]
     
     Developer["<b>Developer</b><br/>[Person]<br/><br/>Builds applications<br/>using the platform"]
-    
-    OrgAdmin["<b>Organization Admin</b><br/>[Person]<br/><br/>Manages organization,<br/>workspaces, and<br/>team members"]
     
     EndUser["<b>End User</b><br/>[Person]<br/><br/>Uses AI inference<br/>capabilities through<br/>client applications"]
     
     %% External Systems
     PostgreSQL["<b>PostgreSQL Database</b><br/>[Database System]<br/><br/>Stores organizations,<br/>users, legacy response data,<br/>and usage data"]
     
-    GitHubOAuth["<b>GitHub OAuth</b><br/>[Identity Provider]<br/><br/>Provides authentication<br/>via GitHub accounts"]
-    
-    GoogleOAuth["<b>Google OAuth</b><br/>[Identity Provider]<br/><br/>Provides authentication<br/>via Google accounts"]
-    
     ModelDiscovery["<b>Model Discovery Server</b><br/>[External Service]<br/><br/>Provides list of available<br/>AI models and their<br/>inference endpoints"]
     
     InferenceProviders["<b>vLLM Inference Providers</b><br/>[AI Infrastructure]<br/><br/>Dynamically discovered<br/>model inference servers<br/>running vLLM"]
     
     %% User Interactions
-    Developer -->|Uses OAuth to login| PlatformAPI
-    OrgAdmin -->|Manages via OAuth| PlatformAPI
+    Developer -->|Uses API keys| PlatformAPI
     EndUser -->|Authenticates with| PlatformAPI
     
     WebApp -->|HTTPS/REST API| PlatformAPI
@@ -91,8 +79,6 @@ graph TB
     
     %% System Interactions
     PlatformAPI -->|Queries & stores data| PostgreSQL
-    PlatformAPI -->|OAuth authentication| GitHubOAuth
-    PlatformAPI -->|OAuth authentication| GoogleOAuth
     PlatformAPI -->|Discovers models<br/>and endpoints| ModelDiscovery
     PlatformAPI -->|Streams completions<br/>SSE/HTTP| InferenceProviders
     PlatformAPI -->|Requests attestation<br/>reports| InferenceProviders
@@ -104,8 +90,8 @@ graph TB
     classDef externalApp fill:#6b6b6b,stroke:#3d3d3d,color:#fff
     
     class PlatformAPI teeSystem
-    class Developer,OrgAdmin,EndUser externalPerson
-    class PostgreSQL,GitHubOAuth,GoogleOAuth,ModelDiscovery,InferenceProviders externalSystem
+    class Developer,EndUser externalPerson
+    class PostgreSQL,ModelDiscovery,InferenceProviders externalSystem
     class WebApp,APIClient externalApp
 ```
 
@@ -115,7 +101,6 @@ graph TB
 |---------|------|-------------|
 | **Cloud API** | Core System | Multi-tenant AI inference API running in a Trusted Execution Environment (TEE) for enhanced security |
 | **PostgreSQL** | Database | Persistent storage for all application data |
-| **OAuth Providers** | External Services | GitHub and Google for user authentication |
 | **Model Discovery Server** | External Service | Provides dynamic model catalog and provider endpoints |
 | **vLLM Inference Providers** | AI Infrastructure | Backend AI model servers, discovered and load-balanced |
 | **TEE** | Security Context | Trusted Execution Environment providing cryptographic attestation |
@@ -131,26 +116,19 @@ graph TB
     subgraph TEE["🔒 Trusted Execution Environment"]
         subgraph API["Cloud API Container [Rust/Axum]"]
             subgraph Routes["API Routes Layer"]
-                AuthRoutes["<b>Auth Routes</b><br/>OAuth flows,<br/>login"]
-                OrgRoutes["<b>Organization Routes</b><br/>CRUD operations"]
-                WorkspaceRoutes["<b>Workspace Routes</b><br/>Workspace & API key<br/>management"]
-                UserRoutes["<b>User Routes</b><br/>Access tokens"]
                 CompletionRoutes["<b>Completion Routes</b><br/>Chat & text<br/>completions"]
                 ResponseRoutes["<b>Response Routes</b><br/>Stateless request-scoped<br/>AI responses"]
                 ModelRoutes["<b>Model Routes</b><br/>List available<br/>models"]
-                UsageRoutes["<b>Usage Routes</b><br/>Tracking & billing<br/>data"]
                 AttestationRoutes["<b>Attestation Routes</b><br/>TEE verification<br/>& signatures"]
             end
             
             subgraph Middleware["Middleware Layer"]
-                AuthMiddleware["<b>Auth Middleware</b><br/>Session & API key<br/>validation"]
+                AuthMiddleware["<b>Auth Middleware</b><br/>API key<br/>validation"]
                 UsageMiddleware["<b>Usage Middleware</b><br/>Track token usage"]
             end
             
             subgraph Services["Domain Services Layer"]
                 AuthService["<b>Auth Service</b><br/>Authentication<br/>& authorization"]
-                OrgService["<b>Organization Service</b><br/>Multi-tenant<br/>management"]
-                UserService["<b>User Service</b><br/>User & session<br/>management"]
                 ResponseService["<b>Response Service</b><br/>Stateless request-scoped<br/>Responses compatibility"]
                 CompletionService["<b>Completion Service</b><br/>Model inference<br/>coordination"]
                 ModelService["<b>Model Service</b><br/>Model catalog<br/>& pricing"]
@@ -180,33 +158,21 @@ graph TB
     %% External Containers
     Database[("<b>PostgreSQL Database</b><br/>[Container: PostgreSQL 16]<br/><br/>Stores:<br/>• Organizations & workspaces<br/>• Users & sessions<br/>• Legacy responses<br/>• Usage & billing data<br/>• API keys<br/>• Chat signatures")]
     
-    GitHubAuth["<b>GitHub OAuth</b><br/>[External API]<br/><br/>OAuth 2.0<br/>authentication"]
     
-    GoogleAuth["<b>Google OAuth</b><br/>[External API]<br/><br/>OAuth 2.0<br/>authentication"]
     
     DiscoveryServer["<b>Model Discovery Server</b><br/>[External Service]<br/><br/>REST API providing:<br/>• Available models<br/>• Inference endpoints<br/>• Model metadata"]
     
     InferenceCluster["<b>vLLM Inference Cluster</b><br/>[External Infrastructure]<br/><br/>Multiple inference servers:<br/>• Chat completions<br/>• Text completions<br/>• Attestation reports"]
     
-    Client["<b>Client Application</b><br/>[Web/Mobile/API]<br/><br/>Authenticates with:<br/>• OAuth (users)<br/>• API Keys (services)"]
+    Client["<b>Client Application</b><br/>[Web/Mobile/API]<br/><br/>Authenticates with:<br/>• API Keys (services)"]
     
     %% Client to Routes
-    Client -->|HTTPS/REST API<br/>Session Auth| AuthRoutes
-    Client -->|HTTPS/REST API<br/>Session Auth| OrgRoutes
-    Client -->|HTTPS/REST API<br/>Session Auth| WorkspaceRoutes
-    Client -->|HTTPS/REST API<br/>Session Auth| UserRoutes
     Client -->|HTTPS/REST API<br/>SSE Streaming<br/>API Key Auth| CompletionRoutes
     Client -->|HTTPS/REST API<br/>SSE Streaming<br/>API Key Auth| ResponseRoutes
     Client -->|HTTPS/REST API<br/>API Key Auth| ModelRoutes
-    Client -->|HTTPS/REST API<br/>Session Auth| UsageRoutes
     Client -->|HTTPS/REST API<br/>API Key Auth| AttestationRoutes
     
     %% Routes through Middleware to Services
-    AuthRoutes --> AuthMiddleware
-    OrgRoutes --> AuthMiddleware
-    WorkspaceRoutes --> AuthMiddleware
-    UserRoutes --> AuthMiddleware
-    UsageRoutes --> AuthMiddleware
     
     CompletionRoutes --> AuthMiddleware
     CompletionRoutes --> UsageMiddleware
@@ -220,14 +186,9 @@ graph TB
     UsageMiddleware --> UsageService
     
     %% Routes to Services
-    AuthRoutes --> AuthService
-    OrgRoutes --> OrgService
-    WorkspaceRoutes --> OrgService
-    UserRoutes --> UserService
     CompletionRoutes --> CompletionService
     ResponseRoutes --> ResponseService
     ModelRoutes --> ModelService
-    UsageRoutes --> UsageService
     AttestationRoutes --> AttestationService
     
     %% Service Dependencies
@@ -265,8 +226,6 @@ graph TB
     AttestationRepo -->|SQL Queries| Database
     
     %% External Integrations
-    AuthService -->|OAuth 2.0| GitHubAuth
-    AuthService -->|OAuth 2.0| GoogleAuth
     ProviderPool -->|HTTP GET /models| DiscoveryServer
     ProviderPool --> VLLMProvider
     VLLMProvider -->|HTTP POST<br/>SSE Streaming| InferenceCluster
@@ -282,12 +241,12 @@ graph TB
     classDef dbStyle fill:#424242,stroke:#212121,stroke-width:3px,color:#fff
     classDef clientStyle fill:#37474f,stroke:#263238,stroke-width:2px,color:#fff
     
-    class AuthRoutes,OrgRoutes,WorkspaceRoutes,UserRoutes,CompletionRoutes,ResponseRoutes,ModelRoutes,UsageRoutes,AttestationRoutes routeStyle
+    class CompletionRoutes,ResponseRoutes,ModelRoutes,AttestationRoutes routeStyle
     class AuthMiddleware,UsageMiddleware middlewareStyle
     class AuthService,OrgService,UserService,ResponseService,CompletionService,ModelService,UsageService,AttestationService,ProviderPool serviceStyle
     class UserRepo,OrgRepo,WorkspaceRepo,SessionRepo,APIKeyRepo,ResponseRepo,ModelRepo,UsageRepo,AttestationRepo repoStyle
     class VLLMProvider providerStyle
-    class GitHubAuth,GoogleAuth,DiscoveryServer,InferenceCluster externalStyle
+    class DiscoveryServer,InferenceCluster externalStyle
     class Database dbStyle
     class Client clientStyle
 ```
@@ -297,37 +256,30 @@ graph TB
 #### API Routes Layer
 | Route Handler | Responsibility | Authentication |
 |--------------|----------------|----------------|
-| **Auth Routes** | OAuth flows, login | Public + Session |
-| **Organization Routes** | CRUD for organizations | Session (OAuth) |
-| **Workspace Routes** | Workspace and API key management | Session (OAuth) |
-| **User Routes** | Access tokens | Session (OAuth) |
 | **Completion Routes** | Chat & text completions (OpenAI-compatible) | API Key |
 | **Response Routes** | Stateless request-scoped inference; response history returns `410` | API Key |
 | **Model Routes** | List available models | API Key |
-| **Usage Routes** | Usage tracking, billing, limits | Session (OAuth) |
 | **Attestation Routes** | TEE attestation reports, chat signatures | API Key |
 
 #### Domain Services Layer
 | Service | Responsibility | Key Dependencies |
 |---------|----------------|------------------|
-| **Auth Service** | Session & API key validation, OAuth integration | User Repo, Session Repo, API Key Repo, OAuth Providers |
-| **Organization Service** | Multi-tenant organization & workspace management | Organization Repo, Workspace Repo |
-| **User Service** | User management, profile updates | User Repo, Session Repo |
+| **Auth Service** | API key validation | API Key Repo |
 | **Response Service** | Stateless inference: native Responses with upstream web search for canonical `openai/` models; typed Chat Completions for other models | Completion Service, Usage Service |
 | **Completion Service** | Coordinates with inference providers | Provider Pool, Model Service |
 | **Model Service** | Manages model catalog & pricing | Model Repo |
-| **Usage Service** | Tracks token usage, enforces limits | Usage Repo, Organization Repo |
+| **Usage Service** | Admission, usage recording, cost lookup by inference ID | Usage Repo, Limits Repo |
 | **Attestation Service** | Handles TEE attestation & signatures | Attestation Repo, Provider Pool |
 | **Inference Provider Pool** | Discovers, load balances across inference servers | Model Discovery Server |
 
 #### Repository Layer
 | Repository | Database Tables | Purpose |
 |-----------|----------------|---------|
-| **User Repository** | users | User CRUD, OAuth user creation |
-| **Organization Repository** | organizations, organization_members | Organization & membership management |
-| **Workspace Repository** | workspaces | Workspace management |
-| **Session Repository** | sessions | Session creation, validation, cleanup |
-| **API Key Repository** | api_keys | API key creation, validation, revocation |
+| **User Repository** | users | User lookup by ID for session validation |
+| **Organization Repository** | organizations, organization_members | Organization lookup and concurrent-limit reads |
+| **Workspace Repository** | workspaces | Workspace and organization lookup for API key requests |
+| **Session Repository** | sessions | Session lookup for access-token binding |
+| **API Key Repository** | api_keys | API key validation, last-used tracking, spend reads |
 | **Legacy Response Repository** | responses | Retained historical response data; not used by stateless Responses |
 | **Model Repository** | models, model_pricing | Model catalog & pricing data |
 | **Usage Repository** | Various usage tracking tables | Usage tracking, billing calculations |
@@ -339,94 +291,7 @@ graph TB
 
 This section illustrates the key operational flows in the Cloud API using sequence diagrams.
 
-### 1. OAuth Authentication Flow
-
-User authentication via OAuth providers (GitHub/Google) to obtain a session token.
-
-```mermaid
-sequenceDiagram
-    actor User
-    participant Browser
-    participant PlatformAPI
-    participant GitHubOAuth as GitHub OAuth
-    participant Database
-    
-    User->>Browser: Click "Login with GitHub"
-    Browser->>PlatformAPI: GET /v1/auth/github
-    PlatformAPI->>Browser: Redirect to GitHub OAuth
-    Browser->>GitHubOAuth: Authorization Request
-    User->>GitHubOAuth: Authenticate & Authorize
-    GitHubOAuth->>Browser: Redirect with auth code
-    Browser->>PlatformAPI: GET /v1/auth/callback?code=XXX
-    
-    PlatformAPI->>GitHubOAuth: Exchange code for access token
-    GitHubOAuth-->>PlatformAPI: Access token
-    
-    PlatformAPI->>GitHubOAuth: Get user profile
-    GitHubOAuth-->>PlatformAPI: User profile data
-    
-    PlatformAPI->>Database: Check if user exists by email
-    alt User exists
-        Database-->>PlatformAPI: User record
-        PlatformAPI->>Database: Update last_login_at
-    else New user
-        PlatformAPI->>Database: Create new user from OAuth
-        Database-->>PlatformAPI: New user record
-    end
-    
-    PlatformAPI->>Database: Create session (expires_at = now + 7 days)
-    Database-->>PlatformAPI: Session record + token
-    
-    PlatformAPI->>Browser: Set cookie (session_token), redirect to /dashboard
-    Browser->>User: Show authenticated dashboard
-    
-    Note over PlatformAPI,Database: Session token is SHA-256 hashed in DB
-```
-
-### 2. API Key Creation Flow
-
-Organization admin creates a workspace-scoped API key for programmatic access.
-
-```mermaid
-sequenceDiagram
-    actor Admin
-    participant Browser
-    participant PlatformAPI
-    participant AuthService
-    participant Database
-    
-    Admin->>Browser: Navigate to workspace settings
-    Browser->>PlatformAPI: GET /v1/workspaces/{id}/api-keys<br/>(Cookie: session_token)
-    
-    PlatformAPI->>AuthService: Validate session token
-    AuthService->>Database: Query sessions table
-    Database-->>AuthService: Session valid, user_id
-    
-    AuthService->>Database: Get user's org membership
-    Database-->>AuthService: User is admin/owner
-    
-    PlatformAPI->>Browser: Return list of API keys (hashed)
-    
-    Admin->>Browser: Click "Create API Key"
-    Browser->>PlatformAPI: POST /v1/workspaces/{id}/api-keys<br/>{ name: "Production Key" }
-    
-    PlatformAPI->>AuthService: Validate session & check permissions
-    AuthService->>Database: Verify user can manage API keys
-    Database-->>AuthService: Permission granted
-    
-    PlatformAPI->>PlatformAPI: Generate random API key<br/>(sk-live-xxx format)
-    PlatformAPI->>PlatformAPI: Hash with SHA-256
-    
-    PlatformAPI->>Database: INSERT into api_keys<br/>(key_hash, workspace_id, user_id)
-    Database-->>PlatformAPI: API key record created
-    
-    PlatformAPI->>Browser: Return API key (plain text, ONLY TIME shown)
-    Browser->>Admin: Display key with warning:<br/>"Save this key, it won't be shown again"
-    
-    Note over Admin,Database: Key is shown in plain text once,<br/>then only hashed version is stored
-```
-
-### 3. Chat Completion Request Flow (Streaming)
+### 1. Chat Completion Request Flow (Streaming)
 
 Client makes a streaming chat completion request using an API key.
 
@@ -481,7 +346,7 @@ sequenceDiagram
 
 If a stream delivers chat chunks but no provider usage, the completion service records a byte-based token estimate with the `incomplete` stop reason.
 
-### 4. Typed Stateless Response Creation Flow (Platform-specific API)
+### 2. Typed Stateless Response Creation Flow (Platform-specific API)
 
 `POST /v1/responses` is a stateless compatibility API. After alias resolution,
 canonical `openai/` models make one native provider Responses request, with
@@ -535,7 +400,7 @@ sequenceDiagram
     Note over Client,AttestationService: No responses/response_items row or response history is stored.
 ```
 
-### 5. Default Typed Client-Managed Function Call Flow (Tool Use)
+### 3. Default Typed Client-Managed Function Call Flow (Tool Use)
 
 Multi-turn flow where the model requests a function and the client executes
 it. Responses also accepts client-managed `custom` tools and namespaces of
@@ -583,7 +448,7 @@ sequenceDiagram
     Note over Client,vLLM: Cloud never executes client functions or looks up history;<br/>arguments are replayed unchanged
 ```
 
-### 6. Model Discovery Flow
+### 4. Model Discovery Flow
 
 The platform periodically discovers available models and their endpoints.
 
@@ -613,7 +478,7 @@ sequenceDiagram
     
 ```
 
-### 7. TEE Attestation Verification Flow
+### 5. TEE Attestation Verification Flow
 
 Client requests and verifies TEE attestation to ensure code is running in secure environment.
 
@@ -655,7 +520,7 @@ sequenceDiagram
     end
 ```
 
-### 8. Usage Tracking & Limit Enforcement
+### 6. Usage Tracking & Limit Enforcement
 
 How the platform tracks token usage and enforces organization limits.
 
@@ -704,7 +569,7 @@ sequenceDiagram
     Note over UsageMiddleware,Database: Usage tracked per request<br/>for billing and analytics
 ```
 
-### 9. Stateless Response Request Lifecycle
+### 7. Stateless Response Request Lifecycle
 
 Request-scoped states emitted while serving a single stateless Responses
 request. These are not durable response-history states.
@@ -738,7 +603,7 @@ stateDiagram-v2
     end note
 ```
 
-### 10. Authentication Decision Flow
+### 8. Authentication Decision Flow
 
 Decision flowchart for determining authentication requirements.
 
@@ -746,29 +611,14 @@ Decision flowchart for determining authentication requirements.
 flowchart TD
     Start([Incoming Request]) --> CheckPath{Check Endpoint Path}
     
-    CheckPath -->|/v1/auth/*| Public[Public/Auth Endpoints]
     CheckPath -->|/v1/model/list| Public
-    CheckPath -->|/v1/organizations/*| SessionAuth[Session Auth Required]
-    CheckPath -->|/v1/workspaces/*| SessionAuth
-    CheckPath -->|/v1/users/*| SessionAuth
     CheckPath -->|/v1/chat/completions| APIKeyAuth[API Key Auth Required]
     CheckPath -->|/v1/completions| APIKeyAuth
     CheckPath -->|/v1/responses| APIKeyAuth
     CheckPath -->|/v1/attestation/*| APIKeyAuth
-    CheckPath -->|/v1/admin/*| AdminAuth[Admin Session Auth]
     
     Public --> AllowPublic[Allow Request]
     
-    SessionAuth --> CheckCookie{Session Cookie<br/>Present?}
-    CheckCookie -->|No| Return401Session[401 Unauthorized]
-    CheckCookie -->|Yes| ValidateSession{Validate Session<br/>in Database}
-    ValidateSession -->|Invalid/Expired| Return401Session
-    ValidateSession -->|Valid| CheckExpiry{Session<br/>Expired?}
-    CheckExpiry -->|Yes| Return401Session
-    CheckExpiry -->|No| LoadUser[Load User Info]
-    LoadUser --> CheckPermissions{Check Org/Workspace<br/>Permissions}
-    CheckPermissions -->|Forbidden| Return403Session[403 Forbidden]
-    CheckPermissions -->|Allowed| AllowSession[Allow Request]
     
     APIKeyAuth --> CheckHeader{Authorization<br/>Header Present?}
     CheckHeader -->|No| Return401Key[401 Unauthorized]
@@ -785,44 +635,22 @@ flowchart TD
     CheckLimits -->|Exceeded| Return429[429 Too Many Requests]
     CheckLimits -->|OK| AllowAPI[Allow Request]
     
-    AdminAuth --> CheckAdminCookie{Session Cookie<br/>Present?}
-    CheckAdminCookie -->|No| Return401Admin[401 Unauthorized]
-    CheckAdminCookie -->|Yes| ValidateAdminSession{Validate Session}
-    ValidateAdminSession -->|Invalid| Return401Admin
-    ValidateAdminSession -->|Valid| CheckAdminDomain{User Email in<br/>Admin Domains?}
-    CheckAdminDomain -->|No| Return403Admin[403 Forbidden]
-    CheckAdminDomain -->|Yes| AllowAdmin[Allow Admin Request]
-    
     AllowPublic --> ProcessRequest[Process Request]
-    AllowSession --> ProcessRequest
     AllowAPI --> ProcessRequest
-    AllowAdmin --> ProcessRequest
     
     ProcessRequest --> End([Return Response])
-    Return401Session --> End
     Return401Key --> End
-    Return401Admin --> End
-    Return403Session --> End
-    Return403Admin --> End
     Return429 --> End
     
     style CheckPath fill:#e3f2fd
-    style SessionAuth fill:#fff3e0
     style APIKeyAuth fill:#e8f5e9
-    style AdminAuth fill:#fce4ec
     style AllowPublic fill:#c8e6c9
-    style AllowSession fill:#c8e6c9
     style AllowAPI fill:#c8e6c9
-    style AllowAdmin fill:#c8e6c9
-    style Return401Session fill:#ffcdd2
     style Return401Key fill:#ffcdd2
-    style Return401Admin fill:#ffcdd2
-    style Return403Session fill:#ffcdd2
-    style Return403Admin fill:#ffcdd2
     style Return429 fill:#ffe0b2
 ```
 
-### 11. Model Selection & Load Balancing Flow
+### 9. Model Selection & Load Balancing Flow
 
 How the platform selects and load balances across inference providers.
 
@@ -854,7 +682,7 @@ flowchart TD
     style SendRequest fill:#c8e6c9
 ```
 
-### 12. Organization Hierarchy & Permissions
+### 10. Organization Hierarchy & Permissions
 
 Visualization of the multi-tenant hierarchy and permission inheritance.
 
@@ -960,19 +788,9 @@ Database
 
 ### 3. Authentication Strategy
 
-**Two Exclusive Authentication Methods:**
+**API Key Authentication:**
 
-1. **Session-Based (OAuth)** - For management operations:
-   ```
-   User → OAuth Provider → Cloud API → Session Token → Cookie
-   ```
-   - **Providers**: GitHub OAuth, Google OAuth
-   - Session stored in database with expiration
-   - Cookie-based authentication
-   - **Used for**: Organization, workspace, user, and API key management
-   - **Endpoints**: `/v1/organizations/*`, `/v1/workspaces/*`, `/v1/users/*`
-
-2. **API Key-Based** - For AI inference operations:
+1. **API Key-Based** - For AI inference operations:
    ```
    Client → API Key (Header: Authorization: Bearer sk-...) → Workspace → Organization
    ```
@@ -980,10 +798,10 @@ Database
    - SHA-256 hashed storage
    - Tracks last usage and expiration
    - Enforces organization limits
-   - **Used for**: AI completions, stateless Responses, temporary File migration views and retained per-resource deletion, attestation
-   - **Endpoints**: `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, temporary `/v1/files/*` views/deletions, `/v1/attestation/*`
+   - **Used for**: AI completions, stateless Responses, attestation
+   - **Endpoints**: `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/attestation/*`
 
-**Key Principle**: These auth methods are **mutually exclusive**. Management operations use session tokens, AI operations use API keys.
+**Key Principle**: These auth methods are **mutually exclusive**. Administration uses admin credentials, AI operations use API keys.
 
 ### 4. Streaming-First AI Inference
 
@@ -1073,11 +891,9 @@ Client → GET /attestation → Cloud API
 
 ## Data Model Overview
 
-> Stage I migration note: the Response tables shown below are
-> legacy data retained for the export window. Stateless `POST /v1/responses`
+> The Response tables shown below are legacy data. Stateless `POST /v1/responses`
 > does not create, read, or update `responses` or `response_items` rows, and
-> response-history routes return `410 Gone`. The retained File
-> views and their underlying wiring are removed only in Stage III.
+> response-history routes return `410 Gone`. No route reads the File tables.
 
 ### Core Entities
 
@@ -1183,12 +999,7 @@ erDiagram
 ### Authentication & Authorization
 
 **Authentication Methods:**
-1. **OAuth 2.0** (GitHub, Google)
-   - Authorization code flow
-   - Session token (SHA-256 hashed)
-   - Configurable expiration
-
-2. **API Keys**
+1. **API Keys**
    - Workspace-scoped
    - SHA-256 hashed storage
    - Optional expiration
@@ -1214,7 +1025,7 @@ erDiagram
 
 - **Encryption at Rest**: PostgreSQL encryption
 - **Encryption in Transit**: HTTPS/TLS for all communications
-- **Secure Storage**: Hashed API keys and session tokens (SHA-256)
+- **Secure Storage**: Hashed API keys and admin tokens (SHA-256)
 - **TEE Execution**: All processing in Trusted Execution Environment
 - **Attestation**: Cryptographic verification of execution environment
 
@@ -1238,7 +1049,6 @@ erDiagram
 ### External Integrations
 - **AI Inference**: vLLM (via HTTP/SSE)
 - **Model Discovery**: Custom discovery service
-- **OAuth**: GitHub OAuth 2.0, Google OAuth 2.0
 - **TEE**: Trusted Execution Environment (platform-specific)
 
 ### Key Libraries
@@ -1253,32 +1063,17 @@ erDiagram
 
 ## API Endpoints Summary
 
-### Authentication Endpoints (Public/Session)
-- `GET /v1/auth/github` - Initiate GitHub OAuth flow
-- `GET /v1/auth/google` - Initiate Google OAuth flow
-- `GET /v1/auth/callback` - OAuth callback handler
+### Removed Endpoints
+Served by cloud-platform at the same paths; this service answers `410 Gone` with a static body, without authentication or database access:
+- `GET /v1/auth/login`, `/v1/auth/github`, `/v1/auth/google`, `/v1/auth/callback`, `POST /v1/auth/near`
+- `GET`/`POST /v1/organizations`, `GET`/`POST /v1/organizations/{org_id}/workspaces`
+- `GET`/`POST /v1/workspaces/{workspace_id}/api-keys`, `PATCH`/`DELETE /v1/workspaces/{workspace_id}/api-keys/{key_id}`, `PATCH .../spend-limit`, `GET .../usage/history`
+- `POST /v1/users/me/access-tokens`
+- `GET /v1/organizations/{id}/usage/{balance,history,by-model,metrics,timeseries}`, `POST /v1/billing/costs`
+- `POST /v1/organizations/{org_id}/credit/transfer`, `GET .../credit/transfers`, `GET .../credit/transfer/capacity`
+- `GET /v1/services`, `GET /v1/services/{service_name}`
 
-### Management Endpoints (Session Auth Only)
-**Organizations:**
-- `GET /v1/organizations` - List user's organizations
-- `POST /v1/organizations` - Create organization
-
-**Workspaces:**
-- `GET /v1/organizations/{org_id}/workspaces` - List workspaces
-- `POST /v1/organizations/{org_id}/workspaces` - Create workspace
-
-**API Keys:**
-- `GET /v1/workspaces/{workspace_id}/api-keys` - List API keys
-- `POST /v1/workspaces/{workspace_id}/api-keys` - Create API key
-- `DELETE /v1/workspaces/{workspace_id}/api-keys/{key_id}` - Revoke API key
-- `PUT /v1/workspaces/{workspace_id}/api-keys/{key_id}/spend-limit` - Update spend limit
-
-**Users:**
-- `POST /v1/users/me/access-tokens` - Create access token
-
-**Usage & Billing:**
-- `GET /v1/organizations/{id}/usage/balance` - Current usage balance
-- `GET /v1/organizations/{id}/usage/history` - Usage history
+The `/v1/files` endpoints are not registered and answer `404`.
 
 ### AI Inference Endpoints (API Key Auth Only)
 **Chat Completions (OpenAI-compatible):**
@@ -1289,18 +1084,6 @@ erDiagram
 - `GET /v1/models` - List available models
 - `GET /v1/model/list` - List models with pricing (public)
 - `GET /v1/model/{model_name}` - Get model details with pricing (public)
-
-**Files:**
-- `GET /v1/files` - List workspace-scoped files for migration/export
-- `GET /v1/files/{id}` - Get workspace-scoped file metadata
-- `GET /v1/files/{id}/content` - Get workspace-scoped file content
-- `DELETE /v1/files/{id}` - Retained normal deletion for account cleanup
-- All other File methods and legacy descendants - Authenticated `410 Gone`
-
-> The temporary File views and retained per-resource deletes use
-> API-key/workspace authorization and `Cache-Control: no-store`. They are not
-> new export or list APIs; the surfaces are removed in Stage III
-> after the migration/export window and account-deletion lifecycle.
 
 **Responses (Platform-specific):**
 - `POST /v1/responses` - Stateless inference; canonical `openai/` models use one native Responses call with upstream web search, other models use the typed adapter, and omitted or null `store` defaults to `false`
@@ -1332,7 +1115,7 @@ The NEAR AI Cloud API is a modern, multi-tenant AI inference platform built with
 - 🔒 **TEE Security**: Runs in Trusted Execution Environment with cryptographic attestation
 - 🏢 **Multi-Tenancy**: Organizations → Workspaces → API Keys hierarchy
 - 🤖 **Dynamic AI**: Discovers and load-balances across vLLM inference providers
-- 🔐 **Exclusive Auth**: OAuth for management, API keys for AI operations (mutually exclusive)
+- 🔐 **Exclusive Auth**: admin credentials for administration, API keys for AI operations (mutually exclusive)
 - 🔌 **Dual AI APIs**: OpenAI-compatible chat completions + platform-specific response API
 - 📊 **Usage Tracking**: Token-level tracking for billing and organization limits
 - 🌊 **Streaming-First**: Server-Sent Events for real-time AI responses
@@ -1341,8 +1124,8 @@ The NEAR AI Cloud API is a modern, multi-tenant AI inference platform built with
 ### Architecture Highlights
 
 **Separation of Concerns:**
-- **Management Plane** (Session Auth): Organization, workspace, user, and API key management
-- **Data Plane** (API Key Auth): AI completions, stateless Responses, temporary File views and retained per-resource deletion, and attestation
+- **Admin Plane** (admin credentials): platform administration
+- **Data Plane** (API Key Auth): AI completions, stateless Responses, and attestation
 - This separation enables secure multi-tenant operations with clear boundaries
 
 **Scalability:**
@@ -1351,7 +1134,7 @@ The NEAR AI Cloud API is a modern, multi-tenant AI inference platform built with
 
 **Security:**
 - All sensitive operations run in TEE with attestation
-- Hashed API keys and session tokens
+- Hashed API keys and admin tokens
 - Organization-level rate limits and spend controls
 - Cryptographic chat signatures for content verification
 

@@ -1,6 +1,6 @@
 -- Seed mock admin user for local development
--- This user is used with mock authentication in development mode
--- ID: 11111111-1111-1111-1111-111111111111 (matches hardcoded mock auth user in MockAuthService)
+-- Development fixture user
+-- ID: 11111111-1111-1111-1111-111111111111
 --
 -- IMPORTANT: This seed ensures the mock user ID exists in the database.
 -- If you see an error like "duplicate key value violates unique constraint users_email_key",

@@ -16,7 +16,7 @@ use super::*;
         (status = 200, description = "Successful transcription", content(
             (AudioTranscriptionResponse = "application/json"),
             (String = "text/plain")
-        ), headers(("Inference-Id" = String, description = "Billing UUID of the request, usable with /v1/billing/costs"))),
+        ), headers(("Inference-Id" = String, description = "Request id of the call, the same value as x-request-id"))),
         (status = 400, description = "Invalid request (empty file, unsupported format, file too large)", body = ErrorResponse),
         (status = 401, description = "Unauthorized (missing or invalid API key)", body = ErrorResponse),
         (status = 404, description = "Model not found", body = ErrorResponse),
@@ -133,8 +133,7 @@ pub async fn audio_transcriptions(
     requested_model.set(&request.model);
 
     debug!(
-        "Audio transcription: model={}, filename_len={}, file_size_kb={}, org={}, workspace={}",
-        request.model,
+        "Audio transcription: filename_len={}, file_size_kb={}, org={}, workspace={}",
         request.filename.len(),
         request.file_bytes.len() / 1024,
         api_key.organization.id,
@@ -306,8 +305,10 @@ pub async fn audio_transcriptions(
                 }
             };
 
-            let minted_inference_id = services::usage_sink::mint();
-            let inference_id = minted_inference_id.unwrap_or_else(uuid::Uuid::new_v4);
+            let usage_ticket = services::usage_sink::ticket();
+            let inference_id = usage_ticket
+                .as_ref()
+                .map_or_else(uuid::Uuid::new_v4, |ticket| ticket.request_id());
             let usage_request = services::usage::RecordUsageServiceRequest {
                 budget_id: budget.id().await.ok().flatten(),
                 input_tokens: duration_seconds, // Bill by duration in seconds
@@ -328,7 +329,7 @@ pub async fn audio_transcriptions(
             if services::usage_sink::record(
                 app_state.usage_service.as_ref(),
                 usage_request,
-                minted_inference_id,
+                usage_ticket,
                 &model.model_name,
             )
             .await
@@ -368,7 +369,7 @@ pub async fn audio_transcriptions(
                 let response_body = crate::models::AudioTranscriptionResponse::from(response);
                 (StatusCode::OK, ResponseJson(response_body)).into_response()
             };
-            with_billing_inference_id(response, inference_id)
+            response
         }
         Err(e) => {
             let (status_code, error_type, message) = match e {

@@ -169,7 +169,16 @@ impl ModelHead {
                 Limit::Usable(cap) => cap,
                 _ => return None,
             },
-            _ => return None,
+            // Named, so a new family has to choose its cap here.
+            RouteFamily::SystemOne
+            | RouteFamily::Embeddings
+            | RouteFamily::Rerank
+            | RouteFamily::Score
+            | RouteFamily::ImageGeneration
+            | RouteFamily::ImageEdit
+            | RouteFamily::AudioTranscription
+            | RouteFamily::PrivacyClassify
+            | RouteFamily::PrivacyRedact => return None,
         };
         let choices = match (family, Limit::of(&self.n)) {
             (RouteFamily::Chat | RouteFamily::Text, Limit::Usable(n)) => n,

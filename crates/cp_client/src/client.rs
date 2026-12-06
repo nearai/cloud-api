@@ -306,6 +306,7 @@ pub struct CpClient {
     read_timeout: Duration,
     write_timeout: Duration,
     signature_write_timeout: Duration,
+    usage_report_timeout: Duration,
     breakers: [Breaker; CallType::ALL.len()],
     metrics: Option<Arc<dyn MetricsServiceTrait>>,
 }
@@ -350,6 +351,7 @@ impl CpClient {
             read_timeout: config.read_timeout,
             write_timeout: config.write_timeout,
             signature_write_timeout: config.signature_write_timeout,
+            usage_report_timeout: config.usage_report_timeout,
             breakers: CallType::ALL.map(|_| breaker()),
             metrics,
         })
@@ -637,7 +639,7 @@ impl CpClient {
         let mut request = self
             .http
             .post(url)
-            .timeout(self.write_timeout)
+            .timeout(self.usage_report_timeout)
             .header(reqwest::header::AUTHORIZATION, authorization)
             .header("x-request-id", current_request_id().to_string())
             .body(body);

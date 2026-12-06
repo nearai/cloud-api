@@ -72,7 +72,23 @@ async fn platform_answers(stack: &Stack, status: u16, body: Value) {
 async fn a_report_is_forwarded_as_received_and_the_platforms_answer_relayed() {
     let stack = stack().await;
     let answer = json!({"type": "chat_completion", "id": "row-1", "total_cost": 123});
-    platform_answers(&stack, 200, answer.clone()).await;
+    // Slower than the shared write deadline (0.5 s here), within the forward's own (1.5 s).
+    {
+        use wiremock::matchers::{method, path};
+        stack
+            .cp
+            .mount(
+                wiremock::Mock::given(method("POST"))
+                    .and(path("/v1/internal/usage"))
+                    .respond_with(
+                        wiremock::ResponseTemplate::new(200)
+                            .set_body_json(answer.clone())
+                            .set_delay(std::time::Duration::from_millis(900)),
+                    )
+                    .up_to_n_times(1),
+            )
+            .await;
+    }
     // Not reformatted on the way: odd spacing and key order are kept.
     let raw = format!(
         "{{ \"type\":\"chat_completion\",  \"model\":\"{MODEL}\",\"input_tokens\":100,\"output_tokens\":50,\"id\":\"r-1\",\"organization_id\":\"{}\",\"workspace_id\":\"{}\",\"api_key_id\":\"{}\",\"discount_to_user\":0.25 }}",
@@ -116,7 +132,8 @@ async fn a_report_is_forwarded_as_received_and_the_platforms_answer_relayed() {
 async fn an_unreachable_platform_is_503_usage_unavailable() {
     let stack = stack().await;
     use wiremock::matchers::{method, path};
-    // Slower than the client's write deadline: the platform is not reached in time.
+    // Slower than the forward's own deadline (1.5 s in this tier): the platform is not
+    // reached in time.
     stack
         .cp
         .mount(

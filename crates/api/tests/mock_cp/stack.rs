@@ -47,6 +47,7 @@ impl Default for StackOptions {
                 // A loopback mock answers in microseconds; a slow answer is injected on purpose.
                 read_timeout: Duration::from_millis(500),
                 write_timeout: Duration::from_millis(500),
+                usage_report_timeout: Duration::from_millis(1500),
                 ..CpClientConfig::default()
             },
             authorize_timeout: Duration::from_millis(500),

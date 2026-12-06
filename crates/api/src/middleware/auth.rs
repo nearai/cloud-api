@@ -151,16 +151,100 @@ pub(crate) fn record_tenant_on_span(api_key: &AuthenticatedApiKey) {
 
 /// Runs the rest of an inference request with the caller's key and the
 /// request's tenant ids in scope.
+///
+/// A metered request with a usage destination runs on a task of its own: when the client goes
+/// away the server drops this future, and the request still runs to its end there, so the
+/// usage the provider reports is recorded and billed (a cancelled request is billed for what
+/// its provider charges). A request that finished before the client left is unaffected.
 async fn with_inference_scope(
     token: Option<String>,
     policy: Option<Arc<services::request_policy::RequestPolicy>>,
     tracing: Option<inference_providers::tracing_context::TracingContext>,
     admission: Option<&RequestAdmission>,
-    request: impl std::future::Future<Output = Response>,
+    request: impl std::future::Future<Output = Response> + Send + 'static,
 ) -> Response {
     // The request's usage is in scope for the work that records it, and learns the status
     // the request was answered with for its telemetry.
     let usage = admission.and_then(|admission| admission.usage.clone());
+    let Some(usage) = usage else {
+        return run_in_scope(token, policy, tracing, None, request).await;
+    };
+    let gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let streams = admission.is_some_and(|admission| admission.streams);
+    let stops_before_dispatch = admission.is_some_and(|admission| admission.reports_dispatch);
+    let task = {
+        let gone = gone.clone();
+        let usage = usage.clone();
+        let request_id = services::request_id::current_request_id();
+        let span = tracing::Span::current();
+        services::detached::spawn_tracked(tracing::Instrument::instrument(
+            services::request_id::with_optional_request_id(request_id, async move {
+                let response =
+                    run_in_scope(token, policy, tracing, Some(usage.clone()), request).await;
+                if gone.load(std::sync::atomic::Ordering::SeqCst) {
+                    // The client left before the response: say where, before the response (a
+                    // stream) is dropped with nobody to send it to, so what that drop
+                    // records is billed as a cancel.
+                    usage.mark_cancelled(if streams {
+                        services::usage_sink::CancelKind::PreFirstByte
+                    } else {
+                        services::usage_sink::CancelKind::NonStreaming
+                    });
+                }
+                response
+            }),
+            span,
+        ))
+    };
+    let mut waiting = ClientGone {
+        gone: Some(gone),
+        stop: stops_before_dispatch.then(|| (task.abort_handle(), usage)),
+    };
+    let joined = task.await;
+    waiting.gone = None;
+    match joined {
+        Ok(response) => response,
+        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+        Err(_) => {
+            // The runtime is shutting down: the request did not finish.
+            let mut response = Response::new(axum::body::Body::empty());
+            *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+            response
+        }
+    }
+}
+
+/// Set when the handler future is dropped while its request still runs: the client left.
+struct ClientGone {
+    gone: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// The request and its usage, for a route that reports its dispatch.
+    stop: Option<(
+        tokio::task::AbortHandle,
+        Arc<services::usage_sink::RequestUsage>,
+    )>,
+}
+
+impl Drop for ClientGone {
+    fn drop(&mut self) {
+        let Some(gone) = self.gone.take() else { return };
+        gone.store(true, std::sync::atomic::Ordering::SeqCst);
+        // A client that leaves before its request went out to the provider costs the provider
+        // nothing: the request stops, and ends `not_billed`. After that point it runs on.
+        if let Some((task, usage)) = self.stop.take() {
+            if !usage.dispatched() {
+                task.abort();
+            }
+        }
+    }
+}
+
+async fn run_in_scope(
+    token: Option<String>,
+    policy: Option<Arc<services::request_policy::RequestPolicy>>,
+    tracing: Option<inference_providers::tracing_context::TracingContext>,
+    usage: Option<Arc<services::usage_sink::RequestUsage>>,
+    request: impl std::future::Future<Output = Response>,
+) -> Response {
     let request = services::usage_sink::with_request_usage(usage.clone(), request);
     let response = match tracing {
         Some(context) => {

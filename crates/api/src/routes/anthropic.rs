@@ -2333,6 +2333,7 @@ redact-thinking-2026-02-12";
             request_id,
             first_attempt: 0,
             product: cp_client::admit::Product::Chat,
+            input_tokens_est: 0,
             allowed,
         });
         context.usage_ticket = services::usage_sink::with_request_usage(usage, async {

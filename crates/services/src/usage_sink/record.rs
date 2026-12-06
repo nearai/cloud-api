@@ -125,6 +125,9 @@ pub struct AdmissionFacts {
     pub first_attempt: u16,
     /// The product the request was admitted as.
     pub product: Product,
+    /// The input-token estimate the admit call carried: what a request billed with no measured
+    /// usage (a cancelled one) is billed at.
+    pub input_tokens_est: u64,
     pub allowed: AdmitAllowed,
 }
 
@@ -149,6 +152,7 @@ pub struct AttemptUsage {
     pub stop_reason: Option<ev::StopReason>,
     pub status: UsageStatus,
     pub outcome: Outcome,
+    pub billing_basis: BillingBasis,
     pub ttft_ms: Option<u32>,
     pub itl_ms: Option<u32>,
     /// Billing time: the producer clock when the attempt ended, set once.
@@ -270,6 +274,7 @@ impl AttemptUsage {
             stop_reason: request.stop_reason.as_ref().map(stop_reason),
             status,
             outcome,
+            billing_basis: BillingBasis::Actual,
             ttft_ms: request.ttft_ms.and_then(|ms| u32::try_from(ms).ok()),
             itl_ms: request
                 .avg_itl_ms
@@ -277,6 +282,35 @@ impl AttemptUsage {
                 .map(|ms| ms.round() as u32),
             occurred_at,
         }
+    }
+}
+
+impl AttemptUsage {
+    /// The usage of a request that was cancelled before any usage was measured: the input
+    /// tokens its admission estimated, no output, billed as a client abort.
+    pub fn cancelled_estimate(model_id: &str, input_tokens: u64, occurred_at: Ts) -> Self {
+        Self {
+            model_id: model_id.to_string(),
+            meters: vec![MeterLine {
+                meter: Meter::InputTokens,
+                qty: input_tokens,
+                unit: MeterUnit::Token,
+            }],
+            provider_service_tier: None,
+            requested_service_tier: None,
+            stop_reason: Some(ev::StopReason::ClientDisconnect),
+            status: UsageStatus::ClientCancelled,
+            outcome: Outcome::AbortedClient,
+            billing_basis: BillingBasis::InputOnly,
+            ttft_ms: None,
+            itl_ms: None,
+            occurred_at,
+        }
+    }
+
+    /// Whether the usage is the admission's estimate rather than something measured.
+    pub fn is_estimate(&self) -> bool {
+        self.billing_basis == BillingBasis::InputOnly
     }
 }
 
@@ -549,7 +583,7 @@ pub fn usage_record_floored(
         stop_reason: usage.and_then(|usage| usage.stop_reason),
         status: usage.map_or(UsageStatus::NotBilled, |usage| usage.status),
         outcome: usage.map_or(Outcome::ErrorUnbilled, |usage| usage.outcome),
-        billing_basis: BillingBasis::Actual,
+        billing_basis: usage.map_or(BillingBasis::Actual, |usage| usage.billing_basis),
         parts: 1,
         meters: usage.map_or_else(Vec::new, |usage| usage.meters.clone()),
         catalog_version: allowed.catalog_version,

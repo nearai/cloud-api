@@ -4050,7 +4050,11 @@ impl InferenceProviderPool {
                 );
 
                 // Admission failures are local: do not retry them as provider failures.
-                let dispatch = || provider_fn(provider.clone());
+                let dispatch = || {
+                    // From here a cancel by the client is owed to the provider.
+                    crate::usage_sink::mark_dispatched();
+                    provider_fn(provider.clone())
+                };
                 let result = if operation.requires_admission() {
                     crate::usage::budget::run_provider_attempt(provider.provider_source(), dispatch)
                         .await

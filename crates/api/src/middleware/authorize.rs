@@ -27,7 +27,7 @@ use services::metrics::MetricsServiceTrait;
 use uuid::Uuid;
 
 use super::admission_ctx::RequestAdmission;
-use super::admit_input::AdmitInput;
+use super::admit_input::{AdmitInput, RouteFamily};
 use super::auth::AuthenticatedApiKey;
 use crate::models::ErrorResponse;
 
@@ -206,6 +206,9 @@ impl Admission {
                         0,
                         request_id,
                         input.family.product(),
+                        input.input_tokens_est,
+                        input.stream,
+                        matches!(input.family, RouteFamily::Chat | RouteFamily::Text),
                     )),
                 ))
             }

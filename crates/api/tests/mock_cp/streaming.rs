@@ -183,6 +183,15 @@ async fn a_stream_that_fails_midway_sends_an_error_frame_and_no_clean_usage() {
             .all(|chunk| !chunk.get("usage").is_some_and(Value::is_object)),
         "a failed stream must not append a clean final usage chunk: {text}"
     );
+    // The provider had started: its input is billed (an estimate, as it reported no usage)
+    // as one final, and the error is the stream's end.
+    let record = &stack.published_exactly(1).await[0];
+    assert_eq!(
+        record["payload"]["status"], "upstream_error_billed",
+        "{record}"
+    );
+    assert!(qty(record, "input_tokens").unwrap() > 0, "{record}");
+    assert_eq!(record["payload"]["admission"]["final"], true, "{record}");
 }
 
 #[tokio::test]

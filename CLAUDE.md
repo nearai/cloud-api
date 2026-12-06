@@ -104,6 +104,18 @@ Client → CompletionService → Provider Pool → provider → inference server
 
 The engine is streaming-first: tokens reach users in real time, usage is tracked during the stream rather than after, and non-streaming clients get the collected stream.
 
+### Cancelled requests
+
+A client that goes away after the provider was sent its request is billed for what the provider charges, so cancelling is never free provider work. A cancel the provider never saw, and a provider that failed without a byte, cost it nothing and are not billed.
+
+- A metered request with a usage destination runs on a task of its own (`with_inference_scope`, `crates/api/src/middleware/auth.rs`). When the server drops the handler future, the request still runs to its end, so the usage the provider reports is recorded and published as the request's one final.
+- Dispatch marker: the provider pool marks the request's usage (`usage_sink::mark_dispatched`) just before each provider request goes out. For chat and text completions, a client that leaves before that mark stops the request (the task is aborted) and it ends `not_billed`; nothing reached the provider. Other routes run to their end.
+- A provider that failed with no response at all (refused connection, an error before any byte) is `not_billed` whether or not the client was still there.
+- A stream the provider had started (a chat id or a byte arrived) that is cut short with no usage report (the client left, or the provider failed mid-stream) is billed the input-token estimate its admission carried (the number sent to admit, `AdmissionFacts::input_tokens_est`; the stream's own caller estimate when it has one), no output unless the byte estimate adds some: status `client_cancelled` / `upstream_error_billed`, `billing_basis: input_only` for a pure estimate. A stream dropped before any chunk, after dispatch, is billed the admission estimate. `USAGE_ESTIMATE_INCOMPLETE_STREAMS=false` switches off only the byte estimate of output tokens (`docs/billing/stream-usage-estimates.md`).
+- Requests that bill in tokens get the estimate (chat, text, responses, messages, embeddings, rerank, score, privacy). Images and audio bill by count and seconds, have no token estimate, and are billed only for the usage their provider reports.
+- One final per request: it is built under the request's lock (`RequestUsage`), so a cancel and a completion that race cannot both bill; whichever builds it first wins and the other is refused. The final also releases the reservation. The ledger must accept a final that bills input tokens only and no output, with `billing_basis: input_only` and `model_id` = the candidate's `upstream_model`. The events crate has no `estimated` basis: a stream's byte estimate is recorded as `actual`.
+- `cloud_api.usage_sink.cancelled_billed{kind: pre_first_byte|non_streaming|mid_stream, basis: provider|estimate}` counts each billed cancel once. `basis:estimate` is the admission estimate; a stream's own estimate counts as `provider`.
+
 ### Model discovery
 
 A discovery server is polled (every 5 minutes by default). `GET /models` returns models and their endpoints, and the provider pool updates dynamically, so there are no hardcoded models: capacity scales as servers are added or removed and failed providers drop out. New requests are balanced round-robin; conversations use sticky routing.

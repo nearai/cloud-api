@@ -30,21 +30,32 @@ pub struct RequestAdmission {
     /// The request's usage, which builds and publishes its records; `None` in a process with
     /// no usage destination.
     pub usage: Option<Arc<services::usage_sink::RequestUsage>>,
+    /// Whether the request asked for a streamed response.
+    pub streams: bool,
+    /// Whether the route's dispatch reports when its provider request goes out (chat and
+    /// text completions). A client that leaves one of these before that point stops the
+    /// request: the provider has charged nothing.
+    pub reports_dispatch: bool,
 }
 
 impl RequestAdmission {
-    /// The admission of a request admitted at attempt `first_attempt` as `product`. Its
-    /// attempts report to the request's usage.
+    /// The admission of a request admitted at attempt `first_attempt` as `product`, with the
+    /// input-token estimate it was admitted with (what a cancelled request that measured
+    /// nothing is billed). Its attempts report to the request's usage.
     pub fn new(
         allowed: AdmitAllowed,
         first_attempt: u16,
         request_id: Uuid,
         product: Product,
+        input_tokens_est: u64,
+        streams: bool,
+        reports_dispatch: bool,
     ) -> Self {
         let usage = services::usage_sink::request_usage(services::usage_sink::AdmissionFacts {
             request_id,
             first_attempt,
             product,
+            input_tokens_est,
             allowed: allowed.clone(),
         });
         let sink: Arc<dyn AttemptSink> = match &usage {
@@ -57,6 +68,8 @@ impl RequestAdmission {
             request_id,
             sink,
             usage,
+            streams,
+            reports_dispatch,
         }
     }
 }

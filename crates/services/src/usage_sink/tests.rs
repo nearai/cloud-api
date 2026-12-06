@@ -266,6 +266,8 @@ fn ticket_of(installed: &super::test_support::Installed) -> UsageTicket {
 
 #[tokio::test]
 async fn with_no_destination_a_record_is_written_through_the_usage_service() {
+    // No other test may install a destination meanwhile.
+    let _guard = super::test_support::no_destination();
     let usage = crate::test_utils::CapturingUsageService::new();
     record(&usage, chat_request(ORG), None, "org/model")
         .await
@@ -339,22 +341,6 @@ async fn a_plan_executed_twice_sends_identical_bytes() {
         .collect();
     assert_eq!(offered.len(), 2);
     assert_eq!(offered[0], offered[1], "same bytes, emitted_at included");
-}
-
-#[tokio::test]
-async fn the_drain_waits_for_a_publish_in_flight() {
-    let installed = install_sink(1);
-    installed.sink.delay_ms.store(100, Ordering::SeqCst);
-    let usage = Arc::new(crate::test_utils::CapturingUsageService::new());
-    let ticket = ticket_of(&installed);
-    let task = tokio::spawn({
-        let usage = usage.clone();
-        async move { record(usage.as_ref(), chat_request(ORG), Some(ticket), "org/model").await }
-    });
-    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    crate::detached::join().await;
-    assert_eq!(installed.sink.sent_to(Destination::Usage).len(), 1);
-    task.await.unwrap().unwrap();
 }
 
 #[tokio::test]

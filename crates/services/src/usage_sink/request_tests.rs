@@ -66,7 +66,7 @@ async fn a_request_no_loop_reports_is_one_attempt_whose_usage_is_its_final() {
     assert_eq!(telemetry.payload.http_status, 200);
     assert_eq!(telemetry.payload.attempt, Some(0));
     // Nothing else was published.
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    crate::detached::join().await;
     assert_eq!(installed.sink.sent().len(), 2);
 }
 
@@ -106,7 +106,7 @@ async fn failover_bills_only_the_attempt_the_upstream_billed() {
     });
     usage.request_finished();
     let published = usage_records(&installed.sink, 1).await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    crate::detached::join().await;
     assert_eq!(installed.sink.sent_to(Destination::Usage).len(), 1);
     let payload = &published[0].payload;
     assert_eq!(payload.attempt, 3);
@@ -119,7 +119,7 @@ async fn failover_bills_only_the_attempt_the_upstream_billed() {
     usage.request_finished();
     drop(usage);
     telemetry_count(&installed.sink, 1).await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    crate::detached::join().await;
     assert_eq!(installed.sink.sent_to(Destination::Usage).len(), 1);
 }
 

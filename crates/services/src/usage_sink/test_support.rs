@@ -47,6 +47,14 @@ pub(crate) fn test_config(max_attempts: u32) -> UsageSinkConfig {
     }
 }
 
+/// Holds the install lock with no destination installed, for a test of the process with
+/// none.
+pub(crate) fn no_destination() -> std::sync::MutexGuard<'static, ()> {
+    let guard = INSTALL_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    uninstall();
+    guard
+}
+
 /// Installs a [`MemorySink`] as both the topics and the spill queue.
 pub(crate) fn install_sink(max_attempts: u32) -> Installed {
     let guard = INSTALL_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());

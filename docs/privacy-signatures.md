@@ -7,8 +7,9 @@ when constructing the lookup path. Both `signing_algo=ecdsa` and
 
 - `id` is the classifier's response ID. Classify preserves the entire upstream
   response body byte for byte. Redact carries that ID into its final JSON.
-- `Inference-Id` is `hash_inference_id_to_uuid(id)`, the existing UUIDv5 billing
-  lookup key. The usage record stores the original ID as `provider_request_id`.
+- `Inference-Id` is the request id (`docs/request-id.md`), not the billing key. The usage
+  record is keyed by `hash_inference_id_to_uuid(id)` and stores the original ID as
+  `provider_request_id`.
 - No `X-Generation-Id`, separate signature ID, or second redaction ID is added.
 
 Privacy uses the same ID and lookup contract as other inference endpoints:
@@ -32,7 +33,7 @@ After inference succeeds, usage settlement and receipt storage continue if the
 client disconnects during finalization. The initial usage write and signature
 storage each have a five-second deadline. A usage write failure or timeout
 preserves the successful response and retries billing asynchronously with the
-same `Inference-Id`, including the random fallback ID. The database's per-org
+same usage record ID, including the random fallback ID. The database's per-org
 idempotency key prevents that retry from charging twice if the original write
 later commits. A signature failure or timeout also preserves the response;
 neither path replays inference. A successful signature write is visible when
@@ -42,8 +43,8 @@ and an unsuccessful billing retry is logged for investigation.
 
 Legacy responses with a missing, malformed, empty, control-character-containing,
 or longer-than-255-byte ID keep their classification/redaction behavior. They
-receive no receipt or invented response ID; billing retains a random UUID,
-exposed through `Inference-Id`, and no `provider_request_id`.
+receive no receipt or invented response ID; billing retains a random UUID
+and no `provider_request_id`.
 
 These signatures authenticate bytes observed and emitted by the gateway. The
 Privacy transport currently has no per-response signing contract with the model

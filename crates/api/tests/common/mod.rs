@@ -4,8 +4,6 @@ use config::ApiConfig;
 
 pub use services::auth::ports::MOCK_USER_AGENT;
 
-const ADMIN_ALLOWLIST_EMAIL: &str = "admin@test.com";
-
 /// Model names the mock-platform tests use.
 pub const E2E_QWEN_MODEL_NAME: &str = "Qwen/Qwen3-30B-A3B-Instruct-2507";
 pub const E2E_PRIVACY_FILTER_MODEL_NAME: &str = "openai/privacy-filter";
@@ -39,12 +37,7 @@ pub fn test_config() -> ApiConfig {
                 .unwrap_or_else(|_| "http://localhost:8000".to_string()),
         },
         auth: config::AuthConfig {
-            mock: true,
-            encoding_key: "mock_encoding_key".to_string(),
             near: config::NearConfig::default(),
-            admin_emails: vec![ADMIN_ALLOWLIST_EMAIL.to_string()],
-            require_session_bound_access_tokens: false,
-            admin_tokens_only: false,
         },
         database: config::DatabaseConfig {
             connection_mode: config::DatabaseConnectionMode::Patroni,
@@ -63,25 +56,6 @@ pub fn test_config() -> ApiConfig {
             tls_enabled: false,
             tls_ca_cert_path: None,
             refresh_interval: 30,
-            mock: false,
-        },
-        // Test-only deterministic keys keep local .env values from changing
-        // mock-storage and database-encryption behavior across processes.
-        database_encryption_key: "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
-            .to_string(),
-        database_encryption_keys: None,
-        database_encryption_key_id: "e2e-db-v1".to_string(),
-        // Preserve encrypted-write coverage in E2E tests; production defaults off.
-        database_encryption_write_enabled: true,
-        s3: config::S3Config {
-            object_rewrap_max_bytes: 268_435_456,
-            object_encryption_write_enabled: true,
-            encryption_keys: None,
-            mock: true,
-            bucket: "test-bucket".to_string(),
-            region: "us-east-1".to_string(),
-            encryption_key: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-                .to_string(),
         },
         otlp: config::OtlpConfig {
             endpoint: std::env::var("TELEMETRY_OTLP_ENDPOINT")
@@ -91,9 +65,7 @@ pub fn test_config() -> ApiConfig {
             traces_enabled: false,
             traces_sample_ratio: 0.01,
         },
-        cors: config::CorsConfig::default(),
         external_providers: config::ExternalProvidersConfig::default(),
-        infra: config::InfraConfig::default(),
         staking_farm: config::StakingFarmConfig::default(),
         aml: config::AmlConfig::default(),
         usage_estimate_incomplete_streams: true,

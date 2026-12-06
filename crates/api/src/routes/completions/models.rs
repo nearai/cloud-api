@@ -213,7 +213,7 @@ pub(super) fn model_with_pricing_to_info(model: services::models::ModelWithPrici
         deprecation_date: model
             .deprecation_date
             .as_ref()
-            .map(crate::routes::admin::format_deprecation_date),
+            .map(crate::routes::common::format_deprecation_date),
         successor_model_id: model.successor_model_name,
         description,
         top_provider: Some(TopProvider {

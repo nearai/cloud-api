@@ -485,6 +485,7 @@ impl Billing {
         let (verdict, recorded) = oneshot::channel();
         // The spawned task leaves the request's scope; its signature write needs the key.
         let caller = crate::caller_credential::current_caller_credential();
+        let request_id = crate::request_id::current_request_id();
         let done = runtime.spawn(crate::detached::track(async move {
             // The signature joins the usage message, so it is stored first. A response with
             // no usage to record has no message to join and is stored by the platform on
@@ -499,7 +500,7 @@ impl Billing {
                     .await;
                 }
             };
-            crate::caller_credential::with_optional_caller_credential(caller, store).await;
+            crate::caller_credential::with_carried(caller, request_id, store).await;
             let outcome = self.record(&usage, reason).await;
             let _ = verdict.send(outcome);
             if outcome == BillingVerdict::Recorded {

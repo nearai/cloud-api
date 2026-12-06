@@ -166,8 +166,7 @@ pub async fn completions(
 //   - the backend applies its chat template to the prompt, so output is not
 //     identical to a raw completion against the base model;
 //   - the response is synthesized, so unlike /v1/chat/completions it is not
-//     byte-verifiable against attestation (the Inference-Id header still maps
-//     to the provider response id).
+//     byte-verifiable against attestation.
 // Usage tracking/billing is handled inside the completion service, same as chat.
 //
 // E2E encryption and auto-redact are NOT supported here: both rely on the chat
@@ -512,7 +511,8 @@ pub(super) async fn completions_inner(
                         // signature write at its end is made with the caller's key.
                         let caller_credential =
                             services::caller_credential::current_caller_credential();
-                        services::caller_credential::with_optional_caller_credential(caller_credential, async move {
+                        let request_id = services::request_id::current_request_id();
+                        services::caller_credential::with_carried(caller_credential, request_id, async move {
                             let done = Bytes::from_static(b"data: [DONE]\n\n");
                             let chat_id = public_signature_chat_id.lock().await.clone();
                             let stream_errored = stream_error_count

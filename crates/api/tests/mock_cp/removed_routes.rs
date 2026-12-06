@@ -47,7 +47,7 @@ async fn removed_routes_answer_gone_without_calling_the_platform() {
 async fn a_preflight_for_a_removed_route_is_answered_like_any_other_route() {
     let stack = Stack::start().await;
     let mark = stack.cp.mark().await;
-    // Public API routes accept every origin; only /v1/admin/* narrows the list.
+    // Every route accepts every origin.
     let origin = "https://browser-client.example";
 
     let mut answers = Vec::new();

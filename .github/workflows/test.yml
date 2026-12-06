@@ -175,8 +175,6 @@ jobs:
         DATABASE_TLS_ENABLED: "false"
         MODEL_DISCOVERY_SERVER_URL: ""
         MODEL_DISCOVERY_API_KEY: ""
-        AUTH_ADMIN_EMAILS: ""
-        AUTH_ENCODING_KEY: ""
         DEV: "true"
 
   # vLLM provider integration tests. Uses MockProvider by default

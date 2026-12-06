@@ -358,26 +358,6 @@ impl UsageServiceTrait for UsageServiceImpl {
         false
     }
 
-    async fn mark_budget_unknown(&self, organization_id: Uuid, id: Uuid) -> Result<(), UsageError> {
-        let grace = budget::policy::AdmissionPolicy::default().unknown_outcome_ttl_seconds;
-        tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            self.usage_repository
-                .mark_budget_unknown(organization_id, id, grace),
-        )
-        .await
-        .map_err(|_| UsageError::InternalError("Budget outcome update timed out".into()))?
-        .map_err(|_| UsageError::InternalError("Budget outcome update failed".into()))
-    }
-    async fn release_budget(&self, organization_id: Uuid, id: Uuid) -> Result<(), UsageError> {
-        tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            self.usage_repository.release_budget(organization_id, id),
-        )
-        .await
-        .map_err(|_| UsageError::InternalError("Budget release timed out".into()))?
-        .map_err(|_| UsageError::InternalError("Budget release failed".into()))
-    }
     /// An inference request is admitted without a hold.
     async fn admit(
         &self,

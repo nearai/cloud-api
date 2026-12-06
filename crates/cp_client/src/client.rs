@@ -21,24 +21,17 @@ pub const METRIC_CP_BREAKER_STATE: &str = "cloud_api.cp_client.breaker_state";
 /// A read answered from the last good copy because cloud-platform failed.
 pub const METRIC_CP_STALE: &str = "cloud_api.cp_client.stale_served";
 
-tokio::task_local! {
-    static REQUEST_ID: Uuid;
-}
-
 // The caller's key lives in `services` so request work spawned there (the
 // Responses worker) can carry it into the spawned task.
 pub use services::caller_credential::{current_caller_credential, with_caller_credential};
 
-/// Run `fut` with `request_id` sent as `x-request-id` on every
-/// cloud-platform call it makes. Calls outside a scope get a fresh id.
-pub async fn with_request_id<F: std::future::Future>(request_id: Uuid, fut: F) -> F::Output {
-    REQUEST_ID.scope(request_id, fut).await
-}
+pub use services::request_id::with_request_id;
 
+/// The id of the request being served: sent as `x-request-id` on every cloud-platform call
+/// it makes. A call made outside any request (a background refresh) is not a hop of a
+/// customer request and gets an id of its own.
 fn current_request_id() -> Uuid {
-    REQUEST_ID
-        .try_with(|id| *id)
-        .unwrap_or_else(|_| Uuid::new_v4())
+    services::request_id::current_request_id().unwrap_or_else(Uuid::new_v4)
 }
 
 /// Each call type has its own deadline class and breaker.
@@ -53,16 +46,21 @@ pub enum CallType {
     /// The per-request key and credit decision. Its own breaker, so a slow or
     /// failing decision call never opens the breaker of the key-check route.
     Authorize,
+    /// The runtime configuration poll (`GET /v1/internal/runtime-config`). Its own
+    /// breaker, so a failing config route never opens the breaker of a request-path call
+    /// and request-path failures never stop the config poll.
+    RuntimeConfig,
 }
 
 impl CallType {
-    const ALL: [CallType; 6] = [
+    const ALL: [CallType; 7] = [
         CallType::CatalogRead,
         CallType::ModelAccessRead,
         CallType::SignatureRead,
         CallType::SignatureWrite,
         CallType::CheckApiKey,
         CallType::Authorize,
+        CallType::RuntimeConfig,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -73,6 +71,7 @@ impl CallType {
             Self::SignatureWrite => "signature_write",
             Self::CheckApiKey => "check_api_key",
             Self::Authorize => "authorize",
+            Self::RuntimeConfig => "runtime_config",
         }
     }
 
@@ -80,11 +79,13 @@ impl CallType {
         self as usize
     }
 
-    /// The largest response body read for this call type. The catalog list is
-    /// the one large answer; every other answer is a single small object.
+    /// The largest response body read for this call type. The catalog list and
+    /// the runtime configuration (which can carry up to 1 MiB of Tinfoil trust
+    /// pins besides the provider list) are the large answers; every other answer
+    /// is a single small object.
     fn body_limit(self) -> usize {
         match self {
-            Self::CatalogRead => 4 * 1024 * 1024,
+            Self::CatalogRead | Self::RuntimeConfig => 4 * 1024 * 1024,
             Self::ModelAccessRead
             | Self::SignatureRead
             | Self::SignatureWrite
@@ -153,6 +154,10 @@ impl CpError {
 pub struct CpResponse {
     pub status: StatusCode,
     pub body: Bytes,
+    /// The `ETag` response header, when it is present and readable.
+    pub etag: Option<String>,
+    /// Whether `Cache-Control` carries `no-store`.
+    pub no_store: bool,
 }
 
 impl CpResponse {
@@ -295,7 +300,7 @@ pub struct CpClient {
     read_timeout: Duration,
     write_timeout: Duration,
     signature_write_timeout: Duration,
-    breakers: [Breaker; 6],
+    breakers: [Breaker; CallType::ALL.len()],
     metrics: Option<Arc<dyn MetricsServiceTrait>>,
 }
 
@@ -339,14 +344,7 @@ impl CpClient {
             read_timeout: config.read_timeout,
             write_timeout: config.write_timeout,
             signature_write_timeout: config.signature_write_timeout,
-            breakers: [
-                breaker(),
-                breaker(),
-                breaker(),
-                breaker(),
-                breaker(),
-                breaker(),
-            ],
+            breakers: CallType::ALL.map(|_| breaker()),
             metrics,
         })
     }
@@ -390,6 +388,35 @@ impl CpClient {
             .await
     }
 
+    /// A `GET` that revalidates a copy the caller holds: `if_none_match` (a strong
+    /// entity tag taken from an earlier answer) is sent as `If-None-Match`, so an
+    /// unchanged resource answers 304 with no body. The answer's `ETag` and
+    /// `Cache-Control: no-store` are reported on the [`CpResponse`].
+    pub async fn get_conditional(
+        &self,
+        call: CallType,
+        segments: &[&str],
+        credential: Credential<'_>,
+        if_none_match: Option<&str>,
+        deadline: Duration,
+    ) -> Result<CpResponse, CpError> {
+        let started = Instant::now();
+        let result = self
+            .send_inner(
+                call,
+                Method::GET,
+                segments,
+                &[],
+                credential,
+                None,
+                Some(deadline),
+                if_none_match,
+            )
+            .await;
+        self.observe(call, started.elapsed(), &result);
+        result
+    }
+
     /// [`Self::send`] with the request deadline set by the caller instead of
     /// the configured read or write timeout.
     #[allow(clippy::too_many_arguments)]
@@ -405,7 +432,9 @@ impl CpClient {
     ) -> Result<CpResponse, CpError> {
         let started = Instant::now();
         let result = self
-            .send_inner(call, method, segments, query, credential, body, deadline)
+            .send_inner(
+                call, method, segments, query, credential, body, deadline, None,
+            )
             .await;
         self.observe(call, started.elapsed(), &result);
         result
@@ -421,6 +450,7 @@ impl CpClient {
         credential: Credential<'_>,
         body: Option<&serde_json::Value>,
         deadline: Option<Duration>,
+        if_none_match: Option<&str>,
     ) -> Result<CpResponse, CpError> {
         let bearer = match credential {
             Credential::Caller(token) => token,
@@ -451,14 +481,34 @@ impl CpClient {
         if let Some(body) = body {
             request = request.json(body);
         }
+        if let Some(etag) = if_none_match {
+            request = request.header(reqwest::header::IF_NONE_MATCH, etag);
+        }
         let outcome = async {
             let response = request.send().await.map_err(classify)?;
             let status = response.status();
+            let etag = response
+                .headers()
+                .get(reqwest::header::ETAG)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            let no_store = response
+                .headers()
+                .get_all(reqwest::header::CACHE_CONTROL)
+                .iter()
+                .filter_map(|value| value.to_str().ok())
+                .flat_map(|value| value.split(','))
+                .any(|directive| directive.trim().eq_ignore_ascii_case("no-store"));
             let body = read_body(response, call.body_limit()).await?;
             if status.is_server_error() {
                 return Err(CpError::Status(status));
             }
-            Ok(CpResponse { status, body })
+            Ok(CpResponse {
+                status,
+                body,
+                etag,
+                no_store,
+            })
         }
         .await;
         probe_guard.armed = false;

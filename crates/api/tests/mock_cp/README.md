@@ -89,3 +89,7 @@ fixture with the types cloud-api reads and check that the mock serves them.
 - Requests are recorded: `admit_requests_since(mark)` returns them decoded and
   `assert_one_admit_since(mark)` pins exactly one admit call. The mock does not check the service
   token; read it with `bearers("POST", ADMIT_PATH)`.
+
+## Coverage the deleted database tier gave and this tier does not yet
+
+Behaviours that only the deleted Postgres tier exercised end to end and that the mock tier does not yet cover: gateway signatures over the exact JSON/SSE bytes (hash check is by shape only in `signatures.rs`), provider-signature retention, no signature on an E2EE stream without `[DONE]`, pin release on stream drop; encrypted chat (18 tests, helper-level units remain); provider failover and error mapping (kill-switch failover, first-verification hang, 429/500 -> 502/400); body-hash limit, audio, rerank/score, embeddings. ITA token and report routes keep route unit tests.

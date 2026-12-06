@@ -1,8 +1,8 @@
 //! The runtime configuration cloud-platform serves to cloud-api
-//! (`GET /v1/internal/runtime-config`): settings, client tunables and the provider
-//! registry. cloud-api holds no policy of its own; everything it needs at runtime beyond
-//! its own credentials comes from here, so a fix ships in cloud-platform, not in a
-//! cloud-api deploy.
+//! (`GET /v1/internal/runtime-config`): settings and client tunables. cloud-api holds no
+//! policy of its own; these come from here, so a fix ships in cloud-platform, not in a
+//! cloud-api deploy. Provider credentials and endpoints are not in it: they stay in the
+//! process environment.
 //!
 //! Lifecycle:
 //! - [`RuntimeConfig::start`] loads once with a bounded retry and then polls for the life
@@ -34,10 +34,7 @@ use services::admin_settings::AdminSettingsService;
 use services::metrics::MetricsServiceTrait;
 use tokio::sync::watch;
 
-pub use dto::{
-    bounds, ClientSection, ClientTunables, ProviderCredentials, ProviderEntry, RuntimeConfigDoc,
-    Snapshot,
-};
+pub use dto::{bounds, ClientSection, ClientTunables, RuntimeConfigDoc, Snapshot};
 
 use crate::client::{CallType, CpClient, CpError, Credential};
 
@@ -266,14 +263,9 @@ impl RuntimeConfig {
                 let snapshot = Snapshot {
                     version: doc.version,
                     client,
-                    providers: doc.providers,
                     etag,
                 };
-                tracing::info!(
-                    version = snapshot.version,
-                    providers = snapshot.providers.len(),
-                    "Runtime config applied"
-                );
+                tracing::info!(version = snapshot.version, "Runtime config applied");
                 if let Some(metrics) = &self.inner.metrics {
                     metrics.record_histogram(
                         METRIC_RUNTIME_CONFIG_VERSION,

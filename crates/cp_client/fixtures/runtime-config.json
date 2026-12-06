@@ -1,8 +1,16 @@
 {
   "version": 17,
   "settings": {
-    "attested_3p": { "disabled_sources": ["chutes"] },
-    "tinfoil_trust": { "router_sigstore": true, "admin_model_pins": true, "model_pins": [] }
+    "attested_3p": {
+      "disabled_sources": [
+        "chutes"
+      ]
+    },
+    "tinfoil_trust": {
+      "router_sigstore": true,
+      "admin_model_pins": true,
+      "model_pins": []
+    }
   },
   "client": {
     "config_poll_secs": 30,
@@ -15,31 +23,5 @@
     "catalog_cache_ttl_secs": 30,
     "model_list_cache_ttl_secs": 300,
     "a_key_this_build_does_not_know": 1
-  },
-  "providers": [
-    {
-      "provider_id": "fleet-a",
-      "provider_type": "vllm",
-      "endpoint": "https://models.example.com:8443",
-      "context_length": 131072
-    },
-    {
-      "provider_id": "openai-main",
-      "provider_type": "openai_compatible",
-      "endpoint": "https://api.openai.example.com/v1",
-      "credentials": { "api_key": "fixture-api-key-not-a-secret" },
-      "config": {
-        "organization_id": "org-fixture",
-        "extra_request_body": { "provider": { "order": ["fixture"] } },
-        "enforced_request_body": { "provider": { "data_collection": "deny" } }
-      }
-    },
-    {
-      "provider_id": "anthropic-main",
-      "provider_type": "anthropic",
-      "endpoint": "https://api.anthropic.example.com/v1",
-      "credentials": { "api_key": "fixture-api-key-not-a-secret-2" },
-      "config": { "version": "2023-06-01" }
-    }
-  ]
+  }
 }

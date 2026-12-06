@@ -13,7 +13,6 @@ fn doc(version: u64, disabled: &[&str]) -> serde_json::Value {
         "version": version,
         "settings": {"attested_3p": {"disabled_sources": disabled}},
         "client": {"config_poll_secs": 1},
-        "providers": [{"provider_id": "p1", "provider_type": "vllm"}],
     })
 }
 
@@ -89,7 +88,6 @@ async fn the_first_load_sends_the_service_credential_applies_settings_and_makes_
     let snapshot = f.config.snapshot().unwrap();
     assert_eq!(snapshot.version, 7);
     assert_eq!(snapshot.client.config_poll, Duration::from_secs(1));
-    assert!(snapshot.provider("p1").is_some());
     assert!(f.disabled.load().contains(ProviderSource::Tinfoil));
 }
 
@@ -136,13 +134,6 @@ async fn an_error_or_a_refused_answer_keeps_the_last_good_copy() {
         answer(
             &json!({"version": 2, "settings": {"attested_3p": {}},
                 "client": {"admit_attempts": 0}}),
-            "\"v2\"",
-        ),
-        // duplicate provider ids
-        answer(
-            &json!({"version": 2, "settings": {"attested_3p": {}}, "providers": [
-                {"provider_id": "a", "provider_type": "vllm"},
-                {"provider_id": "a", "provider_type": "vllm"}]}),
             "\"v2\"",
         ),
     ];

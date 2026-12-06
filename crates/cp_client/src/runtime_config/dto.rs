@@ -9,12 +9,10 @@
 //! `Debug`, so a secret cannot reach a log line, a metric label or an error by
 //! formatting a value that holds one.
 
-use std::collections::HashSet;
 use std::time::Duration;
 
-use serde::{Deserialize, Deserializer};
+use serde::Deserialize;
 use serde_json::{Map, Value};
-use zeroize::Zeroizing;
 
 use crate::config::CpClientConfig;
 
@@ -44,8 +42,6 @@ pub struct RuntimeConfigDoc {
     pub settings: Map<String, Value>,
     #[serde(default)]
     pub client: ClientSection,
-    #[serde(default)]
-    pub providers: Vec<ProviderEntry>,
 }
 
 /// The optional client tunables, as sent. Unknown keys are ignored.
@@ -203,77 +199,11 @@ impl ClientSection {
     }
 }
 
-/// A provider API key. No `Debug`, no `Serialize`, wiped when dropped; read it with
-/// [`Self::expose`] at the one place that builds the provider's request.
-pub struct ProviderCredentials {
-    api_key: Zeroizing<String>,
-}
-
-impl ProviderCredentials {
-    pub fn expose(&self) -> &str {
-        &self.api_key
-    }
-}
-
-impl<'de> Deserialize<'de> for ProviderCredentials {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        struct Wire {
-            api_key: String,
-        }
-        let wire = Wire::deserialize(deserializer)?;
-        Ok(Self {
-            api_key: Zeroizing::new(wire.api_key),
-        })
-    }
-}
-
-/// One provider, with what `InferenceProviderPool` consumes today for the model rows it
-/// serves. `provider_id` is the id a `route` candidate will name.
-#[derive(Deserialize)]
-pub struct ProviderEntry {
-    pub provider_id: String,
-    /// `models.provider_type` for our own backends (`vllm`), else the external backend:
-    /// `openai_compatible`, `anthropic`, `gemini`, `typesafe`.
-    pub provider_type: String,
-    /// `models.inference_url` for our own backends, `provider_config.base_url` otherwise.
-    #[serde(default)]
-    pub endpoint: Option<String>,
-    /// `provider_config.api_key`.
-    #[serde(default)]
-    pub credentials: Option<ProviderCredentials>,
-    /// The rest of `provider_config` that holds no secret and is not per model
-    /// (`organization_id`, `version`, `extra_request_body`, `enforced_request_body`).
-    #[serde(default)]
-    pub config: Map<String, Value>,
-    /// `models.context_length` of an own-backend row.
-    #[serde(default)]
-    pub context_length: Option<u32>,
-}
-
-impl std::fmt::Debug for ProviderEntry {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ProviderEntry")
-            .field("provider_id", &self.provider_id)
-            .field("provider_type", &self.provider_type)
-            .field("has_credentials", &self.credentials.is_some())
-            .finish_non_exhaustive()
-    }
-}
-
 /// The checked document: what the lifecycle publishes.
 pub struct Snapshot {
     pub version: u64,
     pub client: ClientTunables,
-    pub providers: Vec<ProviderEntry>,
     pub(super) etag: String,
-}
-
-impl Snapshot {
-    /// The provider with `provider_id`, if the answer carries one.
-    pub fn provider(&self, provider_id: &str) -> Option<&ProviderEntry> {
-        self.providers.iter().find(|p| p.provider_id == provider_id)
-    }
 }
 
 impl std::fmt::Debug for Snapshot {
@@ -281,7 +211,6 @@ impl std::fmt::Debug for Snapshot {
         f.debug_struct("Snapshot")
             .field("version", &self.version)
             .field("client", &self.client)
-            .field("providers", &self.providers.len())
             .finish_non_exhaustive()
     }
 }
@@ -291,18 +220,6 @@ impl RuntimeConfigDoc {
     /// a value.
     pub(super) fn check(&self) -> Result<ClientTunables, &'static str> {
         let tunables = self.client.resolve()?;
-        let mut seen = HashSet::new();
-        for provider in &self.providers {
-            if provider.provider_id.trim().is_empty() {
-                return Err("providers[].provider_id");
-            }
-            if provider.provider_type.trim().is_empty() {
-                return Err("providers[].provider_type");
-            }
-            if !seen.insert(provider.provider_id.as_str()) {
-                return Err("providers[].provider_id is not unique");
-            }
-        }
         Ok(tunables)
     }
 }
@@ -322,17 +239,6 @@ mod tests {
         let tunables = doc.check().unwrap();
         // The fixture states each tunable at its bootstrap default.
         assert_eq!(tunables, ClientTunables::default());
-        assert_eq!(doc.providers.len(), 3);
-        let own = &doc.providers[0];
-        assert_eq!(own.provider_type, "vllm");
-        assert_eq!(own.context_length, Some(131_072));
-        assert!(own.credentials.is_none());
-        let external = &doc.providers[1];
-        assert_eq!(
-            external.credentials.as_ref().unwrap().expose(),
-            "fixture-api-key-not-a-secret"
-        );
-        assert_eq!(external.config["organization_id"], "org-fixture");
     }
 
     #[test]
@@ -340,7 +246,6 @@ mod tests {
         let doc: RuntimeConfigDoc =
             serde_json::from_str(r#"{"version": 1, "settings": {}}"#).unwrap();
         assert_eq!(doc.check().unwrap(), ClientTunables::default());
-        assert!(doc.providers.is_empty());
     }
 
     #[test]
@@ -453,35 +358,5 @@ mod tests {
         assert!(bounds::SIGNATURE_BREAKER_COOLDOWN_MS
             .contains(&(t.signature_breaker_cooldown.as_millis() as u64)));
         assert!(bounds::SIGNATURE_BREAKER_THRESHOLD.contains(&t.signature_breaker_threshold));
-    }
-
-    #[test]
-    fn provider_ids_must_be_present_and_unique() {
-        let doc: RuntimeConfigDoc = serde_json::from_str(
-            r#"{"version": 1, "settings": {}, "providers": [
-                {"provider_id": "a", "provider_type": "vllm"},
-                {"provider_id": "a", "provider_type": "vllm"}]}"#,
-        )
-        .unwrap();
-        assert!(doc.check().is_err());
-        let doc: RuntimeConfigDoc = serde_json::from_str(
-            r#"{"version": 1, "settings": {}, "providers": [{"provider_id": " ", "provider_type": "vllm"}]}"#,
-        )
-        .unwrap();
-        assert!(doc.check().is_err());
-    }
-
-    #[test]
-    fn formatting_a_provider_or_a_snapshot_never_shows_the_key() {
-        let doc: RuntimeConfigDoc = serde_json::from_str(FIXTURE).unwrap();
-        let tunables = doc.check().unwrap();
-        let snapshot = Snapshot {
-            version: doc.version,
-            client: tunables,
-            providers: doc.providers,
-            etag: "\"x\"".into(),
-        };
-        let shown = format!("{snapshot:?} {:?}", snapshot.providers);
-        assert!(!shown.contains("fixture-api-key"), "{shown}");
     }
 }

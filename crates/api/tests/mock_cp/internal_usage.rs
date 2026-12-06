@@ -2,7 +2,7 @@
 //! token. Only what is decided before the report's model is looked up is covered here: the
 //! service token and the validation of the body. Pricing and publishing resolve the model by
 //! id through the local database (`ModelRepository::get_model_by_id` is not served by the
-//! platform), so those tests stay in `e2e_all`.
+//! platform), so those paths have no end-to-end test.
 
 use crate::common::E2E_QWEN_MODEL_NAME as MODEL;
 use crate::stack::{Stack, StackOptions};

@@ -35,10 +35,7 @@ cargo fmt --all -- --check              # CI format check
 cargo clippy --all-targets --all-features -- -D warnings   # CI lint
 bash scripts/check_dep_guards.sh        # CI dependency guards
 cargo nextest run --lib --bins          # unit tests
-cargo nextest run --test e2e_all -E 'test(responses_stateless)'   # stateless Responses coverage
-cargo nextest run --test e2e_all        # database-backed e2e (needs PostgreSQL)
-cargo nextest run --test e2e_all -E 'test(/^module_name::test_name$/)'   # one e2e test
-TEST_DATABASE_NAME=platform_api_e2e_local cargo nextest run --test e2e_all   # per-checkout e2e DB
+cargo test -p database --test patroni_failover   # failover regression (needs PostgreSQL)
 cargo nextest run --test integration_tests   # vLLM integration (needs a vLLM server)
 cargo nextest run -p api --test e2e_mock_cp  # mock cloud-platform e2e, no PostgreSQL (must be nextest: process-wide state)
 python3 scripts/check_zdr_logging.py         # logging tripwire (CI lint)

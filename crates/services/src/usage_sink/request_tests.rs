@@ -315,9 +315,10 @@ async fn a_cancelled_request_with_no_usage_is_billed_the_admission_estimate() {
     let installed = install_sink(1);
     let usage = RequestUsage::new(installed.router.clone(), facts(1, 0, Tier::Headroom));
     usage.set_http_status(502);
-    usage.mark_cancelled(CancelKind::PreFirstByte);
+    usage.mark_dispatched();
+    usage.owe_estimate(CancelKind::PreFirstByte);
     // The first mark wins: a later one (the dropped stream) does not change the kind.
-    usage.mark_cancelled(CancelKind::MidStream);
+    usage.owe_estimate(CancelKind::MidStream);
     drop(usage);
     let published = usage_records(&installed.sink, 1).await;
     crate::detached::join().await;
@@ -384,7 +385,8 @@ async fn a_cancel_and_a_completion_never_bill_twice() {
     // The other order: the cancel's final is built from the estimate, and the usage that
     // arrives after it is refused.
     let usage = RequestUsage::new(installed.router.clone(), facts(1, 0, Tier::Headroom));
-    usage.mark_cancelled(CancelKind::NonStreaming);
+    usage.mark_dispatched();
+    usage.owe_estimate(CancelKind::MidStream);
     usage.request_finished();
     assert!(matches!(
         usage.record(chat_usage(10, 5)),
@@ -403,4 +405,49 @@ async fn a_cancel_is_not_inferred_for_a_request_that_failed() {
     let published = usage_records(&installed.sink, 1).await;
     assert_eq!(published[0].payload.status, UsageStatus::NotBilled);
     assert!(cancelled_counts(&installed).is_empty());
+}
+
+/// The estimate is owed to a provider that was sent the request and had answered. A cancel
+/// before the request went out, and a provider that failed without a byte (the cancel is
+/// only counted), charged nothing: both end `not_billed`.
+#[tokio::test]
+async fn a_cancel_is_billed_only_when_the_provider_was_sent_the_request_and_answered() {
+    let installed = install_sink(1);
+    // Before dispatch: the stream is not even there to owe anything.
+    let usage = RequestUsage::new(installed.router.clone(), facts(1, 0, Tier::Headroom));
+    usage.owe_estimate(CancelKind::PreFirstByte);
+    drop(usage);
+    // Dispatched, but the provider failed with no response: the middleware only marks it.
+    let usage = RequestUsage::new(installed.router.clone(), facts(1, 0, Tier::Headroom));
+    usage.mark_dispatched();
+    usage.mark_cancelled(CancelKind::NonStreaming);
+    drop(usage);
+    let published = usage_records(&installed.sink, 2).await;
+    assert!(published
+        .iter()
+        .all(|record| record.payload.status == UsageStatus::NotBilled));
+    assert!(cancelled_counts(&installed).is_empty());
+}
+
+/// An attempt a dispatch loop reported unbilled that then owes the estimate is not a mismatch:
+/// the counter compares what the routes recorded.
+#[tokio::test]
+async fn the_estimate_does_not_trip_the_attempt_mismatch_counter() {
+    let installed = install_sink(1);
+    let usage = RequestUsage::new(installed.router.clone(), facts(1, 0, Tier::Headroom));
+    usage.attempt_started(0);
+    usage.attempt_finished(AttemptOutcome {
+        attempt: 0,
+        billed: false,
+    });
+    usage.mark_dispatched();
+    usage.owe_estimate(CancelKind::MidStream);
+    usage.request_finished();
+    let published = usage_records(&installed.sink, 1).await;
+    assert_eq!(published[0].payload.status, UsageStatus::ClientCancelled);
+    assert!(!installed
+        .metrics
+        .get_metrics()
+        .into_iter()
+        .any(|m| m.name == METRIC_ATTEMPT_MISMATCH));
 }

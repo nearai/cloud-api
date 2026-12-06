@@ -40,8 +40,8 @@ pub use recorder::{
 };
 pub use reports::{ForwardedAnswer, Unreachable, UsageReportForwarder};
 pub use request::{
-    current_request_usage, ticket, with_request_usage, AttemptOutcome, AttemptSink, CancelKind,
-    NoAttemptSink, RecordError, RequestUsage, UsageTicket,
+    current_request_usage, mark_dispatched, ticket, with_request_usage, AttemptOutcome,
+    AttemptSink, CancelKind, NoAttemptSink, RecordError, RequestUsage, UsageTicket,
 };
 pub use signatures::{
     expect_signature, settle_signature, store_signatures_directly, SignatureQueueRepository,

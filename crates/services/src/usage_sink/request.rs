@@ -125,6 +125,10 @@ struct State {
     cancel: Option<CancelKind>,
     /// The cancel was counted (`cancelled_billed`): once per request.
     cancel_counted: bool,
+    /// The request to the provider was sent (see [`RequestUsage::mark_dispatched`]).
+    dispatched: bool,
+    /// The provider had answered when the client left, so its input is owed.
+    estimate_owed: bool,
 }
 
 /// The usage of one admitted request.
@@ -206,13 +210,14 @@ impl RequestUsage {
         .flatten()
         .max()
         .unwrap_or(self.facts.first_attempt);
-        let estimated = self.bill_cancel_estimate(state, last);
-        let billed: Vec<u16> = state.usage.keys().copied().collect();
+        // Compared before any estimate is added: it checks what the routes recorded.
         for (attempt, billed_flag) in &state.finished {
             if *billed_flag != state.usage.contains_key(attempt) {
                 self.router.count_attempt_mismatch(*billed_flag);
             }
         }
+        let estimated = self.bill_cancel_estimate(state, last);
+        let billed: Vec<u16> = state.usage.keys().copied().collect();
         let producer = &self.router.producer;
         let mut out = Vec::with_capacity(billed.len().max(1));
         for attempt in billed.iter().filter(|a| **a != last) {
@@ -283,8 +288,11 @@ impl RequestUsage {
     }
 
     /// Bills a cancelled request that measured nothing for `last` at the estimate its
-    /// admission carried. Returns whether it did. A request with no token meter (images,
-    /// audio) has no input-token estimate to bill and is left to its measured usage.
+    /// admission carried. Returns whether it did. Only a request whose provider request was
+    /// sent and whose provider had answered (a stream existed) owes it: a cancel before
+    /// dispatch, or a provider that failed without a byte, charged nothing and ends
+    /// `not_billed`. A request with no token meter (images, audio) has no input-token
+    /// estimate to bill and is left to its measured usage.
     fn bill_cancel_estimate(&self, state: &mut State, last: u16) -> bool {
         if state.cancel.is_none() {
             // A stream the client dropped records its usage as a client abort.
@@ -295,6 +303,9 @@ impl RequestUsage {
             {
                 state.cancel = Some(CancelKind::MidStream);
             }
+            return false;
+        }
+        if !state.estimate_owed || !state.dispatched {
             return false;
         }
         let tokens_billed = matches!(
@@ -335,9 +346,33 @@ impl RequestUsage {
         );
     }
 
-    /// The client went away. A request still open is billed for its measured usage, or the
-    /// admission's input estimate when it measures none, when it ends; one whose final is
-    /// already built is only counted. The first mark of a request wins. Callable from a drop.
+    /// The request to the provider is being sent. Set by the dispatch code just before the
+    /// request goes out; a cancel that lands before it costs the provider nothing.
+    pub fn mark_dispatched(&self) {
+        self.state().dispatched = true;
+    }
+
+    /// Whether the request to the provider was sent.
+    pub fn dispatched(&self) -> bool {
+        self.state().dispatched
+    }
+
+    /// The client went away after the provider had answered (a stream existed, cut before it
+    /// ended): the request owes its input estimate if it ends with no usage. Callable from a
+    /// drop.
+    pub fn owe_estimate(&self, kind: CancelKind) {
+        {
+            let mut state = self.state();
+            if !state.closed {
+                state.estimate_owed = true;
+            }
+        }
+        self.mark_cancelled(kind);
+    }
+
+    /// The client went away. It is counted, by kind, when the request's final is built from
+    /// usage the route measured; it bills nothing by itself ([`Self::owe_estimate`] does).
+    /// The first mark of a request wins. Callable from a drop.
     pub fn mark_cancelled(&self, kind: CancelKind) {
         let mut state = self.state();
         if !state.closed {
@@ -422,9 +457,10 @@ impl UsageTicket {
         &self.0
     }
 
-    /// The client went away; see [`RequestUsage::mark_cancelled`].
+    /// The client went away after the provider had answered; see
+    /// [`RequestUsage::owe_estimate`].
     pub fn mark_cancelled(&self, kind: CancelKind) {
-        self.0.mark_cancelled(kind);
+        self.0.owe_estimate(kind);
     }
 
     /// The input-token estimate the request was admitted with.
@@ -456,6 +492,14 @@ pub async fn with_request_usage<F: Future>(usage: Option<Arc<RequestUsage>>, fut
 /// The usage of the request in scope, to carry into work spawned off it.
 pub fn current_request_usage() -> Option<Arc<RequestUsage>> {
     CURRENT.try_with(Arc::clone).ok()
+}
+
+/// The request in scope is about to be sent to its provider: a cancel after this point is
+/// owed to the provider. Does nothing outside an admitted request.
+pub fn mark_dispatched() {
+    if let Some(usage) = current_request_usage() {
+        usage.mark_dispatched();
+    }
 }
 
 /// The ticket of the request in scope. `None` outside an admitted request, and in a process

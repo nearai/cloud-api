@@ -235,8 +235,11 @@ pub(crate) fn telemetry_of(body: &str) -> cloud_platform_events::v3::TelemetryRe
 /// The ticket of a fresh admitted chat request of [`ORG`] (request id [`REQUEST`]), recording
 /// to `installed`.
 pub(crate) fn test_ticket(installed: &Installed) -> UsageTicket {
-    UsageTicket(RequestUsage::new(
+    let usage = RequestUsage::new(
         installed.router.clone(),
         facts(1, 0, cloud_platform_events::registry::Tier::Headroom),
-    ))
+    );
+    // The request reached its provider, as every stream under test did.
+    usage.mark_dispatched();
+    UsageTicket(usage)
 }

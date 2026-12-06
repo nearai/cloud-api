@@ -25,14 +25,6 @@ fn body(stream: bool) -> Value {
     })
 }
 
-/// The input estimate admission carries for [`body`]: the same count the long-context check
-/// makes of the messages.
-fn estimate() -> u64 {
-    services::inference_provider_pool::body_requirement(
-        &json!({"messages": body(false)["messages"]}),
-    )
-}
-
 fn provider_error() -> CompletionError {
     CompletionError::HttpError {
         status_code: 400,
@@ -106,6 +98,14 @@ async fn cancelled_counts(stack: &Stack, count: usize) -> Vec<(String, String)> 
     panic!("expected {count} cancelled_billed counts");
 }
 
+fn assert_no_cancel_counted(stack: &Stack) {
+    assert!(stack
+        .metrics
+        .get_metrics()
+        .into_iter()
+        .all(|m| m.name != METRIC_CANCELLED_BILLED));
+}
+
 /// The one final of a cancelled request: the request's own record, ended, billing every
 /// attempt it names, so the reservation is released through it.
 fn assert_one_final(record: &Value) {
@@ -115,20 +115,65 @@ fn assert_one_final(record: &Value) {
     assert!(admission["est_micro"].as_u64().unwrap() > 0, "{record}");
 }
 
-/// A cancelled request whose provider reports no usage is billed the input estimate and no
-/// output, as a client abort priced on the input only.
-fn assert_estimate_billed(record: &Value) {
-    // A cancel is never free: the final carries a non-zero input and a non-zero price.
-    assert!(estimate() > 0);
-    let payload = &record["payload"];
-    assert_eq!(payload["status"], "client_cancelled", "{record}");
-    assert_eq!(payload["outcome"], "aborted_client", "{record}");
-    assert_eq!(payload["billing_basis"], "input_only", "{record}");
-    assert_eq!(payload["stop_reason"], "client_disconnect", "{record}");
-    assert_eq!(qty(record, "input_tokens"), Some(estimate()), "{record}");
-    assert_eq!(qty(record, "output_tokens"), None, "{record}");
-    assert!(payload["gross_nano"].as_i64().unwrap() > 0, "{record}");
-    assert_one_final(record);
+/// The client leaves while the platform is still answering the catalog read that precedes the
+/// provider request: nothing was sent to the provider, so the request stops and nothing is
+/// billed.
+#[tokio::test]
+async fn a_cancel_before_dispatch_is_not_billed_and_never_reaches_the_provider() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, ResponseTemplate};
+    let stack = Stack::start().await;
+    let (key, _) = stack.tenant("cancel-predispatch").await;
+    // The catalog answers late, but validly: a request that was not stopped would go on to the
+    // provider once it does.
+    let model = crate::cp::CatalogModelFixture::listed(
+        MODEL,
+        crate::stack::QWEN_INPUT_COST,
+        crate::stack::QWEN_OUTPUT_COST,
+    );
+    stack
+        .cp
+        .mount(
+            Mock::given(method("GET"))
+                .and(path("/v1/internal/catalog/model-lookup"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(model.json())
+                        .set_delay(Duration::from_millis(300)),
+                )
+                .with_priority(1),
+        )
+        .await;
+    let request = std::future::IntoFuture::into_future(stack.chat(&key, body(false)));
+    let mut request = Box::pin(request);
+    let waiting = async {
+        for _ in 0..500 {
+            if !stack
+                .cp
+                .calls("GET", "/v1/internal/catalog/model-lookup")
+                .await
+                .is_empty()
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the request never asked for the model");
+    };
+    tokio::select! {
+        _ = &mut request => panic!("the catalog is held: the request cannot have answered"),
+        _ = waiting => {}
+    }
+    drop(request);
+
+    let records = stack.published_exactly(1).await;
+    // The catalog has answered by now (the wait is longer than its delay): a request that
+    // was not stopped would have reached the provider.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(stack.provider.chat_completion_call_count(), 0);
+    assert_eq!(stack.published_exactly(1).await, records);
+    crate::records::assert_not_billed(&records);
+    assert_no_cancel_counted(&stack);
 }
 
 /// Before any response: the provider is still working when the client leaves, and then
@@ -154,35 +199,30 @@ async fn a_non_streaming_cancel_is_billed_the_usage_the_provider_reports() {
     assert_eq!(stack.provider.chat_completion_call_count(), 1);
 }
 
-/// The provider fails without reporting usage after the client left: the estimate is billed.
+/// The provider fails without a byte after the client left: it charged nothing, so nothing is
+/// billed, exactly as for the same failure with the client still there.
 #[tokio::test]
-async fn a_non_streaming_cancel_the_provider_fails_is_billed_the_estimate() {
+async fn a_non_streaming_cancel_the_provider_fails_is_not_billed() {
     let (stack, gate) = held(|template| template.with_error_after_gate(provider_error())).await;
     let (key, _) = stack.tenant("cancel-fails").await;
     client_leaves(&stack, &gate, stack.chat(&key, body(false))).await;
 
     let records = stack.published_exactly(1).await;
-    assert_estimate_billed(&records[0]);
-    assert_eq!(
-        cancelled_counts(&stack, 1).await,
-        vec![("non_streaming".to_string(), "estimate".to_string())]
-    );
+    crate::records::assert_not_billed(&records);
+    assert_no_cancel_counted(&stack);
 }
 
-/// A streamed request cancelled before its first byte, which its provider then fails: the
-/// estimate is billed, counted as a pre-first-byte cancel.
+/// A streamed request cancelled before its first byte, which its provider then fails before
+/// any byte: not billed.
 #[tokio::test]
-async fn a_pre_first_byte_cancel_is_billed_the_estimate() {
+async fn a_pre_first_byte_cancel_the_provider_fails_is_not_billed() {
     let (stack, gate) = held(|template| template.with_error_after_gate(provider_error())).await;
     let (key, _) = stack.tenant("cancel-early").await;
     client_leaves(&stack, &gate, stack.chat(&key, body(true))).await;
 
     let records = stack.published_exactly(1).await;
-    assert_estimate_billed(&records[0]);
-    assert_eq!(
-        cancelled_counts(&stack, 1).await,
-        vec![("pre_first_byte".to_string(), "estimate".to_string())]
-    );
+    crate::records::assert_not_billed(&records);
+    assert_no_cancel_counted(&stack);
 }
 
 /// A streamed request cancelled before its first byte that its provider then serves: the
@@ -197,6 +237,10 @@ async fn a_pre_first_byte_cancel_the_provider_serves_is_billed_once() {
     let record = &records[0];
     assert_eq!(record["payload"]["status"], "client_cancelled", "{record}");
     assert!(qty(record, "input_tokens").unwrap() > 0, "{record}");
+    assert!(
+        record["payload"]["gross_nano"].as_i64().unwrap() > 0,
+        "{record}"
+    );
     assert_one_final(record);
     let counts = cancelled_counts(&stack, 1).await;
     assert_eq!(counts.len(), 1);

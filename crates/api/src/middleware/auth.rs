@@ -171,8 +171,10 @@ async fn with_inference_scope(
     };
     let gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let streams = admission.is_some_and(|admission| admission.streams);
+    let stops_before_dispatch = admission.is_some_and(|admission| admission.reports_dispatch);
     let task = {
         let gone = gone.clone();
+        let usage = usage.clone();
         let request_id = services::request_id::current_request_id();
         let span = tracing::Span::current();
         services::detached::spawn_tracked(tracing::Instrument::instrument(
@@ -194,9 +196,12 @@ async fn with_inference_scope(
             span,
         ))
     };
-    let mut waiting = ClientGone(Some(gone));
+    let mut waiting = ClientGone {
+        gone: Some(gone),
+        stop: stops_before_dispatch.then(|| (task.abort_handle(), usage)),
+    };
     let joined = task.await;
-    waiting.0 = None;
+    waiting.gone = None;
     match joined {
         Ok(response) => response,
         Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
@@ -210,12 +215,25 @@ async fn with_inference_scope(
 }
 
 /// Set when the handler future is dropped while its request still runs: the client left.
-struct ClientGone(Option<Arc<std::sync::atomic::AtomicBool>>);
+struct ClientGone {
+    gone: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// The request and its usage, for a route that reports its dispatch.
+    stop: Option<(
+        tokio::task::AbortHandle,
+        Arc<services::usage_sink::RequestUsage>,
+    )>,
+}
 
 impl Drop for ClientGone {
     fn drop(&mut self) {
-        if let Some(gone) = self.0.take() {
-            gone.store(true, std::sync::atomic::Ordering::SeqCst);
+        let Some(gone) = self.gone.take() else { return };
+        gone.store(true, std::sync::atomic::Ordering::SeqCst);
+        // A client that leaves before its request went out to the provider costs the provider
+        // nothing: the request stops, and ends `not_billed`. After that point it runs on.
+        if let Some((task, usage)) = self.stop.take() {
+            if !usage.dispatched() {
+                task.abort();
+            }
         }
     }
 }

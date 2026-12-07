@@ -14,6 +14,12 @@ Test commands are listed under Commands in `CLAUDE.md`.
 
 A test earns its place only if it fails when the behavior it covers breaks. Exercise the risky path itself (the retry, the race, the error branch, the copy that must be persisted), not a neighboring happy path. A race test must actually interleave the competing operations. Never weaken, skip, or delete an assertion to make a failing test pass; fix the code, or explain in the PR why the old assertion was wrong.
 
+## Test tiers
+
+- Unit tests sit beside the code. End-to-end tests have two tiers: the mock cloud-platform tier (`crates/api/tests/mock_cp/`, no database) and the database tier (`e2e_all`, below).
+- New admission or completions behavior goes in `mock_cp` unless it needs the database. See `crates/api/tests/mock_cp/README.md`.
+- CI selects test crates from the changed paths (`scripts/affected_crates.py`), so a green PR may not have run every crate. The full suite runs on `main` and on shared paths.
+
 ## E2E tests share one database
 
 E2E tests are modules in `crates/api/tests/e2e_all/`, compiled into one binary, and run through `cargo nextest run --test e2e_all` so the bootstrap, concurrency limits, and serialized overrides in `.config/nextest.toml` apply. Helpers live in `crates/api/tests/common/mod.rs` (`setup_test_server`, `setup_unique_test_session`, `create_org`, `get_api_key_for_org`, `create_org_and_api_key`). Nextest processes share one real PostgreSQL database whose state persists between runs.

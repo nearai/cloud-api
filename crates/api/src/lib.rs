@@ -352,6 +352,41 @@ pub async fn init_domain_services_with_pool(
     metrics_service: Arc<dyn services::metrics::MetricsServiceTrait>,
     admin_settings: Option<Arc<services::admin_settings::AdminSettingsService>>,
 ) -> DomainServices {
+    // Cloud-platform: configured by CLOUD_PLATFORM_URL and CLOUD_PLATFORM_API_KEY_FILE.
+    // Unconfigured, none of it is built and the local repositories serve every read.
+    let cp_config = database::cp_client::CpClientConfig::from_env()
+        .unwrap_or_else(|error| panic!("cloud-platform configuration: {error}"));
+    let cloud_platform = cloud_platform::build(cp_config.as_ref(), metrics_service.clone())
+        .unwrap_or_else(|error| panic!("cloud-platform client: {error:#}"));
+    let authorize_config = middleware::authorize::AuthorizeConfig::from_env()
+        .unwrap_or_else(|error| panic!("authorize configuration: {error}"));
+    init_domain_services_with_cloud_platform(
+        database,
+        config,
+        organization_service,
+        inference_provider_pool,
+        metrics_service,
+        admin_settings,
+        cloud_platform,
+        &authorize_config,
+    )
+    .await
+}
+
+/// [`init_domain_services_with_pool`] with the cloud-platform client passed in instead of
+/// read from the environment, so a test can point it at a mock server without touching
+/// process-wide variables.
+#[allow(clippy::too_many_arguments)]
+pub async fn init_domain_services_with_cloud_platform(
+    database: Arc<Database>,
+    config: &ApiConfig,
+    organization_service: Arc<dyn services::organization::OrganizationServiceTrait + Send + Sync>,
+    inference_provider_pool: Arc<services::inference_provider_pool::InferenceProviderPool>,
+    metrics_service: Arc<dyn services::metrics::MetricsServiceTrait>,
+    admin_settings: Option<Arc<services::admin_settings::AdminSettingsService>>,
+    cloud_platform: Option<cloud_platform::CloudPlatform>,
+    authorize_config: &middleware::authorize::AuthorizeConfig,
+) -> DomainServices {
     if let Some(specs) = &config.database_encryption_keys {
         // Use the SDK default guest-agent endpoint, same as attestation signing keys.
         let keys = services::encryption_keys::resolve_key_ring(specs, None)
@@ -403,12 +438,6 @@ pub async fn init_domain_services_with_pool(
         database.pool().clone(),
     ));
 
-    // Cloud-platform: configured by CLOUD_PLATFORM_URL and CLOUD_PLATFORM_API_KEY_FILE.
-    // Unconfigured, none of this is built and the local repositories serve every read.
-    let cp_config = database::cp_client::CpClientConfig::from_env()
-        .unwrap_or_else(|error| panic!("cloud-platform configuration: {error}"));
-    let cloud_platform = cloud_platform::build(cp_config.as_ref(), metrics_service.clone())
-        .unwrap_or_else(|error| panic!("cloud-platform client: {error:#}"));
     if cloud_platform.is_some() {
         database::cp_client::client::mark_configured();
     }
@@ -431,10 +460,8 @@ pub async fn init_domain_services_with_pool(
     )) as Arc<dyn services::attestation::ports::AttestationRepository>;
     let cloud_platform_check_api_key =
         cloud_platform::check_api_key_verdicts(cloud_platform.as_ref());
-    let authorize_config = middleware::authorize::AuthorizeConfig::from_env()
-        .unwrap_or_else(|error| panic!("authorize configuration: {error}"));
     let admission = middleware::authorize::Admission::build(
-        &authorize_config,
+        authorize_config,
         cloud_platform.as_ref(),
         metrics_service.clone(),
     );

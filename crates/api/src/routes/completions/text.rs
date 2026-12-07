@@ -508,7 +508,11 @@ pub(super) async fn completions_inner(
                         let signature_ticket = signature_ticket.clone();
                         let request_hash = request_hash.clone();
                         let model_name = request.model.clone();
-                        async move {
+                        // The body is polled after the request's scope has ended; the
+                        // signature write at its end is made with the caller's key.
+                        let caller_credential =
+                            services::caller_credential::current_caller_credential();
+                        services::caller_credential::with_optional_caller_credential(caller_credential, async move {
                             let done = Bytes::from_static(b"data: [DONE]\n\n");
                             let chat_id = public_signature_chat_id.lock().await.clone();
                             let stream_errored = stream_error_count
@@ -561,7 +565,7 @@ pub(super) async fn completions_inner(
                                 .take();
 
                             Ok::<Bytes, Infallible>(done)
-                        }
+                        })
                     }));
 
                 let mut response_builder = Response::builder()

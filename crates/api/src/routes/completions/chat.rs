@@ -193,7 +193,7 @@ pub async fn chat_completions(
     Extension(correlation): Extension<RequestCorrelation>,
     headers: header::HeaderMap,
     requested_model: RequestedModel,
-    OpenAiJson(mut request): OpenAiJson<ChatCompletionRequest>,
+    OpenAiJson(request): OpenAiJson<ChatCompletionRequest>,
 ) -> axum::response::Response {
     // Extract and validate encryption headers, enforce min_e2ee_version, and record metrics
     // before body validation so E2EE v4 envelopes without plaintext `messages` are accepted
@@ -207,7 +207,7 @@ pub async fn chat_completions(
         Err(err) => return err.into_response(),
     };
 
-    let named_provider = if encryption_headers.is_e2ee_v4() {
+    if encryption_headers.is_e2ee_v4() {
         if let Err(err) =
             crate::routes::common::validate_e2ee_v4_outer_envelope(&body_hash.body_bytes, true)
         {
@@ -229,27 +229,13 @@ pub async fn chat_completions(
                 .into_response();
         }
         requested_model.set(&request.model);
-        None
     } else {
-        // A provider the request names makes it a request for that provider's
-        // catalog entry, before anything reads or records the model.
-        let named_provider = match apply_provider_choice(
-            &app_state,
-            ModelCaller::Organization(api_key.organization.id.0),
-            &mut request,
-        )
-        .await
-        {
-            Ok(named) => named,
-            Err(response) => return response,
-        };
         requested_model.set(&request.model);
         // Validate the request
         if let Err(error) = request.validate_request() {
             return (StatusCode::BAD_REQUEST, ResponseJson(error)).into_response();
         }
-        named_provider
-    };
+    }
     debug!(
         "Chat completions request from api key: {:?}",
         api_key.api_key.id
@@ -288,7 +274,6 @@ pub async fn chat_completions(
         headers,
         request,
         request_id,
-        named_provider,
         encryption_headers,
     )
     .instrument(span)
@@ -307,7 +292,6 @@ pub(super) async fn chat_completions_inner(
     headers: header::HeaderMap,
     request: ChatCompletionRequest,
     request_id: Uuid,
-    named_provider: Option<NamedProvider>,
     encryption_headers: crate::routes::common::EncryptionHeaders,
 ) -> axum::response::Response {
     let request_hash = body_hash.hash.clone();
@@ -316,15 +300,7 @@ pub(super) async fn chat_completions_inner(
         .extra
         .contains_key(auto_redact::AUTO_REDACT_BODY_FIELD);
 
-    // A named provider's rewrite, on the JSON a provider adapter may read.
-    let original_request = serde_json::from_slice::<serde_json::Value>(&body_hash.body_bytes)
-        .ok()
-        .map(|mut original| {
-            if let Some(named) = &named_provider {
-                rewrite_original(&mut original, named);
-            }
-            original
-        });
+    let original_request = serde_json::from_slice::<serde_json::Value>(&body_hash.body_bytes).ok();
 
     // Convert HTTP request to service parameters
     // Note: Names are not passed - high-cardinality data is tracked via database, not metrics
@@ -544,7 +520,6 @@ pub(super) async fn chat_completions_inner(
     // to an attested NEAR backend; sign those requests at the Gateway so every
     // published receipt matches the exact bytes exchanged with the client.
     let request_body_mutated_by_gateway = alias_canonical.is_some()
-        || named_provider.is_some()
         || auto_redact_enabled
         || auto_redact_body_field_present
         || messages_have_cache_control(&request.messages)
@@ -1157,7 +1132,11 @@ pub(super) async fn chat_completions_inner(
                             let organization_id = api_key.organization.id.0;
                             let model_name = request.model.clone();
                             let request_hash = request_hash.clone();
-                            async move {
+                            // The body is polled after the request's scope has ended; the
+                            // signature write at its end is made with the caller's key.
+                            let caller_credential =
+                                services::caller_credential::current_caller_credential();
+                            services::caller_credential::with_optional_caller_credential(caller_credential, async move {
                                 let mut combined: Vec<u8> = Vec::new();
                                 let error_count_final =
                                     stream_error_count.load(std::sync::atomic::Ordering::Relaxed);
@@ -1355,7 +1334,7 @@ pub(super) async fn chat_completions_inner(
                                 } else {
                                     Some(Ok::<Bytes, Infallible>(Bytes::from(combined)))
                                 }
-                            }
+                            })
                         })
                         .filter_map(std::future::ready),
                     );
@@ -1389,15 +1368,6 @@ pub(super) async fn chat_completions_inner(
                     response_builder =
                         response_builder.header(HEADER_SERVING_PROVIDER, serving.label());
                     exposed_headers.push(HEADER_SERVING_PROVIDER);
-                }
-
-                // Name the provider the request chose, when it chose one.
-                if let Some(value) = named_provider
-                    .as_ref()
-                    .and_then(|named| header::HeaderValue::from_str(&named.provider).ok())
-                {
-                    response_builder = response_builder.header(HEADER_MODEL_PROVIDER, value);
-                    exposed_headers.push(HEADER_MODEL_PROVIDER);
                 }
 
                 // Announce alias substitution so it is never silent (issue #573).
@@ -1586,15 +1556,6 @@ pub(super) async fn chat_completions_inner(
                 response_builder = response_builder
                     .header(HEADER_SERVING_PROVIDER, response_with_bytes.serving.label());
                 exposed_headers.push(HEADER_SERVING_PROVIDER);
-
-                // Name the provider the request chose, when it chose one.
-                if let Some(value) = named_provider
-                    .as_ref()
-                    .and_then(|named| header::HeaderValue::from_str(&named.provider).ok())
-                {
-                    response_builder = response_builder.header(HEADER_MODEL_PROVIDER, value);
-                    exposed_headers.push(HEADER_MODEL_PROVIDER);
-                }
 
                 // Announce alias substitution so it is never silent (issue #573).
                 // Guarded HeaderValue construction: a header-invalid byte in a

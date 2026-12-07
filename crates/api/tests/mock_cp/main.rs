@@ -21,6 +21,7 @@ mod privacy_settlement;
 mod removed_routes;
 mod request_priority;
 mod retired_routes;
+mod signature_sync;
 mod signatures;
 mod stack;
 mod streaming;

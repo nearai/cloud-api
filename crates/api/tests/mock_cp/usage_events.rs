@@ -10,16 +10,20 @@ fn hello() -> Value {
 }
 
 #[tokio::test]
-async fn each_request_publishes_one_versioned_event_and_nothing_goes_to_the_platform() {
+async fn each_request_publishes_one_versioned_event_and_only_its_signatures_go_to_the_platform() {
     let stack = Stack::start().await;
     let (key, _) = stack.tenant("events").await;
     assert_eq!(stack.chat(&key, hello()).await.status_code(), 200);
-    // Once the catalog is cached, a request costs the platform one admission call.
+    // Once the catalog is cached, a request costs the platform one admission call and the
+    // write of its signatures.
     let mark = stack.cp.mark().await;
     assert_eq!(stack.chat(&key, hello()).await.status_code(), 200);
     stack
         .cp
-        .assert_calls_since(mark, &["POST /v1/check_api_key"])
+        .assert_calls_since(
+            mark,
+            &["POST /v1/check_api_key", "PUT /v1/internal/chat-signatures"],
+        )
         .await;
     let events = stack.published(2).await;
     assert_eq!(events.len(), 2);
@@ -34,13 +38,9 @@ async fn each_request_publishes_one_versioned_event_and_nothing_goes_to_the_plat
         events[0]["usage"]["inference_id"],
         events[1]["usage"]["inference_id"]
     );
-    // Usage never goes to the platform over HTTP: the signature write is not issued either,
-    // because the signatures ride on the event.
-    assert!(stack
-        .cp
-        .calls("PUT", "/v1/internal/chat-signatures")
-        .await
-        .is_empty());
+    // Usage never goes to the platform over HTTP. The signatures were written before each
+    // response ended, so they do not ride on the event.
+    assert!(events.iter().all(|e| e["usage"]["signatures"].is_null()));
 }
 
 #[tokio::test]
@@ -69,6 +69,14 @@ async fn a_queue_that_refuses_the_event_does_not_fail_the_client_request() {
         .into_iter()
         .any(|m| m.name == services::usage_sink::METRIC_PUBLISH_EXHAUSTED);
     assert!(counted, "the lost event is counted");
+    // The signature was written before the response returned, whatever the queue did.
+    let id = response.json::<Value>()["id"].as_str().unwrap().to_string();
+    let read = stack
+        .server
+        .get(&format!("/v1/signature/{id}?signing_algo=ecdsa"))
+        .add_header("Authorization", format!("Bearer {key}"))
+        .await;
+    assert_eq!(read.status_code(), 200, "{}", read.text());
 }
 
 /// The message names the tier of the provider that served the request, so the ledger can

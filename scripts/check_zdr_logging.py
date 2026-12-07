@@ -135,6 +135,43 @@ def macro_body(text: str, open_paren: int):
     return None
 
 
+def split_args(body: str):
+    """The top-level, comma-separated arguments of a macro body (literals and nested
+    brackets are kept whole)."""
+    parts, depth, start, i = [], 0, 0, 0
+    while i < len(body):
+        skipped = skip_literal(body, i)
+        if skipped is not None and (i == 0 or not (body[i - 1].isalnum() or body[i - 1] == "_")):
+            i = skipped
+            continue
+        if body[i] in "([{":
+            depth += 1
+        elif body[i] in ")]}":
+            depth -= 1
+        elif body[i] == "," and depth == 0:
+            parts.append(body[start:i])
+            start = i + 1
+        i += 1
+    parts.append(body[start:])
+    return parts
+
+
+STRING_ARG = re.compile(r'\s*(?:b?"(?:[^"\\]|\\.)*"|b?r(#*)".*?"\1)\s*', re.DOTALL)
+
+
+def split_message(body: str):
+    """`(format string, remaining arguments)` of a logging macro body.
+
+    The message is the first argument that is a bare string literal. `target: "x"`,
+    `parent: ...` and `name = "value"` fields come before it and must not be taken for it.
+    """
+    parts = split_args(body)
+    for n, part in enumerate(parts):
+        if STRING_ARG.fullmatch(part):
+            return part.strip(), ",".join(parts[:n] + parts[n + 1 :])
+    return "", body
+
+
 def lex(text: str):
     """`text` with comments blanked, and the (start, end) ranges of its literals.
 
@@ -216,10 +253,8 @@ def scan_text(path: str, text: str):
         if body is None:
             findings.append((path, line, UNBALANCED, m.group(0)))
             continue
-        # The format string is the first literal; the rest are arguments.
-        strings = re.findall(r'"(?:[^"\\]|\\.)*"', body)
-        fmt = strings[0] if strings else ""
-        args = body.replace(fmt, "", 1) if fmt else body
+        # The message is the first positional literal, after any `target:` or `name = value`.
+        fmt, args = split_message(body)
         args_no_literals = re.sub(r'"(?:[^"\\]|\\.)*"', '""', args)
         reasons = []
         if SIGIL.search(args_no_literals):

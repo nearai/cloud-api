@@ -73,28 +73,8 @@ pub(super) fn assert_production_logs_exclude_forbidden_expressions() {
             include_str!("../../routes/admin.rs"),
         ),
         (
-            "crates/api/src/routes/auth.rs",
-            include_str!("../../routes/auth.rs"),
-        ),
-        (
-            "crates/api/src/routes/users.rs",
-            include_str!("../../routes/users.rs"),
-        ),
-        (
             "crates/api/src/middleware/auth.rs",
             include_str!("../auth.rs"),
-        ),
-        (
-            "crates/api/src/routes/files.rs",
-            include_str!("../../routes/files.rs"),
-        ),
-        (
-            "crates/api/src/routes/organizations.rs",
-            include_str!("../../routes/organizations.rs"),
-        ),
-        (
-            "crates/api/src/routes/workspaces.rs",
-            include_str!("../../routes/workspaces.rs"),
         ),
         (
             "crates/database/src/repositories/oauth_state.rs",

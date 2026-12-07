@@ -599,6 +599,7 @@ async fn test_audio_transcription_usage_tracking() {
     let (server, _mock_provider, model_name) = setup_whisper_model().await;
 
     let org = setup_org_with_credits(&server, 10_000_000_000i64).await;
+    let org_id = org.id.clone();
     let api_key = get_api_key_for_org(&server, org.id).await;
 
     let audio_bytes = create_mock_audio_file(100);
@@ -633,16 +634,10 @@ async fn test_audio_transcription_usage_tracking() {
         .to_string();
 
     // Audio usage is recorded before the response returns, so no wait.
-    let billing_response = server
-        .post("/v1/billing/costs")
-        .add_header("Authorization", format!("Bearer {api_key}"))
-        .json(&serde_json::json!({ "requestIds": [inference_id] }))
-        .await;
-    assert_eq!(billing_response.status_code(), 200);
-    let costs: serde_json::Value = billing_response.json();
-    assert_eq!(costs["requests"][0]["requestId"], inference_id);
+    let cost =
+        usage_oracle::billed_cost(&org_id, uuid::Uuid::parse_str(&inference_id).unwrap()).await;
     // 100 KB mock file = 10 s, at 1_000_000 nano-USD per second.
-    assert_eq!(costs["requests"][0]["costNanoUsd"], 10_000_000);
+    assert_eq!(cost, 10_000_000);
 }
 
 /// Regression: a provider 4xx (e.g. whisper's 400 "Invalid or unsupported audio

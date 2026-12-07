@@ -19,8 +19,10 @@ Also: API keys and session tokens are SHA-256 hashed before storage, customer da
 ## Project overview
 
 NEAR AI Cloud API is a Rust multi-tenant AI inference platform running in a TEE:
-- **Management plane** (session/OAuth auth): organizations, workspaces, users, API key administration.
 - **Data plane** (API key auth): OpenAI-compatible inference with streaming.
+- **Admin plane** (admin tokens or admin sessions): platform administration under `/v1/admin/*`.
+
+Account, organization, workspace, API key, usage balance and history, credit transfer, billing cost, sign-in and access-token endpoints are served by cloud-platform at the same paths. Here they answer a static `410 Gone` (`routes::unsupported::removed_read_routes` and `removed_write_routes`) without authentication or database access. The Files endpoints (`/v1/files*`) are not registered and answer the generic `404`.
 
 ## Commands
 
@@ -79,10 +81,10 @@ Organization (tenant root)
 
 ### Authentication (two mutually exclusive methods)
 
-- **Session-based OAuth** (GitHub, Google) for management: `/v1/organizations/*`, `/v1/workspaces/*`, `/v1/users/*`. The hashed session token is stored in the database and returned as an HTTP-only cookie.
+- **Admin tokens and admin sessions** for `/v1/admin/*`: `Authorization: Bearer adm_...` admin access tokens, or an admin user's session access token unless `AUTH_ADMIN_TOKENS_ONLY` is set.
 - **API keys** for inference: `/v1/chat/completions`, `/v1/responses/*`, attestation. `Authorization: Bearer sk-live-...` or `sk-test-...`; SHA-256 hashed, workspace-scoped, with last-used tracking and optional expiry.
 
-The separation is deliberate: interactive users manage resources, programs run inference, and each plane has a clear security boundary. Never let one route accept both.
+The separation is deliberate: administrators operate the platform, programs run inference, and each plane has a clear security boundary. Never let one route accept both.
 
 ### Inference
 
@@ -106,16 +108,6 @@ Client → CompletionService → Provider Pool → provider → inference server
 ```
 
 The engine is streaming-first: tokens reach users in real time, usage is tracked during the stream rather than after, and non-streaming clients get the collected stream.
-
-### Temporary Stage I data access
-
-Existing File data remains available through authenticated, workspace-scoped routes with `Cache-Control: no-store`:
-
-- Retrieval: `GET /v1/files`, `GET /v1/files/{id}`, and `GET /v1/files/{id}/content`.
-- Resource deletion: `DELETE /v1/files/{id}` remains available for the existing account-deletion workflow.
-- Creation, upload, all other mutations, and unsupported legacy File paths return `410 Gone`.
-
-The historical schemas and repositories remain for these bounded routes. Data deletion and schema removal are separate work; retired APIs must not be wired back to them.
 
 ### Model discovery
 
@@ -155,11 +147,11 @@ Each rule has one home; other files point to it rather than restating it.
 
 With the server running: Scalar UI at http://localhost:3000/docs, OpenAPI spec at http://localhost:3000/api-docs/openapi.json (generated from `utoipa` annotations).
 
-Routes moving to `nearai/cloud-platform` are marked `deprecated` in that spec by the list in `crates/api/src/openapi_deprecation.rs` (documentation only; behavior is unchanged). Add a route to that list when it moves; content and inference routes stay unmarked.
+The list in `crates/api/src/openapi_deprecation.rs` marks operations as `deprecated` in that spec (documentation only; it changes no behavior). It now holds only `POST /v1/check_api_key`. Routes that moved to the platform service answer `410 Gone` and are not in the spec, so do not add them to the list; content and inference routes stay unmarked.
 
 ## Troubleshooting
 
 - **Tests fail to connect to the database**: make sure PostgreSQL is on port 5432 with the `env.example` credentials (see the docker command above).
 - **vLLM integration tests fail**: set `VLLM_BASE_URL` (and `VLLM_API_KEY` if needed) and check the model is served.
-- **Server won't start**: check required variables in `env.example`, database connectivity, OAuth credentials (unless using mock OAuth), then the startup logs for the specific error.
+- **Server won't start**: check required variables in `env.example`, database connectivity, then the startup logs for the specific error.
 - **Model discovery not working**: check `MODEL_DISCOVERY_SERVER_URL` is reachable, `MODEL_DISCOVERY_API_KEY` is correct, and the response matches the expected schema.

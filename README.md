@@ -37,8 +37,8 @@ A Rust-based cloud API for AI model inference and organization administration. P
    - Seeds the database with development data
    - Starts the API server on http://localhost:3000
 
-For an end-to-end walkthrough — mock auth, creating an org/workspace/API key,
-and exercising chat completions with `curl` — see
+For an end-to-end walkthrough — mock admin auth, seeding an API key, and
+exercising chat completions with `curl` — see
 [`docs/local-development.md`](docs/local-development.md).
 
 ## Database schema
@@ -194,20 +194,12 @@ Once all checks pass, you're ready to commit!
 
 For Jev and self-hosted decision models, see [System One integration](docs/jev-systemone.md).
 
-### Temporary migration APIs
+### Removed endpoints
 
-During Stage I of the confidential-data migration, cloud-api keeps a small,
-authenticated, workspace-scoped surface so existing migration/export tooling
-can retrieve data it already identifies and existing account deletion can
-complete. This is not a new export API and does not add a list
-endpoint.
-
-- Files: `GET /v1/files`, `GET /v1/files/{file_id}`, and
-  `GET /v1/files/{file_id}/content`, plus `DELETE /v1/files/{file_id}`.
-
-Each temporary route requires an API key, is scoped to that key's workspace,
-and returns `Cache-Control: no-store`. Upload and every File mutation other than
-the existing per-resource `DELETE` route return `410 Gone`. The temporary routes will be removed after data migration.
+Account, organization, workspace, API key, usage, credit transfer, billing, sign-in and
+access-token endpoints are served by cloud-platform at the same paths. This service answers
+them with `410 Gone` and a static body, without authentication or database access. The
+`/v1/files` endpoints are not registered and answer `404`.
 
 ### Stateless Responses
 

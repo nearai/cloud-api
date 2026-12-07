@@ -7,7 +7,7 @@ use axum::{
 };
 use database::models::AdminAccessTokenPermission;
 use database::User as DbUser;
-use services::auth::{AuthError, AuthServiceTrait, OAuthManager, SessionToken};
+use services::auth::{AuthError, AuthServiceTrait, OAuthManager};
 use std::sync::Arc;
 use tracing::{debug, error};
 
@@ -414,59 +414,6 @@ pub async fn anthropic_auth_middleware_with_workspace_context(
     Ok(with_inference_scope(caller_token, policy, tracing, next.run(request)).await)
 }
 
-/// Authentication middleware that validates session tokens only
-pub async fn auth_middleware(
-    State(state): State<AuthState>,
-    request: Request,
-    next: Next,
-) -> Result<Response, (StatusCode, axum::Json<crate::models::ErrorResponse>)> {
-    // Try to extract authentication from various sources
-    let auth_header = request
-        .headers()
-        .get("authorization")
-        .and_then(|h| h.to_str().ok());
-
-    tracing::debug!(
-        authorization_present = auth_header.is_some(),
-        "Auth middleware (session access token only)"
-    );
-
-    let auth_result = if let Some(auth_value) = auth_header {
-        debug!("Found Authorization header");
-        if let Some(token) = auth_value.strip_prefix("Bearer ") {
-            debug!("Extracted Bearer token");
-            authenticate_session_access(&state, token.to_string()).await
-        } else {
-            debug!("Authorization header uses unsupported scheme");
-            Err((
-                StatusCode::UNAUTHORIZED,
-                axum::Json(crate::models::ErrorResponse::new(
-                    "Authorization header does not start with 'Bearer '".to_string(),
-                    "unauthorized".to_string(),
-                )),
-            ))
-        }
-    } else {
-        Err((
-            StatusCode::UNAUTHORIZED,
-            axum::Json(crate::models::ErrorResponse::new(
-                "Missing authorization".to_string(),
-                "unauthorized".to_string(),
-            )),
-        ))
-    };
-
-    match auth_result {
-        Ok((user, _session_id)) => {
-            // Clone request to add extension
-            let mut request = request;
-            request.extensions_mut().insert(AuthenticatedUser(user));
-            Ok(next.run(request).await)
-        }
-        Err(status) => Err(status),
-    }
-}
-
 /// Admin authentication middleware - verifies user is authenticated AND has admin access
 /// Supports both access tokens (with admin email allowlist check) and admin access tokens
 pub async fn admin_middleware(
@@ -806,100 +753,6 @@ async fn authenticate_session_access(
             "unauthorized".to_string(),
         )),
     ))
-}
-
-pub async fn refresh_middleware(
-    State(state): State<AuthState>,
-    request: Request,
-    next: Next,
-) -> Result<Response, StatusCode> {
-    // Try to extract authentication from various sources
-    let auth_header = request
-        .headers()
-        .get("authorization")
-        .and_then(|h| h.to_str().ok());
-
-    // Try to get user agent from header
-    let user_agent = request
-        .headers()
-        .get("User-Agent")
-        .and_then(|h| h.to_str().ok());
-
-    tracing::debug!(
-        authorization_present = auth_header.is_some(),
-        user_agent_present = user_agent.is_some(),
-        "Auth middleware (refresh token)"
-    );
-
-    let auth_result = if let Some(auth_value) = auth_header {
-        debug!("Found Authorization header");
-        if let Some(token) = auth_value.strip_prefix("Bearer ") {
-            debug!("Extracted Bearer token");
-            if let Some(user_agent_value) = user_agent {
-                authenticate_session_refresh(
-                    &state,
-                    SessionToken(token.to_string()),
-                    user_agent_value,
-                )
-                .await
-            } else {
-                debug!("Missing User-Agent header");
-                Err(StatusCode::UNAUTHORIZED)
-            }
-        } else {
-            debug!("Authorization header uses unsupported scheme");
-            Err(StatusCode::UNAUTHORIZED)
-        }
-    } else {
-        Err(StatusCode::UNAUTHORIZED)
-    };
-
-    match auth_result {
-        Ok((session, user)) => {
-            // Clone request to add extension
-            let mut request = request;
-            request
-                .extensions_mut()
-                .insert((session, AuthenticatedUser(user)));
-            Ok(next.run(request).await)
-        }
-        Err(status) => Err(status),
-    }
-}
-
-/// Authenticate using refresh token and user agent validation
-async fn authenticate_session_refresh(
-    state: &AuthState,
-    token: SessionToken,
-    user_agent: &str,
-) -> Result<(services::auth::Session, DbUser), StatusCode> {
-    debug!("Authenticating session refresh token");
-    // Use auth service to validate session with refresh token and user agent
-    {
-        let auth_service = &state.auth_service;
-        debug!("Validating session via auth service with refresh token and user agent");
-        match auth_service
-            .validate_session_refresh(token, user_agent)
-            .await
-        {
-            Ok((session, user)) => {
-                debug!(user_id = %user.id.0, authenticated = true, "Authenticated user via session");
-                return Ok((session, convert_user_to_db_user(user)));
-            }
-            Err(AuthError::SessionNotFound) | Err(AuthError::UserNotFound) => {
-                debug!("Session not found in auth service, trying OAuth manager");
-                // Fall through to OAuth manager
-            }
-            Err(_) => {
-                error!("Failed to validate session via auth service");
-                return Err(StatusCode::INTERNAL_SERVER_ERROR);
-            }
-        }
-    }
-
-    // No fallback available, session is invalid
-    debug!("Invalid or expired session refresh token");
-    Err(StatusCode::UNAUTHORIZED)
 }
 
 /// Validate API-key material itself. Callers must still resolve its parent

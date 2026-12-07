@@ -627,18 +627,6 @@ async fn existing_service_tokens_follow_the_creator_email_allowlist() {
 
             assert_forbidden(&response, "forbidden");
         }
-
-        // Ordinary authenticated user endpoints remain available.
-        let response = call(
-            &denied_server,
-            Method::GET,
-            "/v1/organizations",
-            &get_session_id(),
-            json!({}),
-        )
-        .await;
-
-        assert_eq!(response.status_code(), StatusCode::OK);
     }
 
     let response = call(

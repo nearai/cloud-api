@@ -5,7 +5,7 @@ static HARNESS_ENV: OnceLock<()> = OnceLock::new();
 type ProviderUsageWindow = (jiff::Timestamp, jiff::Timestamp);
 
 pub(super) struct PlatformProviderUsageFixture {
-    pub(super) server: axum_test::TestServer,
+    _server: axum_test::TestServer,
     pub(super) database: std::sync::Arc<database::Database>,
     pub(super) organization_id: uuid::Uuid,
     pub(super) workspace_id: uuid::Uuid,
@@ -66,7 +66,7 @@ pub(super) async fn setup_platform_provider_usage_fixture() -> PlatformProviderU
     drop(client);
 
     PlatformProviderUsageFixture {
-        server,
+        _server: server,
         database,
         organization_id,
         workspace_id,

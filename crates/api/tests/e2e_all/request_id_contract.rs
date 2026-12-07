@@ -1015,20 +1015,11 @@ const API_KEY_SECURITY_SCHEMES: [&str; 2] = ["api_key", "ApiKeyAuth"];
 
 /// Security schemes that do not authenticate with an API key. A scheme that is
 /// in neither list fails the guard, so a new one has to be classified.
-const OTHER_SECURITY_SCHEMES: [&str; 4] = [
-    "session_token",
-    "admin_token",
-    "refresh_token",
-    "organization_credential",
-];
+const OTHER_SECURITY_SCHEMES: [&str; 2] = ["session_token", "admin_token"];
 
 /// API-key POST paths under `/v1/` that are not in the inference table, each
 /// with the reason. Anything else the spec lists must have a table row.
-const NON_INFERENCE_API_KEY_POST_PATHS: [(&str, &str); 3] = [
-    (
-        "/v1/billing/costs",
-        "looks up recorded costs; makes no inference call",
-    ),
+const NON_INFERENCE_API_KEY_POST_PATHS: [(&str, &str); 2] = [
     (
         "/v1/check_api_key",
         "validates the key; makes no inference call",

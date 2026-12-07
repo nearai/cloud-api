@@ -782,8 +782,7 @@ fn registered_routes(source: &str) -> Vec<(String, String)> {
 
 /// The access tests cover the routes in `ROUTES`. This one fails when a route
 /// is registered in any router builder of `src/lib.rs` (or in the public
-/// attestation, credit transfer and organization credential routers it
-/// merges) without a decision on record here: either
+/// attestation router it merges) without a decision on record here: either
 /// the route is in `ROUTES`, and so in the table test, or it is listed below
 /// with the reason it is not. A new route cannot ship without that decision.
 ///
@@ -822,60 +821,22 @@ fn every_registered_route_has_a_model_access_decision() {
         ("GET", "/ohttp/config"),
         ("GET", "/docs"),
         ("GET", "/api-docs/openapi.json"),
-        // Sign-in.
-        ("POST", "/near"),
-        ("GET", "/login"),
-        ("GET", "/github"),
-        ("GET", "/google"),
-        ("GET", "/callback"),
         // Retired response history always returns authenticated 410.
         ("ANY", "/responses/{response_id}"),
         ("ANY", "/responses/{response_id}/cancel"),
         ("ANY", "/responses/{response_id}/input_items"),
-        // Stage I migration surfaces take no model name on any method.
         // Looked up by chat id. The `model` query parameter is not read.
         ("GET", "/signature/{chat_id}"),
-        ("GET", "/organizations/{org_id}/workspaces"),
-        ("POST", "/organizations/{org_id}/workspaces"),
-        ("GET", "/workspaces/{workspace_id}/api-keys"),
-        ("POST", "/workspaces/{workspace_id}/api-keys"),
-        ("DELETE", "/workspaces/{workspace_id}/api-keys/{key_id}"),
-        ("PATCH", "/workspaces/{workspace_id}/api-keys/{key_id}"),
-        (
-            "PATCH",
-            "/workspaces/{workspace_id}/api-keys/{key_id}/spend-limit",
-        ),
-        (
-            "GET",
-            "/workspaces/{workspace_id}/api-keys/{key_id}/usage/history",
-        ),
-        ("ANY", "/files"),
-        ("ANY", "/files/"),
-        ("ANY", "/files/{file_id}"),
-        ("ANY", "/files/{file_id}/"),
-        ("ANY", "/files/{file_id}/content"),
-        ("ANY", "/files/{file_id}/{*legacy_path}"),
-        // An organization's own usage and costs.
-        ("POST", "/billing/costs"),
         ("POST", "/check_api_key"),
-        ("GET", "/services"),
-        ("GET", "/services/{service_name}"),
-        // Credit transfers.
-        ("POST", "/organizations/{org_id}/credit/transfer"),
-        ("GET", "/organizations/{org_id}/credit/transfers"),
-        ("GET", "/organizations/{org_id}/credit/transfer/capacity"),
     ];
 
     let mut registered = registered_routes(include_str!("../../src/lib.rs"));
     // Router builders that `src/lib.rs` calls from other modules.
-    for source in [
-        include_str!("../../src/routes/attestation.rs"),
-        include_str!("../../src/routes/credit_transfers.rs"),
-    ] {
-        registered.extend(registered_routes(source));
-    }
+    registered.extend(registered_routes(include_str!(
+        "../../src/routes/attestation.rs"
+    )));
     assert!(
-        registered.len() >= 60,
+        registered.len() >= 40,
         "found too few routes, the scan is broken: {registered:?}"
     );
     let is_registered =

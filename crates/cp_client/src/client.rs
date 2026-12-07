@@ -298,6 +298,7 @@ pub struct CpClient {
     service_key: Option<String>,
     read_timeout: Duration,
     write_timeout: Duration,
+    signature_write_timeout: Duration,
     breakers: [Breaker; CallType::ALL.len()],
     metrics: Option<Arc<dyn MetricsServiceTrait>>,
 }
@@ -341,9 +342,16 @@ impl CpClient {
             service_key,
             read_timeout: config.read_timeout,
             write_timeout: config.write_timeout,
+            signature_write_timeout: config.signature_write_timeout,
             breakers: std::array::from_fn(|_| breaker()),
             metrics,
         })
+    }
+
+    /// The deadline of the synchronous chat-signature write
+    /// (`CLOUD_PLATFORM_SIGNATURE_WRITE_TIMEOUT_MS`).
+    pub fn signature_write_timeout(&self) -> Duration {
+        self.signature_write_timeout
     }
 
     pub fn breaker_state(&self, call: CallType) -> BreakerState {

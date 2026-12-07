@@ -22,6 +22,12 @@ pub struct CpClientConfig {
     pub read_timeout: Duration,
     /// `CLOUD_PLATFORM_WRITE_TIMEOUT_MS` (default 1000).
     pub write_timeout: Duration,
+    /// `CLOUD_PLATFORM_SIGNATURE_WRITE_TIMEOUT_MS` (default 250): the deadline of
+    /// the synchronous chat-signature write, which runs before the final byte of a
+    /// signed response. Past it the signature is queued for the usage message
+    /// instead. A write with no usage message to fall back to (a response signature)
+    /// keeps `CLOUD_PLATFORM_WRITE_TIMEOUT_MS`.
+    pub signature_write_timeout: Duration,
     /// `CLOUD_PLATFORM_CONNECT_TIMEOUT_MS` (default 500).
     pub connect_timeout: Duration,
     /// `CLOUD_PLATFORM_BREAKER_FAILURES` (default 5): consecutive failures
@@ -50,6 +56,7 @@ impl Default for CpClientConfig {
             api_key_file: PathBuf::new(),
             read_timeout: Duration::from_millis(300),
             write_timeout: Duration::from_millis(1000),
+            signature_write_timeout: Duration::from_millis(250),
             connect_timeout: Duration::from_millis(500),
             breaker_failures: 5,
             breaker_open: Duration::from_secs(5),
@@ -123,6 +130,10 @@ impl CpClientConfig {
             api_key_file,
             read_timeout: millis("CLOUD_PLATFORM_READ_TIMEOUT_MS", defaults.read_timeout)?,
             write_timeout: millis("CLOUD_PLATFORM_WRITE_TIMEOUT_MS", defaults.write_timeout)?,
+            signature_write_timeout: millis(
+                "CLOUD_PLATFORM_SIGNATURE_WRITE_TIMEOUT_MS",
+                defaults.signature_write_timeout,
+            )?,
             connect_timeout: millis(
                 "CLOUD_PLATFORM_CONNECT_TIMEOUT_MS",
                 defaults.connect_timeout,
@@ -220,6 +231,21 @@ mod tests {
         assert_eq!(config.read_timeout, Duration::from_millis(900));
         assert_eq!(config.catalog_ttl, Duration::from_secs(30));
         assert_eq!(config.check_api_key_ttl, Duration::from_secs(60));
+    }
+
+    #[test]
+    fn the_signature_write_deadline_defaults_short_and_is_tunable() {
+        let default = config(&[URL, KEY]).unwrap().unwrap();
+        assert_eq!(default.signature_write_timeout, Duration::from_millis(250));
+        let tuned = config(&[
+            URL,
+            KEY,
+            ("CLOUD_PLATFORM_SIGNATURE_WRITE_TIMEOUT_MS", "80"),
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(tuned.signature_write_timeout, Duration::from_millis(80));
+        assert!(config(&[URL, KEY, ("CLOUD_PLATFORM_SIGNATURE_WRITE_TIMEOUT_MS", "0")]).is_err());
     }
 
     #[test]

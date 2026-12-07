@@ -69,3 +69,32 @@ This relies on the shared database: cloud-api writes `chat_signatures` locally,
 and cloud-platform reads the same table. Do not configure the client if the two
 services are ever given separate databases, unless the signature writes also go
 to cloud-platform.
+
+## Cloud-platform signature writes
+
+Signatures are written to cloud-platform with `PUT /v1/internal/chat-signatures`
+before the response ends (before `[DONE]` on a stream), under the caller's own
+key, so a client that fetches `GET /v1/signature/{id}` as soon as the response is
+complete finds it. The write has its own deadline,
+`CLOUD_PLATFORM_SIGNATURE_WRITE_TIMEOUT_MS` (default 250 ms), and its own
+breaker: while the breaker is open the write fails at once and adds no latency.
+
+When the write fails or runs out of time, the signature is held for the usage
+message of the same request, which carries it to cloud-platform instead. The
+platform stores one signature per chat id and algorithm and accepts a repeat, so
+a write that lands after its deadline and the copy in the message do not
+conflict. A signature that can be neither written nor held is counted
+(`cloud_api.usage_sink.signature_write_outcome`, `outcome:failed`) and logged
+with the organization id and an error kind only (never the chat id, key or
+signature); the request itself is not failed.
+
+Metrics, all under `cloud_api.usage_sink.`: `signature_write_seconds`
+(histogram, label `outcome`), and `signature_write_outcome` (counter) with
+`outcome:ok`, `outcome:fallback_queue` and `outcome:failed`; the last two carry
+`kind:` `timeout`, `breaker_open`, `no_credential`, `refused` (the platform
+answered 4xx) or `server_error`. A signature with no usage message to fall back to
+(a response signature) is written under `CLOUD_PLATFORM_WRITE_TIMEOUT_MS` (default
+1 s) instead of the short deadline.
+`signature_queued` now counts only signatures held after a failed write, and
+`signature_stored_directly` still counts signatures that have no usage message
+(a response signature under an id of its own). Alert on `outcome:failed`.

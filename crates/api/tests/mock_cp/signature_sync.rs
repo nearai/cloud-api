@@ -513,3 +513,59 @@ async fn a_client_that_leaves_during_the_signature_write_still_has_its_usage_rec
     let messages = stack.published_exactly(1).await;
     assert_eq!(messages.len(), 1);
 }
+
+#[tokio::test]
+async fn an_image_client_that_leaves_during_the_signature_write_still_has_its_usage_recorded_once()
+{
+    let stack = stack_with(CpClientConfig::default()).await;
+    let (key, _) = stack.tenant("images-leave").await;
+    stack.cp.signature_writes_slow(Duration::from_secs(3)).await;
+
+    let request = stack.post(
+        &key,
+        "/v1/images/generations",
+        json!({"model": IMAGE, "prompt": "A sunset", "n": 1, "response_format": "b64_json"}),
+    );
+    let left = tokio::time::timeout(Duration::from_millis(100), request).await;
+    assert!(left.is_err(), "the client left before the response");
+
+    let messages = stack.published_exactly(1).await;
+    assert_eq!(messages.len(), 1);
+}
+
+#[tokio::test]
+async fn an_image_edit_client_that_leaves_during_the_signature_write_still_has_its_usage_recorded_once(
+) {
+    let stack = stack_with(CpClientConfig::default()).await;
+    let (key, _) = stack.tenant("edit-leave").await;
+    stack.cp.signature_writes_slow(Duration::from_secs(3)).await;
+
+    let request = stack
+        .server
+        .post("/v1/images/edits")
+        .add_header("Authorization", format!("Bearer {key}"))
+        .add_header("User-Agent", crate::common::MOCK_USER_AGENT)
+        .multipart(
+            axum_test::multipart::MultipartForm::new()
+                .add_part(
+                    "image",
+                    axum_test::multipart::Part::bytes(vec![
+                        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
+                        0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+                        0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00,
+                        0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
+                        0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+                        0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+                    ])
+                    .file_name("image.png")
+                    .mime_type("image/png"),
+                )
+                .add_text("model", IMAGE)
+                .add_text("prompt", "Make the sky clear"),
+        );
+    let left = tokio::time::timeout(Duration::from_millis(100), request).await;
+    assert!(left.is_err(), "the client left before the response");
+
+    let messages = stack.published_exactly(1).await;
+    assert_eq!(messages.len(), 1);
+}

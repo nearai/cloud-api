@@ -201,15 +201,6 @@ pub async fn image_generations(
                 }
             }
 
-            // Store attestation signature for image generation (same pattern as chat completions)
-            store_provider_signature_before_response(
-                app_state.attestation_service.clone(),
-                api_key.signature_owner(),
-                response_with_bytes.response.id.clone(),
-                "image_generation",
-            )
-            .await;
-
             // Record usage for image generation
             let organization_id = api_key.organization.id.0;
             let workspace_id = api_key.workspace.id.0;
@@ -282,7 +273,14 @@ pub async fn image_generations(
             });
             usage_request.inference_id = Some(inference_id);
             usage_request.budget_id = budget.id().await.ok().flatten();
-            if let Err(response) = record_usage_before_response(
+            // Store attestation signature for image generation (same pattern as chat
+            // completions), with the usage record kept first so a client that leaves
+            // during the write does not lose it.
+            if let Err(response) = sign_and_record_usage(
+                app_state.attestation_service.clone(),
+                api_key.signature_owner(),
+                provider_request_id.clone(),
+                "image_generation",
                 usage_service,
                 usage_request,
                 "Image generation",
@@ -720,15 +718,6 @@ pub async fn image_edits(
         Ok(attributed_response) => {
             let response_with_bytes = attributed_response.response;
             let provider_attribution = attributed_response.provider_attribution;
-            // Store attestation signature for image edit (same pattern as image generation)
-            store_provider_signature_before_response(
-                app_state.attestation_service.clone(),
-                api_key.signature_owner(),
-                response_with_bytes.response.id.clone(),
-                "image_edit",
-            )
-            .await;
-
             // Record usage for image edit
             let organization_id = api_key.organization.id.0;
             let workspace_id = api_key.workspace.id.0;
@@ -801,7 +790,12 @@ pub async fn image_edits(
             });
             usage_request.inference_id = Some(inference_id);
             usage_request.budget_id = budget.id().await.ok().flatten();
-            if let Err(response) = record_usage_before_response(
+            // Store attestation signature for image edit (same pattern as image generation)
+            if let Err(response) = sign_and_record_usage(
+                app_state.attestation_service.clone(),
+                api_key.signature_owner(),
+                provider_request_id.clone(),
+                "image_edit",
                 usage_service,
                 usage_request,
                 "Image edit",
@@ -861,6 +855,122 @@ pub async fn image_edits(
                 ResponseJson(ErrorResponse::new(message, "server_error".to_string())),
             )
                 .into_response()
+        }
+    }
+}
+
+/// Stores the provider's signature of `id`, then records the usage of the image.
+///
+/// With a usage queue the record is made first and kept, as the non-streaming chat route
+/// does: a client that leaves during the signature write drops this future, and the kept
+/// record is then published in the background, so the usage of a finished inference is
+/// recorded once either way. Without a queue the order and the retry budget of
+/// [`record_usage_before_response`] are unchanged.
+#[allow(clippy::too_many_arguments)]
+async fn sign_and_record_usage(
+    attestation_service: Arc<dyn services::attestation::ports::AttestationServiceTrait>,
+    owner: services::attestation::SignatureOwner,
+    id: String,
+    operation: &'static str,
+    usage_service: Arc<dyn services::usage::UsageServiceTrait + Send + Sync>,
+    request: services::usage::RecordUsageServiceRequest,
+    operation_label: &str,
+    minted_inference_id: Option<Uuid>,
+    model_name: &str,
+) -> Result<(), Response> {
+    if services::usage_sink::installed().is_none() {
+        store_provider_signature_before_response(attestation_service, owner, id, operation).await;
+        return record_usage_before_response(
+            usage_service,
+            request,
+            operation_label,
+            minted_inference_id,
+            model_name,
+        )
+        .await;
+    }
+
+    let organization_id = request.organization_id;
+    let mut outcome = services::usage::budget::OutcomeGuard::new(
+        usage_service.clone(),
+        organization_id,
+        request.budget_id,
+    );
+    let Some(inference_id) = request.inference_id.filter(|_| request.dedupe_on_conflict) else {
+        tracing::error!(
+            operation = operation_label,
+            %organization_id,
+            "Usage write lacks an idempotent inference identifier"
+        );
+        store_provider_signature_before_response(attestation_service, owner, id, operation).await;
+        return Err(usage_recording_error());
+    };
+
+    let retry = request.clone();
+    // One publish per attempt: the two attempts here are the whole retry budget.
+    let (kept, deferral) =
+        services::usage_sink::defer_usage(services::usage_sink::record_with_attempts(
+            usage_service.as_ref(),
+            request,
+            minted_inference_id,
+            model_name,
+            Some(1),
+        ))
+        .await;
+
+    store_provider_signature_before_response(attestation_service, owner, id, operation).await;
+
+    let timeout = Duration::from_secs(USAGE_RECORDING_TIMEOUT_SECS);
+    let mut failure_kind = match kept {
+        Ok(()) => {
+            match tokio::time::timeout(timeout, deferral.release(usage_service.as_ref())).await {
+                Ok(Ok(())) => {
+                    outcome.disarm();
+                    return Ok(());
+                }
+                Ok(Err(_)) => "write_error",
+                Err(_) => "timeout",
+            }
+        }
+        Err(_) => "write_error",
+    };
+    tracing::warn!(
+        operation = operation_label,
+        %organization_id,
+        %inference_id,
+        failure_kind,
+        "Retrying usage write before response"
+    );
+    let second = tokio::time::timeout(
+        timeout,
+        services::usage_sink::record_with_attempts(
+            usage_service.as_ref(),
+            retry,
+            minted_inference_id,
+            model_name,
+            Some(1),
+        ),
+    )
+    .await;
+    match second {
+        Ok(Ok(())) => {
+            outcome.disarm();
+            Ok(())
+        }
+        other => {
+            failure_kind = if other.is_err() {
+                "timeout"
+            } else {
+                "write_error"
+            };
+            tracing::error!(
+                operation = operation_label,
+                %organization_id,
+                %inference_id,
+                failure_kind,
+                "Usage write failed before response"
+            );
+            Err(usage_recording_error())
         }
     }
 }

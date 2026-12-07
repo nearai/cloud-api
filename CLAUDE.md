@@ -35,10 +35,7 @@ cargo fmt --all -- --check              # CI format check
 cargo clippy --all-targets --all-features -- -D warnings   # CI lint
 bash scripts/check_dep_guards.sh        # CI dependency guards
 cargo nextest run --lib --bins          # unit tests
-cargo nextest run --test e2e_all -E 'test(responses_stateless)'   # stateless Responses coverage
-cargo nextest run --test e2e_all        # database-backed e2e (needs PostgreSQL)
-cargo nextest run --test e2e_all -E 'test(/^module_name::test_name$/)'   # one e2e test
-TEST_DATABASE_NAME=platform_api_e2e_local cargo nextest run --test e2e_all   # per-checkout e2e DB
+cargo test -p database --test patroni_failover   # failover regression (needs PostgreSQL)
 cargo nextest run --test integration_tests   # vLLM integration (needs a vLLM server)
 cargo nextest run -p api --test e2e_mock_cp  # mock cloud-platform e2e, no PostgreSQL (must be nextest: process-wide state)
 python3 scripts/check_zdr_logging.py         # logging tripwire (CI lint)
@@ -61,6 +58,7 @@ crates/
 ├── api/                  # HTTP routes and server (Axum)
 ├── services/             # domain logic; each domain declares its traits in ports.rs
 ├── database/             # repositories implementing those traits
+├── cp_client/            # cloud-platform HTTP client and the adapters over its routes
 ├── config/               # environment-based configuration
 └── inference_providers/  # inference backend abstraction (vLLM and attested providers)
 ```
@@ -81,7 +79,7 @@ Organization (tenant root)
 
 ### Authentication (two mutually exclusive methods)
 
-- **Admin tokens and admin sessions** for `/v1/admin/*`: `Authorization: Bearer adm_...` admin access tokens, or an admin user's session access token unless `AUTH_ADMIN_TOKENS_ONLY` is set.
+- **Admin tokens and admin sessions** for `/v1/admin/*`: `Authorization: Bearer adm_...` admin access tokens, or an admin user's session access token unless `AUTH_ADMIN_TOKENS_ONLY` is set. This service no longer issues session or admin tokens; tokens issued earlier are honored until they expire.
 - **API keys** for inference: `/v1/chat/completions`, `/v1/responses/*`, attestation. `Authorization: Bearer sk-live-...` or `sk-test-...`; SHA-256 hashed, workspace-scoped, with last-used tracking and optional expiry.
 
 The separation is deliberate: administrators operate the platform, programs run inference, and each plane has a clear security boundary. Never let one route accept both.
@@ -97,7 +95,7 @@ The separation is deliberate: administrators operate the platform, programs run 
   - Native requests forward complete replayed `web_search_call` items and `include` unchanged. Provider support determines the returned fields; Cloud preserves source/citation fields instead of stripping them to make providers match. Typed replay accepts completed search markers alongside assistant text and ignores the markers without repeating the search.
   - Generated tool calls finish with `response.output_item.done`; a successful model turn ends with `response.completed`, including when tools await client execution. Reasoning uses `response.reasoning_text.delta`; failures expose `response.error` in `response.failed` and preserve partial usage. Native hosted tools are limited to `web_search`; other builtin/remote tools, file input, and image-generation/editing output models are rejected. MCP tools are no longer supported: any `mcp` tool returns 400 (`param: "tools"`) before model resolution, and cloud-api has no MCP client.
   - Completed-response gateway attestation remains best-effort: when persistence succeeds, `GET /v1/signature/resp_*` returns signatures over request/response digests, not raw content. Interrupted streams create no partial `resp_*` attestation record.
-  - Every stored signature records the organization and workspace of the API key that created it, and only that owner may replace it. `GET /v1/signature/{id}` returns a stored signature to any valid API key, whichever workspace created it, including rows with no owner (stored before owners were recorded), so responses stay verifiable across workspaces. When no signature is stored for the ID but the caller's workspace has a usage row for it that ended with a client disconnect, the route returns 200 with `error_code: "STREAM_DISCONNECTED"`; that check reads only the caller's organization and workspace, so another workspace's disconnect is 404.
+  - Every stored signature records the organization and workspace of the API key that created it, and only that owner may replace it. `GET /v1/signature/{id}` returns a stored signature to any valid API key, whichever workspace created it, including rows with no owner (stored before owners were recorded), so responses stay verifiable across workspaces. When no signature is stored for the ID but cloud-platform reports that the caller's workspace has a stream for it that ended with a client disconnect, the route returns 200 with `error_code: "STREAM_DISCONNECTED"`; cloud-platform scopes that answer to the caller's organization and workspace, so another workspace's disconnect is 404, and a cloud-platform failure is a 5xx, never 404.
   - Named response-history routes (`/v1/responses/{id}`, its `/cancel` and `/input_items` paths) return authenticated `410 Gone`.
 
 Streaming flow:

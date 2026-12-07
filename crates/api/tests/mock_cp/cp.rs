@@ -24,6 +24,15 @@ pub const TODAY_PER_REQUEST_CALLS: &[&str] = &[
     "GET /v1/internal/catalog/model-access",
 ];
 
+/// The admission call every authenticated request makes exactly once.
+pub const ADMISSION_CALL: &str = "POST /v1/check_api_key";
+
+/// The write of a signed response's signatures, made by the routes that sign outside chat.
+pub const SIGNATURE_WRITE_CALL: &str = "PUT /v1/internal/chat-signatures";
+
+/// The most times one non-admission endpoint may be called by one request.
+pub const MAX_PER_ENDPOINT: usize = 2;
+
 /// A well formed key (`sk-` and 32 more characters) from a short label.
 pub fn key(label: &str) -> String {
     format!("sk-{label:0>32}")
@@ -106,6 +115,8 @@ pub struct CatalogModelFixture {
     pub attestation_supported: bool,
     pub is_listed: bool,
     pub created_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_modalities: Option<Vec<String>>,
 }
 
 impl CatalogModelFixture {
@@ -127,7 +138,14 @@ impl CatalogModelFixture {
             attestation_supported: true,
             is_listed: true,
             created_at: "2026-01-01T00:00:00Z".to_string(),
+            output_modalities: None,
         }
+    }
+
+    /// The kinds of output the model produces (`text`, `decisions`, ...).
+    pub fn output_modalities(mut self, modalities: &[&str]) -> Self {
+        self.output_modalities = Some(modalities.iter().map(|m| m.to_string()).collect());
+        self
     }
 
     pub fn unlisted(mut self) -> Self {
@@ -145,9 +163,11 @@ impl CatalogModelFixture {
     }
 }
 
-/// One stored chat signature (`GET /v1/internal/chat-signatures/{chat_id}`).
+/// One stored chat signature (`GET /v1/internal/chat-signatures/{chat_id}`). A hit carries no
+/// stop reason and no disconnect flag.
 pub fn signature_fixture(kind: &str) -> Value {
     json!({
+        "stop_reason": null,
         "signature": {
             "text": "request-hash:response-hash",
             "signature": "0xabcdef",
@@ -155,6 +175,15 @@ pub fn signature_fixture(kind: &str) -> Value {
             "signing_algo": "ecdsa",
             "signature_kind": kind,
         }
+    })
+}
+
+/// A miss of `GET /v1/internal/chat-signatures/{chat_id}`: no signature, and whether the caller's
+/// own stream for the id ended with a client disconnect.
+pub fn signature_miss_fixture(client_disconnected: bool) -> Value {
+    json!({
+        "signature": null,
+        "client_disconnected": client_disconnected,
     })
 }
 
@@ -307,6 +336,57 @@ impl MockCp {
             .await;
     }
 
+    /// `GET /v1/internal/chat-signatures/{chat_id}` returns `body` to the caller holding `key`
+    /// only: the platform decides a disconnect from the caller's own key.
+    pub async fn signature_for_caller(&self, key: &str, chat_id: &str, body: Value) {
+        Mock::given(method("GET"))
+            .and(path(format!("/v1/internal/chat-signatures/{chat_id}")))
+            .and(header("authorization", format!("Bearer {key}").as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&self.server)
+            .await;
+    }
+
+    /// `GET /v1/internal/chat-signatures/{chat_id}` fails with `status`.
+    pub async fn signature_read_fails(&self, chat_id: &str, status: u16) {
+        Mock::given(method("GET"))
+            .and(path(format!("/v1/internal/chat-signatures/{chat_id}")))
+            .respond_with(ResponseTemplate::new(status))
+            .mount(&self.server)
+            .await;
+    }
+
+    /// `GET /v1/internal/chat-signatures/{chat_id}` fails once with `status` (5xx), then returns
+    /// `body`: a transient platform failure.
+    pub async fn signature_fails_once_then(&self, chat_id: &str, status: u16, body: Value) {
+        self.signature_first_then(chat_id, ResponseTemplate::new(status), body)
+            .await;
+    }
+
+    /// `GET /v1/internal/chat-signatures/{chat_id}` answers the first call after `delay` (past
+    /// the client's read timeout), then returns `body` at once.
+    pub async fn signature_hangs_once_then(&self, chat_id: &str, delay: Duration, body: Value) {
+        let slow = ResponseTemplate::new(200)
+            .set_body_json(body.clone())
+            .set_delay(delay);
+        self.signature_first_then(chat_id, slow, body).await;
+    }
+
+    async fn signature_first_then(&self, chat_id: &str, first: ResponseTemplate, body: Value) {
+        let signature_path = format!("/v1/internal/chat-signatures/{chat_id}");
+        Mock::given(method("GET"))
+            .and(path(signature_path.as_str()))
+            .respond_with(first)
+            .up_to_n_times(1)
+            .mount(&self.server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(signature_path.as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&self.server)
+            .await;
+    }
+
     /// Mounts an arbitrary wiremock `Mock` on this server.
     pub async fn mount(&self, mock: Mock) {
         mock.mount(&self.server).await;
@@ -368,6 +448,29 @@ impl MockCp {
         assert_eq!(made, expected, "cloud-platform calls made since the mark");
     }
 
+    /// Fails unless the calls made after `mark` are the per-request shape: exactly one
+    /// admission call, and nothing else beyond the catalog reads of [`TODAY_PER_REQUEST_CALLS`]
+    /// and the signature write of a route that signs, each at most [`MAX_PER_ENDPOINT`] times
+    /// (a model is looked up with and without alias resolution). A second admission, a call
+    /// to another endpoint or a per-item lookup (N+1) fails. Shrink the allowances as the
+    /// calls leave the request path.
+    pub async fn assert_one_admission_since(&self, mark: usize) {
+        let made = self.outbound_since(mark).await;
+        let admissions = made.iter().filter(|c| *c == ADMISSION_CALL).count();
+        let others: Vec<&String> = made.iter().filter(|c| *c != ADMISSION_CALL).collect();
+        let allowed = |call: &String| {
+            TODAY_PER_REQUEST_CALLS.contains(&call.as_str()) || call == SIGNATURE_WRITE_CALL
+        };
+        let repeated = others
+            .iter()
+            .any(|call| others.iter().filter(|c| c == &call).count() > MAX_PER_ENDPOINT);
+        assert!(
+            admissions == 1 && others.iter().all(|c| allowed(c)) && !repeated,
+            "expected one admission call and only allowed calls at most {MAX_PER_ENDPOINT} times \
+             each; got {admissions} admission calls and {others:?}"
+        );
+    }
+
     /// The bearer token each matching request carried, in arrival order.
     pub async fn bearers(&self, http_method: &str, request_path: &str) -> Vec<String> {
         self.calls(http_method, request_path)
@@ -395,7 +498,7 @@ mod tests {
         let grant = GrantFixture::tenant()
             .allowed_models(&["m"])
             .concurrent_limit(3);
-        let decoded: database::cp_client::Grant = serde_json::from_value(grant.json()).unwrap();
+        let decoded: cp_client::Grant = serde_json::from_value(grant.json()).unwrap();
         assert_eq!(decoded.organization_id, grant.organization_id.to_string());
         assert_eq!(decoded.allowed_models, Some(vec!["m".to_string()]));
         assert_eq!(decoded.concurrent_limit, Some(3));

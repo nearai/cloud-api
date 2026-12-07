@@ -28,7 +28,6 @@ pub mod service_usage;
 pub mod staking_farm;
 pub mod timestamps;
 pub mod usage;
-pub mod usage_holds_off;
 pub mod usage_sink;
 pub mod workspace;
 
@@ -38,5 +37,3 @@ pub use responses::service::ResponseServiceImpl as ResponseService;
 
 #[cfg(test)]
 mod test_utils;
-
-pub mod organization_credits;

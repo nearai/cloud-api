@@ -7,7 +7,7 @@ use axum::{
 };
 use database::models::AdminAccessTokenPermission;
 use database::User as DbUser;
-use services::auth::{AuthError, AuthServiceTrait, OAuthManager};
+use services::auth::{AuthError, AuthServiceTrait};
 use std::sync::Arc;
 use tracing::{debug, error};
 
@@ -133,8 +133,7 @@ pub struct AuthenticatedApiKey {
 
 impl AuthenticatedApiKey {
     /// The owner recorded with every signature this key creates. Signature
-    /// reads are not limited to it; it only scopes the `STREAM_DISCONNECTED`
-    /// check when no signature is stored.
+    /// reads are not limited to it.
     pub fn signature_owner(&self) -> services::attestation::SignatureOwner {
         services::attestation::SignatureOwner {
             organization_id: self.organization.id.0,
@@ -145,7 +144,7 @@ impl AuthenticatedApiKey {
 /// The caller's API key to carry into cloud-platform reads. Copied only for a
 /// successful key, and only when some cloud-platform area is on.
 fn caller_key(token: Option<&str>) -> Option<String> {
-    if !database::cp_client::client::configured() {
+    if !cp_client::client::configured() {
         return None;
     }
     token.map(str::to_owned)
@@ -169,7 +168,7 @@ async fn with_caller_key(
         }
     };
     match token {
-        Some(token) => database::cp_client::with_caller_credential(token, request).await,
+        Some(token) => cp_client::with_caller_credential(token, request).await,
         None => request.await,
     }
 }
@@ -728,8 +727,7 @@ async fn authenticate_session_access(
                 ));
             }
             Err(AuthError::SessionNotFound) | Err(AuthError::UserNotFound) => {
-                debug!("Session not found in auth service, trying OAuth manager");
-                // Fall through to OAuth manager
+                debug!("Session not found in auth service");
             }
             Err(_) => {
                 error!("Failed to validate session via auth service");
@@ -889,7 +887,6 @@ pub(crate) async fn authenticate_api_key_with_context(
 /// State for authentication middleware
 #[derive(Clone)]
 pub struct AuthState {
-    pub oauth_manager: Arc<OAuthManager>,
     pub auth_service: Arc<dyn AuthServiceTrait>,
     pub workspace_repository: Arc<dyn services::workspace::WorkspaceRepository>,
     pub admin_access_token_repository: Arc<database::repositories::AdminAccessTokenRepository>,
@@ -902,12 +899,11 @@ pub struct AuthState {
     /// The platform API: when set, API keys are authenticated by it alone.
     pub platform: Option<Arc<super::authorize::Admission>>,
     /// What the platform decides for a key on the routes this state guards.
-    pub scope: database::cp_client::Scope,
+    pub scope: cp_client::Scope,
 }
 
 impl AuthState {
     pub fn new(
-        oauth_manager: Arc<OAuthManager>,
         auth_service: Arc<dyn AuthServiceTrait>,
         workspace_repository: Arc<dyn services::workspace::WorkspaceRepository>,
         admin_access_token_repository: Arc<database::repositories::AdminAccessTokenRepository>,
@@ -915,7 +911,6 @@ impl AuthState {
         encoding_key: String,
     ) -> Self {
         Self {
-            oauth_manager,
             auth_service,
             workspace_repository,
             admin_access_token_repository,
@@ -923,7 +918,7 @@ impl AuthState {
             encoding_key,
             admin_tokens_only: false,
             platform: None,
-            scope: database::cp_client::Scope::Full,
+            scope: cp_client::Scope::Full,
         }
     }
 
@@ -931,7 +926,7 @@ impl AuthState {
     /// and fields and never refuses for credit or spend.
     pub fn identity_only(&self) -> Self {
         Self {
-            scope: database::cp_client::Scope::Identity,
+            scope: cp_client::Scope::Identity,
             ..self.clone()
         }
     }
@@ -1117,9 +1112,7 @@ mod tests {
         use services::models::{resolve_model_cached, ModelCaller, ModelsRepository};
         use services::organization::{Organization, OrganizationId};
         use services::workspace::{
-            ApiKey, ApiKeyId, ApiKeyOrderBy, ApiKeyOrderDirection, ApiKeyRepository,
-            CreateApiKeyRequest, Workspace, WorkspaceId, WorkspaceOrderBy, WorkspaceOrderDirection,
-            WorkspaceRepository,
+            ApiKey, ApiKeyId, ApiKeyRepository, Workspace, WorkspaceId, WorkspaceRepository,
         };
         use tower::ServiceExt;
         use uuid::Uuid;
@@ -1158,57 +1151,8 @@ mod tests {
                     usage: None,
                 }))
             }
-            async fn create(&self, _: CreateApiKeyRequest) -> Result<ApiKey, RepositoryError> {
-                unimplemented!()
-            }
-            async fn get_by_id(&self, _: ApiKeyId) -> Result<Option<ApiKey>, RepositoryError> {
-                unimplemented!()
-            }
-            async fn list_by_workspace_paginated(
-                &self,
-                _: WorkspaceId,
-                _: i64,
-                _: i64,
-                _: Option<ApiKeyOrderBy>,
-                _: Option<ApiKeyOrderDirection>,
-            ) -> Result<Vec<ApiKey>, RepositoryError> {
-                unimplemented!()
-            }
-            async fn delete(&self, _: ApiKeyId) -> Result<bool, RepositoryError> {
-                unimplemented!()
-            }
             async fn update_last_used(&self, _: ApiKeyId) -> Result<(), RepositoryError> {
                 Ok(())
-            }
-            async fn update_spend_limit(
-                &self,
-                _: ApiKeyId,
-                _: Option<i64>,
-            ) -> Result<ApiKey, RepositoryError> {
-                unimplemented!()
-            }
-            async fn update(
-                &self,
-                _: ApiKeyId,
-                _: Option<String>,
-                _: Option<Option<Timestamp>>,
-                _: Option<Option<i64>>,
-                _: Option<bool>,
-            ) -> Result<ApiKey, RepositoryError> {
-                unimplemented!()
-            }
-            async fn count_by_workspace(&self, _: WorkspaceId) -> Result<i64, RepositoryError> {
-                unimplemented!()
-            }
-            async fn check_name_duplication(
-                &self,
-                _: WorkspaceId,
-                _: &str,
-            ) -> Result<bool, RepositoryError> {
-                unimplemented!()
-            }
-            async fn revoke(&self, _: ApiKeyId) -> Result<bool, RepositoryError> {
-                unimplemented!()
             }
             async fn get_all_active_key_hashes(&self) -> Result<Vec<String>, RepositoryError> {
                 Ok(vec![])
@@ -1228,13 +1172,6 @@ mod tests {
             async fn get_by_id(
                 &self,
                 _: WorkspaceId,
-            ) -> Result<Option<Workspace>, RepositoryError> {
-                unimplemented!()
-            }
-            async fn get_by_name(
-                &self,
-                _: Uuid,
-                _: &str,
             ) -> Result<Option<Workspace>, RepositoryError> {
                 unimplemented!()
             }
@@ -1268,49 +1205,10 @@ mod tests {
                     },
                 )))
             }
-            async fn list_by_organization(
-                &self,
-                _: OrganizationId,
-            ) -> Result<Vec<Workspace>, RepositoryError> {
-                unimplemented!()
-            }
-            async fn list_by_organization_paginated(
-                &self,
-                _: OrganizationId,
-                _: i64,
-                _: i64,
-                _: Option<WorkspaceOrderBy>,
-                _: Option<WorkspaceOrderDirection>,
-            ) -> Result<Vec<Workspace>, RepositoryError> {
-                unimplemented!()
-            }
-            async fn create(
-                &self,
-                _: String,
-                _: Option<String>,
-                _: OrganizationId,
-                _: services::auth::UserId,
-            ) -> Result<Workspace, RepositoryError> {
-                unimplemented!()
-            }
-            async fn count_by_organization(
-                &self,
-                _: OrganizationId,
-            ) -> Result<i64, RepositoryError> {
-                unimplemented!()
-            }
-            async fn list_by_user(
-                &self,
-                _: services::auth::UserId,
-                _: i64,
-            ) -> Result<Vec<Workspace>, RepositoryError> {
-                unimplemented!()
-            }
         }
 
         fn auth_state() -> AuthState {
             AuthState::new(
-                Arc::new(OAuthManager::new(None, None).unwrap()),
                 Arc::new(services::auth::MockAuthService {
                     apikey_repository: Arc::new(OneKey),
                 }),
@@ -1359,7 +1257,7 @@ mod tests {
 
         #[tokio::test]
         async fn native_messages_resolves_a_granted_unlisted_model_with_the_callers_key() {
-            database::cp_client::client::mark_configured();
+            cp_client::client::mark_configured();
             let server = MockServer::start().await;
             Mock::given(method("GET"))
                 .and(path("/v1/internal/catalog/model-lookup"))
@@ -1377,45 +1275,19 @@ mod tests {
                 .expect(2)
                 .mount(&server)
                 .await;
-            let client = database::cp_client::CpClient::new(
+            let client = cp_client::CpClient::new(
                 &server.uri(),
                 Some("sk-service".to_string()),
-                &database::cp_client::CpClientConfig::default(),
+                &cp_client::CpClientConfig::default(),
                 None,
             )
             .unwrap();
-            struct NoLocal;
-            #[async_trait]
-            impl ModelsRepository for NoLocal {
-                async fn get_all_active_models(
-                    &self,
-                ) -> anyhow::Result<Vec<services::models::ModelWithPricing>> {
-                    Ok(Vec::new())
-                }
-                async fn get_model_by_name(
-                    &self,
-                    _: &str,
-                ) -> anyhow::Result<Option<services::models::ModelWithPricing>> {
-                    Ok(None)
-                }
-                async fn resolve_and_get_model(
-                    &self,
-                    _: &str,
-                ) -> anyhow::Result<Option<services::models::ModelWithPricing>> {
-                    Ok(None)
-                }
-                async fn get_configured_model_names(&self) -> anyhow::Result<Vec<String>> {
-                    Ok(Vec::new())
-                }
-            }
-            let models: Arc<dyn ModelsRepository> =
-                Arc::new(database::cp_client::CatalogModels::new(
-                    Arc::new(NoLocal),
-                    Arc::new(client),
-                    std::time::Duration::from_secs(30),
-                    std::time::Duration::from_secs(300),
-                    None,
-                ));
+            let models: Arc<dyn ModelsRepository> = Arc::new(cp_client::CatalogModels::new(
+                Arc::new(client),
+                std::time::Duration::from_secs(30),
+                std::time::Duration::from_secs(300),
+                None,
+            ));
             let router = Router::new()
                 .route("/v1/messages", post(resolve))
                 .with_state(models)

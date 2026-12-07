@@ -6,7 +6,6 @@ mod estimate;
 pub(crate) mod metrics;
 pub mod policy;
 pub use estimate::UsageFeatures;
-pub(super) use policy::ESTIMATOR_VERSION;
 
 #[derive(Debug, serde::Serialize)]
 pub struct BudgetAdmission {

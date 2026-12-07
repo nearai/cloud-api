@@ -3,7 +3,7 @@ use crate::middleware::rate_limit::check_rate_limit_for_api_key;
 use crate::middleware::{AuthState, RateLimitState};
 use crate::routes::ohttp::OhttpError;
 use axum::response::IntoResponse;
-use database::cp_client::{CallType, CpClient, Credential};
+use cp_client::{CallType, CpClient, Credential};
 use ohttp::hpke::{Aead, Kdf, Kem};
 use ohttp::{KeyConfig, Server, ServerResponse, SymmetricSuite};
 use reqwest::{Method, StatusCode};

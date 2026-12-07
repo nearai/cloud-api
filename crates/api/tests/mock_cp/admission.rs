@@ -194,3 +194,43 @@ async fn routes_that_are_not_metered_ask_for_the_identity_scope() {
     assert_eq!(response.status_code(), 200, "{}", response.text());
     assert_eq!(stack.chat(&broke, hello()).await.status_code(), 402);
 }
+
+#[tokio::test]
+async fn a_grant_for_an_inactive_key_workspace_or_organization_is_401() {
+    let stack = Stack::start().await;
+    type Deactivate = fn(&mut GrantFixture);
+    let cases: [(&str, Deactivate, &str); 3] = [
+        (
+            "inactivekey",
+            |g| g.api_key_active = false,
+            "Invalid or expired API key",
+        ),
+        (
+            "inactivews",
+            |g| g.workspace_active = false,
+            "Workspace not found for API key",
+        ),
+        (
+            "inactiveorg",
+            |g| g.organization_active = false,
+            "Workspace not found for API key",
+        ),
+    ];
+    for (label, deactivate, message) in cases {
+        let api_key = key(label);
+        let mut grant = GrantFixture::tenant();
+        deactivate(&mut grant);
+        stack.cp.grant(&api_key, &grant).await;
+
+        let response = stack.chat(&api_key, hello()).await;
+        assert_eq!(response.status_code(), 401, "{label}: {}", response.text());
+        assert_eq!(error_type(&response), "invalid_api_key", "{label}");
+        assert_eq!(
+            response.json::<Value>()["error"]["message"],
+            message,
+            "{label}"
+        );
+    }
+    assert_eq!(stack.provider.chat_completion_call_count(), 0);
+    assert!(stack.usage.sent().is_empty());
+}

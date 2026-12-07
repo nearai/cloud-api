@@ -43,7 +43,6 @@ impl HeldReportService {
 impl services::attestation::ports::AttestationServiceTrait for HeldReportService {
     async fn get_chat_signature(
         &self,
-        _owner: services::attestation::SignatureOwner,
         _chat_id: &str,
         _signing_algo: Option<String>,
     ) -> Result<SignatureLookupResult, AttestationError> {

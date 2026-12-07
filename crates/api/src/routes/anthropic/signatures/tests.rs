@@ -67,7 +67,6 @@ impl AttestationServiceTrait for ReceiptStore {
 
     async fn get_chat_signature(
         &self,
-        _: SignatureOwner,
         _: &str,
         _: Option<String>,
     ) -> Result<SignatureLookupResult, AttestationError> {

@@ -292,57 +292,6 @@ pub trait UsageServiceTrait: Send + Sync {
     /// Check if organization can make an API call (pre-flight check)
     async fn check_can_use(&self, organization_id: Uuid) -> Result<UsageCheckResult, UsageError>;
 
-    /// Get current balance for an organization
-    async fn get_balance(
-        &self,
-        organization_id: Uuid,
-    ) -> Result<Option<OrganizationBalanceInfo>, UsageError>;
-
-    /// Get usage history for an organization
-    /// Returns a tuple of (entries, total), where total is the organization's
-    /// recorded request count rather than a scan of its rows
-    async fn get_usage_history(
-        &self,
-        organization_id: Uuid,
-        limit: Option<i64>,
-        offset: Option<i64>,
-    ) -> Result<(Vec<UsageLogEntry>, i64), UsageError>;
-
-    /// Get current spending limit for an organization
-    async fn get_limit(
-        &self,
-        organization_id: Uuid,
-    ) -> Result<Option<OrganizationLimit>, UsageError>;
-
-    /// Get active credit limit rows that contribute to the unified limit.
-    async fn get_credit_limits(
-        &self,
-        organization_id: Uuid,
-    ) -> Result<Vec<OrganizationCreditLimit>, UsageError>;
-
-    /// Get usage history for a specific API key
-    /// Returns a tuple of (entries, total_count)
-    async fn get_usage_history_by_api_key(
-        &self,
-        api_key_id: Uuid,
-        credit_type: Option<&str>,
-        limit: Option<i64>,
-        offset: Option<i64>,
-    ) -> Result<(Vec<UsageLogEntry>, i64), UsageError>;
-
-    /// Get usage history for a specific API key with permission checking
-    /// This method verifies the user has access to the workspace and that the API key exists
-    /// Returns a tuple of (entries, total_count)
-    async fn get_api_key_usage_history_with_permissions(
-        &self,
-        workspace_id: Uuid,
-        api_key_id: Uuid,
-        user_id: Uuid,
-        credit_type: Option<&str>,
-        limit: Option<i64>,
-        offset: Option<i64>,
-    ) -> Result<(Vec<UsageLogEntry>, i64), UsageError>;
-
     /// Get costs by inference IDs (for HuggingFace billing integration)
     /// Returns costs for each inference_id that was found and belongs to the organization
     async fn get_costs_by_inference_ids(
@@ -350,21 +299,6 @@ pub trait UsageServiceTrait: Send + Sync {
         organization_id: Uuid,
         inference_ids: Vec<Uuid>,
     ) -> Result<Vec<InferenceCost>, UsageError>;
-
-    /// Get per-model usage aggregation for an organization from `start_date` up to
-    /// `end_date` (exclusive; open-ended when `None`).
-    /// Returns one row per model: summed tokens, summed cost (nano-dollars), and request count.
-    async fn get_usage_by_model(
-        &self,
-        organization_id: Uuid,
-        start_date: Timestamp,
-        end_date: Option<Timestamp>,
-    ) -> Result<Vec<UsageByModelEntry>, UsageError>;
-
-    async fn list_inference_usage_history(
-        &self,
-        query: InferenceUsageHistoryQuery,
-    ) -> Result<(Vec<InferenceUsageReportRow>, i64), UsageError>;
 }
 
 // ============================================
@@ -405,26 +339,6 @@ pub trait UsageRepository: Send + Sync {
         organization_id: Uuid,
     ) -> anyhow::Result<Option<OrganizationBalanceInfo>>;
 
-    /// Get usage history for an organization
-    /// Returns a tuple of (entries, total), where total is the organization's
-    /// recorded request count rather than a scan of its rows
-    async fn get_usage_history(
-        &self,
-        organization_id: Uuid,
-        limit: Option<i64>,
-        offset: Option<i64>,
-    ) -> anyhow::Result<(Vec<UsageLogEntry>, i64)>;
-
-    /// Get usage history for a specific API key
-    /// Returns a tuple of (entries, total_count)
-    async fn get_usage_history_by_api_key(
-        &self,
-        api_key_id: Uuid,
-        credit_type: Option<&str>,
-        limit: Option<i64>,
-        offset: Option<i64>,
-    ) -> anyhow::Result<(Vec<UsageLogEntry>, i64)>;
-
     /// Get total spend for a specific API key
     async fn get_api_key_spend(&self, api_key_id: Uuid) -> anyhow::Result<i64>;
 
@@ -451,20 +365,6 @@ pub trait UsageRepository: Send + Sync {
     ) -> anyhow::Result<bool> {
         Ok(false)
     }
-
-    /// Get per-model usage aggregation for an organization from `start_date` up to
-    /// `end_date` (exclusive; open-ended when `None`).
-    async fn get_usage_by_model(
-        &self,
-        organization_id: Uuid,
-        start_date: Timestamp,
-        end_date: Option<Timestamp>,
-    ) -> anyhow::Result<Vec<UsageByModelEntry>>;
-
-    async fn list_inference_usage_history(
-        &self,
-        query: InferenceUsageHistoryQuery,
-    ) -> anyhow::Result<(Vec<InferenceUsageReportRow>, i64)>;
 }
 
 #[async_trait::async_trait]
@@ -483,12 +383,6 @@ pub trait OrganizationLimitsRepository: Send + Sync {
         &self,
         organization_id: Uuid,
     ) -> anyhow::Result<Option<OrganizationLimit>>;
-
-    /// Get current limit rows for an organization.
-    async fn get_current_limit_breakdown(
-        &self,
-        organization_id: Uuid,
-    ) -> anyhow::Result<Vec<OrganizationCreditLimit>>;
 }
 
 // ============================================
@@ -930,24 +824,6 @@ pub struct OrganizationLimit {
     pub unfunded: i64,
 }
 
-/// One active credit source contributing to an organization's spending limit.
-/// All amounts use fixed scale of 9 (nano-dollars) and USD currency.
-#[derive(Debug, Clone)]
-pub struct OrganizationCreditLimit {
-    pub credit_type: String,
-    pub source: Option<String>,
-    /// Gross allocated amount before transfers.
-    pub amount: i64,
-    /// Nonnegative capacity transferred out to other organizations.
-    pub transferred_out: i64,
-    /// Net capacity for this source: `max(amount - transferred_out, 0)`.
-    pub effective_capacity: i64,
-    pub consumed: i64,
-    /// Remaining spendable capacity: `max(effective_capacity - consumed, 0)`.
-    pub available: i64,
-    pub currency: String,
-}
-
 /// Immutable portion of a usage charge paid by one credit type.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct CreditAllocation {
@@ -1000,18 +876,6 @@ pub struct OrganizationBalanceInfo {
     pub total_requests: i64,
     pub total_tokens: i64,
     pub updated_at: Timestamp,
-}
-
-/// Per-model usage aggregation over a time window.
-/// Cost is in nano-dollars (scale 9).
-#[derive(Debug, Clone)]
-pub struct UsageByModelEntry {
-    pub model: String,
-    pub input_tokens: i64,
-    pub output_tokens: i64,
-    pub total_tokens: i64,
-    pub total_cost: i64,
-    pub request_count: i64,
 }
 
 /// Usage log entry

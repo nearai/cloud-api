@@ -22,9 +22,8 @@ use super::{
 use crate::{
     inference_provider_pool::InferenceProviderPool,
     usage::{
-        InferenceCost, InferenceUsageHistoryQuery, InferenceUsageReportRow,
-        OrganizationBalanceInfo, RecordUsageDbRequest, StopReason, UsageByModelEntry,
-        UsageLogEntry, UsageRepository,
+        InferenceCost, OrganizationBalanceInfo, RecordUsageDbRequest, StopReason, UsageLogEntry,
+        UsageRepository,
     },
 };
 
@@ -75,25 +74,6 @@ impl UsageRepository for OwnerUsageRepository {
         Ok(None)
     }
 
-    async fn get_usage_history(
-        &self,
-        _organization_id: Uuid,
-        _limit: Option<i64>,
-        _offset: Option<i64>,
-    ) -> anyhow::Result<(Vec<UsageLogEntry>, i64)> {
-        Ok((Vec::new(), 0))
-    }
-
-    async fn get_usage_history_by_api_key(
-        &self,
-        _api_key_id: Uuid,
-        _credit_type: Option<&str>,
-        _limit: Option<i64>,
-        _offset: Option<i64>,
-    ) -> anyhow::Result<(Vec<UsageLogEntry>, i64)> {
-        Ok((Vec::new(), 0))
-    }
-
     async fn get_api_key_spend(&self, _api_key_id: Uuid) -> anyhow::Result<i64> {
         Ok(0)
     }
@@ -130,22 +110,6 @@ impl UsageRepository for OwnerUsageRepository {
                     && row_id == id
                     && *reason == StopReason::ClientDisconnect
             }))
-    }
-
-    async fn get_usage_by_model(
-        &self,
-        _organization_id: Uuid,
-        _start_date: jiff::Timestamp,
-        _end_date: Option<jiff::Timestamp>,
-    ) -> anyhow::Result<Vec<UsageByModelEntry>> {
-        Ok(Vec::new())
-    }
-
-    async fn list_inference_usage_history(
-        &self,
-        _query: InferenceUsageHistoryQuery,
-    ) -> anyhow::Result<(Vec<InferenceUsageReportRow>, i64)> {
-        Ok((Vec::new(), 0))
     }
 }
 

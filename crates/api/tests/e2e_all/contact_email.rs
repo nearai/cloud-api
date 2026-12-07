@@ -1,13 +1,11 @@
-//! Contact email columns of NEAR wallet users: wallet logins keep a stored
-//! address, and notification recipients prefer it.
+//! Notification recipients: a user with only a placeholder address is skipped, and a
+//! verified contact email is preferred over the login address.
 
 use crate::common::*;
 use api::models::BatchUpdateModelApiRequest;
 use database::Database;
 use jiff::Timestamp;
 use services::admin::AdminRepository;
-use services::auth::ports::OAuthUserInfo;
-use services::auth::AuthServiceTrait;
 use services::email::near_placeholder_email;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -29,107 +27,35 @@ async fn set_verified_contact_email(
         .unwrap();
 }
 
-/// Real signup path: the user gets the production default org and workspace.
-async fn signup(
-    database: &Arc<Database>,
-    provider: &str,
-    provider_user_id: &str,
-    email: &str,
-) -> (String, Uuid, String) {
-    let mut config = test_config();
-    config.auth.mock = false;
-    let auth = api::init_auth_services(database.clone(), &config);
-    let user = auth
-        .auth_service
-        .get_or_create_oauth_user(OAuthUserInfo {
-            email_verified: true,
-            email_authoritative: true,
-            provider: provider.to_string(),
-            provider_user_id: provider_user_id.to_string(),
-            email: email.to_string(),
-            username: format!("u-{provider_user_id}"),
-            display_name: Some("Contact Email Test".to_string()),
-            avatar_url: None,
-        })
+/// A user who signed in with an email address, as a mock session user.
+async fn new_email_user(database: &Arc<Database>) -> (String, Uuid, String) {
+    let (session, email) = setup_unique_test_session(database).await;
+    let user_id = seeding::user_id_for_session(&session);
+    (session, user_id, email)
+}
+
+/// A user whose only address is the placeholder derived from a NEAR account id.
+async fn new_wallet_user(database: &Arc<Database>) -> (String, Uuid) {
+    let account_id = format!("ce-{}.testnet", Uuid::new_v4().simple());
+    let user_id = Uuid::new_v4();
+    database
+        .pool()
+        .get()
         .await
-        .expect("signup should create the user");
-    (format!("rt_{}", user.id.0), user.id.0, email.to_string())
-}
-
-async fn new_user(database: &Arc<Database>) -> (String, Uuid, String) {
-    let u = Uuid::new_v4();
-    signup(
-        database,
-        "github",
-        &format!("gh-{u}"),
-        &format!("contact-{u}@test.com"),
-    )
-    .await
-}
-
-/// The organization a signed-up user was given at signup (the one they joined first).
-async fn personal_org_id(database: &Arc<Database>, user_id: Uuid) -> String {
-    let client = database.pool().get().await.unwrap();
-    client
-        .query_one(
-            "SELECT organization_id FROM organization_members
-             WHERE user_id = $1 ORDER BY joined_at, organization_id LIMIT 1",
-            &[&user_id],
+        .unwrap()
+        .execute(
+            "INSERT INTO users (id, email, username, display_name, auth_provider,
+                                provider_user_id, created_at, updated_at)
+             VALUES ($1, $2, $3, $3, 'near', $3, NOW(), NOW())",
+            &[&user_id, &near_placeholder_email(&account_id), &account_id],
         )
         .await
-        .expect("personal org")
-        .get::<_, Uuid>("organization_id")
-        .to_string()
-}
-
-/// The real (non-mock) auth service, which holds the login code under test.
-fn real_auth(database: &Arc<Database>) -> Arc<dyn AuthServiceTrait> {
-    let mut config = test_config();
-    config.auth.mock = false;
-    api::init_auth_services(database.clone(), &config).auth_service
-}
-
-/// What a NEAR wallet login does once the signature is verified: the same
-/// `OAuthUserInfo` that `NearAuthService` builds, through the real auth service.
-/// Returns the session accepted by the mock-auth e2e server and the user id.
-async fn near_login(auth: &Arc<dyn AuthServiceTrait>, account_id: &str) -> (String, Uuid) {
-    let user = auth
-        .get_or_create_oauth_user(OAuthUserInfo {
-            email_verified: true,
-            email_authoritative: true,
-            provider: "near".to_string(),
-            provider_user_id: account_id.to_string(),
-            email: near_placeholder_email(account_id),
-            username: account_id.to_string(),
-            display_name: Some(account_id.to_string()),
-            avatar_url: None,
-        })
-        .await
-        .expect("wallet login should succeed");
-    (format!("rt_{}", user.id.0), user.id.0)
-}
-
-fn new_account_id() -> String {
-    format!("ce-{}.testnet", Uuid::new_v4().simple())
+        .unwrap();
+    (format!("rt_{user_id}"), user_id)
 }
 
 fn new_address() -> String {
     format!("ce-{}@example.com", Uuid::new_v4().simple())
-}
-
-type ContactColumns = (String, Option<String>, Option<Timestamp>, Option<Timestamp>);
-
-/// `(email, contact_email, contact_email_verified_at, email_opt_in_at)`.
-async fn contact_columns(client: &deadpool_postgres::Object, user_id: Uuid) -> ContactColumns {
-    let row = client
-        .query_one(
-            "SELECT email, contact_email, contact_email_verified_at, email_opt_in_at \
-             FROM users WHERE id = $1",
-            &[&user_id],
-        )
-        .await
-        .unwrap();
-    (row.get(0), row.get(1), row.get(2), row.get(3))
 }
 
 fn minimal_model_upsert(extra_aliases: &[&str]) -> serde_json::Value {
@@ -204,52 +130,17 @@ async fn seed_recent_usage(
 }
 
 #[tokio::test]
-async fn contact_email_is_unchanged_by_later_wallet_logins() {
-    let (_server, database) = setup_test_server_with_database().await;
-    let auth = real_auth(&database);
-    let client = database.pool().get().await.unwrap();
-    let account_id = new_account_id();
-    let address = new_address();
-    let (_, user_id) = near_login(&auth, &account_id).await;
-    set_verified_contact_email(&client, user_id, &address).await;
-    let confirmed = contact_columns(&client, user_id).await;
-    assert_eq!(confirmed.1.as_deref(), Some(address.as_str()));
-
-    // The same wallet signs in again, twice.
-    for _ in 0..2 {
-        let (_, same_user) = near_login(&auth, &account_id).await;
-        assert_eq!(same_user, user_id);
-        assert_eq!(contact_columns(&client, user_id).await, confirmed);
-    }
-
-    // A login that has to rewrite `users.email` and the profile (the stored row
-    // drifted from what the provider reports) still leaves the three columns alone.
-    client
-        .execute(
-            "UPDATE users SET email = $2, display_name = 'Renamed' WHERE id = $1",
-            &[&user_id, &format!("drifted-{}@example.com", Uuid::new_v4())],
-        )
-        .await
-        .unwrap();
-    let (_, same_user) = near_login(&auth, &account_id).await;
-    assert_eq!(same_user, user_id);
-    assert_eq!(contact_columns(&client, user_id).await, confirmed);
-}
-
-#[tokio::test]
 async fn notification_recipients_skip_placeholder_users_and_use_the_contact_email() {
     let (server, database) = setup_test_server_with_database().await;
-    let auth = real_auth(&database);
     let old = format!("test-contact-email-old-{}", Uuid::new_v4());
     create_model(&server, &old, &[]).await;
 
     // Two organizations used the model: one owned by a wallet user, one by a
     // user who signs in with an email.
-    let account_id = new_account_id();
-    let (wallet_session, wallet_user) = near_login(&auth, &account_id).await;
-    let (email_session, email_user, login_address) = new_user(&database).await;
-    for (session, user_id) in [(&wallet_session, wallet_user), (&email_session, email_user)] {
-        let org_id = personal_org_id(&database, user_id).await;
+    let (wallet_session, wallet_user) = new_wallet_user(&database).await;
+    let (email_session, email_user, login_address) = new_email_user(&database).await;
+    for session in [&wallet_session, &email_session] {
+        let org_id = create_org_with_session(&server, session).await.id;
         let workspaces = list_workspaces_with_session(&server, org_id.clone(), session).await;
         let workspace = workspaces.first().unwrap();
         let api_key = create_api_key_in_workspace_with_session(

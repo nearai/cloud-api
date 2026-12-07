@@ -14,8 +14,8 @@ pub use constants::*;
 pub use models::*;
 pub use pool::DbPool;
 pub use repositories::{
-    ApiKeyRepository, OAuthStateRepository, PgAttestationRepository, PgOrganizationRepository,
-    PostgresNearNonceRepository, SessionRepository, UserRepository,
+    ApiKeyRepository, PgAttestationRepository, PgOrganizationRepository, SessionRepository,
+    UserRepository,
 };
 pub use shutdown_coordinator::{ShutdownCoordinator, ShutdownStage, ShutdownStageResult};
 

@@ -125,7 +125,6 @@ impl Stack {
         let services = api::init_domain_services_with_cloud_platform(
             database.clone(),
             &config,
-            auth.organization_service.clone(),
             pool.clone(),
             metrics.clone(),
             None,

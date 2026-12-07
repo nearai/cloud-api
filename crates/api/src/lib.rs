@@ -44,13 +44,13 @@ use axum::{
 use config::ApiConfig;
 use database::{
     repositories::{
-        AdminAccessTokenRepository, ApiKeyRepository, PgOrganizationRepository, SessionRepository,
-        UserRepository, WorkspaceRepository,
+        AdminAccessTokenRepository, ApiKeyRepository, SessionRepository, UserRepository,
+        WorkspaceRepository,
     },
     Database,
 };
 use services::{
-    auth::{AuthService, AuthServiceTrait, MockAuthService, OAuthManager},
+    auth::{AuthService, AuthServiceTrait, MockAuthService},
     models::ModelsServiceTrait,
 };
 use std::sync::Arc;
@@ -80,19 +80,14 @@ const RESPONSES_MAX_BODY_SIZE: usize = 2 * 1024 * 1024; // 2 MB
 /// fields. body_hash_middleware buffers the body before auth, so this is the
 /// pre-auth memory bound per request. 50 MiB is a chosen bound for that buffering,
 /// not a verified upstream limit. It applies to the whole multipart body, so the image
-/// itself must be somewhat smaller. It is independent of `MAX_FILE_SIZE`, which
-/// only bounds the file-upload handler (writes return 410 and that router has no
-/// body-limit layer).
+/// itself must be somewhat smaller.
 pub const MAX_IMAGE_EDIT_BODY_SIZE: usize = 50 * 1024 * 1024; // 50 MiB
 
 /// Service initialization components
 #[derive(Clone)]
 pub struct AuthComponents {
     pub auth_service: Arc<dyn AuthServiceTrait>,
-    pub oauth_manager: Arc<OAuthManager>,
     pub auth_state_middleware: AuthState,
-    pub organization_service:
-        Arc<dyn services::organization::OrganizationServiceTrait + Send + Sync>,
 }
 
 #[derive(Clone)]
@@ -102,9 +97,6 @@ pub struct DomainServices {
     pub models_service: Arc<services::models::ModelsServiceImpl>,
     pub inference_provider_pool: Arc<services::inference_provider_pool::InferenceProviderPool>,
     pub attestation_service: Arc<services::attestation::AttestationService>,
-    pub organization_service:
-        Arc<dyn services::organization::OrganizationServiceTrait + Send + Sync>,
-    pub workspace_service: Arc<dyn services::workspace::WorkspaceServiceTrait + Send + Sync>,
     pub usage_service: Arc<dyn services::usage::UsageServiceTrait + Send + Sync>,
     /// Validates and prices a usage report that is published instead of stored.
     pub internal_usage_pricing: Arc<dyn services::usage::UsageServiceTrait + Send + Sync>,
@@ -174,16 +166,8 @@ pub async fn init_database(db_config: &config::DatabaseConfig) -> Arc<Database> 
 
 /// Initialize authentication services and middleware
 pub fn init_auth_services(database: Arc<Database>, config: &ApiConfig) -> AuthComponents {
-    // Create organization-related repositories first (needed for organization_service)
-    let organization_repo = Arc::new(PgOrganizationRepository::new(database.pool().clone()));
     let user_repository = Arc::new(UserRepository::new(database.pool().clone()))
         as Arc<dyn services::auth::UserRepository>;
-
-    // Create organization service early (needed by AuthService)
-    let organization_service = Arc::new(services::organization::OrganizationServiceImpl::new(
-        organization_repo.clone() as Arc<dyn services::organization::ports::OrganizationRepository>,
-    ))
-        as Arc<dyn services::organization::OrganizationServiceTrait + Send + Sync>;
 
     let auth_service: Arc<dyn AuthServiceTrait> = if config.auth.mock {
         // TODO: fix this, it should not use the database pool
@@ -197,18 +181,10 @@ pub fn init_auth_services(database: Arc<Database>, config: &ApiConfig) -> AuthCo
         let api_key_repository = Arc::new(ApiKeyRepository::new(database.pool().clone()))
             as Arc<dyn services::workspace::ApiKeyRepository>;
 
-        // Create AuthService with workspace repository
-        let workspace_repository_for_auth =
-            Arc::new(WorkspaceRepository::new(database.pool().clone()))
-                as Arc<dyn services::workspace::WorkspaceRepository>;
-
         Arc::new(AuthService::new(
             user_repository,
             session_repository,
             api_key_repository,
-            organization_repo as Arc<dyn services::organization::ports::OrganizationRepository>,
-            workspace_repository_for_auth,
-            organization_service.clone(),
             &config.auth,
             // API keys are authenticated by the platform API when it is configured.
             !matches!(database::cp_client::CpClientConfig::from_env(), Ok(Some(_))),
@@ -219,18 +195,12 @@ pub fn init_auth_services(database: Arc<Database>, config: &ApiConfig) -> AuthCo
     let workspace_repository = Arc::new(WorkspaceRepository::new(database.pool().clone()))
         as Arc<dyn services::workspace::WorkspaceRepository>;
 
-    // Create OAuth manager and state repository
-    tracing::info!("Setting up OAuth providers");
-    let oauth_manager = create_oauth_manager(config);
-
     // Create admin access token repository
     let admin_access_token_repository =
         Arc::new(AdminAccessTokenRepository::new(database.pool().clone()));
 
     // Create AuthState for middleware
-    let oauth_manager_arc = Arc::new(oauth_manager);
     let auth_state_middleware = AuthState::new(
-        oauth_manager_arc.clone(),
         auth_service.clone(),
         workspace_repository.clone(),
         admin_access_token_repository,
@@ -241,38 +211,8 @@ pub fn init_auth_services(database: Arc<Database>, config: &ApiConfig) -> AuthCo
 
     AuthComponents {
         auth_service,
-        oauth_manager: oauth_manager_arc,
         auth_state_middleware,
-        organization_service,
     }
-}
-
-/// Create OAuth manager from configuration
-pub fn create_oauth_manager(config: &ApiConfig) -> OAuthManager {
-    let github_config = config
-        .auth
-        .github
-        .clone()
-        .map(config::OAuthProviderConfig::from);
-    let google_config = config
-        .auth
-        .google
-        .clone()
-        .map(config::OAuthProviderConfig::from);
-
-    let manager = OAuthManager::new(github_config, google_config).unwrap_or_else(|_| {
-        tracing::error!("Failed to create OAuth manager");
-        std::process::exit(1);
-    });
-
-    if config.auth.github.is_some() {
-        tracing::info!("GitHub OAuth configured");
-    }
-    if config.auth.google.is_some() {
-        tracing::info!("Google OAuth configured");
-    }
-
-    manager
 }
 
 /// Initialize domain services
@@ -295,7 +235,6 @@ pub fn install_usage_queue(
 pub async fn init_domain_services(
     database: Arc<Database>,
     config: &ApiConfig,
-    organization_service: Arc<dyn services::organization::OrganizationServiceTrait + Send + Sync>,
     metrics_service: Arc<dyn services::metrics::MetricsServiceTrait>,
 ) -> DomainServices {
     let (inference_provider_pool, admin_settings) =
@@ -303,7 +242,6 @@ pub async fn init_domain_services(
     init_domain_services_with_pool(
         database,
         config,
-        organization_service,
         inference_provider_pool,
         metrics_service,
         Some(admin_settings),
@@ -321,7 +259,6 @@ pub async fn init_domain_services(
 pub async fn init_domain_services_with_pool(
     database: Arc<Database>,
     config: &ApiConfig,
-    organization_service: Arc<dyn services::organization::OrganizationServiceTrait + Send + Sync>,
     inference_provider_pool: Arc<services::inference_provider_pool::InferenceProviderPool>,
     metrics_service: Arc<dyn services::metrics::MetricsServiceTrait>,
     admin_settings: Option<Arc<services::admin_settings::AdminSettingsService>>,
@@ -337,7 +274,6 @@ pub async fn init_domain_services_with_pool(
     init_domain_services_with_cloud_platform(
         database,
         config,
-        organization_service,
         inference_provider_pool,
         metrics_service,
         admin_settings,
@@ -354,7 +290,6 @@ pub async fn init_domain_services_with_pool(
 pub async fn init_domain_services_with_cloud_platform(
     database: Arc<Database>,
     config: &ApiConfig,
-    organization_service: Arc<dyn services::organization::OrganizationServiceTrait + Send + Sync>,
     inference_provider_pool: Arc<services::inference_provider_pool::InferenceProviderPool>,
     metrics_service: Arc<dyn services::metrics::MetricsServiceTrait>,
     admin_settings: Option<Arc<services::admin_settings::AdminSettingsService>>,
@@ -402,7 +337,6 @@ pub async fn init_domain_services_with_cloud_platform(
     // fallback counter (cloud_api.provider.requests) from the one layer that
     // knows which trust tier served each request.
     inference_provider_pool.set_metrics_service(metrics_service.clone());
-    let reporting_statement_timeout = config.usage_reporting.database_statement_timeout();
 
     // Create shared repositories
     let attestation_repo = Arc::new(database::PgAttestationRepository::new(
@@ -506,7 +440,6 @@ pub async fn init_domain_services_with_cloud_platform(
     let usage_repository = Arc::new(
         database::repositories::OrganizationUsageRepository::with_accounting_config(
             database.pool().clone(),
-            reporting_statement_timeout,
             &config.credit_allocation,
         ),
     );
@@ -516,22 +449,6 @@ pub async fn init_domain_services_with_cloud_platform(
             &config.credit_allocation,
         ),
     );
-
-    // Create workspace service with API key management (needs organization_service)
-    let workspace_repository = Arc::new(database::repositories::WorkspaceRepository::new(
-        database.pool().clone(),
-    )) as Arc<dyn services::workspace::WorkspaceRepository>;
-
-    let api_key_repository = Arc::new(database::repositories::ApiKeyRepository::new(
-        database.pool().clone(),
-    )) as Arc<dyn services::workspace::ApiKeyRepository>;
-
-    let workspace_service = Arc::new(services::workspace::WorkspaceServiceImpl::new(
-        workspace_repository,
-        api_key_repository,
-        organization_service.clone(),
-    ))
-        as Arc<dyn services::workspace::WorkspaceServiceTrait + Send + Sync>;
 
     // Admin settings: the production path builds and starts them in
     // `init_inference_providers`, before their consumers register.
@@ -553,20 +470,18 @@ pub async fn init_domain_services_with_cloud_platform(
 
     let usage_repository = usage_repository as Arc<dyn services::usage::UsageRepository>;
 
-    // Now create usage service with workspace_service
+    // Create the usage service
     let usage_service = Arc::new(services::usage::UsageServiceImpl::new(
         usage_repository.clone(),
         models_repo.clone() as Arc<dyn services::usage::ModelRepository>,
         limits_repository_for_usage.clone()
             as Arc<dyn services::usage::OrganizationLimitsRepository>,
-        workspace_service.clone(),
         metrics_service.clone(),
     )) as Arc<dyn services::usage::UsageServiceTrait + Send + Sync>;
     // Reports from trusted infrastructure are priced like stored usage but published.
     let internal_usage_pricing = services::usage_sink::report_pricing_service(
         models_repo.clone() as Arc<dyn services::usage::ModelRepository>,
         limits_repository_for_usage as Arc<dyn services::usage::OrganizationLimitsRepository>,
-        workspace_service.clone(),
         metrics_service.clone(),
     );
     // Inference requests place no monetary hold.
@@ -606,18 +521,17 @@ pub async fn init_domain_services_with_cloud_platform(
     }
     let completion_service = Arc::new(completion_service);
 
-    // Create S3 storage and FileService for temporary authenticated read views
-    // and retained per-file delete operations.
+    // Create the object storage the object-encryption jobs read and rewrite.
     let object_key_ring = object_storage::resolve_object_ring(&config.s3)
         .await
         .expect("Invalid S3 encryption key configuration");
     let s3_storage: Arc<dyn services::files::storage::StorageTrait> = if config.s3.mock {
-        tracing::info!("Using mock S3 storage for temporary file views and deletes");
+        tracing::info!("Using mock S3 storage for object encryption");
         Arc::new(services::files::storage::MockStorage::new_with_ring(
             object_key_ring.clone(),
         ))
     } else {
-        tracing::info!("Using real S3 storage for temporary file views and deletes");
+        tracing::info!("Using real S3 storage for object encryption");
         let s3_config = aws_config::load_from_env().await;
         let s3_client = aws_sdk_s3::Client::new(&s3_config);
 
@@ -681,8 +595,6 @@ pub async fn init_domain_services_with_cloud_platform(
         models_service,
         inference_provider_pool,
         attestation_service,
-        organization_service,
-        workspace_service,
         usage_service,
         internal_usage_pricing,
         object_encryption_state,
@@ -2526,13 +2438,10 @@ mod tests {
             auth: config::AuthConfig {
                 mock: true,
                 encoding_key: "mock_encoding_key".to_string(),
-                github: None,
-                google: None,
                 near: config::NearConfig::default(),
                 admin_emails: vec![],
                 require_session_bound_access_tokens: false,
                 admin_tokens_only: false,
-                login_email_domains: Vec::new(),
             },
             database: config::DatabaseConfig {
                 connection_mode: config::DatabaseConnectionMode::Patroni,
@@ -2577,7 +2486,6 @@ mod tests {
             infra: config::InfraConfig::default(),
             staking_farm: config::StakingFarmConfig::default(),
             aml: config::AmlConfig::default(),
-            usage_reporting: config::UsageReportingConfig::default(),
             usage_estimate_incomplete_streams: true,
             credit_allocation: config::CreditAllocationConfig::default(),
             ita: config::ItaAttestationConfig::default(),
@@ -2589,13 +2497,8 @@ mod tests {
         let auth_components = init_auth_services(database.clone(), &config);
         let metrics_service = Arc::new(services::metrics::MockMetricsService)
             as Arc<dyn services::metrics::MetricsServiceTrait>;
-        let domain_services = init_domain_services(
-            database.clone(),
-            &config,
-            auth_components.organization_service.clone(),
-            metrics_service,
-        )
-        .await;
+        let domain_services =
+            init_domain_services(database.clone(), &config, metrics_service).await;
 
         // Build the application
         let _app =
@@ -2654,13 +2557,10 @@ mod tests {
             auth: config::AuthConfig {
                 mock: true,
                 encoding_key: "mock_encoding_key".to_string(),
-                github: None,
-                google: None,
                 near: config::NearConfig::default(),
                 admin_emails: vec![],
                 require_session_bound_access_tokens: false,
                 admin_tokens_only: false,
-                login_email_domains: Vec::new(),
             },
             database: config::DatabaseConfig {
                 connection_mode: config::DatabaseConnectionMode::Patroni,
@@ -2705,7 +2605,6 @@ mod tests {
             infra: config::InfraConfig::default(),
             staking_farm: config::StakingFarmConfig::default(),
             aml: config::AmlConfig::default(),
-            usage_reporting: config::UsageReportingConfig::default(),
             usage_estimate_incomplete_streams: true,
             credit_allocation: config::CreditAllocationConfig::default(),
             ita: config::ItaAttestationConfig::default(),
@@ -2715,13 +2614,8 @@ mod tests {
         let auth_components = init_auth_services(database.clone(), &config);
         let metrics_service = Arc::new(services::metrics::MockMetricsService)
             as Arc<dyn services::metrics::MetricsServiceTrait>;
-        let domain_services = init_domain_services(
-            database.clone(),
-            &config,
-            auth_components.organization_service.clone(),
-            metrics_service,
-        )
-        .await;
+        let domain_services =
+            init_domain_services(database.clone(), &config, metrics_service).await;
 
         let _app =
             build_app_with_config(database, auth_components, domain_services, Arc::new(config));

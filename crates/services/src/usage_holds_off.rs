@@ -4,14 +4,11 @@
 
 use std::sync::Arc;
 
-use jiff::Timestamp;
 use uuid::Uuid;
 
 use crate::usage::{
-    BillingIdentity, InferenceCost, InferenceUsageHistoryQuery, InferenceUsageReportRow,
-    OrganizationBalanceInfo, OrganizationCreditLimit, OrganizationLimit, RecordUsageApiRequest,
-    RecordUsageServiceRequest, UsageByModelEntry, UsageCheckResult, UsageDiscount, UsageError,
-    UsageLogEntry, UsageServiceTrait,
+    BillingIdentity, InferenceCost, RecordUsageApiRequest, RecordUsageServiceRequest,
+    UsageCheckResult, UsageDiscount, UsageError, UsageLogEntry, UsageServiceTrait,
 };
 
 pub struct NoHoldUsageService {
@@ -96,71 +93,6 @@ impl UsageServiceTrait for NoHoldUsageService {
         self.inner.check_can_use(organization_id).await
     }
 
-    async fn get_balance(
-        &self,
-        organization_id: Uuid,
-    ) -> Result<Option<OrganizationBalanceInfo>, UsageError> {
-        self.inner.get_balance(organization_id).await
-    }
-
-    async fn get_usage_history(
-        &self,
-        organization_id: Uuid,
-        limit: Option<i64>,
-        offset: Option<i64>,
-    ) -> Result<(Vec<UsageLogEntry>, i64), UsageError> {
-        self.inner
-            .get_usage_history(organization_id, limit, offset)
-            .await
-    }
-
-    async fn get_limit(
-        &self,
-        organization_id: Uuid,
-    ) -> Result<Option<OrganizationLimit>, UsageError> {
-        self.inner.get_limit(organization_id).await
-    }
-
-    async fn get_credit_limits(
-        &self,
-        organization_id: Uuid,
-    ) -> Result<Vec<OrganizationCreditLimit>, UsageError> {
-        self.inner.get_credit_limits(organization_id).await
-    }
-
-    async fn get_usage_history_by_api_key(
-        &self,
-        api_key_id: Uuid,
-        credit_type: Option<&str>,
-        limit: Option<i64>,
-        offset: Option<i64>,
-    ) -> Result<(Vec<UsageLogEntry>, i64), UsageError> {
-        self.inner
-            .get_usage_history_by_api_key(api_key_id, credit_type, limit, offset)
-            .await
-    }
-
-    async fn get_api_key_usage_history_with_permissions(
-        &self,
-        workspace_id: Uuid,
-        api_key_id: Uuid,
-        user_id: Uuid,
-        credit_type: Option<&str>,
-        limit: Option<i64>,
-        offset: Option<i64>,
-    ) -> Result<(Vec<UsageLogEntry>, i64), UsageError> {
-        self.inner
-            .get_api_key_usage_history_with_permissions(
-                workspace_id,
-                api_key_id,
-                user_id,
-                credit_type,
-                limit,
-                offset,
-            )
-            .await
-    }
-
     async fn get_costs_by_inference_ids(
         &self,
         organization_id: Uuid,
@@ -169,24 +101,6 @@ impl UsageServiceTrait for NoHoldUsageService {
         self.inner
             .get_costs_by_inference_ids(organization_id, inference_ids)
             .await
-    }
-
-    async fn get_usage_by_model(
-        &self,
-        organization_id: Uuid,
-        start_date: Timestamp,
-        end_date: Option<Timestamp>,
-    ) -> Result<Vec<UsageByModelEntry>, UsageError> {
-        self.inner
-            .get_usage_by_model(organization_id, start_date, end_date)
-            .await
-    }
-
-    async fn list_inference_usage_history(
-        &self,
-        query: InferenceUsageHistoryQuery,
-    ) -> Result<(Vec<InferenceUsageReportRow>, i64), UsageError> {
-        self.inner.list_inference_usage_history(query).await
     }
 }
 

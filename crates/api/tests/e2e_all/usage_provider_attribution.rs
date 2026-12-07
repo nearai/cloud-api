@@ -144,6 +144,29 @@ async fn insert_raw_attribution_row(
         .await
 }
 
+/// `(id, tier, provider type, via fallback)` of every usage row of the fixture's organization,
+/// as stored.
+async fn stored_attribution(
+    fixture: &ProviderUsageFixture,
+) -> Vec<(Uuid, Option<String>, Option<String>, bool)> {
+    fixture
+        .database
+        .pool()
+        .get()
+        .await
+        .expect("database connection should be available")
+        .query(
+            "SELECT id, served_provider_tier, served_provider_type, served_via_fallback
+             FROM organization_usage_log WHERE organization_id = $1",
+            &[&fixture.organization_id],
+        )
+        .await
+        .expect("stored attribution should read")
+        .iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2), row.get(3)))
+        .collect()
+}
+
 #[tokio::test]
 async fn usage_provider_attribution_round_trips() {
     // Given: an e2e database migrated through the current SQL set and a usage repository.
@@ -179,22 +202,14 @@ async fn usage_provider_attribution_round_trips() {
     assert_eq!(legacy.served_provider_tier, None);
     assert!(!legacy.served_via_fallback);
 
-    let (rows, _) = repository
-        .get_usage_history(fixture.organization_id, Some(10), Some(0))
-        .await
-        .expect("usage history should read");
-    assert!(rows.iter().any(|row| {
-        row.id == attributed.id
-            && row.served_provider_tier == Some(ServedProviderTier::Attested3p)
-            && row.served_provider_type == Some(ServedProviderType::Chutes)
-            && row.served_via_fallback
-    }));
-    assert!(rows.iter().any(|row| {
-        row.id == legacy.id
-            && row.served_provider_tier.is_none()
-            && row.served_provider_type.is_none()
-            && !row.served_via_fallback
-    }));
+    let rows = stored_attribution(&fixture).await;
+    assert!(rows.contains(&(
+        attributed.id,
+        Some("attested_3p".to_string()),
+        Some("chutes".to_string()),
+        true
+    )));
+    assert!(rows.contains(&(legacy.id, None, None, false)));
 }
 
 #[tokio::test]
@@ -302,31 +317,16 @@ async fn tinfoil_served_provider_type_is_persisted_and_read_back() {
         Some(ServedProviderType::Tinfoil)
     );
 
-    // Then: it reads back through the history listing.
-    let (rows, _) = repository
-        .get_usage_history(fixture.organization_id, Some(10), Some(0))
+    // Then: it is stored with that attribution.
+    assert!(stored_attribution(&fixture)
         .await
-        .expect("usage history should read");
-    assert!(rows.iter().any(|row| {
-        row.id == recorded.id && row.served_provider_type == Some(ServedProviderType::Tinfoil)
-    }));
+        .iter()
+        .any(|row| row.0 == recorded.id && row.2.as_deref() == Some("tinfoil")));
 
-    // And: the DB does not constrain provider type; an unknown value inserts
-    // and reads back through the tolerant reader as unattributed.
+    // And: the DB does not constrain provider type; an unknown value inserts.
     let unknown = insert_raw_attribution_row(&fixture, "attested_3p", "banana").await;
     assert_eq!(unknown.expect("unknown type accepted: no CHECK"), 1);
     let tinfoil = insert_raw_attribution_row(&fixture, "attested_3p", "tinfoil").await;
     assert_eq!(tinfoil.expect("tinfoil type accepted"), 1);
-    let (rows, _) = repository
-        .get_usage_history(fixture.organization_id, Some(10), Some(0))
-        .await
-        .expect("usage history should read rows with unknown provider type");
-    assert_eq!(rows.len(), 3);
-    assert_eq!(
-        rows.iter()
-            .filter(|row| row.served_provider_type.is_none())
-            .count(),
-        1,
-        "unknown provider type reads back as None"
-    );
+    assert_eq!(stored_attribution(&fixture).await.len(), 3);
 }

@@ -28,8 +28,7 @@ use crate::{
     metrics::MetricsServiceTrait,
     models::{ModelWithPricing, ModelsRepository},
     usage::{
-        InferenceCost, InferenceUsageHistoryQuery, InferenceUsageReportRow,
-        OrganizationBalanceInfo, RecordUsageDbRequest, UsageByModelEntry, UsageLogEntry,
+        InferenceCost, OrganizationBalanceInfo, RecordUsageDbRequest, UsageLogEntry,
         UsageRepository,
     },
 };
@@ -247,25 +246,6 @@ impl UsageRepository for NoopUsageRepository {
         Ok(None)
     }
 
-    async fn get_usage_history(
-        &self,
-        _organization_id: Uuid,
-        _limit: Option<i64>,
-        _offset: Option<i64>,
-    ) -> anyhow::Result<(Vec<UsageLogEntry>, i64)> {
-        Ok((Vec::new(), 0))
-    }
-
-    async fn get_usage_history_by_api_key(
-        &self,
-        _api_key_id: Uuid,
-        _credit_type: Option<&str>,
-        _limit: Option<i64>,
-        _offset: Option<i64>,
-    ) -> anyhow::Result<(Vec<UsageLogEntry>, i64)> {
-        Ok((Vec::new(), 0))
-    }
-
     async fn get_api_key_spend(&self, _api_key_id: Uuid) -> anyhow::Result<i64> {
         Ok(0)
     }
@@ -276,22 +256,6 @@ impl UsageRepository for NoopUsageRepository {
         _inference_ids: Vec<Uuid>,
     ) -> anyhow::Result<Vec<InferenceCost>> {
         Ok(Vec::new())
-    }
-
-    async fn get_usage_by_model(
-        &self,
-        _organization_id: Uuid,
-        _start_date: jiff::Timestamp,
-        _end_date: Option<jiff::Timestamp>,
-    ) -> anyhow::Result<Vec<UsageByModelEntry>> {
-        Ok(Vec::new())
-    }
-
-    async fn list_inference_usage_history(
-        &self,
-        _query: InferenceUsageHistoryQuery,
-    ) -> anyhow::Result<(Vec<InferenceUsageReportRow>, i64)> {
-        Ok((Vec::new(), 0))
     }
 }
 

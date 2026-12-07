@@ -7,10 +7,8 @@ use crate::{
         AttestationError,
     },
     usage::{
-        InferenceType, InferenceUsageHistoryQuery, InferenceUsageReportRow,
-        OrganizationBalanceInfo, OrganizationCreditLimit, OrganizationLimit, ProviderAttribution,
-        RecordUsageApiRequest, RecordUsageServiceRequest, UsageCheckResult, UsageDiscount,
-        UsageError, UsageLogEntry, UsageServiceTrait,
+        InferenceType, ProviderAttribution, RecordUsageApiRequest, RecordUsageServiceRequest,
+        UsageCheckResult, UsageDiscount, UsageError, UsageLogEntry, UsageServiceTrait,
     },
 };
 use async_trait::async_trait;
@@ -307,80 +305,12 @@ impl UsageServiceTrait for MockUsageService {
         Ok(UsageCheckResult::Allowed { remaining: 1000 })
     }
 
-    async fn get_balance(
-        &self,
-        _organization_id: Uuid,
-    ) -> Result<Option<OrganizationBalanceInfo>, UsageError> {
-        Ok(None)
-    }
-
-    async fn get_usage_history(
-        &self,
-        _organization_id: Uuid,
-        _limit: Option<i64>,
-        _offset: Option<i64>,
-    ) -> Result<(Vec<UsageLogEntry>, i64), UsageError> {
-        Ok((vec![], 0))
-    }
-
-    async fn get_limit(
-        &self,
-        _organization_id: Uuid,
-    ) -> Result<Option<OrganizationLimit>, UsageError> {
-        Ok(None)
-    }
-
-    async fn get_credit_limits(
-        &self,
-        _organization_id: Uuid,
-    ) -> Result<Vec<OrganizationCreditLimit>, UsageError> {
-        Ok(vec![])
-    }
-
-    async fn get_usage_history_by_api_key(
-        &self,
-        _api_key_id: Uuid,
-        _credit_type: Option<&str>,
-        _limit: Option<i64>,
-        _offset: Option<i64>,
-    ) -> Result<(Vec<UsageLogEntry>, i64), UsageError> {
-        Ok((vec![], 0))
-    }
-
-    async fn get_api_key_usage_history_with_permissions(
-        &self,
-        _workspace_id: Uuid,
-        _api_key_id: Uuid,
-        _user_id: Uuid,
-        _credit_type: Option<&str>,
-        _limit: Option<i64>,
-        _offset: Option<i64>,
-    ) -> Result<(Vec<UsageLogEntry>, i64), UsageError> {
-        Ok((vec![], 0))
-    }
-
     async fn get_costs_by_inference_ids(
         &self,
         _organization_id: Uuid,
         _inference_ids: Vec<Uuid>,
     ) -> Result<Vec<crate::usage::InferenceCost>, UsageError> {
         Ok(vec![])
-    }
-
-    async fn get_usage_by_model(
-        &self,
-        _organization_id: Uuid,
-        _start_date: jiff::Timestamp,
-        _end_date: Option<jiff::Timestamp>,
-    ) -> Result<Vec<crate::usage::UsageByModelEntry>, UsageError> {
-        Ok(vec![])
-    }
-
-    async fn list_inference_usage_history(
-        &self,
-        _query: InferenceUsageHistoryQuery,
-    ) -> Result<(Vec<InferenceUsageReportRow>, i64), UsageError> {
-        Ok((vec![], 0))
     }
 }
 
@@ -644,80 +574,12 @@ impl UsageServiceTrait for CapturingUsageService {
         Ok(UsageCheckResult::Allowed { remaining: 1000 })
     }
 
-    async fn get_balance(
-        &self,
-        _organization_id: Uuid,
-    ) -> Result<Option<OrganizationBalanceInfo>, UsageError> {
-        Ok(None)
-    }
-
-    async fn get_usage_history(
-        &self,
-        _organization_id: Uuid,
-        _limit: Option<i64>,
-        _offset: Option<i64>,
-    ) -> Result<(Vec<UsageLogEntry>, i64), UsageError> {
-        Ok((vec![], 0))
-    }
-
-    async fn get_limit(
-        &self,
-        _organization_id: Uuid,
-    ) -> Result<Option<OrganizationLimit>, UsageError> {
-        Ok(None)
-    }
-
-    async fn get_credit_limits(
-        &self,
-        _organization_id: Uuid,
-    ) -> Result<Vec<OrganizationCreditLimit>, UsageError> {
-        Ok(vec![])
-    }
-
-    async fn get_usage_history_by_api_key(
-        &self,
-        _api_key_id: Uuid,
-        _credit_type: Option<&str>,
-        _limit: Option<i64>,
-        _offset: Option<i64>,
-    ) -> Result<(Vec<UsageLogEntry>, i64), UsageError> {
-        Ok((vec![], 0))
-    }
-
-    async fn get_api_key_usage_history_with_permissions(
-        &self,
-        _workspace_id: Uuid,
-        _api_key_id: Uuid,
-        _user_id: Uuid,
-        _credit_type: Option<&str>,
-        _limit: Option<i64>,
-        _offset: Option<i64>,
-    ) -> Result<(Vec<UsageLogEntry>, i64), UsageError> {
-        Ok((vec![], 0))
-    }
-
     async fn get_costs_by_inference_ids(
         &self,
         _organization_id: Uuid,
         _inference_ids: Vec<Uuid>,
     ) -> Result<Vec<crate::usage::InferenceCost>, UsageError> {
         Ok(vec![])
-    }
-
-    async fn get_usage_by_model(
-        &self,
-        _organization_id: Uuid,
-        _start_date: jiff::Timestamp,
-        _end_date: Option<jiff::Timestamp>,
-    ) -> Result<Vec<crate::usage::UsageByModelEntry>, UsageError> {
-        Ok(vec![])
-    }
-
-    async fn list_inference_usage_history(
-        &self,
-        _query: InferenceUsageHistoryQuery,
-    ) -> Result<(Vec<InferenceUsageReportRow>, i64), UsageError> {
-        Ok((vec![], 0))
     }
 }
 

@@ -44,6 +44,13 @@ pub enum AttestationError {
     /// another owner, or with no owner. The existing row is left unchanged.
     #[error("Signature is already stored for another owner")]
     OwnerConflict,
+
+    /// No signature is stored for the id, and the platform reports that the
+    /// caller's own stream for it ended with a client disconnect. Only a
+    /// repository reading from the platform returns it; the service turns it
+    /// into the `STREAM_DISCONNECTED` answer, so it never reaches a route.
+    #[error("Stream disconnected before a signature was stored")]
+    StreamDisconnected,
 }
 
 impl AttestationError {
@@ -64,6 +71,7 @@ impl AttestationError {
             AttestationError::ItaBadUpstream { .. } => "ita_bad_upstream",
             AttestationError::ItaInvalidEvidence { .. } => "ita_invalid_evidence",
             AttestationError::OwnerConflict => "owner_conflict",
+            AttestationError::StreamDisconnected => "stream_disconnected",
         }
     }
 }

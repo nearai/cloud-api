@@ -13,7 +13,7 @@ use async_trait::async_trait;
 use moka::future::Cache;
 pub use ports::{
     ModelCaller, ModelInfo, ModelWithPricing, ModelsError, ModelsRepository, ModelsServiceTrait,
-    PlatformModel, RestrictedModelAccess,
+    PlatformModel,
 };
 use tracing::warn;
 use uuid::Uuid;
@@ -478,13 +478,6 @@ impl ModelsServiceTrait for ModelsServiceImpl {
             .map_err(|e| ModelsError::InternalError(e.to_string()))
     }
 
-    async fn get_restricted_model_access(&self) -> Result<Vec<RestrictedModelAccess>, ModelsError> {
-        self.models_repository
-            .list_restricted_model_access()
-            .await
-            .map_err(|e| ModelsError::InternalError(e.to_string()))
-    }
-
     async fn invalidate_models_cache(&self) {
         self.models_list_cache.invalidate_all();
         self.model_resolve_cache.invalidate_all();
@@ -614,25 +607,6 @@ mod tests {
                 .lock()
                 .unwrap()
                 .contains(&(organization_id, model_id)))
-        }
-
-        async fn list_restricted_model_access(
-            &self,
-        ) -> Result<Vec<RestrictedModelAccess>, anyhow::Error> {
-            let grants = self.grants.lock().unwrap();
-            Ok(self
-                .active_models
-                .iter()
-                .filter(|model| !model.is_listed)
-                .map(|model| RestrictedModelAccess {
-                    model_name: model.model_name.clone(),
-                    organization_ids: grants
-                        .iter()
-                        .filter(|(_, model_id)| *model_id == model.id)
-                        .map(|(organization_id, _)| *organization_id)
-                        .collect(),
-                })
-                .collect())
         }
     }
 
@@ -1458,28 +1432,6 @@ mod tests {
                 Err(ModelsError::NotFound(_))
             ));
         }
-        // It cannot say which models are restricted, so it must not claim
-        // that none is.
-        assert!(service.get_restricted_model_access().await.is_err());
-    }
-
-    #[tokio::test]
-    async fn restricted_model_access_lists_unlisted_models_with_their_organizations() {
-        let (repository, service, unlisted_id) = access_fixture();
-
-        let access = service.get_restricted_model_access().await.unwrap();
-        assert_eq!(
-            access,
-            vec![RestrictedModelAccess {
-                model_name: UNLISTED.to_string(),
-                organization_ids: Vec::new(),
-            }]
-        );
-
-        let organization = Uuid::new_v4();
-        repository.grant(organization, unlisted_id);
-        let access = service.get_restricted_model_access().await.unwrap();
-        assert_eq!(access[0].organization_ids, vec![organization]);
     }
 
     #[tokio::test]

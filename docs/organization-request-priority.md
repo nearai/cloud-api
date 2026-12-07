@@ -37,10 +37,10 @@ gateway or engine configuration.
 
 ## Tests
 
-`crates/api/tests/e2e_all/request_priority.rs` seeds an organization's priority and checks that
-chat, text and Responses requests, JSON and streaming, carry it to the provider, that client-sent
-priority values are ignored, and that concurrent requests from different organizations keep their
-own priority.
+`crates/api/tests/mock_cp/request_priority.rs` grants an organization a priority through the
+mock platform and checks that chat, text and Responses requests, JSON and streaming, carry it to
+the provider, that client-sent priority values are ignored, and that concurrent requests from
+different organizations keep their own priority.
 
 ## Rollout validation
 

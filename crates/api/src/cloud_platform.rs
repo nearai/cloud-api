@@ -2,9 +2,9 @@
 //! `CLOUD_PLATFORM_URL` and `CLOUD_PLATFORM_API_KEY_FILE` both unset, nothing
 //! here is constructed and every service keeps its local implementation. With
 //! both set, the catalog, the chat-signature read and `/v1/check_api_key` are
-//! served by the cloud-platform adapters. The chat-signature read falls back
-//! to the local read when cloud-platform cannot answer or no caller key is in
-//! scope (see `database::cp_client::signature`).
+//! served by the cloud-platform adapters. A chat-signature read that
+//! cloud-platform cannot answer fails; it never falls back to the local read
+//! (see `cp_client::signature`).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,7 +14,7 @@ use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use database::cp_client::{
+use cp_client::{
     ApiKeyVerdicts, CatalogModels, ChatSignatureReads, CpClient, CpClientConfig, Verdict,
 };
 use services::attestation::ports::AttestationRepository;
@@ -52,13 +52,11 @@ pub fn build(
 
 /// The catalog adapter, when configured.
 pub fn catalog_models(
-    local: Arc<dyn ModelsRepository>,
     cloud_platform: Option<&CloudPlatform>,
     metrics: Option<Arc<dyn MetricsServiceTrait>>,
 ) -> Option<Arc<CatalogModels>> {
     cloud_platform.map(|cp| {
         Arc::new(CatalogModels::new(
-            local,
             cp.client.clone(),
             cp.catalog_ttl,
             cp.catalog_max_stale,
@@ -79,12 +77,16 @@ pub fn models_repository(
 }
 
 /// The attestation repository: the signature-read adapter when configured, else the local one.
+///
+/// The local fallback is test-only: the production binary requires a platform client
+/// (`main.rs` asserts it at startup), and the local repository cannot report a
+/// disconnected stream.
 pub fn signature_repository(
     local: Arc<dyn AttestationRepository>,
     cloud_platform: Option<&CloudPlatform>,
 ) -> Arc<dyn AttestationRepository> {
     match cloud_platform {
-        Some(cp) => Arc::new(ChatSignatureReads::new(local, cp.client.clone())),
+        Some(cp) => Arc::new(ChatSignatureReads::new(cp.client.clone())),
         None => local,
     }
 }
@@ -258,7 +260,7 @@ mod tests {
     fn unconfigured_builds_nothing_and_keeps_every_local_implementation() {
         assert!(build(None, metrics()).unwrap().is_none());
         let local_models: Arc<dyn ModelsRepository> = Arc::new(NoModels);
-        assert!(catalog_models(local_models.clone(), None, None).is_none());
+        assert!(catalog_models(None, None).is_none());
         let chosen = models_repository(local_models.clone(), None);
         assert!(Arc::ptr_eq(&chosen, &local_models));
         let local_attestations: Arc<dyn AttestationRepository> = Arc::new(NoAttestations);

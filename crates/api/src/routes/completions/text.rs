@@ -476,7 +476,8 @@ pub(super) async fn completions_inner(
                                     .unwrap_or_else(|e| {
                                         tracing::error!(
                                             %organization_id,
-                                            "Failed to serialize text completion chunk: {e}"
+                                            error_kind = ?e.classify(),
+                                            "Failed to serialize text completion chunk"
                                         );
                                         "{}".to_string()
                                     });

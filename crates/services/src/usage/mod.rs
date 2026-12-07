@@ -193,167 +193,21 @@ pub struct UsageServiceImpl {
     usage_repository: Arc<dyn UsageRepository>,
     model_repository: Arc<dyn ModelRepository>,
     limits_repository: Arc<dyn OrganizationLimitsRepository>,
-    workspace_service: Arc<dyn crate::workspace::WorkspaceServiceTrait>,
     metrics_service: Arc<dyn MetricsServiceTrait>,
-    admission_settings: Option<Arc<crate::admin_settings::AdminSettingsService>>,
 }
 
 impl UsageServiceImpl {
-    fn admission_policy(&self, organization_id: Uuid) -> Option<budget::policy::AdmissionPolicy> {
-        match &self.admission_settings {
-            Some(settings) => settings.admission_policy(organization_id),
-            None => Some(Default::default()),
-        }
-    }
-
-    pub fn with_admission_settings(
-        mut self,
-        settings: Arc<crate::admin_settings::AdminSettingsService>,
-    ) -> Self {
-        self.admission_settings = Some(settings);
-        self
-    }
-
-    async fn reserve_budget(
-        &self,
-        id: Uuid,
-        identity: BillingIdentity,
-        bounds: budget::UsageFeatures,
-        requested_mode: budget::policy::AdmissionMode,
-        path: &'static str,
-    ) -> Result<budget::BudgetAdmission, UsageError> {
-        use budget::{metrics, policy::AdmissionMode};
-        let policy = self
-            .admission_policy(identity.organization_id)
-            .ok_or(UsageError::AdmissionPolicyUnavailable)?;
-        let mode = policy.mode.combined(requested_mode);
-        let started = std::time::Instant::now();
-        let mut audit_error = None;
-        let result = async {
-            let mut admission = budget::BudgetAdmission {
-                id: None,
-                mode,
-                estimated_amount: None,
-            };
-            if mode == AdmissionMode::Off {
-                return Ok(admission);
-            }
-            let quote_started = std::time::Instant::now();
-            let quote = async {
-                let estimate = bounds.estimate()?;
-                let pricing = if let Some(pricing) = bounds
-                    .pricing
-                    .as_ref()
-                    .filter(|p| p.id == identity.model_id)
-                {
-                    pricing.clone()
-                } else {
-                    self.model_repository
-                        .get_model_by_id(identity.model_id)
-                        .await
-                        .map_err(|e| UsageError::InternalError(e.to_string()))?
-                        .ok_or_else(|| UsageError::ModelNotFound(identity.model_id.to_string()))?
-                };
-                estimate.quote(&pricing)
-            }
-            .await;
-            metrics::duration(
-                self.metrics_service.as_ref(),
-                path,
-                mode,
-                "estimate",
-                quote_started.elapsed(),
-            );
-            let amount = match quote {
-                Ok(amount) => amount,
-                Err(error) if mode == AdmissionMode::Audit => {
-                    audit_error = Some(metrics::error_reason(&error));
-                    return Ok(admission);
-                }
-                Err(error) => return Err(error),
-            };
-            admission.estimated_amount = Some(amount);
-            if id.as_u128().is_multiple_of(100) {
-                tracing::info!(event = "usage_admission_estimate",
-                    organization_id = %identity.organization_id, model_id = %identity.model_id,
-                    inference_type = bounds.inference_type.as_str(),
-                    mode = metrics::mode_label(mode), path, estimated_nano_usd = amount,
-                    estimator_version = budget::ESTIMATOR_VERSION, sample_rate = 0.01,
-                    "Admission estimate sample");
-            }
-            if mode == AdmissionMode::Audit {
-                return Ok(admission);
-            }
-            let reservation = budget::BudgetReservation {
-                id,
-                amount,
-                identity,
-                inference_type: bounds.inference_type,
-                estimator_version: budget::ESTIMATOR_VERSION,
-                organization_max_unsettled: policy.organization_max_unsettled,
-                key_max_unsettled: policy.key_max_unsettled,
-                reservation_ttl_seconds: policy.reservation_ttl_seconds,
-            };
-            let db_started = std::time::Instant::now();
-            let reserved = self.usage_repository.admit_budget(&reservation).await;
-            metrics::duration(
-                self.metrics_service.as_ref(),
-                path,
-                mode,
-                "reserve",
-                db_started.elapsed(),
-            );
-            reserved?;
-            admission.id = Some(id);
-            Ok(admission)
-        }
-        .await;
-        let (outcome, reason) = match &result {
-            Err(error) => ("rejected", metrics::error_reason(error)),
-            Ok(_) if audit_error.is_some() => {
-                ("estimate_failed", audit_error.unwrap_or("unavailable"))
-            }
-            Ok(_) => (
-                match mode {
-                    AdmissionMode::Off => "off",
-                    AdmissionMode::Audit => "estimated",
-                    AdmissionMode::Enforce => "admitted",
-                },
-                "none",
-            ),
-        };
-        metrics::decision(
-            self.metrics_service.as_ref(),
-            path,
-            mode,
-            &bounds,
-            outcome,
-            reason,
-        );
-        metrics::duration(
-            self.metrics_service.as_ref(),
-            path,
-            mode,
-            "total",
-            started.elapsed(),
-        );
-        result
-    }
-
     pub fn new(
         usage_repository: Arc<dyn UsageRepository>,
         model_repository: Arc<dyn ModelRepository>,
         limits_repository: Arc<dyn OrganizationLimitsRepository>,
-        workspace_service: Arc<dyn crate::workspace::WorkspaceServiceTrait>,
         metrics_service: Arc<dyn MetricsServiceTrait>,
     ) -> Self {
         Self {
             usage_repository,
             model_repository,
             limits_repository,
-            workspace_service,
             metrics_service,
-            admission_settings: None,
         }
     }
     /// Record usage after an API call completes
@@ -499,16 +353,13 @@ impl UsageServiceImpl {
 
 #[async_trait::async_trait]
 impl UsageServiceTrait for UsageServiceImpl {
-    fn measure_admission(&self, organization_id: Uuid) -> bool {
-        self.admission_policy(organization_id)
-            .is_some_and(|p| p.mode != budget::policy::AdmissionMode::Off)
+    /// Nothing is measured for a hold that is never placed.
+    fn measure_admission(&self, _organization_id: Uuid) -> bool {
+        false
     }
 
     async fn mark_budget_unknown(&self, organization_id: Uuid, id: Uuid) -> Result<(), UsageError> {
-        let grace = self
-            .admission_policy(organization_id)
-            .unwrap_or_default()
-            .unknown_outcome_ttl_seconds;
+        let grace = budget::policy::AdmissionPolicy::default().unknown_outcome_ttl_seconds;
         tokio::time::timeout(
             std::time::Duration::from_secs(2),
             self.usage_repository
@@ -527,39 +378,15 @@ impl UsageServiceTrait for UsageServiceImpl {
         .map_err(|_| UsageError::InternalError("Budget release timed out".into()))?
         .map_err(|_| UsageError::InternalError("Budget release failed".into()))
     }
-    async fn expire_budgets(&self) -> Result<u64, UsageError> {
-        self.usage_repository
-            .expire_budgets()
-            .await
-            .map_err(|_| UsageError::InternalError("Usage budget expiry failed".into()))
-    }
-
+    /// An inference request is admitted without a hold.
     async fn admit(
         &self,
-        identity: BillingIdentity,
-        bounds: budget::UsageFeatures,
+        _identity: BillingIdentity,
+        _bounds: budget::UsageFeatures,
     ) -> Result<Option<Uuid>, UsageError> {
-        self.reserve_budget(
-            Uuid::new_v4(),
-            identity,
-            bounds,
-            budget::policy::AdmissionMode::Enforce,
-            "cloud_api",
-        )
-        .await
-        .map(|result| result.id)
+        Ok(None)
     }
 
-    async fn admit_external(
-        &self,
-        identity: BillingIdentity,
-        bounds: budget::UsageFeatures,
-        report_id: Uuid,
-        mode: budget::policy::AdmissionMode,
-    ) -> Result<budget::BudgetAdmission, UsageError> {
-        self.reserve_budget(report_id, identity, bounds, mode, "direct_proxy")
-            .await
-    }
     async fn record_usage(
         &self,
         request: RecordUsageServiceRequest,
@@ -863,145 +690,6 @@ impl UsageServiceTrait for UsageServiceImpl {
         }
     }
 
-    /// Get current balance for an organization
-    async fn get_balance(
-        &self,
-        organization_id: Uuid,
-    ) -> Result<Option<OrganizationBalanceInfo>, UsageError> {
-        let balance = self
-            .usage_repository
-            .get_balance(organization_id)
-            .await
-            .map_err(|e| UsageError::InternalError(format!("Failed to get balance: {e}")))?;
-
-        Ok(balance.map(|b| OrganizationBalanceInfo {
-            organization_id: b.organization_id,
-            total_spent: b.total_spent,
-            legacy_unattributed_amount: b.legacy_unattributed_amount,
-            last_usage_at: b.last_usage_at,
-            total_requests: b.total_requests,
-            total_tokens: b.total_tokens,
-            updated_at: b.updated_at,
-        }))
-    }
-
-    /// Get usage history for an organization
-    async fn get_usage_history(
-        &self,
-        organization_id: Uuid,
-        limit: Option<i64>,
-        offset: Option<i64>,
-    ) -> Result<(Vec<UsageLogEntry>, i64), UsageError> {
-        let (logs, total) = self
-            .usage_repository
-            .get_usage_history(organization_id, limit, offset)
-            .await
-            .map_err(|e| {
-                if crate::common::is_query_timeout(&e) {
-                    UsageError::ReportingTimeout
-                } else {
-                    UsageError::InternalError(format!("Failed to get usage history: {e}"))
-                }
-            })?;
-
-        Ok((logs, total))
-    }
-
-    /// Get current spending limit for an organization
-    async fn get_limit(
-        &self,
-        organization_id: Uuid,
-    ) -> Result<Option<OrganizationLimit>, UsageError> {
-        let limit = self
-            .limits_repository
-            .get_current_limits(organization_id)
-            .await
-            .map_err(|e| UsageError::InternalError(format!("Failed to get limits: {e}")))?;
-
-        Ok(limit)
-    }
-
-    async fn get_credit_limits(
-        &self,
-        organization_id: Uuid,
-    ) -> Result<Vec<OrganizationCreditLimit>, UsageError> {
-        self.limits_repository
-            .get_current_limit_breakdown(organization_id)
-            .await
-            .map_err(|e| UsageError::InternalError(format!("Failed to get limits: {e}")))
-    }
-
-    /// Get usage history for a specific API key
-    async fn get_usage_history_by_api_key(
-        &self,
-        api_key_id: Uuid,
-        credit_type: Option<&str>,
-        limit: Option<i64>,
-        offset: Option<i64>,
-    ) -> Result<(Vec<UsageLogEntry>, i64), UsageError> {
-        let (logs, total) = self
-            .usage_repository
-            .get_usage_history_by_api_key(api_key_id, credit_type, limit, offset)
-            .await
-            .map_err(|e| {
-                UsageError::InternalError(format!("Failed to get API key usage history: {e}"))
-            })?;
-
-        Ok((logs, total))
-    }
-
-    /// Get usage history for a specific API key with permission checking
-    async fn get_api_key_usage_history_with_permissions(
-        &self,
-        workspace_id: Uuid,
-        api_key_id: Uuid,
-        user_id: Uuid,
-        credit_type: Option<&str>,
-        limit: Option<i64>,
-        offset: Option<i64>,
-    ) -> Result<(Vec<UsageLogEntry>, i64), UsageError> {
-        // Check if the user has permission to access this workspace's API keys
-        let can_access = self
-            .workspace_service
-            .can_manage_api_keys(
-                crate::workspace::WorkspaceId(workspace_id),
-                crate::auth::UserId(user_id),
-            )
-            .await
-            .map_err(|e| {
-                UsageError::InternalError(format!("Failed to check workspace permissions: {e}"))
-            })?;
-
-        if !can_access {
-            return Err(UsageError::Unauthorized(
-                "Access denied to this workspace".to_string(),
-            ));
-        }
-
-        // Get the API key through the workspace service to verify it exists and belongs to the workspace
-        let _api_key = self
-            .workspace_service
-            .get_api_key(
-                crate::workspace::WorkspaceId(workspace_id),
-                crate::workspace::ApiKeyId(api_key_id.to_string()),
-                crate::auth::UserId(user_id),
-            )
-            .await
-            .map_err(|e| UsageError::InternalError(format!("Failed to get API key: {e}")))?
-            .ok_or_else(|| {
-                UsageError::NotFound("API key not found in this workspace".to_string())
-            })?;
-
-        // Get the usage history
-        let (logs, total) = self
-            .usage_repository
-            .get_usage_history_by_api_key(api_key_id, credit_type, limit, offset)
-            .await
-            .map_err(|e| UsageError::InternalError(format!("Failed to get usage history: {e}")))?;
-
-        Ok((logs, total))
-    }
-
     /// Get costs by inference IDs (for HuggingFace billing integration).
     /// Returns entries for the found inference IDs only.
     async fn get_costs_by_inference_ids(
@@ -1034,42 +722,6 @@ impl UsageServiceTrait for UsageServiceImpl {
         }
 
         Ok(results)
-    }
-
-    async fn get_usage_by_model(
-        &self,
-        organization_id: Uuid,
-        start_date: jiff::Timestamp,
-        end_date: Option<jiff::Timestamp>,
-    ) -> Result<Vec<UsageByModelEntry>, UsageError> {
-        self.usage_repository
-            .get_usage_by_model(organization_id, start_date, end_date)
-            .await
-            .map_err(|e| {
-                if crate::common::is_query_timeout(&e) {
-                    UsageError::ReportingTimeout
-                } else {
-                    UsageError::InternalError(format!("Failed to get usage by model: {e}"))
-                }
-            })
-    }
-
-    async fn list_inference_usage_history(
-        &self,
-        query: InferenceUsageHistoryQuery,
-    ) -> Result<(Vec<InferenceUsageReportRow>, i64), UsageError> {
-        self.usage_repository
-            .list_inference_usage_history(query)
-            .await
-            .map_err(|e| {
-                if crate::common::is_query_timeout(&e) {
-                    UsageError::ReportingTimeout
-                } else {
-                    UsageError::InternalError(format!(
-                        "Failed to list inference usage history: {e}"
-                    ))
-                }
-            })
     }
 }
 

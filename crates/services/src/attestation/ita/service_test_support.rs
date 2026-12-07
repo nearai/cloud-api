@@ -21,11 +21,6 @@ use crate::{
     inference_provider_pool::InferenceProviderPool,
     metrics::MetricsServiceTrait,
     models::{ModelWithPricing, ModelsRepository},
-    usage::{
-        InferenceCost, InferenceUsageHistoryQuery, InferenceUsageReportRow,
-        OrganizationBalanceInfo, RecordUsageDbRequest, UsageByModelEntry, UsageLogEntry,
-        UsageRepository,
-    },
 };
 
 pub(super) fn service_for_fake_ita(
@@ -84,7 +79,6 @@ fn service_with_collectors(
         models_repository: Arc::new(FakeModelsRepository),
         model_resolve_cache: crate::models::new_model_resolve_cache(),
         metrics_service: Arc::new(NoopMetricsService),
-        usage_repository: Arc::new(NoopUsageRepository),
         vpc_info: None,
         tls_cert_fingerprint: None,
         ed25519_signing_key: Arc::new(ed25519_signing_key),
@@ -335,67 +329,4 @@ impl MetricsServiceTrait for NoopMetricsService {
     fn record_latency(&self, _name: &str, _duration: Duration, _tags: &[&str]) {}
     fn record_count(&self, _name: &str, _value: i64, _tags: &[&str]) {}
     fn record_histogram(&self, _name: &str, _value: f64, _tags: &[&str]) {}
-}
-
-struct NoopUsageRepository;
-
-#[async_trait]
-impl UsageRepository for NoopUsageRepository {
-    async fn record_usage(&self, _request: RecordUsageDbRequest) -> anyhow::Result<UsageLogEntry> {
-        anyhow::bail!("unused")
-    }
-
-    async fn get_balance(
-        &self,
-        _organization_id: Uuid,
-    ) -> anyhow::Result<Option<OrganizationBalanceInfo>> {
-        Ok(None)
-    }
-
-    async fn get_usage_history(
-        &self,
-        _organization_id: Uuid,
-        _limit: Option<i64>,
-        _offset: Option<i64>,
-    ) -> anyhow::Result<(Vec<UsageLogEntry>, i64)> {
-        Ok((Vec::new(), 0))
-    }
-
-    async fn get_usage_history_by_api_key(
-        &self,
-        _api_key_id: Uuid,
-        _credit_type: Option<&str>,
-        _limit: Option<i64>,
-        _offset: Option<i64>,
-    ) -> anyhow::Result<(Vec<UsageLogEntry>, i64)> {
-        Ok((Vec::new(), 0))
-    }
-
-    async fn get_api_key_spend(&self, _api_key_id: Uuid) -> anyhow::Result<i64> {
-        Ok(0)
-    }
-
-    async fn get_costs_by_inference_ids(
-        &self,
-        _organization_id: Uuid,
-        _inference_ids: Vec<Uuid>,
-    ) -> anyhow::Result<Vec<InferenceCost>> {
-        Ok(Vec::new())
-    }
-
-    async fn get_usage_by_model(
-        &self,
-        _organization_id: Uuid,
-        _start_date: jiff::Timestamp,
-        _end_date: Option<jiff::Timestamp>,
-    ) -> anyhow::Result<Vec<UsageByModelEntry>> {
-        Ok(Vec::new())
-    }
-
-    async fn list_inference_usage_history(
-        &self,
-        _query: InferenceUsageHistoryQuery,
-    ) -> anyhow::Result<(Vec<InferenceUsageReportRow>, i64)> {
-        Ok((Vec::new(), 0))
-    }
 }

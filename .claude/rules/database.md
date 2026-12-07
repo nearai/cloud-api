@@ -5,7 +5,6 @@ paths:
   - "crates/services/src/usage/**"
   - "crates/services/src/admin/**"
   - "crates/services/src/admin_settings/**"
-  - "crates/services/src/organization_credits/**"
   - "crates/services/src/service_usage/**"
   - "crates/services/src/staking_farm/**"
   - "crates/services/src/models/**"
@@ -30,9 +29,9 @@ The schema and the data logic for chat-completion usage, admin APIs, admin confi
 4. **Exceptions** are stated in the PR and approved under the repo's normal review requirements.
 5. The freeze lifts when phase 2 cuts cloud-api over to cloud-platform and deletes the moved code.
 
-Frozen repositories (`crates/database/src/repositories/`, tables owned by `cloud-platform`): `admin_access_token`, `admin_composite`, `admin_settings`, `aml`, `analytics` (and `analytics/`), `api_key`, `attestation`, `credit_allocation`, `credit_transfers`, `lifecycle`, `model`, `model_alias`, `model_repository_impl`, `near_nonce`, `oauth_state`, `organization`, `organization_credentials`, `organization_limits`, `organization_limits_repository_impl`, `organization_service_usage`, `organization_staking_farm_sources`, `organization_usage`, `organization_usage_reporting`, `reporting_query`, `service`, `service_usage_repository_impl`, `session`, `usage_hourly`, `usage_repository_impl`, `user`, `workspace`, plus `retry.rs`, `utils.rs`, and `crates/database/src/{pool,models}.rs`.
+Frozen repositories (`crates/database/src/repositories/`, tables owned by the platform repository): `admin_access_token`, `admin_composite`, `admin_settings`, `aml`, `api_key`, `attestation`, `credit_allocation`, `lifecycle`, `model`, `model_alias`, `model_repository_impl`, `organization`, `organization_limits`, `organization_limits_repository_impl`, `organization_service_usage`, `organization_staking_farm_sources`, `organization_usage`, `service_usage_repository_impl`, `session`, `usage_repository_impl`, `user`, `workspace`, plus `retry.rs`, `utils.rs`, and `crates/database/src/{pool,models}.rs`.
 
-Frozen services and routes: `crates/services/src/{usage,admin,admin_settings,organization_credits,service_usage,staking_farm,models}`, `crates/services/src/{aml,email,common,staking_farm}.rs`, and the route modules for usage, billing, admin, services, organizations, organization members, workspaces, users, credit transfers and staking farm in `crates/api/src/routes/`. These lists are the freeze; cloud-platform's drift check (`scripts/cloud-api-moved-paths.txt`) watches every path in them.
+Frozen services and routes: `crates/services/src/{usage,admin,admin_settings,service_usage,staking_farm,models}`, `crates/services/src/{aml,email,common,staking_farm}.rs`, and the admin route module in `crates/api/src/routes/`. These lists are the freeze; the platform repository's drift check watches every path in them.
 
 Not frozen (`cloud_api_responses` tables): `conversations`, `database_encryption_jobs`, `files`, `mcp_connector_usage`, `mcp_connectors`, `response_items`, `responses`, in `conversation`, `response`, `response_item`, `file`, and `mcp_connector`. Table ownership: `crates/schema/ownership.toml` in cloud-platform. A table not listed there is a schema change: rule 1.
 

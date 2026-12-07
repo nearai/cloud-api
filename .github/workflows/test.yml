@@ -47,25 +47,27 @@ env:
   RUSTFLAGS: "-C debuginfo=0 -C link-arg=-fuse-ld=mold"
 
 jobs:
-  # Decide whether the Rust test jobs need to run. Covers the same path set the
-  # old `on:` filter used, plus rust-toolchain.toml and .cargo/config.toml (which
-  # affect the build but the old filter omitted). Fails safe: anything we can't
-  # classify (new branch, detection error) is treated as "run the tests".
+  # Decide whether the Rust test jobs need to run, and which crates. Fails safe: anything
+  # we can't classify (new branch, detection error, unmapped path) is treated as "run the
+  # tests".
   changes:
     name: Detect changes
     runs-on: ubuntu-latest
     permissions:
       contents: read
     outputs:
-      rust: ${{ steps.detect.outputs.rust }}
+      rust: ${{ steps.select.outputs.rust }}
+      full: ${{ steps.select.outputs.full }}
+      packages: ${{ steps.select.outputs.packages }}
+      api: ${{ steps.select.outputs.api }}
+      database: ${{ steps.select.outputs.database }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
           fetch-depth: 0  # need history to diff the PR / push range
 
-      - name: Detect Rust-relevant changes
-        id: detect
+      - name: List changed files
         env:
           EVENT_PULL_REQUEST_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           EVENT_PULL_REQUEST_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
@@ -74,23 +76,32 @@ jobs:
           EVENT="${GITHUB_EVENT_NAME}"
           CHANGED=""
           if [ "$EVENT" = "pull_request" ]; then
-            CHANGED=$(git diff --name-only \
+            CHANGED=$(git diff --name-only --no-renames \
               "${EVENT_PULL_REQUEST_BASE_SHA}...${EVENT_PULL_REQUEST_HEAD_SHA}" 2>/dev/null)
           elif [ "$EVENT" = "push" ] && \
                [ "${EVENT_BEFORE}" != "0000000000000000000000000000000000000000" ]; then
-            CHANGED=$(git diff --name-only "${EVENT_BEFORE}" "${GITHUB_SHA}" 2>/dev/null)
+            CHANGED=$(git diff --name-only --no-renames "${EVENT_BEFORE}" "${GITHUB_SHA}" 2>/dev/null)
           fi
           echo "Changed files:"
           echo "$CHANGED"
-          # Default to running tests; only skip when we have a concrete file list
-          # and none of it is Rust-relevant.
-          RUST=true
-          if [ -n "$CHANGED" ] && ! echo "$CHANGED" | grep -qE \
-            '(\.rs$|(^|/)Cargo\.(toml|lock)$|^crates/[^/]+/src/.*\.json$|^scripts/apply-schema\.sh$|^scripts/cloud-platform-schema\.env$|^\.github/workflows/test\.yml$|^\.github/actions/setup-rust-ci/|^\.config/nextest\.toml$|^rust-toolchain\.toml$|^\.cargo/config\.toml$|^scripts/check_dep_guards\.sh$)'; then
-            RUST=false
+          # An empty list (no diff, detection error) selects the full suite below.
+          printf '%s\n' "$CHANGED" > "$RUNNER_TEMP/changed-files.txt"
+
+      # Affected-crate selection and the Rust gate. Pull requests run only the crates a change
+      # can reach; pushes to main/develop, a missing diff, a lockfile, toolchain, cargo-config,
+      # workflow or nextest change, and any path not mapped to a crate or to a known no-code
+      # area run the full suite (scripts/affected_crates.py). `rust` is false only when every
+      # changed path is known to be no-code (docs, markdown, scripts tests, other workflows),
+      # so a change to a crate's SQL, test data or fixtures still runs its tests.
+      - name: Select affected crates
+        id: select
+        run: |
+          set -o pipefail
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            python3 scripts/affected_crates.py --paths-file "$RUNNER_TEMP/changed-files.txt" | tee -a "$GITHUB_OUTPUT"
+          else
+            python3 scripts/affected_crates.py --full | tee -a "$GITHUB_OUTPUT"
           fi
-          echo "rust=$RUST" >> "$GITHUB_OUTPUT"
-          echo "Decision: run Rust test jobs = $RUST"
 
   lint:
     name: Lint
@@ -121,6 +132,9 @@ jobs:
     - name: Dependency guards
       run: bash scripts/check_dep_guards.sh
 
+    - name: Zero-retention logging guard
+      run: python3 scripts/check_zdr_logging.py
+
   # Unit tests (library + binary tests) run without PostgreSQL: the in-crate
   # #[test] functions use mocks and do not establish real DB connections.
   unit-test:
@@ -141,8 +155,13 @@ jobs:
         cache-key: unit
 
     - name: Run unit tests
-      run: cargo nextest run --lib --bins
+      # Full suite, or only the affected crates and their dependents on a pull request.
+      run: |
+        read -ra packages <<< "${AFFECTED_PACKAGES}"
+        cargo nextest run --lib --bins "${packages[@]}"
       env:
+        # Empty on a full run, so every crate is tested.
+        AFFECTED_PACKAGES: ${{ needs.changes.outputs.packages }}
         # This job has no `environment:`, so the "Cloud API test env" secrets
         # were never available here; keep the variables set (some config
         # loaders panic when unset) but empty, without referencing secrets.
@@ -168,7 +187,7 @@ jobs:
     name: Integration tests
     timeout-minutes: 45
     needs: changes
-    if: ${{ needs.changes.outputs.rust == 'true' }}
+    if: ${{ needs.changes.outputs.rust == 'true' && needs.changes.outputs.api == 'true' }}
     runs-on: ubuntu-latest
 
     steps:
@@ -185,18 +204,40 @@ jobs:
       # MockProvider unless USE_REAL_VLLM is set; the real-vLLM test is #[ignore].
       run: cargo nextest run --test integration_tests
 
-  # End-to-end tests. All e2e tests are compiled into a single binary
-  # (tests/e2e_all/) for faster linking. Isolation comes from UUID-scoped
-  # orgs/workspaces/keys on a shared database, not separate databases.
-  # A nextest setup script creates that database and applies the schema exactly once, then
-  # e2e concurrency is capped by .config/nextest.toml at 4 active tests. Most
-  # pools are capped at 4 connections; even tests with a second pool leave
-  # PostgreSQL headroom for runner-side services.
+  # DB-free end-to-end tier: the production router against a mock cloud-platform, an
+  # in-memory usage queue and no database pool (crates/api/tests/mock_cp). No PostgreSQL
+  # service and no registry login. nextest runs each test in its own process, which the
+  # process-wide usage queue requires.
+  e2e-mock-cp:
+    name: E2E tests (mock cloud-platform)
+    timeout-minutes: 45
+    needs: changes
+    if: ${{ needs.changes.outputs.rust == 'true' && needs.changes.outputs.api == 'true' }}
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      with:
+        persist-credentials: false
+
+    - name: Setup Rust CI
+      uses: $/.github/actions/setup-rust-ci
+      with:
+        cache-key: e2e-mock-cp
+
+    - name: Run mock cloud-platform e2e tests
+      run: cargo nextest run -p api --test e2e_mock_cp
+      env:
+        DEV: "true"
+
+  # Database tests: the typed-query, credit and binding regressions and the Patroni
+  # failover regression, against a PostgreSQL service. The schema comes from the
+  # pinned cloud-platform schema image.
   e2e-test:
-    name: E2E tests
+    name: Database tests
     timeout-minutes: 60
     needs: changes
-    if: ${{ needs.changes.outputs.rust == 'true' }}
+    if: ${{ needs.changes.outputs.rust == 'true' && needs.changes.outputs.api == 'true' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -229,10 +270,10 @@ jobs:
     - name: Setup Rust CI
       uses: $/.github/actions/setup-rust-ci
       with:
-        cache-key: e2e
+        cache-key: database
 
-    # The schema comes from nearai/cloud-platform. The database helpers and the nextest
-    # bootstrap run scripts/apply-schema.sh, which pulls the pinned image. The login goes into
+    # The schema comes from the pinned cloud-platform schema image, which the database
+    # helpers pull through scripts/apply-schema.sh. The login goes into
     # a job-private DOCKER_CONFIG, so no credential is left in the shared runner's docker
     # config; the cleanup step at the end of the job removes it.
     - name: Log in to GHCR for the cloud-platform schema image (job-private config)
@@ -245,11 +286,10 @@ jobs:
       env:
         GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-    - name: Run typed-query, credit, analytics, session, and binding regressions
+    - name: Run typed-query, credit, and binding regressions
+      if: ${{ needs.changes.outputs.database == 'true' }}
       run: |
-        cargo test --locked -p database --test hot_path_typed_queries --test billing_typed_queries --test credit_allocation --test session_rotation --test organization_credit_metrics -- --test-threads=4
-        # Fault injection changes shared table constraints; isolate this binary.
-        cargo test --locked -p database --test credit_transfers -- --test-threads=1
+        cargo test --locked -p database --test hot_path_typed_queries --test billing_typed_queries --test credit_allocation -- --test-threads=4
       env:
         PGHOST: localhost
         PGPORT: ${{ job.services.postgres.ports['5432'] }}
@@ -257,20 +297,15 @@ jobs:
         PGUSER: postgres
         PGPASSWORD: postgres
 
-    - name: Run e2e tests
-      run: cargo nextest run --test e2e_all
-      # No secrets: the e2e harness builds its config in crates/api/tests/common (mock auth
-      # key, mock inference providers) and reads no auth or discovery secrets.
+    - name: Run the Patroni failover regression
+      run: cargo test --locked -p database --features test-support --test patroni_failover
+      # No secrets: the test proxies to the CI PostgreSQL service.
       env:
         DATABASE_HOST: localhost
         DATABASE_PORT: ${{ job.services.postgres.ports['5432'] }}
         DATABASE_NAME: platform_api
         DATABASE_USERNAME: postgres
         DATABASE_PASSWORD: postgres
-        DATABASE_MAX_CONNECTIONS: 5
-        DATABASE_TLS_ENABLED: "false"
-        TEST_DATABASE_NAME: platform_api_e2e
-        RUST_LOG: debug
         DEV: "true"
 
     - name: Remove the job-private GHCR login
@@ -298,7 +333,7 @@ jobs:
   test-suite:
     name: Test Suite
     runs-on: ubuntu-latest
-    needs: [changes, lint, unit-test, integration-test, e2e-test, script-test]
+    needs: [changes, lint, unit-test, integration-test, e2e-mock-cp, e2e-test, script-test]
     if: always()
     steps:
       - name: Check all tests passed
@@ -309,7 +344,10 @@ jobs:
           NEEDS_LINT_RESULT: ${{ needs.lint.result }}
           NEEDS_UNIT_TEST_RESULT: ${{ needs.unit-test.result }}
           NEEDS_INTEGRATION_TEST_RESULT: ${{ needs.integration-test.result }}
+          NEEDS_E2E_MOCK_CP_RESULT: ${{ needs.e2e-mock-cp.result }}
           NEEDS_E2E_TEST_RESULT: ${{ needs.e2e-test.result }}
+          NEEDS_CHANGES_FULL: ${{ needs.changes.outputs.full }}
+          NEEDS_CHANGES_API: ${{ needs.changes.outputs.api }}
         run: |
           # Fail closed if change detection itself failed — we can't safely
           # conclude tests were unnecessary.
@@ -332,9 +370,19 @@ jobs:
           for jr in "Lint=${NEEDS_LINT_RESULT}" \
                     "Unit tests=${NEEDS_UNIT_TEST_RESULT}" \
                     "Integration tests=${NEEDS_INTEGRATION_TEST_RESULT}" \
-                    "E2E tests=${NEEDS_E2E_TEST_RESULT}"; do
+                    "E2E tests (mock cloud-platform)=${NEEDS_E2E_MOCK_CP_RESULT}" \
+                    "Database tests=${NEEDS_E2E_TEST_RESULT}"; do
             name="${jr%%=*}"; res="${jr#*=}"
-            if [[ "$res" != "success" ]]; then
+            # A pull request skips the three jobs gated on the api crate (integration, the
+            # mock-platform tier and the database tests) only when the change cannot
+            # reach it; a full run, or any other skipped job, must pass.
+            gated=0
+            case "$name" in
+              "Integration tests"|"E2E tests (mock cloud-platform)"|"Database tests") gated=1 ;;
+            esac
+            if [[ "$res" == "skipped" && "$gated" -eq 1 && "${NEEDS_CHANGES_FULL}" != "true" && "${NEEDS_CHANGES_API}" == "false" ]]; then
+              echo "SKIP  ${name}: not reached by this change"
+            elif [[ "$res" != "success" ]]; then
               echo "FAIL  ${name}: ${res}"
               failed=1
             else

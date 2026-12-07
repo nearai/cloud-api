@@ -67,7 +67,8 @@ pub struct SignatureUnavailableResponse {
 /// has a stream for that ID that ended with a client disconnect, the response
 /// is 200 with `error_code` `STREAM_DISCONNECTED`. Any other missing ID,
 /// including one whose disconnected stream belongs to another workspace, is
-/// reported as not found.
+/// reported as not found. The platform decides both from the caller's key;
+/// when it cannot answer, the response is a 5xx, never not found.
 #[utoipa::path(
     get,
     path = "/v1/signature/{chat_id}",

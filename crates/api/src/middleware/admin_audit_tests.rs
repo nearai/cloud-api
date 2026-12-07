@@ -145,7 +145,6 @@ impl CapturedLogs {
 fn auth_state(admin_emails: &[&str]) -> AuthState {
     let pool = database::DbPool::uninitialized();
     AuthState::new(
-        Arc::new(services::auth::OAuthManager::new(None, None).expect("no OAuth providers")),
         Arc::new(MockAuthService {
             apikey_repository: Arc::new(database::repositories::ApiKeyRepository::new(
                 pool.clone(),

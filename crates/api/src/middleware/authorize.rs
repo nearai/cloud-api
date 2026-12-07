@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use axum::http::StatusCode;
 use axum::Json;
-use database::cp_client::{Authorization, Authorizer, CpError, Grant, Scope};
+use cp_client::{Authorization, Authorizer, CpError, Grant, Scope};
 use services::metrics::MetricsServiceTrait;
 
 use super::auth::AuthenticatedApiKey;
@@ -298,10 +298,10 @@ mod tests {
     fn setup(server: &MockServer, timeout: Duration) -> (Admission, Arc<CapturingMetricsService>) {
         let metrics = Arc::new(CapturingMetricsService::new());
         let client = Arc::new(
-            database::cp_client::CpClient::new(
+            cp_client::CpClient::new(
                 &server.uri(),
                 Some("sk-service".to_string()),
-                &database::cp_client::CpClientConfig::default(),
+                &cp_client::CpClientConfig::default(),
                 None,
             )
             .unwrap(),

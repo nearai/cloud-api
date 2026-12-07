@@ -1,166 +1,58 @@
-//! A stored signature is returned only to its owner; legacy rows remain hidden.
 //! A missing signature is reported as `STREAM_DISCONNECTED` only when the
-//! caller's own usage row for that id ended with a client disconnect; another
-//! workspace's disconnect is not found. The usage fake answers
-//! `ClientDisconnect` from every global stop-reason lookup, so a lookup that
-//! ignores the owner makes these tests fail.
+//! repository says the caller's own stream ended with a client disconnect
+//! (`AttestationError::StreamDisconnected`; the platform decides it from the
+//! caller's key). Any other miss is not found, and a repository failure is
+//! returned as a failure, never as a miss.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use config::ExternalProvidersConfig;
 use inference_providers::mock::MockProvider;
-use uuid::Uuid;
 
 use super::{
-    chat_signature_lifecycle_tests::{lifecycle_service, owner, RecordingRepository},
+    chat_signature_lifecycle_tests::{lifecycle_service, owner},
     chat_signatures::{SIGNATURE_UNSUPPORTED, STREAM_DISCONNECTED},
-    models::{ChatSignature, SignatureKind, SignatureLookupResult, SignatureOwner},
-    ports::AttestationServiceTrait,
-    AttestationError, AttestationService,
+    models::{ChatSignature, SignatureLookupResult, SignatureOwner},
+    ports::{AttestationRepository, AttestationServiceTrait},
+    AttestationError,
 };
-use crate::{
-    inference_provider_pool::InferenceProviderPool,
-    usage::{
-        InferenceCost, InferenceUsageHistoryQuery, InferenceUsageReportRow,
-        OrganizationBalanceInfo, RecordUsageDbRequest, StopReason, UsageByModelEntry,
-        UsageLogEntry, UsageRepository,
-    },
-};
+use crate::inference_provider_pool::InferenceProviderPool;
 
-/// One usage row: organization, workspace, id, stop reason.
-type UsageRow = (Uuid, Uuid, String, StopReason);
-
-#[derive(Clone, Default)]
-struct OwnerUsageRepository {
-    rows: Arc<Mutex<Vec<UsageRow>>>,
-    calls: Arc<Mutex<Vec<(Uuid, Uuid, String)>>>,
-    fail: bool,
-}
-
-impl OwnerUsageRepository {
-    fn with_row(owner: SignatureOwner, id: &str, reason: StopReason) -> Self {
-        let repository = Self::default();
-        repository.rows.lock().unwrap().push((
-            owner.organization_id,
-            owner.workspace_id,
-            id.to_string(),
-            reason,
-        ));
-        repository
-    }
-
-    fn failing() -> Self {
-        Self {
-            fail: true,
-            ..Self::default()
-        }
-    }
-
-    fn calls(&self) -> Vec<(Uuid, Uuid, String)> {
-        self.calls.lock().unwrap().clone()
-    }
-}
+/// A repository with no signature that answers every read with one miss.
+struct MissRepository(fn(&str) -> AttestationError);
 
 #[async_trait]
-impl UsageRepository for OwnerUsageRepository {
-    async fn record_usage(&self, _request: RecordUsageDbRequest) -> anyhow::Result<UsageLogEntry> {
-        anyhow::bail!("unused")
-    }
-
-    async fn get_balance(
+impl AttestationRepository for MissRepository {
+    async fn add_chat_signature(
         &self,
-        _organization_id: Uuid,
-    ) -> anyhow::Result<Option<OrganizationBalanceInfo>> {
-        Ok(None)
+        _owner: SignatureOwner,
+        _chat_id: &str,
+        _signature: ChatSignature,
+    ) -> Result<(), AttestationError> {
+        Ok(())
     }
 
-    async fn get_usage_history(
+    async fn get_chat_signature(
         &self,
-        _organization_id: Uuid,
-        _limit: Option<i64>,
-        _offset: Option<i64>,
-    ) -> anyhow::Result<(Vec<UsageLogEntry>, i64)> {
-        Ok((Vec::new(), 0))
-    }
-
-    async fn get_usage_history_by_api_key(
-        &self,
-        _api_key_id: Uuid,
-        _credit_type: Option<&str>,
-        _limit: Option<i64>,
-        _offset: Option<i64>,
-    ) -> anyhow::Result<(Vec<UsageLogEntry>, i64)> {
-        Ok((Vec::new(), 0))
-    }
-
-    async fn get_api_key_spend(&self, _api_key_id: Uuid) -> anyhow::Result<i64> {
-        Ok(0)
-    }
-
-    async fn get_costs_by_inference_ids(
-        &self,
-        _organization_id: Uuid,
-        _inference_ids: Vec<Uuid>,
-    ) -> anyhow::Result<Vec<InferenceCost>> {
-        Ok(Vec::new())
-    }
-
-    async fn has_client_disconnect_usage(
-        &self,
-        organization_id: Uuid,
-        workspace_id: Uuid,
-        id: &str,
-    ) -> anyhow::Result<bool> {
-        self.calls
-            .lock()
-            .unwrap()
-            .push((organization_id, workspace_id, id.to_string()));
-        if self.fail {
-            anyhow::bail!("simulated usage lookup failure");
-        }
-        Ok(self
-            .rows
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|(org, ws, row_id, reason)| {
-                *org == organization_id
-                    && *ws == workspace_id
-                    && row_id == id
-                    && *reason == StopReason::ClientDisconnect
-            }))
-    }
-
-    async fn get_usage_by_model(
-        &self,
-        _organization_id: Uuid,
-        _start_date: jiff::Timestamp,
-        _end_date: Option<jiff::Timestamp>,
-    ) -> anyhow::Result<Vec<UsageByModelEntry>> {
-        Ok(Vec::new())
-    }
-
-    async fn list_inference_usage_history(
-        &self,
-        _query: InferenceUsageHistoryQuery,
-    ) -> anyhow::Result<(Vec<InferenceUsageReportRow>, i64)> {
-        Ok((Vec::new(), 0))
+        _owner: SignatureOwner,
+        chat_id: &str,
+        _signing_algo: &str,
+    ) -> Result<ChatSignature, AttestationError> {
+        Err((self.0)(chat_id))
     }
 }
 
-fn other_org() -> SignatureOwner {
-    SignatureOwner {
-        organization_id: Uuid::from_u128(30),
-        workspace_id: Uuid::from_u128(40),
-    }
+fn disconnected(_: &str) -> AttestationError {
+    AttestationError::StreamDisconnected
 }
 
-fn sibling_workspace() -> SignatureOwner {
-    SignatureOwner {
-        workspace_id: Uuid::from_u128(99),
-        ..owner()
-    }
+fn not_found(chat_id: &str) -> AttestationError {
+    AttestationError::SignatureNotFound(chat_id.to_string())
+}
+
+fn failed(_: &str) -> AttestationError {
+    AttestationError::InternalError("platform_unavailable".to_string())
 }
 
 fn empty_pool() -> Arc<InferenceProviderPool> {
@@ -170,164 +62,54 @@ fn empty_pool() -> Arc<InferenceProviderPool> {
     ))
 }
 
-fn service(signatures: RecordingRepository, usage: OwnerUsageRepository) -> AttestationService {
-    let mut service = lifecycle_service(Arc::new(signatures), empty_pool());
-    service.usage_repository = Arc::new(usage);
-    service
+fn service(miss: fn(&str) -> AttestationError) -> super::AttestationService {
+    lifecycle_service(Arc::new(MissRepository(miss)), empty_pool())
 }
 
-fn assert_disconnected(result: Result<SignatureLookupResult, AttestationError>) {
-    match result {
-        Ok(SignatureLookupResult::Unavailable { error_code, .. }) => {
-            assert_eq!(error_code, STREAM_DISCONNECTED);
+#[tokio::test]
+async fn a_disconnected_stream_without_a_signature_is_stream_disconnected() {
+    let service = service(disconnected);
+    for algo in [None, Some("ecdsa".to_string()), Some("ED25519".to_string())] {
+        match service
+            .get_chat_signature(owner(), "chatcmpl-1", algo)
+            .await
+        {
+            Ok(SignatureLookupResult::Unavailable { error_code, .. }) => {
+                assert_eq!(error_code, STREAM_DISCONNECTED);
+            }
+            other => panic!("expected STREAM_DISCONNECTED, got {other:?}"),
         }
-        other => panic!("expected STREAM_DISCONNECTED, got {other:?}"),
     }
 }
 
-fn assert_not_found(result: Result<SignatureLookupResult, AttestationError>) {
-    match result {
+#[tokio::test]
+async fn a_miss_that_is_not_a_disconnect_is_not_found() {
+    match service(not_found)
+        .get_chat_signature(owner(), "chatcmpl-2", None)
+        .await
+    {
         Err(AttestationError::SignatureNotFound(_)) => {}
         other => panic!("expected SignatureNotFound, got {other:?}"),
     }
 }
 
 #[tokio::test]
-async fn own_disconnected_stream_without_signature_is_stream_disconnected() {
-    let chat_id = "chatcmpl-own-disconnect";
-    let usage = OwnerUsageRepository::with_row(owner(), chat_id, StopReason::ClientDisconnect);
-    let service = service(RecordingRepository::default(), usage.clone());
-
-    for algo in [None, Some("ecdsa".to_string()), Some("ED25519".to_string())] {
-        assert_disconnected(service.get_chat_signature(owner(), chat_id, algo).await);
-    }
-    let expected = (
-        owner().organization_id,
-        owner().workspace_id,
-        chat_id.to_string(),
-    );
-    assert_eq!(usage.calls(), vec![expected; 3]);
-}
-
-#[tokio::test]
-async fn another_organizations_disconnect_is_not_found() {
-    let chat_id = "chatcmpl-other-org-disconnect";
-    let usage = OwnerUsageRepository::with_row(owner(), chat_id, StopReason::ClientDisconnect);
-    let service = service(RecordingRepository::default(), usage.clone());
-
-    assert_not_found(service.get_chat_signature(other_org(), chat_id, None).await);
-    assert_eq!(
-        usage.calls(),
-        vec![(
-            other_org().organization_id,
-            other_org().workspace_id,
-            chat_id.to_string()
-        )],
-        "the lookup must use the caller's organization and workspace"
-    );
-}
-
-#[tokio::test]
-async fn sibling_workspaces_disconnect_is_not_found() {
-    let chat_id = "chatcmpl-sibling-disconnect";
-    let usage = OwnerUsageRepository::with_row(owner(), chat_id, StopReason::ClientDisconnect);
-    let service = service(RecordingRepository::default(), usage);
-
-    assert_not_found(
-        service
-            .get_chat_signature(sibling_workspace(), chat_id, None)
-            .await,
-    );
-}
-
-#[tokio::test]
-async fn own_row_with_another_stop_reason_is_not_found() {
-    let chat_id = "chatcmpl-own-provider-error";
-    let usage = OwnerUsageRepository::with_row(owner(), chat_id, StopReason::ProviderError);
-    let service = service(RecordingRepository::default(), usage);
-
-    assert_not_found(service.get_chat_signature(owner(), chat_id, None).await);
-}
-
-#[tokio::test]
-async fn unknown_id_is_not_found_even_when_global_lookups_report_a_disconnect() {
-    let service = service(
-        RecordingRepository::default(),
-        OwnerUsageRepository::default(),
-    );
-
-    assert_not_found(
-        service
-            .get_chat_signature(owner(), "chatcmpl-unknown-id", None)
-            .await,
-    );
-}
-
-#[tokio::test]
-async fn usage_lookup_failure_is_not_found() {
-    let usage = OwnerUsageRepository::failing();
-    let service = service(RecordingRepository::default(), usage.clone());
-
-    assert_not_found(
-        service
-            .get_chat_signature(owner(), "chatcmpl-lookup-fails", None)
-            .await,
-    );
-    assert_eq!(usage.calls().len(), 1);
-}
-
-#[tokio::test]
-async fn legacy_unowned_signature_is_hidden_despite_another_owners_disconnect() {
-    let chat_id = "chatcmpl-legacy-disconnect";
-    let signatures = RecordingRepository::default();
-    signatures.insert_legacy(
-        chat_id,
-        ChatSignature {
-            text: "legacy".to_string(),
-            signature: "0xlegacy".to_string(),
-            signing_address: "0xaddr".to_string(),
-            signing_algo: "ecdsa".to_string(),
-            signature_kind: None,
-        },
-    );
-    let usage = OwnerUsageRepository::with_row(other_org(), chat_id, StopReason::ClientDisconnect);
-    let service = service(signatures, usage.clone());
-
-    assert_not_found(service.get_chat_signature(owner(), chat_id, None).await);
-    assert_eq!(
-        usage.calls().len(),
-        1,
-        "a hidden signature follows the caller-scoped fallback"
-    );
-}
-
-#[tokio::test]
-async fn another_workspaces_signature_and_disconnect_are_hidden() {
-    let chat_id = "chatcmpl-cross-workspace-signed";
-    // The writer's signature and disconnect row must both remain hidden from other owners.
-    let usage = OwnerUsageRepository::with_row(owner(), chat_id, StopReason::ClientDisconnect);
-    let service = service(RecordingRepository::default(), usage.clone());
-    service
-        .store_chat_signature(owner(), chat_id, "req".to_string(), "resp".to_string())
+async fn a_repository_failure_is_a_failure_not_a_miss() {
+    match service(failed)
+        .get_chat_signature(owner(), "chatcmpl-3", None)
         .await
-        .expect("gateway signature stored");
-
-    for caller in [other_org(), sibling_workspace()] {
-        assert_not_found(service.get_chat_signature(caller, chat_id, None).await);
+    {
+        Err(AttestationError::InternalError(_)) => {}
+        other => panic!("expected the repository failure, got {other:?}"),
     }
-    assert_eq!(
-        usage.calls().len(),
-        2,
-        "each miss checks only the caller's usage"
-    );
 }
 
 #[tokio::test]
-async fn stored_signature_wins_over_a_disconnect_row() {
-    let chat_id = "chatcmpl-signed-and-disconnected";
-    let usage = OwnerUsageRepository::with_row(owner(), chat_id, StopReason::ClientDisconnect);
-    let signatures = RecordingRepository::default();
-    let service = service(signatures, usage.clone());
+async fn the_owner_can_read_a_stored_signature() {
+    let chat_id = "chatcmpl-signed";
+    let repository =
+        Arc::new(super::chat_signature_lifecycle_tests::RecordingRepository::default());
+    let service = lifecycle_service(repository, empty_pool());
     service
         .store_chat_signature(owner(), chat_id, "req".to_string(), "resp".to_string())
         .await
@@ -335,35 +117,25 @@ async fn stored_signature_wins_over_a_disconnect_row() {
 
     match service.get_chat_signature(owner(), chat_id, None).await {
         Ok(SignatureLookupResult::Found(signature)) => {
-            assert_eq!(signature.signature_kind, Some(SignatureKind::Gateway));
+            assert_eq!(signature.text, "req:resp");
         }
         other => panic!("expected the stored signature, got {other:?}"),
     }
-    assert!(
-        usage.calls().is_empty(),
-        "usage is checked only after a miss"
-    );
 }
 
 #[tokio::test]
-async fn pinned_provider_without_signatures_is_unsupported_not_another_owners_disconnect() {
+async fn a_provider_without_signatures_is_unsupported_even_for_a_disconnect() {
     let chat_id = "chatcmpl-pinned-unsupported-disconnect";
     let pool = empty_pool();
     let provider = Arc::new(MockProvider::new().with_chat_signature_support(false));
     pool.store_chat_id_mapping(chat_id.to_string(), provider)
         .await;
-    let mut service = lifecycle_service(Arc::new(RecordingRepository::default()), pool);
-    let usage = OwnerUsageRepository::with_row(owner(), chat_id, StopReason::ClientDisconnect);
-    service.usage_repository = Arc::new(usage.clone());
+    let service = lifecycle_service(Arc::new(MissRepository(disconnected)), pool);
 
-    match service.get_chat_signature(other_org(), chat_id, None).await {
+    match service.get_chat_signature(owner(), chat_id, None).await {
         Ok(SignatureLookupResult::Unavailable { error_code, .. }) => {
             assert_eq!(error_code, SIGNATURE_UNSUPPORTED);
         }
-        _ => panic!("expected SIGNATURE_UNSUPPORTED"),
+        other => panic!("expected SIGNATURE_UNSUPPORTED, got {other:?}"),
     }
-    assert!(
-        usage.calls().is_empty(),
-        "an unsupported provider answers before any disconnect lookup"
-    );
 }

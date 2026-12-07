@@ -2149,86 +2149,11 @@ redact-thinking-2026-02-12";
             unimplemented!()
         }
 
-        async fn get_balance(
-            &self,
-            _organization_id: Uuid,
-        ) -> Result<Option<services::usage::OrganizationBalanceInfo>, services::usage::UsageError>
-        {
-            unimplemented!()
-        }
-
-        async fn get_usage_history(
-            &self,
-            _organization_id: Uuid,
-            _limit: Option<i64>,
-            _offset: Option<i64>,
-        ) -> Result<(Vec<services::usage::UsageLogEntry>, i64), services::usage::UsageError>
-        {
-            unimplemented!()
-        }
-
-        async fn get_limit(
-            &self,
-            _organization_id: Uuid,
-        ) -> Result<Option<services::usage::OrganizationLimit>, services::usage::UsageError>
-        {
-            unimplemented!()
-        }
-
-        async fn get_credit_limits(
-            &self,
-            _organization_id: Uuid,
-        ) -> Result<Vec<services::usage::OrganizationCreditLimit>, services::usage::UsageError>
-        {
-            unimplemented!()
-        }
-
-        async fn get_usage_history_by_api_key(
-            &self,
-            _api_key_id: Uuid,
-            _credit_type: Option<&str>,
-            _limit: Option<i64>,
-            _offset: Option<i64>,
-        ) -> Result<(Vec<services::usage::UsageLogEntry>, i64), services::usage::UsageError>
-        {
-            unimplemented!()
-        }
-
-        async fn get_api_key_usage_history_with_permissions(
-            &self,
-            _workspace_id: Uuid,
-            _api_key_id: Uuid,
-            _user_id: Uuid,
-            _credit_type: Option<&str>,
-            _limit: Option<i64>,
-            _offset: Option<i64>,
-        ) -> Result<(Vec<services::usage::UsageLogEntry>, i64), services::usage::UsageError>
-        {
-            unimplemented!()
-        }
-
         async fn get_costs_by_inference_ids(
             &self,
             _organization_id: Uuid,
             _inference_ids: Vec<Uuid>,
         ) -> Result<Vec<services::usage::InferenceCost>, services::usage::UsageError> {
-            unimplemented!()
-        }
-
-        async fn get_usage_by_model(
-            &self,
-            _organization_id: Uuid,
-            _start_date: jiff::Timestamp,
-            _end_date: Option<jiff::Timestamp>,
-        ) -> Result<Vec<services::usage::UsageByModelEntry>, services::usage::UsageError> {
-            unimplemented!()
-        }
-
-        async fn list_inference_usage_history(
-            &self,
-            _query: services::usage::InferenceUsageHistoryQuery,
-        ) -> Result<(Vec<services::usage::InferenceUsageReportRow>, i64), services::usage::UsageError>
-        {
             unimplemented!()
         }
     }

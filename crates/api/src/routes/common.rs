@@ -1,7 +1,6 @@
 use crate::models::ErrorResponse;
 use axum::{http::HeaderMap, http::StatusCode, response::Json as ResponseJson};
 use services::completions::CompletionError;
-use services::organization::OrganizationError;
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -154,50 +153,6 @@ pub fn mirror_reasoning_usage(body: &mut serde_json::Value) {
     if standard.is_null() {
         *standard = tokens;
     }
-}
-
-/// Validate pagination parameters (limit/offset pattern)
-///
-/// Ensures:
-/// - limit is positive (> 0)
-/// - limit does not exceed 1000
-/// - offset is non-negative (>= 0)
-pub fn validate_limit_offset(
-    limit: i64,
-    offset: i64,
-) -> Result<(), (StatusCode, ResponseJson<ErrorResponse>)> {
-    if limit <= 0 {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            ResponseJson(ErrorResponse::new(
-                "Limit must be positive".to_string(),
-                "invalid_parameter".to_string(),
-            )),
-        ));
-    }
-    if limit > 1000 {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            ResponseJson(ErrorResponse::new(
-                "Limit cannot exceed 1000".to_string(),
-                "invalid_parameter".to_string(),
-            )),
-        ));
-    }
-    if offset < 0 {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            ResponseJson(ErrorResponse::new(
-                "Offset must be non-negative".to_string(),
-                "invalid_parameter".to_string(),
-            )),
-        ));
-    }
-    Ok(())
-}
-
-pub fn default_limit() -> i64 {
-    100
 }
 
 /// Parse + validate an analytics `start`/`end` window.
@@ -767,111 +722,6 @@ pub fn redact_provider_config(config: Option<serde_json::Value>) -> Option<serde
     })
 }
 
-/// Map OrganizationError to HTTP response
-pub fn map_organization_error(
-    error: OrganizationError,
-) -> (StatusCode, ResponseJson<ErrorResponse>) {
-    match error {
-        OrganizationError::NotFound => (
-            StatusCode::NOT_FOUND,
-            ResponseJson(ErrorResponse::new(
-                "Organization not found".to_string(),
-                "not_found".to_string(),
-            )),
-        ),
-        OrganizationError::UserNotFound => (
-            StatusCode::NOT_FOUND,
-            ResponseJson(ErrorResponse::new(
-                "User not found".to_string(),
-                "not_found".to_string(),
-            )),
-        ),
-        OrganizationError::Unauthorized(msg) => (
-            StatusCode::FORBIDDEN,
-            ResponseJson(ErrorResponse::new(msg, "forbidden".to_string())),
-        ),
-        OrganizationError::InvalidParams(msg) => (
-            StatusCode::BAD_REQUEST,
-            ResponseJson(ErrorResponse::new(msg, "bad_request".to_string())),
-        ),
-        OrganizationError::AlreadyExists => (
-            StatusCode::CONFLICT,
-            ResponseJson(ErrorResponse::new(
-                "This organization name is already taken. Please choose a different name."
-                    .to_string(),
-                "conflict".to_string(),
-            )),
-        ),
-        OrganizationError::DefaultOrganization => (
-            StatusCode::CONFLICT,
-            ResponseJson(ErrorResponse::new(
-                "Organization cannot be deleted because it is a member's default organization"
-                    .to_string(),
-                "default_organization".to_string(),
-            )),
-        ),
-        OrganizationError::StakingWalletBound => (
-            StatusCode::CONFLICT,
-            ResponseJson(ErrorResponse::new(
-                "Organization cannot be deleted because it is bound to a NEAR staking wallet"
-                    .to_string(),
-                "staking_wallet_bound".to_string(),
-            )),
-        ),
-        OrganizationError::AlreadyMember => (
-            StatusCode::CONFLICT,
-            ResponseJson(ErrorResponse::new(
-                "User is already a member".to_string(),
-                "conflict".to_string(),
-            )),
-        ),
-        OrganizationError::InternalError(msg) => {
-            tracing::error!("Organization internal error: {}", msg);
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                ResponseJson(ErrorResponse::new(
-                    "Internal server error".to_string(),
-                    "internal_server_error".to_string(),
-                )),
-            )
-        }
-    }
-}
-
-/// Maps an analytics service error to its HTTP response (spec §6.3). A statement-budget
-/// cancellation is a 504 with a structured body, like `reporting_request_timeout`. Every
-/// other error is a 500: admins see the internal error text, customers see only `failure`.
-pub fn analytics_error_response(
-    error: services::admin::AdminError,
-    failure: &str,
-    include_detail: bool,
-) -> (StatusCode, ResponseJson<ErrorResponse>) {
-    tracing::error!(error = %error, "{failure}");
-    match error {
-        services::admin::AdminError::Timeout => (
-            StatusCode::GATEWAY_TIMEOUT,
-            ResponseJson(ErrorResponse::new(
-                "Analytics request timed out".to_string(),
-                "analytics_request_timeout".to_string(),
-            )),
-        ),
-        other => {
-            let message = if include_detail {
-                format!("{failure}: {other}")
-            } else {
-                failure.to_string()
-            };
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                ResponseJson(ErrorResponse::new(
-                    message,
-                    "internal_server_error".to_string(),
-                )),
-            )
-        }
-    }
-}
-
 /// Build request-local admission state without changing provider parameters.
 pub(crate) fn usage_execution(
     state: &crate::routes::api::AppState,
@@ -933,15 +783,6 @@ mod tests {
             redact_provider_config(Some(serde_json::json!({"base_url": "https://x"}))),
             Some(serde_json::json!({"base_url": "https://x"}))
         );
-    }
-
-    #[test]
-    fn map_organization_error_staking_wallet_bound_returns_conflict() {
-        let (status, body) = map_organization_error(OrganizationError::StakingWalletBound);
-
-        assert_eq!(status, StatusCode::CONFLICT);
-        assert_eq!(body.0.error.r#type, "staking_wallet_bound");
-        assert!(body.0.error.message.contains("NEAR staking wallet"));
     }
 
     #[test]
@@ -1009,35 +850,6 @@ mod tests {
         let result = parse_legacy_file_reference("[File: not-a-uuid-at-all]");
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("Invalid UUID"));
-    }
-
-    #[test]
-    fn test_validate_limit_offset() {
-        // Valid cases
-        assert!(validate_limit_offset(10, 0).is_ok());
-        assert!(validate_limit_offset(1000, 100).is_ok());
-
-        // Invalid limit <= 0
-        let err = validate_limit_offset(0, 0).unwrap_err();
-        assert_eq!(err.0, StatusCode::BAD_REQUEST);
-        assert_eq!(err.1 .0.error.message, "Limit must be positive");
-        assert_eq!(err.1 .0.error.r#type, "invalid_parameter");
-
-        let err = validate_limit_offset(-1, 0).unwrap_err();
-        assert_eq!(err.0, StatusCode::BAD_REQUEST);
-        assert_eq!(err.1 .0.error.message, "Limit must be positive");
-
-        // Invalid limit > 1000
-        let err = validate_limit_offset(1001, 0).unwrap_err();
-        assert_eq!(err.0, StatusCode::BAD_REQUEST);
-        assert_eq!(err.1 .0.error.message, "Limit cannot exceed 1000");
-        assert_eq!(err.1 .0.error.r#type, "invalid_parameter");
-
-        // Invalid offset < 0
-        let err = validate_limit_offset(10, -1).unwrap_err();
-        assert_eq!(err.0, StatusCode::BAD_REQUEST);
-        assert_eq!(err.1 .0.error.message, "Offset must be non-negative");
-        assert_eq!(err.1 .0.error.r#type, "invalid_parameter");
     }
 
     #[test]
@@ -1440,33 +1252,5 @@ mod tests {
             mirror_reasoning_usage(&mut body);
             assert_eq!(body, before);
         }
-    }
-
-    #[test]
-    fn analytics_timeout_maps_to_gateway_timeout() {
-        let (status, body) = analytics_error_response(
-            services::admin::AdminError::Timeout,
-            "Failed to retrieve platform metrics",
-            true,
-        );
-        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
-        assert_eq!(body.0.error.r#type, "analytics_request_timeout");
-    }
-
-    #[test]
-    fn analytics_internal_errors_hide_detail_from_customers() {
-        let failure = || services::admin::AdminError::InternalError("db down".to_string());
-        let (status, customer) =
-            analytics_error_response(failure(), "Failed to retrieve organization metrics", false);
-        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-        assert_eq!(
-            customer.0.error.message,
-            "Failed to retrieve organization metrics"
-        );
-        let (_, admin) = analytics_error_response(failure(), "Failed to retrieve metrics", true);
-        assert_eq!(
-            admin.0.error.message,
-            "Failed to retrieve metrics: Internal error: db down"
-        );
     }
 }

@@ -158,7 +158,6 @@ dependencies = [
  "tracing-opentelemetry",
  "tracing-subscriber",
  "url",
- "urlencoding",
  "utoipa",
  "uuid",
  "wiremock",

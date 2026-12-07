@@ -402,17 +402,6 @@ ITA_POLICY_MUST_MATCH=false
 ITA_TOKEN_SIGNING_ALG=PS384
 ```
 
-For local testing, point `ITA_API_BASE_URL` at a fake ITA upstream that
-serves `GET /appraisal/v2/nonce` and `POST /appraisal/v2/attest`. The
-e2e test harness uses this pattern, so no Intel credentials or customer
-evidence are needed:
-
-```bash
-DEV=true ENABLE_ITA_ATTESTATION=true \
-ITA_API_BASE_URL=http://127.0.0.1:9009 ITA_API_KEY=test-local-only \
-cargo test -p api --test e2e_all ita_attestation -- --nocapture
-```
-
 Sample public request:
 
 ```bash

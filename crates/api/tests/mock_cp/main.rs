@@ -7,14 +7,23 @@
 //! the usage queue and the cloud-platform "configured" flag are process-wide).
 
 mod admission;
+mod attestation_auth;
+mod billing_records;
+mod check_api_key;
 // The shared helpers carry re-exports this tier does not use.
 #[allow(unused_imports)]
 #[path = "../common/mod.rs"]
 mod common;
 mod completions;
 mod cp;
+mod internal_usage;
+mod privacy_settlement;
 mod removed_routes;
+mod request_priority;
+mod retired_routes;
 mod signatures;
 mod stack;
+mod streaming;
 mod usage_events;
+mod usage_routes;
 mod zdr_canary;

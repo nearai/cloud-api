@@ -3,7 +3,7 @@
 //! Discovery maintains routing keys and TLS pins, but its reports use internal
 //! nonces. A public request must collect evidence for its own challenge instead.
 
-use super::fleet::Fleet;
+use super::{ephemeral::ephemeral_report_key, fleet::Fleet};
 use crate::rotation::{self, CountFetch, UrlParts};
 use crate::spki_verifier::FingerprintState;
 use crate::AttestationError;
@@ -92,6 +92,11 @@ impl ReportQuery {
             .as_deref()
             .or(self.signing_address.as_deref())
     }
+
+    fn matches_ephemeral_key(&self, report: &Map<String, Value>, key: &str) -> bool {
+        ephemeral_report_key(report, &self.model, self.signing_algo.as_deref())
+            .is_some_and(|(_, observed)| observed.eq_ignore_ascii_case(key))
+    }
 }
 
 impl Fleet {
@@ -159,10 +164,36 @@ impl Fleet {
         &self,
         query: ReportQuery,
     ) -> Result<Vec<Map<String, Value>>, AttestationError> {
+        self.collect_reports(query, None).await
+    }
+
+    pub(super) async fn collect_ephemeral_key_report(
+        &self,
+        model: &str,
+        key: &str,
+    ) -> Result<(), AttestationError> {
+        self.collect_reports(
+            ReportQuery::ephemeral_lookup(model.to_owned(), key),
+            Some(key),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    async fn collect_reports(
+        &self,
+        query: ReportQuery,
+        routing_key: Option<&str>,
+    ) -> Result<Vec<Map<String, Value>>, AttestationError> {
         let Some(parts) = self.attestation_rotation_parts() else {
             let report = self
                 .fetch_attestation_at(&self.client, &self.config.base_url, &query)
                 .await?;
+            if let Some(key) = routing_key {
+                if !query.matches_ephemeral_key(&report, key) {
+                    return Err(AttestationError::SigningAddressNotFound(key.to_owned()));
+                }
+            }
             if query.key_mode.is_some()
                 && !self.observe_ephemeral_report(
                     None,
@@ -185,7 +216,7 @@ impl Fleet {
         // Model requests retain the same fingerprint policy as the Fleet.
         let model_client = self.report_client(self.fingerprint_state.clone())?;
 
-        self.collect_indexed_reports(parts, &count_client, &model_client, &query)
+        self.collect_indexed_reports(parts, &count_client, &model_client, &query, routing_key)
             .await
     }
 
@@ -209,10 +240,17 @@ impl Fleet {
         count_client: &Client,
         model_client: &Client,
         query: &ReportQuery,
+        routing_key: Option<&str>,
     ) -> Result<Vec<Map<String, Value>>, AttestationError> {
         tokio::time::timeout(
             self.config.control_timeout(),
-            self.collect_indexed_reports_inner(parts, count_client, model_client, query),
+            self.collect_indexed_reports_inner(
+                parts,
+                count_client,
+                model_client,
+                query,
+                routing_key,
+            ),
         )
         .await
         .map_err(|_| AttestationError::FetchError("Attestation collection timed out".into()))?
@@ -224,6 +262,7 @@ impl Fleet {
         count_client: &Client,
         model_client: &Client,
         query: &ReportQuery,
+        routing_key: Option<&str>,
     ) -> Result<Vec<Map<String, Value>>, AttestationError> {
         let generation = query.key_mode.map(|_| self.current_count_generation());
         let count = read_backend_count(count_client, parts).await?;
@@ -237,32 +276,57 @@ impl Fleet {
             )));
         }
 
-        let found: Vec<Option<Map<String, Value>>> = stream::iter(0..count)
-            .map(|index| async move {
-                let url = rotation::rotation_base_url(parts, index as u64).ok_or_else(|| {
-                    AttestationError::FetchError("Cannot build backend attestation URL".into())
-                })?;
-                match self
-                    .fetch_attestation_at(model_client, url.as_str(), query)
-                    .await
+        let requests = stream::iter(0..count).map(|index| async move {
+            let url = rotation::rotation_base_url(parts, index as u64).ok_or_else(|| {
+                AttestationError::FetchError("Cannot build backend attestation URL".into())
+            })?;
+            match self
+                .fetch_attestation_at(model_client, url.as_str(), query)
+                .await
+            {
+                Ok(report) => Ok(Some((index, report))),
+                Err(AttestationError::ProviderNotFound(_)) if query.key_mode.is_some() => Ok(None),
+                Err(AttestationError::SigningAddressNotFound(_))
+                    if query.signer_filter().is_some() =>
                 {
-                    Ok(report) => Ok(Some(report)),
-                    Err(AttestationError::ProviderNotFound(_)) if query.key_mode.is_some() => {
-                        Ok(None)
-                    }
-                    Err(AttestationError::SigningAddressNotFound(_))
-                        if query.signer_filter().is_some() =>
-                    {
-                        Ok(None)
-                    }
-                    Err(error) => Err(AttestationError::FetchError(format!(
-                        "Backend index {index}: {error}"
-                    ))),
+                    Ok(None)
                 }
-            })
-            .buffered(COLLECTION_CONCURRENCY)
-            .try_collect()
-            .await?;
+                Err(error) => Err(AttestationError::FetchError(format!(
+                    "Backend index {index}: {error}"
+                ))),
+            }
+        });
+        let found: Vec<(usize, Map<String, Value>)> = if let Some(key) = routing_key {
+            // A positive match suffices for routing. An inconclusive search
+            // must preserve the discovery error instead of retiring the pin.
+            let mut pending = requests.buffer_unordered(COLLECTION_CONCURRENCY);
+            let mut found = Vec::new();
+            let mut first_error = None;
+            while let Some(result) = pending.next().await {
+                match result {
+                    Ok(Some((index, report))) if query.matches_ephemeral_key(&report, key) => {
+                        found.push((index, report));
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        first_error.get_or_insert(error);
+                    }
+                }
+            }
+            if found.is_empty() {
+                if let Some(error) = first_error {
+                    return Err(error);
+                }
+            }
+            found
+        } else {
+            let reports: Vec<_> = requests
+                .buffered(COLLECTION_CONCURRENCY)
+                .try_collect()
+                .await?;
+            reports.into_iter().flatten().collect()
+        };
 
         // Detect an observable membership change instead of publishing a
         // known-partial set. Equal counts cannot rule out same-size membership
@@ -292,17 +356,15 @@ impl Fleet {
         }
         let reports: Vec<_> = found
             .into_iter()
-            .enumerate()
             .filter_map(|(index, report)| {
-                report.filter(|report| {
-                    query.key_mode.is_none()
-                        || self.observe_ephemeral_report(
-                            Some(index),
-                            report,
-                            &query.model,
-                            query.signing_algo.as_deref(),
-                        )
-                })
+                (query.key_mode.is_none()
+                    || self.observe_ephemeral_report(
+                        Some(index),
+                        &report,
+                        &query.model,
+                        query.signing_algo.as_deref(),
+                    ))
+                .then_some(report)
             })
             .collect();
         drop(current_generation);
@@ -311,9 +373,8 @@ impl Fleet {
                 query.signer_filter().unwrap_or_default().to_owned(),
             ));
         }
-        // Replicas may share a signing key. Preserve every index's evidence,
-        // including its own compose-manager envelope, rather than deduplicating
-        // by signer or copying control-plane evidence between replicas.
+        // Public collection preserves the evidence from every matching index,
+        // even when multiple replicas share a signer.
         Ok(reports)
     }
 }

@@ -77,7 +77,7 @@ async fn attestation_collection_keeps_all_shared_signer_reports_and_parameters()
     let (provider, client, parts) = harness(&server);
     let reports = provider
         .fleet
-        .collect_indexed_reports(&parts, &client, &client, &query(None))
+        .collect_indexed_reports(&parts, &client, &client, &query(None), None)
         .await
         .unwrap();
 
@@ -119,7 +119,7 @@ async fn attestation_collection_finds_requested_signer_on_later_backend() {
     let (provider, client, parts) = harness(&server);
     let reports = provider
         .fleet
-        .collect_indexed_reports(&parts, &client, &client, &query(Some("target")))
+        .collect_indexed_reports(&parts, &client, &client, &query(Some("target")), None)
         .await
         .unwrap();
     assert_eq!(reports.len(), 1);
@@ -144,7 +144,7 @@ async fn attestation_collection_reports_missing_signer_after_searching_backends(
     let (provider, client, parts) = harness(&server);
     let result = provider
         .fleet
-        .collect_indexed_reports(&parts, &client, &client, &query(Some("missing")))
+        .collect_indexed_reports(&parts, &client, &client, &query(Some("missing")), None)
         .await;
     assert!(matches!(
         result,
@@ -164,7 +164,7 @@ async fn attestation_collection_does_not_return_partial_reports_on_backend_failu
         let (provider, client, parts) = harness(&server);
         let result = provider
             .fleet
-            .collect_indexed_reports(&parts, &client, &client, &query(None))
+            .collect_indexed_reports(&parts, &client, &client, &query(None), None)
             .await;
         let Err(AttestationError::FetchError(message)) = result else {
             panic!("backend failure must reject the entire collection");
@@ -175,6 +175,62 @@ async fn attestation_collection_does_not_return_partial_reports_on_backend_failu
             assert!(!message.contains("Signing address"));
         }
     }
+}
+
+#[tokio::test]
+async fn ephemeral_routing_uses_a_matching_report_despite_an_unrelated_failure() {
+    let server = MockServer::start().await;
+    count_mock(&server, 3).await;
+    report_mock(&server, 0, 503).await;
+    report_mock(&server, 2, 404).await;
+    let key = "ab".repeat(32);
+    Mock::given(method("GET"))
+        .and(path("/v1/attestation/report"))
+        .and(header(
+            "host",
+            format!("model-i1.mock.test:{}", server.address().port()),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "key_mode": "ephemeral",
+            "model_name": "test/model",
+            "signing_algo": "ed25519",
+            "signing_public_key": key,
+        })))
+        .mount(&server)
+        .await;
+    let (provider, client, parts) = harness(&server);
+    let lookup = ReportQuery::ephemeral_lookup("test/model".into(), &key);
+
+    let reports = provider
+        .fleet
+        .collect_indexed_reports(&parts, &client, &client, &lookup, Some(&key))
+        .await
+        .unwrap();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0]["signing_public_key"], key);
+
+    let other_key = "cd".repeat(32);
+    let other_lookup = ReportQuery::ephemeral_lookup("test/model".into(), &other_key);
+    let result = provider
+        .fleet
+        .collect_indexed_reports(&parts, &client, &client, &other_lookup, Some(&other_key))
+        .await;
+    assert!(matches!(result, Err(AttestationError::FetchError(_))));
+
+    let public_query = ReportQuery::ephemeral(
+        "test/model".into(),
+        "ed25519".into(),
+        "aa".repeat(32),
+        Some(key),
+    );
+    let public_result = provider
+        .fleet
+        .collect_indexed_reports(&parts, &client, &client, &public_query, None)
+        .await;
+    assert!(matches!(
+        public_result,
+        Err(AttestationError::FetchError(_))
+    ));
 }
 
 struct ChangingCount(AtomicUsize);
@@ -203,7 +259,7 @@ async fn attestation_collection_rejects_count_change() {
     let (provider, client, parts) = harness(&server);
     let result = provider
         .fleet
-        .collect_indexed_reports(&parts, &client, &client, &query(None))
+        .collect_indexed_reports(&parts, &client, &client, &query(None), None)
         .await;
     assert!(matches!(
         result,
@@ -236,7 +292,7 @@ async fn attestation_collection_rejects_unavailable_recheck_with_context() {
     let (provider, client, parts) = harness(&server);
     let result = provider
         .fleet
-        .collect_indexed_reports(&parts, &client, &client, &query(None))
+        .collect_indexed_reports(&parts, &client, &client, &query(None), None)
         .await;
     assert!(matches!(
         result,
@@ -255,7 +311,7 @@ async fn attestation_collection_rejects_empty_or_oversized_count_without_probing
         let (provider, client, parts) = harness(&server);
         let result = provider
             .fleet
-            .collect_indexed_reports(&parts, &client, &client, &query(None))
+            .collect_indexed_reports(&parts, &client, &client, &query(None), None)
             .await;
         assert!(result.is_err());
         if count == 0 {
@@ -278,7 +334,7 @@ async fn attestation_collection_reports_no_serving_backends_when_domain_unregist
     let (provider, client, parts) = harness(&server);
     let result = provider
         .fleet
-        .collect_indexed_reports(&parts, &client, &client, &query(None))
+        .collect_indexed_reports(&parts, &client, &client, &query(None), None)
         .await;
     assert!(matches!(result, Err(AttestationError::ProviderNotFound(_))));
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
@@ -294,7 +350,7 @@ async fn attestation_collection_fails_when_discovery_is_unavailable() {
     let (provider, client, parts) = harness(&server);
     let result = provider
         .fleet
-        .collect_indexed_reports(&parts, &client, &client, &query(None))
+        .collect_indexed_reports(&parts, &client, &client, &query(None), None)
         .await;
     assert!(matches!(result, Err(AttestationError::FetchError(_))));
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
@@ -326,7 +382,7 @@ async fn attestation_collection_deadline_includes_discovery_and_reports() {
         .control_timeout_seconds = 1;
     let result = provider
         .fleet
-        .collect_indexed_reports(&parts, &client, &client, &query(None))
+        .collect_indexed_reports(&parts, &client, &client, &query(None), None)
         .await;
     assert!(matches!(
         result,

@@ -315,8 +315,9 @@ pub(super) struct Fleet {
     /// last discovery cycle. Empty means no restriction. A backend-count
     /// change clears this because the index-to-backend binding is then stale.
     backend_keys: Arc<RwLock<HashMap<String, Vec<usize>>>>,
-    // One observed ephemeral key per index (or None for a direct endpoint).
-    pub(super) ephemeral_routes: RwLock<HashMap<Option<usize>, String>>,
+    // One observed ephemeral key per index and signing algorithm.
+    pub(super) ephemeral_routes:
+        RwLock<HashMap<(Option<usize>, super::ephemeral::ReceiptAlgorithm), String>>,
     /// Lowercased signing public keys confirmed across every live backend of a
     /// complete homogeneous discovery cycle. Empty until a complete cycle
     /// proves homogeneity, cleared on backend-count change or divergence.

@@ -3790,6 +3790,42 @@ impl InferenceProviderPool {
         .await
     }
 
+    async fn resolve_ephemeral_provider(
+        &self,
+        model_id: &str,
+        model_pub_key: Option<&str>,
+        hints: &ChatRoutingHints,
+    ) -> Result<Arc<InferenceProviderTrait>, CompletionError> {
+        let pin = model_pub_key.ok_or_else(|| {
+            CompletionError::NoPubKeyProvider("Missing ephemeral model key".into())
+        })?;
+        let providers = self
+            .get_providers_with_fallback(model_id, None, hints)
+            .await
+            .unwrap_or_default();
+        let mut discovery_error = None;
+        for provider in providers
+            .into_iter()
+            .filter(|provider| provider.tier() == inference_providers::ProviderTier::Near)
+        {
+            match provider.resolve_ephemeral_model_key(model_id, pin).await {
+                Ok(true) => return Ok(provider),
+                Ok(false) => {}
+                Err(error) => {
+                    discovery_error = Some(Self::sanitize_completion_error(error, model_id));
+                }
+            }
+        }
+        Err(
+            discovery_error.unwrap_or_else(|| CompletionError::HttpError {
+                status_code: 409,
+                message: inference_providers::attested::nearai::ephemeral::STALE_MODEL_KEY
+                    .to_string(),
+                is_external: false,
+            }),
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn retry_with_fallback_inner<T, F, Fut>(
         &self,
@@ -3808,66 +3844,16 @@ impl InferenceProviderPool {
     {
         let operation = operation.into();
         let operation_name = operation.name();
-        if ephemeral {
-            let pin = model_pub_key.ok_or_else(|| {
-                CompletionError::NoPubKeyProvider("Missing ephemeral model key".into())
-            })?;
-            let providers = self
-                .get_providers_with_fallback(model_id, None, hints)
+        let candidates = if ephemeral {
+            Some(vec![
+                self.resolve_ephemeral_provider(model_id, model_pub_key, hints)
+                    .await?,
+            ])
+        } else {
+            self.get_providers_with_fallback(model_id, model_pub_key, hints)
                 .await
-                .unwrap_or_default();
-            let mut discovery_error = None;
-            for provider in providers
-                .into_iter()
-                .filter(|provider| provider.tier() == inference_providers::ProviderTier::Near)
-            {
-                match provider.resolve_ephemeral_model_key(model_id, pin).await {
-                    Ok(true) => {
-                        let provider_attribution =
-                            served_provider_attribution(provider.as_ref(), false);
-                        let dispatch = || provider_fn(provider.clone());
-                        let result = if operation.requires_admission() {
-                            crate::usage::budget::run_provider_attempt(
-                                provider.provider_source(),
-                                dispatch,
-                            )
-                            .await
-                            .map_err(crate::usage::budget::completion_error)?
-                        } else {
-                            dispatch().await
-                        };
-                        if result.is_err() {
-                            inference_providers::retry_admission::attempt_failed().await;
-                        }
-
-                        let value = result
-                            .map_err(|error| Self::sanitize_completion_error(error, model_id))?;
-                        return Ok(ServedProviderResult {
-                            value,
-                            provider,
-                            provider_attribution,
-                        });
-                    }
-                    Ok(false) => {}
-                    Err(error) => {
-                        discovery_error = Some(Self::sanitize_completion_error(error, model_id))
-                    }
-                }
-            }
-            return Err(
-                discovery_error.unwrap_or_else(|| CompletionError::HttpError {
-                    status_code: 409,
-                    message: inference_providers::attested::nearai::ephemeral::STALE_MODEL_KEY
-                        .to_string(),
-                    is_external: false,
-                }),
-            );
-        }
-
-        let providers = match self
-            .get_providers_with_fallback(model_id, model_pub_key, hints)
-            .await
-        {
+        };
+        let providers = match candidates {
             Some(p) => p,
             None => {
                 if let Some(pub_key) = model_pub_key {
@@ -4154,8 +4140,13 @@ impl InferenceProviderPool {
                         // catches sustained NEAR outages where the failure counter has
                         // demoted NEAR behind a healthy fallback provider.
                         let tier = provider.tier();
-                        let is_fallback =
-                            self.served_via_fallback(model_id, attempt, provider, has_near_primary);
+                        let is_fallback = !ephemeral
+                            && self.served_via_fallback(
+                                model_id,
+                                attempt,
+                                provider,
+                                has_near_primary,
+                            );
                         let provider_source = provider.provider_source();
                         tracing::info!(
                             model_id = %model_id,
@@ -4220,6 +4211,25 @@ impl InferenceProviderPool {
                         });
                     }
                     Err(e @ CompletionError::Admission { .. }) => return Err(e),
+                    Err(e) if ephemeral => {
+                        // Discovery selected one key holder. Return every dispatch
+                        // failure through the same path without trying inference again.
+                        record_provider_attempt(
+                            self.metrics_service.get(),
+                            ProviderAttemptMetric {
+                                model_id,
+                                provider_tier: provider.tier(),
+                                provider_source: provider.provider_source(),
+                                is_fallback: false,
+                                operation_name,
+                                attempt_result: ProviderAttemptResult::ShortCircuited,
+                                retry_decision: "ephemeral_single_attempt",
+                                retry_round: retry_count,
+                                attempt_index: attempt + 1,
+                            },
+                        );
+                        return Err(Self::sanitize_completion_error(e, model_id));
+                    }
                     Err(e @ CompletionError::E2eeReplay(_)) => {
                         // If an E2EE v4 retry collided with a backend's replay
                         // cache after an earlier retryable refusal, surface the
@@ -14414,6 +14424,93 @@ mod tests {
                 .any(|tag| tag.contains("overloaded")),
             "provider-attempt metric tags must not include raw provider errors: {attempt_metrics:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn ephemeral_inference_records_one_provider_attempt() {
+        use crate::metrics::capturing::CapturingMetricsService;
+        use crate::metrics::consts::{METRIC_PROVIDER_ATTEMPTS, METRIC_PROVIDER_REQUESTS};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let backend = MockServer::start().await;
+        let model = "test-model";
+        let key = "ab".repeat(32);
+        Mock::given(method("GET"))
+            .and(path("/v1/attestation/report"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "key_mode": "ephemeral",
+                "model_name": model,
+                "signing_algo": "ed25519",
+                "signing_public_key": key,
+            })))
+            .expect(2)
+            .mount(&backend)
+            .await;
+
+        for fail in [false, true] {
+            let pool = InferenceProviderPool::new(None, ExternalProvidersConfig::default());
+            let metrics = Arc::new(CapturingMetricsService::new());
+            pool.set_metrics_service(metrics.clone());
+            let provider = Arc::new(nearai::Provider::new(nearai::Config::new(
+                backend.uri(),
+                None,
+                Some(2),
+            )));
+            pool.provider_mappings
+                .write()
+                .await
+                .model_to_providers
+                .insert(model.to_string(), vec![provider]);
+            let dispatches = AtomicUsize::new(0);
+
+            let result = with_test_budget(pool.retry_with_fallback_inner(
+                model,
+                BudgetOperation::Chat,
+                Some(&key),
+                true,
+                true,
+                true,
+                &ChatRoutingHints::default(),
+                |_| {
+                    dispatches.fetch_add(1, Ordering::Relaxed);
+                    std::future::ready(if fail {
+                        Err(CompletionError::HttpError {
+                            status_code: 503,
+                            message: "temporarily unavailable".into(),
+                            is_external: false,
+                        })
+                    } else {
+                        Ok(())
+                    })
+                },
+            ))
+            .await;
+
+            assert_eq!(result.is_err(), fail);
+            assert_eq!(dispatches.load(Ordering::Relaxed), 1);
+            let captured = metrics.get_metrics();
+            let attempts: Vec<_> = captured
+                .iter()
+                .filter(|metric| metric.name == METRIC_PROVIDER_ATTEMPTS)
+                .collect();
+            assert_eq!(attempts.len(), 1);
+            let outcome = if fail {
+                "attempt_result:short_circuited"
+            } else {
+                "attempt_result:success"
+            };
+            assert!(attempts[0].tags.iter().any(|tag| tag == outcome));
+            assert_eq!(
+                captured
+                    .iter()
+                    .filter(|metric| metric.name == METRIC_PROVIDER_REQUESTS)
+                    .count(),
+                usize::from(!fail)
+            );
+        }
+        backend.verify().await;
     }
 
     #[tokio::test]

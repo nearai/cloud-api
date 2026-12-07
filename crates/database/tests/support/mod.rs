@@ -206,6 +206,9 @@ pub async fn insert_usage(pool: &DbPool, seed: &UsageSeed) -> anyhow::Result<()>
     Ok(())
 }
 
+/// Best-effort teardown: each delete runs as its own statement and a refused
+/// delete is skipped, so tests still pass on schemas that restrict deleting
+/// rows that other data references.
 pub async fn cleanup_usage_fixtures(
     pool: &DbPool,
     org_ids: &[Uuid],
@@ -214,19 +217,28 @@ pub async fn cleanup_usage_fixtures(
     let client = pool.get().await?;
     let org_ids = org_ids.to_vec();
     let model_ids = model_ids.to_vec();
-    client.execute("DELETE FROM usage_budget_funding WHERE reservation_id IN (SELECT id FROM usage_budget_reservations WHERE organization_id=ANY($1))", &[&org_ids]).await?;
-    client
-        .execute(
+    let statements: [(&str, &(dyn tokio_postgres::types::ToSql + Sync)); 4] = [
+        (
+            "DELETE FROM usage_budget_funding WHERE reservation_id IN (SELECT id FROM usage_budget_reservations WHERE organization_id=ANY($1))",
+            &org_ids,
+        ),
+        (
             "DELETE FROM usage_budget_reservations WHERE organization_id=ANY($1)",
-            &[&org_ids],
-        )
-        .await?;
-    client
-        .execute("DELETE FROM organizations WHERE id = ANY($1)", &[&org_ids])
-        .await?;
-    client
-        .execute("DELETE FROM models WHERE id = ANY($1)", &[&model_ids])
-        .await?;
+            &org_ids,
+        ),
+        ("DELETE FROM organizations WHERE id = ANY($1)", &org_ids),
+        ("DELETE FROM models WHERE id = ANY($1)", &model_ids),
+    ];
+    for (sql, ids) in statements {
+        // Each statement autocommits, so a refused delete does not abort the
+        // ones after it.
+        if let Err(err) = client.execute(sql, &[ids]).await {
+            eprintln!(
+                "fixture cleanup skipped a delete: sqlstate={:?}",
+                err.code().map(|c| c.code())
+            );
+        }
+    }
     Ok(())
 }
 

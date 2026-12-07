@@ -13,6 +13,7 @@ mod admission;
 mod common;
 mod completions;
 mod cp;
+mod ohttp;
 mod removed_routes;
 mod signatures;
 mod stack;

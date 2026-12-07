@@ -108,11 +108,14 @@ async fn upsert_models(server: &axum_test::TestServer, models: Vec<(&str, Value)
 /// A server with one unlisted model of each kind, all served by one mock
 /// provider. Each has a planned deprecation and names a listed successor.
 async fn setup() -> Fixture {
-    setup_with(|_| {}).await
+    setup_with(|_| {}, None).await
 }
 
 /// [`setup`] with further configuration.
-async fn setup_with(configure: impl FnOnce(&mut config::ApiConfig)) -> Fixture {
+async fn setup_with(
+    configure: impl FnOnce(&mut config::ApiConfig),
+    claim_client: Option<Arc<database::cp_client::CpClient>>,
+) -> Fixture {
     let suffix = Uuid::new_v4();
     let text = format!("access-text/model-{suffix}");
     let text_alias = format!("access-text-alias-{suffix}");
@@ -122,11 +125,14 @@ async fn setup_with(configure: impl FnOnce(&mut config::ApiConfig)) -> Fixture {
     let successor = format!("access-successor/model-{suffix}");
 
     let (server, router, pool, _shared_mock, database) =
-        setup_test_server_with_pool_config_and_router(move |config| {
-            config.internal_usage_token = Some(INTERNAL_TOKEN.to_string());
-            config.external_providers.enable_anthropic_messages = true;
-            configure(config);
-        })
+        setup_test_server_with_pool_config_and_router(
+            move |config| {
+                config.internal_usage_token = Some(INTERNAL_TOKEN.to_string());
+                config.external_providers.enable_anthropic_messages = true;
+                configure(config);
+            },
+            claim_client,
+        )
         .await;
 
     // The successor first: a model can only name one that exists.
@@ -2069,15 +2075,30 @@ async fn models_catalog_lists_only_the_allowed_models_of_a_filtered_organization
 /// A fixture whose router is also served on a real port, with the OHTTP
 /// gateway on. The gateway sends the request it decrypts to
 /// `127.0.0.1:{config.server.port}`, so the port must be bound first.
-async fn setup_with_ohttp() -> Fixture {
+async fn setup_with_ohttp(claims: &wiremock::MockServer) -> Fixture {
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/v1/internal/ohttp/claims"))
+        .respond_with(wiremock::ResponseTemplate::new(201))
+        .mount(claims)
+        .await;
+    let client = database::cp_client::CpClient::new(
+        &claims.uri(),
+        Some("fixture".into()),
+        &Default::default(),
+        None,
+    )
+    .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind a loopback port");
     let port = listener.local_addr().expect("bound address").port();
-    let fixture = setup_with(move |config| {
-        config.server.ohttp_enabled = true;
-        config.server.port = port;
-    })
+    let fixture = setup_with(
+        move |config| {
+            config.server.ohttp_enabled = true;
+            config.server.port = port;
+        },
+        Some(Arc::new(client)),
+    )
     .await;
     let router = fixture.router.clone();
     tokio::spawn(async move {
@@ -2153,7 +2174,8 @@ async fn ohttp_post(
 /// `Authorization`.
 #[tokio::test]
 async fn an_organization_filter_holds_for_requests_relayed_through_ohttp() {
-    let fixture = setup_with_ohttp().await;
+    let claims = wiremock::MockServer::start().await;
+    let fixture = setup_with_ohttp(&claims).await;
     let server = &fixture.server;
     let allowed = &fixture.text;
     let refused = &fixture.successor;

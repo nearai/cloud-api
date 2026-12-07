@@ -16,6 +16,9 @@ use crate::routes::api::AppState;
 /// Simple error type local to this module — maps to HTTP status + OpenAI error envelope.
 pub enum OhttpError {
     NotEnabled,
+    ClaimUnavailable,
+    Replayed,
+    Rejected(Box<Response>),
     BadRequest(String),
     Internal(String),
 }
@@ -23,6 +26,17 @@ pub enum OhttpError {
 impl IntoResponse for OhttpError {
     fn into_response(self) -> Response {
         let (status, msg, kind) = match self {
+            OhttpError::Rejected(response) => return *response,
+            OhttpError::ClaimUnavailable => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "OHTTP admission unavailable".into(),
+                "service_unavailable",
+            ),
+            OhttpError::Replayed => (
+                StatusCode::CONFLICT,
+                "OHTTP encapsulation was already used".into(),
+                "invalid_request_error",
+            ),
             OhttpError::NotEnabled => (
                 StatusCode::NOT_FOUND,
                 "OHTTP not enabled".to_string(),
@@ -125,7 +139,7 @@ async fn ohttp_relay_standard(
     let (request_builder, log_path) =
         parse_bhttp_and_build_loopback(state, &bhttp_request, outer_authorization.as_ref())?;
 
-    let loopback_response = send_loopback(request_builder).await?;
+    let loopback_response = send_loopback(state, gateway, enc_request, request_builder).await?;
 
     let response_status = loopback_response.status().as_u16();
     // reqwest status codes are always 100-599, so try_from succeeds in practice;
@@ -197,7 +211,7 @@ async fn ohttp_relay_chunked(
     let (request_builder, log_path) =
         parse_bhttp_and_build_loopback(state, &bhttp_request, outer_authorization.as_ref())?;
 
-    let loopback_response = send_loopback(request_builder).await?;
+    let loopback_response = send_loopback(state, gateway, enc_request, request_builder).await?;
     let response_status = loopback_response.status().as_u16();
     let response_headers = collect_response_headers(&loopback_response);
 
@@ -510,9 +524,16 @@ fn inner_route_for_log(path: &str) -> &'static str {
 }
 
 async fn send_loopback(
+    state: &AppState,
+    gateway: &crate::ohttp_gateway::OhttpGateway,
+    encapsulated: &[u8],
     request_builder: reqwest::RequestBuilder,
 ) -> Result<reqwest::Response, OhttpError> {
-    request_builder.send().await.map_err(|e| {
+    let request = request_builder
+        .build()
+        .map_err(|_| OhttpError::BadRequest("Invalid inner request".into()))?;
+    gateway.admit(request.headers(), encapsulated).await?;
+    state.http_client.execute(request).await.map_err(|e| {
         warn!(error = %e, "OHTTP loopback request failed");
         OhttpError::Internal(format!("Loopback request failed: {e}"))
     })

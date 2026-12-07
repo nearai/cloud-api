@@ -814,7 +814,7 @@ async fn authenticate_api_key(
 }
 
 /// Authenticate using API key and resolve workspace/organization context
-async fn authenticate_api_key_with_context(
+pub(crate) async fn authenticate_api_key_with_context(
     state: &AuthState,
     api_key: &str,
 ) -> Result<AuthenticatedApiKey, (StatusCode, axum::Json<crate::models::ErrorResponse>)> {

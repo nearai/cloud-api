@@ -115,6 +115,7 @@ pub struct DomainServices {
     pub admin_settings_service: Arc<services::admin_settings::AdminSettingsService>,
     /// The gateway key-check verdicts, present when cloud-platform is configured.
     pub cloud_platform_check_api_key: Option<Arc<database::cp_client::ApiKeyVerdicts>>,
+    pub ohttp_claim_client: Option<Arc<database::cp_client::CpClient>>,
     /// The platform key and credit decision, present when cloud-platform is configured.
     pub admission: Option<Arc<middleware::authorize::Admission>>,
     /// The usage repository behind the local spend-limit check.
@@ -674,6 +675,7 @@ pub async fn init_domain_services_with_cloud_platform(
     ));
 
     DomainServices {
+        ohttp_claim_client: cloud_platform.as_ref().map(|cp| cp.client.clone()),
         cloud_platform_check_api_key,
         admission,
         response_service,
@@ -1064,7 +1066,13 @@ pub fn build_app_with_config_and_options(
     let (ohttp_gateway, ohttp_attestation) = if config.server.ohttp_enabled {
         let seed = domain_services.attestation_service.ed25519_secret_bytes();
         match OhttpGateway::new(&seed) {
-            Ok(gw) => {
+            Ok(mut gw) => {
+                if let Some(client) = domain_services.ohttp_claim_client {
+                    gw.enable_replay_claims(
+                        client,
+                        auth_components.auth_state_middleware.identity_only(),
+                    );
+                }
                 tracing::info!(
                     ohttp_key_config = %hex::encode(gw.config_bytes()),
                     "OHTTP gateway enabled"

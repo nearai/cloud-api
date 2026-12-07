@@ -30,6 +30,7 @@ pub struct StackOptions {
     pub models: Vec<CatalogModelFixture>,
     /// Serve the Anthropic `/v1/messages` route (off by default in the service).
     pub enable_anthropic_messages: bool,
+    pub enable_ohttp: bool,
 }
 
 impl Default for StackOptions {
@@ -43,6 +44,7 @@ impl Default for StackOptions {
             },
             authorize_timeout: Duration::from_millis(500),
             enable_anthropic_messages: false,
+            enable_ohttp: false,
             models: vec![CatalogModelFixture::listed(
                 E2E_QWEN_MODEL_NAME,
                 QWEN_INPUT_COST,
@@ -87,6 +89,14 @@ impl Stack {
         // Attestation signs with in-process keys instead of the TEE guest agent.
         std::env::set_var("DEV", "1");
         let mut config = test_config();
+        let listener = if options.enable_ohttp {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            config.server.ohttp_enabled = true;
+            config.server.port = listener.local_addr().unwrap().port();
+            Some(listener)
+        } else {
+            None
+        };
         config.external_providers.enable_anthropic_messages = options.enable_anthropic_messages;
         let metrics = Arc::new(CapturingMetricsService::new());
 
@@ -145,6 +155,10 @@ impl Stack {
                 start_usage_budget_expiry: false,
             },
         );
+        if let Some(listener) = listener {
+            let loopback = router.clone();
+            tokio::spawn(async move { axum::serve(listener, loopback).await.unwrap() });
+        }
         Self {
             server: axum_test::TestServer::new(router),
             cp,

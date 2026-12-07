@@ -182,6 +182,19 @@ async fn build_test_server_components(
     Arc<inference_providers::mock::MockProvider>,
     axum::Router,
 ) {
+    build_test_server_with_claim_client(database, config, None).await
+}
+
+async fn build_test_server_with_claim_client(
+    database: Arc<Database>,
+    config: ApiConfig,
+    claim_client: Option<Arc<database::cp_client::CpClient>>,
+) -> (
+    axum_test::TestServer,
+    Arc<services::inference_provider_pool::InferenceProviderPool>,
+    Arc<inference_providers::mock::MockProvider>,
+    axum::Router,
+) {
     // Create mock user in database for foreign key constraints
     assert_mock_user_in_db(&database).await;
 
@@ -191,7 +204,7 @@ async fn build_test_server_components(
     let (inference_provider_pool, mock_provider) =
         api::init_inference_providers_with_mocks(&config).await;
     let metrics_service = Arc::new(services::metrics::MockMetricsService);
-    let domain_services = api::init_domain_services_with_pool(
+    let mut domain_services = api::init_domain_services_with_pool(
         database.clone(),
         &config,
         auth_components.organization_service.clone(),
@@ -201,6 +214,9 @@ async fn build_test_server_components(
     )
     .await;
 
+    if let Some(client) = claim_client {
+        domain_services.ohttp_claim_client = Some(client);
+    }
     let app = build_app_with_config_and_options(
         database.clone(),
         auth_components,
@@ -421,6 +437,7 @@ where
 /// connection on `config.server.port`.
 pub async fn setup_test_server_with_pool_config_and_router<F>(
     mutate: F,
+    claim_client: Option<Arc<database::cp_client::CpClient>>,
 ) -> (
     axum_test::TestServer,
     axum::Router,
@@ -434,7 +451,8 @@ where
     let mut infra = setup_test_infrastructure().await;
     mutate(&mut infra.config);
     let (server, inference_provider_pool, mock_provider, router) =
-        build_test_server_components(infra.database.clone(), infra.config).await;
+        build_test_server_with_claim_client(infra.database.clone(), infra.config, claim_client)
+            .await;
     (
         server,
         router,

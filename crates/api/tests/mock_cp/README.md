@@ -58,3 +58,9 @@ ported streaming, billing, privacy and usage route tests send every request thro
 ## Coverage the deleted database tier gave and this tier does not yet
 
 Behaviours that only the deleted Postgres tier exercised end to end and that the mock tier does not yet cover: gateway signatures over the exact JSON/SSE bytes (hash check is by shape only in `signatures.rs`), provider-signature retention, no signature on an E2EE stream without `[DONE]`, pin release on stream drop; encrypted chat (18 tests, helper-level units remain); provider failover and error mapping (kill-switch failover, first-verification hang, 429/500 -> 502/400); body-hash limit, audio, rerank/score, embeddings. ITA token and report routes keep route unit tests.
+
+Also removed with the database tier and not yet replaced:
+
+- Database encryption job: its admin routes are still mounted and it rewrites stored data, but no test runs it against PostgreSQL any more (17 end-to-end tests removed). Candidate for the "Database tests" job.
+- `POST /v1/internal/usage`: `internal_usage.rs` covers only refusals and the disabled route. A successful publish and a failed publish have no end-to-end test.
+- Admin token permissions (9 tests) and admin audit records (4 tests).

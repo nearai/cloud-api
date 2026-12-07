@@ -230,15 +230,11 @@ jobs:
       env:
         DEV: "true"
 
-  # End-to-end tests. All e2e tests are compiled into a single binary
-  # (tests/e2e_all/) for faster linking. Isolation comes from UUID-scoped
-  # orgs/workspaces/keys on a shared database, not separate databases.
-  # A nextest setup script creates that database and applies the schema exactly once, then
-  # e2e concurrency is capped by .config/nextest.toml at 4 active tests. Most
-  # pools are capped at 4 connections; even tests with a second pool leave
-  # PostgreSQL headroom for runner-side services.
+  # Database tests: the typed-query, credit and binding regressions and the Patroni
+  # failover regression, against a PostgreSQL service. The schema comes from the
+  # pinned cloud-platform schema image.
   e2e-test:
-    name: E2E tests (database)
+    name: Database tests
     timeout-minutes: 60
     needs: changes
     if: ${{ needs.changes.outputs.rust == 'true' && needs.changes.outputs.api == 'true' }}
@@ -274,10 +270,10 @@ jobs:
     - name: Setup Rust CI
       uses: $/.github/actions/setup-rust-ci
       with:
-        cache-key: e2e
+        cache-key: database
 
-    # The schema comes from nearai/cloud-platform. The database helpers and the nextest
-    # bootstrap run scripts/apply-schema.sh, which pulls the pinned image. The login goes into
+    # The schema comes from the pinned cloud-platform schema image, which the database
+    # helpers pull through scripts/apply-schema.sh. The login goes into
     # a job-private DOCKER_CONFIG, so no credential is left in the shared runner's docker
     # config; the cleanup step at the end of the job removes it.
     - name: Log in to GHCR for the cloud-platform schema image (job-private config)
@@ -290,12 +286,10 @@ jobs:
       env:
         GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-    - name: Run typed-query, credit, analytics, session, and binding regressions
+    - name: Run typed-query, credit, and binding regressions
       if: ${{ needs.changes.outputs.database == 'true' }}
       run: |
-        cargo test --locked -p database --test hot_path_typed_queries --test billing_typed_queries --test credit_allocation --test session_rotation --test organization_credit_metrics -- --test-threads=4
-        # Fault injection changes shared table constraints; isolate this binary.
-        cargo test --locked -p database --test credit_transfers -- --test-threads=1
+        cargo test --locked -p database --test hot_path_typed_queries --test billing_typed_queries --test credit_allocation -- --test-threads=4
       env:
         PGHOST: localhost
         PGPORT: ${{ job.services.postgres.ports['5432'] }}
@@ -303,20 +297,15 @@ jobs:
         PGUSER: postgres
         PGPASSWORD: postgres
 
-    - name: Run e2e tests
-      run: cargo nextest run --test e2e_all
-      # No secrets: the e2e harness builds its config in crates/api/tests/common (mock auth
-      # key, mock inference providers) and reads no auth or discovery secrets.
+    - name: Run the Patroni failover regression
+      run: cargo test --locked -p database --features test-support --test patroni_failover
+      # No secrets: the test proxies to the CI PostgreSQL service.
       env:
         DATABASE_HOST: localhost
         DATABASE_PORT: ${{ job.services.postgres.ports['5432'] }}
         DATABASE_NAME: platform_api
         DATABASE_USERNAME: postgres
         DATABASE_PASSWORD: postgres
-        DATABASE_MAX_CONNECTIONS: 5
-        DATABASE_TLS_ENABLED: "false"
-        TEST_DATABASE_NAME: platform_api_e2e
-        RUST_LOG: debug
         DEV: "true"
 
     - name: Remove the job-private GHCR login
@@ -382,14 +371,14 @@ jobs:
                     "Unit tests=${NEEDS_UNIT_TEST_RESULT}" \
                     "Integration tests=${NEEDS_INTEGRATION_TEST_RESULT}" \
                     "E2E tests (mock cloud-platform)=${NEEDS_E2E_MOCK_CP_RESULT}" \
-                    "E2E tests (database)=${NEEDS_E2E_TEST_RESULT}"; do
+                    "Database tests=${NEEDS_E2E_TEST_RESULT}"; do
             name="${jr%%=*}"; res="${jr#*=}"
-            # A pull request skips the three jobs gated on the api crate (integration and
-            # both end-to-end tiers) only when the change cannot reach it; a full run, or
-            # any other skipped job, must pass.
+            # A pull request skips the three jobs gated on the api crate (integration, the
+            # mock-platform tier and the database tests) only when the change cannot
+            # reach it; a full run, or any other skipped job, must pass.
             gated=0
             case "$name" in
-              "Integration tests"|"E2E tests (mock cloud-platform)"|"E2E tests (database)") gated=1 ;;
+              "Integration tests"|"E2E tests (mock cloud-platform)"|"Database tests") gated=1 ;;
             esac
             if [[ "$res" == "skipped" && "$gated" -eq 1 && "${NEEDS_CHANGES_FULL}" != "true" && "${NEEDS_CHANGES_API}" == "false" ]]; then
               echo "SKIP  ${name}: not reached by this change"

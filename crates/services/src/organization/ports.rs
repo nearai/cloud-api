@@ -153,31 +153,6 @@ impl LongContextDisabledModels {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct OrganizationSettings {
-    pub system_prompt: Option<String>,
-    pub fallback_enabled: bool,
-    /// Canonical names, sorted. `None`: every model.
-    pub allowed_models: Option<Vec<String>>,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct PatchOrganizationSettings {
-    /// None = omitted, Some(None) = clear, Some(Some(value)) = set.
-    pub system_prompt: Option<Option<String>>,
-    /// None = omitted, Some(None) = allow every model, Some(Some(names)) = allow
-    /// only these canonical names (validated by the caller, never empty).
-    pub allowed_models: Option<Option<Vec<String>>>,
-    /// None = omitted, Some(None) = restore the default, Some(Some(value)) = set.
-    pub fallback_enabled: Option<Option<bool>>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct OrganizationWithRole {
-    pub organization: Organization,
-    pub role: MemberRole,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OrganizationMember {
     pub organization_id: OrganizationId,
@@ -194,25 +169,6 @@ pub enum MemberRole {
     Member,
 }
 
-impl MemberRole {
-    pub fn can_manage_organization(&self) -> bool {
-        matches!(self, MemberRole::Owner | MemberRole::Admin)
-    }
-
-    pub fn can_manage_api_keys(&self) -> bool {
-        // All members can create and manage their own API keys
-        true
-    }
-
-    pub fn can_delete_organization(&self) -> bool {
-        matches!(self, MemberRole::Owner)
-    }
-
-    pub fn can_manage_mcp_connectors(&self) -> bool {
-        matches!(self, MemberRole::Owner | MemberRole::Admin)
-    }
-}
-
 impl std::fmt::Display for MemberRole {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -221,35 +177,6 @@ impl std::fmt::Display for MemberRole {
             MemberRole::Member => write!(f, "member"),
         }
     }
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum OrganizationError {
-    #[error("Organization not found")]
-    NotFound,
-
-    #[error("User not found")]
-    UserNotFound,
-
-    #[error("Unauthorized: {0}")]
-    Unauthorized(String),
-
-    #[error("Invalid parameters: {0}")]
-    InvalidParams(String),
-
-    #[error("Organization already exists")]
-    AlreadyExists,
-
-    #[error("Organization is bound to a NEAR staking wallet")]
-    StakingWalletBound,
-    #[error("An organization that is a member's default cannot be deleted")]
-    DefaultOrganization,
-
-    #[error("Internal error: {0}")]
-    InternalError(String),
-
-    #[error("User is already a member")]
-    AlreadyMember,
 }
 
 #[derive(Debug, Clone)]
@@ -272,185 +199,8 @@ pub enum RemoveOrganizationMemberResult {
     LastOwner,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OrganizationOrderBy {
-    CreatedAt,
-    JoinedAt,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OrganizationOrderDirection {
-    Asc,
-    Desc,
-}
-
 #[cfg_attr(any(test, feature = "test-mocks"), mockall::automock)]
 #[async_trait]
 pub trait OrganizationRepository: Send + Sync {
-    async fn create(
-        &self,
-        request: CreateOrganizationRequest,
-        creator_user_id: Uuid,
-    ) -> Result<Organization, RepositoryError>;
-
     async fn get_by_id(&self, id: Uuid) -> Result<Option<Organization>, RepositoryError>;
-
-    async fn get_by_name(&self, name: &str) -> Result<Option<Organization>, RepositoryError>;
-
-    async fn get_member(
-        &self,
-        organization_id: Uuid,
-        user_id: Uuid,
-    ) -> Result<Option<OrganizationMember>, RepositoryError>;
-
-    /// Atomically applies the organization-settings fields present in `patch`.
-    /// Omitted fields are preserved and explicit nulls remove their JSON keys.
-    /// `actor_user_id = None` is reserved for system-administrator operations.
-    async fn patch_settings(
-        &self,
-        id: Uuid,
-        patch: PatchOrganizationSettings,
-        actor_user_id: Option<Uuid>,
-    ) -> Result<Organization, RepositoryError>;
-
-    async fn add_member(
-        &self,
-        org_id: Uuid,
-        request: AddOrganizationMemberRequest,
-        invited_by: Uuid,
-    ) -> Result<OrganizationMember, RepositoryError>;
-
-    async fn list_members_paginated(
-        &self,
-        org_id: Uuid,
-        limit: i64,
-        offset: i64,
-    ) -> Result<Vec<OrganizationMember>, RepositoryError>;
-
-    async fn get_member_count(&self, org_id: Uuid) -> Result<i64, RepositoryError>;
-
-    async fn count_organizations_by_user(&self, user_id: Uuid) -> Result<i64, RepositoryError>;
-
-    async fn list_organizations_by_user(
-        &self,
-        user_id: Uuid,
-        limit: i64,
-        offset: i64,
-        order_by: Option<OrganizationOrderBy>,
-        order_direction: Option<OrganizationOrderDirection>,
-    ) -> Result<Vec<Organization>, RepositoryError>;
-
-    async fn list_organizations_with_roles_by_user(
-        &self,
-        user_id: Uuid,
-        limit: i64,
-        offset: i64,
-        order_by: Option<OrganizationOrderBy>,
-        order_direction: Option<OrganizationOrderDirection>,
-    ) -> Result<Vec<OrganizationWithRole>, RepositoryError>;
-}
-
-/// Service trait for organization operations
-#[cfg_attr(any(test, feature = "test-mocks"), mockall::automock)]
-#[async_trait]
-pub trait OrganizationServiceTrait: Send + Sync {
-    /// Create a new organization
-    async fn create_organization(
-        &self,
-        name: String,
-        description: Option<String>,
-        owner_id: UserId,
-    ) -> Result<Organization, OrganizationError>;
-
-    /// Get an organization by ID
-    async fn get_organization(&self, id: OrganizationId)
-        -> Result<Organization, OrganizationError>;
-
-    /// List organizations accessible to a user (where they are a member)
-    async fn list_organizations_for_user(
-        &self,
-        user_id: UserId,
-        limit: i64,
-        offset: i64,
-        order_by: Option<OrganizationOrderBy>,
-        order_direction: Option<OrganizationOrderDirection>,
-    ) -> Result<Vec<Organization>, OrganizationError>;
-
-    async fn list_organizations_with_roles_for_user(
-        &self,
-        user_id: UserId,
-        limit: i64,
-        offset: i64,
-        order_by: Option<OrganizationOrderBy>,
-        order_direction: Option<OrganizationOrderDirection>,
-    ) -> Result<Vec<OrganizationWithRole>, OrganizationError>;
-
-    /// Count organizations accessible to a user
-    async fn count_organizations_for_user(&self, user_id: UserId)
-        -> Result<i64, OrganizationError>;
-
-    /// Add a member to an organization
-    async fn add_member(
-        &self,
-        organization_id: OrganizationId,
-        requester_id: UserId,
-        new_member_id: UserId,
-        role: MemberRole,
-    ) -> Result<OrganizationMember, OrganizationError>;
-
-    /// Check if a user is a member of an organization
-    async fn is_member(
-        &self,
-        organization_id: OrganizationId,
-        user_id: UserId,
-    ) -> Result<bool, OrganizationError>;
-
-    /// Get a user's role in an organization
-    async fn get_user_role(
-        &self,
-        organization_id: OrganizationId,
-        user_id: UserId,
-    ) -> Result<Option<MemberRole>, OrganizationError>;
-
-    /// Get the number of members in an organization
-    async fn get_member_count(
-        &self,
-        organization_id: OrganizationId,
-        requester_id: UserId,
-    ) -> Result<i64, OrganizationError>;
-
-    /// Get organization by name
-    async fn get_organization_by_name(
-        &self,
-        name: &str,
-    ) -> Result<Option<Organization>, OrganizationError>;
-
-    /// Get the effective organization settings for an organization member.
-    async fn get_organization_settings(
-        &self,
-        organization_id: OrganizationId,
-        user_id: UserId,
-    ) -> Result<OrganizationSettings, OrganizationError>;
-
-    /// Get the effective fallback policy from an admin-authenticated call path.
-    async fn get_fallback_enabled_for_admin(
-        &self,
-        organization_id: OrganizationId,
-    ) -> Result<bool, OrganizationError>;
-
-    /// Set the fallback policy from an admin-authenticated call path.
-    async fn update_fallback_enabled_for_admin(
-        &self,
-        organization_id: OrganizationId,
-        fallback_enabled: bool,
-    ) -> Result<bool, OrganizationError>;
-
-    /// Get organization system prompt
-    async fn get_system_prompt(
-        &self,
-        organization_id: OrganizationId,
-        user_id: UserId,
-    ) -> Result<Option<String>, OrganizationError>;
 }

@@ -30,6 +30,12 @@ pub struct StackOptions {
     pub models: Vec<CatalogModelFixture>,
     /// Serve the Anthropic `/v1/messages` route (off by default in the service).
     pub enable_anthropic_messages: bool,
+    /// The service token of the `/v1/internal/*` routes; they answer 503 without one.
+    pub internal_usage_token: Option<String>,
+    /// The largest `discount_to_user` an internal usage report may carry.
+    pub internal_usage_max_discount: Option<f64>,
+    /// Bill an estimate for a stream that ended without the provider's usage (on by default).
+    pub estimate_incomplete_streams: Option<bool>,
 }
 
 impl Default for StackOptions {
@@ -43,6 +49,9 @@ impl Default for StackOptions {
             },
             authorize_timeout: Duration::from_millis(500),
             enable_anthropic_messages: false,
+            internal_usage_token: None,
+            internal_usage_max_discount: None,
+            estimate_incomplete_streams: None,
             models: vec![CatalogModelFixture::listed(
                 E2E_QWEN_MODEL_NAME,
                 QWEN_INPUT_COST,
@@ -88,6 +97,13 @@ impl Stack {
         std::env::set_var("DEV", "1");
         let mut config = test_config();
         config.external_providers.enable_anthropic_messages = options.enable_anthropic_messages;
+        config.internal_usage_token = options.internal_usage_token.clone();
+        if let Some(estimate) = options.estimate_incomplete_streams {
+            config.usage_estimate_incomplete_streams = estimate;
+        }
+        if let Some(ceiling) = options.internal_usage_max_discount {
+            config.internal_usage_max_discount = ceiling;
+        }
         let metrics = Arc::new(CapturingMetricsService::new());
 
         // The usage queue is process-wide: the tier runs under nextest, one test per process.
@@ -125,7 +141,6 @@ impl Stack {
         let services = api::init_domain_services_with_cloud_platform(
             database.clone(),
             &config,
-            auth.organization_service.clone(),
             pool.clone(),
             metrics.clone(),
             None,
@@ -171,6 +186,48 @@ impl Stack {
             .json(&body)
     }
 
+    /// A `POST` to `path` with the caller's key.
+    pub fn post(
+        &self,
+        api_key: &str,
+        path: &str,
+        body: serde_json::Value,
+    ) -> axum_test::TestRequest {
+        self.server
+            .post(path)
+            .add_header("Authorization", format!("Bearer {api_key}"))
+            .add_header("User-Agent", MOCK_USER_AGENT)
+            .json(&body)
+    }
+
+    /// Sends `request` and pins the platform calls it made to one admission call (plus cold
+    /// catalog reads), so a repeated admission or a per-item lookup on any route fails.
+    pub async fn admitted_once(&self, request: axum_test::TestRequest) -> axum_test::TestResponse {
+        let mark = self.cp.mark().await;
+        let response = request.await;
+        self.cp.assert_one_admission_since(mark).await;
+        response
+    }
+
+    /// [`Self::chat`], pinned by [`Self::admitted_once`].
+    pub async fn chat_once(
+        &self,
+        api_key: &str,
+        body: serde_json::Value,
+    ) -> axum_test::TestResponse {
+        self.admitted_once(self.chat(api_key, body)).await
+    }
+
+    /// [`Self::post`], pinned by [`Self::admitted_once`].
+    pub async fn post_once(
+        &self,
+        api_key: &str,
+        path: &str,
+        body: serde_json::Value,
+    ) -> axum_test::TestResponse {
+        self.admitted_once(self.post(api_key, path, body)).await
+    }
+
     /// The usage messages published so far, once at least `count` have arrived (a streamed
     /// record is written after the response ends).
     pub async fn published(&self, count: usize) -> Vec<serde_json::Value> {
@@ -187,6 +244,25 @@ impl Stack {
         panic!(
             "expected {count} usage messages, got {}",
             self.usage.sent().len()
+        );
+    }
+
+    /// Waits until the usage sink has been offered at least `count` messages in all, refused
+    /// ones included, and returns every message offered.
+    pub async fn offered(&self, count: usize) -> Vec<serde_json::Value> {
+        for _ in 0..200 {
+            let offered = self.usage.offered.lock().unwrap().clone();
+            if offered.len() >= count {
+                return offered
+                    .iter()
+                    .map(|b| serde_json::from_str(b).unwrap())
+                    .collect();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!(
+            "expected {count} usage messages offered, got {}",
+            self.usage.offered.lock().unwrap().len()
         );
     }
 

@@ -136,8 +136,6 @@ graph TB
             
             subgraph Services["Domain Services Layer"]
                 AuthService["<b>Auth Service</b><br/>Authentication<br/>& authorization"]
-                OrgService["<b>Organization Service</b><br/>Multi-tenant<br/>management"]
-                UserService["<b>User Service</b><br/>User & session<br/>management"]
                 ResponseService["<b>Response Service</b><br/>Stateless request-scoped<br/>Responses compatibility"]
                 CompletionService["<b>Completion Service</b><br/>Model inference<br/>coordination"]
                 ModelService["<b>Model Service</b><br/>Model catalog<br/>& pricing"]
@@ -273,24 +271,22 @@ graph TB
 #### Domain Services Layer
 | Service | Responsibility | Key Dependencies |
 |---------|----------------|------------------|
-| **Auth Service** | Session & API key validation | User Repo, Session Repo, API Key Repo |
-| **Organization Service** | Multi-tenant organization & workspace management | Organization Repo, Workspace Repo |
-| **User Service** | User management, profile updates | User Repo, Session Repo |
+| **Auth Service** | Admin session & API key validation | User Repo, Session Repo, API Key Repo |
 | **Response Service** | Stateless inference: native Responses with upstream web search for canonical `openai/` models; typed Chat Completions for other models | Completion Service, Usage Service |
 | **Completion Service** | Coordinates with inference providers | Provider Pool, Model Service |
 | **Model Service** | Manages model catalog & pricing | Model Repo |
-| **Usage Service** | Tracks token usage, enforces limits | Usage Repo, Organization Repo |
+| **Usage Service** | Admission, usage recording, cost lookup by inference ID | Usage Repo, Limits Repo |
 | **Attestation Service** | Handles TEE attestation & signatures | Attestation Repo, Provider Pool |
 | **Inference Provider Pool** | Discovers, load balances across inference servers | Model Discovery Server |
 
 #### Repository Layer
 | Repository | Database Tables | Purpose |
 |-----------|----------------|---------|
-| **User Repository** | users | User CRUD, OAuth user creation |
-| **Organization Repository** | organizations, organization_members | Organization & membership management |
-| **Workspace Repository** | workspaces | Workspace management |
-| **Session Repository** | sessions | Session creation, validation, cleanup |
-| **API Key Repository** | api_keys | API key creation, validation, revocation |
+| **User Repository** | users | User lookup by ID for session validation |
+| **Organization Repository** | organizations, organization_members | Organization lookup and concurrent-limit reads |
+| **Workspace Repository** | workspaces | Workspace and organization lookup for API key requests |
+| **Session Repository** | sessions | Session lookup for access-token binding |
+| **API Key Repository** | api_keys | API key validation, last-used tracking, spend reads |
 | **Legacy Response Repository** | responses | Retained historical response data; not used by stateless Responses |
 | **Model Repository** | models, model_pricing | Model catalog & pricing data |
 | **Usage Repository** | Various usage tracking tables | Usage tracking, billing calculations |

@@ -5,7 +5,9 @@
 //! messages, the metrics, and everything each outbound mock received (cloud-platform requests
 //! with headers, query and body). The content may reach the inference provider and the client
 //! response, and nothing else; the API key may also reach cloud-platform in the `Authorization`
-//! header of the admission call, which is how it is checked.
+//! header of the admission call, which is how it is checked, and of the signature write, which
+//! stores the signatures under the caller's identity. The write's body is two hashes and the
+//! signing identity of the gateway or the provider.
 //!
 //! Each field has its own token (`ZDRCANARY`, a short field tag, one id per run), so a copy that
 //! is truncated, upper- or lower-cased or cut to its prefix still matches: every search is
@@ -138,13 +140,17 @@ impl Capture {
 }
 
 /// Every byte cloud-platform received, as one searchable string. The API key travels in the
-/// `Authorization` header of the admission call and nowhere else, so that one header is
-/// replaced by a placeholder; a key anywhere else in this traffic is a leak.
+/// `Authorization` header of the admission call and of the signature write (the platform
+/// takes the owner of a signature from the caller's key) and nowhere else, so those headers
+/// are replaced by a placeholder; a key anywhere else in this traffic, the write's body
+/// included, is a leak.
 async fn cp_traffic(cp: &MockCp) -> String {
     let mut all = String::new();
     for request in cp.requests().await {
-        let admission =
-            request.method.as_str() == "POST" && request.url.path() == "/v1/check_api_key";
+        let admission = (request.method.as_str() == "POST"
+            && request.url.path() == "/v1/check_api_key")
+            || (request.method.as_str() == "PUT"
+                && request.url.path() == "/v1/internal/chat-signatures");
         let headers: Vec<String> = request
             .headers
             .iter()
@@ -235,6 +241,10 @@ const RERANKER: &str = "Qwen/Qwen3-Reranker-0.6B";
 /// A successful admission and nothing else: the catalog is cached by then.
 const ADMISSION: &[&str] = &["POST /v1/check_api_key"];
 
+/// A signed completion: the admission and the one write of its signatures. The write body is
+/// two hashes and the signing identity, searched with the rest of the traffic below.
+const SIGNED: &[&str] = &["POST /v1/check_api_key", "PUT /v1/internal/chat-signatures"];
+
 #[tokio::test]
 async fn request_and_response_content_never_leaves_through_logs_or_outbound_calls() {
     let logs = Capture::default();
@@ -292,14 +302,14 @@ async fn request_and_response_content_never_leaves_through_logs_or_outbound_call
     let mut streamed = content_fields(&t);
     streamed["stream"] = json!(true);
     streamed["stream_options"] = json!({"include_usage": true});
-    let response = pinned(&stack, ADMISSION, chat(&stack, &key, &t, streamed)).await;
+    let response = pinned(&stack, SIGNED, chat(&stack, &key, &t, streamed)).await;
     assert_eq!(response.status_code(), 200);
     assert!(response.text().contains(&answer));
 
     // Text completions.
     let response = pinned(
         &stack,
-        ADMISSION,
+        SIGNED,
         post(&stack, "/v1/completions", &t)
             .add_query_param("canary", t.tok("cqry"))
             .add_header("Authorization", format!("Bearer {key}"))
@@ -335,7 +345,7 @@ async fn request_and_response_content_never_leaves_through_logs_or_outbound_call
     for stream in [false, true] {
         let response = pinned(
             &stack,
-            ADMISSION,
+            SIGNED,
             post(&stack, "/v1/messages", &t)
                 .add_header("x-api-key", &key)
                 .add_header("Authorization", format!("Bearer {key}"))
@@ -368,6 +378,12 @@ async fn request_and_response_content_never_leaves_through_logs_or_outbound_call
     )
     .await;
     assert_eq!(response.status_code(), 400, "{}", response.text());
+
+    // A platform that refuses the signature write: the signatures ride the usage message
+    // instead, and the fallback leaves no content in the logs or the labels of its counters.
+    stack.cp.signature_writes_fail(503).await;
+    let response = pinned(&stack, SIGNED, chat(&stack, &key, &t, content_fields(&t))).await;
+    assert_eq!(response.status_code(), 200, "{}", response.text());
 
     // The provider failing in the middle of a stream, with a token in its error text.
     stack
@@ -495,6 +511,10 @@ async fn request_and_response_content_never_leaves_through_logs_or_outbound_call
 
     let sink = stack.usage.offered.lock().unwrap().join("\n");
     assert!(!sink.is_empty());
+    assert!(
+        sink.contains("signing_algo"),
+        "positive control: the refused write's signatures rode the usage message"
+    );
     assert_eq!(
         t.found_in(&sink),
         Vec::<String>::new(),
@@ -526,6 +546,7 @@ const FIRST_CHAT: &[&str] = &[
     "POST /v1/check_api_key",
     "GET /v1/internal/catalog/model-lookup",
     "GET /v1/internal/catalog/models",
+    "PUT /v1/internal/chat-signatures",
 ];
 /// The model is looked up twice, with and without alias resolution.
 const FIRST_RERANK: &[&str] = &[
@@ -534,5 +555,5 @@ const FIRST_RERANK: &[&str] = &[
     "GET /v1/internal/catalog/model-lookup",
 ];
 const MESSAGES_QUERY_REFUSED: &[&str] = ADMISSION;
-const PUBLISHED_EVENTS: usize = 7;
-const FINISHED_LINES: usize = 11;
+const PUBLISHED_EVENTS: usize = 8;
+const FINISHED_LINES: usize = 12;

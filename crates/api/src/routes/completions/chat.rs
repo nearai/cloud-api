@@ -1132,7 +1132,11 @@ pub(super) async fn chat_completions_inner(
                             let organization_id = api_key.organization.id.0;
                             let model_name = request.model.clone();
                             let request_hash = request_hash.clone();
-                            async move {
+                            // The body is polled after the request's scope has ended; the
+                            // signature write at its end is made with the caller's key.
+                            let caller_credential =
+                                services::caller_credential::current_caller_credential();
+                            services::caller_credential::with_optional_caller_credential(caller_credential, async move {
                                 let mut combined: Vec<u8> = Vec::new();
                                 let error_count_final =
                                     stream_error_count.load(std::sync::atomic::Ordering::Relaxed);
@@ -1330,7 +1334,7 @@ pub(super) async fn chat_completions_inner(
                                 } else {
                                     Some(Ok::<Bytes, Infallible>(Bytes::from(combined)))
                                 }
-                            }
+                            })
                         })
                         .filter_map(std::future::ready),
                     );

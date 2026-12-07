@@ -250,10 +250,11 @@ impl UsageDeferral {
         self.slot.lock().unwrap_or_else(|p| p.into_inner()).take()
     }
 
-    /// Sends the kept record without making the caller wait for a signature still being
-    /// fetched: while one is, the record is joined and published in the background after
-    /// the response (`Ok` at once; the shutdown drain covers it). With none pending it is
-    /// sent now, as [`Self::send`].
+    /// Sends the kept record without making the caller wait for the publish when the
+    /// response signs: the record is joined with its signature and published in the
+    /// background after the response (`Ok` at once; the shutdown drain covers it), whether
+    /// the signature is still being produced or already written. With no signature
+    /// announced it is sent now, as [`Self::send`].
     pub async fn send_unless_signing(self) -> Result<(), UsageError> {
         let signing = self
             .slot
@@ -267,13 +268,42 @@ impl UsageDeferral {
                     .map(|chat_id| (held.request.organization_id, chat_id.to_string()))
             })
             .zip(installed())
-            .is_some_and(|((org, chat_id), router)| router.signatures.is_expected(org, &chat_id));
+            .is_some_and(|((org, chat_id), router)| router.signatures.is_signing(org, &chat_id));
         if signing {
             // Dropping the deferral publishes it in the background, tracked by the drain.
             drop(self);
             return Ok(());
         }
         self.send().await
+    }
+
+    /// Records the kept record again, as [`record`] would have: sent now, or kept by an
+    /// enclosing [`defer_usage`]. For a route that kept the record to be safe from a
+    /// cancellation and then goes on as if it had just recorded it. `Ok` when none was kept.
+    pub async fn release(self, usage: &dyn UsageServiceTrait) -> Result<(), UsageError> {
+        match self.take() {
+            // With no enclosing deferral the record is published now. That runs as its own
+            // task, so a caller that is dropped during the publish does not lose it.
+            Some(held) if DEFERRED.try_with(|_| ()).is_err() => {
+                let sent = crate::detached::spawn_tracked(held.send_published());
+                sent.await.unwrap_or_else(|_| {
+                    Err(UsageError::InternalError(
+                        "Failed to publish usage".to_string(),
+                    ))
+                })
+            }
+            Some(held) => {
+                record_with_attempts(
+                    usage,
+                    held.request,
+                    held.minted,
+                    &held.model_name,
+                    held.attempts_cap,
+                )
+                .await
+            }
+            None => Ok(()),
+        }
     }
 
     /// Sends the kept record, with the signatures that exist now. `Ok` when none was kept.

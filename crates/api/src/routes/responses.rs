@@ -1453,7 +1453,6 @@ mod tests {
     impl AttestationServiceTrait for RecordingAttestationService {
         async fn get_chat_signature(
             &self,
-            _owner: SignatureOwner,
             _chat_id: &str,
             _signing_algo: Option<String>,
         ) -> Result<SignatureLookupResult, AttestationError> {

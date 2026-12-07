@@ -19,7 +19,6 @@ pub mod long_context_access;
 pub mod model;
 pub mod model_alias;
 pub mod model_repository_impl;
-pub mod model_route;
 pub mod organization;
 pub mod organization_limits;
 pub mod organization_limits_repository_impl;
@@ -43,7 +42,6 @@ pub use credit_allocation::CreditAllocationPolicy;
 pub use long_context_access::PgLongContextAccessRepository;
 pub use model::ModelRepository;
 pub use model_alias::ModelAliasRepository;
-pub use model_route::PgModelRouteRepository;
 pub use organization::PgOrganizationRepository;
 pub use organization_limits::OrganizationLimitsRepository;
 pub use organization_service_usage::{

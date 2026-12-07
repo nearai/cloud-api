@@ -163,9 +163,11 @@ impl CatalogModelFixture {
     }
 }
 
-/// One stored chat signature (`GET /v1/internal/chat-signatures/{chat_id}`).
+/// One stored chat signature (`GET /v1/internal/chat-signatures/{chat_id}`). A hit carries no
+/// stop reason and no disconnect flag.
 pub fn signature_fixture(kind: &str) -> Value {
     json!({
+        "stop_reason": null,
         "signature": {
             "text": "request-hash:response-hash",
             "signature": "0xabcdef",
@@ -173,6 +175,15 @@ pub fn signature_fixture(kind: &str) -> Value {
             "signing_algo": "ecdsa",
             "signature_kind": kind,
         }
+    })
+}
+
+/// A miss of `GET /v1/internal/chat-signatures/{chat_id}`: no signature, and whether the caller's
+/// own stream for the id ended with a client disconnect.
+pub fn signature_miss_fixture(client_disconnected: bool) -> Value {
+    json!({
+        "signature": null,
+        "client_disconnected": client_disconnected,
     })
 }
 
@@ -325,6 +336,57 @@ impl MockCp {
             .await;
     }
 
+    /// `GET /v1/internal/chat-signatures/{chat_id}` returns `body` to the caller holding `key`
+    /// only: the platform decides a disconnect from the caller's own key.
+    pub async fn signature_for_caller(&self, key: &str, chat_id: &str, body: Value) {
+        Mock::given(method("GET"))
+            .and(path(format!("/v1/internal/chat-signatures/{chat_id}")))
+            .and(header("authorization", format!("Bearer {key}").as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&self.server)
+            .await;
+    }
+
+    /// `GET /v1/internal/chat-signatures/{chat_id}` fails with `status`.
+    pub async fn signature_read_fails(&self, chat_id: &str, status: u16) {
+        Mock::given(method("GET"))
+            .and(path(format!("/v1/internal/chat-signatures/{chat_id}")))
+            .respond_with(ResponseTemplate::new(status))
+            .mount(&self.server)
+            .await;
+    }
+
+    /// `GET /v1/internal/chat-signatures/{chat_id}` fails once with `status` (5xx), then returns
+    /// `body`: a transient platform failure.
+    pub async fn signature_fails_once_then(&self, chat_id: &str, status: u16, body: Value) {
+        self.signature_first_then(chat_id, ResponseTemplate::new(status), body)
+            .await;
+    }
+
+    /// `GET /v1/internal/chat-signatures/{chat_id}` answers the first call after `delay` (past
+    /// the client's read timeout), then returns `body` at once.
+    pub async fn signature_hangs_once_then(&self, chat_id: &str, delay: Duration, body: Value) {
+        let slow = ResponseTemplate::new(200)
+            .set_body_json(body.clone())
+            .set_delay(delay);
+        self.signature_first_then(chat_id, slow, body).await;
+    }
+
+    async fn signature_first_then(&self, chat_id: &str, first: ResponseTemplate, body: Value) {
+        let signature_path = format!("/v1/internal/chat-signatures/{chat_id}");
+        Mock::given(method("GET"))
+            .and(path(signature_path.as_str()))
+            .respond_with(first)
+            .up_to_n_times(1)
+            .mount(&self.server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(signature_path.as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&self.server)
+            .await;
+    }
+
     /// Mounts an arbitrary wiremock `Mock` on this server.
     pub async fn mount(&self, mock: Mock) {
         mock.mount(&self.server).await;
@@ -436,7 +498,7 @@ mod tests {
         let grant = GrantFixture::tenant()
             .allowed_models(&["m"])
             .concurrent_limit(3);
-        let decoded: database::cp_client::Grant = serde_json::from_value(grant.json()).unwrap();
+        let decoded: cp_client::Grant = serde_json::from_value(grant.json()).unwrap();
         assert_eq!(decoded.organization_id, grant.organization_id.to_string());
         assert_eq!(decoded.allowed_models, Some(vec!["m".to_string()]));
         assert_eq!(decoded.concurrent_limit, Some(3));

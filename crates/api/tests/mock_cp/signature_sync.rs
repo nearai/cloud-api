@@ -315,7 +315,7 @@ async fn a_write_slower_than_its_deadline_rides_the_usage_message_and_the_reques
         ..CpClientConfig::default()
     })
     .await;
-    let (key, _) = stack.tenant("slow").await;
+    let (key, grant) = stack.tenant("slow").await;
     // The write lands, but long after the deadline.
     stack.cp.signature_writes_slow(Duration::from_secs(3)).await;
 
@@ -347,7 +347,7 @@ async fn a_write_slower_than_its_deadline_rides_the_usage_message_and_the_reques
     // keeps one per chat id and algorithm and the consumer's store of the message is a repeat.
     let store = stack.cp.stored_signatures();
     assert_eq!(store.len(), 2, "the late write was stored");
-    store.put_rows(&rows);
+    store.put_rows(grant.workspace_id, &rows);
     assert_eq!(store.len(), 2, "the queued copy adds nothing");
     read_signature(&stack, &key, &id, "ecdsa").await;
 }
@@ -420,7 +420,7 @@ async fn with_the_platform_down_the_breaker_opens_and_later_requests_add_no_writ
 #[tokio::test]
 async fn a_failing_platform_write_falls_back_to_the_message_and_the_consumer_stores_it() {
     let stack = stack_with(CpClientConfig::default()).await;
-    let (key, _) = stack.tenant("failing").await;
+    let (key, grant) = stack.tenant("failing").await;
     stack.cp.signature_writes_fail(503).await;
 
     let response = stack.chat(&key, chat()).await;
@@ -440,7 +440,7 @@ async fn a_failing_platform_write_falls_back_to_the_message_and_the_consumer_sto
     // Until the consumer stores the message there is nothing to read; then there is.
     let store = stack.cp.stored_signatures();
     assert_eq!(store.len(), 0);
-    store.put_rows(&rows);
+    store.put_rows(grant.workspace_id, &rows);
     read_signature(&stack, &key, &id, "ed25519").await;
 }
 

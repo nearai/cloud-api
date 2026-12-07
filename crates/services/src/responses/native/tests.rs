@@ -1128,12 +1128,13 @@ struct CredentialProbe(Mutex<Vec<Option<String>>>);
 impl crate::attestation::ports::AttestationServiceTrait for CredentialProbe {
     async fn get_chat_signature(
         &self,
+        owner: crate::attestation::SignatureOwner,
         chat_id: &str,
         signing_algo: Option<String>,
     ) -> Result<crate::attestation::SignatureLookupResult, crate::attestation::AttestationError>
     {
         crate::test_utils::MockAttestationService
-            .get_chat_signature(chat_id, signing_algo)
+            .get_chat_signature(owner, chat_id, signing_algo)
             .await
     }
     async fn store_chat_signature_from_provider(

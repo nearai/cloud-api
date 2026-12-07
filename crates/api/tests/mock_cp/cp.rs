@@ -201,31 +201,44 @@ pub fn signature_miss_fixture(client_disconnected: bool) -> Value {
 /// The signatures the mock platform has stored, one row per chat id and algorithm. Like the
 /// platform, the first write of a pair stays and a repeat is accepted without a change.
 #[derive(Clone, Default)]
-pub struct SignatureStore(Arc<Mutex<HashMap<(String, String), Value>>>);
+pub struct SignatureStore {
+    rows: Arc<Mutex<HashMap<(String, String), Value>>>,
+    workspaces: Arc<Mutex<HashMap<String, Uuid>>>,
+}
 
 impl SignatureStore {
+    fn register_workspace(&self, key: &str, workspace_id: Uuid) {
+        self.workspaces
+            .lock()
+            .unwrap()
+            .insert(key.to_owned(), workspace_id);
+    }
+
     /// Stores the rows of a write, keeping any row already there.
-    pub fn put_rows(&self, rows: &[Value]) {
-        let mut stored = self.0.lock().unwrap();
+    pub fn put_rows(&self, workspace: Uuid, rows: &[Value]) {
+        let mut stored = self.rows.lock().unwrap();
         for row in rows {
             let key = (
                 row["chat_id"].as_str().unwrap_or_default().to_string(),
                 row["signing_algo"].as_str().unwrap_or_default().to_string(),
             );
-            stored.entry(key).or_insert_with(|| row.clone());
+            stored.entry(key).or_insert_with(
+                || json!({"signature": row, "workspace_id": workspace, "stop_reason": null}),
+            );
         }
     }
 
-    pub fn get(&self, chat_id: &str, signing_algo: &str) -> Option<Value> {
-        self.0
+    fn lookup(&self, chat_id: &str, signing_algo: &str) -> Value {
+        self.rows
             .lock()
             .unwrap()
             .get(&(chat_id.to_string(), signing_algo.to_string()))
             .cloned()
+            .unwrap_or_else(|| signature_miss_fixture(false))
     }
 
     pub fn len(&self) -> usize {
-        self.0.lock().unwrap().len()
+        self.rows.lock().unwrap().len()
     }
 }
 
@@ -244,7 +257,16 @@ impl Respond for StoreWrites {
             Some(status) => ResponseTemplate::new(status),
             None => {
                 let rows: Vec<Value> = serde_json::from_slice(&request.body).unwrap_or_default();
-                self.store.put_rows(&rows);
+                let workspace = request
+                    .headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.strip_prefix("Bearer "))
+                    .and_then(|key| self.store.workspaces.lock().unwrap().get(key).copied());
+                let Some(workspace) = workspace else {
+                    return ResponseTemplate::new(401);
+                };
+                self.store.put_rows(workspace, &rows);
                 ResponseTemplate::new(204)
             }
         };
@@ -267,11 +289,7 @@ impl Respond for ReadStore {
             .find(|(name, _)| name == "signing_algo")
             .map(|(_, value)| value.into_owned())
             .unwrap_or_default();
-        let body = match self.0.get(chat_id, &algo) {
-            Some(row) => json!({"stop_reason": null, "signature": row}),
-            None => signature_miss_fixture(false),
-        };
-        ResponseTemplate::new(200).set_body_json(body)
+        ResponseTemplate::new(200).set_body_json(self.0.lookup(chat_id, &algo))
     }
 }
 
@@ -306,6 +324,7 @@ impl MockCp {
 
     /// `key` is valid and `grant` is the platform's answer for it.
     pub async fn grant(&self, key: &str, grant: &GrantFixture) {
+        self.signatures.register_workspace(key, grant.workspace_id);
         Self::authorized(key)
             .respond_with(ResponseTemplate::new(200).set_body_json(grant.json()))
             .mount(&self.server)
@@ -314,6 +333,7 @@ impl MockCp {
 
     /// `key` is valid, but the platform answers only after `delay`.
     pub async fn grant_after(&self, key: &str, grant: &GrantFixture, delay: Duration) {
+        self.signatures.register_workspace(key, grant.workspace_id);
         Self::authorized(key)
             .respond_with(
                 ResponseTemplate::new(200)
@@ -351,6 +371,7 @@ impl MockCp {
     /// The identity-scope answer (`?scope=identity`) for a key that is out of credit
     /// on the full check.
     pub async fn identity_only(&self, key: &str, grant: &GrantFixture) {
+        self.signatures.register_workspace(key, grant.workspace_id);
         Self::authorized(key)
             .and(query_param("scope", "identity"))
             .respond_with(ResponseTemplate::new(200).set_body_json(grant.json()))

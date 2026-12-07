@@ -242,6 +242,24 @@ pub async fn cleanup_usage_fixtures(
     Ok(())
 }
 
+/// Best-effort service teardown. A service still referenced by usage rows
+/// (for example when the owning organization's delete was refused) is left in
+/// place instead of failing the test.
+pub async fn cleanup_services(pool: &DbPool, service_ids: &[Uuid]) -> anyhow::Result<()> {
+    let client = pool.get().await?;
+    let service_ids = service_ids.to_vec();
+    if let Err(err) = client
+        .execute("DELETE FROM services WHERE id = ANY($1)", &[&service_ids])
+        .await
+    {
+        eprintln!(
+            "fixture cleanup skipped a delete: sqlstate={:?}",
+            err.code().map(|c| c.code())
+        );
+    }
+    Ok(())
+}
+
 fn pool_config() -> Config {
     let mut config = Config::new();
     config.host = Some(std::env::var("PGHOST").unwrap_or_else(|_| "localhost".to_string()));

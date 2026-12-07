@@ -18,6 +18,19 @@ pub async fn with_caller_credential<F: Future>(token: String, fut: F) -> F::Outp
     CALLER_CREDENTIAL.scope(token, fut).await
 }
 
+/// Run `fut` with `token` in scope when there is one, and as it is otherwise. For work
+/// that runs outside the request's scope (a spawned task, a response body polled by the
+/// server) and took the key with [`current_caller_credential`] while it still could.
+pub async fn with_optional_caller_credential<F: Future>(
+    token: Option<String>,
+    fut: F,
+) -> F::Output {
+    match token {
+        Some(token) => with_caller_credential(token, fut).await,
+        None => fut.await,
+    }
+}
+
 /// The end caller's API key in scope, if the request carries one.
 pub fn current_caller_credential() -> Option<String> {
     CALLER_CREDENTIAL.try_with(|token| token.clone()).ok()
@@ -67,6 +80,21 @@ mod tests {
         assert_eq!(carried.as_deref(), Some("sk-caller"));
         // Why the helper exists: a plain spawn drops the task-local.
         assert_eq!(plain, None);
+    }
+
+    #[tokio::test]
+    async fn a_key_taken_before_the_scope_ended_can_be_put_back() {
+        let taken = with_caller_credential("sk-caller".to_string(), async {
+            current_caller_credential()
+        })
+        .await;
+        assert_eq!(current_caller_credential(), None);
+        let back =
+            with_optional_caller_credential(taken, async { current_caller_credential() }).await;
+        assert_eq!(back.as_deref(), Some("sk-caller"));
+        let none =
+            with_optional_caller_credential(None, async { current_caller_credential() }).await;
+        assert_eq!(none, None);
     }
 
     #[tokio::test]

@@ -1,5 +1,6 @@
-//! The signature flow: a completed chat is signed, the signatures leave in the usage event
-//! (never to a local table), and a stored signature is read back from the platform with the
+//! The signature flow: a completed chat is signed, the signatures are written to the platform
+//! before the response ends (never to a local table; the usage event carries them only when
+//! that write fails, see `signature_sync`), and a stored signature is read back from the platform with the
 //! caller's own key. A missing signature is answered from the platform's disconnect flag, and a
 //! platform failure is a server error, never "not found". A transient platform failure is retried
 //! once inside the same request; a miss or a 4xx answer is asked exactly once.
@@ -13,7 +14,7 @@ use std::time::Duration;
 const SIGNATURE_PATH: &str = "/v1/internal/chat-signatures/";
 
 #[tokio::test]
-async fn a_completed_chat_publishes_its_signatures_in_the_usage_event() {
+async fn a_completed_chat_writes_its_signatures_to_the_platform_and_not_to_the_usage_event() {
     let stack = Stack::start().await;
     let (api_key, _) = stack.tenant("signer").await;
     let response = stack
@@ -25,11 +26,11 @@ async fn a_completed_chat_publishes_its_signatures_in_the_usage_event() {
     assert_eq!(response.status_code(), 200);
     let chat_id = response.json::<Value>()["id"].as_str().unwrap().to_string();
 
-    let usage = &stack.published(1).await[0]["usage"];
-    let signatures = usage["signatures"]
-        .as_array()
-        .expect("signatures ride on the event");
-    let algos: Vec<&str> = signatures
+    // One write, under the caller's key, with a signature per algorithm.
+    let writes = stack.cp.calls("PUT", "/v1/internal/chat-signatures").await;
+    assert_eq!(writes.len(), 1);
+    let rows: Vec<Value> = serde_json::from_slice(&writes[0].body).unwrap();
+    let algos: Vec<&str> = rows
         .iter()
         .map(|s| s["signing_algo"].as_str().unwrap())
         .collect();
@@ -37,12 +38,22 @@ async fn a_completed_chat_publishes_its_signatures_in_the_usage_event() {
         algos.contains(&"ecdsa") && algos.contains(&"ed25519"),
         "{algos:?}"
     );
-    for signature in signatures {
-        assert_eq!(signature["chat_id"], chat_id);
+    for row in &rows {
+        assert_eq!(row["chat_id"], chat_id);
         // Request hash and response hash, colon separated; never the content itself.
-        let text = signature["text"].as_str().unwrap();
+        let text = row["text"].as_str().unwrap();
         assert_eq!(text.split(':').count(), 2);
     }
+    assert_eq!(
+        stack
+            .cp
+            .bearers("PUT", "/v1/internal/chat-signatures")
+            .await,
+        vec![api_key]
+    );
+    // They are stored, so the event does not repeat them.
+    let usage = &stack.published(1).await[0]["usage"];
+    assert!(usage["signatures"].is_null(), "{usage}");
 }
 
 #[tokio::test]
@@ -126,6 +137,18 @@ async fn a_miss_without_a_disconnect_is_not_found() {
         .await;
 
     let response = read_signature(&stack, &api_key, "chatcmpl-absent").await;
+    assert_eq!(response.status_code(), 404, "{}", response.text());
+    assert!(response.json::<Value>().get("error_code").is_none());
+}
+
+#[tokio::test]
+async fn a_read_limited_miss_with_retry_after_is_the_retryable_not_found() {
+    let stack = Stack::start().await;
+    let (api_key, _) = stack.tenant("limited").await;
+    stack.cp.signature_read_limited("chatcmpl-limited").await;
+
+    let response = read_signature(&stack, &api_key, "chatcmpl-limited").await;
+    // The SDKs retry a 404: neither a 200 with an error body nor a server error.
     assert_eq!(response.status_code(), 404, "{}", response.text());
     assert!(response.json::<Value>().get("error_code").is_none());
 }

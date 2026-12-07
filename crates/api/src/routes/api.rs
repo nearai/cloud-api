@@ -1,18 +1,13 @@
-use crate::middleware::{auth_middleware, AuthState};
 use crate::ohttp_gateway::{OhttpAttestation, OhttpGateway};
-use axum::{middleware::from_fn_with_state, routing::get, Router};
 use services::{
     attestation::ports::AttestationServiceTrait, auth::AuthServiceTrait,
-    completions::CompletionServiceTrait, files::FileServiceTrait, models::ModelsServiceTrait,
-    organization::OrganizationServiceTrait, workspace::WorkspaceServiceTrait,
+    completions::CompletionServiceTrait, models::ModelsServiceTrait,
 };
 use std::sync::Arc;
 
 /// Application state shared across all route handlers
 #[derive(Clone)]
 pub struct AppState {
-    pub organization_service: Arc<dyn OrganizationServiceTrait + Send + Sync>,
-    pub workspace_service: Arc<dyn WorkspaceServiceTrait + Send + Sync>,
     pub completion_service: Arc<dyn CompletionServiceTrait>,
     pub models_service: Arc<dyn ModelsServiceTrait>,
     pub auth_service: Arc<dyn AuthServiceTrait>,
@@ -20,10 +15,8 @@ pub struct AppState {
     pub usage_service: Arc<dyn services::usage::UsageServiceTrait + Send + Sync>,
     /// Validates and prices a usage report that is published instead of stored.
     pub internal_usage_pricing: Arc<dyn services::usage::UsageServiceTrait + Send + Sync>,
-    pub files_service: Arc<dyn FileServiceTrait + Send + Sync>,
     pub inference_provider_pool: Arc<services::inference_provider_pool::InferenceProviderPool>,
     pub metrics_service: Arc<dyn services::metrics::MetricsServiceTrait>,
-    pub analytics_service: Arc<services::admin::AnalyticsService>,
     pub aml_service: Arc<services::aml::AmlService>,
     pub config: Arc<config::ApiConfig>,
     /// OHTTP gateway for RFC 9458 decapsulation/encapsulation. `None` when OHTTP_ENABLED is unset.
@@ -32,53 +25,4 @@ pub struct AppState {
     pub ohttp_attestation: Option<OhttpAttestation>,
     /// HTTP client used exclusively for OHTTP loopback requests to self.
     pub http_client: reqwest::Client,
-}
-
-// Import route handlers
-use crate::routes::{organizations::*, users::create_access_token};
-
-/// Build the complete API router with all management endpoints
-pub fn build_management_router(app_state: AppState, auth_state: AuthState) -> Router {
-    // Organization routes
-    let org_routes = Router::new()
-        .route("/", get(list_organizations).post(create_organization))
-        .route(
-            "/{id}/usage/balance",
-            get(crate::routes::usage::get_organization_balance),
-        )
-        .route(
-            "/{id}/usage/history",
-            get(crate::routes::usage::get_organization_usage_history),
-        )
-        .route(
-            "/{id}/usage/by-model",
-            get(crate::routes::usage::get_organization_usage_by_model),
-        )
-        .route(
-            "/{id}/usage/metrics",
-            get(crate::routes::usage::get_user_organization_metrics),
-        )
-        .route(
-            "/{id}/usage/timeseries",
-            get(crate::routes::usage::get_user_organization_timeseries),
-        );
-
-    // Refresh token routes (require refresh token authentication)
-    let refresh_token_routes = Router::new()
-        .route(
-            "/users/me/access-tokens",
-            axum::routing::post(create_access_token),
-        )
-        .with_state(app_state.clone())
-        .layer(from_fn_with_state(
-            auth_state.clone(),
-            crate::middleware::auth::refresh_middleware,
-        ));
-
-    // Combine all routes with appropriate auth middleware
-    Router::new()
-        .nest("/organizations", org_routes)
-        .with_state(app_state)
-        .layer(from_fn_with_state(auth_state, auth_middleware))
-        .merge(refresh_token_routes)
 }

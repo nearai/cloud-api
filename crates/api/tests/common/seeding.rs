@@ -27,11 +27,9 @@
 use super::db_setup::{self, MOCK_USER_ID};
 use super::usage_views;
 use api::models::{
-    AdminModelWithPricing, ApiKeyResponse, BatchUpdateModelApiRequest, Datacenter, DecimalPrice,
-    ModelArchitecture, ModelMetadata, ModelWithPricing, OrganizationResponse, ServiceResponse,
-    SpendLimit, UpdateOrganizationLimitsResponse,
+    AdminModelWithPricing, BatchUpdateModelApiRequest, Datacenter, DecimalPrice, ModelArchitecture,
+    ModelMetadata, ModelWithPricing, SpendLimit, UpdateOrganizationLimitsResponse,
 };
-use api::routes::workspaces::WorkspaceResponse;
 use database::models::{AdminAccessTokenPermission, UpdateModelPricingRequest};
 use database::repositories::admin_access_token::AdminAccessTokenRepository;
 use database::repositories::credit_allocation::settle_unfunded_usage;
@@ -47,6 +45,7 @@ use services::inference_provider_pool::InferenceProviderPool;
 use services::models::{ModelsServiceImpl, ModelsServiceTrait};
 use std::sync::{Arc, Mutex, Weak};
 use tokio::sync::OnceCell;
+use usage_views::{ApiKeyResponse, OrganizationResponse, WorkspaceResponse};
 use uuid::Uuid;
 
 static SEED_DB: OnceCell<Arc<Database>> = OnceCell::const_new();
@@ -184,7 +183,6 @@ pub async fn seed_organization(session_id: &str) -> OrganizationResponse {
         description: Some(description),
         owner_id: owner_id.to_string(),
         settings: settings.unwrap_or_default(),
-        role: api::models::MemberRole::Owner,
         is_active,
         created_at,
         updated_at,
@@ -450,6 +448,26 @@ pub async fn seed_api_key(workspace_id: &str, name: String, session_id: &str) ->
         deleted_at: api_key.deleted_at,
         usage: Some(price(api_key.usage)),
     }
+}
+
+/// Set the spend limit of an API key created by seeding, in nano-dollars. Call it before the
+/// key's first request: the authenticated key is cached after that.
+pub async fn seed_api_key_spend_limit(api_key_id: &str, amount_nano_dollars: i64) {
+    let database = seed_database().await;
+    let api_key_id = Uuid::parse_str(api_key_id).expect("API key id must be a UUID");
+    let client = database
+        .pool()
+        .get()
+        .await
+        .expect("Failed to get database connection");
+    let updated = client
+        .execute(
+            "UPDATE api_keys SET spend_limit = $1 WHERE id = $2",
+            &[&amount_nano_dollars, &api_key_id],
+        )
+        .await
+        .expect("Failed to seed API key spend limit");
+    assert_eq!(updated, 1, "API key not found: {api_key_id}");
 }
 
 fn usd_price(amount: i64) -> DecimalPrice {
@@ -1062,48 +1080,6 @@ pub async fn seed_list_models_page(
         })
         .collect();
     (models, total)
-}
-
-/// The `web_search` platform service. Created with `cost_per_unit` = 1_000_000 nano-USD per
-/// request when absent; an existing row is never overwritten.
-pub async fn seed_web_search_service() -> ServiceResponse {
-    let database = seed_database().await;
-    let client = database
-        .pool()
-        .get()
-        .await
-        .expect("Failed to get database connection");
-    let service_name = "web_search";
-    client
-        .execute(
-            "INSERT INTO services (service_name, display_name, description, unit, cost_per_unit)
-             VALUES ($1, 'Web Search', 'Web search', 'request', 1000000)
-             ON CONFLICT (service_name) DO NOTHING",
-            &[&service_name],
-        )
-        .await
-        .expect("Failed to seed web_search service");
-    let row = client
-        .query_one(
-            "SELECT id, service_name, display_name, description, unit, cost_per_unit,
-                    is_active, created_at, updated_at
-             FROM services WHERE service_name = $1",
-            &[&service_name],
-        )
-        .await
-        .expect("web_search service must exist after seeding");
-    ServiceResponse {
-        id: row.get("id"),
-        service_name: row.get("service_name"),
-        display_name: row.get("display_name"),
-        description: row.get("description"),
-        unit: serde_json::from_value(serde_json::Value::String(row.get("unit")))
-            .expect("service unit must be a known unit"),
-        cost_per_unit: row.get("cost_per_unit"),
-        is_active: row.get("is_active"),
-        created_at: row.get("created_at"),
-        updated_at: row.get("updated_at"),
-    }
 }
 
 /// An `adm_` admin access token for the user with this email, which must be on the test

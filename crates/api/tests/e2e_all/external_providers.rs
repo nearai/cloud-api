@@ -288,24 +288,9 @@ async fn test_external_provider_billing_recorded() {
     // Wait for async usage recording
     tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
 
-    // Query billing costs
-    let billing_response = server
-        .post("/v1/billing/costs")
-        .add_header("Authorization", format!("Bearer {api_key}"))
-        .json(&serde_json::json!({
-            "requestIds": [inference_uuid]
-        }))
-        .await;
-
-    assert_eq!(billing_response.status_code(), 200);
-
-    let body: serde_json::Value = billing_response.json();
-    let requests = body["requests"].as_array().unwrap();
-    assert_eq!(requests.len(), 1, "Should return 1 cost entry");
-
-    let cost_entry = &requests[0];
+    // The recorded cost
     assert!(
-        cost_entry["costNanoUsd"].as_i64().unwrap() > 0,
+        usage_oracle::billed_cost(&org.id, inference_uuid).await > 0,
         "External provider completion should have positive cost"
     );
 }
@@ -590,20 +575,12 @@ async fn test_external_model_completion_tracks_usage() {
     // Wait for async usage recording
     tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
 
-    // Check organization usage was updated (requires session auth, not API key auth)
-    let session_id = get_session_id();
-    let usage_response = server
-        .get(format!("/v1/organizations/{}/usage/balance", org.id).as_str())
-        .add_header("Authorization", format!("Bearer {session_id}"))
-        .add_header("User-Agent", MOCK_USER_AGENT)
-        .await;
-
-    assert_eq!(usage_response.status_code(), 200);
-
-    let usage: serde_json::Value = usage_response.json();
+    // Check organization usage was updated
+    let total_tokens = usage_oracle::organization_balance(&org.id)
+        .await
+        .total_tokens;
 
     // Verify usage was tracked
-    let total_tokens = usage["total_tokens"].as_i64().unwrap_or(0);
     assert!(
         total_tokens > 0,
         "Should have recorded token usage after completions"
@@ -852,10 +829,7 @@ fn gemini_thinking_usage_metadata(candidates: i32) -> serde_json::Value {
 /// usage entry.
 async fn gemini_thinking_completion(
     stream: bool,
-) -> (
-    serde_json::Value,
-    api::routes::usage::UsageHistoryEntryResponse,
-) {
+) -> (serde_json::Value, usage_oracle::UsageHistoryEntry) {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -966,16 +940,7 @@ async fn gemini_thinking_completion(
 
     // Usage is recorded asynchronously.
     tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
-    let history = server
-        .get(&format!(
-            "/v1/organizations/{}/usage/history?limit=1&offset=0",
-            org.id
-        ))
-        .add_header("Authorization", format!("Bearer {}", get_session_id()))
-        .add_header("User-Agent", MOCK_USER_AGENT)
-        .await;
-    assert_eq!(history.status_code(), 200, "usage history should succeed");
-    let history: api::routes::usage::UsageHistoryResponse = history.json();
+    let history = usage_oracle::usage_history(&org.id, 1, 0).await;
     let entry = history
         .data
         .into_iter()

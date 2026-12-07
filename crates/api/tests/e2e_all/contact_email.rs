@@ -67,16 +67,18 @@ async fn new_user(database: &Arc<Database>) -> (String, Uuid, String) {
     .await
 }
 
-async fn personal_org_id(server: &axum_test::TestServer, session: &str) -> String {
-    let response = server
-        .get("/v1/organizations")
-        .add_header("Authorization", format!("Bearer {session}"))
-        .add_header("User-Agent", MOCK_USER_AGENT)
-        .await;
-    assert_eq!(response.status_code(), 200, "{}", response.text());
-    response.json::<serde_json::Value>()["organizations"][0]["id"]
-        .as_str()
+/// The organization a signed-up user was given at signup (the one they joined first).
+async fn personal_org_id(database: &Arc<Database>, user_id: Uuid) -> String {
+    let client = database.pool().get().await.unwrap();
+    client
+        .query_one(
+            "SELECT organization_id FROM organization_members
+             WHERE user_id = $1 ORDER BY joined_at, organization_id LIMIT 1",
+            &[&user_id],
+        )
+        .await
         .expect("personal org")
+        .get::<_, Uuid>("organization_id")
         .to_string()
 }
 
@@ -246,8 +248,8 @@ async fn notification_recipients_skip_placeholder_users_and_use_the_contact_emai
     let account_id = new_account_id();
     let (wallet_session, wallet_user) = near_login(&auth, &account_id).await;
     let (email_session, email_user, login_address) = new_user(&database).await;
-    for session in [&wallet_session, &email_session] {
-        let org_id = personal_org_id(&server, session).await;
+    for (session, user_id) in [(&wallet_session, wallet_user), (&email_session, email_user)] {
+        let org_id = personal_org_id(&database, user_id).await;
         let workspaces = list_workspaces_with_session(&server, org_id.clone(), session).await;
         let workspace = workspaces.first().unwrap();
         let api_key = create_api_key_in_workspace_with_session(
@@ -304,37 +306,4 @@ async fn notification_recipients_skip_placeholder_users_and_use_the_contact_emai
     expected.sort();
     assert_eq!(deprecation, expected);
     assert_eq!(pricing, expected);
-}
-
-#[test]
-fn openapi_documents_the_contact_email_fields() {
-    use utoipa::OpenApi;
-
-    let spec = serde_json::to_value(api::openapi::ApiDoc::openapi()).unwrap();
-    let schemas = &spec["components"]["schemas"];
-    for (schema, fields) in [
-        (
-            "UserResponse",
-            [
-                "contact_email",
-                "contact_email_verified",
-                "needs_contact_email",
-            ],
-        ),
-        (
-            "AdminUserResponse",
-            [
-                "contact_email",
-                "contact_email_verified_at",
-                "email_opt_in_at",
-            ],
-        ),
-    ] {
-        for field in fields {
-            assert!(
-                schemas[schema]["properties"][field].is_object(),
-                "{schema}.{field} is missing from the OpenAPI document"
-            );
-        }
-    }
 }

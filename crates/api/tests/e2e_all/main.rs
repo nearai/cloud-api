@@ -15,17 +15,14 @@ mod admin_provider_attribution_support;
 mod admin_retired_routes;
 mod admin_token_permissions;
 mod anthropic_signatures;
-mod api_key_usage_hourly;
 mod api_keys;
 mod attestation_auth;
 mod attestation_report_params;
 mod audio_image;
 mod audio_transcriptions;
-mod auth_tokens;
 mod auto_redact;
 mod auto_redact_adversarial;
 mod backend_output_limits;
-mod billing_and_models;
 mod billing_record_characterization;
 mod body_hash_limit;
 mod chat_encryption;
@@ -37,11 +34,9 @@ mod contact_email;
 mod credit_types;
 mod database_encryption;
 mod deser_error_envelope;
-mod duplicate_names;
 mod embeddings;
 mod error_msg;
 mod external_providers;
-mod files;
 mod first_stream_event;
 mod function_tools;
 mod general;
@@ -56,16 +51,12 @@ mod model_deprecation_headers;
 mod model_pricing_notices;
 mod model_routes;
 mod multiturn_tools;
-mod near_auth;
-mod oauth_account_linking;
 mod oauth_frontend_callback;
 mod openai_tiered_pricing;
 mod openrouter_compat;
 mod openrouter_params;
 mod organization_deactivation;
-mod organization_membership_order;
 mod organization_model_access;
-mod pagination_validation;
 mod patroni_failover;
 mod privacy_classify;
 mod privacy_redact;
@@ -93,15 +84,11 @@ mod tinfoil_provider;
 mod unlisted_models;
 mod usage_admission;
 mod usage_chat_completions;
-mod usage_history_bounds;
-mod usage_history_filters;
 mod usage_hourly;
 mod usage_provider_attribution;
 mod usage_recording;
 mod usage_responses;
 mod usage_sink_routes;
-mod vpc_login_removed;
-mod workspace_change_permissions;
 /// Run by nextest's setup script after this E2E binary has already been built.
 /// Keeping bootstrap in the same binary avoids a second cold compile/link in CI.
 #[tokio::test]
@@ -176,5 +163,3 @@ fn no_proxy_with_loopback() -> String {
 
     entries.join(",")
 }
-
-mod credit_transfers;

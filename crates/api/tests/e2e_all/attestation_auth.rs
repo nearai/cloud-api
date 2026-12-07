@@ -125,7 +125,7 @@ async fn test_attestation_report_invalid_key_returns_401() {
 /// A revoked (deleted) API key must return 401.
 #[tokio::test]
 async fn test_attestation_report_revoked_key_returns_401() {
-    let server = setup_test_server().await;
+    let (server, database) = setup_test_server_with_database().await;
     let model = setup_qwen_model(&server).await;
     let org = setup_org_with_credits(&server, 10_000_000_000i64).await;
     let workspaces = list_workspaces(&server, org.id.clone()).await;
@@ -137,17 +137,18 @@ async fn test_attestation_report_revoked_key_returns_401() {
     )
     .await;
     let api_key = api_key_resp.key.clone().unwrap();
+    let api_key_id = uuid::Uuid::parse_str(&api_key_resp.id).unwrap();
 
-    // Revoke the key before it is ever used.
-    let delete_response = server
-        .delete(&format!(
-            "/v1/workspaces/{}/api-keys/{}",
-            workspace.id, api_key_resp.id
-        ))
-        .add_header("Authorization", format!("Bearer {}", get_session_id()))
-        .add_header("User-Agent", MOCK_USER_AGENT)
-        .await;
-    assert_eq!(delete_response.status_code(), 204);
+    // Revoke the key (soft delete) before it is ever used.
+    let client = database.pool().get().await.unwrap();
+    let updated = client
+        .execute(
+            "UPDATE api_keys SET deleted_at = NOW() WHERE id = $1 AND deleted_at IS NULL",
+            &[&api_key_id],
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated, 1, "expected to revoke exactly one API key row");
 
     let response = server
         .get(&report_url(&model))
@@ -291,21 +292,7 @@ async fn test_attestation_report_creates_no_usage_records() {
     // Allow any (incorrectly) spawned background usage recording to land.
     tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
 
-    let history_resp = server
-        .get(&format!(
-            "/v1/organizations/{}/usage/history?limit=10&offset=0",
-            org.id
-        ))
-        .add_header("Authorization", format!("Bearer {}", get_session_id()))
-        .add_header("User-Agent", MOCK_USER_AGENT)
-        .await;
-    assert_eq!(
-        history_resp.status_code(),
-        200,
-        "usage history should succeed: {}",
-        history_resp.text()
-    );
-    let history: api::routes::usage::UsageHistoryResponse = history_resp.json();
+    let history = usage_oracle::usage_history(&org.id, 10, 0).await;
     assert!(
         history.data.is_empty(),
         "attestation report retrieval must not create usage records, found: {:?}",

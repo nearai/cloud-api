@@ -333,7 +333,13 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/v1/chat/completions"))
             .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_millis(1250)))
-            .expect(2)
+            .expect(1)
+            .mount(&backend)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/slow"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(4)))
+            .expect(1)
             .mount(&backend)
             .await;
 
@@ -346,18 +352,29 @@ mod tests {
             )
             .await
             .unwrap();
+        assert_eq!(response.status(), 200);
+        response.bytes().await.unwrap();
+
         let error = fleet
             .send_ephemeral(
-                "/v1/chat/completions",
+                "/slow",
                 request_headers(&key),
                 bytes::Bytes::new(),
-                Duration::from_millis(250),
+                Duration::from_secs(2),
             )
             .await
             .unwrap_err();
 
-        assert_eq!(response.status(), 200);
-        assert!(matches!(error, CompletionError::Timeout { .. }));
+        assert!(
+            matches!(
+                error,
+                CompletionError::Timeout {
+                    timeout_seconds: 2,
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
         assert_eq!(fleet.ephemeral_route(&key), Some(None));
         backend.verify().await;
     }

@@ -48,6 +48,26 @@ class ScanText(unittest.TestCase):
         self.assertFalse(flagged("#[cfg(test)]\nmod tests {\n fn f() { debug!(request = ?request); }\n}\n"))
 
 
+class MessageAfterFields(unittest.TestCase):
+    def test_message_is_the_first_positional_literal(self):
+        for code in [
+            'tracing::info!(target: "provider", "request {request:?}");',
+            'tracing::error!(error_kind = "provider", "failed: {request}");',
+            'tracing::warn!(target: "a", stage = "b", "body {:?}", body);',
+            'tracing::event!(target: "a", tracing::Level::INFO, "got {payload:?}");',
+        ]:
+            self.assertTrue(flagged(code), code)
+        self.assertTrue(flagged('tracing::info!("request {request:?}");'))
+
+    def test_clean_message_after_fields_passes(self):
+        for code in [
+            'tracing::info!(target: "provider", "request finished");',
+            'tracing::error!(error_kind = "provider", status = 502, "failed");',
+            'tracing::info!(target: "provider", model = %request.model, "done");',
+        ]:
+            self.assertFalse(flagged(code), code)
+
+
 class MoreSinks(unittest.TestCase):
     def test_flags_print_macros_spans_and_field_wrappers(self):
         for code in [

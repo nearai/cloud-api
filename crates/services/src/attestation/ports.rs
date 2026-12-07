@@ -142,6 +142,17 @@ pub trait AttestationRepository: Send + Sync {
         Ok(())
     }
 
+    /// [`Self::add_chat_signatures`] under the short deadline of a write that has a
+    /// fallback (the usage message). A backend with no such deadline stores as usual.
+    async fn add_chat_signatures_bounded(
+        &self,
+        owner: SignatureOwner,
+        chat_id: &str,
+        signatures: Vec<ChatSignature>,
+    ) -> Result<(), AttestationError> {
+        self.add_chat_signatures(owner, chat_id, signatures).await
+    }
+
     /// The signature stored for `owner`, `chat_id` and algorithm. Rows without
     /// an owner and rows belonging to another owner are reported as missing.
     async fn get_chat_signature(

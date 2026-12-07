@@ -204,6 +204,9 @@ where
     /// signature fetch runs while the response body is polled, after the
     /// request's own scope has ended.
     tracing_context: Option<inference_providers::tracing_context::TracingContext>,
+    /// The caller's API key, captured with the ids above: the signature write at the end
+    /// of the stream runs outside the request's scope and is made with this key.
+    caller_credential: Option<String>,
 }
 
 impl<S> InterceptStream<S>
@@ -300,6 +303,11 @@ where
                 }
             }
         };
+        // The write of the signature is made with the caller's own key.
+        let store = crate::caller_credential::with_optional_caller_credential(
+            self.caller_credential.clone(),
+            store,
+        );
         // Re-enter the request's ids so the fetch carries them upstream.
         match self.tracing_context {
             Some(context) => Box::pin(inference_providers::tracing_context::with_tracing_context(
@@ -2183,6 +2191,7 @@ impl CompletionServiceImpl {
             provider_service_tier: None,
             latency_reporter,
             tracing_context: inference_providers::tracing_context::current_tracing_context(),
+            caller_credential: crate::caller_credential::current_caller_credential(),
         };
         Box::pin(intercepted_stream)
     }
@@ -2693,43 +2702,6 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
         let backend_latency = provider_start_time.elapsed();
         let queue_time = provider_start_time.duration_since(service_start_time);
 
-        // Store a model-side signature only when the API route returns the
-        // provider's exact bytes. Routes that rewrite the public response
-        // store a Gateway signature after the final bytes are available.
-        if model.attestation_supported && !request.skip_provider_chat_signature {
-            let attestation_service = self.attestation_service.clone();
-            let chat_id = response_with_bytes.response.id.clone();
-            let model_name = model.model_name.clone();
-            let owner = crate::attestation::SignatureOwner {
-                organization_id,
-                workspace_id: request.workspace_id,
-            };
-            // The usage record of this chat waits for the signature.
-            let ticket = crate::usage_sink::expect_signature(organization_id, chat_id.as_str());
-            inference_providers::tracing_context::spawn_with_tracing_context(
-                async move {
-                    let _ticket = ticket;
-                    match attestation_service
-                        .store_chat_signature_from_provider(owner, chat_id.as_str())
-                        .await
-                    {
-                        Err(e) => {
-                            tracing::error!(
-                                %organization_id,
-                                model = %model_name,
-                                error_kind = e.kind(),
-                                "Failed to store chat signature"
-                            );
-                        }
-                        Ok(()) => {
-                            tracing::debug!("Stored chat signature");
-                        }
-                    }
-                }
-                .instrument(tracing::Span::current()),
-            );
-        }
-
         // Record metrics with low-cardinality tags only
         let metrics_service = self.metrics_service.clone();
         let input_tokens = response_with_bytes.response.usage.prompt_tokens;
@@ -2817,7 +2789,11 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
                 }
             });
 
-        crate::usage_sink::record(
+        // Made before the signature wait and kept: a client that leaves during the wait
+        // drops this future, and the kept record is then sent in the background, so the
+        // usage of a finished inference is recorded once either way. After the wait the
+        // record goes where it would have gone without it.
+        let (recorded, deferral) = crate::usage_sink::defer_usage(crate::usage_sink::record(
             usage_service.as_ref(),
             RecordUsageServiceRequest {
                 budget_id,
@@ -2854,9 +2830,77 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
             },
             minted_inference_id,
             &model.model_name,
-        )
-        .await
-        .map_err(|e| {
+        ))
+        .await;
+
+        // Store a model-side signature only when the API route returns the
+        // provider's exact bytes. Routes that rewrite the public response
+        // store a Gateway signature after the final bytes are available.
+        if model.attestation_supported && !request.skip_provider_chat_signature {
+            let attestation_service = self.attestation_service.clone();
+            let chat_id = response_with_bytes.response.id.clone();
+            let model_name = model.model_name.clone();
+            let owner = crate::attestation::SignatureOwner {
+                organization_id,
+                workspace_id: request.workspace_id,
+            };
+            // The usage record of this chat waits for the signature.
+            let ticket = crate::usage_sink::expect_signature(organization_id, chat_id.as_str());
+            // The signature is stored before the response is returned, so a client that
+            // fetches it as soon as it has the response finds it. The task is awaited,
+            // and runs to its end if the client leaves first. The fetch has the deadline
+            // a stream's end has.
+            let store = async move {
+                let _ticket = ticket;
+                match tokio::time::timeout(
+                    STREAM_SIGNATURE_STORE_TIMEOUT,
+                    attestation_service
+                        .store_stream_chat_signature_from_provider(owner, chat_id.as_str()),
+                )
+                .await
+                {
+                    Ok(Ok(())) => {
+                        tracing::debug!("Stored chat signature");
+                    }
+                    Ok(Err(e)) => {
+                        tracing::error!(
+                            %organization_id,
+                            model = %model_name,
+                            error_kind = e.kind(),
+                            "Failed to store chat signature"
+                        );
+                    }
+                    Err(_elapsed) => {
+                        tracing::error!(
+                            %organization_id,
+                            model = %model_name,
+                            error_kind = "signature_store_timeout",
+                            "Failed to store chat signature"
+                        );
+                        // A timeout cancels the store before it releases the routing pin.
+                        attestation_service
+                            .release_chat_signature_pin(chat_id.as_str())
+                            .await;
+                    }
+                }
+            }
+            .instrument(tracing::Span::current());
+            let stored = inference_providers::tracing_context::spawn_with_tracing_context(
+                crate::caller_credential::with_optional_caller_credential(
+                    crate::caller_credential::current_caller_credential(),
+                    store,
+                ),
+            );
+            if stored.await.is_err() {
+                tracing::error!(%organization_id, "Chat signature task failed");
+            }
+        }
+
+        let recorded = match recorded {
+            Ok(()) => deferral.release(usage_service.as_ref()).await,
+            Err(e) => Err(e),
+        };
+        recorded.map_err(|e| {
             let err = ports::CompletionError::InternalError(format!("Failed to record usage: {e}"));
             self.record_error(&err, Some(&model.model_name));
             err
@@ -3310,6 +3354,7 @@ mod tests {
             provider_service_tier: None,
             latency_reporter: None,
             tracing_context: None,
+            caller_credential: None,
         }
     }
 
@@ -4505,6 +4550,7 @@ mod tests {
             provider_service_tier: None,
             latency_reporter: None,
             tracing_context: None,
+            caller_credential: None,
         };
 
         // Consume both provider chunks, then verify the usage dimensions captured
@@ -4692,6 +4738,7 @@ mod tests {
             provider_service_tier: None,
             latency_reporter: None,
             tracing_context: None,
+            caller_credential: None,
         };
         let _ = intercept_stream.collect::<Vec<_>>().await;
         // Wait for the fire-and-forget usage/metrics task spawned in Drop to finish.
@@ -4862,6 +4909,7 @@ mod tests {
             provider_service_tier: None,
             latency_reporter: None,
             tracing_context: None,
+            caller_credential: None,
         };
 
         // Consume the stream
@@ -5004,6 +5052,7 @@ mod tests {
             provider_service_tier: None,
             latency_reporter: None,
             tracing_context: None,
+            caller_credential: None,
         };
 
         let _ = intercept_stream.collect::<Vec<_>>().await;
@@ -5226,6 +5275,7 @@ mod tests {
                 provider_service_tier: None,
                 latency_reporter: None,
                 tracing_context: None,
+                caller_credential: None,
             };
             // InterceptStream goes out of scope here and Drop is called
         }

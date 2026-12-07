@@ -59,40 +59,47 @@ pub(super) async fn finalize(
     tokens: i64,
     served: PrivacyResponse,
 ) -> Response {
-    services::detached::spawn_tracked(async move {
-        // With a usage queue the receipt is stored first: it leaves in the usage message
-        // of this response.
-        let receipts_first = services::usage_sink::carries_signatures();
-        if receipts_first {
-            store_receipt(&state, &api_key, endpoint, &served).await;
-        }
-        if let Err(response) = settle_privacy_usage(
-            &state,
-            &api_key,
-            model_id,
-            &model_name,
-            endpoint,
-            tokens,
-            &served.identity,
-        )
-        .await
-        {
-            return response;
-        }
-        if !receipts_first {
-            store_receipt(&state, &api_key, endpoint, &served).await;
-        }
-        Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, "application/json")
-            .header(
-                HEADER_INFERENCE_ID,
-                served.identity.inference_id.to_string(),
-            )
-            .header(header::ACCESS_CONTROL_EXPOSE_HEADERS, HEADER_INFERENCE_ID)
-            .body(Body::from(served.body))
-            .unwrap_or_else(|_| finalization_error())
-    })
+    // The finalizer runs in its own task: the receipt write needs the caller's key.
+    let caller_credential = services::caller_credential::current_caller_credential();
+    services::detached::spawn_tracked(
+        services::caller_credential::with_optional_caller_credential(
+            caller_credential,
+            async move {
+                // With a usage queue the receipt is stored first: it leaves in the usage message
+                // of this response.
+                let receipts_first = services::usage_sink::carries_signatures();
+                if receipts_first {
+                    store_receipt(&state, &api_key, endpoint, &served).await;
+                }
+                if let Err(response) = settle_privacy_usage(
+                    &state,
+                    &api_key,
+                    model_id,
+                    &model_name,
+                    endpoint,
+                    tokens,
+                    &served.identity,
+                )
+                .await
+                {
+                    return response;
+                }
+                if !receipts_first {
+                    store_receipt(&state, &api_key, endpoint, &served).await;
+                }
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(
+                        HEADER_INFERENCE_ID,
+                        served.identity.inference_id.to_string(),
+                    )
+                    .header(header::ACCESS_CONTROL_EXPOSE_HEADERS, HEADER_INFERENCE_ID)
+                    .body(Body::from(served.body))
+                    .unwrap_or_else(|_| finalization_error())
+            },
+        ),
+    )
     .await
     .unwrap_or_else(|_| finalization_error())
 }

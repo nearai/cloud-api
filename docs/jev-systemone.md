@@ -190,7 +190,7 @@ alias warning is injected into the body:
   new unique ID. Request-tracing headers such as `x-typesafe-request-id` are
   not used. IDs are opaque strings, limited to 1–255 bytes and valid HTTP
   header values. URL-encode the ID as a single path segment for signature lookup.
-- `Inference-Id`: UUID derived from that generation ID, used by `/v1/billing/costs`.
+- `Inference-Id`: UUID derived from that generation ID, recorded as the `inference_id` of the request's usage.
 - `X-Serving-Provider`: actual serving tier, using the shared `near` / `chutes` /
   `non-attested` header values (`chutes` is the existing attested-third-party label).
 - `X-Model-Alias-Resolved`: present when a catalog alias resolves. Set
@@ -259,10 +259,6 @@ No live TypeSafe or OpenRouter call is needed:
 ```sh
 cargo test -p inference_providers systemone --locked
 cargo test -p api --lib systemone --locked
-DEV=true \
-  TEST_DATABASE_NAME=cloud_api_jev_e2e cargo nextest run -p api --test e2e_all --locked -E 'test(systemone)'
 ```
 
-Configure the test database through the existing `DATABASE_*` environment
-variables. `DEV=true` permits ephemeral signing keys in debug test builds.
 These tests do not assert real hardware attestation.

@@ -1,4 +1,3 @@
-use crate::service_usage::ports::ServiceUnit;
 use async_trait::async_trait;
 
 /// Request to update model pricing and metadata
@@ -180,18 +179,6 @@ pub struct ModelHistoryEntry {
     pub changed_by_user_email: Option<String>,
     pub change_reason: Option<String>,
     pub created_at: jiff::Timestamp,
-}
-
-/// Organization information for user listing (earliest organization with spend limit and usage)
-#[derive(Debug, Clone)]
-pub struct UserOrganizationInfo {
-    pub id: uuid::Uuid,
-    pub name: String,
-    pub description: Option<String>,
-    pub spend_limit: Option<i64>, // Amount in nano-dollars (scale 9)
-    pub total_spent: Option<i64>, // Amount in nano-dollars (scale 9)
-    pub total_requests: Option<i64>,
-    pub total_tokens: Option<i64>,
 }
 
 /// One affected admin membership row. The service deduplicates sends by
@@ -413,14 +400,6 @@ pub struct ModelAccessGrant {
     pub granted_by_user_email: Option<String>,
 }
 
-#[derive(Debug, thiserror::Error)]
-pub enum AdminError {
-    #[error("Analytics query exceeded its statement budget")]
-    Timeout,
-    #[error("Internal error: {0}")]
-    InternalError(String),
-}
-
 /// Outcome of a `deprecate_model` operation.
 #[derive(Debug, Clone)]
 pub struct DeprecateModelOutcome {
@@ -509,9 +488,8 @@ pub trait AdminRepository: Send + Sync {
     ///
     /// Idempotent per batch: if rows for `batch_id` already exist, returns
     /// them without inserting. If another open (pending/applying) change
-    /// exists for any model, fails the transaction with
-    /// [`AdminError::PricingChangeConflict`] semantics (unique violation on
-    /// the partial index); callers map that to a 409.
+    /// exists for any model, fails the transaction with a unique violation on
+    /// the partial index.
     async fn insert_scheduled_pricing_changes(
         &self,
         batch_id: uuid::Uuid,
@@ -593,19 +571,4 @@ pub trait AdminRepository: Send + Sync {
         organization_id: uuid::Uuid,
         revoked_by_user_id: Option<uuid::Uuid>,
     ) -> Result<bool, anyhow::Error>;
-}
-
-/// Platform service info (for admin CRUD)
-#[derive(Debug, Clone)]
-pub struct PlatformServiceInfo {
-    pub id: uuid::Uuid,
-    pub service_name: String,
-    pub display_name: String,
-    pub description: Option<String>,
-    pub unit: ServiceUnit,
-    /// Price per unit in nano-USD (scale 9).
-    pub cost_per_unit: i64,
-    pub is_active: bool,
-    pub created_at: jiff::Timestamp,
-    pub updated_at: jiff::Timestamp,
 }

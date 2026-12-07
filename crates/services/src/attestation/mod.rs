@@ -60,7 +60,6 @@ use crate::{
     inference_provider_pool::InferenceProviderPool,
     metrics::MetricsServiceTrait,
     models::{ModelResolveCache, ModelsRepository},
-    usage::UsageRepository,
 };
 
 pub struct AttestationService {
@@ -72,7 +71,6 @@ pub struct AttestationService {
     /// the request path uses.
     pub model_resolve_cache: ModelResolveCache,
     pub metrics_service: Arc<dyn MetricsServiceTrait>,
-    pub usage_repository: Arc<dyn UsageRepository>,
     pub vpc_info: Option<VpcInfo>,
     pub tls_cert_fingerprint: Option<String>,
     ed25519_signing_key: Arc<SigningKey>,

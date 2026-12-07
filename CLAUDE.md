@@ -8,7 +8,7 @@ Guidance for Claude Code and other agents working in this repository. Topic rule
 
 ## Privacy comes first
 
-This service runs in a Trusted Execution Environment, and customer trust depends on never exposing customer data. **IMPORTANT: before adding or changing any log, metric label, or `Debug` output, follow `.claude/rules/privacy-logging.md`.** It defines what may be logged (IDs, counts, latencies, error codes) and what never may (credentials and customer content).
+This service runs in a Trusted Execution Environment, and customer trust depends on never exposing customer data. **IMPORTANT: before adding or changing any log, metric label, or `Debug` output, follow `.claude/rules/privacy-logging.md`.** It defines what may be logged (IDs, counts, latencies, error codes) and what never may (credentials and customer content). Customer content also never goes in an outbound call other than to the inference provider; `scripts/check_zdr_logging.py` and the canary test in `crates/api/tests/mock_cp/` enforce it.
 
 Also: API keys and session tokens are SHA-256 hashed before storage, customer data is encrypted at rest and in transit, authentication flows use HTTPS/TLS, and secrets never go into the repository.
 
@@ -19,8 +19,10 @@ Also: API keys and session tokens are SHA-256 hashed before storage, customer da
 ## Project overview
 
 NEAR AI Cloud API is a Rust multi-tenant AI inference platform running in a TEE:
-- **Management plane** (session/OAuth auth): organizations, workspaces, users, API key administration.
 - **Data plane** (API key auth): OpenAI-compatible inference with streaming.
+- **Admin plane** (admin tokens or admin sessions): platform administration under `/v1/admin/*`.
+
+Account, organization, workspace, API key, usage balance and history, credit transfer, billing cost, sign-in and access-token endpoints are served by cloud-platform at the same paths. Here they answer a static `410 Gone` (`routes::unsupported::removed_read_routes` and `removed_write_routes`) without authentication or database access. The Files endpoints (`/v1/files*`) are not registered and answer the generic `404`.
 
 ## Commands
 
@@ -33,11 +35,12 @@ cargo fmt --all -- --check              # CI format check
 cargo clippy --all-targets --all-features -- -D warnings   # CI lint
 bash scripts/check_dep_guards.sh        # CI dependency guards
 cargo nextest run --lib --bins          # unit tests
-cargo nextest run --test e2e_all -E 'test(responses_stateless)'   # stateless Responses coverage
-cargo nextest run --test e2e_all        # database-backed e2e (needs PostgreSQL)
-cargo nextest run --test e2e_all -E 'test(/^module_name::test_name$/)'   # one e2e test
-TEST_DATABASE_NAME=platform_api_e2e_local cargo nextest run --test e2e_all   # per-checkout e2e DB
+cargo test -p database --test patroni_failover   # failover regression (needs PostgreSQL)
 cargo nextest run --test integration_tests   # vLLM integration (needs a vLLM server)
+cargo nextest run -p api --test e2e_mock_cp  # mock cloud-platform e2e, no PostgreSQL (must be nextest: process-wide state)
+python3 scripts/check_zdr_logging.py         # logging tripwire (CI lint)
+python3 -B -m unittest discover -s scripts/tests   # tests for the CI scripts
+python3 scripts/affected_crates.py --paths-file <file>   # crates a change reaches (CI test selection)
 ```
 
 Local PostgreSQL for tests:
@@ -55,6 +58,7 @@ crates/
 ├── api/                  # HTTP routes and server (Axum)
 ├── services/             # domain logic; each domain declares its traits in ports.rs
 ├── database/             # repositories implementing those traits
+├── cp_client/            # cloud-platform HTTP client and the adapters over its routes
 ├── config/               # environment-based configuration
 └── inference_providers/  # inference backend abstraction (vLLM and attested providers)
 ```
@@ -75,10 +79,10 @@ Organization (tenant root)
 
 ### Authentication (two mutually exclusive methods)
 
-- **Session-based OAuth** (GitHub, Google) for management: `/v1/organizations/*`, `/v1/workspaces/*`, `/v1/users/*`. The hashed session token is stored in the database and returned as an HTTP-only cookie.
+- **Admin tokens and admin sessions** for `/v1/admin/*`: `Authorization: Bearer adm_...` admin access tokens, or an admin user's session access token unless `AUTH_ADMIN_TOKENS_ONLY` is set. This service no longer issues session or admin tokens; tokens issued earlier are honored until they expire.
 - **API keys** for inference: `/v1/chat/completions`, `/v1/responses/*`, attestation. `Authorization: Bearer sk-live-...` or `sk-test-...`; SHA-256 hashed, workspace-scoped, with last-used tracking and optional expiry.
 
-The separation is deliberate: interactive users manage resources, programs run inference, and each plane has a clear security boundary. Never let one route accept both.
+The separation is deliberate: administrators operate the platform, programs run inference, and each plane has a clear security boundary. Never let one route accept both.
 
 ### Inference
 
@@ -91,7 +95,7 @@ The separation is deliberate: interactive users manage resources, programs run i
   - Native requests forward complete replayed `web_search_call` items and `include` unchanged. Provider support determines the returned fields; Cloud preserves source/citation fields instead of stripping them to make providers match. Typed replay accepts completed search markers alongside assistant text and ignores the markers without repeating the search.
   - Generated tool calls finish with `response.output_item.done`; a successful model turn ends with `response.completed`, including when tools await client execution. Reasoning uses `response.reasoning_text.delta`; failures expose `response.error` in `response.failed` and preserve partial usage. Native hosted tools are limited to `web_search`; other builtin/remote tools, file input, and image-generation/editing output models are rejected. MCP tools are no longer supported: any `mcp` tool returns 400 (`param: "tools"`) before model resolution, and cloud-api has no MCP client.
   - Completed-response gateway attestation remains best-effort: when persistence succeeds, `GET /v1/signature/resp_*` returns signatures over request/response digests, not raw content. Interrupted streams create no partial `resp_*` attestation record.
-  - Every stored signature records the organization and workspace of the API key that created it, and only that owner may replace it. `GET /v1/signature/{id}` returns a stored signature to any valid API key, whichever workspace created it, including rows with no owner (stored before owners were recorded), so responses stay verifiable across workspaces. When no signature is stored for the ID but the caller's workspace has a usage row for it that ended with a client disconnect, the route returns 200 with `error_code: "STREAM_DISCONNECTED"`; that check reads only the caller's organization and workspace, so another workspace's disconnect is 404.
+  - Every stored signature records the organization and workspace of the API key that created it, and only that owner may replace it. `GET /v1/signature/{id}` returns a stored signature to any valid API key, whichever workspace created it, including rows with no owner (stored before owners were recorded), so responses stay verifiable across workspaces. When no signature is stored for the ID but cloud-platform reports that the caller's workspace has a stream for it that ended with a client disconnect, the route returns 200 with `error_code: "STREAM_DISCONNECTED"`; cloud-platform scopes that answer to the caller's organization and workspace, so another workspace's disconnect is 404, and a cloud-platform failure is a 5xx, never 404.
   - Named response-history routes (`/v1/responses/{id}`, its `/cancel` and `/input_items` paths) return authenticated `410 Gone`.
 
 Streaming flow:
@@ -102,16 +106,6 @@ Client → CompletionService → Provider Pool → provider → inference server
 ```
 
 The engine is streaming-first: tokens reach users in real time, usage is tracked during the stream rather than after, and non-streaming clients get the collected stream.
-
-### Temporary Stage I data access
-
-Existing File data remains available through authenticated, workspace-scoped routes with `Cache-Control: no-store`:
-
-- Retrieval: `GET /v1/files`, `GET /v1/files/{id}`, and `GET /v1/files/{id}/content`.
-- Resource deletion: `DELETE /v1/files/{id}` remains available for the existing account-deletion workflow.
-- Creation, upload, all other mutations, and unsupported legacy File paths return `410 Gone`.
-
-The historical schemas and repositories remain for these bounded routes. Data deletion and schema removal are separate work; retired APIs must not be wired back to them.
 
 ### Model discovery
 
@@ -139,7 +133,7 @@ Each rule has one home; other files point to it rather than restating it.
 
 | File | Applies to | Covers |
 |---|---|---|
-| `.claude/rules/privacy-logging.md` | `crates/**/*.rs` | what may and may not be logged |
+| `.claude/rules/privacy-logging.md` | `crates/**/*.rs` | what may and may not be logged; zero retention of request content on every outbound channel |
 | `.claude/rules/architecture.md` | `crates/**/*.rs` | layers, extending existing seams, errors, runtime config, file size |
 | `.claude/rules/rust-correctness.md` | `crates/**/*.rs` | panics, untrusted input, fail-closed, async, races, rolling deploys |
 | `.claude/rules/database.md` | `crates/database/**`, `ports.rs`, moved services and routes | database freeze, typed parsing vs migrations, migration mechanics, queries |
@@ -151,11 +145,11 @@ Each rule has one home; other files point to it rather than restating it.
 
 With the server running: Scalar UI at http://localhost:3000/docs, OpenAPI spec at http://localhost:3000/api-docs/openapi.json (generated from `utoipa` annotations).
 
-Routes moving to `nearai/cloud-platform` are marked `deprecated` in that spec by the list in `crates/api/src/openapi_deprecation.rs` (documentation only; behavior is unchanged). Add a route to that list when it moves; content and inference routes stay unmarked.
+The list in `crates/api/src/openapi_deprecation.rs` marks operations as `deprecated` in that spec (documentation only; it changes no behavior). It now holds only `POST /v1/check_api_key`. Routes that moved to the platform service answer `410 Gone` and are not in the spec, so do not add them to the list; content and inference routes stay unmarked.
 
 ## Troubleshooting
 
 - **Tests fail to connect to the database**: make sure PostgreSQL is on port 5432 with the `env.example` credentials (see the docker command above).
 - **vLLM integration tests fail**: set `VLLM_BASE_URL` (and `VLLM_API_KEY` if needed) and check the model is served.
-- **Server won't start**: check required variables in `env.example`, database connectivity, OAuth credentials (unless using mock OAuth), then the startup logs for the specific error.
+- **Server won't start**: check required variables in `env.example`, database connectivity, then the startup logs for the specific error.
 - **Model discovery not working**: check `MODEL_DISCOVERY_SERVER_URL` is reachable, `MODEL_DISCOVERY_API_KEY` is correct, and the response matches the expected schema.

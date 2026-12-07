@@ -1,10 +1,6 @@
 use crate::models::RecordUsageRequest;
 use crate::repositories::OrganizationUsageRepository;
-use jiff::Timestamp;
-use services::usage::ports::{
-    InferenceCost, InferenceUsageHistoryQuery, InferenceUsageReportRow, OrganizationBalanceInfo,
-    UsageByModelEntry, UsageLogEntry,
-};
+use services::usage::ports::{InferenceCost, OrganizationBalanceInfo, UsageLogEntry};
 use uuid::Uuid;
 
 /// Trait implementation adapter for UsageRepository
@@ -244,127 +240,6 @@ impl services::usage::ports::UsageRepository for OrganizationUsageRepository {
         }))
     }
 
-    async fn get_usage_history(
-        &self,
-        organization_id: Uuid,
-        limit: Option<i64>,
-        offset: Option<i64>,
-    ) -> anyhow::Result<(Vec<UsageLogEntry>, i64)> {
-        let (logs, total) = self
-            .get_usage_history(organization_id, limit, offset)
-            .await?;
-
-        let entries = logs
-            .into_iter()
-            .map(|log| UsageLogEntry {
-                id: log.id,
-                organization_id: log.organization_id,
-                workspace_id: log.workspace_id,
-                api_key_id: log.api_key_id,
-                model_id: log.model_id,
-                model: log.model,
-                input_tokens: log.input_tokens,
-                output_tokens: log.output_tokens,
-                cache_read_tokens: log.cache_read_tokens,
-                cache_write_tokens: log.cache_write_tokens,
-                billing_details: log.billing_details,
-                service_tier: log.service_tier,
-                context_band: log.context_band,
-                total_tokens: log.total_tokens,
-                input_cost: log.input_cost,
-                output_cost: log.output_cost,
-                total_cost: log.total_cost,
-                inference_type: log
-                    .inference_type
-                    .parse()
-                    .unwrap_or(services::usage::ports::InferenceType::ChatCompletion),
-                created_at: log.created_at,
-                ttft_ms: log.ttft_ms,
-                avg_itl_ms: log.avg_itl_ms,
-                inference_id: log.inference_id,
-                provider_request_id: log.provider_request_id,
-                stop_reason: log.stop_reason,
-                response_id: log.response_id,
-                image_count: log.image_count,
-                was_inserted: true,
-                credit_allocations: log.credit_allocations,
-                funded_amount: log.funded_amount,
-                unfunded_amount: log.unfunded_amount,
-                allocation_policy_version: log.allocation_policy_version,
-                provider_attribution: services::usage::ProviderAttribution {
-                    served_provider_tier: log.served_provider_tier,
-                    served_provider_type: log.served_provider_type,
-                    served_via_fallback: log.served_via_fallback,
-                },
-            })
-            .collect();
-
-        Ok((entries, total))
-    }
-
-    async fn get_usage_history_by_api_key(
-        &self,
-        api_key_id: Uuid,
-        credit_type: Option<&str>,
-        limit: Option<i64>,
-        offset: Option<i64>,
-    ) -> anyhow::Result<(Vec<UsageLogEntry>, i64)> {
-        let logs = self
-            .get_usage_history_by_api_key(api_key_id, credit_type, limit, offset)
-            .await?;
-
-        let total = self
-            .count_usage_history_by_api_key(api_key_id, credit_type)
-            .await?;
-
-        let entries = logs
-            .into_iter()
-            .map(|log| UsageLogEntry {
-                id: log.id,
-                organization_id: log.organization_id,
-                workspace_id: log.workspace_id,
-                api_key_id: log.api_key_id,
-                model_id: log.model_id,
-                model: log.model,
-                input_tokens: log.input_tokens,
-                output_tokens: log.output_tokens,
-                cache_read_tokens: log.cache_read_tokens,
-                cache_write_tokens: log.cache_write_tokens,
-                billing_details: log.billing_details,
-                service_tier: log.service_tier,
-                context_band: log.context_band,
-                total_tokens: log.total_tokens,
-                input_cost: log.input_cost,
-                output_cost: log.output_cost,
-                total_cost: log.total_cost,
-                inference_type: log
-                    .inference_type
-                    .parse()
-                    .unwrap_or(services::usage::ports::InferenceType::ChatCompletion),
-                created_at: log.created_at,
-                ttft_ms: log.ttft_ms,
-                avg_itl_ms: log.avg_itl_ms,
-                inference_id: log.inference_id,
-                provider_request_id: log.provider_request_id,
-                stop_reason: log.stop_reason,
-                response_id: log.response_id,
-                image_count: log.image_count,
-                was_inserted: true,
-                credit_allocations: log.credit_allocations,
-                funded_amount: log.funded_amount,
-                unfunded_amount: log.unfunded_amount,
-                allocation_policy_version: log.allocation_policy_version,
-                provider_attribution: services::usage::ProviderAttribution {
-                    served_provider_tier: log.served_provider_tier,
-                    served_provider_type: log.served_provider_type,
-                    served_via_fallback: log.served_via_fallback,
-                },
-            })
-            .collect();
-
-        Ok((entries, total))
-    }
-
     async fn get_api_key_spend(&self, api_key_id: Uuid) -> anyhow::Result<i64> {
         self.get_api_key_spend(api_key_id).await
     }
@@ -376,45 +251,5 @@ impl services::usage::ports::UsageRepository for OrganizationUsageRepository {
     ) -> anyhow::Result<Vec<InferenceCost>> {
         self.get_costs_by_inference_ids(organization_id, inference_ids)
             .await
-    }
-
-    async fn has_client_disconnect_usage(
-        &self,
-        organization_id: Uuid,
-        workspace_id: Uuid,
-        id: &str,
-    ) -> anyhow::Result<bool> {
-        self.has_client_disconnect_usage(organization_id, workspace_id, id)
-            .await
-    }
-
-    async fn get_usage_by_model(
-        &self,
-        organization_id: Uuid,
-        start_date: Timestamp,
-        end_date: Option<Timestamp>,
-    ) -> anyhow::Result<Vec<UsageByModelEntry>> {
-        let rows = self
-            .get_usage_by_model_since(organization_id, start_date, end_date)
-            .await?;
-
-        Ok(rows
-            .into_iter()
-            .map(|r| UsageByModelEntry {
-                model: r.model,
-                input_tokens: r.input_tokens,
-                output_tokens: r.output_tokens,
-                total_tokens: r.total_tokens,
-                total_cost: r.total_cost,
-                request_count: r.request_count,
-            })
-            .collect())
-    }
-
-    async fn list_inference_usage_history(
-        &self,
-        query: InferenceUsageHistoryQuery,
-    ) -> anyhow::Result<(Vec<InferenceUsageReportRow>, i64)> {
-        self.list_inference_usage_history(query).await
     }
 }

@@ -68,7 +68,8 @@ pub struct SignatureUnavailableResponse {
 /// has a stream for that ID that ended with a client disconnect, the response
 /// is 200 with `error_code` `STREAM_DISCONNECTED`. Any other missing ID,
 /// including one whose disconnected stream belongs to another workspace, is
-/// reported as not found.
+/// reported as not found. The platform decides both from the caller's key;
+/// when it cannot answer, the response is a 5xx, never not found.
 #[utoipa::path(
     get,
     path = "/v1/signature/{chat_id}",
@@ -90,14 +91,14 @@ pub async fn get_signature(
     Path(chat_id): Path<String>,
     Query(params): Query<SignatureQuery>,
     State(state): State<AttestationRouteState>,
-    Extension(api_key): Extension<AuthenticatedApiKey>,
+    Extension(_api_key): Extension<AuthenticatedApiKey>,
 ) -> Result<ResponseJson<serde_json::Value>, (StatusCode, ResponseJson<ErrorResponse>)> {
     validate_signing_algo(params.signing_algo.as_deref())?;
 
     let signing_algo = params.signing_algo;
     let result = state
         .attestation_service
-        .get_chat_signature(api_key.signature_owner(), chat_id.as_str(), signing_algo)
+        .get_chat_signature(chat_id.as_str(), signing_algo)
         .await
         .map_err(signature_error_response)?;
 

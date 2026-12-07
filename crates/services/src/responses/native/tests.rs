@@ -312,9 +312,7 @@ fn usage_observer_does_not_treat_truncation_as_completion() {
 
 use crate::responses::models::{ResponseStatus, ResponseStreamEvent};
 use crate::usage::{
-    InferenceUsageHistoryQuery, InferenceUsageReportRow, OrganizationBalanceInfo,
-    OrganizationCreditLimit, OrganizationLimit, RecordUsageApiRequest, UsageCheckResult,
-    UsageDiscount, UsageError, UsageLogEntry,
+    RecordUsageApiRequest, UsageCheckResult, UsageDiscount, UsageError, UsageLogEntry,
 };
 use std::sync::{
     atomic::{AtomicU32, Ordering},
@@ -413,71 +411,11 @@ impl UsageServiceTrait for ScriptedUsage {
     async fn check_can_use(&self, _organization_id: Uuid) -> Result<UsageCheckResult, UsageError> {
         unreachable!()
     }
-    async fn get_balance(
-        &self,
-        _organization_id: Uuid,
-    ) -> Result<Option<OrganizationBalanceInfo>, UsageError> {
-        unreachable!()
-    }
-    async fn get_usage_history(
-        &self,
-        _organization_id: Uuid,
-        _limit: Option<i64>,
-        _offset: Option<i64>,
-    ) -> Result<(Vec<UsageLogEntry>, i64), UsageError> {
-        unreachable!()
-    }
-    async fn get_limit(
-        &self,
-        _organization_id: Uuid,
-    ) -> Result<Option<OrganizationLimit>, UsageError> {
-        unreachable!()
-    }
-    async fn get_credit_limits(
-        &self,
-        _organization_id: Uuid,
-    ) -> Result<Vec<OrganizationCreditLimit>, UsageError> {
-        unreachable!()
-    }
-    async fn get_usage_history_by_api_key(
-        &self,
-        _api_key_id: Uuid,
-        _credit_type: Option<&str>,
-        _limit: Option<i64>,
-        _offset: Option<i64>,
-    ) -> Result<(Vec<UsageLogEntry>, i64), UsageError> {
-        unreachable!()
-    }
-    async fn get_api_key_usage_history_with_permissions(
-        &self,
-        _workspace_id: Uuid,
-        _api_key_id: Uuid,
-        _user_id: Uuid,
-        _credit_type: Option<&str>,
-        _limit: Option<i64>,
-        _offset: Option<i64>,
-    ) -> Result<(Vec<UsageLogEntry>, i64), UsageError> {
-        unreachable!()
-    }
     async fn get_costs_by_inference_ids(
         &self,
         _organization_id: Uuid,
         _inference_ids: Vec<Uuid>,
     ) -> Result<Vec<crate::usage::InferenceCost>, UsageError> {
-        unreachable!()
-    }
-    async fn get_usage_by_model(
-        &self,
-        _organization_id: Uuid,
-        _start_date: jiff::Timestamp,
-        _end_date: Option<jiff::Timestamp>,
-    ) -> Result<Vec<crate::usage::UsageByModelEntry>, UsageError> {
-        unreachable!()
-    }
-    async fn list_inference_usage_history(
-        &self,
-        _query: InferenceUsageHistoryQuery,
-    ) -> Result<(Vec<InferenceUsageReportRow>, i64), UsageError> {
         unreachable!()
     }
 }

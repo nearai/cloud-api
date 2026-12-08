@@ -241,7 +241,7 @@ pub async fn get_attestation_report(
         let signing_algo = params
             .signing_algo
             .as_deref()
-            .unwrap_or("ed25519")
+            .unwrap_or("ecdsa")
             .to_ascii_lowercase();
         let valid = mode == "ephemeral"
             && matches!(signing_algo.as_str(), "ed25519" | "ecdsa")

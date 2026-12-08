@@ -2,7 +2,7 @@ use database::DbPool;
 use deadpool::Runtime;
 use deadpool_postgres::Config;
 use jiff::Timestamp;
-use tokio_postgres::NoTls;
+use tokio_postgres::{error::SqlState, NoTls};
 use uuid::Uuid;
 
 pub mod schema;
@@ -244,18 +244,27 @@ pub async fn cleanup_usage_fixtures(
 
 /// Best-effort service teardown. A service still referenced by usage rows
 /// (for example when the owning organization's delete was refused) is left in
-/// place instead of failing the test.
+/// place instead of failing the test. Only foreign-key failures
+/// (`foreign_key_violation`, `restrict_violation`) are tolerated; any other
+/// database error is returned. Ids are deleted one at a time so a blocked row
+/// does not keep the others.
 pub async fn cleanup_services(pool: &DbPool, service_ids: &[Uuid]) -> anyhow::Result<()> {
     let client = pool.get().await?;
-    let service_ids = service_ids.to_vec();
-    if let Err(err) = client
-        .execute("DELETE FROM services WHERE id = ANY($1)", &[&service_ids])
-        .await
-    {
-        eprintln!(
-            "fixture cleanup skipped a delete: sqlstate={:?}",
-            err.code().map(|c| c.code())
-        );
+    for service_id in service_ids {
+        if let Err(err) = client
+            .execute("DELETE FROM services WHERE id = $1", &[service_id])
+            .await
+        {
+            match err.code() {
+                Some(code)
+                    if *code == SqlState::FOREIGN_KEY_VIOLATION
+                        || *code == SqlState::RESTRICT_VIOLATION =>
+                {
+                    eprintln!("fixture cleanup skipped a delete: sqlstate={}", code.code());
+                }
+                _ => return Err(err.into()),
+            }
+        }
     }
     Ok(())
 }

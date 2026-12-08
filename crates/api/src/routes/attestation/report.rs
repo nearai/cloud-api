@@ -35,7 +35,7 @@ pub struct AttestationQuery {
     pub signing_algo: Option<String>,
     pub nonce: Option<String>,
     pub signing_address: Option<String>,
-    /// Request a process-scoped model key (NEAR Ed25519 only).
+    /// Request a process-scoped model key (NEAR Ed25519 or ECDSA).
     pub key_mode: Option<String>,
     /// Include the TLS certificate SPKI fingerprint in the report-data binding.
     /// Defaults to false; when true, report_data[..32] = SHA256(signing_address || tls_cert_fingerprint).

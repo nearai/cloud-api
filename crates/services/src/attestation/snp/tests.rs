@@ -184,7 +184,7 @@ fn rejects_unsupported_report_version() {
             &lax()
         )
         .unwrap_err(),
-        SnpError::Malformed
+        SnpError::UnsupportedReportVersion(1)
     );
 }
 #[test]

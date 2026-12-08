@@ -14,7 +14,8 @@ use x509_parser::{
 };
 
 use super::{
-    embedded_anchors, parse_cert, verify_evidence, Anchor, Product, SnpEvidence, REPORT_LEN,
+    embedded_anchors, le_u32, parse_cert, verify_evidence, Anchor, Product, SnpError, SnpEvidence,
+    OFF_VERSION, REPORT_LEN,
 };
 
 const KDS: &str = "https://kdsintf.amd.com/vcek/v1";
@@ -54,14 +55,11 @@ impl AmdKds {
     }
 
     pub async fn verify(&self, bytes: &[u8], cert_chain: &[Vec<u8>]) -> Result<AttestationReport> {
-        let report = parse_model_report(bytes)?;
-        let family = report.cpuid_fam_id.context("missing SNP CPU family")?;
-        let model = report.cpuid_mod_id.context("missing SNP CPU model")?;
-        let (product, name) = match Generation::identify_cpu(family, model)? {
-            Generation::Milan => (Product::Milan, "Milan"),
-            Generation::Genoa => (Product::Genoa, "Genoa"),
-            Generation::Turin => (Product::Turin, "Turin"),
-            _ => bail!("unsupported SNP product"),
+        let (report, product) = parse_model_report(bytes)?;
+        let name = match product {
+            Product::Milan => "Milan",
+            Product::Genoa => "Genoa",
+            Product::Turin => "Turin",
         };
         let pinned = embedded_anchors()?
             .iter()
@@ -70,17 +68,25 @@ impl AmdKds {
         let base = format!("{KDS}/{name}");
         let (ask, vcek) = match cert_chain {
             [] => {
-                let chain = self.fetch(&format!("{base}/cert_chain")).await?;
+                let chain = self
+                    .fetch(&format!("{base}/cert_chain"))
+                    .await
+                    .context("fetching AMD KDS certificate chain")?;
                 let ask = Pem::iter_from_buffer(&chain)
                     .next()
-                    .context("missing KDS ASK")??
+                    .transpose()
+                    .context(SnpError::Chain)?
+                    .ok_or(SnpError::Chain)?
                     .contents;
-                let vcek = self.fetch(&vcek_url(&base, product, &report)).await?;
+                let vcek = self
+                    .fetch(&vcek_url(&base, product, &report))
+                    .await
+                    .context("fetching AMD KDS VCEK")?;
                 (Cow::Owned(ask), Cow::Owned(vcek.to_vec()))
             }
             [ask, vcek] => (certificate_der(ask)?, certificate_der(vcek)?),
-            [table] => certificate_table(table)?,
-            _ => bail!("invalid SNP certificate chain"),
+            [table] => certificate_table(table).context(SnpError::Chain)?,
+            _ => bail!(SnpError::Chain),
         };
         // The guest or KDS can supply a rotated ASK. Its trust root is always embedded.
         let rotated;
@@ -100,7 +106,10 @@ impl AmdKds {
             &[product],
         )?;
         let url = format!("{base}/crl");
-        let crl = self.fetch(&url).await?;
+        let crl = self
+            .fetch(&url)
+            .await
+            .context("fetching AMD KDS revocation list")?;
         if let Err(err) = check_crl(anchor, &crl, ASN1Time::now()) {
             self.collateral.invalidate(&url).await;
             return Err(err);
@@ -109,16 +118,26 @@ impl AmdKds {
     }
 }
 
-fn parse_model_report(bytes: &[u8]) -> Result<AttestationReport> {
-    ensure!(bytes.len() == REPORT_LEN, "invalid SNP report length");
-    let report = AttestationReport::from_bytes(bytes)?;
+fn parse_model_report(bytes: &[u8]) -> Result<(AttestationReport, Product), SnpError> {
+    if bytes.len() != REPORT_LEN {
+        return Err(SnpError::Malformed);
+    }
     // sev may decode later versions using the v5 layout. Admit only known versions.
-    ensure!(
-        matches!(report.version, 3 | 5),
-        "unsupported dstack SNP report version {}",
-        report.version
-    );
-    Ok(report)
+    let version = le_u32(bytes, OFF_VERSION)?;
+    if !matches!(version, 3 | 5) {
+        return Err(SnpError::UnsupportedReportVersion(version));
+    }
+    // sev uses these CPUID fields to select the TCB layout during decoding.
+    const OFF_CPUID_FAMILY: usize = 0x188;
+    const OFF_CPUID_MODEL: usize = 0x189;
+    let product = match Generation::identify_cpu(bytes[OFF_CPUID_FAMILY], bytes[OFF_CPUID_MODEL]) {
+        Ok(Generation::Milan) => Product::Milan,
+        Ok(Generation::Genoa) => Product::Genoa,
+        Ok(Generation::Turin) => Product::Turin,
+        _ => return Err(SnpError::Product),
+    };
+    let report = AttestationReport::from_bytes(bytes).map_err(|_| SnpError::Malformed)?;
+    Ok((report, product))
 }
 
 fn vcek_url(base: &str, product: Product, report: &AttestationReport) -> String {
@@ -144,7 +163,7 @@ fn vcek_url(base: &str, product: Product, report: &AttestationReport) -> String 
 
 fn certificate_der(bytes: &[u8]) -> Result<Cow<'_, [u8]>> {
     if bytes.starts_with(b"-----BEGIN CERTIFICATE-----") {
-        let (_, pem) = x509_parser::pem::parse_x509_pem(bytes)?;
+        let (_, pem) = x509_parser::pem::parse_x509_pem(bytes).context(SnpError::Chain)?;
         Ok(Cow::Owned(pem.contents))
     } else {
         Ok(Cow::Borrowed(bytes))
@@ -235,7 +254,8 @@ mod tests {
         bytes[0x188..0x18b].copy_from_slice(&[0x1a, 2, 1]);
         for version in [3u32, 5] {
             bytes[..4].copy_from_slice(&version.to_le_bytes());
-            let report = parse_model_report(&bytes).unwrap();
+            let (report, product) = parse_model_report(&bytes).unwrap();
+            assert_eq!(product, Product::Turin);
             assert_eq!(report.version, version);
             assert_eq!(
                 (report.cpuid_fam_id, report.cpuid_mod_id, report.cpuid_step),
@@ -244,8 +264,22 @@ mod tests {
         }
         for version in [2u32, 4, 6, 0x105] {
             bytes[..4].copy_from_slice(&version.to_le_bytes());
-            assert!(parse_model_report(&bytes).is_err());
+            assert_eq!(
+                parse_model_report(&bytes).unwrap_err(),
+                SnpError::UnsupportedReportVersion(version)
+            );
         }
+    }
+
+    #[test]
+    fn distinguishes_truncated_report_from_unsupported_cpu() {
+        let mut bytes = [0u8; REPORT_LEN];
+        bytes[..4].copy_from_slice(&5u32.to_le_bytes());
+        assert_eq!(
+            parse_model_report(&bytes[..4]).unwrap_err(),
+            SnpError::Malformed
+        );
+        assert_eq!(parse_model_report(&bytes).unwrap_err(), SnpError::Product);
     }
 
     #[test]

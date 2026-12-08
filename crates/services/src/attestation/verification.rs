@@ -138,7 +138,7 @@ pub struct AttestationVerifier {
     /// attested third party gets the strict verifier (fingerprint binding
     /// required, no fallback). Selected from `policy.tier()` at construction.
     report_data_verifier: Arc<dyn ReportDataVerifier>,
-    snp: Arc<std::sync::OnceLock<Result<SnpVerifier, String>>>,
+    snp: Arc<std::sync::OnceLock<Result<SnpVerifier, Arc<anyhow::Error>>>>,
     /// Optional PCCS URL override for Intel collateral fetching.
     pccs_url: Option<String>,
 }
@@ -291,13 +291,13 @@ impl AttestationVerifier {
             Platform::Snp(snp) => {
                 let verifier = self
                     .snp
-                    .get_or_init(|| SnpVerifier::from_env().map_err(|e| format!("{e:#}")))
+                    .get_or_init(|| SnpVerifier::from_env().map_err(Arc::new))
                     .as_ref()
                     .map_err(|e| SnpVerificationFailed(e.clone()))?;
                 let verified = verifier
                     .verify(&snp, &evidence.report_data)
                     .await
-                    .map_err(|e| SnpVerificationFailed(format!("{e:#}")))?;
+                    .map_err(|e| SnpVerificationFailed(Arc::new(e)))?;
                 Ok(VerifiedCpu {
                     report_data: verified.report_data,
                     tcb_status: verified.tcb_status,
@@ -1266,8 +1266,8 @@ pub enum AttestationVerificationError {
     #[error("TDX quote verification failed: {0}")]
     TdxVerificationFailed(String),
 
-    #[error("SEV-SNP verification failed: {0}")]
-    SnpVerificationFailed(String),
+    #[error("SEV-SNP verification failed: {0:#}")]
+    SnpVerificationFailed(#[source] Arc<anyhow::Error>),
 
     #[error("report data binding mismatch: {0}")]
     ReportDataMismatch(String),
@@ -1819,10 +1819,19 @@ mod tests {
             .unwrap();
         assert_eq!(fetched.report_data, claims.report_data);
         snp.report[0x2a0] ^= 1;
-        assert!(snp_verifier
-            .verify(&snp, &evidence.report_data)
-            .await
-            .is_err());
+        let mut damaged = msgpack;
+        damaged["platform"]["data"]["report"] = json!(snp.report);
+        let damaged =
+            json!({"dstack_attestation": hex::encode(rmp_serde::to_vec_named(&damaged).unwrap())});
+        let Err(AttestationVerificationError::SnpVerificationFailed(cause)) =
+            v.verify_model_cpu(damaged.as_object().unwrap()).await
+        else {
+            panic!("expected SNP verification failure");
+        };
+        assert_eq!(
+            cause.downcast_ref(),
+            Some(&crate::attestation::snp::SnpError::Signature)
+        );
     }
 
     #[tokio::test]

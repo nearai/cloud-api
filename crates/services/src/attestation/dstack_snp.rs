@@ -6,7 +6,7 @@ use sev::firmware::{guest::AttestationReport, host::TcbVersion};
 
 use super::{
     dstack::SnpEvidence,
-    snp::{kds::AmdKds, Tcb},
+    snp::{kds::AmdKds, SnpError, Tcb},
 };
 
 #[derive(Deserialize)]
@@ -144,14 +144,13 @@ impl SnpVerifier {
             })
             .peekable();
         ensure!(floors.peek().is_some(), "no minimum TCB for this SNP CPU");
-        ensure!(
-            floors.all(
-                |min| [report.reported_tcb, report.committed_tcb, report.launch_tcb]
-                    .into_iter()
-                    .all(|version| min.satisfied_by(version))
-            ),
-            "SNP firmware below configured minimum"
-        );
+        if !floors.all(|min| {
+            [report.reported_tcb, report.committed_tcb, report.launch_tcb]
+                .into_iter()
+                .all(|version| min.satisfied_by(version))
+        }) {
+            return Err(SnpError::Tcb).context("SNP firmware below configured minimum");
+        }
         ensure!(
             MrConfigV3::snp_host_data_from_document(document) == report.host_data,
             "SNP HOST_DATA does not match mr_config"
@@ -236,6 +235,11 @@ mod tests {
                 launch_tcb: TcbVersion::default(),
                 ..report
             },
+        ] {
+            let err = verifier.claims(&changed, &document).err().unwrap();
+            assert_eq!(err.downcast_ref::<SnpError>(), Some(&SnpError::Tcb));
+        }
+        for changed in [
             AttestationReport {
                 cpuid_step: Some(2),
                 ..report

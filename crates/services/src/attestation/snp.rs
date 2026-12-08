@@ -101,6 +101,8 @@ pub struct VerifiedSnpReport {
 pub enum SnpError {
     #[error("malformed report")]
     Malformed,
+    #[error("unsupported SNP report version {0}")]
+    UnsupportedReportVersion(u32),
     #[error("bad vcek chain")]
     Chain,
     #[error("bad signature")]
@@ -388,8 +390,9 @@ fn verify_evidence(
     if r.len() != REPORT_LEN {
         return Err(SnpError::Malformed);
     }
-    if !(2..=5).contains(&le_u32(r, OFF_VERSION)?) {
-        return Err(SnpError::Malformed);
+    let version = le_u32(r, OFF_VERSION)?;
+    if !(2..=5).contains(&version) {
+        return Err(SnpError::UnsupportedReportVersion(version));
     }
     if le_u32(r, OFF_SIG_ALGO)? != SIG_ALGO_ECDSA_P384_SHA384 {
         return Err(SnpError::Malformed);

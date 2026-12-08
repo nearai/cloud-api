@@ -54,13 +54,7 @@ impl AmdKds {
     }
 
     pub async fn verify(&self, bytes: &[u8], cert_chain: &[Vec<u8>]) -> Result<AttestationReport> {
-        ensure!(bytes.len() == REPORT_LEN, "invalid SNP report length");
-        let report = AttestationReport::from_bytes(bytes)?;
-        // A CPU-specific firmware policy requires the signed CPUID introduced in v3.
-        ensure!(
-            report.version == 3,
-            "dstack SNP admission requires a v3 report with CPUID"
-        );
+        let report = parse_model_report(bytes)?;
         let family = report.cpuid_fam_id.context("missing SNP CPU family")?;
         let model = report.cpuid_mod_id.context("missing SNP CPU model")?;
         let (product, name) = match Generation::identify_cpu(family, model)? {
@@ -113,6 +107,18 @@ impl AmdKds {
         }
         Ok(report)
     }
+}
+
+fn parse_model_report(bytes: &[u8]) -> Result<AttestationReport> {
+    ensure!(bytes.len() == REPORT_LEN, "invalid SNP report length");
+    let report = AttestationReport::from_bytes(bytes)?;
+    // sev may decode later versions using the v5 layout. Admit only known versions.
+    ensure!(
+        matches!(report.version, 3 | 5),
+        "unsupported dstack SNP report version {}",
+        report.version
+    );
+    Ok(report)
 }
 
 fn vcek_url(base: &str, product: Product, report: &AttestationReport) -> String {
@@ -222,6 +228,25 @@ fn check_crl(anchor: &Anchor, der: &[u8], now: ASN1Time) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_report_versions_preserve_signed_cpu_identity() {
+        let mut bytes = [0u8; REPORT_LEN];
+        bytes[0x188..0x18b].copy_from_slice(&[0x1a, 2, 1]);
+        for version in [3u32, 5] {
+            bytes[..4].copy_from_slice(&version.to_le_bytes());
+            let report = parse_model_report(&bytes).unwrap();
+            assert_eq!(report.version, version);
+            assert_eq!(
+                (report.cpuid_fam_id, report.cpuid_mod_id, report.cpuid_step),
+                (Some(0x1a), Some(2), Some(1))
+            );
+        }
+        for version in [2u32, 4, 6, 0x105] {
+            bytes[..4].copy_from_slice(&version.to_le_bytes());
+            assert!(parse_model_report(&bytes).is_err());
+        }
+    }
 
     #[test]
     fn checks_amd_crl_signature_and_validity_window() {

@@ -213,6 +213,16 @@ mod tests {
         assert_eq!(claims.os_image_hash, "02".repeat(32));
         assert_eq!(claims.compose_hash, "03".repeat(32));
         assert!(verifier.claims(&report, &(document.clone() + " ")).is_err());
+        let mut config: serde_json::Value = serde_json::from_str(&document).unwrap();
+        config["app_epoch"] = json!(0);
+        let epoch_document = config.to_string();
+        let epoch_report = AttestationReport {
+            host_data: MrConfigV3::snp_host_data_from_document(&epoch_document),
+            ..report
+        };
+        assert!(verifier.claims(&epoch_report, &epoch_document).is_ok());
+        config["app_epoch"] = json!(1);
+        assert!(verifier.claims(&epoch_report, &config.to_string()).is_err());
         for changed in [
             AttestationReport {
                 reported_tcb: TcbVersion::default(),

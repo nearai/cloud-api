@@ -1245,8 +1245,8 @@ dependencies = [
 
 [[package]]
 name = "cc-eventlog"
-version = "0.6.6"
-source = "git+https://github.com/Dstack-TEE/dstack?rev=c87303818753e7abb3233bd1f5a4b611cb981154#c87303818753e7abb3233bd1f5a4b611cb981154"
+version = "0.6.7"
+source = "git+https://github.com/Dstack-TEE/dstack?rev=cff41d01d247e0815e1bb81d591cd942e1150d78#cff41d01d247e0815e1bb81d591cd942e1150d78"
 dependencies = [
  "anyhow",
  "digest 0.10.7",
@@ -2198,8 +2198,8 @@ dependencies = [
 
 [[package]]
 name = "dstack-types"
-version = "0.6.6"
-source = "git+https://github.com/Dstack-TEE/dstack?rev=c87303818753e7abb3233bd1f5a4b611cb981154#c87303818753e7abb3233bd1f5a4b611cb981154"
+version = "0.6.7"
+source = "git+https://github.com/Dstack-TEE/dstack?rev=cff41d01d247e0815e1bb81d591cd942e1150d78#cff41d01d247e0815e1bb81d591cd942e1150d78"
 dependencies = [
  "ciborium",
  "hex",
@@ -6192,8 +6192,8 @@ checksum = "33f4fe9184a62d842c9ef383018f3306d8ba224fd9d836f56d7288308847c256"
 
 [[package]]
 name = "size-parser"
-version = "0.6.6"
-source = "git+https://github.com/Dstack-TEE/dstack?rev=c87303818753e7abb3233bd1f5a4b611cb981154#c87303818753e7abb3233bd1f5a4b611cb981154"
+version = "0.6.7"
+source = "git+https://github.com/Dstack-TEE/dstack?rev=cff41d01d247e0815e1bb81d591cd942e1150d78#cff41d01d247e0815e1bb81d591cd942e1150d78"
 dependencies = [
  "anyhow",
  "serde",

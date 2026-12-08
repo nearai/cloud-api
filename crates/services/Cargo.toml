@@ -44,8 +44,8 @@ dstack-sdk-types = "0.1.2"
 parity-scale-codec = { version = "3", features = ["derive"] }
 rmp-serde = "1"
 sev = { version = "8", default-features = false, features = ["snp"] }
-dstack-types = { git = "https://github.com/Dstack-TEE/dstack", rev = "c87303818753e7abb3233bd1f5a4b611cb981154" }
-cc-eventlog = { git = "https://github.com/Dstack-TEE/dstack", rev = "c87303818753e7abb3233bd1f5a4b611cb981154" }
+dstack-types = { git = "https://github.com/Dstack-TEE/dstack", rev = "cff41d01d247e0815e1bb81d591cd942e1150d78" }
+cc-eventlog = { git = "https://github.com/Dstack-TEE/dstack", rev = "cff41d01d247e0815e1bb81d591cd942e1150d78" }
 ed25519-dalek = { version = "3.0", features = ["rand_core"] }
 k256 = { version = "0.14", features = ["ecdsa", "arithmetic"] }
 sha3 = "0.12"

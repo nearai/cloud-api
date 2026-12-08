@@ -609,6 +609,17 @@ impl Fleet {
         request_hash: &str,
         pinned_pub_key: Option<&str>,
     ) -> Option<RouteLease> {
+        let digest = Sha256::digest(request_hash.as_bytes());
+        let route_key =
+            u64::from_be_bytes(digest[..8].try_into().expect("SHA-256 has eight bytes"));
+        self.acquire_index_for_route_key(route_key, pinned_pub_key)
+    }
+
+    fn acquire_index_for_route_key(
+        &self,
+        route_key: u64,
+        pinned_pub_key: Option<&str>,
+    ) -> Option<RouteLease> {
         let count = self.rotation_count();
         if count == 0 {
             return None;
@@ -617,9 +628,6 @@ impl Fleet {
         if matches!(key_group, KeyGroup::UnknownKey) {
             self.warn_unknown_key(pinned_pub_key);
         }
-        let digest = Sha256::digest(request_hash.as_bytes());
-        let route_key =
-            u64::from_be_bytes(digest[..8].try_into().expect("SHA-256 has eight bytes"));
         let candidates = self.candidate_indices(route_key, count, key_group.indices());
         Some(self.acquire_candidates(route_key, count, &candidates))
     }
@@ -1126,10 +1134,9 @@ impl Fleet {
         self.acquire_index_placed_with_hash(messages, pinned_pub_key, request, None)
     }
 
-    /// Like [`Self::acquire_index_placed`], but accepts an optional request-hash
-    /// routing key used when `messages` is empty (such as E2EE v4 requests whose
-    /// prompt is inside `encrypted_request`) so non-placement traffic spreads
-    /// across the key group instead of piling onto index 0.
+    /// After placement falls back, prefer session affinity for encrypted chat.
+    /// An optional wire-body hash spreads requests without messages or a
+    /// session hint across the key group instead of piling onto index 0.
     pub(super) fn acquire_index_placed_with_hash(
         &self,
         messages: &[crate::ChatMessage],
@@ -1140,7 +1147,9 @@ impl Fleet {
         if let Some(lease) = self.try_place(messages, pinned_pub_key, request) {
             return Some(lease);
         }
-        let mut lease = if messages.is_empty() {
+        let mut lease = if let Some(affinity) = &request.legacy_session_affinity {
+            self.acquire_index_for_route_key(affinity.legacy_route_key(), pinned_pub_key)
+        } else if messages.is_empty() {
             match empty_messages_hash {
                 Some(hash) => self.acquire_systemone_index(hash, pinned_pub_key),
                 None => self.acquire_index(messages, pinned_pub_key),

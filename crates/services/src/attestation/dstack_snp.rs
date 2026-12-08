@@ -145,9 +145,14 @@ impl SnpVerifier {
             .peekable();
         ensure!(floors.peek().is_some(), "no minimum TCB for this SNP CPU");
         if !floors.all(|min| {
-            [report.reported_tcb, report.committed_tcb, report.launch_tcb]
-                .into_iter()
-                .all(|version| min.satisfied_by(version))
+            [
+                report.current_tcb,
+                report.reported_tcb,
+                report.committed_tcb,
+                report.launch_tcb,
+            ]
+            .into_iter()
+            .all(|version| min.satisfied_by(version))
         }) {
             return Err(SnpError::Tcb).context("SNP firmware below configured minimum");
         }
@@ -199,6 +204,10 @@ mod tests {
             cpuid_fam_id: Some(0x19),
             cpuid_mod_id: Some(1),
             cpuid_step: Some(1),
+            current_tcb: TcbVersion {
+                microcode: 2,
+                ..tcb
+            },
             reported_tcb: tcb,
             committed_tcb: tcb,
             launch_tcb: tcb,
@@ -223,6 +232,13 @@ mod tests {
         config["app_epoch"] = json!(1);
         assert!(verifier.claims(&epoch_report, &config.to_string()).is_err());
         for changed in [
+            AttestationReport {
+                current_tcb: TcbVersion {
+                    microcode: 0,
+                    ..tcb
+                },
+                ..report
+            },
             AttestationReport {
                 reported_tcb: TcbVersion::default(),
                 ..report

@@ -32,7 +32,7 @@ const REPORT_LEN: usize = 0x4A0;
 const SIGNED_LEN: usize = 0x2A0;
 const OFF_VERSION: usize = 0x000;
 const OFF_POLICY: usize = 0x008;
-// 0x038 is CURRENT_TCB (unused); the VCEK is bound to REPORTED_TCB at 0x180.
+// The VCEK binds the reported TCB at 0x180.
 const OFF_REPORTED_TCB: usize = 0x180;
 const OFF_REPORT_DATA: usize = 0x050;
 const OFF_MEASUREMENT: usize = 0x090;

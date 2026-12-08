@@ -6,7 +6,9 @@ mod support;
 
 use database::models::{RecordUsageRequest, ServedProviderTier, ServedProviderType, StopReason};
 use database::repositories::{ApiKeyRepository, ModelRepository, OrganizationUsageRepository};
-use support::{cleanup_usage_fixtures, insert_model, insert_org_fixture, test_pool};
+use support::{
+    cleanup_services, cleanup_usage_fixtures, insert_model, insert_org_fixture, test_pool,
+};
 use uuid::Uuid;
 
 fn request(org: &support::OrgFixture, model: &support::ModelFixture) -> RecordUsageRequest {
@@ -81,9 +83,7 @@ async fn key_spend_checks_and_listings_preserve_charge_scope() -> anyhow::Result
     assert_eq!(usage.get_api_key_spend(org.api_key_a_id).await?, 600);
     assert_eq!(usage.get_api_key_spend(org.api_key_b_id).await?, 0);
     cleanup_usage_fixtures(&pool, &[org.org_id], &[model.id]).await?;
-    client
-        .execute("DELETE FROM services WHERE id = $1", &[&service_id])
-        .await?;
+    cleanup_services(&pool, &[service_id]).await?;
     Ok(())
 }
 

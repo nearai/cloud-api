@@ -2,7 +2,7 @@ use database::DbPool;
 use deadpool::Runtime;
 use deadpool_postgres::Config;
 use jiff::Timestamp;
-use tokio_postgres::NoTls;
+use tokio_postgres::{error::SqlState, NoTls};
 use uuid::Uuid;
 
 pub mod schema;
@@ -206,6 +206,9 @@ pub async fn insert_usage(pool: &DbPool, seed: &UsageSeed) -> anyhow::Result<()>
     Ok(())
 }
 
+/// Best-effort teardown: each delete runs as its own statement and a refused
+/// delete is skipped, so tests still pass on schemas that restrict deleting
+/// rows that other data references.
 pub async fn cleanup_usage_fixtures(
     pool: &DbPool,
     org_ids: &[Uuid],
@@ -214,19 +217,55 @@ pub async fn cleanup_usage_fixtures(
     let client = pool.get().await?;
     let org_ids = org_ids.to_vec();
     let model_ids = model_ids.to_vec();
-    client.execute("DELETE FROM usage_budget_funding WHERE reservation_id IN (SELECT id FROM usage_budget_reservations WHERE organization_id=ANY($1))", &[&org_ids]).await?;
-    client
-        .execute(
+    let statements: [(&str, &(dyn tokio_postgres::types::ToSql + Sync)); 4] = [
+        (
+            "DELETE FROM usage_budget_funding WHERE reservation_id IN (SELECT id FROM usage_budget_reservations WHERE organization_id=ANY($1))",
+            &org_ids,
+        ),
+        (
             "DELETE FROM usage_budget_reservations WHERE organization_id=ANY($1)",
-            &[&org_ids],
-        )
-        .await?;
-    client
-        .execute("DELETE FROM organizations WHERE id = ANY($1)", &[&org_ids])
-        .await?;
-    client
-        .execute("DELETE FROM models WHERE id = ANY($1)", &[&model_ids])
-        .await?;
+            &org_ids,
+        ),
+        ("DELETE FROM organizations WHERE id = ANY($1)", &org_ids),
+        ("DELETE FROM models WHERE id = ANY($1)", &model_ids),
+    ];
+    for (sql, ids) in statements {
+        // Each statement autocommits, so a refused delete does not abort the
+        // ones after it.
+        if let Err(err) = client.execute(sql, &[ids]).await {
+            eprintln!(
+                "fixture cleanup skipped a delete: sqlstate={:?}",
+                err.code().map(|c| c.code())
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Best-effort service teardown. A service still referenced by usage rows
+/// (for example when the owning organization's delete was refused) is left in
+/// place instead of failing the test. Only foreign-key failures
+/// (`foreign_key_violation`, `restrict_violation`) are tolerated; any other
+/// database error is returned. Ids are deleted one at a time so a blocked row
+/// does not keep the others.
+pub async fn cleanup_services(pool: &DbPool, service_ids: &[Uuid]) -> anyhow::Result<()> {
+    let client = pool.get().await?;
+    for service_id in service_ids {
+        if let Err(err) = client
+            .execute("DELETE FROM services WHERE id = $1", &[service_id])
+            .await
+        {
+            match err.code() {
+                Some(code)
+                    if *code == SqlState::FOREIGN_KEY_VIOLATION
+                        || *code == SqlState::RESTRICT_VIOLATION =>
+                {
+                    eprintln!("fixture cleanup skipped a delete: sqlstate={}", code.code());
+                }
+                _ => return Err(err.into()),
+            }
+        }
+    }
     Ok(())
 }
 

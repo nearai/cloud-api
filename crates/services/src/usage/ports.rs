@@ -225,22 +225,6 @@ pub trait UsageServiceTrait: Send + Sync {
         true
     }
 
-    /// Release expired reservations without charging their estimates.
-    async fn expire_budgets(&self) -> Result<u64, UsageError> {
-        Ok(0)
-    }
-    async fn admit_external(
-        &self,
-        _identity: BillingIdentity,
-        _features: super::budget::UsageFeatures,
-        _report_id: Uuid,
-        _mode: super::budget::policy::AdmissionMode,
-    ) -> Result<super::budget::BudgetAdmission, UsageError> {
-        Err(UsageError::InternalError(
-            "external monetary admission is unavailable".into(),
-        ))
-    }
-
     /// Stop counting an abandoned attempt as running while temporarily retaining its funding.
     async fn mark_budget_unknown(
         &self,
@@ -292,57 +276,6 @@ pub trait UsageServiceTrait: Send + Sync {
     /// Check if organization can make an API call (pre-flight check)
     async fn check_can_use(&self, organization_id: Uuid) -> Result<UsageCheckResult, UsageError>;
 
-    /// Get current balance for an organization
-    async fn get_balance(
-        &self,
-        organization_id: Uuid,
-    ) -> Result<Option<OrganizationBalanceInfo>, UsageError>;
-
-    /// Get usage history for an organization
-    /// Returns a tuple of (entries, total), where total is the organization's
-    /// recorded request count rather than a scan of its rows
-    async fn get_usage_history(
-        &self,
-        organization_id: Uuid,
-        limit: Option<i64>,
-        offset: Option<i64>,
-    ) -> Result<(Vec<UsageLogEntry>, i64), UsageError>;
-
-    /// Get current spending limit for an organization
-    async fn get_limit(
-        &self,
-        organization_id: Uuid,
-    ) -> Result<Option<OrganizationLimit>, UsageError>;
-
-    /// Get active credit limit rows that contribute to the unified limit.
-    async fn get_credit_limits(
-        &self,
-        organization_id: Uuid,
-    ) -> Result<Vec<OrganizationCreditLimit>, UsageError>;
-
-    /// Get usage history for a specific API key
-    /// Returns a tuple of (entries, total_count)
-    async fn get_usage_history_by_api_key(
-        &self,
-        api_key_id: Uuid,
-        credit_type: Option<&str>,
-        limit: Option<i64>,
-        offset: Option<i64>,
-    ) -> Result<(Vec<UsageLogEntry>, i64), UsageError>;
-
-    /// Get usage history for a specific API key with permission checking
-    /// This method verifies the user has access to the workspace and that the API key exists
-    /// Returns a tuple of (entries, total_count)
-    async fn get_api_key_usage_history_with_permissions(
-        &self,
-        workspace_id: Uuid,
-        api_key_id: Uuid,
-        user_id: Uuid,
-        credit_type: Option<&str>,
-        limit: Option<i64>,
-        offset: Option<i64>,
-    ) -> Result<(Vec<UsageLogEntry>, i64), UsageError>;
-
     /// Get costs by inference IDs (for HuggingFace billing integration)
     /// Returns costs for each inference_id that was found and belongs to the organization
     async fn get_costs_by_inference_ids(
@@ -350,21 +283,6 @@ pub trait UsageServiceTrait: Send + Sync {
         organization_id: Uuid,
         inference_ids: Vec<Uuid>,
     ) -> Result<Vec<InferenceCost>, UsageError>;
-
-    /// Get per-model usage aggregation for an organization from `start_date` up to
-    /// `end_date` (exclusive; open-ended when `None`).
-    /// Returns one row per model: summed tokens, summed cost (nano-dollars), and request count.
-    async fn get_usage_by_model(
-        &self,
-        organization_id: Uuid,
-        start_date: Timestamp,
-        end_date: Option<Timestamp>,
-    ) -> Result<Vec<UsageByModelEntry>, UsageError>;
-
-    async fn list_inference_usage_history(
-        &self,
-        query: InferenceUsageHistoryQuery,
-    ) -> Result<(Vec<InferenceUsageReportRow>, i64), UsageError>;
 }
 
 // ============================================
@@ -405,26 +323,6 @@ pub trait UsageRepository: Send + Sync {
         organization_id: Uuid,
     ) -> anyhow::Result<Option<OrganizationBalanceInfo>>;
 
-    /// Get usage history for an organization
-    /// Returns a tuple of (entries, total), where total is the organization's
-    /// recorded request count rather than a scan of its rows
-    async fn get_usage_history(
-        &self,
-        organization_id: Uuid,
-        limit: Option<i64>,
-        offset: Option<i64>,
-    ) -> anyhow::Result<(Vec<UsageLogEntry>, i64)>;
-
-    /// Get usage history for a specific API key
-    /// Returns a tuple of (entries, total_count)
-    async fn get_usage_history_by_api_key(
-        &self,
-        api_key_id: Uuid,
-        credit_type: Option<&str>,
-        limit: Option<i64>,
-        offset: Option<i64>,
-    ) -> anyhow::Result<(Vec<UsageLogEntry>, i64)>;
-
     /// Get total spend for a specific API key
     async fn get_api_key_spend(&self, api_key_id: Uuid) -> anyhow::Result<i64>;
 
@@ -435,94 +333,6 @@ pub trait UsageRepository: Send + Sync {
         organization_id: Uuid,
         inference_ids: Vec<Uuid>,
     ) -> anyhow::Result<Vec<InferenceCost>>;
-
-    /// Whether a usage row of `organization_id` and `workspace_id` for `id`
-    /// ended with [`StopReason::ClientDisconnect`]. `id` matches the row's
-    /// `provider_request_id`; a `resp_<uuid>` id also matches its `response_id`.
-    /// Rows of any other organization or workspace never match.
-    ///
-    /// The default answers `false`, so an implementation without the lookup
-    /// reports every missing signature as not found.
-    async fn has_client_disconnect_usage(
-        &self,
-        _organization_id: Uuid,
-        _workspace_id: Uuid,
-        _id: &str,
-    ) -> anyhow::Result<bool> {
-        Ok(false)
-    }
-
-    /// Get per-model usage aggregation for an organization from `start_date` up to
-    /// `end_date` (exclusive; open-ended when `None`).
-    async fn get_usage_by_model(
-        &self,
-        organization_id: Uuid,
-        start_date: Timestamp,
-        end_date: Option<Timestamp>,
-    ) -> anyhow::Result<Vec<UsageByModelEntry>>;
-
-    async fn list_inference_usage_history(
-        &self,
-        query: InferenceUsageHistoryQuery,
-    ) -> anyhow::Result<(Vec<InferenceUsageReportRow>, i64)>;
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct HourlyProgress {
-    /// Latest `hour` present in usage_hourly (None when the table is empty).
-    pub max_hour: Option<Timestamp>,
-    /// First raw UTC hour at or after `max_hour + 1h` (or the oldest raw hour when max_hour is None).
-    pub next_raw_hour: Option<Timestamp>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RecomputeReport {
-    pub rows_written: u64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct DayTotals {
-    pub request_count: i64,
-    pub total_tokens: i64,
-    pub total_cost: i64,
-    pub ttft_count: i64,
-    pub error_count: i64,
-    pub incomplete_count: i64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DayParity {
-    pub day: jiff::civil::Date,
-    pub raw: DayTotals,
-    pub aggregate: DayTotals,
-}
-
-impl DayParity {
-    pub fn is_ok(&self) -> bool {
-        self.raw == self.aggregate
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AggregateLockBehavior {
-    /// Return `Ok(None)` when another transaction holds the aggregate lock.
-    SkipIfBusy,
-    /// Wait for the aggregate lock. The transaction statement timeout still applies.
-    Wait,
-}
-
-#[async_trait::async_trait]
-pub trait UsageHourlyRepository: Send + Sync {
-    async fn progress(&self) -> anyhow::Result<HourlyProgress>;
-    /// Replace usage_hourly rows for [from, to) from raw. `SkipIfBusy` returns `Ok(None)`
-    /// when another transaction holds the aggregate lock.
-    async fn recompute(
-        &self,
-        from: Timestamp,
-        to: Timestamp,
-        lock_behavior: AggregateLockBehavior,
-    ) -> anyhow::Result<Option<RecomputeReport>>;
-    async fn day_parity(&self, day: jiff::civil::Date) -> anyhow::Result<DayParity>;
 }
 
 #[async_trait::async_trait]
@@ -541,12 +351,6 @@ pub trait OrganizationLimitsRepository: Send + Sync {
         &self,
         organization_id: Uuid,
     ) -> anyhow::Result<Option<OrganizationLimit>>;
-
-    /// Get current limit rows for an organization.
-    async fn get_current_limit_breakdown(
-        &self,
-        organization_id: Uuid,
-    ) -> anyhow::Result<Vec<OrganizationCreditLimit>>;
 }
 
 // ============================================
@@ -988,24 +792,6 @@ pub struct OrganizationLimit {
     pub unfunded: i64,
 }
 
-/// One active credit source contributing to an organization's spending limit.
-/// All amounts use fixed scale of 9 (nano-dollars) and USD currency.
-#[derive(Debug, Clone)]
-pub struct OrganizationCreditLimit {
-    pub credit_type: String,
-    pub source: Option<String>,
-    /// Gross allocated amount before transfers.
-    pub amount: i64,
-    /// Nonnegative capacity transferred out to other organizations.
-    pub transferred_out: i64,
-    /// Net capacity for this source: `max(amount - transferred_out, 0)`.
-    pub effective_capacity: i64,
-    pub consumed: i64,
-    /// Remaining spendable capacity: `max(effective_capacity - consumed, 0)`.
-    pub available: i64,
-    pub currency: String,
-}
-
 /// Immutable portion of a usage charge paid by one credit type.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct CreditAllocation {
@@ -1058,18 +844,6 @@ pub struct OrganizationBalanceInfo {
     pub total_requests: i64,
     pub total_tokens: i64,
     pub updated_at: Timestamp,
-}
-
-/// Per-model usage aggregation over a time window.
-/// Cost is in nano-dollars (scale 9).
-#[derive(Debug, Clone)]
-pub struct UsageByModelEntry {
-    pub model: String,
-    pub input_tokens: i64,
-    pub output_tokens: i64,
-    pub total_tokens: i64,
-    pub total_cost: i64,
-    pub request_count: i64,
 }
 
 /// Usage log entry
@@ -1134,7 +908,6 @@ pub enum UsageError {
     InternalError(String),
     LimitExceeded(String),
     CapacityExceeded,
-    AdmissionPolicyUnavailable,
     Unauthorized(String),
     NotFound(String),
     CostCalculationOverflow(String),
@@ -1148,7 +921,6 @@ impl std::fmt::Display for UsageError {
             UsageError::ModelNotFound(msg) => write!(f, "Model not found: {msg}"),
             UsageError::InternalError(msg) => write!(f, "Internal error: {msg}"),
             UsageError::LimitExceeded(msg) => write!(f, "Limit exceeded: {msg}"),
-            UsageError::AdmissionPolicyUnavailable => write!(f, "Admission policy unavailable"),
             UsageError::CapacityExceeded => write!(f, "Too many unsettled executions"),
             UsageError::Unauthorized(msg) => write!(f, "Unauthorized: {msg}"),
             UsageError::NotFound(msg) => write!(f, "Not found: {msg}"),

@@ -9,9 +9,6 @@ pub const PREFIX_CHATCMPL: &str = "chatcmpl-";
 /// Prefix for response IDs
 pub const PREFIX_RESP: &str = "resp_";
 
-/// Prefix for file IDs
-pub const PREFIX_FILE: &str = "file-";
-
 /// Prefix for message IDs
 pub const PREFIX_MSG: &str = "msg_";
 

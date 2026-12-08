@@ -124,7 +124,6 @@ pub struct ApiConfig {
     pub infra: InfraConfig,
     pub staking_farm: StakingFarmConfig,
     pub aml: AmlConfig,
-    pub usage_reporting: UsageReportingConfig,
     pub usage_estimate_incomplete_streams: bool,
     /// Posting-time credit allocation policy. The order is persisted with
     /// every attributed usage charge, so changing it never rewrites history.
@@ -158,7 +157,6 @@ impl std::fmt::Debug for ApiConfig {
             infra,
             staking_farm,
             aml,
-            usage_reporting,
             usage_estimate_incomplete_streams,
             credit_allocation,
             ita,
@@ -188,7 +186,6 @@ impl std::fmt::Debug for ApiConfig {
             .field("infra", infra)
             .field("staking_farm", staking_farm)
             .field("aml", aml)
-            .field("usage_reporting", usage_reporting)
             .field(
                 "usage_estimate_incomplete_streams",
                 usage_estimate_incomplete_streams,
@@ -282,7 +279,6 @@ impl ApiConfig {
             infra: InfraConfig::from_env()?,
             aml: AmlConfig::from_env()?,
             ita: ItaAttestationConfig::from_env()?,
-            usage_reporting: UsageReportingConfig::from_env()?,
             usage_estimate_incomplete_streams: parse_bool_env(
                 "USAGE_ESTIMATE_INCOMPLETE_STREAMS",
                 true,
@@ -588,50 +584,6 @@ fn parse_optional_i32_env(key: &str, default: Option<i32>) -> Result<Option<i32>
                 .map_err(|_| format!("{key} must be an integer, 'none', or 'disabled'"))
         }
         Err(_) => Ok(default),
-    }
-}
-
-/// Time budget for usage queries.
-///
-/// The database statement timeout for usage history and balance queries is derived
-/// from this request timeout, leaving headroom to answer before the HTTP timeout.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UsageReportingConfig {
-    pub request_timeout_seconds: u64,
-}
-
-impl Default for UsageReportingConfig {
-    fn default() -> Self {
-        Self {
-            request_timeout_seconds: 15,
-        }
-    }
-}
-
-impl UsageReportingConfig {
-    pub fn database_statement_timeout(&self) -> std::time::Duration {
-        std::time::Duration::from_millis(self.request_timeout_seconds.saturating_mul(800).max(1))
-    }
-
-    pub fn from_env() -> Result<Self, String> {
-        let defaults = Self::default();
-        let config = Self {
-            request_timeout_seconds: parse_u64_env(
-                "USAGE_REPORTING_REQUEST_TIMEOUT_SECONDS",
-                defaults.request_timeout_seconds,
-            )?,
-        };
-
-        if config.request_timeout_seconds == 0 {
-            return Err(
-                "USAGE_REPORTING_REQUEST_TIMEOUT_SECONDS must be greater than zero".to_string(),
-            );
-        }
-        if config.request_timeout_seconds > 3_600 {
-            return Err("USAGE_REPORTING_REQUEST_TIMEOUT_SECONDS must not exceed 3600".to_string());
-        }
-
-        Ok(config)
     }
 }
 
@@ -1044,13 +996,6 @@ impl DatabaseConfig {
 pub struct ServerConfig {
     pub host: String,
     pub port: u16,
-    /// Interval in seconds between scheduled-pricing-change apply passes.
-    /// Set to 0 to disable the background scheduler. Default: 60.
-    pub pricing_change_apply_interval_secs: u64,
-    /// Interval in seconds between usage_hourly aggregate ticks. After deploy, ticks catch up
-    /// every 60 s until current. Then 3600 (the default) runs at HH:05 UTC; any other value
-    /// runs on the plain interval with no clock alignment. Set to 0 to disable.
-    pub usage_hourly_interval_secs: u64,
     /// Enable the OHTTP gateway (RFC 9458).  Set OHTTP_ENABLED=true to enable.
     pub ohttp_enabled: bool,
 }
@@ -1064,14 +1009,6 @@ impl ServerConfig {
                 .unwrap_or_else(|_| "3000".to_string())
                 .parse()
                 .map_err(|_| "SERVER_PORT must be a valid port number")?,
-            pricing_change_apply_interval_secs: env::var("PRICING_CHANGE_APPLY_INTERVAL_SECS")
-                .unwrap_or_else(|_| "60".to_string())
-                .parse()
-                .map_err(|_| "PRICING_CHANGE_APPLY_INTERVAL_SECS must be a non-negative integer")?,
-            usage_hourly_interval_secs: env::var("USAGE_HOURLY_INTERVAL_SECS")
-                .unwrap_or_else(|_| "3600".to_string())
-                .parse()
-                .map_err(|_| "USAGE_HOURLY_INTERVAL_SECS must be a non-negative integer")?,
             ohttp_enabled: env::var("OHTTP_ENABLED")
                 .map(|v| v == "true" || v == "1")
                 .unwrap_or(false),
@@ -1153,8 +1090,6 @@ pub struct DomainConfig {
 pub struct AuthConfig {
     pub mock: bool,
     pub encoding_key: String,
-    pub github: Option<GitHubOAuthConfig>,
-    pub google: Option<GoogleOAuthConfig>,
     pub near: NearConfig,
     /// Explicit email addresses that are granted platform admin access
     /// An empty list denies admin access; domain-wide grants are not supported.
@@ -1178,11 +1113,6 @@ pub struct AuthConfig {
     /// session tokens on admin routes with 401. An admin access token is then
     /// also accepted only while its creator has at least one admin passkey.
     pub admin_tokens_only: bool,
-    /// `AUTH_LOGIN_EMAIL_DOMAINS`: comma-separated domain names. When set, OAuth sign-in is
-    /// admitted only for an address the provider is authoritative for in one of these domains
-    /// (exact, case-insensitive match), and NEAR wallet sign-in is refused. Empty admits every
-    /// sign-in. Existing sessions and API keys are not affected.
-    pub login_email_domains: Vec<String>,
 }
 
 impl std::fmt::Debug for AuthConfig {
@@ -1190,19 +1120,14 @@ impl std::fmt::Debug for AuthConfig {
         let Self {
             mock,
             encoding_key: _,
-            github,
-            google,
             near,
             admin_emails,
             require_session_bound_access_tokens,
             admin_tokens_only,
-            login_email_domains,
         } = self;
         f.debug_struct("AuthConfig")
             .field("mock", mock)
             .field("encoding_key", &"<redacted>")
-            .field("github", github)
-            .field("google", google)
             .field("near", near)
             .field("admin_emails", admin_emails)
             .field(
@@ -1210,7 +1135,6 @@ impl std::fmt::Debug for AuthConfig {
                 require_session_bound_access_tokens,
             )
             .field("admin_tokens_only", admin_tokens_only)
-            .field("login_email_domains", login_email_domains)
             .finish()
     }
 }
@@ -1218,34 +1142,6 @@ impl std::fmt::Debug for AuthConfig {
 impl AuthConfig {
     /// Load from environment variables
     pub fn from_env() -> Result<Self, String> {
-        let github = if let (Ok(client_id), Ok(client_secret), Ok(redirect_url)) = (
-            env::var("GITHUB_CLIENT_ID"),
-            env::var("GITHUB_CLIENT_SECRET"),
-            env::var("GITHUB_REDIRECT_URL"),
-        ) {
-            Some(GitHubOAuthConfig {
-                client_id,
-                client_secret,
-                redirect_url,
-            })
-        } else {
-            None
-        };
-
-        let google = if let (Ok(client_id), Ok(client_secret), Ok(redirect_url)) = (
-            env::var("GOOGLE_CLIENT_ID"),
-            env::var("GOOGLE_CLIENT_SECRET"),
-            env::var("GOOGLE_REDIRECT_URL"),
-        ) {
-            Some(GoogleOAuthConfig {
-                client_id,
-                client_secret,
-                redirect_url,
-            })
-        } else {
-            None
-        };
-
         if env::var_os("AUTH_ADMIN_DOMAINS").is_some() {
             return Err(
                 "AUTH_ADMIN_DOMAINS is retired; remove it and configure AUTH_ADMIN_EMAILS with complete email addresses"
@@ -1273,15 +1169,6 @@ impl AuthConfig {
             }
         }
 
-        let login_email_domains =
-            parse_login_email_domains(&env::var("AUTH_LOGIN_EMAIL_DOMAINS").unwrap_or_default())?;
-        // A staging deployment is for its team only: it never starts without a domain list.
-        if login_email_domains.is_empty() && env::var("ENVIRONMENT").as_deref() == Ok("staging") {
-            return Err(
-                "AUTH_LOGIN_EMAIL_DOMAINS is required when ENVIRONMENT=staging".to_string(),
-            );
-        }
-
         let near = NearConfig::from_env();
 
         Ok(Self {
@@ -1291,8 +1178,6 @@ impl AuthConfig {
                 .unwrap_or(false),
             encoding_key: env::var("AUTH_ENCODING_KEY")
                 .expect("AUTH_ENCODING_KEY environment variable is required"),
-            github,
-            google,
             near,
             admin_emails,
             require_session_bound_access_tokens: parse_bool_env(
@@ -1300,86 +1185,13 @@ impl AuthConfig {
                 false,
             )?,
             admin_tokens_only: parse_bool_env("AUTH_ADMIN_TOKENS_ONLY", false)?,
-            login_email_domains,
         })
-    }
-
-    /// Whether sign-in is limited to `login_email_domains`.
-    pub fn restricts_login(&self) -> bool {
-        !self.login_email_domains.is_empty()
-    }
-
-    /// Whether an OAuth identity may sign in: always without a domain list; with one, only a
-    /// Google account with an authoritative address (verified, in a Workspace hosted domain or
-    /// Gmail) in a listed domain. GitHub is refused because it never re-checks a verified address,
-    /// so a former member, or anyone who could read a group address in the domain, would pass.
-    pub fn admits_login_email(
-        &self,
-        provider: &str,
-        email: &str,
-        email_authoritative: bool,
-    ) -> bool {
-        if self.login_email_domains.is_empty() {
-            return true;
-        }
-        provider == "google"
-            && email_authoritative
-            && admin_email_domain(email.trim()).is_some_and(|domain| {
-                self.login_email_domains
-                    .iter()
-                    .any(|listed| listed.eq_ignore_ascii_case(domain))
-            })
     }
 
     /// Check if a complete email address is explicitly allowed admin access
     pub fn is_admin_email(&self, email: &str) -> bool {
         email_matches_admin_allowlist(&self.admin_emails, email)
     }
-}
-
-/// `AUTH_LOGIN_EMAIL_DOMAINS`: comma-separated, trimmed and lowercased, empty entries skipped.
-/// Each entry must be a bare domain name of two or more labels, and a value that is not blank must
-/// list at least one, so a typo never turns the list off. Errors name the setting and the entry's
-/// position, never its value.
-fn parse_login_email_domains(raw: &str) -> Result<Vec<String>, String> {
-    let domains = raw
-        .split(',')
-        .map(str::trim)
-        .filter(|entry| !entry.is_empty())
-        .enumerate()
-        .map(|(index, entry)| {
-            if is_domain_name(entry) {
-                Ok(entry.to_ascii_lowercase())
-            } else {
-                Err(format!(
-                    "AUTH_LOGIN_EMAIL_DOMAINS entry {} is invalid; configure domain names such as example.com",
-                    index + 1,
-                ))
-            }
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    if domains.is_empty() && !raw.trim().is_empty() {
-        return Err(
-            "AUTH_LOGIN_EMAIL_DOMAINS lists no domain name; unset it or configure domain names such as example.com"
-                .to_string(),
-        );
-    }
-    Ok(domains)
-}
-
-/// Two or more labels of ASCII letters, digits and inner hyphens.
-fn is_domain_name(entry: &str) -> bool {
-    let labels: Vec<&str> = entry.split('.').collect();
-    entry.len() <= 253
-        && labels.len() >= 2
-        && labels.iter().all(|label| {
-            (1..=63).contains(&label.len())
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-                && label
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        })
 }
 
 pub fn email_matches_admin_allowlist(admin_emails: &[String], email: &str) -> bool {
@@ -1402,50 +1214,6 @@ pub fn admin_email_domain(email: &str) -> Option<&str> {
         return None;
     }
     Some(domain)
-}
-
-#[derive(Clone)]
-pub struct GitHubOAuthConfig {
-    pub client_id: String,
-    pub client_secret: String,
-    pub redirect_url: String,
-}
-
-impl std::fmt::Debug for GitHubOAuthConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Self {
-            client_id,
-            client_secret: _,
-            redirect_url,
-        } = self;
-        f.debug_struct("GitHubOAuthConfig")
-            .field("client_id", client_id)
-            .field("client_secret", &"<redacted>")
-            .field("redirect_url", redirect_url)
-            .finish()
-    }
-}
-
-#[derive(Clone)]
-pub struct GoogleOAuthConfig {
-    pub client_id: String,
-    pub client_secret: String,
-    pub redirect_url: String,
-}
-
-impl std::fmt::Debug for GoogleOAuthConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Self {
-            client_id,
-            client_secret: _,
-            redirect_url,
-        } = self;
-        f.debug_struct("GoogleOAuthConfig")
-            .field("client_id", client_id)
-            .field("client_secret", &"<redacted>")
-            .field("redirect_url", redirect_url)
-            .finish()
-    }
 }
 
 /// NEAR wallet authentication configuration
@@ -1478,49 +1246,6 @@ impl NearConfig {
                 .unwrap_or_else(|_| NEAR_DEFAULT_NETWORK_ID.to_string()),
             expected_recipient: env::var("NEAR_EXPECTED_RECIPIENT")
                 .unwrap_or_else(|_| NEAR_DEFAULT_RECIPIENT.to_string()),
-        }
-    }
-}
-
-// Generic OAuth provider config for unified handling
-#[derive(Clone)]
-pub struct OAuthProviderConfig {
-    pub client_id: String,
-    pub client_secret: String,
-    pub redirect_uri: String,
-}
-
-impl std::fmt::Debug for OAuthProviderConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Self {
-            client_id,
-            client_secret: _,
-            redirect_uri,
-        } = self;
-        f.debug_struct("OAuthProviderConfig")
-            .field("client_id", client_id)
-            .field("client_secret", &"<redacted>")
-            .field("redirect_uri", redirect_uri)
-            .finish()
-    }
-}
-
-impl From<GitHubOAuthConfig> for OAuthProviderConfig {
-    fn from(config: GitHubOAuthConfig) -> Self {
-        Self {
-            client_id: config.client_id,
-            client_secret: config.client_secret,
-            redirect_uri: config.redirect_url,
-        }
-    }
-}
-
-impl From<GoogleOAuthConfig> for OAuthProviderConfig {
-    fn from(config: GoogleOAuthConfig) -> Self {
-        Self {
-            client_id: config.client_id,
-            client_secret: config.client_secret,
-            redirect_uri: config.redirect_url,
         }
     }
 }
@@ -2121,22 +1846,6 @@ mod tests {
     }
 
     #[test]
-    fn reporting_database_timeout_leaves_headroom_for_http_response() {
-        let config = UsageReportingConfig {
-            request_timeout_seconds: 15,
-        };
-
-        assert_eq!(
-            config.database_statement_timeout(),
-            std::time::Duration::from_secs(12)
-        );
-        assert!(
-            config.database_statement_timeout()
-                < std::time::Duration::from_secs(config.request_timeout_seconds)
-        );
-    }
-
-    #[test]
     #[serial]
     fn usage_estimate_incomplete_streams_defaults_on_and_accepts_false() {
         let key = "USAGE_ESTIMATE_INCOMPLETE_STREAMS";
@@ -2221,135 +1930,6 @@ mod tests {
     }
 
     #[test]
-    fn login_email_domains_parse_and_admit() {
-        for (raw, expected) in [
-            ("", Some(vec![])),
-            ("   ", Some(vec![])),
-            (" , ,", None),
-            (",", None),
-            (
-                " NEAR.ai , example.org ",
-                Some(vec!["near.ai", "example.org"]),
-            ),
-            ("near", None),
-            ("alice@near.ai", None),
-            ("*.near.ai", None),
-            ("https://near.ai", None),
-            ("near.ai:443", None),
-            ("near..ai", None),
-            ("-near.ai", None),
-            ("near.ai,bad domain", None),
-        ] {
-            let parsed = parse_login_email_domains(raw);
-            match expected {
-                Some(domains) => assert_eq!(parsed.unwrap(), domains, "{raw:?}"),
-                None => {
-                    let error = parsed.unwrap_err();
-                    assert!(error.contains("AUTH_LOGIN_EMAIL_DOMAINS"), "{raw:?}");
-                    if raw.trim().len() > 1 {
-                        assert!(
-                            !error.contains(raw.trim()),
-                            "{raw:?}: error echoes the value"
-                        );
-                    }
-                }
-            }
-        }
-
-        let open = AuthConfig::default();
-        assert!(!open.restricts_login());
-        assert!(open.admits_login_email("near", "alice.near@near", false));
-        assert!(open.admits_login_email("github", "alice@example.org", false));
-
-        let listed = AuthConfig {
-            login_email_domains: vec!["near.ai".to_string()],
-            ..AuthConfig::default()
-        };
-        assert!(listed.restricts_login());
-        for (provider, email, authoritative, expected) in [
-            ("google", "alice@near.ai", true, true),
-            ("google", "Alice@NEAR.AI", true, true),
-            ("google", "alice@near.ai", false, false),
-            ("github", "alice@near.ai", true, false),
-            ("near", "alice@near.ai", true, false),
-            ("google", "alice@example.org", true, false),
-            ("google", "alice@mail.near.ai", true, false),
-            ("google", "alice@evilnear.ai", true, false),
-            ("google", "near.ai@example.org", true, false),
-            ("google", "x@evil.com@near.ai", true, false),
-            ("near", "alice.near@near", false, false),
-            ("google", "@near.ai", true, false),
-        ] {
-            assert_eq!(
-                listed.admits_login_email(provider, email, authoritative),
-                expected,
-                "{provider} {email} {authoritative}"
-            );
-        }
-    }
-
-    #[test]
-    #[serial]
-    fn login_email_domains_come_from_the_environment() {
-        let keys = [
-            "AUTH_LOGIN_EMAIL_DOMAINS",
-            "AUTH_ENCODING_KEY",
-            "ENVIRONMENT",
-        ];
-        let previous = keys.map(|key| (key, env::var_os(key)));
-        struct RestoreEnv([(&'static str, Option<std::ffi::OsString>); 3]);
-        impl Drop for RestoreEnv {
-            fn drop(&mut self) {
-                for (key, value) in &self.0 {
-                    match value {
-                        Some(value) => env::set_var(key, value),
-                        None => env::remove_var(key),
-                    }
-                }
-            }
-        }
-        let _restore = RestoreEnv(previous);
-        env::set_var("AUTH_ENCODING_KEY", "test-encoding-key");
-        env::remove_var("ENVIRONMENT");
-
-        env::remove_var("AUTH_LOGIN_EMAIL_DOMAINS");
-        assert!(AuthConfig::from_env()
-            .unwrap()
-            .login_email_domains
-            .is_empty());
-
-        // Staging never starts without a list; other environments may leave it unset.
-        env::set_var("ENVIRONMENT", "staging");
-        let error = AuthConfig::from_env().unwrap_err();
-        assert!(
-            error.contains("AUTH_LOGIN_EMAIL_DOMAINS is required"),
-            "{error}"
-        );
-        env::set_var("AUTH_LOGIN_EMAIL_DOMAINS", "near.ai");
-        assert_eq!(
-            AuthConfig::from_env().unwrap().login_email_domains,
-            ["near.ai"]
-        );
-        env::set_var("ENVIRONMENT", "prod");
-        env::remove_var("AUTH_LOGIN_EMAIL_DOMAINS");
-        assert!(AuthConfig::from_env()
-            .unwrap()
-            .login_email_domains
-            .is_empty());
-
-        env::set_var("AUTH_LOGIN_EMAIL_DOMAINS", " NEAR.ai ");
-        assert_eq!(
-            AuthConfig::from_env().unwrap().login_email_domains,
-            ["near.ai"]
-        );
-
-        env::set_var("AUTH_LOGIN_EMAIL_DOMAINS", "near.ai,*.example.org");
-        let error = AuthConfig::from_env().unwrap_err();
-        assert!(error.contains("AUTH_LOGIN_EMAIL_DOMAINS entry 2 is invalid"));
-        assert!(!error.contains("example.org"));
-    }
-
-    #[test]
     #[serial]
     fn admin_email_environment_has_no_domain_fallback() {
         let keys = [
@@ -2428,13 +2008,10 @@ mod tests {
         let config = AuthConfig {
             mock: false,
             encoding_key: "mock_encoding_key".to_string(),
-            github: None,
-            google: None,
             near: NearConfig::default(),
             admin_emails: vec!["alice@near.ai".to_string(), "bob@near.org".to_string()],
             require_session_bound_access_tokens: false,
             admin_tokens_only: false,
-            login_email_domains: Vec::new(),
         };
 
         // Explicitly allowed addresses
@@ -2535,13 +2112,10 @@ mod tests {
         let config = AuthConfig {
             mock: false,
             encoding_key: "mock_encoding_key".to_string(),
-            github: None,
-            google: None,
             near: NearConfig::default(),
             admin_emails: vec![],
             require_session_bound_access_tokens: false,
             admin_tokens_only: false,
-            login_email_domains: Vec::new(),
         };
 
         // Should return false when no admin emails configured
@@ -2629,16 +2203,6 @@ mod tests {
     fn sample_auth_config() -> AuthConfig {
         AuthConfig {
             encoding_key: "sentinel-jwt-encoding-key".to_string(),
-            github: Some(GitHubOAuthConfig {
-                client_id: "github-client-id".to_string(),
-                client_secret: "sentinel-github-client-secret".to_string(),
-                redirect_url: "https://example.test/github".to_string(),
-            }),
-            google: Some(GoogleOAuthConfig {
-                client_id: "google-client-id".to_string(),
-                client_secret: "sentinel-google-client-secret".to_string(),
-                redirect_url: "https://example.test/google".to_string(),
-            }),
             admin_emails: vec!["admin@example.test".to_string()],
             ..AuthConfig::default()
         }
@@ -2654,27 +2218,10 @@ mod tests {
     }
 
     #[test]
-    fn auth_config_debug_redacts_signing_key_and_client_secrets() {
+    fn auth_config_debug_redacts_signing_key() {
         let debug = format!("{:?}", sample_auth_config());
         assert!(!debug.contains("sentinel-jwt-encoding-key"));
-        assert!(!debug.contains("sentinel-github-client-secret"));
-        assert!(!debug.contains("sentinel-google-client-secret"));
-        assert!(debug.contains("github-client-id"));
-        assert!(debug.contains("google-client-id"));
         assert!(debug.contains("admin@example.test"));
-    }
-
-    #[test]
-    fn oauth_provider_config_debug_redacts_client_secret() {
-        let config = OAuthProviderConfig {
-            client_id: "provider-client-id".to_string(),
-            client_secret: "sentinel-provider-client-secret".to_string(),
-            redirect_uri: "https://example.test/callback".to_string(),
-        };
-        let debug = format!("{config:?}");
-        assert!(!debug.contains("sentinel-provider-client-secret"));
-        assert!(debug.contains("provider-client-id"));
-        assert!(debug.contains("https://example.test/callback"));
     }
 
     #[test]
@@ -2683,8 +2230,6 @@ mod tests {
             server: ServerConfig {
                 host: "127.0.0.1".to_string(),
                 port: 3000,
-                pricing_change_apply_interval_secs: 60,
-                usage_hourly_interval_secs: 3600,
                 ohttp_enabled: false,
             },
             inference_api_key: Some("sentinel-inference-api-key".to_string()),
@@ -2734,7 +2279,6 @@ mod tests {
                 lukka_bearer_token: Some("sentinel-lukka-token".to_string()),
                 ..AmlConfig::default()
             },
-            usage_reporting: UsageReportingConfig::default(),
             usage_estimate_incomplete_streams: true,
             credit_allocation: CreditAllocationConfig::default(),
             ita: ItaAttestationConfig::default(),
@@ -2749,8 +2293,6 @@ mod tests {
             "sentinel-inference-api-key",
             "sentinel-internal-usage-token",
             "sentinel-jwt-encoding-key",
-            "sentinel-github-client-secret",
-            "sentinel-google-client-secret",
             "sentinel-db-password",
             "sentinel-database-encryption-key",
             "sentinel-s3-encryption-key",
@@ -2763,7 +2305,6 @@ mod tests {
         }
         assert!(debug.contains("db-key-1"));
         assert!(debug.contains("cloud_user"));
-        assert!(debug.contains("github-client-id"));
     }
 
     #[test]
@@ -3664,10 +3205,6 @@ pub struct ExternalProvidersConfig {
     /// Intel PCCS URL for DCAP collateral (shared with the NEAR attestation
     /// verifier), from `PCCS_URL`. One source of truth instead of ad-hoc env reads.
     pub pccs_url: Option<String>,
-    /// Load model routes (the named providers of a model, each another
-    /// catalog entry) from the database. Off by default (`MODEL_ROUTES_ENABLED`):
-    /// the routes are then never read and no request is changed.
-    pub model_routes_enabled: bool,
 }
 
 impl std::fmt::Debug for ExternalProvidersConfig {
@@ -3693,7 +3230,6 @@ impl std::fmt::Debug for ExternalProvidersConfig {
             tinfoil_models,
             chutes_enable_streaming,
             pccs_url,
-            model_routes_enabled,
         } = self;
         f.debug_struct("ExternalProvidersConfig")
             .field("openai_api_key", &redact(openai_api_key))
@@ -3711,7 +3247,6 @@ impl std::fmt::Debug for ExternalProvidersConfig {
             .field("tinfoil_models", tinfoil_models)
             .field("chutes_enable_streaming", chutes_enable_streaming)
             .field("pccs_url", pccs_url)
-            .field("model_routes_enabled", model_routes_enabled)
             .finish()
     }
 }
@@ -3836,10 +3371,6 @@ impl ExternalProvidersConfig {
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
         let pccs_url = env::var("PCCS_URL").ok().filter(|s| !s.is_empty());
-        let model_routes_enabled = env::var("MODEL_ROUTES_ENABLED")
-            .ok()
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
 
         Self {
             openai_api_key,
@@ -3857,7 +3388,6 @@ impl ExternalProvidersConfig {
             tinfoil_models,
             chutes_enable_streaming,
             pccs_url,
-            model_routes_enabled,
         }
     }
 

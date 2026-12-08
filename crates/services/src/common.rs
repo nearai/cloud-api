@@ -79,10 +79,3 @@ pub enum RepositoryError {
     #[error("Data conversion error: {0}")]
     DataConversionError(#[source] anyhow::Error),
 }
-
-pub fn is_query_timeout(error: &anyhow::Error) -> bool {
-    error
-        .chain()
-        .filter_map(|cause| cause.downcast_ref::<RepositoryError>())
-        .any(|error| matches!(error, RepositoryError::QueryTimeout))
-}

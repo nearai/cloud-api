@@ -218,6 +218,7 @@ impl NativeResponsesService {
                 InferenceType::ChatCompletion
             },
             attribution,
+            caller: None,
         };
         account(upstream, stream, billing, guard).await
     }
@@ -243,7 +244,7 @@ fn normalize_stateless_request(body: &mut Value) -> Result<(), NativeResponsesEr
     Ok(())
 }
 
-/// Apply the typed route's hosted tool budget to the provider request:
+/// Apply the hosted tool budget to the provider request:
 /// omitted or null uses the default, larger values are clamped, and a present
 /// value must be a positive integer.
 fn normalize_max_tool_calls(body: &mut Value) -> Result<(), &'static str> {
@@ -279,6 +280,9 @@ struct Billing {
     model_name: String,
     inference_type: InferenceType,
     attribution: ProviderAttribution,
+    /// The caller's key, taken by [`account`] while the request's scope lasts: a stream
+    /// ends after that scope, and its signature write is made with this key.
+    caller: Option<String>,
 }
 /// Preserve native fields; only validate gateway-supported features and policy.
 fn validate(body: &Value) -> Result<(), &'static str> {
@@ -434,7 +438,6 @@ impl BillingVerdict {
             UsageError::InternalError(_)
             | UsageError::ReportingTimeout
             | UsageError::LimitExceeded(_)
-            | UsageError::AdmissionPolicyUnavailable
             | UsageError::CapacityExceeded
             | UsageError::Unauthorized(_)
             | UsageError::NotFound(_) => Self::Unknown,
@@ -450,7 +453,6 @@ impl BillingVerdict {
             UsageError::ReportingTimeout => "timeout",
             UsageError::LimitExceeded(_) => "limit_exceeded",
             UsageError::CapacityExceeded => "capacity_exceeded",
-            UsageError::AdmissionPolicyUnavailable => "policy_unavailable",
             UsageError::Unauthorized(_) => "unauthorized",
             UsageError::NotFound(_) => "not_found",
         }
@@ -486,24 +488,22 @@ impl Billing {
         );
         let (verdict, recorded) = oneshot::channel();
         // The spawned task leaves the request's scope; its signature write needs the key.
-        let caller = crate::caller_credential::current_caller_credential();
+        let caller = self.caller.clone();
         let done = runtime.spawn(crate::detached::track(async move {
             // The signature joins the usage message, so it is stored first. A response with
-            // no usage to record has no message to join and is stored by the platform.
-            if usage.tokens.is_some() {
-                self.store_signature(usage.id.clone(), digest).await;
-            } else {
-                // Stored by the platform, with the caller's key.
-                let store = crate::usage_sink::store_signatures_directly(
-                    self.store_signature(usage.id.clone(), digest),
-                );
-                match caller {
-                    Some(token) => {
-                        crate::caller_credential::with_caller_credential(token, store).await
-                    }
-                    None => store.await,
+            // no usage to record has no message to join and is stored by the platform on
+            // its own. Both writes are made with the caller's key.
+            let store = async {
+                if usage.tokens.is_some() {
+                    self.store_signature(usage.id.clone(), digest).await;
+                } else {
+                    crate::usage_sink::store_signatures_directly(
+                        self.store_signature(usage.id.clone(), digest),
+                    )
+                    .await;
                 }
-            }
+            };
+            crate::caller_credential::with_optional_caller_credential(caller, store).await;
             let outcome = self.record(&usage, reason).await;
             let _ = verdict.send(outcome);
             if outcome == BillingVerdict::Recorded {
@@ -610,9 +610,10 @@ impl Billing {
 async fn account(
     mut upstream: ResponsesRawResponse,
     stream: bool,
-    billing: Billing,
+    mut billing: Billing,
     guard: ConcurrentRequestGuard,
 ) -> Result<NativeResponse, NativeResponsesError> {
+    billing.caller = crate::caller_credential::current_caller_credential();
     let mut outcome = crate::usage::budget::OutcomeGuard::new(
         billing.usage_service.clone(),
         billing.organization_id,

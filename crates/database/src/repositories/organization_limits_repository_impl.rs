@@ -1,5 +1,5 @@
 use crate::repositories::OrganizationLimitsRepository;
-use services::usage::ports::{OrganizationCreditLimit, OrganizationLimit};
+use services::usage::ports::OrganizationLimit;
 use uuid::Uuid;
 
 /// Trait implementation adapter for OrganizationLimitsRepository
@@ -34,25 +34,5 @@ impl services::usage::ports::OrganizationLimitsRepository for OrganizationLimits
             available,
             unfunded,
         }))
-    }
-
-    async fn get_current_limit_breakdown(
-        &self,
-        organization_id: Uuid,
-    ) -> anyhow::Result<Vec<OrganizationCreditLimit>> {
-        let (limits, _, _) = self.get_current_credit_status(organization_id).await?;
-        Ok(limits
-            .into_iter()
-            .map(|status| OrganizationCreditLimit {
-                credit_type: status.limit.credit_type,
-                source: status.limit.source,
-                amount: status.limit.spend_limit,
-                transferred_out: status.transferred_out,
-                effective_capacity: status.effective_capacity,
-                consumed: status.consumed,
-                available: status.available,
-                currency: status.limit.currency,
-            })
-            .collect())
     }
 }

@@ -118,6 +118,7 @@ dependencies = [
  "bhttp",
  "bytes",
  "config",
+ "cp_client",
  "database",
  "deadpool-postgres",
  "dotenvy",
@@ -134,7 +135,6 @@ dependencies = [
  "k256",
  "lofty",
  "moka",
- "near-kit",
  "ohttp",
  "opentelemetry",
  "opentelemetry-otlp",
@@ -159,7 +159,6 @@ dependencies = [
  "tracing-opentelemetry",
  "tracing-subscriber",
  "url",
- "urlencoding",
  "utoipa",
  "uuid",
  "wiremock",
@@ -1463,6 +1462,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
 
 [[package]]
+name = "cp_client"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "bytes",
+ "jiff",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "services",
+ "sha2 0.11.1",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "uuid",
+ "wiremock",
+]
+
+[[package]]
 name = "cpubits"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1719,7 +1738,6 @@ dependencies = [
  "anyhow",
  "async-trait",
  "base64 0.23.1",
- "bytes",
  "config",
  "deadpool 0.13.1",
  "deadpool-postgres",
@@ -1730,7 +1748,6 @@ dependencies = [
  "postgres-native-tls",
  "postgres-types",
  "rand 0.10.3",
- "regex",
  "reqwest 0.12.28",
  "rustls",
  "rustls-platform-verifier",
@@ -3907,26 +3924,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "oauth2"
-version = "5.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "51e219e79014df21a225b1860a479e2dcd7cbd9130f4defd4bd0e191ea31d67d"
-dependencies = [
- "base64 0.22.1",
- "chrono",
- "getrandom 0.2.16",
- "http 1.5.0",
- "rand 0.8.6",
- "reqwest 0.12.28",
- "serde",
- "serde_json",
- "serde_path_to_error",
- "sha2 0.10.9",
- "thiserror 1.0.69",
- "url",
-]
-
-[[package]]
 name = "ogg_pager"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4729,7 +4726,6 @@ version = "0.8.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5ca0ecfa931c29007047d1bc58e623ab12e5590e8c7cc53200d5202b69266d8a"
 dependencies = [
- "libc",
  "rand_chacha 0.3.1",
  "rand_core 0.6.4",
 ]
@@ -5564,7 +5560,6 @@ dependencies = [
  "mockall",
  "moka",
  "near-kit",
- "oauth2",
  "opentelemetry",
  "opentelemetry_sdk",
  "placement",
@@ -6792,7 +6787,6 @@ dependencies = [
  "idna",
  "percent-encoding",
  "serde",
- "serde_derive",
 ]
 
 [[package]]

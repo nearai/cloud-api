@@ -8,11 +8,11 @@ use utoipa::{Modify, OpenApi};
 #[openapi(
     info(
         title = "NEAR AI Cloud API",
-        description = "A comprehensive cloud API for AI model inference, temporary confidential-data migration views, and organization administration.\n\n## Authentication\n\nThis API supports four authentication methods:\n\n1. **Access Token (JWT)**: Use `Authorization: Bearer <jwt_token>` with a short-lived JWT access token for most API endpoints. Obtain this by calling POST /users/me/access_tokens with a refresh token.\n2. **Refresh Token**: Use `Authorization: Bearer <refresh_token>` (prefix: `rt_`) only with POST /users/me/access_tokens to create new JWT access tokens. Obtained from OAuth login.\n3. **API Key (Programmatic Access)**: Use `Authorization: Bearer sk-<api_key>` with an API key (prefix: `sk-`).\n4. **Admin Access Token**: Use `Authorization: Bearer adm_<token>` with approved admin operations. `read_only` permits explicitly approved reads across organizations; `read_write` preserves admin-token write access.\n\nClick the **Authorize** button above to configure authentication.
+        description = "A comprehensive cloud API for AI model inference and platform administration.\n\n## Authentication\n\nThis API supports three authentication methods:\n\n1. **Access Token (JWT)**: Use `Authorization: Bearer <jwt_token>` for session-authenticated administrative endpoints.\n2. **API Key (Programmatic Access)**: Use `Authorization: Bearer sk-<api_key>` with an API key (prefix: `sk-`).\n3. **Admin Access Token**: Use `Authorization: Bearer adm_<token>` with approved admin operations. `read_only` permits explicitly approved reads across organizations; `read_write` preserves admin-token write access.\n\nClick the **Authorize** button above to configure authentication.
 
-## Deprecations
+## Removed endpoints
 
-Operations marked deprecated (account, organization, workspace, API key, usage, billing, service pricing, staking and admin endpoints) are moving to cloud-platform at the same path. Feature-request and catalog-administration endpoints have moved and are no longer served here. The cloud-platform base URL has not been published yet, and behaviour may differ in edge cases. Inference and content endpoints (chat completions, responses, conversations, embeddings, images, audio, files, attestation) are unaffected.",
+Account, organization, workspace, API key, usage, billing and service endpoints, together with sign-in and access-token creation, are served by cloud-platform at the same paths. This API answers them with `410 Gone`. The Files endpoints are retired and answer `404`. `POST /v1/check_api_key` is deprecated and is moving to cloud-platform. Inference endpoints (chat completions, responses, embeddings, images, audio, attestation) are served here.",
         version = "1.0.0",
         contact(
             name = "NEAR AI Team",
@@ -31,18 +31,11 @@ Operations marked deprecated (account, organization, workspace, API key, usage, 
         (name = "Score", description = "Text similarity scoring endpoints"),
         (name = "Privacy", description = "Privacy classification (PII span detection) endpoints"),
         (name = "Models", description = "Public model catalog and information"),
-        (name = "Files", description = "Temporary authenticated, workspace-scoped migration access for export and account deletion. Only `GET /v1/files`, `GET /v1/files/{file_id}`, `GET /v1/files/{file_id}/content`, and `DELETE /v1/files/{file_id}` are available. Upload and every other mutation return `410 Gone`; this surface will be removed after data migration. Migration responses use `Cache-Control: no-store`."),
-        (name = "Responses", description = "Stateless response inference. Both paths normalize omitted or null `store` to `false` and reject `store: true`. Raw request/response content, response items, and history are not persisted. Clients must include any prior context in each request. Canonical `openai/` models use one upstream native Responses request after alias resolution. Other models use the typed adapter, with bounded request-scoped inference rounds when hosted search is requested.\n\nBoth paths accept client-managed `function` and `custom` tools, including tools grouped in a `namespace`, and leading developer `additional_tools` declarations. Cloud returns calls without executing them; clients replay each `function_call` or `custom_tool_call` with its matching output and caller-managed history. Preserve `call_id`, names, namespaces, raw arguments or custom input, and provider metadata such as `thought_signature`. The typed replay path accepts assistant `output_text` parts and plaintext `reasoning` items, using reasoning content or its summary as prior assistant context. Encrypted-only reasoning requires a native Responses backend. The typed adapter supports text custom tools and the Codex `exec` Lark source grammar; other grammars require a native backend.\n\nEach generated item has its own `output_index`. Tool calls finish with `response.output_item.done`; a successful model turn ends with `response.completed`, including when tools await client execution. Reasoning uses `response.reasoning_text.delta`; failures expose `response.error` in `response.failed` and preserve partial usage.\n\nThe typed adapter executes `web_search` and `web_context_search` using a bounded request-scoped loop, emits search lifecycle events and URL citations, and accumulates usage across inference rounds without storing history. Optional `web_search.count` (0–20) overrides model-selected counts; 0 skips the search provider. If a model emits client tool calls and searches in the same round, client calls are returned without executing that round's searches. On the typed path, completed search output markers may accompany replayed assistant text, but raw search results are not restored across requests. Native Responses also accepts top-level `web_search`, executed by the upstream provider without a Cloud search loop, and a top-level `tool_search` tool with `execution: \"client\"`. Replayed `tool_search_call` and `tool_search_output` items are forwarded unchanged; tools loaded by a `tool_search_output` must be client-managed `function`, `custom`, or `namespace` tools. Hosted tool search and typed-adapter `tool_search` are rejected. Complete native `web_search_call` replay items, search configuration, and `include` are forwarded unchanged; provider-returned search citations and sources retain their native shape. `file_search`, `code_interpreter`, and `computer` are unsupported. MCP tools are no longer supported: a request that declares an `mcp` tool returns 400 with `param: \"tools\"`. Image-generation/editing models are rejected on both paths. The separate `POST /mcp` endpoint exposes its `web_search` tool independently of Responses; use `/v1/images/*` for image generation/editing. Existing completed-response gateway attestation is preserved best-effort: when the signature write succeeds, `GET /v1/signature/resp_*` retrieves signatures over SHA-256 request/response digests, never raw content. Interrupted streams create no `resp_*` attestation record or legacy disconnect fallback. Responses rejects conversation linkage, response history, and file input; the separate Conversation and File endpoints are not part of Responses inference."),
-        (name = "Organizations", description = "Organization management"),
-        (name = "Workspaces", description = "Workspace and API key management"),
-        (name = "Users", description = "User profile and token management"),
-        (name = "Usage", description = "Usage tracking and billing information"),
-        (name = "Billing", description = "Billing costs endpoint (HuggingFace integration)"),
+        (name = "Responses", description = "Stateless response inference. Both paths normalize omitted or null `store` to `false` and reject `store: true`. Raw request/response content, response items, and history are not persisted. Clients must include any prior context in each request. Canonical `openai/` models use one upstream native Responses request after alias resolution. Other models use the typed adapter.\n\nBoth paths accept client-managed `function` and `custom` tools, including tools grouped in a `namespace`, and leading developer `additional_tools` declarations. Cloud returns calls without executing them; clients replay each `function_call` or `custom_tool_call` with its matching output and caller-managed history. Preserve `call_id`, names, namespaces, raw arguments or custom input, and provider metadata such as `thought_signature`. The typed replay path accepts assistant `output_text` parts and plaintext `reasoning` items, using reasoning content or its summary as prior assistant context. Encrypted-only reasoning requires a native Responses backend. The typed adapter supports text custom tools and the Codex `exec` Lark source grammar; other grammars require a native backend.\n\nEach generated item has its own `output_index`. Tool calls finish with `response.output_item.done`; a successful model turn ends with `response.completed`, including when tools await client execution. Reasoning uses `response.reasoning_text.delta`; failures expose `response.error` in `response.failed` and preserve partial usage.\n\nThe typed adapter does not execute search: a request that declares `web_search` or `web_context_search` returns 400 with `param: \"tools\"`. On the typed path, completed `web_search_call` output markers may accompany replayed assistant text. Native Responses accepts top-level `web_search`, executed by the upstream provider without a Cloud search loop, and a top-level `tool_search` tool with `execution: \"client\"`. Replayed `tool_search_call` and `tool_search_output` items are forwarded unchanged; tools loaded by a `tool_search_output` must be client-managed `function`, `custom`, or `namespace` tools. Hosted tool search and typed-adapter `tool_search` are rejected. Complete native `web_search_call` replay items, search configuration, and `include` are forwarded unchanged; provider-returned search citations and sources retain their native shape. `file_search`, `code_interpreter`, and `computer` are unsupported. MCP tools are no longer supported: a request that declares an `mcp` tool returns 400 with `param: \"tools\"`. Image-generation/editing models are rejected on both paths. Use `/v1/images/*` for image generation/editing. Existing completed-response gateway attestation is preserved best-effort: when the signature write succeeds, `GET /v1/signature/resp_*` retrieves signatures over SHA-256 request/response digests, never raw content. Interrupted streams create no `resp_*` attestation record or legacy disconnect fallback. Responses rejects conversation linkage, response history, and file input; the separate Conversation and File endpoints are not part of Responses inference."),
         (name = "Health", description = "Health check endpoints"),
         (name = "Attestation", description = "Attestation and verification endpoints"),
         (name = "Gateway", description = "Model gateway integration endpoints"),
         (name = "Admin", description = "Administrative endpoints (admin access required)"),
-        (name = "Services", description = "Public platform services (e.g. web_search pricing)"),
     ),
     paths(
         crate::database_encryption::get_keys,
@@ -69,44 +62,12 @@ Operations marked deprecated (account, organization, workspace, API key, usage, 
         // Model endpoints (public model catalog)
         crate::routes::models::list_models,
         crate::routes::models::get_model_by_name,
-        // Temporary File migration routes
-        crate::routes::files::list_files,
-        crate::routes::files::get_file,
-        crate::routes::files::get_file_content,
-        crate::routes::files::delete_file,
         // Response endpoints
         crate::routes::responses::create_response,
-        // Organization endpoints
-        crate::routes::organizations::list_organizations,
-        crate::routes::organizations::create_organization,
-        // Workspace endpoints
-        crate::routes::workspaces::create_workspace,
-        crate::routes::workspaces::list_organization_workspaces,
-        crate::routes::workspaces::create_workspace_api_key,
-        crate::routes::workspaces::list_workspace_api_keys,
-        crate::routes::workspaces::revoke_workspace_api_key,
-        crate::routes::workspaces::update_api_key_spend_limit,
-        crate::routes::workspaces::update_workspace_api_key,
-        // Users endpoints
-        crate::routes::users::create_access_token,
-        // Usage endpoints
-        crate::routes::usage::get_organization_balance,
-        crate::routes::usage::get_organization_usage_history,
-        crate::routes::usage::get_organization_usage_by_model,
-        crate::routes::usage::get_api_key_usage_history,
-        crate::routes::usage::get_user_organization_metrics,
-        crate::routes::usage::get_user_organization_timeseries,
         // Gateway endpoints (model gateway integration)
         crate::routes::gateway::check_api_key,
-        // Billing endpoints (HuggingFace integration)
-        crate::routes::billing::get_billing_costs,
         // Admin endpoints (less frequently used)
-        crate::routes::credit_transfers::create,
-        crate::routes::credit_transfers::history,
-        crate::routes::credit_transfers::capacity,
         crate::routes::admin::get_infra_summary,
-        crate::routes::services::list_services,
-        crate::routes::services::get_service_by_name,
         // Health check endpoint
         crate::routes::health::health_check,
         // Attestation endpoints
@@ -119,13 +80,6 @@ Operations marked deprecated (account, organization, workspace, API key, usage, 
         schemas(
             // Health check models
             crate::routes::health::HealthResponse,
-            // List query parameter enums: utoipa does not collect types used only in `params`
-            crate::routes::organizations::OrganizationOrderBy,
-            crate::routes::organizations::OrganizationOrderDirection,
-            crate::routes::workspaces::WorkspaceOrderBy,
-            crate::routes::workspaces::WorkspaceOrderDirection,
-            crate::routes::workspaces::ApiKeyOrderBy,
-            crate::routes::workspaces::ApiKeyOrderDirection,
             // Core API models
             ChatCompletionRequest, ChatCompletionResponse, Message, CompletionUsage,
             CompletionRequest, CompletionPrompt, StopSequences, CompletionResponse,
@@ -140,22 +94,6 @@ Operations marked deprecated (account, organization, workspace, API key, usage, 
             RerankRequest, RerankResponse, RerankResult, RerankUsage,
             // Score models
             ScoreRequest, ScoreResponse,
-            // Organization models
-            CreateOrganizationRequest, OrganizationResponse,
-            CreateApiKeyRequest, ApiKeyResponse,
-            UpdateApiKeySpendLimitRequest, UpdateApiKeyRequest,
-            // Workspace models
-            crate::routes::workspaces::CreateWorkspaceRequest,
-            crate::routes::workspaces::WorkspaceResponse,
-            MemberRole,
-            // Users models
-            UserResponse,
-            RefreshTokenResponse,
-            AccessAndRefreshTokenResponse,
-            PublicUserResponse,
-            AdminUserResponse,
-            // Temporary File migration models
-            FileUploadResponse, FileListResponse, FileDeleteResponse,
             // Response models
             crate::routes::responses::StatelessCreateResponseRequestSchema, ResponseObject,
             // Attestation models
@@ -172,26 +110,9 @@ Operations marked deprecated (account, organization, workspace, API key, usage, 
             // Model pricing models
             ModelListResponse, ModelWithPricing, UpcomingPricing,
             DecimalPrice, ModelMetadata, CreditType,
-            ServiceResponse, ServiceListResponse,
-            // Usage tracking models
-            crate::routes::usage::OrganizationBalanceResponse,
-            crate::routes::usage::UsageHistoryResponse,
-            crate::routes::usage::UsageHistoryEntryResponse,
-            crate::routes::usage::UsageByModelResponse,
-            crate::routes::usage::UsageByModelEntryResponse,
             crate::routes::internal_usage::RecordUsageResponse,
-            crate::routes::usage::UserOrganizationMetrics,
-            crate::routes::usage::UserMetricsSummary,
-            crate::routes::usage::UserModelMetrics,
-            crate::routes::usage::UserWorkspaceMetrics,
-            crate::routes::usage::UserTimeSeriesMetrics,
-            crate::routes::usage::UserTimeSeriesPoint,
             // Gateway models
             crate::routes::gateway::CheckApiKeyResponse,
-            // Billing models (HuggingFace integration)
-            crate::routes::billing::BillingCostsRequest,
-            crate::routes::billing::BillingCostsResponse,
-            crate::routes::billing::RequestCost,
             // Organization metrics (admin)
             services::admin::InfraSummary,
             services::admin::ModelGpuAllocation,
@@ -299,18 +220,7 @@ impl Modify for SecurityAddon {
                     HttpBuilder::new()
                         .scheme(HttpAuthScheme::Bearer)
                         .bearer_format("JWT")
-                        .description(Some("JWT access token for user authentication (Authorization: Bearer <jwt_token>). Create via POST /users/me/access_tokens."))
-                        .build(),
-                ),
-            );
-            // Refresh Token authentication - only for creating access tokens
-            components.add_security_scheme(
-                "refresh_token",
-                SecurityScheme::Http(
-                    HttpBuilder::new()
-                        .scheme(HttpAuthScheme::Bearer)
-                        .bearer_format("refresh_token")
-                        .description(Some("Long-lived refresh token from OAuth login (Authorization: Bearer rt_<token>). Use only with POST /users/me/access_tokens."))
+                        .description(Some("JWT access token for session-authenticated administrative endpoints (Authorization: Bearer <jwt_token>)."))
                         .build(),
                 ),
             );
@@ -324,16 +234,6 @@ impl Modify for SecurityAddon {
                         .description(Some(
                             "API key for programmatic access (Authorization: Bearer sk-<api_key>)",
                         ))
-                        .build(),
-                ),
-            );
-            components.add_security_scheme(
-                "organization_credential",
-                SecurityScheme::Http(
-                    HttpBuilder::new()
-                        .scheme(HttpAuthScheme::Bearer)
-                        .bearer_format("oc_")
-                        .description(Some("Organization-owned credential with explicit credits:read and/or credits:transfer permissions; never valid for inference"))
                         .build(),
                 ),
             );

@@ -56,7 +56,7 @@ fn native_requests_reject_stateful_or_invalid_fields_before_dispatch() {
 }
 
 #[test]
-fn native_max_tool_calls_matches_the_typed_hosted_tool_budget() {
+fn native_max_tool_calls_applies_the_hosted_tool_budget() {
     use crate::responses::models::{DEFAULT_MAX_HOSTED_TOOL_CALLS, MAX_HOSTED_TOOL_CALLS};
     let base = json!({"model":"openai/gpt-6-astra", "store":false, "input":"hi",
         "tools":[{"type":"web_search"}], "include":["web_search_call.action.sources"],
@@ -312,9 +312,7 @@ fn usage_observer_does_not_treat_truncation_as_completion() {
 
 use crate::responses::models::{ResponseStatus, ResponseStreamEvent};
 use crate::usage::{
-    InferenceUsageHistoryQuery, InferenceUsageReportRow, OrganizationBalanceInfo,
-    OrganizationCreditLimit, OrganizationLimit, RecordUsageApiRequest, UsageCheckResult,
-    UsageDiscount, UsageError, UsageLogEntry,
+    RecordUsageApiRequest, UsageCheckResult, UsageDiscount, UsageError, UsageLogEntry,
 };
 use std::sync::{
     atomic::{AtomicU32, Ordering},
@@ -413,71 +411,11 @@ impl UsageServiceTrait for ScriptedUsage {
     async fn check_can_use(&self, _organization_id: Uuid) -> Result<UsageCheckResult, UsageError> {
         unreachable!()
     }
-    async fn get_balance(
-        &self,
-        _organization_id: Uuid,
-    ) -> Result<Option<OrganizationBalanceInfo>, UsageError> {
-        unreachable!()
-    }
-    async fn get_usage_history(
-        &self,
-        _organization_id: Uuid,
-        _limit: Option<i64>,
-        _offset: Option<i64>,
-    ) -> Result<(Vec<UsageLogEntry>, i64), UsageError> {
-        unreachable!()
-    }
-    async fn get_limit(
-        &self,
-        _organization_id: Uuid,
-    ) -> Result<Option<OrganizationLimit>, UsageError> {
-        unreachable!()
-    }
-    async fn get_credit_limits(
-        &self,
-        _organization_id: Uuid,
-    ) -> Result<Vec<OrganizationCreditLimit>, UsageError> {
-        unreachable!()
-    }
-    async fn get_usage_history_by_api_key(
-        &self,
-        _api_key_id: Uuid,
-        _credit_type: Option<&str>,
-        _limit: Option<i64>,
-        _offset: Option<i64>,
-    ) -> Result<(Vec<UsageLogEntry>, i64), UsageError> {
-        unreachable!()
-    }
-    async fn get_api_key_usage_history_with_permissions(
-        &self,
-        _workspace_id: Uuid,
-        _api_key_id: Uuid,
-        _user_id: Uuid,
-        _credit_type: Option<&str>,
-        _limit: Option<i64>,
-        _offset: Option<i64>,
-    ) -> Result<(Vec<UsageLogEntry>, i64), UsageError> {
-        unreachable!()
-    }
     async fn get_costs_by_inference_ids(
         &self,
         _organization_id: Uuid,
         _inference_ids: Vec<Uuid>,
     ) -> Result<Vec<crate::usage::InferenceCost>, UsageError> {
-        unreachable!()
-    }
-    async fn get_usage_by_model(
-        &self,
-        _organization_id: Uuid,
-        _start_date: jiff::Timestamp,
-        _end_date: Option<jiff::Timestamp>,
-    ) -> Result<Vec<crate::usage::UsageByModelEntry>, UsageError> {
-        unreachable!()
-    }
-    async fn list_inference_usage_history(
-        &self,
-        _query: InferenceUsageHistoryQuery,
-    ) -> Result<(Vec<InferenceUsageReportRow>, i64), UsageError> {
         unreachable!()
     }
 }
@@ -497,6 +435,7 @@ fn billing(usage: &Arc<ScriptedUsage>, inference_type: InferenceType) -> Billing
         model_name: SYNTHETIC_MODEL.into(),
         inference_type,
         attribution: ProviderAttribution::default(),
+        caller: None,
     }
 }
 
@@ -1104,6 +1043,7 @@ async fn interrupted_stream_bills_observed_usage_against_its_reservation() {
             model_name: SYNTHETIC_MODEL.into(),
             inference_type: InferenceType::ChatCompletionStream,
             attribution: ProviderAttribution::default(),
+            caller: None,
         };
         let mut stream = UsageStream::new(
             Box::pin(futures_util::stream::iter(events)),
@@ -1178,4 +1118,120 @@ async fn a_queue_sink_response_fails_when_the_publish_is_exhausted() {
     let result = account(json_upstream(completed_json()), false, billing, guard).await;
     assert!(result.is_err(), "no response body without a recorded usage");
     assert!(usage.attempts().is_empty());
+}
+
+/// Records the caller key in scope when a response signature is stored.
+#[derive(Default)]
+struct CredentialProbe(Mutex<Vec<Option<String>>>);
+
+#[async_trait::async_trait]
+impl crate::attestation::ports::AttestationServiceTrait for CredentialProbe {
+    async fn get_chat_signature(
+        &self,
+        chat_id: &str,
+        signing_algo: Option<String>,
+    ) -> Result<crate::attestation::SignatureLookupResult, crate::attestation::AttestationError>
+    {
+        crate::test_utils::MockAttestationService
+            .get_chat_signature(chat_id, signing_algo)
+            .await
+    }
+    async fn store_chat_signature_from_provider(
+        &self,
+        owner: crate::attestation::SignatureOwner,
+        chat_id: &str,
+    ) -> Result<(), crate::attestation::AttestationError> {
+        crate::test_utils::MockAttestationService
+            .store_chat_signature_from_provider(owner, chat_id)
+            .await
+    }
+    async fn store_chat_signature(
+        &self,
+        owner: crate::attestation::SignatureOwner,
+        chat_id: &str,
+        request_hash: String,
+        response_hash: String,
+    ) -> Result<(), crate::attestation::AttestationError> {
+        crate::test_utils::MockAttestationService
+            .store_chat_signature(owner, chat_id, request_hash, response_hash)
+            .await
+    }
+    async fn store_response_signature(
+        &self,
+        _owner: crate::attestation::SignatureOwner,
+        _response_id: &str,
+        _request_hash: String,
+        _response_hash: String,
+    ) -> Result<(), crate::attestation::AttestationError> {
+        self.0
+            .lock()
+            .unwrap()
+            .push(crate::caller_credential::current_caller_credential());
+        Ok(())
+    }
+    async fn get_attestation_report(
+        &self,
+        model: Option<String>,
+        signing_algo: Option<String>,
+        nonce: Option<String>,
+        signing_address: Option<String>,
+        include_tls_fingerprint: bool,
+        provider_filter: Option<inference_providers::ProviderFilter>,
+        caller: crate::models::ModelCaller,
+    ) -> Result<crate::attestation::models::AttestationReport, crate::attestation::AttestationError>
+    {
+        crate::test_utils::MockAttestationService
+            .get_attestation_report(
+                model,
+                signing_algo,
+                nonce,
+                signing_address,
+                include_tls_fingerprint,
+                provider_filter,
+                caller,
+            )
+            .await
+    }
+    async fn get_ita_attestation_token(
+        &self,
+        query: crate::attestation::ita::ItaTokenQuery,
+    ) -> Result<crate::attestation::ita::ItaTokenResponse, crate::attestation::AttestationError>
+    {
+        crate::test_utils::MockAttestationService
+            .get_ita_attestation_token(query)
+            .await
+    }
+}
+
+#[tokio::test]
+async fn a_native_stream_signs_under_the_key_of_the_request_that_started_it() {
+    let usage = ScriptedUsage::new(WriteOutcome::Succeed);
+    let probe = Arc::new(CredentialProbe::default());
+    let mut billing = billing(&usage, InferenceType::ChatCompletionStream);
+    billing.attestation_service = probe.clone();
+    let upstream = ResponsesRawResponse {
+        status: reqwest::StatusCode::OK,
+        headers: reqwest::header::HeaderMap::new(),
+        body: body_of(vec![CREATED, DELTA, COMPLETED_EVENT_LINE, COMPLETED_DATA]),
+    };
+    // The handler returns the body inside the request's scope; the server polls it after.
+    let response =
+        crate::caller_credential::with_caller_credential("caller-key".to_string(), async {
+            account(
+                upstream,
+                true,
+                billing,
+                ConcurrentRequestGuard::new(Arc::new(AtomicU32::new(1))),
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    let mut body = response.upstream.body;
+    while body.next().await.is_some() {}
+    assert_eq!(
+        *probe.0.lock().unwrap(),
+        vec![Some("caller-key".to_string())],
+        "the signature write carries the caller's key"
+    );
 }

@@ -53,14 +53,8 @@ base64 = "0.23"
 zeroize = { version = "1.8.2", features = ["derive"] }
 rand = "0.10.1"
 
-# For User-Agent normalization
-regex = "1.12"
-
 # For Patroni discovery
 reqwest = { version = "0.12", features = ["json"] }
-
-# For the cloud-platform client (cp_client)
-bytes = "1.11"
 
 # For TLS connections to PostgreSQL
 postgres-native-tls = "0.5"

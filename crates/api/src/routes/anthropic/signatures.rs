@@ -23,6 +23,9 @@ pub(super) struct MessageSigningContext {
     service: Arc<dyn AttestationServiceTrait>,
     owner: SignatureOwner,
     pub(super) request_hash: String,
+    /// The caller's key, taken while the request's scope is in place: the receipt is
+    /// written from a spawned task or after the body started streaming.
+    caller_credential: Option<String>,
 }
 
 impl MessageSigningContext {
@@ -35,16 +38,24 @@ impl MessageSigningContext {
             service,
             owner,
             request_hash,
+            caller_credential: services::caller_credential::current_caller_credential(),
         }
     }
 
     pub(super) async fn store(self, id: String, response_hash: String) {
         // Native Messages never pins a provider connection: the gateway signs
         // these bytes. Bound the database write as well as signature creation.
-        let result = tokio::time::timeout(
-            SIGNATURE_STORE_TIMEOUT,
-            self.service
-                .store_chat_signature(self.owner, &id, self.request_hash, response_hash),
+        let result = services::caller_credential::with_optional_caller_credential(
+            self.caller_credential,
+            tokio::time::timeout(
+                SIGNATURE_STORE_TIMEOUT,
+                self.service.store_chat_signature(
+                    self.owner,
+                    &id,
+                    self.request_hash,
+                    response_hash,
+                ),
+            ),
         )
         .await;
         if !matches!(result, Ok(Ok(()))) {

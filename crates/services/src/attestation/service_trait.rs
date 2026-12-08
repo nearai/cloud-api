@@ -13,12 +13,10 @@ use inference_providers::ProviderFilter;
 impl ports::AttestationServiceTrait for AttestationService {
     async fn get_chat_signature(
         &self,
-        owner: SignatureOwner,
         chat_id: &str,
         signing_algo: Option<String>,
     ) -> Result<SignatureLookupResult, AttestationError> {
-        self.get_chat_signature_impl(owner, chat_id, signing_algo)
-            .await
+        self.get_chat_signature_impl(chat_id, signing_algo).await
     }
 
     async fn store_chat_signature_from_provider(

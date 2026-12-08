@@ -1,7 +1,6 @@
 mod bounded_timestamp;
 pub mod cluster_manager;
 pub mod constants;
-pub mod cp_client;
 pub mod field_encryption;
 pub mod mock;
 pub mod models;
@@ -14,8 +13,8 @@ pub use constants::*;
 pub use models::*;
 pub use pool::DbPool;
 pub use repositories::{
-    ApiKeyRepository, OAuthStateRepository, PgAttestationRepository, PgOrganizationRepository,
-    PostgresNearNonceRepository, SessionRepository, UserRepository,
+    ApiKeyRepository, PgAttestationRepository, PgOrganizationRepository, SessionRepository,
+    UserRepository,
 };
 pub use shutdown_coordinator::{ShutdownCoordinator, ShutdownStage, ShutdownStageResult};
 

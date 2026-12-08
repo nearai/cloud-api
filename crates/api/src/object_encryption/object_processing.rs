@@ -148,19 +148,9 @@ fn error_class(error: &anyhow::Error) -> &'static str {
         Some(FileServiceError::TransientStorageError(_)) => "transient_storage_error",
         Some(FileServiceError::StorageError(_)) => "storage_error",
         Some(FileServiceError::EncryptionError(_)) => "encryption_error",
-        Some(FileServiceError::RepositoryError(_)) => "repository_error",
         Some(FileServiceError::NotFound) => "missing",
         Some(FileServiceError::PreconditionFailed) => "changed",
-        Some(FileServiceError::ObjectTooLarge { .. } | FileServiceError::FileTooLarge(_, _)) => {
-            "oversized"
-        }
-        Some(
-            FileServiceError::InvalidFileType(_)
-            | FileServiceError::InvalidPurpose(_)
-            | FileServiceError::InvalidEncoding
-            | FileServiceError::MissingField(_)
-            | FileServiceError::InvalidExpiresAfter(_),
-        ) => "invalid_object",
+        Some(FileServiceError::ObjectTooLarge { .. }) => "oversized",
         None => "storage_error",
     }
 }

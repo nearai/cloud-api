@@ -18,7 +18,7 @@ pub mod usage;
 
 // Re-export commonly used items
 pub use admin_audit::{admin_audit_middleware, AdminAudit, ADMIN_AUDIT_REQUEST_ID_HEADER};
-pub use auth::{admin_middleware, auth_middleware, AdminUser, AuthState, AuthenticatedUser};
+pub use auth::{admin_middleware, AdminUser, AuthState, AuthenticatedUser};
 pub use body_hash::{body_hash_middleware, BodyHashLimit, RequestBodyHash};
 pub use inference_log::{inference_log_middleware, InferenceLogState};
 pub use metrics::{http_metrics_middleware, MetricsState};
@@ -27,5 +27,3 @@ pub use rate_limit::{api_key_rate_limit_middleware, RateLimitState};
 pub use request_correlation::{request_correlation_middleware, RequestCorrelation};
 pub use retry_after::retry_after_middleware;
 pub use usage::{usage_check_middleware, UsageState};
-
-pub(crate) mod organization_credentials;

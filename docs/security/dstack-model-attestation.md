@@ -6,7 +6,7 @@ For Intel TDX, the verifier checks the DCAP quote and replays the runtime events
 
 ## Configuring SNP admission
 
-SNP admission accepts hardware report versions 3 and 5 with a signed CPU family, model and stepping. Set `DSTACK_SNP_POLICY_FILE` to a local JSON file containing both arrays below. The verifier loads it on first use. Restart the service after changing it. Intel verification works without this setting.
+Dstack SNP admission requires hardware report version 5 with a signed CPU family, model and stepping. Set `DSTACK_SNP_POLICY_FILE` to a local JSON file containing both arrays below. The verifier loads it on first use. Restart the service after changing it. Intel verification works without this setting.
 
 | Field | Value |
 | --- | --- |

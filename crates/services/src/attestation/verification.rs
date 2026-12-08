@@ -1772,13 +1772,31 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires dstack verifier fixtures, AMD policy and current AMD KDS collateral"]
-    async fn verify_signed_snp_fixture() {
+    #[ignore = "requires dstack verifier fixtures and an AMD policy"]
+    async fn rejects_signed_dstack_snp_v3_fixture() {
         let fixture = upstream_fixture("sev-snp-attestation.json");
-        let encoded = fixture["attestation"].as_str().unwrap();
+        let report = json!({"dstack_attestation": fixture["attestation"]});
+        let Err(AttestationVerificationError::SnpVerificationFailed(cause)) = verifier()
+            .verify_model_cpu(report.as_object().unwrap())
+            .await
+        else {
+            panic!("expected SNP version rejection");
+        };
+        assert_eq!(
+            cause.downcast_ref(),
+            Some(&crate::attestation::snp::SnpError::UnsupportedReportVersion(3))
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a signed v5 model report, matching AMD policy and current KDS collateral"]
+    async fn verify_signed_snp_v5_fixture() {
+        let path =
+            std::env::var_os("DSTACK_TEST_SNP_V5_REPORT").expect("path to a v5 model report");
+        let file = std::fs::File::open(path).unwrap();
+        let report: serde_json::Value = serde_json::from_reader(file).unwrap();
+        let encoded = report["dstack_attestation"].as_str().unwrap();
         let v = verifier();
-        let report =
-            json!({"dstack_attestation":encoded, "intel_quote":"unused", "event_log":"unused"});
         let claims = v
             .verify_model_cpu(report.as_object().unwrap())
             .await

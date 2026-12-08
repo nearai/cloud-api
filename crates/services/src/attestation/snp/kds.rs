@@ -122,9 +122,9 @@ fn parse_model_report(bytes: &[u8]) -> Result<(AttestationReport, Product), SnpE
     if bytes.len() != REPORT_LEN {
         return Err(SnpError::Malformed);
     }
-    // sev may decode later versions using the v5 layout. Admit only known versions.
+    // sev may decode later versions using the v5 layout. Require v5 before decoding.
     let version = le_u32(bytes, OFF_VERSION)?;
-    if !matches!(version, 3 | 5) {
+    if version != 5 {
         return Err(SnpError::UnsupportedReportVersion(version));
     }
     // sev uses these CPUID fields to select the TCB layout during decoding.
@@ -249,20 +249,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn model_report_versions_preserve_signed_cpu_identity() {
+    fn dstack_accepts_only_v5_reports() {
         let mut bytes = [0u8; REPORT_LEN];
+        bytes[..4].copy_from_slice(&5u32.to_le_bytes());
         bytes[0x188..0x18b].copy_from_slice(&[0x1a, 2, 1]);
-        for version in [3u32, 5] {
-            bytes[..4].copy_from_slice(&version.to_le_bytes());
-            let (report, product) = parse_model_report(&bytes).unwrap();
-            assert_eq!(product, Product::Turin);
-            assert_eq!(report.version, version);
-            assert_eq!(
-                (report.cpuid_fam_id, report.cpuid_mod_id, report.cpuid_step),
-                (Some(0x1a), Some(2), Some(1))
-            );
-        }
-        for version in [2u32, 4, 6, 0x105] {
+        let (report, product) = parse_model_report(&bytes).unwrap();
+        assert_eq!(product, Product::Turin);
+        assert_eq!(report.version, 5);
+        assert_eq!(
+            (report.cpuid_fam_id, report.cpuid_mod_id, report.cpuid_step),
+            (Some(0x1a), Some(2), Some(1))
+        );
+        for version in [0u32, 1, 2, 3, 4, 6, 0x105] {
             bytes[..4].copy_from_slice(&version.to_le_bytes());
             assert_eq!(
                 parse_model_report(&bytes).unwrap_err(),

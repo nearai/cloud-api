@@ -992,6 +992,7 @@ fn unsupported_feature(feature: &str) -> AnthropicRouteError {
 
 fn reject_e2ee(headers: &HeaderMap) -> RouteResult<()> {
     const E2EE_HEADERS: &[&str] = &[
+        "x-key-mode",
         "x-signing-algo",
         "x-client-pub-key",
         "x-model-pub-key",
@@ -1569,6 +1570,16 @@ mod tests {
             "messages": [{"role": "user", "content": "hello"}]
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn ephemeral_key_mode_alone_is_rejected() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-key-mode", HeaderValue::from_static("ephemeral"));
+
+        let error = reject_e2ee(&headers).unwrap_err();
+
+        assert_eq!(error.status, StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]

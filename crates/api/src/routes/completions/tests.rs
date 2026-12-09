@@ -71,6 +71,7 @@ fn session_hint_is_read_from_x_session_id_header() {
 #[test]
 fn model_public_key_alone_does_not_enable_e2ee() {
     let mut headers = crate::routes::common::EncryptionHeaders {
+        key_mode: None,
         signing_algo: None,
         client_pub_key: None,
         model_pub_key: None,
@@ -89,6 +90,7 @@ fn model_public_key_alone_does_not_enable_e2ee() {
 fn encryption_parameters_still_enable_e2ee() {
     for field in ["signing_algo", "encryption_version", "encrypt_all_fields"] {
         let mut headers = crate::routes::common::EncryptionHeaders {
+            key_mode: None,
             signing_algo: None,
             client_pub_key: None,
             model_pub_key: Some("model routing key".to_string()),
@@ -1764,6 +1766,7 @@ fn insert_encryption_headers_clears_client_body_markers() {
     ]);
 
     let empty = crate::routes::common::EncryptionHeaders {
+        key_mode: None,
         signing_algo: None,
         client_pub_key: None,
         model_pub_key: None,

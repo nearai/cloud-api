@@ -562,3 +562,34 @@ async fn an_audio_upload_is_admitted_with_the_model_of_its_form() {
     assert_eq!(admits[0].model, crate::usage_routes::AUDIO);
     assert_eq!(admits[0].max_tokens, None);
 }
+
+/// One id names the request everywhere: the admit call carries it, the usage record is keyed by
+/// it, and the response returns it as `Inference-Id`. An id the client sends is ignored.
+#[tokio::test]
+async fn the_admit_call_the_record_and_the_response_share_one_minted_request_id() {
+    let stack = Stack::start().await;
+    let (api_key, _) = stack.tenant("one-id").await;
+    let client_id = uuid::Uuid::new_v4().to_string();
+    let mark = stack.cp.mark().await;
+    let response = stack
+        .chat(&api_key, hello())
+        .add_header("x-request-id", &client_id)
+        .add_header("Inference-Id", &client_id)
+        .await;
+    assert_eq!(response.status_code(), 200, "{}", response.text());
+
+    let inference_id = response
+        .header("inference-id")
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(inference_id, request_id(&response));
+    assert_ne!(inference_id, client_id, "the client id is ignored");
+
+    let admits = stack.cp.admit_requests_since(mark).await;
+    assert_eq!(admits.len(), 1);
+    assert_eq!(admits[0].request_id.0.to_string(), inference_id);
+
+    let records = stack.published_exactly(1).await;
+    assert_eq!(records[0]["payload"]["request_id"], inference_id.as_str());
+}

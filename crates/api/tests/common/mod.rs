@@ -37,6 +37,7 @@ pub fn test_config() -> ApiConfig {
         },
         auth: config::AuthConfig {
             near: config::NearConfig::default(),
+            legacy_session_affinity_key: "mock_legacy_session_affinity_key".to_string(),
         },
         database: config::DatabaseConfig {
             connection_mode: config::DatabaseConnectionMode::Patroni,

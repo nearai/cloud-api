@@ -11,8 +11,7 @@ pub(super) fn message_content_to_value(content: &Option<MessageContent>) -> serd
     }
 }
 
-/// Header carrying a client-supplied session identifier, used only to derive
-/// a placement affinity key (`services::completions::affinity::derive`).
+/// Header carrying a client-supplied session identifier for routing affinity.
 /// Never logged, never forwarded to a provider.
 pub(super) const SESSION_ID_HEADER: &str = "x-session-id";
 

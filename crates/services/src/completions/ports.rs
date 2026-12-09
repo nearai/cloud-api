@@ -90,9 +90,8 @@ pub struct CompletionRequest {
     /// Operator-controlled scheduler priority. Never accepted from or exposed in JSON.
     #[serde(skip)]
     pub request_priority: inference_providers::models::RequestPriority,
-    /// The `x-session-id` request header, if present. Used only to derive a
-    /// placement affinity key (see `completions::affinity::derive`); never
-    /// accepted from or exposed in the JSON body, and never logged.
+    /// The `x-session-id` request header, if present. Used to derive routing
+    /// affinity keys. Never accepted in JSON or logged.
     #[serde(skip)]
     pub session_hint: Option<String>,
     /// The request id the API layer minted at ingress (a client value is never

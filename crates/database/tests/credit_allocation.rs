@@ -10,7 +10,8 @@ use database::repositories::{
 use services::staking_farm::{StakingFarmRepository, CREDIT_SOURCE_HOUSE_OF_STAKE};
 use services::usage::InferenceType;
 use support::{
-    cleanup_usage_fixtures, insert_model, insert_org_fixture, test_pool, ModelFixture, OrgFixture,
+    cleanup_services, cleanup_usage_fixtures, insert_model, insert_org_fixture, test_pool,
+    ModelFixture, OrgFixture,
 };
 use uuid::Uuid;
 
@@ -456,10 +457,7 @@ async fn funding_columns_must_be_null_or_populated_as_a_pair() -> anyhow::Result
 
     drop(client);
     cleanup_usage_fixtures(&pool, &[org.org_id], &[model.id]).await?;
-    pool.get()
-        .await?
-        .execute("DELETE FROM services WHERE id = $1", &[&service_id])
-        .await?;
+    cleanup_services(&pool, &[service_id]).await?;
     Ok(())
 }
 
@@ -552,13 +550,7 @@ async fn service_retry_preserves_allocation_and_rejects_conflicts() -> anyhow::R
     }
 
     cleanup_usage_fixtures(&pool, &[org.org_id], &[]).await?;
-    pool.get()
-        .await?
-        .execute(
-            "DELETE FROM services WHERE id IN ($1, $2)",
-            &[&service_id, &other_service_id],
-        )
-        .await?;
+    cleanup_services(&pool, &[service_id, other_service_id]).await?;
     Ok(())
 }
 
@@ -827,10 +819,7 @@ async fn service_usage_overage_is_automatically_settled() -> anyhow::Result<()> 
     assert_eq!(phase, "overage_settlement");
 
     cleanup_usage_fixtures(&pool, &[org.org_id], &[]).await?;
-    pool.get()
-        .await?
-        .execute("DELETE FROM services WHERE id = $1", &[&service_id])
-        .await?;
+    cleanup_services(&pool, &[service_id]).await?;
     Ok(())
 }
 
@@ -1075,10 +1064,7 @@ async fn concurrent_inference_and_service_cannot_double_spend_capacity() -> anyh
     assert_eq!(allocated, 10);
 
     cleanup_usage_fixtures(&pool, &[org.org_id], &[model.id]).await?;
-    pool.get()
-        .await?
-        .execute("DELETE FROM services WHERE id = $1", &[&service_id])
-        .await?;
+    cleanup_services(&pool, &[service_id]).await?;
     Ok(())
 }
 
@@ -1303,10 +1289,7 @@ async fn inference_function_matches_service_allocation_for_credit_boundaries() -
         assert_eq!(accounting[0], accounting[1]);
         drop(client);
         cleanup_usage_fixtures(&pool, &[inference_org.org_id, service_org.org_id], &[]).await?;
-        pool.get()
-            .await?
-            .execute("DELETE FROM services WHERE id = $1", &[&service_id])
-            .await?;
+        cleanup_services(&pool, &[service_id]).await?;
     }
     cleanup_usage_fixtures(&pool, &[], &[model.id]).await?;
     Ok(())

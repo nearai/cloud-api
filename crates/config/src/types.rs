@@ -817,16 +817,44 @@ pub struct DomainConfig {
 }
 
 // Authentication configuration
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct AuthConfig {
     pub near: NearConfig,
+    /// The previous gateway's session signing key. Used only to derive the legacy
+    /// session-affinity secret so sessions routed before the move keep their replica.
+    pub legacy_session_affinity_key: String,
+}
+
+impl std::fmt::Debug for AuthConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthConfig")
+            .field("near", &self.near)
+            .field("legacy_session_affinity_key", &"<redacted>")
+            .finish()
+    }
 }
 
 impl AuthConfig {
-    /// Load from environment variables
+    pub const LEGACY_SESSION_AFFINITY_KEY_FILE: &'static str = "LEGACY_SESSION_AFFINITY_KEY_FILE";
+    pub const LEGACY_SESSION_AFFINITY_KEY: &'static str = "LEGACY_SESSION_AFFINITY_KEY";
+
+    /// Load from environment variables. The legacy session-affinity key is required:
+    /// the file named by `LEGACY_SESSION_AFFINITY_KEY_FILE`, else `LEGACY_SESSION_AFFINITY_KEY`.
     pub fn from_env() -> Result<Self, String> {
+        let legacy_session_affinity_key = read_optional_secret_env_absent_empty(
+            Self::LEGACY_SESSION_AFFINITY_KEY_FILE,
+            Self::LEGACY_SESSION_AFFINITY_KEY,
+        )?
+        .ok_or_else(|| {
+            format!(
+                "{} (or {}) is required",
+                Self::LEGACY_SESSION_AFFINITY_KEY_FILE,
+                Self::LEGACY_SESSION_AFFINITY_KEY
+            )
+        })?;
         Ok(Self {
             near: NearConfig::from_env(),
+            legacy_session_affinity_key,
         })
     }
 }
@@ -1933,6 +1961,40 @@ mod tests {
         let error = AmlConfig::from_env().unwrap_err();
         assert!(error.contains("LUKKA_AML_HIGH_RISK_SLACK_DEDUPE_SECONDS"));
         clear_aml_env();
+    }
+
+    #[test]
+    #[serial]
+    fn legacy_session_affinity_key_is_required_and_read_from_file_or_env() {
+        let file_key = AuthConfig::LEGACY_SESSION_AFFINITY_KEY_FILE;
+        let env_key = AuthConfig::LEGACY_SESSION_AFFINITY_KEY;
+        std::env::remove_var(file_key);
+        std::env::remove_var(env_key);
+        let error = AuthConfig::from_env().unwrap_err();
+        assert!(
+            error.contains(file_key) && error.contains(env_key),
+            "{error}"
+        );
+
+        std::env::set_var(env_key, "   ");
+        assert!(AuthConfig::from_env().is_err());
+
+        std::env::set_var(env_key, "from-env");
+        let config = AuthConfig::from_env().unwrap();
+        assert_eq!(config.legacy_session_affinity_key, "from-env");
+        assert!(!format!("{config:?}").contains("from-env"));
+
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        std::io::Write::write_all(&mut file, b"from-file\n").unwrap();
+        std::env::set_var(file_key, file.path());
+        let config = AuthConfig::from_env().unwrap();
+        assert_eq!(config.legacy_session_affinity_key, "from-file");
+
+        std::env::set_var(file_key, "/nonexistent/legacy-key");
+        assert!(AuthConfig::from_env().unwrap_err().contains(file_key));
+
+        std::env::remove_var(file_key);
+        std::env::remove_var(env_key);
     }
 
     #[test]

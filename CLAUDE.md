@@ -134,7 +134,7 @@ Structured logging with `tracing`; production runs at `info` with per-module lev
 
 ### External billing service
 
-Cloud API has no direct Stripe integration. Billing lives in a separate web app, which updates organization spend limits through the admin API (`PATCH /v1/admin/organizations/{org_id}/limits`); Cloud API reads the limits from the database.
+Cloud API has no direct Stripe integration. Billing, credits and spend limits live in cloud-platform: Cloud API gets each request's credit decision from the platform's admission call and publishes usage records; it reads no limits from a database.
 
 ## Rules index
 

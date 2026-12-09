@@ -86,7 +86,8 @@ pub const PRODUCER_RETRY: Duration = Duration::from_secs(30);
 
 /// How long the shutdown drain waits by default: one record's whole publish budget under an
 /// outage with the default 5 attempts (`PRODUCER_RETRY` on the topic, then 5 spill sends of at
-/// most `SEND_TIMEOUT` = 55 s), plus a margin. The container's stop grace must be longer.
+/// most `SEND_TIMEOUT` = 5 s, about 55 s in all), plus a margin. The container's stop grace
+/// must be longer.
 pub const DEFAULT_DRAIN: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone)]

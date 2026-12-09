@@ -315,7 +315,8 @@ pub(super) struct Fleet {
     /// last discovery cycle. Empty means no restriction. A backend-count
     /// change clears this because the index-to-backend binding is then stale.
     backend_keys: Arc<RwLock<HashMap<String, Vec<usize>>>>,
-    pub(super) ephemeral_lookups: tokio::sync::Mutex<super::ephemeral::EphemeralLookupState>,
+    pub(super) ephemeral_lookups: std::sync::Mutex<super::ephemeral::EphemeralLookupState>,
+    pub(super) ephemeral_lookup_slots: tokio::sync::Semaphore,
     // One observed ephemeral key per index and signing algorithm.
     pub(super) ephemeral_routes:
         RwLock<HashMap<(Option<usize>, super::ephemeral::ReceiptAlgorithm), String>>,
@@ -428,7 +429,8 @@ impl Fleet {
             prefix_loads: Arc::new(Mutex::new(HashMap::new())),
             backend_keys: Arc::new(RwLock::new(HashMap::new())),
             ephemeral_routes: RwLock::new(HashMap::new()),
-            ephemeral_lookups: tokio::sync::Mutex::new(Default::default()),
+            ephemeral_lookups: std::sync::Mutex::new(Default::default()),
+            ephemeral_lookup_slots: tokio::sync::Semaphore::new(4),
             known_backend_keys: Arc::new(RwLock::new(HashSet::new())),
             backend_hosts: Arc::new(ArcSwap::from_pointee(BackendHosts::default())),
             placement: ArcSwapOption::empty(),

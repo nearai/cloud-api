@@ -239,8 +239,17 @@ impl From<CompletionError> for crate::models::ErrorResponse {
                     && message == inference_providers::attested::nearai::ephemeral::STALE_MODEL_KEY
                 {
                     return ErrorResponse::with_code(
-                        "The model key is no longer available. Refresh attestation before retrying.".into(),
+                        "The model key is no longer available. Retry with another verified key or refresh attestation.".into(),
                         "invalid_request_error".into(),
+                        message,
+                    );
+                }
+                if matches!(status_code, 429 | 503)
+                    && message == inference_providers::attested::nearai::ephemeral::EPHEMERAL_REPLICA_UNAVAILABLE
+                {
+                    return ErrorResponse::with_code(
+                        "The selected model replica is temporarily unavailable. Retry with another verified key.".into(),
+                        "service_overloaded".into(),
                         message,
                     );
                 }
@@ -354,6 +363,22 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
+
+    #[test]
+    fn ephemeral_replica_backpressure_keeps_its_distinct_code() {
+        for status_code in [429, 503] {
+            let error = CompletionError::ProviderError {
+                status_code,
+                message:
+                    inference_providers::attested::nearai::ephemeral::EPHEMERAL_REPLICA_UNAVAILABLE
+                        .into(),
+            };
+            let body = serde_json::to_value(ErrorResponse::from(error)).unwrap();
+            assert_eq!(body["error"]["code"], "ephemeral_replica_unavailable");
+        }
+        let ordinary = ErrorResponse::from(CompletionError::ServiceOverloaded("busy".into()));
+        assert!(serde_json::to_value(ordinary).unwrap()["error"]["code"].is_null());
+    }
 
     #[test]
     fn long_context_limit_maps_to_an_openai_context_length_error() {

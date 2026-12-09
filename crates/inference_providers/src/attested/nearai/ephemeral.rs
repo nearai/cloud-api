@@ -14,6 +14,7 @@ pub(super) struct DispatchOptions<'a> {
 }
 
 pub const STALE_MODEL_KEY: &str = "stale_model_key";
+pub const EPHEMERAL_REPLICA_UNAVAILABLE: &str = "ephemeral_replica_unavailable";
 
 #[derive(serde::Deserialize)]
 struct EphemeralRequestModel {
@@ -82,10 +83,35 @@ pub(super) fn ephemeral_report_key<'a>(
     (key.len() == length && key.bytes().all(|b| b.is_ascii_hexdigit())).then_some((algorithm, key))
 }
 
+#[derive(Clone, Copy)]
+enum LookupOutcome {
+    Found,
+    Missing,
+    Unavailable,
+}
+
+type LookupKey = (String, String);
+type LookupResult = Option<(LookupOutcome, Instant)>;
+
 #[derive(Default)]
 pub(super) struct EphemeralLookupState {
-    misses: HashMap<(String, String), Instant>,
-    last_started: Option<Instant>,
+    entries: HashMap<LookupKey, tokio::sync::watch::Sender<LookupResult>>,
+}
+
+// Cancellation must also release followers and briefly cache an unavailable result.
+struct LookupCompletion(tokio::sync::watch::Sender<LookupResult>);
+
+impl Drop for LookupCompletion {
+    fn drop(&mut self) {
+        self.0.send_if_modified(|result| {
+            if result.is_none() {
+                *result = Some((LookupOutcome::Unavailable, Instant::now()));
+                true
+            } else {
+                false
+            }
+        });
+    }
 }
 
 fn legacy_decryption_error(body: &str) -> bool {
@@ -173,48 +199,86 @@ impl Fleet {
         &self,
         model: &str,
         key: &str,
-        force: bool,
+        _force: bool,
     ) -> Result<bool, CompletionError> {
+        const CACHE_TTL: Duration = Duration::from_secs(2);
+        const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
+        const CACHE_LIMIT: usize = 256;
+
         let unavailable = || CompletionError::HttpError {
             status_code: 503,
             message: "Ephemeral model key routing is temporarily unavailable".to_string(),
             is_external: false,
         };
-        let mut state =
-            tokio::time::timeout(self.config.control_timeout(), self.ephemeral_lookups.lock())
-                .await
-                .map_err(|_| unavailable())?;
         if self.ephemeral_route(key).is_some() {
             return Ok(true);
         }
-        let now = Instant::now();
-        state
-            .misses
-            .retain(|_, time| now.duration_since(*time) < Duration::from_secs(2));
-        let cache_key = (model.to_owned(), key.to_ascii_lowercase());
-        if !force && state.misses.contains_key(&cache_key) {
-            return Ok(false);
-        }
-        if !force {
-            if let Some(started) = state.last_started {
-                let remaining = Duration::from_millis(100).saturating_sub(started.elapsed());
-                tokio::time::sleep(remaining).await;
-            }
-        }
-        state.last_started = Some(Instant::now());
 
-        match self.collect_ephemeral_key_report(model, key).await {
-            Ok(()) => Ok(true),
-            Err(
-                AttestationError::SigningAddressNotFound(_) | AttestationError::ProviderNotFound(_),
-            ) => {
-                if state.misses.len() >= 256 {
-                    state.misses.clear();
+        let cache_key = (model.to_owned(), key.to_ascii_lowercase());
+        let (mut receiver, leader) = {
+            let mut state = self
+                .ephemeral_lookups
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            state.entries.retain(|_, sender| {
+                sender.borrow().is_none_or(|(outcome, completed)| {
+                    !matches!(outcome, LookupOutcome::Found) && completed.elapsed() < CACHE_TTL
+                })
+            });
+            if let Some(sender) = state.entries.get(&cache_key) {
+                (sender.subscribe(), None)
+            } else {
+                if state.entries.len() >= CACHE_LIMIT {
+                    let oldest = state
+                        .entries
+                        .iter()
+                        .filter_map(|(key, sender)| {
+                            sender
+                                .borrow()
+                                .map(|(_, completed)| (key.clone(), completed))
+                        })
+                        .min_by_key(|(_, completed)| *completed);
+                    if let Some((key, _)) = oldest {
+                        state.entries.remove(&key);
+                    } else {
+                        return Err(unavailable());
+                    }
                 }
-                state.misses.insert(cache_key, Instant::now());
-                Ok(false)
+                let (sender, receiver) = tokio::sync::watch::channel(None);
+                state.entries.insert(cache_key, sender.clone());
+                (receiver, Some(LookupCompletion(sender)))
             }
-            Err(_) => Err(unavailable()),
+        };
+
+        if let Some(completion) = leader {
+            let outcome = if let Ok(_permit) = self.ephemeral_lookup_slots.try_acquire() {
+                let timeout = self.config.control_timeout().min(LOOKUP_TIMEOUT);
+                match tokio::time::timeout(timeout, self.collect_ephemeral_key_report(model, key))
+                    .await
+                {
+                    Ok(Ok(())) => LookupOutcome::Found,
+                    Ok(Err(
+                        AttestationError::SigningAddressNotFound(_)
+                        | AttestationError::ProviderNotFound(_),
+                    )) => LookupOutcome::Missing,
+                    _ => LookupOutcome::Unavailable,
+                }
+            } else {
+                LookupOutcome::Unavailable
+            };
+            completion.0.send_replace(Some((outcome, Instant::now())));
+        } else if receiver.borrow().is_none() {
+            tokio::time::timeout(LOOKUP_TIMEOUT, receiver.changed())
+                .await
+                .map_err(|_| unavailable())?
+                .map_err(|_| unavailable())?;
+        }
+
+        let outcome = *receiver.borrow();
+        match outcome {
+            Some((LookupOutcome::Found, _)) => Ok(self.ephemeral_route(key).is_some()),
+            Some((LookupOutcome::Missing, _)) => Ok(false),
+            _ => Err(unavailable()),
         }
     }
 
@@ -354,6 +418,13 @@ impl Fleet {
                         *observed_index != index || !observed.eq_ignore_ascii_case(&pinned)
                     });
                 return Err(stale_model_key());
+            }
+            if matches!(status.as_u16(), 429 | 503) {
+                return Err(CompletionError::HttpError {
+                    status_code: status.as_u16(),
+                    message: EPHEMERAL_REPLICA_UNAVAILABLE.into(),
+                    is_external: false,
+                });
             }
             return Err(super::classify_upstream_http_error(
                 status.as_u16(),
@@ -990,15 +1061,22 @@ mod tests {
         let key_a = "ab".repeat(32);
         let key_b = "cd".repeat(32);
 
-        for key in [&key_a, &key_b] {
+        for (key, delay) in [
+            (&key_a, Duration::from_millis(500)),
+            (&key_b, Duration::ZERO),
+        ] {
             Mock::given(method("GET"))
                 .and(query_param("signing_address", key))
-                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                    "key_mode": "ephemeral",
-                    "model_name": "test-model",
-                    "signing_algo": "ed25519",
-                    "signing_public_key": key,
-                })))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({
+                            "key_mode": "ephemeral",
+                            "model_name": "test-model",
+                            "signing_algo": "ed25519",
+                            "signing_public_key": key,
+                        }))
+                        .set_delay(delay),
+                )
                 .expect(1)
                 .mount(&backend)
                 .await;
@@ -1006,11 +1084,96 @@ mod tests {
 
         let (first, second) = tokio::join!(
             provider.fleet.resolve_ephemeral_route("test-model", &key_a),
-            provider.fleet.resolve_ephemeral_route("test-model", &key_b),
+            tokio::time::timeout(
+                Duration::from_millis(250),
+                provider.fleet.resolve_ephemeral_route("test-model", &key_b)
+            ),
         );
 
         assert!(first.unwrap());
-        assert!(second.unwrap());
+        assert!(second.unwrap().unwrap());
+        backend.verify().await;
+    }
+    #[tokio::test]
+    async fn unavailable_lookups_coalesce_and_force_uses_the_short_cache() {
+        let backend = MockServer::start().await;
+        let provider = Provider::new(Config::new(backend.uri(), None, Some(2)));
+        let key = "ab".repeat(32);
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(503).set_delay(Duration::from_millis(30)))
+            .expect(1)
+            .mount(&backend)
+            .await;
+
+        let results = futures_util::future::join_all((0..8).map(|_| {
+            provider
+                .fleet
+                .lookup_ephemeral_key_inner("test-model", &key, true)
+        }))
+        .await;
+
+        assert!(results.into_iter().all(|result| result.is_err()));
+        assert!(provider
+            .fleet
+            .lookup_ephemeral_key_inner("test-model", &key, true)
+            .await
+            .is_err());
+        backend.verify().await;
+    }
+    #[tokio::test]
+    async fn cold_lookup_capacity_rejects_without_waiting_or_network_work() {
+        let backend = MockServer::start().await;
+        let provider = Provider::new(Config::new(backend.uri(), None, Some(2)));
+        let _permits = provider
+            .fleet
+            .ephemeral_lookup_slots
+            .acquire_many(4)
+            .await
+            .unwrap();
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&backend)
+            .await;
+
+        let result = tokio::time::timeout(
+            Duration::from_millis(100),
+            provider
+                .fleet
+                .resolve_ephemeral_route("test-model", &"ab".repeat(32)),
+        )
+        .await;
+
+        assert!(result.unwrap().is_err());
+        backend.verify().await;
+    }
+
+    #[tokio::test]
+    async fn canceled_lookup_releases_waiters_and_caches_unavailability() {
+        let backend = MockServer::start().await;
+        let provider = Provider::new(Config::new(backend.uri(), None, Some(2)));
+        let key = "ab".repeat(32);
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(503).set_delay(Duration::from_secs(1)))
+            .expect(1)
+            .mount(&backend)
+            .await;
+
+        let result = tokio::time::timeout(
+            Duration::from_millis(50),
+            provider.fleet.resolve_ephemeral_route("test-model", &key),
+        )
+        .await;
+        assert!(result.is_err());
+        let next = tokio::time::timeout(
+            Duration::from_millis(100),
+            provider
+                .fleet
+                .lookup_ephemeral_key_inner("test-model", &key, true),
+        )
+        .await;
+
+        assert!(next.unwrap().is_err());
         backend.verify().await;
     }
 }

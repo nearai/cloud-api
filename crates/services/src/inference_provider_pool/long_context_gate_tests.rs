@@ -789,16 +789,29 @@ async fn attestation_selection_filters_a_consistent_catalog_snapshot() {
     configure_tiers(&pool, MODEL);
 
     let restricted = pool
-        .attestation_providers_for_model(MODEL, false)
+        .attestation_providers_for_model(MODEL, false, false)
         .await
         .unwrap();
     let full = pool
-        .attestation_providers_for_model(MODEL, true)
+        .attestation_providers_for_model(MODEL, true, false)
         .await
         .unwrap();
 
     assert_eq!(restricted.len(), 1);
     assert_eq!(full.len(), 2);
+    let ephemeral = pool
+        .attestation_providers_for_model(MODEL, true, true)
+        .await
+        .unwrap();
+    assert_eq!(ephemeral.len(), 1);
+    assert!(Arc::ptr_eq(&ephemeral[0], &full[1]));
+    let ephemeral_base = pool
+        .attestation_providers_for_model(MODEL, false, true)
+        .await
+        .unwrap();
+    assert_eq!(ephemeral_base.len(), 1);
+    assert!(Arc::ptr_eq(&ephemeral_base[0], &full[0]));
+
     assert!(Arc::ptr_eq(&restricted[0], &full[0]));
 
     // Publish a single-tier mapping and its boundary under the same write guard.
@@ -811,7 +824,7 @@ async fn attestation_selection_filters_a_consistent_catalog_snapshot() {
     }
 
     let refreshed = pool
-        .attestation_providers_for_model(MODEL, false)
+        .attestation_providers_for_model(MODEL, false, false)
         .await
         .unwrap();
     assert_eq!(refreshed.len(), 1);

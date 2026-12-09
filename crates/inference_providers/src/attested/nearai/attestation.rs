@@ -284,7 +284,7 @@ impl Fleet {
         query: &ReportQuery,
         routing_key: Option<&str>,
     ) -> Result<Vec<Map<String, Value>>, AttestationError> {
-        let deadline = tokio::time::Instant::now() + self.config.control_timeout();
+        let mut deadline = tokio::time::Instant::now() + self.config.control_timeout();
         let timed_out = || AttestationError::FetchError("Attestation collection timed out".into());
         let generation = query.key_mode.map(|_| self.current_count_generation());
         let count = tokio::time::timeout_at(deadline, read_backend_count(count_client, parts))
@@ -361,7 +361,13 @@ impl Fleet {
                 };
 
                 match result {
-                    Ok(Some(report)) => found.push(report),
+                    Ok(Some(report)) => {
+                        if found.is_empty() {
+                            deadline =
+                                deadline.min(tokio::time::Instant::now() + Duration::from_secs(2));
+                        }
+                        found.push(report);
+                    }
                     Ok(None) => {}
                     Err(error) => {
                         first_error.get_or_insert(error);

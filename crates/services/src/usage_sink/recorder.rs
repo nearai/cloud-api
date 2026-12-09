@@ -72,7 +72,11 @@ pub async fn plan(
         router.signatures.recorded(request.organization_id, chat_id);
     }
     let usage = AttemptUsage::from_request(&request, model_name, record::now());
-    match ticket.usage().record(usage) {
+    let served = request
+        .provider_attribution
+        .served_provider_type
+        .map(record::served_provider_type);
+    match ticket.usage().record(usage, served) {
         Ok(records) => Ok(Plan::Publish {
             records,
             request_id: ticket.request_id(),

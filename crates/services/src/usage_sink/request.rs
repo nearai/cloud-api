@@ -15,8 +15,9 @@
 //! request failed before any upstream billed it). An unbilled attempt that is not the last
 //! emits nothing.
 //!
-//! A request that no dispatch loop reports (the single-attempt routes, until route dispatch
-//! reports its attempts) is one attempt, `a0`: the first usage it records is its final.
+//! A request that no dispatch loop reports (every route today: the provider pool fails over
+//! on its own, without reporting attempts) is one attempt, `a0`: the first usage it records is
+//! its final, priced at the route candidate whose provider type served it.
 //!
 //! The telemetry record of the request is published when its last handle is dropped, after
 //! the response status is known.
@@ -180,10 +181,26 @@ impl RequestUsage {
     /// Records the usage of the attempt in progress. Returns the records to publish now: the
     /// request's records when this usage ends it (no dispatch loop reports its attempts),
     /// otherwise none.
-    pub fn record(&self, usage: AttemptUsage) -> Result<Vec<Built>, RecordError> {
+    ///
+    /// `served` is the provider type the provider pool reports served the request. With no
+    /// dispatch loop reporting attempts, the request is attempt `a0` and is priced at the
+    /// route candidate of that type ([`record::served_candidate`]), never at a candidate that
+    /// did not serve it: usage whose candidate is unknown is refused and the request ends
+    /// `not_billed`.
+    pub fn record(
+        &self,
+        mut usage: AttemptUsage,
+        served: Option<cloud_platform_events::ServedProviderType>,
+    ) -> Result<Vec<Built>, RecordError> {
         let mut state = self.state();
         if state.closed {
             return Err(RecordError::Closed);
+        }
+        if state.started.is_none() {
+            usage.candidate = Some(
+                record::served_candidate(&self.facts.allowed, served)
+                    .map_err(RecordError::Build)?,
+            );
         }
         let attempt = state.started.unwrap_or(self.facts.first_attempt);
         if state.usage.contains_key(&attempt) {
@@ -320,23 +337,28 @@ impl RequestUsage {
             self.facts.product,
             Product::Chat | Product::Completion | Product::Embedding
         );
-        let candidate = last
-            .checked_sub(self.facts.first_attempt)
-            .and_then(|k| self.facts.allowed.route.get(usize::from(k)));
-        let Some(candidate) = candidate else {
+        // With a dispatch loop the attempt names its candidate. Without one, which provider
+        // answered is not known here, so the estimate is billed only when every candidate is
+        // priced alike ([`record::served_candidate`] with no served type).
+        let k = match state.started {
+            Some(_) => last.checked_sub(self.facts.first_attempt),
+            None => record::served_candidate(&self.facts.allowed, None).ok(),
+        };
+        let Some(candidate) = k.and_then(|k| self.facts.allowed.route.get(usize::from(k))) else {
             return false;
         };
         if state.usage.contains_key(&last) || !tokens_billed || self.facts.input_tokens_est == 0 {
             return false;
         }
-        state.usage.insert(
-            last,
-            AttemptUsage::cancelled_estimate(
-                &candidate.upstream_model,
-                self.facts.input_tokens_est,
-                record::now(),
-            ),
+        let mut usage = AttemptUsage::cancelled_estimate(
+            &candidate.upstream_model,
+            self.facts.input_tokens_est,
+            record::now(),
         );
+        if state.started.is_none() {
+            usage.candidate = k;
+        }
+        state.usage.insert(last, usage);
         true
     }
 

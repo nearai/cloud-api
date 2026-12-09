@@ -175,6 +175,61 @@ pub struct AttemptUsage {
     pub itl_ms: Option<u32>,
     /// Billing time: the producer clock when the attempt ended, set once.
     pub occurred_at: Ts,
+    /// The index of the route candidate that served the attempt, when its attempt number does
+    /// not say: a request no dispatch loop reports is attempt `a0` whichever candidate served
+    /// it ([`served_candidate`]). `None` means candidate `attempt - a0`.
+    pub candidate: Option<u16>,
+}
+
+/// The route candidate that served a request no dispatch loop reports, by the provider type
+/// the provider pool says served it (`None` when the route did not report one). The request
+/// is priced at that candidate's list. Candidates of the served type that share one price
+/// list are equivalent for pricing and the first is taken; when the route has no candidate of
+/// the served type, or its candidates of that type are priced differently, which one served
+/// is unknown and the usage is not priced as any of them ([`BuildError::ServedCandidate`]).
+pub fn served_candidate(
+    allowed: &AdmitAllowed,
+    served: Option<ev::ServedProviderType>,
+) -> Result<u16, BuildError> {
+    let prices = |candidate: &ev::admit::RouteCandidate| {
+        allowed.admission.prices.get(candidate.price_idx as usize)
+    };
+    let mut matching = allowed
+        .route
+        .iter()
+        .enumerate()
+        .filter(|(_, candidate)| served.is_none_or(|ty| candidate.provider_type == ty));
+    let (k, first) = matching.next().ok_or(BuildError::ServedCandidate)?;
+    let list = prices(first).ok_or(BuildError::Attempt)?;
+    if matching.any(|(_, other)| prices(other) != Some(list)) {
+        return Err(BuildError::ServedCandidate);
+    }
+    u16::try_from(k).map_err(|_| BuildError::Attempt)
+}
+
+/// The events crate's name for a provider type the pool reports.
+pub fn served_provider_type(ty: crate::usage::ServedProviderType) -> ev::ServedProviderType {
+    use crate::usage::ServedProviderType as Served;
+    match ty {
+        Served::Vllm => ev::ServedProviderType::Vllm,
+        Served::External => ev::ServedProviderType::External,
+        Served::Chutes => ev::ServedProviderType::Chutes,
+        Served::Tinfoil => ev::ServedProviderType::Tinfoil,
+    }
+}
+
+/// The route candidate `usage` of `attempt` is priced at: the one it names, otherwise
+/// candidate `attempt - a0`.
+fn candidate_of<'a>(
+    facts: &'a AdmissionFacts,
+    attempt: u16,
+    usage: Option<&AttemptUsage>,
+) -> Option<&'a ev::admit::RouteCandidate> {
+    let k = match usage.and_then(|usage| usage.candidate) {
+        Some(k) => k,
+        None => attempt.checked_sub(facts.first_attempt)?,
+    };
+    facts.allowed.route.get(usize::from(k))
 }
 
 fn count(value: i32) -> u64 {
@@ -299,6 +354,7 @@ impl AttemptUsage {
                 .filter(|ms| ms.is_finite() && *ms >= 0.0 && *ms <= f64::from(u32::MAX))
                 .map(|ms| ms.round() as u32),
             occurred_at,
+            candidate: None,
         }
     }
 }
@@ -323,6 +379,7 @@ impl AttemptUsage {
             ttft_ms: None,
             itl_ms: None,
             occurred_at,
+            candidate: None,
         }
     }
 
@@ -337,6 +394,9 @@ impl AttemptUsage {
 pub enum BuildError {
     /// The attempt is not one of the admission's route candidates.
     Attempt,
+    /// The route names no candidate that matches the provider that served the request, or
+    /// several that are priced differently.
+    ServedCandidate,
     /// A price does not fit, or the gross overflows.
     Overflow,
     /// The record could not be encoded.
@@ -358,6 +418,7 @@ impl BuildError {
     pub fn kind(&self) -> &'static str {
         match self {
             Self::Attempt => "attempt",
+            Self::ServedCandidate => "served_candidate",
             Self::Overflow => "overflow",
             Self::Encode => "encode",
             Self::TooLarge => "too_large",
@@ -482,9 +543,7 @@ pub fn has_unpriced_extra(
     usage: Option<&AttemptUsage>,
 ) -> bool {
     let allowed = &facts.allowed;
-    let prices = attempt
-        .checked_sub(facts.first_attempt)
-        .and_then(|k| allowed.route.get(usize::from(k)))
+    let prices = candidate_of(facts, attempt, usage)
         .and_then(|candidate| allowed.admission.prices.get(candidate.price_idx as usize));
     match (usage, prices) {
         (Some(usage), Some(prices)) => {
@@ -530,7 +589,8 @@ pub fn usage_record(
 /// The usage record of `attempt`. `usage` is what the attempt measured; `None` builds the
 /// request's `not_billed` final. A final lists `billed` (every billed attempt of the request,
 /// ascending). The cost is the crate's `cost_micro` of the gross at the price list of the
-/// attempt's own route candidate (`admission.prices[route[k].price_idx]`). `floor` is set on
+/// route candidate that served the attempt (`admission.prices[route[k].price_idx]`, `k` from
+/// [`AttemptUsage::candidate`] or else `attempt - a0`). `floor` is set on
 /// one attempt of the request at most (the first with [`has_unpriced_extra`]): the reservation
 /// is the request's, so a failover with several such attempts is floored once.
 pub fn usage_record_floored(
@@ -543,13 +603,7 @@ pub fn usage_record_floored(
     floor: bool,
 ) -> Result<BuiltUsage, BuildError> {
     let allowed = &facts.allowed;
-    let k = attempt
-        .checked_sub(facts.first_attempt)
-        .ok_or(BuildError::Attempt)?;
-    let candidate = allowed
-        .route
-        .get(usize::from(k))
-        .ok_or(BuildError::Attempt)?;
+    let candidate = candidate_of(facts, attempt, usage).ok_or(BuildError::Attempt)?;
     let prices = allowed
         .admission
         .prices

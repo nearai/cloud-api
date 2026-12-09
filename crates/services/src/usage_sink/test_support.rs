@@ -86,9 +86,16 @@ pub(crate) const WORKSPACE: Uuid = Uuid::from_u128(0x2222_3333_4444_4555_8666_77
 pub(crate) const ESTIMATE: u64 = 1_234;
 pub(crate) const REQUEST: Uuid = Uuid::from_u128(0x0197_a3b2_5c4d_7e8f_9a0b_1c2d_3e4f_5a6b);
 
+/// The provider type of route candidate `k` in [`facts`]: each candidate has its own.
+pub(crate) fn candidate_type(k: u32) -> cloud_platform_events::ServedProviderType {
+    use cloud_platform_events::ServedProviderType as Ty;
+    [Ty::Vllm, Ty::Chutes, Ty::Tinfoil, Ty::External][k as usize % 4]
+}
+
 /// The admission of a chat request at attempt `first`, with `candidates` route candidates.
 /// Candidate `k` names price list `k`, whose prices differ per candidate (and are not whole
-/// nano-USD per unit, so the line rounding shows).
+/// nano-USD per unit, so the line rounding shows), and has provider type
+/// [`candidate_type`]`(k)`.
 pub(crate) fn facts(
     candidates: u32,
     first: u16,
@@ -103,7 +110,7 @@ pub(crate) fn facts(
     let route: Vec<RouteCandidate> = (0..candidates)
         .map(|k| RouteCandidate {
             provider_id: format!("prov-{k}"),
-            provider_type: cloud_platform_events::ServedProviderType::Vllm,
+            provider_type: candidate_type(k),
             upstream_model: "upstream-model".into(),
             endpoint_ref: format!("fleet-{k}"),
             limits: RouteLimits::default(),
@@ -200,6 +207,7 @@ pub(crate) fn chat_usage(input: u64, output: u64) -> AttemptUsage {
         ttft_ms: Some(120),
         itl_ms: None,
         occurred_at: record::now(),
+        candidate: None,
     }
 }
 

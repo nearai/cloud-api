@@ -6,7 +6,9 @@ use cloud_platform_events::registry::{Tier, UsageStatus};
 use cloud_platform_events::v3::UsageRecord;
 
 use super::*;
-use crate::usage_sink::test_support::{chat_usage, facts, install_sink, telemetry_of, usage_of};
+use crate::usage_sink::test_support::{
+    candidate_type, chat_usage, facts, install_sink, telemetry_of, usage_of,
+};
 use crate::usage_sink::{Destination, MemorySink, METRIC_ATTEMPT_MISMATCH};
 
 /// The usage records published to `sink` so far, once `count` have arrived.
@@ -44,13 +46,15 @@ async fn publish(router: &Arc<UsageSinkRouter>, records: Vec<Built>) {
 async fn a_request_no_loop_reports_is_one_attempt_whose_usage_is_its_final() {
     let installed = install_sink(1);
     let usage = RequestUsage::new(installed.router.clone(), facts(2, 0, Tier::Headroom));
-    let records = usage.record(chat_usage(10, 5)).unwrap();
+    let records = usage
+        .record(chat_usage(10, 5), Some(candidate_type(0)))
+        .unwrap();
     assert_eq!(records.len(), 1);
     assert!(records[0].is_final);
     publish(&installed.router, records).await;
     // The final is taken: nothing more is billed for this request.
     assert!(matches!(
-        usage.record(chat_usage(1, 1)),
+        usage.record(chat_usage(1, 1), None),
         Err(RecordError::Closed)
     ));
     usage.set_http_status(200);
@@ -68,6 +72,70 @@ async fn a_request_no_loop_reports_is_one_attempt_whose_usage_is_its_final() {
     // Nothing else was published.
     crate::detached::join().await;
     assert_eq!(installed.sink.sent().len(), 2);
+}
+
+/// The usage of a request no dispatch loop reports, served by the provider type `served`,
+/// as published.
+async fn served_record(
+    route: u32,
+    served: Option<cloud_platform_events::ServedProviderType>,
+) -> UsageRecord {
+    let installed = install_sink(1);
+    let usage = RequestUsage::new(installed.router.clone(), facts(route, 0, Tier::Headroom));
+    publish(
+        &installed.router,
+        usage.record(chat_usage(4_000_000, 9_000_000), served).unwrap(),
+    )
+    .await;
+    usage_records(&installed.sink, 1).await.remove(0)
+}
+
+#[tokio::test]
+async fn a_request_no_loop_reports_is_priced_at_the_candidate_that_served_it() {
+    // The pool failed over to candidate 1's provider: the request is still attempt a0, but
+    // its provider and price are candidate 1's, the same as a loop-reported attempt 1.
+    let served = served_record(3, Some(candidate_type(1))).await;
+    assert_eq!(served.payload.attempt, 0);
+    assert_eq!(served.payload.provider_id.as_deref(), Some("prov-1"));
+    assert_eq!(served.payload.admission.est_micro, 2_000);
+    assert_eq!(served.payload.admission.reserved_attempt, None);
+
+    let installed = install_sink(1);
+    let looped = RequestUsage::new(installed.router.clone(), facts(3, 0, Tier::Headroom));
+    looped.attempt_started(1);
+    looped.record(chat_usage(4_000_000, 9_000_000), None).unwrap();
+    looped.request_finished();
+    let looped = usage_records(&installed.sink, 1).await.remove(0);
+    assert_eq!(looped.payload.provider_id.as_deref(), Some("prov-1"));
+    assert_eq!(served.payload.gross_nano, looped.payload.gross_nano);
+    drop(installed);
+
+    let first = served_record(3, Some(candidate_type(0))).await;
+    assert_eq!(first.payload.provider_id.as_deref(), Some("prov-0"));
+    assert_ne!(first.payload.gross_nano, served.payload.gross_nano);
+}
+
+#[tokio::test]
+async fn usage_whose_serving_candidate_is_unknown_is_never_priced() {
+    // Served by a provider type the route does not name, or with no served type reported
+    // while the candidates are priced differently: refused, and the request ends `not_billed`.
+    for served in [Some(candidate_type(3)), None] {
+        let installed = install_sink(1);
+        let usage = RequestUsage::new(installed.router.clone(), facts(2, 0, Tier::Headroom));
+        assert!(matches!(
+            usage.record(chat_usage(4_000_000, 9_000_000), served),
+            Err(RecordError::Build(record::BuildError::ServedCandidate))
+        ));
+        drop(usage);
+        let published = usage_records(&installed.sink, 1).await;
+        assert_eq!(published.len(), 1);
+        assert_eq!(published[0].payload.status, UsageStatus::NotBilled);
+        assert_eq!(published[0].payload.gross_nano, 0);
+    }
+    // One candidate: no served type is needed to know its price.
+    let single = served_record(1, None).await;
+    assert_eq!(single.payload.provider_id.as_deref(), Some("prov-0"));
+    assert_eq!(single.payload.status, UsageStatus::Ok);
 }
 
 #[tokio::test]
@@ -99,7 +167,7 @@ async fn failover_bills_only_the_attempt_the_upstream_billed() {
         billed: false,
     });
     usage.attempt_started(3);
-    assert!(usage.record(chat_usage(40, 9)).unwrap().is_empty());
+    assert!(usage.record(chat_usage(40, 9), None).unwrap().is_empty());
     usage.attempt_finished(AttemptOutcome {
         attempt: 3,
         billed: true,
@@ -128,13 +196,13 @@ async fn a_switch_after_a_billed_attempt_bills_both_with_one_final() {
     let installed = install_sink(1);
     let usage = RequestUsage::new(installed.router.clone(), facts(3, 0, Tier::Headroom));
     usage.attempt_started(0);
-    usage.record(chat_usage(100, 3)).unwrap();
+    usage.record(chat_usage(100, 3), None).unwrap();
     usage.attempt_finished(AttemptOutcome {
         attempt: 0,
         billed: true,
     });
     usage.attempt_started(1);
-    usage.record(chat_usage(100, 50)).unwrap();
+    usage.record(chat_usage(100, 50), None).unwrap();
     usage.attempt_finished(AttemptOutcome {
         attempt: 1,
         billed: true,
@@ -171,7 +239,7 @@ async fn two_billed_attempts_with_unpriced_lines_are_floored_at_the_estimate_onc
             unit: MeterUnit::Second,
         }];
         usage.attempt_started(attempt);
-        usage.record(measured).unwrap();
+        usage.record(measured, None).unwrap();
         usage.attempt_finished(AttemptOutcome {
             attempt,
             billed: true,
@@ -193,7 +261,7 @@ async fn an_unbilled_last_attempt_ends_with_a_not_billed_final_listing_the_bille
     let installed = install_sink(1);
     let usage = RequestUsage::new(installed.router.clone(), facts(3, 0, Tier::Near));
     usage.attempt_started(0);
-    usage.record(chat_usage(100, 3)).unwrap();
+    usage.record(chat_usage(100, 3), None).unwrap();
     usage.attempt_finished(AttemptOutcome {
         attempt: 0,
         billed: true,
@@ -221,14 +289,14 @@ async fn usage_after_the_request_ended_and_a_second_usage_of_an_attempt_are_refu
     let installed = install_sink(1);
     let usage = RequestUsage::new(installed.router.clone(), facts(2, 0, Tier::Headroom));
     usage.attempt_started(0);
-    usage.record(chat_usage(1, 1)).unwrap();
+    usage.record(chat_usage(1, 1), None).unwrap();
     assert!(matches!(
-        usage.record(chat_usage(1, 1)),
+        usage.record(chat_usage(1, 1), None),
         Err(RecordError::Duplicate)
     ));
     usage.request_finished();
     assert!(matches!(
-        usage.record(chat_usage(1, 1)),
+        usage.record(chat_usage(1, 1), None),
         Err(RecordError::Closed)
     ));
 }
@@ -282,7 +350,7 @@ async fn an_unpriced_meter_is_published_and_counted_by_meter_and_model() {
         qty: 3,
         unit: MeterUnit::Token,
     });
-    let records = usage.record(measured).unwrap();
+    let records = usage.record(measured, None).unwrap();
     publish(&installed.router, records).await;
     let published = usage_records(&installed.sink, 1).await;
     assert_eq!(published[0].payload.meters.len(), 3);
@@ -311,7 +379,7 @@ async fn a_final_that_cannot_be_built_is_replaced_by_a_not_billed_final() {
     let mut measured = chat_usage(10, 5);
     measured.model_id = "not a catalog id".into();
     assert!(matches!(
-        usage.record(measured),
+        usage.record(measured, None),
         Err(RecordError::Build(BuildError::Manifest(_)))
     ));
     let published = usage_records(&installed.sink, 1).await;
@@ -418,7 +486,7 @@ async fn a_cancel_and_a_completion_never_bill_twice() {
     // The cancel is marked first, then the provider's usage arrives: that usage is the final.
     let usage = RequestUsage::new(installed.router.clone(), facts(1, 0, Tier::Headroom));
     usage.mark_cancelled(CancelKind::NonStreaming);
-    let records = usage.record(chat_usage(10, 5)).unwrap();
+    let records = usage.record(chat_usage(10, 5), None).unwrap();
     assert_eq!(records.len(), 1);
     publish(&installed.router, records).await;
     // A late mark (the response was lost to the client) does not count a second time.
@@ -448,7 +516,7 @@ async fn a_cancel_and_a_completion_never_bill_twice() {
     usage.owe_estimate(CancelKind::MidStream);
     usage.request_finished();
     assert!(matches!(
-        usage.record(chat_usage(10, 5)),
+        usage.record(chat_usage(10, 5), None),
         Err(RecordError::Closed)
     ));
 }

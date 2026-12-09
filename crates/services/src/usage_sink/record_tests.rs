@@ -570,3 +570,24 @@ fn a_companion_is_at_the_admitted_attempt_and_never_touches_the_reservation() {
     assert_eq!(admission.reserved_attempt, None);
     assert_eq!(built.destination, Destination::UsagePriority);
 }
+
+#[test]
+fn served_candidate_takes_the_first_of_a_type_only_when_its_price_is_unambiguous() {
+    use cloud_platform_events::ServedProviderType as Ty;
+    let mut facts = facts(3, 0, Tier::Headroom);
+    let allowed = &mut facts.allowed;
+    allowed.route[2].provider_type = Ty::Chutes;
+    // Two Chutes candidates priced differently: which one served is unknown.
+    assert_eq!(
+        served_candidate(allowed, Some(Ty::Chutes)),
+        Err(BuildError::ServedCandidate)
+    );
+    assert_eq!(served_candidate(allowed, Some(Ty::Vllm)), Ok(0));
+    assert_eq!(
+        served_candidate(allowed, Some(Ty::External)),
+        Err(BuildError::ServedCandidate)
+    );
+    // Priced alike, they are equivalent: the first is taken.
+    allowed.route[2].price_idx = 1;
+    assert_eq!(served_candidate(allowed, Some(Ty::Chutes)), Ok(1));
+}

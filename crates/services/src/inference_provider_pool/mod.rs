@@ -2991,13 +2991,31 @@ impl InferenceProviderPool {
             providers
         };
 
-        let providers = if hints.fallback_disabled {
+        // An admitted request is served only by what its route allows: a provider whose type
+        // a route candidate names, or a provider registered as a fallback for the model when
+        // the route allows fallback (an attested third party behind the platform's own fleet
+        // is such a fallback; the route lists catalog rows, not it). The route's fallback
+        // permission holds on every path, not only where the caller passes it as a hint.
+        let route = crate::usage_sink::admitted_route();
+        let fallback_disabled =
+            hints.fallback_disabled || route.as_ref().is_some_and(|route| !route.fallback);
+        let providers = if fallback_disabled {
             providers
                 .into_iter()
                 .filter(|candidate| !self.is_registered_fallback_provider(model_id, candidate))
                 .collect()
         } else {
             providers
+        };
+        let providers = match &route {
+            Some(route) => providers
+                .into_iter()
+                .filter(|candidate| {
+                    route.names(candidate.provider_source())
+                        || self.is_registered_fallback_provider(model_id, candidate)
+                })
+                .collect(),
+            None => providers,
         };
 
         let providers = self.drop_disabled_sources(providers);
@@ -14497,6 +14515,82 @@ mod tests {
                 .any(|tag| tag.contains("overloaded")),
             "provider-attempt metric tags must not include raw provider errors: {attempt_metrics:?}"
         );
+    }
+
+    /// An admitted request reaches only the providers its route allows: a provider whose type
+    /// a candidate names, and a registered fallback only when the route allows fallback, on
+    /// every path. A pinned (ephemeral) request whose route names no NEAR type is refused
+    /// before any key discovery.
+    #[tokio::test]
+    async fn an_admitted_request_is_dispatched_only_to_providers_its_route_allows() {
+        use crate::usage_sink::test_support::{facts, install_sink};
+        use cloud_platform_events::registry::Tier;
+        use cloud_platform_events::ServedProviderType as Ty;
+        use inference_providers::{MockProvider, ProviderSource};
+
+        let _installed = install_sink(1);
+        let model = "test-model";
+        let pool = InferenceProviderPool::new(None, ExternalProvidersConfig::default());
+        let near = Arc::new(
+            MockProvider::new_accept_all()
+                .with_tier(inference_providers::ProviderTier::Near)
+                .with_provider_source(ProviderSource::Vllm),
+        );
+        pool.register_provider(model.to_string(), near).await;
+        let chutes = Arc::new(
+            MockProvider::new_accept_all()
+                .with_tier(inference_providers::ProviderTier::Attested3p)
+                .with_provider_source(ProviderSource::Chutes),
+        );
+        pool.register_pinned_secondary_provider(model.to_string(), chutes, None)
+            .await;
+        let admitted = |types: &[Ty]| {
+            let mut facts = facts(types.len() as u32, 0, Tier::Headroom);
+            for (candidate, ty) in facts.allowed.route.iter_mut().zip(types) {
+                candidate.provider_type = *ty;
+            }
+            crate::usage_sink::request_usage(facts)
+        };
+        let sources = |types: &'static [Ty]| {
+            let pool = &pool;
+            async move {
+                crate::usage_sink::with_request_usage(
+                    admitted(types),
+                    pool.get_providers_with_fallback(model, None, &ChatRoutingHints::default()),
+                )
+                .await
+                .unwrap_or_default()
+                .iter()
+                .map(|p| p.provider_source())
+                .collect::<Vec<_>>()
+            }
+        };
+
+        // One candidate: no fallback, so the registered fallback is left out.
+        assert_eq!(sources(&[Ty::Vllm]).await, vec![ProviderSource::Vllm]);
+        // Fallback allowed: the registered fallback joins the fleet the route names.
+        let mut both = sources(&[Ty::Vllm, Ty::External]).await;
+        both.sort_by_key(|s| s.as_str());
+        assert_eq!(both, vec![ProviderSource::Chutes, ProviderSource::Vllm]);
+        // A route that names no candidate of the fleet's type: nothing is dispatched.
+        assert!(sources(&[Ty::External]).await.is_empty());
+
+        let pinned = crate::usage_sink::with_request_usage(
+            admitted(&[Ty::External]),
+            pool.resolve_ephemeral_provider(
+                model,
+                Some(&"ab".repeat(32)),
+                &ChatRoutingHints::default(),
+            ),
+        )
+        .await;
+        assert!(matches!(
+            pinned,
+            Err(CompletionError::HttpError {
+                status_code: 400,
+                ..
+            })
+        ));
     }
 
     #[tokio::test]

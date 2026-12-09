@@ -407,6 +407,15 @@ impl RequestUsage {
         }
     }
 
+    /// The route the request was admitted with, as dispatch reads it.
+    pub fn admitted_route(&self) -> AdmittedRoute {
+        let route = &self.facts.allowed.route;
+        AdmittedRoute {
+            types: route.iter().map(|c| c.provider_type).collect(),
+            fallback: route.len() > 1,
+        }
+    }
+
     /// Whether the request to the provider was sent.
     pub fn dispatched(&self) -> bool {
         self.state().dispatched
@@ -557,10 +566,55 @@ pub fn mark_dispatched() {
     }
 }
 
+/// What dispatch reads from the route a request was admitted with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdmittedRoute {
+    /// The provider types the route's candidates name.
+    types: Vec<cloud_platform_events::ServedProviderType>,
+    /// The route names more than one candidate. The platform lists candidates beyond the
+    /// model's own only for an organization that allows fallback, so this is the only
+    /// fallback permission the admit answer carries.
+    pub fallback: bool,
+}
+
+impl AdmittedRoute {
+    /// Whether a candidate of the route has the provider type of `source`.
+    pub fn names(&self, source: inference_providers::ProviderSource) -> bool {
+        self.types
+            .contains(&record::served_provider_type(source.into()))
+    }
+}
+
+tokio::task_local! {
+    static OTHER_MODEL: ();
+}
+
+/// Runs `fut`, a call the request makes to a model other than the one it was admitted for
+/// (the auto-redact classify pass). Its dispatch is not bound to the admitted route, and the
+/// provider it reaches is not the one that serves the request.
+pub async fn for_other_model<F: Future>(fut: F) -> F::Output {
+    OTHER_MODEL.scope((), fut).await
+}
+
+/// The admitted request in scope, for a dispatch of the model it was admitted for.
+fn admitted_dispatch() -> Option<Arc<RequestUsage>> {
+    if OTHER_MODEL.try_with(|_| ()).is_ok() {
+        return None;
+    }
+    current_request_usage()
+}
+
+/// The route of the admitted request in scope. `None` outside an admitted request, in a
+/// process with no usage destination installed, and under [`for_other_model`].
+pub fn admitted_route() -> Option<AdmittedRoute> {
+    admitted_dispatch().map(|usage| usage.admitted_route())
+}
+
 /// The request in scope is being sent to a provider of `source` (see
-/// [`RequestUsage::sent_to`]). Does nothing outside an admitted request.
+/// [`RequestUsage::sent_to`]). Does nothing outside an admitted request, nor under
+/// [`for_other_model`].
 pub fn sent_to(source: inference_providers::ProviderSource) {
-    if let Some(usage) = current_request_usage() {
+    if let Some(usage) = admitted_dispatch() {
         usage.sent_to(record::served_provider_type(source.into()));
     }
 }

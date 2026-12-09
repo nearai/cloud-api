@@ -40,8 +40,9 @@ pub use recorder::{
 };
 pub use reports::{publish_report, ReportError};
 pub use request::{
-    current_request_usage, mark_dispatched, sent_to, ticket, with_request_usage, AttemptOutcome,
-    AttemptSink, CancelKind, NoAttemptSink, RecordError, RequestUsage, UsageTicket,
+    admitted_route, current_request_usage, for_other_model, mark_dispatched, sent_to, ticket,
+    with_request_usage, AdmittedRoute, AttemptOutcome, AttemptSink, CancelKind, NoAttemptSink,
+    RecordError, RequestUsage, UsageTicket,
 };
 pub use signatures::{
     expect_signature, settle_signature, store_signatures_directly, SignatureQueueRepository,

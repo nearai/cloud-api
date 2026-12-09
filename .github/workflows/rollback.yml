@@ -16,10 +16,12 @@ on:
         required: true
         type: string
 
-# Serialize all :prod image mutations (rollback and promote) so two concurrent
-# runs — or a rollback racing a Thursday promotion — cannot split-brain the
-# :prod tag and the audit tags. cancel-in-progress: false queues rather than
-# cancels so neither operation is silently lost.
+# Rollback changes only :prod.
+
+# Serialize :prod image mutations (rollback and promote) so two runs cannot
+# interleave their writes to the :prod tag and the audit tags. A running job is
+# not cancelled; GitHub keeps at most one pending run per group, and a newer
+# pending run replaces an older one.
 concurrency:
   group: prod-image-mutation
   cancel-in-progress: false

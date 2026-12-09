@@ -3,10 +3,14 @@ name: Promote Image
 permissions:
   contents: write
 
+# PROD_PROMOTION_PAUSED (repository variable): when "true" (any letter case), scheduled runs do nothing; manual runs ignore it.
+# nominate_only (manual input): only sets :candidate, to the digest input or else to :staging.
+# :candidate is the image the next rotation run promotes; :promoted is the image the last rotation run left on :prod.
+# A rotation run skips its promotion and replaces :candidate when :prod differs from :promoted.
 on:
   schedule:
-    # Thursday 00:00 UTC — promote frozen :staging → :prod
-    - cron: "0 0 * * 4"
+    # Weekdays 20:00 UTC — promote :candidate → :prod, then nominate :staging as the next :candidate
+    - cron: "0 20 * * 1-5"
   workflow_dispatch:
     inputs:
       target:
@@ -16,14 +20,19 @@ on:
         options:
           - prod
       digest:
-        description: "Image digest to promote (e.g. sha256:abc...). If empty, promotes :staging"
+        description: "Image digest to promote (e.g. sha256:abc...). If set, promotes that digest and leaves :candidate and :promoted unchanged. If empty, promotes :candidate and then nominates :staging as the next :candidate"
         required: false
         type: string
+      nominate_only:
+        description: "Only set :candidate (to the digest if given, otherwise to :staging); do not promote"
+        required: false
+        type: boolean
+        default: false
 
-# Serialize all :prod image mutations (promote and rollback) so two concurrent
-# runs — or a promotion racing a rollback — cannot split-brain the :prod tag
-# and the audit tags. cancel-in-progress: false queues rather than cancels so
-# neither operation is silently lost.
+# Serialize :prod image mutations (promote and rollback) so two runs cannot
+# interleave their writes to the :prod tag and the audit tags. A running job is
+# not cancelled; GitHub keeps at most one pending run per group, and a newer
+# pending run replaces an older one.
 concurrency:
   group: prod-image-mutation
   cancel-in-progress: false
@@ -42,12 +51,29 @@ jobs:
     runs-on: ubuntu-latest
     environment: production
     steps:
+      - name: Check whether the scheduled promotion is paused
+        id: pause
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PROMOTION_PAUSED: ${{ vars.PROD_PROMOTION_PAUSED }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "schedule" ] && [ "${PROMOTION_PAUSED,,}" = "true" ]; then
+            echo "paused=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::Scheduled promotion is paused (PROD_PROMOTION_PAUSED); nothing was changed"
+            echo "## Promotion skipped: PROD_PROMOTION_PAUSED is set. :prod and :candidate were not changed." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "paused=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Checkout repository
+        if: ${{ steps.pause.outputs.paused != 'true' }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
       - name: Log in to Docker registry
+        if: ${{ steps.pause.outputs.paused != 'true' }}
         uses: docker/login-action@d0b8297dd55199249f38268efae35fcb03f75aab
         with:
           registry: ${{ env.REGISTRY }}
@@ -55,34 +81,170 @@ jobs:
           password: ${{ secrets.DOCKER_REGISTRY_TOKEN }}
 
       - name: Install skopeo, jq, and gh
+        if: ${{ steps.pause.outputs.paused != 'true' }}
         run: |
           sudo apt-get update
           sudo apt-get install -y skopeo jq gh
 
-      # Resolve the source digest BEFORE copying to :prod. This avoids the
-      # inspect-after-write race where reading back :prod could in theory hit a
-      # stale registry replica. Also recovers the source git short-sha by
-      # finding the matching staging-YYYYMMDD-<shortsha> tag pushed by build.yml.
+      # Read the :prod, :promoted, :candidate and :staging digests BEFORE any write, then
+      # decide what to promote and whether to nominate. Reading everything up
+      # front avoids the inspect-after-write race where reading back a tag could
+      # in theory hit a stale registry replica, and means a :staging push that
+      # lands mid-run is not half-applied. A tag that does not exist is told
+      # apart from a registry error: only "manifest unknown" counts as absent.
+      # Also recovers the source git short-sha by finding the matching
+      # staging-YYYYMMDD-<shortsha> tag pushed by build.yml.
       - name: Resolve source digest and SHA
         id: resolve
+        if: ${{ steps.pause.outputs.paused != 'true' }}
         env:
           INPUT_DIGEST: ${{ inputs.digest }}
+          INPUT_NOMINATE_ONLY: ${{ inputs.nominate_only }}
           VAR_DOCKER_REGISTRY_USER: ${{ vars.DOCKER_REGISTRY_USER }}
         run: |
           set -euo pipefail
           DIGEST_INPUT="${INPUT_DIGEST}"
-          if [ -n "$DIGEST_INPUT" ] && ! echo "$DIGEST_INPUT" | grep -qE '^sha256:[a-f0-9]{64}$'; then
-            echo "::error::digest input must be 'sha256:<64 hex chars>', got: '${DIGEST_INPUT}'"
+          # Validate a digest as a whole string, not line by line.
+          valid_digest() { [[ "$1" =~ ^sha256:[a-f0-9]{64}$ ]]; }
+          if [ -n "$DIGEST_INPUT" ] && ! valid_digest "$DIGEST_INPUT"; then
+            echo "::error::digest input must be 'sha256:<64 hex chars>'"
             exit 1
           fi
-          if [ -n "$DIGEST_INPUT" ]; then
+          # Print the digest of :<tag>; print nothing if the tag does not exist;
+          # fail on any other registry error (network, auth, rate limit).
+          tag_digest() {
+            local out err rc=0 d
+            err=$(mktemp)
+            out=$(skopeo inspect "docker://${IMAGE}:$1" 2>"$err") || rc=$?
+            if [ "$rc" -ne 0 ]; then
+              if grep -qiE 'manifest unknown|MANIFEST_UNKNOWN' "$err"; then
+                rm -f "$err"
+                return 0
+              fi
+              echo "::error::Failed to inspect ${IMAGE_NAME}:$1 (skopeo exit ${rc})" >&2
+              sed 's/^/skopeo: /' "$err" >&2
+              rm -f "$err"
+              return 1
+            fi
+            rm -f "$err"
+            d=$(printf '%s' "$out" | jq -r '.Digest // empty')
+            if ! valid_digest "$d"; then
+              echo "::error::Unexpected digest for ${IMAGE_NAME}:$1" >&2
+              return 1
+            fi
+            printf '%s' "$d"
+          }
+
+          PROMOTE=false
+          NOMINATE=false
+          NOMINATE_TARGET=""
+          MARK=false
+          MARK_TARGET=""
+          OUTSIDE=false
+          READ_PROMOTED="not read"
+          if [ "$INPUT_NOMINATE_ONLY" = "true" ]; then
+            READ_PROD="not read"
+            READ_CANDIDATE=$(tag_digest candidate)
+            if [ -n "$DIGEST_INPUT" ]; then
+              # The digest must exist in the registry; any inspect failure is fatal.
+              skopeo inspect "docker://${IMAGE}@${DIGEST_INPUT}" > /dev/null
+              READ_STAGING="not read"
+              NOMINATE_TARGET="$DIGEST_INPUT"
+            else
+              READ_STAGING=$(tag_digest staging)
+              if [ -z "$READ_STAGING" ]; then
+                echo "::error::Failed to resolve :staging digest"
+                exit 1
+              fi
+              NOMINATE_TARGET="$READ_STAGING"
+            fi
+            DIGEST=""
+            SOURCE=""
+            PROD_NOTE="skipped: nominate-only run"
+            if [ "$NOMINATE_TARGET" = "$READ_CANDIDATE" ]; then
+              CAND_NOTE="skipped: :candidate already equals the target"
+            else
+              NOMINATE=true
+              CAND_NOTE="nominated ${NOMINATE_TARGET}"
+            fi
+            READ_CANDIDATE="${READ_CANDIDATE:-none}"
+          elif [ -n "$DIGEST_INPUT" ]; then
             echo "Promoting by digest: ${DIGEST_INPUT}"
             SOURCE="${IMAGE}@${DIGEST_INPUT}"
             DIGEST="$DIGEST_INPUT"
+            PROMOTE=true
+            READ_PROD="not read"
+            READ_CANDIDATE="not read"
+            READ_STAGING="not read"
+            PROD_NOTE="promoted the digest given as input"
+            CAND_NOTE="skipped: manual run with a digest leaves :candidate unchanged"
           else
-            echo "Promoting :staging tag"
-            SOURCE="${IMAGE}:staging"
-            DIGEST=$(skopeo inspect "docker://${SOURCE}" | jq -r '.Digest')
+            READ_PROD=$(tag_digest prod)
+            if [ -z "$READ_PROD" ]; then
+              echo "::error:::prod must exist for a rotation run; create it with a manual run with a digest"
+              exit 1
+            fi
+            READ_PROMOTED=$(tag_digest promoted)
+            READ_CANDIDATE=$(tag_digest candidate)
+            READ_STAGING=$(tag_digest staging)
+            if [ -z "$READ_STAGING" ]; then
+              echo "::error::Failed to resolve :staging digest"
+              exit 1
+            fi
+            SOURCE="${IMAGE}:candidate"
+            DIGEST="$READ_CANDIDATE"
+            if [ "$READ_PROMOTED" != "$READ_PROD" ]; then
+              # :prod differs from :promoted: promote nothing, record the
+              # current :prod as :promoted, and replace :candidate below.
+              OUTSIDE=true
+              MARK=true
+              MARK_TARGET="$READ_PROD"
+              PROD_NOTE="skipped: :prod differs from :promoted"
+            elif [ -z "$READ_CANDIDATE" ]; then
+              PROD_NOTE="skipped: no :candidate tag yet"
+            elif [ "$READ_CANDIDATE" = "$READ_PROD" ]; then
+              PROD_NOTE="skipped: :candidate already equals :prod"
+            else
+              PROMOTE=true
+              MARK=true
+              MARK_TARGET="$READ_CANDIDATE"
+              PROD_NOTE="promoted :candidate"
+            fi
+            if [ "$READ_STAGING" = "$READ_CANDIDATE" ]; then
+              CAND_NOTE="skipped: :candidate already equals :staging"
+            else
+              NOMINATE=true
+              NOMINATE_TARGET="$READ_STAGING"
+              if [ "$OUTSIDE" = "true" ]; then
+                CAND_NOTE="replaced with :staging"
+              else
+                CAND_NOTE="nominated :staging"
+              fi
+            fi
+            READ_PROD="${READ_PROD:-none}"
+            READ_PROMOTED="${READ_PROMOTED:-none}"
+            READ_CANDIDATE="${READ_CANDIDATE:-none}"
+          fi
+          {
+            echo "READ_PROD=${READ_PROD}"
+            echo "READ_CANDIDATE=${READ_CANDIDATE}"
+            echo "READ_STAGING=${READ_STAGING}"
+            echo "READ_PROMOTED=${READ_PROMOTED}"
+            echo "MARK_TARGET=${MARK_TARGET}"
+            echo "OUTSIDE=${OUTSIDE}"
+            echo "NOMINATE_TARGET=${NOMINATE_TARGET}"
+            echo "PROD_NOTE=${PROD_NOTE}"
+            echo "CAND_NOTE=${CAND_NOTE}"
+          } >> "$GITHUB_ENV"
+          {
+            echo "promote=${PROMOTE}"
+            echo "nominate=${NOMINATE}"
+            echo "mark=${MARK}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Digests read: prod=${READ_PROD} promoted=${READ_PROMOTED} candidate=${READ_CANDIDATE} staging=${READ_STAGING}"
+          echo ":prod: ${PROD_NOTE}; :candidate: ${CAND_NOTE}"
+          if [ "$PROMOTE" != "true" ]; then
+            exit 0
           fi
           if [ -z "$DIGEST" ] || [ "$DIGEST" = "null" ]; then
             echo "::error::Failed to resolve source image digest"
@@ -125,6 +287,7 @@ jobs:
 
       - name: Copy image → :prod
         id: retag-prod
+        if: ${{ steps.pause.outputs.paused != 'true' && steps.resolve.outputs.promote == 'true' }}
         run: |
           set -euo pipefail
           # Copy directly from the resolved digest (not the SOURCE tag) so the
@@ -138,6 +301,8 @@ jobs:
       # Copy from the resolved digest (not the :prod tag) to avoid any
       # eventual-consistency race after the previous :prod write.
       - name: Push stamped prod tag
+        id: stamp-prod
+        if: ${{ steps.pause.outputs.paused != 'true' && steps.resolve.outputs.promote == 'true' }}
         run: |
           set -euo pipefail
           STAMP=$(date -u +%Y%m%d)
@@ -148,6 +313,7 @@ jobs:
           echo "PROD_STAMPED_REF=${STAMPED_REF}" >> "$GITHUB_ENV"
 
       - name: Output digest summary
+        if: ${{ steps.pause.outputs.paused != 'true' && steps.resolve.outputs.promote == 'true' }}
         run: |
           echo "## Promotion: ${PROMOTE_SOURCE} → prod" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
@@ -156,12 +322,13 @@ jobs:
           echo "- source short-sha: \`${SOURCE_SHORT_SHA}\`" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Create GitHub release
+        id: release
+        if: ${{ steps.pause.outputs.paused != 'true' && steps.resolve.outputs.promote == 'true' }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           # GH release tag mirrors the stamped docker tag for easy correlation.
-          # Use edit-or-create to make manual retries idempotent (same-day
-          # re-runs of promote.yml won't fail on duplicate tag).
+          # Use edit-or-create so a manual run with the same digest adds a missing release.
           TAG="${PROD_STAMPED_TAG}"
           NOTES=$(cat <<EOF
           ## Production Promotion
@@ -184,10 +351,94 @@ jobs:
           fi
           echo "- release: [\`${TAG}\`](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/${TAG})" >> "$GITHUB_STEP_SUMMARY"
 
-      # Notify a downstream workflow that :prod moved. Optional: skipped when not configured, and a failure here never fails the promotion.
+      # Records the digest the rotation left on :prod. Runs only after the
+      # promotion steps succeeded or were skipped.
+      - name: Record the promoted digest
+        id: mark-promoted
+        if: ${{ steps.pause.outputs.paused != 'true' && steps.resolve.outputs.mark == 'true' }}
+        run: |
+          set -euo pipefail
+          skopeo copy "docker://${IMAGE}@${MARK_TARGET}" "docker://${IMAGE}:promoted"
+
+      # Runs only if the steps above succeeded or were skipped. Copies the
+      # digest chosen at the start of the run (:staging as read then, or the
+      # digest given to a nominate_only run), not a fresh lookup.
+      - name: Nominate :staging as :candidate
+        id: nominate
+        if: ${{ steps.pause.outputs.paused != 'true' && steps.resolve.outputs.nominate == 'true' }}
+        run: |
+          set -euo pipefail
+          skopeo copy "docker://${IMAGE}@${NOMINATE_TARGET}" "docker://${IMAGE}:candidate"
+
+      - name: Rotation summary
+        if: ${{ !cancelled() && steps.pause.outputs.paused != 'true' && steps.resolve.outcome == 'success' }}
+        env:
+          RETAG_OUTCOME: ${{ steps.retag-prod.outcome }}
+          STAMP_OUTCOME: ${{ steps.stamp-prod.outcome }}
+          RELEASE_OUTCOME: ${{ steps.release.outcome }}
+          MARK_OUTCOME: ${{ steps.mark-promoted.outcome }}
+          MARK_PLANNED: ${{ steps.resolve.outputs.mark }}
+          NOMINATE_OUTCOME: ${{ steps.nominate.outcome }}
+          NOMINATE_PLANNED: ${{ steps.resolve.outputs.nominate }}
+        run: |
+          set -euo pipefail
+          word() { case "$1" in success) echo ok ;; failure) echo failed ;; *) echo "not run" ;; esac; }
+          case "$RETAG_OUTCOME" in
+            success)
+              if [ "$STAMP_OUTCOME" = "success" ] && [ "$RELEASE_OUTCOME" = "success" ]; then
+                prod_result="${PROD_NOTE}"
+              else
+                prod_result=":prod moved; stamped tag: $(word "$STAMP_OUTCOME"); release: $(word "$RELEASE_OUTCOME")"
+              fi
+              ;;
+            failure) prod_result="failed: :prod copy did not succeed" ;;
+            *) prod_result="${PROD_NOTE}" ;;
+          esac
+          case "$MARK_OUTCOME" in
+            success) mark_result="set to \`${MARK_TARGET}\`" ;;
+            failure) mark_result="failed" ;;
+            *)
+              if [ "$MARK_PLANNED" = "true" ]; then
+                mark_result="not written: an earlier step did not succeed"
+              else
+                mark_result="unchanged"
+              fi
+              ;;
+          esac
+          case "$NOMINATE_OUTCOME" in
+            success) cand_result="${CAND_NOTE}" ;;
+            failure) cand_result="failed" ;;
+            *)
+              if [ "$NOMINATE_PLANNED" = "true" ]; then
+                cand_result="not written: an earlier step did not succeed"
+              else
+                cand_result="${CAND_NOTE}"
+              fi
+              ;;
+          esac
+          {
+            echo "## Image rotation"
+            echo ""
+            echo "| Tag | Digest read | Result |"
+            echo "| --- | --- | --- |"
+            echo "| :prod | \`${READ_PROD}\` | ${prod_result} |"
+            echo "| :promoted | \`${READ_PROMOTED}\` | ${mark_result} |"
+            echo "| :candidate | \`${READ_CANDIDATE}\` | ${cand_result} |"
+            echo "| :staging | \`${READ_STAGING}\` | read only |"
+            if [ "$OUTSIDE" = "true" ]; then
+              echo ""
+              if [ "$NOMINATE_OUTCOME" = "success" ]; then
+                echo "Promotion skipped: :prod differs from :promoted; :candidate replaced."
+              else
+                echo "Promotion skipped: :prod differs from :promoted."
+              fi
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # Optional notification after :prod or :candidate changed.
       - name: Check the downstream notification settings
         id: notify-config
-        if: ${{ !cancelled() && steps.retag-prod.outcome == 'success' }}
+        if: ${{ !cancelled() && (steps.retag-prod.outcome == 'success' || steps.nominate.outcome == 'success') }}
         env:
           NOTIFY_CLIENT_ID: ${{ secrets.PROMOTION_NOTIFY_CLIENT_ID }}
         run: |
@@ -215,7 +466,13 @@ jobs:
           OWNER: ${{ github.repository_owner }}
           NOTIFY_REPO: ${{ secrets.PROMOTION_NOTIFY_REPO }}
           NOTIFY_WORKFLOW: ${{ secrets.PROMOTION_NOTIFY_WORKFLOW }}
+          PROMOTE_OUTCOME: ${{ steps.retag-prod.outcome }}
         run: |
-          d="${IMAGE_DIGEST#sha256:}"
-          reason="Promoted ${IMAGE_NAME}:prod to sha256:${d:0:12}"
+          if [ "$PROMOTE_OUTCOME" = "success" ]; then
+            d="${IMAGE_DIGEST#sha256:}"
+            reason="Promoted ${IMAGE_NAME}:prod to sha256:${d:0:12}"
+          else
+            d="${NOMINATE_TARGET#sha256:}"
+            reason="Nominated ${IMAGE_NAME}:candidate sha256:${d:0:12}"
+          fi
           gh workflow run "$NOTIFY_WORKFLOW" --repo "$OWNER/$NOTIFY_REPO" --ref main -f publish=true -f reason="$reason"

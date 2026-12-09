@@ -262,58 +262,6 @@ async fn run_in_scope(
     response
 }
 
-pub async fn auth_middleware_with_api_key(
-    State(state): State<AuthState>,
-    request: Request,
-    next: Next,
-) -> Result<Response, AuthRejection> {
-    let auth_header = request
-        .headers()
-        .get("authorization")
-        .and_then(|h| h.to_str().ok());
-
-    tracing::debug!(
-        authorization_present = auth_header.is_some(),
-        "Auth API KEY middleware"
-    );
-
-    let auth_result = if let Some(auth_value) = auth_header {
-        debug!("Found Authorization header");
-        if let Some(token) = auth_value.strip_prefix("Bearer ") {
-            authenticate_api_key_with_context(&state, token, admit_source(&request)).await
-        } else {
-            debug!("Authorization header uses unsupported scheme");
-            Err(AuthRejection::new(
-                StatusCode::UNAUTHORIZED,
-                "Invalid authorization header format",
-                "invalid_auth_header",
-            ))
-        }
-    } else {
-        Err(AuthRejection::new(
-            StatusCode::UNAUTHORIZED,
-            "Missing authorization header",
-            "missing_auth_header",
-        ))
-    };
-
-    match auth_result {
-        Ok((authenticated, admission)) => {
-            // Clone request to add extension
-            debug!(api_key_id = %authenticated.api_key.id.0, "Adding API key to request");
-            let caller_token = caller_key(bearer(auth_header));
-            let policy = authenticated.policy.clone();
-            let mut request = request;
-            if let Some(admission) = admission {
-                request.extensions_mut().insert(admission);
-            }
-            request.extensions_mut().insert(authenticated.api_key);
-            Ok(with_caller_key(caller_token, policy, next.run(request)).await)
-        }
-        Err(error) => Err(error),
-    }
-}
-
 /// API Key middleware with workspace/organization context resolution
 pub async fn auth_middleware_with_workspace_context(
     State(state): State<AuthState>,

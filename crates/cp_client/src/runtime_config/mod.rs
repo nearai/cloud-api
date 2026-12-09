@@ -13,9 +13,8 @@
 //!   copy and is counted; only an answer that decodes, checks and carries a strong `ETag`
 //!   replaces it.
 //! - A document is refused whole (the last good copy stays) when a `settings` entry for a
-//!   registered key is missing or wrong-typed, when a tunable is outside its range
-//!   ([`bounds`]), or when its `version` is lower than the held one. Every refusal is
-//!   counted by kind, and the age of the last good copy is recorded at every poll
+//!   registered key is missing or wrong-typed, or when a tunable is outside its range
+//!   ([`bounds`]). Every refusal is counted by kind, and the age of the last good copy is recorded at every poll
 //!   ([`METRIC_RUNTIME_CONFIG_AGE`]), so an outage that keeps stale trust can be alarmed.
 //! - The `settings` section is applied to the registered setting handles before the new
 //!   snapshot is published, so a reader that sees a version also sees its settings.
@@ -89,8 +88,6 @@ pub enum RuntimeConfigError {
     Decode,
     #[error("runtime config answer is invalid")]
     Invalid(&'static str),
-    #[error("runtime config answer is older than the held one")]
-    VersionRollback,
 }
 
 impl RuntimeConfigError {
@@ -102,7 +99,6 @@ impl RuntimeConfigError {
             Self::NoStrongEtag => "no_strong_etag",
             Self::Decode => "decode",
             Self::Invalid(_) => "invalid",
-            Self::VersionRollback => "version_rollback",
         }
     }
 }
@@ -255,9 +251,8 @@ impl RuntimeConfig {
                     .settings
                     .check(&doc.settings)
                     .map_err(RuntimeConfigError::Invalid)?;
-                if held.as_ref().is_some_and(|held| doc.version < held.version) {
-                    return Err(RuntimeConfigError::VersionRollback);
-                }
+                // `version` is a digest of the settings, not a counter: a new document can
+                // carry a lower one. A changed ETag is what makes a document new.
                 // Settings first: a reader that sees the snapshot also sees its settings.
                 self.inner.settings.apply(&doc.settings);
                 let snapshot = Snapshot {

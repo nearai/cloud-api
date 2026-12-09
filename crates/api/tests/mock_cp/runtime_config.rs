@@ -265,17 +265,6 @@ async fn an_error_or_an_unusable_answer_keeps_the_last_good_copy() {
         assert_eq!(health(&stack).await.0, 200);
     }
 
-    // An older version is refused and counted, even when it is well formed.
-    stack
-        .cp
-        .runtime_config
-        .serve(runtime_config(2, json!({}), 1));
-    eventually(Duration::from_secs(5), "the older version", || async {
-        refreshes(&stack, "error", Some("version_rollback")) >= 1
-    })
-    .await;
-    assert!(chutes_is_disabled(&stack));
-
     // While the platform keeps failing, the age of the last good copy is visible.
     let ages: Vec<f64> = stack
         .metrics
@@ -294,11 +283,12 @@ async fn an_error_or_an_unusable_answer_keeps_the_last_good_copy() {
         "nothing else was applied"
     );
 
-    // The platform recovers with a good document: it is applied.
+    // The platform recovers with a good document: it is applied. Its version is lower than
+    // the held one: the version is a digest of the settings, not a counter.
     stack
         .cp
         .runtime_config
-        .serve(runtime_config(6, json!({}), 1));
+        .serve(runtime_config(2, json!({}), 1));
     eventually(Duration::from_secs(5), "the recovered document", || async {
         !chutes_is_disabled(&stack)
     })

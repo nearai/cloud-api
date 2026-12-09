@@ -222,35 +222,20 @@ async fn a_section_without_a_registered_key_or_with_a_wrong_typed_one_keeps_the_
     assert!(!f.disabled.load().contains(ProviderSource::Chutes));
 }
 
+/// The served `version` is a digest of the settings, not a counter: a changed document with a
+/// lower version is a normal change and is applied.
 #[tokio::test]
-async fn an_older_version_is_refused_and_counted_and_an_equal_or_newer_one_is_applied() {
+async fn a_changed_document_is_applied_whatever_its_version() {
     let server = MockServer::start().await;
     mount_once(&server, answer(&doc(5, &["chutes"]), "\"v5\"")).await;
-    let (f, metrics) = capturing_fixture(&server);
-    f.config.refresh_recorded().await.unwrap();
+    let f = fixture(&server);
+    f.config.refresh().await.unwrap();
 
     server.reset().await;
     mount_once(&server, answer(&doc(4, &[]), "\"v4\"")).await;
-    let err = f.config.refresh_recorded().await.unwrap_err();
-    assert_eq!(err.kind(), "version_rollback");
-    assert_eq!(f.config.snapshot().unwrap().version, 5);
-    assert!(f.disabled.load().contains(ProviderSource::Chutes));
-    assert_eq!(
-        count_of(
-            &metrics,
-            METRIC_RUNTIME_CONFIG_REFRESH,
-            "kind:version_rollback"
-        ),
-        1
-    );
-
-    server.reset().await;
-    mount_once(&server, answer(&doc(5, &["tinfoil"]), "\"v5b\"")).await;
     assert_eq!(f.config.refresh().await.unwrap(), Refresh::Changed);
-    server.reset().await;
-    mount_once(&server, answer(&doc(6, &[]), "\"v6\"")).await;
-    assert_eq!(f.config.refresh().await.unwrap(), Refresh::Changed);
-    assert_eq!(f.config.snapshot().unwrap().version, 6);
+    assert_eq!(f.config.snapshot().unwrap().version, 4);
+    assert!(!f.disabled.load().contains(ProviderSource::Chutes));
 }
 
 #[tokio::test]

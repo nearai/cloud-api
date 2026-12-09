@@ -100,7 +100,9 @@ async fn fixture(tiered: bool) -> Fixture {
         Arc::new(StaticModelsRepository {
             model: test_model(MODEL),
         }),
-        Arc::new(StaticOrganizationLimitRepository),
+        Arc::new(StaticOrganizationLimitRepository {
+            limit: DEFAULT_CONCURRENT_LIMIT,
+        }),
     )
     .with_long_context_access(access);
     Fixture {
@@ -456,7 +458,9 @@ async fn the_precheck_fails_on_an_unknown_model_or_a_failed_lookup() {
         Arc::new(CapturingUsageService::new()),
         Arc::new(CapturingMetricsService::new()),
         Arc::new(FailingModelsRepository),
-        Arc::new(StaticOrganizationLimitRepository),
+        Arc::new(StaticOrganizationLimitRepository {
+            limit: DEFAULT_CONCURRENT_LIMIT,
+        }),
     );
     assert!(matches!(
         ports::CompletionServiceTrait::check_long_context_limit(

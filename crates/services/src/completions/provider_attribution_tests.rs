@@ -36,12 +36,14 @@ impl ModelsRepository for StaticModelsRepository {
     }
 }
 
-pub(super) struct StaticOrganizationLimitRepository;
+pub(super) struct StaticOrganizationLimitRepository {
+    pub(super) limit: u32,
+}
 
 #[async_trait::async_trait]
 impl ports::OrganizationConcurrentLimitRepository for StaticOrganizationLimitRepository {
     async fn get_concurrent_limit(&self, _org_id: Uuid) -> Result<Option<u32>, anyhow::Error> {
-        Ok(Some(DEFAULT_CONCURRENT_LIMIT))
+        Ok(Some(self.limit))
     }
 }
 
@@ -140,10 +142,27 @@ async fn wait_for_usage_requests(
     })
 }
 
-async fn completion_service_with_mock_providers(
+pub(super) async fn completion_service_with_mock_providers(
     model_name: &str,
     near_fails: bool,
     chutes_fails: bool,
+) -> (CompletionServiceImpl, Arc<CapturingUsageService>) {
+    completion_service_with_concurrent_limit(
+        model_name,
+        near_fails,
+        chutes_fails,
+        DEFAULT_CONCURRENT_LIMIT,
+    )
+    .await
+}
+
+/// Same as [`completion_service_with_mock_providers`], with the organization's
+/// concurrent-request limit pinned to `concurrent_limit`.
+pub(super) async fn completion_service_with_concurrent_limit(
+    model_name: &str,
+    near_fails: bool,
+    chutes_fails: bool,
+    concurrent_limit: u32,
 ) -> (CompletionServiceImpl, Arc<CapturingUsageService>) {
     use inference_providers::mock::{MockProvider, RequestMatcher, ResponseTemplate};
     use inference_providers::{CompletionError, ProviderSource, ProviderTier};
@@ -204,7 +223,9 @@ async fn completion_service_with_mock_providers(
         Arc::new(StaticModelsRepository {
             model: test_model(model_name),
         }),
-        Arc::new(StaticOrganizationLimitRepository),
+        Arc::new(StaticOrganizationLimitRepository {
+            limit: concurrent_limit,
+        }),
     );
     (service, usage_service)
 }
@@ -366,7 +387,9 @@ async fn estimate_service(
         usage_service.clone(),
         Arc::new(CapturingMetricsService::new()),
         Arc::new(StaticModelsRepository { model }),
-        Arc::new(StaticOrganizationLimitRepository),
+        Arc::new(StaticOrganizationLimitRepository {
+            limit: DEFAULT_CONCURRENT_LIMIT,
+        }),
     );
     (service, usage_service)
 }

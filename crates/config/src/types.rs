@@ -880,18 +880,39 @@ impl AuthConfig {
 
     /// Load from environment variables. The legacy session-affinity key is required:
     /// the file named by `LEGACY_SESSION_AFFINITY_KEY_FILE`, else `LEGACY_SESSION_AFFINITY_KEY`.
+    ///
+    /// The key is kept byte for byte, never trimmed: the derived secret must equal the one
+    /// the previous gateway derived from its raw `AUTH_ENCODING_KEY` value, or sessions lose
+    /// their replica. The env form is taken as set. A file loses exactly one trailing line
+    /// ending (`\n` or `\r\n`), which a written secret file usually ends with and an env
+    /// value never carried; any other byte is kept. A value that is empty or only whitespace
+    /// is treated as missing.
     pub fn from_env() -> Result<Self, String> {
-        let legacy_session_affinity_key = read_optional_secret_env_absent_empty(
-            Self::LEGACY_SESSION_AFFINITY_KEY_FILE,
-            Self::LEGACY_SESSION_AFFINITY_KEY,
-        )?
-        .ok_or_else(|| {
-            format!(
-                "{} (or {}) is required",
-                Self::LEGACY_SESSION_AFFINITY_KEY_FILE,
-                Self::LEGACY_SESSION_AFFINITY_KEY
-            )
-        })?;
+        let legacy_session_affinity_key =
+            match non_empty_env(Self::LEGACY_SESSION_AFFINITY_KEY_FILE) {
+                Some(path) => {
+                    let raw = std::fs::read_to_string(&path).map_err(|e| {
+                        format!(
+                            "Failed to read {}: {e}",
+                            Self::LEGACY_SESSION_AFFINITY_KEY_FILE
+                        )
+                    })?;
+                    let key = raw
+                        .strip_suffix("\r\n")
+                        .or_else(|| raw.strip_suffix('\n'))
+                        .unwrap_or(&raw);
+                    Some(key.to_string())
+                }
+                None => env::var(Self::LEGACY_SESSION_AFFINITY_KEY).ok(),
+            }
+            .filter(|key| !key.trim().is_empty())
+            .ok_or_else(|| {
+                format!(
+                    "{} (or {}) is required",
+                    Self::LEGACY_SESSION_AFFINITY_KEY_FILE,
+                    Self::LEGACY_SESSION_AFFINITY_KEY
+                )
+            })?;
         Ok(Self {
             near: NearConfig::from_env(),
             legacy_session_affinity_key,
@@ -2025,11 +2046,33 @@ mod tests {
         assert_eq!(config.legacy_session_affinity_key, "from-env");
         assert!(!format!("{config:?}").contains("from-env"));
 
+        // Kept byte for byte, as the previous gateway read its key.
+        std::env::set_var(env_key, " spaced-key\n");
+        let config = AuthConfig::from_env().unwrap();
+        assert_eq!(config.legacy_session_affinity_key, " spaced-key\n");
+
         let mut file = tempfile::NamedTempFile::new().unwrap();
         std::io::Write::write_all(&mut file, b"from-file\n").unwrap();
         std::env::set_var(file_key, file.path());
         let config = AuthConfig::from_env().unwrap();
         assert_eq!(config.legacy_session_affinity_key, "from-file");
+
+        // A file loses one trailing line ending, nothing else.
+        for (contents, key) in [
+            (&b" from-file \n\n"[..], " from-file \n"),
+            (b"from-file\r\n", "from-file"),
+            (b"from-file", "from-file"),
+        ] {
+            let mut file = tempfile::NamedTempFile::new().unwrap();
+            std::io::Write::write_all(&mut file, contents).unwrap();
+            std::env::set_var(file_key, file.path());
+            let config = AuthConfig::from_env().unwrap();
+            assert_eq!(config.legacy_session_affinity_key, key);
+        }
+        let mut empty = tempfile::NamedTempFile::new().unwrap();
+        std::io::Write::write_all(&mut empty, b"\n").unwrap();
+        std::env::set_var(file_key, empty.path());
+        assert!(AuthConfig::from_env().is_err());
 
         std::env::set_var(file_key, "/nonexistent/legacy-key");
         assert!(AuthConfig::from_env().unwrap_err().contains(file_key));

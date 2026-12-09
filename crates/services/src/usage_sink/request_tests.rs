@@ -84,7 +84,9 @@ async fn served_record(
     let usage = RequestUsage::new(installed.router.clone(), facts(route, 0, Tier::Headroom));
     publish(
         &installed.router,
-        usage.record(chat_usage(4_000_000, 9_000_000), served).unwrap(),
+        usage
+            .record(chat_usage(4_000_000, 9_000_000), served)
+            .unwrap(),
     )
     .await;
     usage_records(&installed.sink, 1).await.remove(0)
@@ -103,7 +105,9 @@ async fn a_request_no_loop_reports_is_priced_at_the_candidate_that_served_it() {
     let installed = install_sink(1);
     let looped = RequestUsage::new(installed.router.clone(), facts(3, 0, Tier::Headroom));
     looped.attempt_started(1);
-    looped.record(chat_usage(4_000_000, 9_000_000), None).unwrap();
+    looped
+        .record(chat_usage(4_000_000, 9_000_000), None)
+        .unwrap();
     looped.request_finished();
     let looped = usage_records(&installed.sink, 1).await.remove(0);
     assert_eq!(looped.payload.provider_id.as_deref(), Some("prov-1"));

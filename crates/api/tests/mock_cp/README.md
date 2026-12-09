@@ -31,7 +31,7 @@ subscriber are process-wide, and nextest gives each test its own process.
 | `usage_routes.rs` | Every metered route publishes one message under the id it returns, with its signatures, and makes one admission call. |
 | `billing_records.rs` | The unit and id of each non-chat route's message, retry or fail-closed on a refused message, the zero-unit 502, the auto-redact charge, System One. |
 | `privacy_settlement.rs` | Error mapping and billed tokens of privacy classify and redact. |
-| `internal_usage.rs` | `POST /v1/internal/usage`: service token and body validation. |
+| `internal_usage.rs` | `POST /v1/internal/usage`: service token, body validation, the published record and a failed publish. |
 | `removed_routes.rs` | The announced-removed account and billing endpoints answer 410 through the assembled app, with and without credentials; their CORS preflight matches other routes. |
 | `retired_routes.rs` | Routes removed from the service answer the generic 404. |
 | `runtime_config.rs` | The runtime configuration: not ready (`/v1/health` 503) until the first load and retried while down or slow, a `304` keeps the state, an error or a refused document keeps the last good copy, a changed document flips an attested third-party routing decision without a restart, and a request never reads the configuration. |
@@ -100,5 +100,4 @@ Behaviours that only the deleted Postgres tier exercised end to end and that the
 Also removed with the database tier and not yet replaced:
 
 - Database encryption job: its admin routes are still mounted and it rewrites stored data, but no test runs it against PostgreSQL any more (17 end-to-end tests removed). Candidate for the "Database tests" job.
-- `POST /v1/internal/usage`: `internal_usage.rs` covers only refusals and the disabled route. A successful publish and a failed publish have no end-to-end test.
 - Admin token permissions (9 tests) and admin audit records (4 tests).

@@ -60,6 +60,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::util::SubscriberInitExt;
+use uuid::Uuid;
 
 /// The constant part of every token: a log line holding it is a leak, whatever follows.
 const PREFIX: &str = "ZDRCANARY";
@@ -160,11 +161,6 @@ impl Capture {
 async fn cp_traffic(cp: &MockCp, model_marker: &str) -> String {
     let mut all = String::new();
     for request in cp.requests().await {
-        // A usage report is relayed to the platform as it was received, its token included:
-        // that is the route's contract. Every other place is searched for it.
-        if request.url.path() == "/v1/internal/usage" {
-            continue;
-        }
         let caller_keyed = (request.method.as_str() == "POST"
             && request.url.path() == "/v1/check_api_key")
             || (request.method.as_str() == "PUT"
@@ -511,20 +507,14 @@ async fn request_and_response_content_never_leaves_through_logs_or_outbound_call
         response.status_code()
     );
 
-    // A usage report whose service token and every body field carry a token: relayed to the
-    // platform as it was received, and never in a log line or a metric.
-    stack
-        .cp
-        .mount(
-            wiremock::Mock::given(wiremock::matchers::method("POST"))
-                .and(wiremock::matchers::path("/v1/internal/usage"))
-                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!({}))),
-        )
-        .await;
-    let report = json!({"type": "chat_completion", "model": t.tok("rmodel"),
-        "input_tokens": 1, "output_tokens": 1, "id": t.tok("rid"),
-        "organization_id": t.tok("rorg"), "workspace_id": t.tok("rws"),
-        "api_key_id": t.tok("rkey")});
+    // A usage report whose service token and every free-text body field carry a token: it is
+    // published as one record (its ids are ours, its model a catalog name) and nothing of the
+    // reporter's `id` or the extra field is kept, logged or sent to the platform. A malformed
+    // one is refused and leaves nothing either.
+    let report = json!({"type": "chat_completion", "model": crate::common::E2E_QWEN_MODEL_NAME,
+        "input_tokens": 1, "output_tokens": 1, "id": t.tok("rid"), "extra": t.tok("rextra"),
+        "organization_id": Uuid::new_v4(), "workspace_id": Uuid::new_v4(),
+        "api_key_id": Uuid::new_v4()});
     let response = stack
         .server
         .post("/v1/internal/usage")
@@ -532,11 +522,15 @@ async fn request_and_response_content_never_leaves_through_logs_or_outbound_call
         .json(&report)
         .await;
     assert_eq!(response.status_code(), 200, "{}", response.text());
-    assert_eq!(
-        stack.cp.calls("POST", "/v1/internal/usage").await.len(),
-        1,
-        "positive control: the report reached the platform"
-    );
+    let response = stack
+        .server
+        .post("/v1/internal/usage")
+        .add_header("Authorization", format!("Bearer {}", t.tok("usagetoken")))
+        .json(&json!({"type": "chat_completion", "model": t.tok("rmodel"),
+            "input_tokens": t.tok("rbad"), "id": t.tok("rid2"),
+            "organization_id": t.tok("rorg")}))
+        .await;
+    assert_eq!(response.status_code(), 400, "{}", response.text());
 
     // An unknown API key that carries a token.
     let unknown = crate::cp::key(&t.tok("unk"));
@@ -697,6 +691,6 @@ const FIRST_RERANK: &[&str] = &[
 const MESSAGES_QUERY_REFUSED: &[&str] = ADMISSION;
 /// One final per admitted request: eight billed, and the not_billed finals of the admitted
 /// requests that failed.
-const PUBLISHED_EVENTS: usize = 13;
+const PUBLISHED_EVENTS: usize = 14;
 const NOT_BILLED_EVENTS: usize = 5;
 const FINISHED_LINES: usize = 13;

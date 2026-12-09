@@ -4,82 +4,11 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::Json as ResponseJson,
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use subtle::ConstantTimeEq;
-use utoipa::ToSchema;
 use uuid::Uuid;
 
 type UsageError = (StatusCode, ResponseJson<ErrorResponse>);
-
-// ============================================
-// Usage recording response
-// ============================================
-
-/// Usage-recording response body — tagged union matching the request type.
-/// Returned by `POST /v1/internal/usage`. All costs use fixed scale of 9
-/// (nano-dollars) and USD currency.
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum RecordUsageResponse {
-    /// Response for token-based chat completion usage
-    ChatCompletion {
-        /// Unique ID of the recorded usage entry
-        id: String,
-        /// Model name
-        model: String,
-        /// Input tokens recorded
-        input_tokens: i32,
-        /// Output tokens recorded
-        output_tokens: i32,
-        /// Total tokens (input + output)
-        total_tokens: i32,
-        /// Number of prompt tokens that were cache hits (subset of input_tokens)
-        cache_read_tokens: i32,
-        /// Number of prompt tokens written to provider cache (subset of input_tokens)
-        cache_write_tokens: i32,
-        /// Input cost in nano-dollars (scale 9)
-        input_cost: i64,
-        /// Output cost in nano-dollars (scale 9)
-        output_cost: i64,
-        /// Total cost in nano-dollars (scale 9)
-        total_cost: i64,
-        /// Human-readable total cost (e.g., "$0.00123")
-        total_cost_display: String,
-        /// Timestamp of the recorded entry (RFC3339)
-        created_at: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        credit_allocations: Option<Vec<services::usage::CreditAllocation>>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        funded_amount: Option<i64>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        unfunded_amount: Option<i64>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        allocation_policy_version: Option<String>,
-    },
-    /// Response for image generation usage
-    ImageGeneration {
-        /// Unique ID of the recorded usage entry
-        id: String,
-        /// Model name
-        model: String,
-        /// Number of images generated
-        image_count: i32,
-        /// Total cost in nano-dollars (scale 9)
-        total_cost: i64,
-        /// Human-readable total cost (e.g., "$5.00")
-        total_cost_display: String,
-        /// Timestamp of the recorded entry (RFC3339)
-        created_at: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        credit_allocations: Option<Vec<services::usage::CreditAllocation>>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        funded_amount: Option<i64>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        unfunded_amount: Option<i64>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        allocation_policy_version: Option<String>,
-    },
-}
 
 // =====================================================================
 // POST /v1/internal/usage — Service-token-authenticated usage recording
@@ -190,10 +119,16 @@ const INTERNAL_USAGE_MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 /// Auth: `Authorization: Bearer <CLOUD_API_USAGE_TOKEN>`. The endpoint is
 /// disabled (503) until that env var is set on the cloud-api side.
 ///
-/// The platform prices and records the report: once the token is checked, the body, the
-/// `Authorization` header and the `Content-Type` are forwarded unchanged to the platform's
-/// `POST /v1/internal/usage`, and its status and body are returned unchanged. The platform
-/// unreachable is 503 `usage_unavailable`. Nothing is priced, recorded or published here.
+/// Each accepted report is published as one usage record whose `request_id` is derived from
+/// the report's `id`, so a report sent again has the same identity and is booked once. The
+/// report is the only input: no database or platform read. Answers:
+/// - 200 once the record is published;
+/// - 400 (413 past the size limit) for a malformed report, which the sender must not retry;
+/// - 401/503 for the token as for every `/v1/internal/*` route;
+/// - 503 when the record could not be published, which the sender retries.
+///
+/// `admission_id` is accepted and ignored. Logs carry the route's status and our ids only,
+/// never a field of the body.
 pub async fn record_usage_internal(
     State(app_state): State<AppState>,
     request: axum::extract::Request,
@@ -201,60 +136,75 @@ pub async fn record_usage_internal(
     use axum::response::IntoResponse;
     use http_body_util::BodyExt;
     let (parts, body) = request.into_parts();
-    let headers = parts.headers;
     // Auth before anything reads the body (an extractor would buffer it first), so a disabled
     // endpoint stays 503 and an unauthenticated caller costs no buffering and learns nothing
     // about the body.
-    if let Err(error) =
-        verify_internal_usage_token(&headers, app_state.config.internal_usage_token.as_deref())
-    {
+    if let Err(error) = verify_internal_usage_token(
+        &parts.headers,
+        app_state.config.internal_usage_token.as_deref(),
+    ) {
         return error.into_response();
     }
+    let invalid = |status: StatusCode, message: &str| {
+        (
+            status,
+            ResponseJson(ErrorResponse::new(
+                message.to_string(),
+                "invalid_request_error".to_string(),
+            )),
+        )
+            .into_response()
+    };
     let body = match http_body_util::Limited::new(body, INTERNAL_USAGE_MAX_BODY_BYTES)
         .collect()
         .await
     {
         Ok(collected) => collected.to_bytes(),
         Err(e) if e.is::<http_body_util::LengthLimitError>() => {
-            return (
+            return invalid(
                 StatusCode::PAYLOAD_TOO_LARGE,
-                ResponseJson(ErrorResponse::new(
-                    "Request body exceeds the maximum allowed size".to_string(),
-                    "invalid_request_error".to_string(),
-                )),
-            )
-                .into_response();
+                "Request body exceeds the maximum allowed size",
+            );
         }
         Err(_) => return StatusCode::BAD_REQUEST.into_response(),
     };
-    // The verified header, as received (never logged).
-    let Some(authorization) = headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-    else {
-        return StatusCode::UNAUTHORIZED.into_response();
+    let Ok(report) = serde_json::from_slice::<RecordUsageInternalRequest>(&body) else {
+        return invalid(StatusCode::BAD_REQUEST, "Malformed usage report");
     };
-    let content_type = headers
-        .get(axum::http::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok());
-    match app_state
-        .usage_reports
-        .forward(authorization, content_type, body)
+    let ids = (
+        Uuid::parse_str(&report.organization_id),
+        Uuid::parse_str(&report.workspace_id),
+        Uuid::parse_str(&report.api_key_id),
+    );
+    let (Ok(organization_id), Ok(workspace_id), Ok(api_key_id)) = ids else {
+        return invalid(
+            StatusCode::BAD_REQUEST,
+            "organization_id, workspace_id and api_key_id must be UUIDs",
+        );
+    };
+    let identity = services::usage::BillingIdentity {
+        organization_id,
+        workspace_id,
+        api_key_id,
+        // A report names its model; nothing is looked up for it.
+        model_id: Uuid::nil(),
+    };
+    match services::usage_sink::publish_report(identity, report.discount_to_user, &report.usage)
         .await
     {
-        Ok(answer) => {
-            let status = StatusCode::from_u16(answer.status).unwrap_or(StatusCode::BAD_GATEWAY);
-            (
-                status,
-                [(axum::http::header::CONTENT_TYPE, "application/json")],
-                answer.body,
-            )
-                .into_response()
+        Ok(request_id) => (
+            StatusCode::OK,
+            ResponseJson(serde_json::json!({ "request_id": request_id })),
+        )
+            .into_response(),
+        Err(services::usage_sink::ReportError::Invalid(message)) => {
+            invalid(StatusCode::BAD_REQUEST, message)
         }
-        Err(services::usage_sink::Unreachable) => {
+        Err(services::usage_sink::ReportError::Unavailable) => {
             tracing::error!(
+                %organization_id,
                 error_kind = "usage_unavailable",
-                "Usage report could not reach the platform"
+                "Usage report was not published"
             );
             (
                 StatusCode::SERVICE_UNAVAILABLE,

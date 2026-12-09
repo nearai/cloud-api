@@ -17,7 +17,6 @@ pub mod client;
 pub mod config;
 pub mod runtime_config;
 pub mod signature;
-pub mod usage_reports;
 
 pub use admit_client::{AdmitCall, AdmitClient, AdmitError, AdmitOutcome};
 pub use authorize::{Authorization, Authorizer, Grant};
@@ -30,4 +29,3 @@ pub use client::{
 pub use config::CpClientConfig;
 pub use runtime_config::{ClientTunables, RuntimeConfig, RuntimeConfigOptions};
 pub use signature::ChatSignatureReads;
-pub use usage_reports::UsageReports;

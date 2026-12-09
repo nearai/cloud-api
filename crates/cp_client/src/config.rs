@@ -27,10 +27,6 @@ pub struct CpClientConfig {
     /// signed response. A write that fails or runs past it is counted failed; it has no
     /// fallback. A response signature stored directly keeps `CLOUD_PLATFORM_WRITE_TIMEOUT_MS`.
     pub signature_write_timeout: Duration,
-    /// `CLOUD_PLATFORM_USAGE_REPORT_TIMEOUT_MS` (default 10000): the deadline of a usage
-    /// report forwarded to the platform's `POST /v1/internal/usage`, which prices and records
-    /// it before it answers. Past it the reporter gets 503 `usage_unavailable` and resends.
-    pub usage_report_timeout: Duration,
     /// `CLOUD_PLATFORM_CONNECT_TIMEOUT_MS` (default 500).
     pub connect_timeout: Duration,
     /// `CLOUD_PLATFORM_BREAKER_FAILURES` (default 5): consecutive failures
@@ -60,7 +56,6 @@ impl Default for CpClientConfig {
             read_timeout: Duration::from_millis(300),
             write_timeout: Duration::from_millis(1000),
             signature_write_timeout: Duration::from_millis(250),
-            usage_report_timeout: Duration::from_secs(10),
             connect_timeout: Duration::from_millis(500),
             breaker_failures: 5,
             breaker_open: Duration::from_secs(5),
@@ -137,10 +132,6 @@ impl CpClientConfig {
             signature_write_timeout: millis(
                 "CLOUD_PLATFORM_SIGNATURE_WRITE_TIMEOUT_MS",
                 defaults.signature_write_timeout,
-            )?,
-            usage_report_timeout: millis(
-                "CLOUD_PLATFORM_USAGE_REPORT_TIMEOUT_MS",
-                defaults.usage_report_timeout,
             )?,
             connect_timeout: millis(
                 "CLOUD_PLATFORM_CONNECT_TIMEOUT_MS",

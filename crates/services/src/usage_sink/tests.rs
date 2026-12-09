@@ -42,6 +42,7 @@ fn settings() -> Vec<(&'static str, String)> {
             "USAGE_EVENTS_BUILD",
             "0123456789abcdef0123456789abcdef01234567".into(),
         ),
+        ("USAGE_EVENTS_DP", "dp1".into()),
     ]
 }
 
@@ -89,6 +90,13 @@ fn every_setting_is_required_and_named_and_attempts_default_to_five() {
     )))
     .unwrap_err();
     assert_eq!(error, "USAGE_EVENTS_BUILD is not a valid producer value");
+    let error = UsageSinkConfig::from_lookup(lookup(with(
+        settings(),
+        "USAGE_EVENTS_DP",
+        "Secret-Looking",
+    )))
+    .unwrap_err();
+    assert_eq!(error, "USAGE_EVENTS_DP is not a valid dp");
 }
 
 #[test]

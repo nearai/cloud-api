@@ -40,7 +40,8 @@ pub fn database_row_id(provider_request_id: &str) -> Uuid {
 ///
 /// Generated once via `uuid5(NAMESPACE_DNS, "external-usage.cloud-api.near.ai")`
 /// and embedded as a constant so the value never drifts.
-const EXTERNAL_USAGE_ID_NAMESPACE: Uuid = Uuid::from_u128(0x1966acaf_9f95_5dab_b8f0_03a51c091314);
+pub(crate) const EXTERNAL_USAGE_ID_NAMESPACE: Uuid =
+    Uuid::from_u128(0x1966acaf_9f95_5dab_b8f0_03a51c091314);
 
 /// Width of `organization_usage_log.provider_request_id` (VARCHAR(255)).
 const PROVIDER_REQUEST_ID_MAX_CHARS: usize = 255;

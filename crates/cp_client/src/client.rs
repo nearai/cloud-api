@@ -306,7 +306,6 @@ pub struct CpClient {
     read_timeout: Duration,
     write_timeout: Duration,
     signature_write_timeout: Duration,
-    usage_report_timeout: Duration,
     breakers: [Breaker; CallType::ALL.len()],
     metrics: Option<Arc<dyn MetricsServiceTrait>>,
 }
@@ -351,7 +350,6 @@ impl CpClient {
             read_timeout: config.read_timeout,
             write_timeout: config.write_timeout,
             signature_write_timeout: config.signature_write_timeout,
-            usage_report_timeout: config.usage_report_timeout,
             breakers: CallType::ALL.map(|_| breaker()),
             metrics,
         })
@@ -620,36 +618,6 @@ impl CpClient {
             let kind_tag = format!("kind:{}", error.kind());
             metrics.record_count(METRIC_CP_ERRORS, 1, &[&call_tag, &kind_tag]);
         }
-    }
-
-    /// A `POST` of `body` to `segments` with the caller's `authorization` header value and
-    /// `content_type` exactly as received (not the service token), for a route this process
-    /// only relays. Every answer is returned with its status, 5xx included; `Err` when the
-    /// platform cannot be reached or the answer is past `limit`. No breaker: the relay has no
-    /// fallback of its own.
-    pub async fn forward_raw(
-        &self,
-        segments: &[&str],
-        authorization: &str,
-        content_type: Option<&str>,
-        body: Bytes,
-        limit: usize,
-    ) -> Result<(u16, Bytes), CpError> {
-        let url = self.url(segments, &[])?;
-        let mut request = self
-            .http
-            .post(url)
-            .timeout(self.usage_report_timeout)
-            .header(reqwest::header::AUTHORIZATION, authorization)
-            .header("x-request-id", current_request_id().to_string())
-            .body(body);
-        if let Some(content_type) = content_type {
-            request = request.header(reqwest::header::CONTENT_TYPE, content_type);
-        }
-        let response = request.send().await.map_err(classify)?;
-        let status = response.status().as_u16();
-        let body = read_body(response, limit).await?;
-        Ok((status, body))
     }
 
     /// Current state of every breaker, for health reporting.

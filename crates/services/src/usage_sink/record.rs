@@ -37,6 +37,8 @@ pub struct Producer {
     env: Env,
     host_id: String,
     info: ProducerInfo,
+    /// The home dp stamped on records that carry no admit answer (usage reports).
+    report_dp: Option<String>,
 }
 
 impl std::fmt::Debug for Producer {
@@ -64,6 +66,7 @@ impl Producer {
                 incarnation: format!("{instance_id}:{}", Uuid::new_v4()),
                 build: build.to_string(),
             },
+            report_dp: None,
         };
         // A telemetry record with these values must conform; the error path names the field.
         let probe = producer.header(EventType::Telemetry, Uuid::nil(), String::new(), now());
@@ -88,6 +91,21 @@ impl Producer {
             format!("{setting} is not a valid producer value")
         })?;
         Ok(producer)
+    }
+
+    /// Sets the dp that records with no admit answer (usage reports) carry:
+    /// `^[a-z][a-z0-9-]{0,15}$`. The error names the setting, never its value.
+    pub fn with_report_dp(mut self, dp: &str) -> Result<Self, String> {
+        let valid = dp.len() <= 16
+            && dp.starts_with(|c: char| c.is_ascii_lowercase())
+            && dp
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+        if !valid {
+            return Err("USAGE_EVENTS_DP is not a valid dp".to_string());
+        }
+        self.report_dp = Some(dp.to_string());
+        Ok(self)
     }
 
     /// The incarnation this process writes into every record.
@@ -168,7 +186,7 @@ fn count(value: i32) -> u64 {
 /// output, and the cache lines when present; an embedding-priced kind (embeddings, rerank,
 /// score, privacy classification) books its input count; an image kind its image count; an
 /// audio transcription its seconds.
-fn meters(request: &RecordUsageServiceRequest) -> Vec<MeterLine> {
+pub(super) fn meters(request: &RecordUsageServiceRequest) -> Vec<MeterLine> {
     let line = |meter, qty, unit| MeterLine { meter, qty, unit };
     match request.inference_type {
         InferenceType::ImageGeneration | InferenceType::ImageEdit => vec![line(
@@ -331,6 +349,8 @@ pub enum BuildError {
     Manifest(String),
     /// A meter with a quantity has no admitted price (the unpriced-meter rule).
     UnpricedMeter(Vec<Meter>),
+    /// The producer has no dp for a record that carries no admit answer.
+    NoDp,
 }
 
 impl BuildError {
@@ -344,6 +364,7 @@ impl BuildError {
             Self::Inconsistent => "inconsistent",
             Self::Manifest(_) => "manifest",
             Self::UnpricedMeter(_) => "unpriced_meter",
+            Self::NoDp => "no_dp",
         }
     }
 }
@@ -715,6 +736,86 @@ pub fn companion_record(
         request_id,
         attempt: Some(facts.first_attempt),
         org_id,
+        usage: true,
+        is_final: true,
+    })
+}
+
+/// A usage report from trusted infrastructure: who it bills and what was measured. Nothing in
+/// it is request content.
+pub struct ExternalReport {
+    pub org_id: Uuid,
+    pub workspace_id: Uuid,
+    pub api_key_id: Uuid,
+    /// `UUIDv5(EXTERNAL_USAGE_ID_NAMESPACE, report id)`: the same report always has the same one.
+    pub request_id: Uuid,
+    pub product: Product,
+    pub model_id: String,
+    pub meters: Vec<MeterLine>,
+    pub provider_discount_bp: Option<u16>,
+}
+
+/// The one usage record of a report: unadmitted (the path the ledger reads as an external
+/// report, which keeps the provider discount), attempt 0, final, ok/completed at actual
+/// billing, headroom tier, catalog version 0 and no producer price (the ledger prices it from
+/// its catalog). No admit answer exists for a report, so nothing here comes from one.
+pub fn external_report_record(
+    producer: &Producer,
+    report: ExternalReport,
+) -> Result<Built, BuildError> {
+    let dp = producer.report_dp.clone().ok_or(BuildError::NoDp)?;
+    let occurred_at = now();
+    let mut payload = UsagePayload {
+        request_id: report.request_id.into(),
+        attempt: 0,
+        dp,
+        api_key_id: Some(report.api_key_id.into()),
+        workspace_id: Some(report.workspace_id.into()),
+        product: report.product,
+        model_id: report.model_id,
+        provider_id: None,
+        provider_service_tier: None,
+        requested_service_tier: None,
+        stop_reason: None,
+        status: UsageStatus::Ok,
+        outcome: Outcome::Completed,
+        billing_basis: BillingBasis::Actual,
+        parts: 1,
+        meters: report.meters,
+        catalog_version: 0,
+        gross_nano: 0,
+        provider_discount_bp: report.provider_discount_bp,
+        admission: Admission {
+            path: AdmissionPath::Unadmitted,
+            tier: ev::registry::Tier::Headroom,
+            is_final: true,
+            billed_attempts: Some(vec![0]),
+            est_micro: 0,
+            cost_micro: 0,
+            scopes: Vec::new(),
+            holder: None,
+            reserved_attempt: None,
+        },
+        receipt: None,
+        ttft_ms: None,
+        duration_ms: None,
+        itl_ms: None,
+    };
+    payload.admission.cost_micro = payload.cost_micro().ok_or(BuildError::Overflow)?;
+    if !payload.admission.is_consistent() || !payload.admission_cost_matches() {
+        return Err(BuildError::Inconsistent);
+    }
+    let partition_key = usage_partition_key(&report.org_id, None, LEASES_ENABLED);
+    let mut header = producer.header(EventType::Usage, report.org_id, partition_key, occurred_at);
+    header.emitted_at = now();
+    let destination = Destination::of_topic(topic_for(&payload.admission));
+    let body = encode(RecordKind::Usage, &UsageRecord { header, payload })?;
+    Ok(Built {
+        destination,
+        body,
+        request_id: report.request_id,
+        attempt: Some(0),
+        org_id: report.org_id,
         usage: true,
         is_final: true,
     })

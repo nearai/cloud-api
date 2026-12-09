@@ -38,7 +38,7 @@ pub use record::{AdmissionFacts, AttemptUsage, BuildError, Built, Producer};
 pub use recorder::{
     defer_usage, execute, plan, record, record_classify_companion, Plan, UsageDeferral,
 };
-pub use reports::{ForwardedAnswer, Unreachable, UsageReportForwarder};
+pub use reports::{publish_report, ReportError};
 pub use request::{
     current_request_usage, mark_dispatched, ticket, with_request_usage, AttemptOutcome,
     AttemptSink, CancelKind, NoAttemptSink, RecordError, RequestUsage, UsageTicket,
@@ -105,7 +105,7 @@ pub struct UsageSinkConfig {
     pub drain: Duration,
 }
 
-const REQUIRED: [&str; 10] = [
+const REQUIRED: [&str; 11] = [
     "USAGE_EVENTS_USAGE_TOPIC_ARN",
     "USAGE_EVENTS_USAGE_PRIORITY_TOPIC_ARN",
     "USAGE_EVENTS_TELEMETRY_TOPIC_ARN",
@@ -116,6 +116,7 @@ const REQUIRED: [&str; 10] = [
     "USAGE_EVENTS_HOST_ID",
     "USAGE_EVENTS_INSTANCE_ID",
     "USAGE_EVENTS_BUILD",
+    "USAGE_EVENTS_DP",
 ];
 
 impl UsageSinkConfig {
@@ -170,7 +171,8 @@ impl UsageSinkConfig {
             &value("USAGE_EVENTS_HOST_ID"),
             &value("USAGE_EVENTS_INSTANCE_ID"),
             &value("USAGE_EVENTS_BUILD"),
-        )?;
+        )?
+        .with_report_dp(&value("USAGE_EVENTS_DP"))?;
         let test_endpoint_url = match get(TEST_ENDPOINT_SETTING) {
             Some(value) if test_endpoint_allowed => {
                 check_test_endpoint_url(&value)?;

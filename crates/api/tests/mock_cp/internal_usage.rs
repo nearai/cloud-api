@@ -1,6 +1,6 @@
 //! `POST /v1/internal/usage`: usage reported by a trusted gateway with the shared service
-//! token. The platform prices and records it: after the token, cloud-api forwards the report
-//! as it was received and relays the platform's answer; nothing is priced or published here.
+//! token. Each accepted report is published as one usage record built from the report alone
+//! (no platform or database read); the sender retries on 5xx and drops on 4xx.
 
 use crate::common::E2E_QWEN_MODEL_NAME as MODEL;
 use crate::stack::{Stack, StackOptions};
@@ -17,14 +17,6 @@ async fn stack() -> Stack {
     .await
 }
 
-/// The identity the reporter bills, merged into a usage payload.
-fn report(mut usage: Value) -> Value {
-    usage["organization_id"] = json!(Uuid::new_v4().to_string());
-    usage["workspace_id"] = json!(Uuid::new_v4().to_string());
-    usage["api_key_id"] = json!(Uuid::new_v4().to_string());
-    usage
-}
-
 fn send(stack: &Stack, body: &Value) -> axum_test::TestRequest {
     stack
         .server
@@ -33,126 +25,173 @@ fn send(stack: &Stack, body: &Value) -> axum_test::TestRequest {
         .json(body)
 }
 
-fn chat_report(extra: Value) -> Value {
-    let mut body = report(json!({
+/// A chat report of the given identity, with `extra` keys merged in.
+fn chat_report(org: Uuid, id: &str, extra: Value) -> Value {
+    let mut body = json!({
         "type": "chat_completion",
         "model": MODEL,
         "input_tokens": 100,
         "output_tokens": 50,
-        "id": format!("report-{}", Uuid::new_v4()),
-    }));
+        "cache_read_tokens": 10,
+        "id": id,
+        "organization_id": org.to_string(),
+        "workspace_id": Uuid::new_v4().to_string(),
+        "api_key_id": Uuid::new_v4().to_string(),
+    });
     for (key, value) in extra.as_object().unwrap() {
         body[key] = value.clone();
     }
     body
 }
 
-/// The platform's next answer to `POST /v1/internal/usage`: `status` with `body`, once.
-async fn platform_answers(stack: &Stack, status: u16, body: Value) {
-    use wiremock::matchers::{method, path};
-    stack
-        .cp
-        .mount(
-            wiremock::Mock::given(method("POST"))
-                .and(path("/v1/internal/usage"))
-                .respond_with(wiremock::ResponseTemplate::new(status).set_body_json(body))
-                .up_to_n_times(1),
-        )
-        .await;
+/// The id a report is booked under: `UUIDv5(external-usage namespace, usage id)`.
+fn request_id_of(id: &str) -> String {
+    Uuid::new_v5(
+        &Uuid::from_u128(0x1966acaf_9f95_5dab_b8f0_03a51c091314),
+        id.as_bytes(),
+    )
+    .to_string()
 }
 
-/// P10: once the token is checked, the report is forwarded byte for byte with its
-/// `Authorization` and `Content-Type`, and the platform's status and body come back unchanged.
+/// An accepted report with a discount is exactly one unadmitted `CloudApi` record carrying the
+/// discount in basis points, and the same report sent again has the same identity.
 #[tokio::test]
-async fn a_report_is_forwarded_as_received_and_the_platforms_answer_relayed() {
+async fn an_accepted_report_is_one_unadmitted_record_with_its_discount() {
     let stack = stack().await;
-    let answer = json!({"type": "chat_completion", "id": "row-1", "total_cost": 123});
-    // Slower than the shared write deadline (0.5 s here), within the forward's own (1.5 s).
-    {
-        use wiremock::matchers::{method, path};
-        stack
-            .cp
-            .mount(
-                wiremock::Mock::given(method("POST"))
-                    .and(path("/v1/internal/usage"))
-                    .respond_with(
-                        wiremock::ResponseTemplate::new(200)
-                            .set_body_json(answer.clone())
-                            .set_delay(std::time::Duration::from_millis(900)),
-                    )
-                    .up_to_n_times(1),
-            )
-            .await;
-    }
-    // Not reformatted on the way: odd spacing and key order are kept.
-    let raw = format!(
-        "{{ \"type\":\"chat_completion\",  \"model\":\"{MODEL}\",\"input_tokens\":100,\"output_tokens\":50,\"id\":\"r-1\",\"organization_id\":\"{}\",\"workspace_id\":\"{}\",\"api_key_id\":\"{}\",\"discount_to_user\":0.25 }}",
-        Uuid::new_v4(),
-        Uuid::new_v4(),
-        Uuid::new_v4()
-    );
-    let response = stack
-        .server
-        .post("/v1/internal/usage")
-        .add_header("Authorization", format!("Bearer {TOKEN}"))
-        .add_header("Content-Type", "application/json; charset=utf-8")
-        .bytes(raw.clone().into())
-        .await;
+    let org = Uuid::new_v4();
+    let body = chat_report(org, "report-a", json!({"discount_to_user": 0.2}));
+    let response = send(&stack, &body).await;
     assert_eq!(response.status_code(), 200, "{}", response.text());
-    assert_eq!(response.json::<Value>(), answer);
-    let calls = stack.cp.calls("POST", "/v1/internal/usage").await;
-    assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0].body, raw.as_bytes());
     assert_eq!(
-        calls[0].headers.get("authorization").unwrap(),
-        &format!("Bearer {TOKEN}")
+        response.json::<Value>()["request_id"],
+        request_id_of("report-a")
     );
-    assert_eq!(
-        calls[0].headers.get("content-type").unwrap(),
-        "application/json; charset=utf-8"
-    );
-    // Nothing is recorded or published here.
-    assert!(stack.usage.sent().is_empty());
-
-    // A refusal of the platform is relayed as it is.
-    let stack_refusal = json!({"error": {"message": "bad", "type": "validation_error"}});
-    platform_answers(&stack, 400, stack_refusal.clone()).await;
-    let response = send(&stack, &chat_report(json!({}))).await;
-    assert_eq!(response.status_code(), 400);
-    assert_eq!(response.json::<Value>(), stack_refusal);
+    let records = stack.published_exactly(1).await;
+    let record = &records[0];
+    let header = &record["header"];
+    let payload = &record["payload"];
+    assert_eq!(header["producer"]["service"], "cloud_api");
+    assert_eq!(header["org_id"], org.to_string());
+    assert_eq!(payload["request_id"], request_id_of("report-a"));
+    assert_eq!(payload["attempt"], 0);
+    assert_eq!(payload["dp"], "dp1");
+    assert_eq!(payload["api_key_id"], body["api_key_id"]);
+    assert_eq!(payload["workspace_id"], body["workspace_id"]);
+    assert_eq!(payload["product"], "chat");
+    assert_eq!(payload["model_id"], MODEL);
+    assert_eq!(payload["provider_discount_bp"], 2000);
+    assert_eq!(payload["status"], "ok");
+    assert_eq!(payload["outcome"], "completed");
+    assert_eq!(payload["billing_basis"], "actual");
+    assert_eq!(payload["parts"], 1);
+    assert_eq!(payload["catalog_version"], 0);
+    assert_eq!(payload["gross_nano"], 0);
+    assert_eq!(crate::records::qty(record, "input_tokens"), Some(90));
+    assert_eq!(crate::records::qty(record, "output_tokens"), Some(50));
+    assert_eq!(crate::records::qty(record, "cached_input_tokens"), Some(10));
+    let admission = &payload["admission"];
+    assert_eq!(admission["path"], "unadmitted");
+    assert_eq!(admission["tier"], "headroom");
+    assert_eq!(admission["final"], true);
+    assert_eq!(admission["billed_attempts"], json!([0]));
+    assert_eq!(admission["est_micro"], 0);
+    assert_eq!(admission["scopes"], json!([]));
+    // The platform was never asked for anything about the report.
+    assert!(stack
+        .cp
+        .calls("POST", "/v1/internal/usage")
+        .await
+        .is_empty());
+    assert!(stack.cp.admit_requests_since(0).await.is_empty());
 }
 
-/// P10: a platform that cannot be reached is a 503 `usage_unavailable`.
+/// With no discount (or a zero one) the record carries none; a retried report has the same
+/// `(org_id, request_id, attempt)`, which the ledger books once.
 #[tokio::test]
-async fn an_unreachable_platform_is_503_usage_unavailable() {
+async fn a_report_without_a_discount_carries_none_and_a_retry_keeps_its_identity() {
     let stack = stack().await;
-    use wiremock::matchers::{method, path};
-    // Slower than the forward's own deadline (1.5 s in this tier): the platform is not
-    // reached in time.
-    stack
-        .cp
-        .mount(
-            wiremock::Mock::given(method("POST"))
-                .and(path("/v1/internal/usage"))
-                .respond_with(
-                    wiremock::ResponseTemplate::new(200)
-                        .set_delay(std::time::Duration::from_secs(5)),
-                ),
-        )
-        .await;
-    let response = send(&stack, &chat_report(json!({}))).await;
+    let org = Uuid::new_v4();
+    let body = chat_report(org, "report-b", json!({"discount_to_user": 0.0}));
+    for _ in 0..2 {
+        let response = send(&stack, &body).await;
+        assert_eq!(response.status_code(), 200, "{}", response.text());
+    }
+    let records = stack.published_exactly(2).await;
+    for record in &records {
+        assert_eq!(record["payload"]["provider_discount_bp"], Value::Null);
+        assert_eq!(record["payload"]["request_id"], request_id_of("report-b"));
+        assert_eq!(record["payload"]["attempt"], 0);
+        assert_eq!(record["header"]["org_id"], org.to_string());
+    }
+}
+
+/// A malformed report is a 4xx the sender drops, and nothing is published for it.
+#[tokio::test]
+async fn a_malformed_report_is_a_400_and_publishes_nothing() {
+    let stack = stack().await;
+    let org = Uuid::new_v4();
+    let bad = [
+        ("not json", None),
+        ("unknown type", Some(json!({"type": "teleport"}))),
+        (
+            "organization not a uuid",
+            Some(json!({"organization_id": "org"})),
+        ),
+        ("empty id", Some(json!({"id": " "}))),
+        (
+            "no tokens",
+            Some(json!({"input_tokens": 0, "output_tokens": 0})),
+        ),
+        ("negative discount", Some(json!({"discount_to_user": -0.1}))),
+        ("empty model", Some(json!({"model": ""}))),
+    ];
+    for (why, extra) in bad {
+        let request = match extra {
+            None => stack
+                .server
+                .post("/v1/internal/usage")
+                .add_header("Authorization", format!("Bearer {TOKEN}"))
+                .add_header("Content-Type", "application/json")
+                .text("{not valid json"),
+            Some(extra) => send(&stack, &chat_report(org, "report-c", extra)),
+        };
+        let response = request.await;
+        assert_eq!(response.status_code(), 400, "{why}: {}", response.text());
+    }
+    assert_eq!(stack.usage_offers(), 0, "nothing was offered to a topic");
+}
+
+/// A report that cannot be published is a 5xx, so the sender retries it; once the topic works
+/// again the same report is published under the same identity.
+#[tokio::test]
+async fn a_report_that_cannot_be_published_is_a_503_and_can_be_sent_again() {
+    use std::sync::atomic::Ordering;
+    let stack = stack().await;
+    let body = chat_report(Uuid::new_v4(), "report-d", json!({}));
+    stack.usage.down.store(true, Ordering::SeqCst);
+    stack.usage.spill_down.store(true, Ordering::SeqCst);
+    let response = send(&stack, &body).await;
     assert_eq!(response.status_code(), 503, "{}", response.text());
     assert_eq!(
         response.json::<Value>()["error"]["type"],
         "usage_unavailable"
     );
     assert!(stack.usage.sent().is_empty());
+    stack.usage.down.store(false, Ordering::SeqCst);
+    stack.usage.spill_down.store(false, Ordering::SeqCst);
+    let response = send(&stack, &body).await;
+    assert_eq!(response.status_code(), 200, "{}", response.text());
+    let records = stack.published_exactly(1).await;
+    assert_eq!(
+        records[0]["payload"]["request_id"],
+        request_id_of("report-d")
+    );
 }
 
 #[tokio::test]
 async fn the_route_answers_only_to_the_service_token() {
     let stack = stack().await;
-    let body = chat_report(json!({}));
+    let body = chat_report(Uuid::new_v4(), "report-e", json!({}));
     for (authorization, why) in [
         (None, "no header"),
         (Some("Bearer wrong-secret"), "wrong token"),
@@ -172,7 +211,7 @@ async fn the_route_answers_only_to_the_service_token() {
         .json(&body)
         .await;
     assert_eq!(response.status_code(), 401);
-    assert!(stack.usage.sent().is_empty());
+    assert_eq!(stack.usage_offers(), 0);
 }
 
 /// The token is checked before the body is read: a body past the limit is 401 for a stranger,
@@ -180,7 +219,11 @@ async fn the_route_answers_only_to_the_service_token() {
 #[tokio::test]
 async fn a_body_past_the_limit_is_read_only_for_the_token_holder() {
     let stack = stack().await;
-    let big = chat_report(json!({"padding": "x".repeat(3 * 1024 * 1024)}));
+    let big = chat_report(
+        Uuid::new_v4(),
+        "report-f",
+        json!({"padding": "x".repeat(3 * 1024 * 1024)}),
+    );
     let stranger = stack
         .server
         .post("/v1/internal/usage")
@@ -190,13 +233,13 @@ async fn a_body_past_the_limit_is_read_only_for_the_token_holder() {
     assert_eq!(stranger.status_code(), 401);
     let holder = send(&stack, &big).await;
     assert_eq!(holder.status_code(), 413);
-    assert!(stack.usage.sent().is_empty());
+    assert_eq!(stack.usage_offers(), 0);
 }
 
 #[tokio::test]
 async fn without_a_configured_token_the_route_is_disabled_before_anything_is_read() {
     let stack = Stack::start().await;
-    let body = chat_report(json!({}));
+    let body = chat_report(Uuid::new_v4(), "report-g", json!({}));
     let with_token = stack
         .server
         .post("/v1/internal/usage")

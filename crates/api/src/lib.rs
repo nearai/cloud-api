@@ -92,8 +92,6 @@ pub struct DomainServices {
     pub cloud_platform_check_api_key: Arc<cp_client::ApiKeyVerdicts>,
     /// The platform key and credit decision.
     pub admission: Arc<middleware::authorize::Admission>,
-    /// Relays `POST /v1/internal/usage` to the platform, which prices it.
-    pub usage_reports: Arc<dyn services::usage_sink::UsageReportForwarder>,
 }
 
 /// Initialize the database connection.
@@ -355,11 +353,8 @@ pub async fn init_domain_services_with_cloud_platform(
     let completion_service = Arc::new(completion_service);
 
     let response_service = Arc::new(services::ResponseService::new(completion_service.clone()));
-    let usage_reports = Arc::new(cp_client::UsageReports::new(cloud_platform.client.clone()))
-        as Arc<dyn services::usage_sink::UsageReportForwarder>;
 
     DomainServices {
-        usage_reports,
         cloud_platform_check_api_key,
         admission,
         response_service,
@@ -640,7 +635,6 @@ pub fn build_app_with_config(domain_services: DomainServices, config: Arc<ApiCon
         ohttp_gateway,
         ohttp_attestation,
         http_client: reqwest::Client::new(),
-        usage_reports: domain_services.usage_reports.clone(),
     };
 
     let rate_limit_state = middleware::RateLimitState::default();

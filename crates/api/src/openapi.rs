@@ -98,7 +98,6 @@ Account, organization, workspace, API key, usage, billing and service endpoints,
             // Model pricing models
             ModelListResponse, ModelWithPricing, UpcomingPricing,
             DecimalPrice, ModelMetadata, CreditType,
-            crate::routes::internal_usage::RecordUsageResponse,
             // Gateway models
             crate::routes::gateway::CheckApiKeyResponse,
             // Organization metrics (admin)

@@ -4694,6 +4694,26 @@ impl InferenceProviderPool {
             .unwrap_or_else(|| AttestationError::ProviderNotFound(model)))
     }
 
+    async fn attestation_providers_for_model(
+        &self,
+        model: &str,
+        long_context_allowed: bool,
+    ) -> Result<Vec<Arc<InferenceProviderTrait>>, AttestationError> {
+        // Select and filter under one guard so the boundary and providers match.
+        let mappings = self.provider_mappings.read().await;
+        let providers = mappings
+            .model_to_providers
+            .get(model)
+            .cloned()
+            .ok_or_else(|| AttestationError::ProviderNotFound(model.to_owned()))?;
+
+        Ok(if long_context_allowed {
+            providers
+        } else {
+            self.drop_long_context_tier(model, providers)
+        })
+    }
+
     pub async fn get_ephemeral_attestation_reports(
         &self,
         model: String,
@@ -4703,14 +4723,8 @@ impl InferenceProviderPool {
         long_context_allowed: bool,
     ) -> Result<Vec<serde_json::Map<String, serde_json::Value>>, AttestationError> {
         let providers = self
-            .get_providers_for_model(&model)
-            .await
-            .ok_or_else(|| AttestationError::ProviderNotFound(model.clone()))?;
-        let providers = if long_context_allowed {
-            providers
-        } else {
-            self.drop_long_context_tier(&model, providers)
-        };
+            .attestation_providers_for_model(&model, long_context_allowed)
+            .await?;
         let collections = futures::future::join_all(
             providers
                 .iter()
@@ -4770,21 +4784,9 @@ impl InferenceProviderPool {
         provider_filter: Option<inference_providers::ProviderFilter>,
         long_context_allowed: bool,
     ) -> Result<Vec<serde_json::Map<String, serde_json::Value>>, AttestationError> {
-        // Filter under the mapping read lock, so the boundary and the
-        // providers come from the same load (see `long_context_boundaries`).
-        let all_providers = {
-            let mappings = self.provider_mappings.read().await;
-            let providers = mappings
-                .model_to_providers
-                .get(&model)
-                .cloned()
-                .ok_or_else(|| AttestationError::ProviderNotFound(model.clone()))?;
-            if long_context_allowed {
-                providers
-            } else {
-                self.drop_long_context_tier(&model, providers)
-            }
-        };
+        let all_providers = self
+            .attestation_providers_for_model(&model, long_context_allowed)
+            .await?;
 
         let all_providers = self.drop_disabled_sources(all_providers);
 

@@ -25,18 +25,33 @@ pub enum ReportError {
 
 /// `provider_discount_bp` of a `discount_to_user` fraction, by the rules the usage service has
 /// always applied (`UsageDiscount::from_fraction`): a multiple of 0.0001 in `[0, 1)`; `None`
-/// for zero. Anything else is invalid, never adjusted.
-fn discount_bp(discount_to_user: Option<f64>) -> Result<Option<u16>, ReportError> {
+/// for zero. A discount above `max_discount` (the operator's `INTERNAL_USAGE_MAX_DISCOUNT`,
+/// compared in whole basis points) is refused, so a misconfigured reporter cannot have usage
+/// booked far below list price: the ledger applies a reported discount as sent. Anything else
+/// is invalid, never adjusted.
+fn discount_bp(
+    discount_to_user: Option<f64>,
+    max_discount: f64,
+) -> Result<Option<u16>, ReportError> {
     let Some(fraction) = discount_to_user else {
         return Ok(None);
     };
-    UsageDiscount::from_fraction(fraction)
+    let bp = UsageDiscount::from_fraction(fraction)
         .map(|discount| discount.map(|discount| discount.basis_points()))
         .map_err(|_| {
             ReportError::Invalid(
                 "discount_to_user must be a number in [0, 1) and a multiple of 0.0001",
             )
-        })
+        })?;
+    // Floored, with a tolerance for float representation, so a ceiling like `0.2` accepts
+    // exactly 0.2 and a ceiling between two basis points never admits the one above it.
+    let ceiling_bp = (max_discount * 10_000.0 + 1e-6).floor();
+    if bp.is_some_and(|bp| f64::from(bp) > ceiling_bp) {
+        return Err(ReportError::Invalid(
+            "discount_to_user exceeds the configured maximum",
+        ));
+    }
+    Ok(bp)
 }
 
 fn require_id(id: &str) -> Result<(), ReportError> {
@@ -236,9 +251,10 @@ fn measured(
 pub async fn publish_report(
     identity: BillingIdentity,
     discount_to_user: Option<f64>,
+    max_discount: f64,
     usage: &RecordUsageApiRequest,
 ) -> Result<Uuid, ReportError> {
-    let provider_discount_bp = discount_bp(discount_to_user)?;
+    let provider_discount_bp = discount_bp(discount_to_user, max_discount)?;
     let (id, model, product, _, service_request) = measured(usage)?;
     let request_id = Uuid::new_v5(&EXTERNAL_USAGE_ID_NAMESPACE, id.as_bytes());
     let report = ExternalReport {
@@ -276,5 +292,22 @@ pub async fn publish_report(
     match task.await {
         Ok(Ok(())) => Ok(request_id),
         _ => Err(ReportError::Unavailable),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_discount_above_the_ceiling_is_refused() {
+        assert_eq!(discount_bp(None, 0.0), Ok(None));
+        assert_eq!(discount_bp(Some(0.0), 0.0), Ok(None));
+        assert!(discount_bp(Some(0.0001), 0.0).is_err());
+        assert_eq!(discount_bp(Some(0.2), 0.2), Ok(Some(2000)));
+        assert!(discount_bp(Some(0.2001), 0.2).is_err());
+        assert_eq!(discount_bp(Some(0.5), 0.5), Ok(Some(5000)));
+        assert!(discount_bp(Some(0.6), 0.5).is_err());
+        assert!(discount_bp(Some(1.0), 0.9999).is_err());
     }
 }

@@ -170,15 +170,19 @@ async fn a_malformed_report_is_a_400_and_publishes_nothing() {
     assert_eq!(stack.usage_offers(), 0, "nothing was offered to a topic");
 }
 
-/// The discount rules are the usage service's: zero is no discount, a multiple of 0.0001 below
-/// one is that many basis points, and anything else is a 400 with nothing published.
+/// The discount rules are the usage service's: zero is no discount, a multiple of 0.0001 up to
+/// the configured ceiling (`INTERNAL_USAGE_MAX_DISCOUNT`, default 0.5) is that many basis
+/// points, and anything else is a 400 with nothing published.
 #[tokio::test]
 async fn a_discount_is_accepted_or_refused_by_the_usage_services_rules() {
     let stack = stack().await;
     let org = Uuid::new_v4();
-    let cases: [(f64, Option<u16>); 4] = [
+    let cases: [(f64, Option<u16>); 7] = [
         (0.0, None),
         (0.25, Some(2500)),
+        (0.5, Some(5000)),
+        (0.5001, None),
+        (0.9, None),
         (1.0, None),
         (0.00005, None),
     ];

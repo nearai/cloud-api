@@ -23,8 +23,9 @@ type UsageError = (StatusCode, ResponseJson<ErrorResponse>);
 // the body. Each accepted report is published as one usage record; nothing
 // is forwarded or read from a database. The body may also carry
 // `discount_to_user`, the fraction an aggregator lane publishes in its
-// models document. It must be a multiple of 0.0001 in [0, 1) (anything else
-// is a 400 and nothing is published); the ledger applies it when pricing.
+// models document. It must be a multiple of 0.0001 in [0, 1) and not exceed
+// `INTERNAL_USAGE_MAX_DISCOUNT` (anything else is a 400 and nothing is
+// published); the ledger applies it when pricing.
 //
 // Threat model:
 // - Anyone holding `CLOUD_API_USAGE_TOKEN` can submit usage rows for any
@@ -65,8 +66,9 @@ pub struct RecordUsageInternalRequest {
     /// Optional provider-side discount as the fraction of the list price the
     /// subject is *not* charged (`0.2` = 20% off), mirroring the
     /// `discount_to_user` an aggregator lane publishes in its models
-    /// document. It must be a multiple of 0.0001 in `[0, 1)`; anything else is
-    /// rejected. Omitted or `0` bills at list price.
+    /// document. It must be a multiple of 0.0001 in `[0, 1)` and not exceed
+    /// `INTERNAL_USAGE_MAX_DISCOUNT` (default 0.5); anything else is rejected
+    /// with 400 and nothing is published. Omitted or `0` bills at list price.
     pub discount_to_user: Option<f64>,
     /// The standard usage payload.
     #[serde(flatten)]
@@ -191,8 +193,13 @@ pub async fn record_usage_internal(
         // A report names its model; nothing is looked up for it.
         model_id: Uuid::nil(),
     };
-    match services::usage_sink::publish_report(identity, report.discount_to_user, &report.usage)
-        .await
+    match services::usage_sink::publish_report(
+        identity,
+        report.discount_to_user,
+        app_state.config.internal_usage_max_discount,
+        &report.usage,
+    )
+    .await
     {
         Ok(request_id) => (
             StatusCode::OK,

@@ -169,18 +169,6 @@ fn capturing_fixture(
     (Fixture { config, ..f }, metrics)
 }
 
-fn count_of(
-    metrics: &services::metrics::capturing::CapturingMetricsService,
-    name: &str,
-    tag: &str,
-) -> usize {
-    metrics
-        .get_metrics()
-        .iter()
-        .filter(|m| m.name == name && m.tags.iter().any(|t| t == tag))
-        .count()
-}
-
 #[tokio::test]
 async fn a_section_without_a_registered_key_or_with_a_wrong_typed_one_keeps_the_last_good_copy() {
     let server = MockServer::start().await;

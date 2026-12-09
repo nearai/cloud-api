@@ -9,7 +9,7 @@ description.workspace = true
 [dependencies]
 services = { path = "../services" }
 async-trait = "0.1"
-cloud-platform-events = { git = "https://github.com/nearai/cloud-platform-events", tag = "v3.3.0" }
+cloud-platform-events = { git = "https://github.com/nearai/cloud-platform-events", tag = "v3.3.1" }
 bytes = "1.11"
 jiff = { version = "0.2.46", default-features = false, features = ["std", "serde"] }
 reqwest = { version = "0.12", features = ["json"] }

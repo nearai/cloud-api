@@ -409,8 +409,8 @@ fn code_label(code: ErrorCode) -> &'static str {
 /// organization, key, workspace and creating user from its identity, the scheduling priority
 /// from its dispatch fields. Model access, concurrency and the long-context limit were
 /// decided by admission, so the policy in scope allows every model and the long-context
-/// tier. A fallback to another provider is allowed only when the route names more than one
-/// candidate (the platform resolves the route with the organization's fallback setting).
+/// tier. A fallback to another provider is allowed only when the answer's dispatch fields say
+/// the organization allows it; the route's length is not consulted.
 fn authenticated_from_admit(allowed: &AdmitAllowed) -> AuthenticatedApiKey {
     use services::organization::{Organization, OrganizationId};
     use services::request_policy::RequestPolicy;
@@ -423,7 +423,7 @@ fn authenticated_from_admit(allowed: &AdmitAllowed) -> AuthenticatedApiKey {
     let mut settings = serde_json::Map::new();
     settings.insert(
         "fallback_enabled".into(),
-        serde_json::json!(allowed.route.len() > 1),
+        serde_json::json!(allowed.dispatch.fallback_enabled),
     );
     let policy = RequestPolicy::default();
     AuthenticatedApiKey {

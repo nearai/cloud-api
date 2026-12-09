@@ -139,6 +139,7 @@ impl GrantFixture {
         body.identity.workspace_id = cp_client::admit::Id(self.workspace_id);
         body.identity.created_by_user_id = cp_client::admit::Id(self.created_by_user_id);
         body.dispatch.request_priority = self.request_priority;
+        body.dispatch.fallback_enabled = self.fallback_enabled;
         body
     }
 }

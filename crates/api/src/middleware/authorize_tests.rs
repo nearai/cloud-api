@@ -457,7 +457,7 @@ fn an_admitted_key_context_comes_from_the_answer_alone() {
     assert_eq!(one.api_key.created_by_user_id.0, Uuid::from_u128(4));
     assert_eq!(one.organization.request_priority, -2);
     assert_eq!(one.organization.allowed_models(), None);
-    assert!(!one.organization.fallback_enabled(), "one candidate");
+    assert!(!one.organization.fallback_enabled(), "no fallback flag");
     let policy = one.policy.expect("a policy");
     assert_eq!(policy.allowed_models, None);
     assert!(
@@ -465,6 +465,15 @@ fn an_admitted_key_context_comes_from_the_answer_alone() {
         "admission decides the limit"
     );
 
-    let two = authenticated_from_admit(&allowed(2));
-    assert!(two.organization.fallback_enabled(), "a second candidate");
+    // The permission is the answer's flag, not the route's length.
+    let mut with_flag = allowed(1);
+    with_flag.dispatch.fallback_enabled = true;
+    assert!(authenticated_from_admit(&with_flag)
+        .organization
+        .fallback_enabled());
+    let mut two_without = allowed(2);
+    two_without.dispatch.fallback_enabled = false;
+    assert!(!authenticated_from_admit(&two_without)
+        .organization
+        .fallback_enabled());
 }

@@ -11,7 +11,10 @@ use crate::common::E2E_QWEN_MODEL_NAME as MODEL;
 use crate::cp::{key, runtime_config, CatalogModelFixture, GrantFixture, MockCp, ADMISSION_CALL};
 use crate::stack::{Stack, StackOptions, QWEN_INPUT_COST, QWEN_OUTPUT_COST};
 use cp_client::admit::{AdmitAllowed, Decision, ErrorCode, Product};
+use inference_providers::mock::MockProvider;
+use inference_providers::{CompletionError, ProviderSource, ProviderTier};
 use serde_json::{json, Value};
+use std::sync::Arc;
 
 fn hello() -> Value {
     json!({"model": MODEL, "messages": [{"role": "user", "content": "Hello"}], "max_tokens": 32})
@@ -592,4 +595,100 @@ async fn the_admit_call_the_record_and_the_response_share_one_minted_request_id(
 
     let records = stack.published_exactly(1).await;
     assert_eq!(records[0]["payload"]["request_id"], inference_id.as_str());
+}
+
+/// The fallback permission is the admit answer's `dispatch.fallback_enabled`, whatever the
+/// route's length: with it, the model's registered fallback provider serves when the primary
+/// is unavailable; without it, that provider is never invoked and the request fails.
+#[tokio::test]
+async fn the_fallback_flag_of_the_admit_answer_decides_whether_a_fallback_may_serve() {
+    let model = format!("nearai/fallback-flag-{}", uuid::Uuid::new_v4());
+    let cp = MockCp::start().await;
+    cp.catalog(&[CatalogModelFixture::listed(
+        &model,
+        QWEN_INPUT_COST,
+        QWEN_OUTPUT_COST,
+    )])
+    .await;
+    cp.accept_signature_writes().await;
+    let stack = Stack::build(
+        cp,
+        StackOptions {
+            models: vec![CatalogModelFixture::listed(
+                &model,
+                QWEN_INPUT_COST,
+                QWEN_OUTPUT_COST,
+            )],
+            ..StackOptions::default()
+        },
+    )
+    .await;
+
+    let near = Arc::new(
+        MockProvider::new_accept_all()
+            .with_tier(ProviderTier::Near)
+            .with_provider_source(ProviderSource::Vllm),
+    );
+    near.set_error_override(Some(CompletionError::HttpError {
+        status_code: 503,
+        message: "unavailable".to_string(),
+        is_external: true,
+    }))
+    .await;
+    stack
+        .pool
+        .register_provider(model.clone(), near.clone())
+        .await;
+    let fallback = Arc::new(
+        MockProvider::new_accept_all()
+            .with_tier(ProviderTier::Attested3p)
+            .with_provider_source(ProviderSource::Chutes)
+            .with_client_e2ee_support(false)
+            .with_chat_signature_support(false),
+    );
+    stack
+        .pool
+        .register_pinned_secondary_provider(model.clone(), fallback.clone(), Some(1_000_000))
+        .await;
+
+    // The route length does not carry the permission: one candidate with the flag set, two
+    // without it.
+    for (name, candidates, flag) in [("allowed", 1, true), ("refused", 2, false)] {
+        let api_key = key(name);
+        let grant = GrantFixture::tenant();
+        let mut admitted = grant.admitted();
+        admitted.route = crate::admit::route(candidates);
+        for candidate in &mut admitted.route {
+            candidate.provider_type = cp_client::admit::ServedProviderType::Vllm;
+        }
+        admitted.admission.prices = admitted
+            .route
+            .iter()
+            .map(|_| admitted.admission.prices[0].clone())
+            .collect();
+        admitted.dispatch.fallback_enabled = flag;
+        stack.cp.grant_admitted(&api_key, &grant, admitted).await;
+        let response = stack
+            .chat(
+                &api_key,
+                json!({
+                    "model": model,
+                    "messages": [{"role": "user", "content": "Hello"}],
+                    "max_tokens": 16,
+                }),
+            )
+            .await;
+        if flag {
+            assert_eq!(response.status_code(), 200, "{}", response.text());
+            assert_eq!(response.header("x-serving-provider"), "chutes");
+            assert_eq!(fallback.chat_completion_call_count(), 1);
+        } else {
+            assert_ne!(response.status_code(), 200, "{}", response.text());
+            assert_eq!(
+                fallback.chat_completion_call_count(),
+                1,
+                "the fallback is not invoked without the flag"
+            );
+        }
+    }
 }

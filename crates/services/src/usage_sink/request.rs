@@ -412,7 +412,7 @@ impl RequestUsage {
         let route = &self.facts.allowed.route;
         AdmittedRoute {
             types: route.iter().map(|c| c.provider_type).collect(),
-            fallback: route.len() > 1,
+            fallback: self.facts.allowed.dispatch.fallback_enabled,
         }
     }
 
@@ -571,9 +571,8 @@ pub fn mark_dispatched() {
 pub struct AdmittedRoute {
     /// The provider types the route's candidates name.
     types: Vec<cloud_platform_events::ServedProviderType>,
-    /// The route names more than one candidate. The platform lists candidates beyond the
-    /// model's own only for an organization that allows fallback, so this is the only
-    /// fallback permission the admit answer carries.
+    /// The admit answer's dispatch fields allow a fallback to the model's registered
+    /// fallback providers (the organization's setting).
     pub fallback: bool,
 }
 

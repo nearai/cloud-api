@@ -201,15 +201,6 @@ pub async fn image_generations(
                 }
             }
 
-            // Store attestation signature for image generation (same pattern as chat completions)
-            store_provider_signature_before_response(
-                app_state.attestation_service.clone(),
-                api_key.signature_owner(),
-                response_with_bytes.response.id.clone(),
-                "image_generation",
-            )
-            .await;
-
             // Record usage for image generation
             let organization_id = api_key.organization.id.0;
             let workspace_id = api_key.workspace.id.0;
@@ -280,7 +271,14 @@ pub async fn image_generations(
             });
             usage_request.inference_id = Some(inference_id);
             usage_request.budget_id = budget.id().await.ok().flatten();
-            if let Err(response) = record_usage_before_response(
+            // Store attestation signature for image generation (same pattern as chat
+            // completions), with the usage record kept first so a client that leaves
+            // during the write does not lose it.
+            if let Err(response) = sign_and_record_usage(
+                app_state.attestation_service.clone(),
+                api_key.signature_owner(),
+                provider_request_id.clone(),
+                "image_generation",
                 usage_service,
                 usage_request,
                 "Image generation",
@@ -715,15 +713,6 @@ pub async fn image_edits(
         Ok(attributed_response) => {
             let response_with_bytes = attributed_response.response;
             let provider_attribution = attributed_response.provider_attribution;
-            // Store attestation signature for image edit (same pattern as image generation)
-            store_provider_signature_before_response(
-                app_state.attestation_service.clone(),
-                api_key.signature_owner(),
-                response_with_bytes.response.id.clone(),
-                "image_edit",
-            )
-            .await;
-
             // Record usage for image edit
             let organization_id = api_key.organization.id.0;
             let workspace_id = api_key.workspace.id.0;
@@ -794,7 +783,12 @@ pub async fn image_edits(
             });
             usage_request.inference_id = Some(inference_id);
             usage_request.budget_id = budget.id().await.ok().flatten();
-            if let Err(response) = record_usage_before_response(
+            // Store attestation signature for image edit (same pattern as image generation)
+            if let Err(response) = sign_and_record_usage(
+                app_state.attestation_service.clone(),
+                api_key.signature_owner(),
+                provider_request_id.clone(),
+                "image_edit",
                 usage_service,
                 usage_request,
                 "Image edit",
@@ -853,6 +847,54 @@ pub async fn image_edits(
                 .into_response()
         }
     }
+}
+
+/// Stores the provider's signature of `id`, then records the usage of the image.
+///
+/// Both run on a task of their own that the route awaits: a client that leaves during the
+/// signature write drops only the wait, and the usage of a finished inference is still
+/// recorded once, with the retry budget of [`record_usage_before_response`]. The task carries
+/// the caller's key, the request's id and its tracing context.
+#[allow(clippy::too_many_arguments)]
+async fn sign_and_record_usage(
+    attestation_service: Arc<dyn services::attestation::ports::AttestationServiceTrait>,
+    owner: services::attestation::SignatureOwner,
+    id: String,
+    operation: &'static str,
+    usage_service: Arc<dyn services::usage::UsageServiceTrait + Send + Sync>,
+    request: services::usage::RecordUsageServiceRequest,
+    operation_label: &'static str,
+    usage_ticket: Option<services::usage_sink::UsageTicket>,
+    model_name: &str,
+) -> Result<(), Response> {
+    let model_name = model_name.to_string();
+    let work = async move {
+        store_provider_signature_before_response(attestation_service, owner, id, operation).await;
+        record_usage_before_response(
+            usage_service,
+            request,
+            operation_label,
+            usage_ticket,
+            &model_name,
+        )
+        .await
+    };
+    let work = services::caller_credential::with_carried(
+        services::caller_credential::current_caller_credential(),
+        services::request_id::current_request_id(),
+        work,
+    )
+    .instrument(tracing::Span::current());
+    services::detached::spawn_tracked(inference_providers::tracing_context::scoped(work))
+        .await
+        .unwrap_or_else(|_| {
+            tracing::error!(
+                operation = operation_label,
+                failure_kind = "task_failed",
+                "Usage write failed before response"
+            );
+            Err(usage_recording_error())
+        })
 }
 
 /// Stores the provider's signature of `id` before the response is returned, so a client

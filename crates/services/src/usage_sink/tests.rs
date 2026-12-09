@@ -626,6 +626,71 @@ fn owner() -> SignatureOwner {
     }
 }
 
+#[tokio::test]
+async fn a_signature_is_normalised_before_the_platform_write() {
+    type Edit = fn(&mut ChatSignature);
+    let upper: Edit = |s| s.signing_algo = "ECDSA".to_string();
+    let unknown: Edit = |s| s.signing_algo = "rsa".to_string();
+    let control: Edit = |s| s.signature = "0xab\ncd".to_string();
+    let other_address: Edit = |s| s.signing_address = "e".repeat(64);
+    let plain: Edit = |_| {};
+    // (case, signatures as (algo, edit), algorithms the platform is sent, in order)
+    type Case<'a> = (&'a str, Vec<(&'a str, Edit)>, Vec<&'a str>);
+    let cases: Vec<Case> = vec![
+        (
+            "a mixed-case algorithm is lowercased",
+            vec![("ecdsa", upper)],
+            vec!["ecdsa"],
+        ),
+        (
+            "an unknown algorithm is not sent",
+            vec![("ecdsa", unknown)],
+            vec![],
+        ),
+        (
+            "a control character is not sent",
+            vec![("ed25519", control)],
+            vec![],
+        ),
+        (
+            "the first of a repeated algorithm is kept",
+            vec![("ecdsa", plain), ("ECDSA", other_address)],
+            vec!["ecdsa"],
+        ),
+        (
+            "the valid ones are sent beside an invalid one",
+            vec![("ed25519", plain), ("ecdsa", control)],
+            vec!["ed25519"],
+        ),
+    ];
+    for (name, signatures, expected) in cases {
+        let _installed = install_sink(5);
+        let inner = Arc::new(HeldSignatures::default());
+        let repository = SignatureQueueRepository::new(inner.clone());
+        let signatures = signatures
+            .into_iter()
+            .map(|(algo, edit)| {
+                let mut signature = provider_signature();
+                signature.signing_algo = algo.to_string();
+                edit(&mut signature);
+                signature
+            })
+            .collect();
+        repository
+            .add_chat_signatures(owner(), "chat-n", signatures)
+            .await
+            .unwrap();
+        let stored: Vec<String> = inner
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, signature)| signature.signing_algo.clone())
+            .collect();
+        assert_eq!(stored, expected, "{name}");
+    }
+}
+
 fn write_outcomes(installed: &super::test_support::Installed) -> Vec<Vec<String>> {
     installed
         .metrics
@@ -836,4 +901,76 @@ async fn the_publishes_in_flight_are_recorded_without_labels() {
         .collect();
     assert_eq!(recorded.len(), 2, "as the publish starts and as it ends");
     assert!(recorded.iter().all(|m| m.tags.is_empty()));
+}
+
+#[tokio::test]
+async fn a_caller_dropped_during_the_release_publish_still_has_its_record_published_once() {
+    let installed = install_sink(5);
+    let usage = crate::test_utils::CapturingUsageService::new();
+    let ticket = ticket_of(&installed);
+    let (result, deferral) =
+        defer_usage(async { record(&usage, chat_request(ORG), Some(ticket), "org/model").await })
+            .await;
+    result.unwrap();
+    // The publish is still in flight when the caller leaves.
+    installed.sink.delay_ms.store(200, Ordering::SeqCst);
+    let left = tokio::time::timeout(
+        std::time::Duration::from_millis(50),
+        deferral.release(&usage),
+    )
+    .await;
+    assert!(left.is_err(), "the caller left during the publish");
+    crate::detached::join().await;
+    assert_eq!(
+        installed.sink.sent_to(Destination::Usage).len(),
+        1,
+        "published once"
+    );
+}
+
+#[tokio::test]
+async fn a_nested_deferral_released_into_an_outer_one_is_sent_once() {
+    let installed = install_sink(5);
+    let usage = crate::test_utils::CapturingUsageService::new();
+    let ticket = ticket_of(&installed);
+    let ((), outer) = defer_usage(async {
+        let (result, inner) = defer_usage(async {
+            record(&usage, chat_request(ORG), Some(ticket), "org/model").await
+        })
+        .await;
+        result.unwrap();
+        assert!(
+            installed.sink.sent().is_empty(),
+            "kept by the inner deferral"
+        );
+        inner.release(&usage).await.unwrap();
+        assert!(
+            installed.sink.sent().is_empty(),
+            "kept by the outer deferral"
+        );
+    })
+    .await;
+    outer.send_unless_signing().await.unwrap();
+    crate::detached::join().await;
+    assert_eq!(installed.sink.sent_to(Destination::Usage).len(), 1);
+}
+
+#[tokio::test]
+async fn a_task_that_panics_before_release_with_a_ticket_held_publishes_once() {
+    let installed = install_sink(5);
+    let usage = Arc::new(crate::test_utils::CapturingUsageService::new());
+    let ticket = ticket_of(&installed);
+    let signing = expect_signature(ORG, "chat-panic").expect("a queue is installed");
+    let task = tokio::spawn(async move {
+        let _signing = signing;
+        let (result, _deferral) = defer_usage(async {
+            record(usage.as_ref(), chat_request(ORG), Some(ticket), "org/model").await
+        })
+        .await;
+        result.unwrap();
+        panic!("the route failed before releasing the record");
+    });
+    assert!(task.await.is_err());
+    crate::detached::join().await;
+    assert_eq!(installed.sink.sent_to(Destination::Usage).len(), 1);
 }

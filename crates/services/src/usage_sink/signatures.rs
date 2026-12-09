@@ -21,11 +21,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use cloud_platform_events as ev;
 use uuid::Uuid;
 
 use super::installed;
 use crate::attestation::ports::AttestationRepository;
-use crate::attestation::{AttestationError, ChatSignature, SignatureOwner};
+use crate::attestation::{AttestationError, ChatSignature, SignatureKind, SignatureOwner};
 
 pub const METRIC_SIGNATURE_STORED_DIRECTLY: &str = "cloud_api.usage_sink.signature_stored_directly";
 pub const METRIC_SIGNATURE_DROPPED: &str = "cloud_api.usage_sink.signature_dropped";
@@ -195,6 +196,14 @@ impl AttestationRepository for SignatureQueueRepository {
                 .add_chat_signatures(owner, chat_id, signatures)
                 .await;
         };
+        // The platform stores what it is given and the lookups lowercase the algorithm, so
+        // a signature is sent only well-formed, lowercased, and the first of its algorithm.
+        let (kept, dropped) = select(chat_id, &signatures);
+        report_dropped(&router, owner.organization_id, &dropped);
+        let signatures: Vec<ChatSignature> = kept.into_iter().map(|(held, _)| held).collect();
+        if signatures.is_empty() {
+            return Ok(());
+        }
         let count = signatures.len() as i64;
         let started = Instant::now();
         if STORE_DIRECTLY.try_with(|_| ()).is_ok() {
@@ -293,5 +302,77 @@ fn record_write(
         None => router
             .metrics
             .record_count(METRIC_SIGNATURE_WRITE_OUTCOME, 1, &[&outcome_tag]),
+    }
+}
+
+/// The wire form of `signature` for `chat_id`, or the reason it cannot be sent.
+fn to_wire(chat_id: &str, signature: &ChatSignature) -> Result<ev::ChatSignatureV2, &'static str> {
+    let signing_algo = match signature.signing_algo.to_ascii_lowercase().as_str() {
+        "ecdsa" => ev::SigningAlgo::Ecdsa,
+        "ed25519" => ev::SigningAlgo::Ed25519,
+        _ => return Err("algorithm"),
+    };
+    let wire = ev::ChatSignatureV2 {
+        chat_id: chat_id.to_string(),
+        signing_algo,
+        signing_address: signature.signing_address.clone(),
+        text: signature.text.clone(),
+        signature: signature.signature.clone(),
+        signature_kind: signature.signature_kind.map(|kind| match kind {
+            SignatureKind::ProviderTee => ev::SignatureKind::ProviderTee,
+            SignatureKind::Gateway => ev::SignatureKind::Gateway,
+        }),
+    };
+    if wire.is_well_formed() {
+        Ok(wire)
+    } else {
+        Err("malformed")
+    }
+}
+
+/// The signatures of `chat_id` that may be sent, in the wire form: the well-formed ones, at
+/// most [`ev::MAX_SIGNATURES`], the first of each algorithm. Each is paired with the
+/// original it came from. Every other one is dropped, and its reason is returned.
+fn select(
+    chat_id: &str,
+    signatures: &[ChatSignature],
+) -> (Vec<(ChatSignature, ev::ChatSignatureV2)>, Vec<&'static str>) {
+    let mut kept: Vec<(ChatSignature, ev::ChatSignatureV2)> = Vec::new();
+    let mut dropped = Vec::new();
+    for signature in signatures {
+        let reason = match to_wire(chat_id, signature) {
+            Ok(entry)
+                if kept
+                    .iter()
+                    .any(|(_, held)| held.signing_algo == entry.signing_algo) =>
+            {
+                "duplicate"
+            }
+            Ok(_) if kept.len() >= ev::MAX_SIGNATURES => "limit",
+            Ok(entry) => {
+                // The algorithm is stored in the form the lookups use.
+                let mut normalized = signature.clone();
+                normalized.signing_algo = signature.signing_algo.to_ascii_lowercase();
+                kept.push((normalized, entry));
+                continue;
+            }
+            Err(reason) => reason,
+        };
+        dropped.push(reason);
+    }
+    (kept, dropped)
+}
+
+/// Counts each dropped signature by reason. No value goes into a label or a log line.
+fn report_dropped(router: &super::UsageSinkRouter, organization_id: Uuid, dropped: &[&str]) {
+    for reason in dropped {
+        router
+            .metrics
+            .record_count(METRIC_SIGNATURE_DROPPED, 1, &[&format!("kind:{reason}")]);
+        tracing::warn!(
+            %organization_id,
+            error_kind = *reason,
+            "A chat signature was not sent with its usage"
+        );
     }
 }

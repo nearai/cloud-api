@@ -566,7 +566,7 @@ async fn request_and_response_content_never_leaves_through_logs_or_outbound_call
     );
 
     // Wait for the exact number of usage events (a streamed record is written after the
-    // response ends), then for the log capture to stop growing, before reading either.
+    // response ends), then for detached work, then for the log capture to stop growing, before reading either.
     let events = stack.published_exactly(PUBLISHED_EVENTS).await;
     assert_eq!(events.len(), PUBLISHED_EVENTS);
     let not_billed = events
@@ -577,6 +577,11 @@ async fn request_and_response_content_never_leaves_through_logs_or_outbound_call
         not_billed, NOT_BILLED_EVENTS,
         "each admitted request that failed ends with one not_billed final"
     );
+    // Usage and metrics of a streamed response are written by tasks detached from the request:
+    // wait for every tracked one to end before the final captures.
+    tokio::time::timeout(Duration::from_secs(10), services::detached::join())
+        .await
+        .expect("detached tasks did not finish within 10 seconds");
     let logged = logs.settled().await;
 
     // Positive controls: the provider saw the content, and the log capture holds the known

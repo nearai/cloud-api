@@ -220,6 +220,8 @@ impl NativeResponsesService {
                 InferenceType::ChatCompletion
             },
             attribution,
+            caller: None,
+            request_id: None,
         };
         account(upstream, stream, billing, guard).await
     }
@@ -281,6 +283,11 @@ struct Billing {
     model_name: String,
     inference_type: InferenceType,
     attribution: ProviderAttribution,
+    /// The caller's key, taken by [`account`] while the request's scope lasts: a stream
+    /// ends after that scope, and its signature write is made with this key.
+    caller: Option<String>,
+    /// The request's id, taken with the caller's key for the same reason.
+    request_id: Option<Uuid>,
 }
 /// Preserve native fields; only validate gateway-supported features and policy.
 fn validate(body: &Value) -> Result<(), &'static str> {
@@ -486,8 +493,8 @@ impl Billing {
         );
         let (verdict, recorded) = oneshot::channel();
         // The spawned task leaves the request's scope; its signature write needs the key.
-        let caller = crate::caller_credential::current_caller_credential();
-        let request_id = crate::request_id::current_request_id();
+        let caller = self.caller.clone();
+        let request_id = self.request_id;
         let done = runtime.spawn(crate::detached::track(async move {
             // The signature is stored first, then the usage. A response with no usage to
             // record is stored with no deadline. Both writes are made with the caller's key.
@@ -608,9 +615,11 @@ impl Billing {
 async fn account(
     mut upstream: ResponsesRawResponse,
     stream: bool,
-    billing: Billing,
+    mut billing: Billing,
     guard: ConcurrentRequestGuard,
 ) -> Result<NativeResponse, NativeResponsesError> {
+    billing.caller = crate::caller_credential::current_caller_credential();
+    billing.request_id = crate::request_id::current_request_id();
     let mut outcome = crate::usage::budget::OutcomeGuard::new(
         billing.usage_service.clone(),
         billing.organization_id,

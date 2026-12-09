@@ -271,6 +271,26 @@ impl UsageDeferral {
         self.send().await
     }
 
+    /// Records the kept record again, as [`record`] would have: sent now, or kept by an
+    /// enclosing [`defer_usage`]. For a route that kept the record to be safe from a
+    /// cancellation and then goes on as if it had just recorded it. `Ok` when none was kept.
+    pub async fn release(self, usage: &dyn UsageServiceTrait) -> Result<(), UsageError> {
+        match self.take() {
+            // With no enclosing deferral the record is published now. That runs as its own
+            // task, so a caller that is dropped during the publish does not lose it.
+            Some(held) if DEFERRED.try_with(|_| ()).is_err() => {
+                let sent = crate::detached::spawn_tracked(held.send_published());
+                sent.await.unwrap_or_else(|_| {
+                    Err(UsageError::InternalError(
+                        "Failed to publish usage".to_string(),
+                    ))
+                })
+            }
+            Some(held) => record(usage, held.request, held.ticket, &held.model_name).await,
+            None => Ok(()),
+        }
+    }
+
     /// Sends the kept record. `Ok` when none was kept.
     pub async fn send(self) -> Result<(), UsageError> {
         match self.take() {

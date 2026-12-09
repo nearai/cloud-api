@@ -16,13 +16,18 @@ use services::{
 use std::{
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     time::Duration,
 };
 use tokio::sync::{Notify, Semaphore};
 
 const NONCE: &str = "0000000000000000000000000000000000000000000000000000000000000001";
+
+struct CapturedAlgorithm {
+    ephemeral: bool,
+    algorithm: Option<String>,
+}
 
 /// Stands in for evidence collection: counts report builds, and holds each
 /// build until the test releases it.
@@ -31,6 +36,8 @@ struct HeldReportService {
     builds: Arc<AtomicUsize>,
     entered: Arc<Notify>,
     release: Arc<Notify>,
+    capture_only: bool,
+    algorithms: Arc<Mutex<Vec<CapturedAlgorithm>>>,
 }
 
 impl HeldReportService {
@@ -80,16 +87,39 @@ impl services::attestation::ports::AttestationServiceTrait for HeldReportService
     async fn get_attestation_report(
         &self,
         _model: Option<String>,
-        _signing_algo: Option<String>,
+        signing_algo: Option<String>,
         _nonce: Option<String>,
         _signing_address: Option<String>,
         _include_tls_fingerprint: bool,
         _provider_filter: Option<inference_providers::ProviderFilter>,
         _caller: ModelCaller,
     ) -> Result<AttestationReport, AttestationError> {
+        self.algorithms.lock().unwrap().push(CapturedAlgorithm {
+            ephemeral: false,
+            algorithm: signing_algo,
+        });
+        if self.capture_only {
+            return Err(AttestationError::ProviderError("test report".to_string()));
+        }
+
         self.builds.fetch_add(1, Ordering::SeqCst);
         self.entered.notify_one();
         self.release.notified().await;
+        Err(AttestationError::ProviderError("test report".to_string()))
+    }
+
+    async fn get_ephemeral_attestation_report(
+        &self,
+        _model: String,
+        signing_algo: String,
+        _nonce: String,
+        _signing_address: Option<String>,
+        _caller: ModelCaller,
+    ) -> Result<AttestationReport, AttestationError> {
+        self.algorithms.lock().unwrap().push(CapturedAlgorithm {
+            ephemeral: true,
+            algorithm: Some(signing_algo),
+        });
         Err(AttestationError::ProviderError("test report".to_string()))
     }
 
@@ -175,4 +205,35 @@ async fn anonymous_requests_past_the_limit_are_refused_before_evidence_collectio
     let next = with_address("0x03").await;
     assert_ne!(next.status_code(), StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(service.builds(), 2);
+}
+
+#[tokio::test]
+async fn model_algorithm_default_is_independent_of_key_mode() {
+    let service = HeldReportService {
+        capture_only: true,
+        ..Default::default()
+    };
+    let server = anonymous_report_server(service.clone(), 1);
+
+    for ephemeral in [false, true] {
+        for algorithm in [None, Some("ecdsa"), Some("ed25519")] {
+            let mut query = format!("/attestation/report?model=test-model&nonce={NONCE}");
+            if ephemeral {
+                query.push_str("&key_mode=ephemeral");
+            }
+            if let Some(algorithm) = algorithm {
+                query.push_str(&format!("&signing_algo={algorithm}"));
+            }
+
+            server.get(&query).await;
+
+            let captured = service.algorithms.lock().unwrap().pop().unwrap();
+            assert_eq!(captured.ephemeral, ephemeral);
+            // Default-mode discovery preserves the backend's ECDSA default.
+            assert_eq!(
+                captured.algorithm.as_deref().unwrap_or("ecdsa"),
+                algorithm.unwrap_or("ecdsa")
+            );
+        }
+    }
 }

@@ -3169,6 +3169,18 @@ impl InferenceProviderPool {
         match error {
             CompletionError::Admission { .. } => error,
             CompletionError::HttpError {
+                status_code: 409,
+                ref message,
+                is_external: false,
+            } if message == inference_providers::attested::nearai::ephemeral::STALE_MODEL_KEY => {
+                error
+            }
+            CompletionError::HttpError {
+                status_code: 429 | 503,
+                ref message,
+                is_external: false,
+            } if message == inference_providers::attested::nearai::ephemeral::EPHEMERAL_REPLICA_UNAVAILABLE => error,
+            CompletionError::HttpError {
                 status_code,
                 message,
                 is_external,
@@ -3765,10 +3777,55 @@ impl InferenceProviderPool {
             model_pub_key,
             needs_client_e2ee,
             false,
+            false,
             hints,
             provider_fn,
         )
         .await
+    }
+
+    async fn resolve_ephemeral_provider(
+        &self,
+        model_id: &str,
+        model_pub_key: Option<&str>,
+        hints: &ChatRoutingHints,
+    ) -> Result<Arc<InferenceProviderTrait>, CompletionError> {
+        let pin = model_pub_key.ok_or_else(|| {
+            CompletionError::NoPubKeyProvider("Missing ephemeral model key".into())
+        })?;
+        let providers = self
+            .get_providers_with_fallback(model_id, None, hints)
+            .await
+            .unwrap_or_default();
+        let providers: Vec<_> = providers
+            .into_iter()
+            .filter(|provider| provider.tier() == inference_providers::ProviderTier::Near)
+            .collect();
+        if providers.is_empty() {
+            return Err(CompletionError::HttpError {
+                status_code: 400,
+                message: "Ephemeral model keys require a NEAR provider".into(),
+                is_external: false,
+            });
+        }
+        let mut discovery_error = None;
+        for provider in providers {
+            match provider.resolve_ephemeral_model_key(model_id, pin).await {
+                Ok(true) => return Ok(provider),
+                Ok(false) => {}
+                Err(error) => {
+                    discovery_error = Some(Self::sanitize_completion_error(error, model_id));
+                }
+            }
+        }
+        Err(
+            discovery_error.unwrap_or_else(|| CompletionError::HttpError {
+                status_code: 409,
+                message: inference_providers::attested::nearai::ephemeral::STALE_MODEL_KEY
+                    .to_string(),
+                is_external: false,
+            }),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3779,6 +3836,7 @@ impl InferenceProviderPool {
         model_pub_key: Option<&str>,
         needs_client_e2ee: bool,
         is_e2ee_v4: bool,
+        ephemeral: bool,
         hints: &ChatRoutingHints,
         provider_fn: F,
     ) -> Result<ServedProviderResult<T>, CompletionError>
@@ -3788,10 +3846,16 @@ impl InferenceProviderPool {
     {
         let operation = operation.into();
         let operation_name = operation.name();
-        let providers = match self
-            .get_providers_with_fallback(model_id, model_pub_key, hints)
-            .await
-        {
+        let candidates = if ephemeral {
+            Some(vec![
+                self.resolve_ephemeral_provider(model_id, model_pub_key, hints)
+                    .await?,
+            ])
+        } else {
+            self.get_providers_with_fallback(model_id, model_pub_key, hints)
+                .await
+        };
+        let providers = match candidates {
             Some(p) => p,
             None => {
                 if let Some(pub_key) = model_pub_key {
@@ -4078,8 +4142,13 @@ impl InferenceProviderPool {
                         // catches sustained NEAR outages where the failure counter has
                         // demoted NEAR behind a healthy fallback provider.
                         let tier = provider.tier();
-                        let is_fallback =
-                            self.served_via_fallback(model_id, attempt, provider, has_near_primary);
+                        let is_fallback = !ephemeral
+                            && self.served_via_fallback(
+                                model_id,
+                                attempt,
+                                provider,
+                                has_near_primary,
+                            );
                         let provider_source = provider.provider_source();
                         tracing::info!(
                             model_id = %model_id,
@@ -4144,6 +4213,25 @@ impl InferenceProviderPool {
                         });
                     }
                     Err(e @ CompletionError::Admission { .. }) => return Err(e),
+                    Err(e) if ephemeral => {
+                        // Discovery selected one key holder. Return every dispatch
+                        // failure through the same path without trying inference again.
+                        record_provider_attempt(
+                            self.metrics_service.get(),
+                            ProviderAttemptMetric {
+                                model_id,
+                                provider_tier: provider.tier(),
+                                provider_source: provider.provider_source(),
+                                is_fallback: false,
+                                operation_name,
+                                attempt_result: ProviderAttemptResult::ShortCircuited,
+                                retry_decision: "ephemeral_single_attempt",
+                                retry_round: retry_count,
+                                attempt_index: attempt + 1,
+                            },
+                        );
+                        return Err(Self::sanitize_completion_error(e, model_id));
+                    }
                     Err(e @ CompletionError::E2eeReplay(_)) => {
                         // If an E2EE v4 retry collided with a backend's replay
                         // cache after an earlier retryable refusal, surface the
@@ -4611,6 +4699,113 @@ impl InferenceProviderPool {
             .unwrap_or_else(|| AttestationError::ProviderNotFound(model)))
     }
 
+    async fn attestation_providers_for_model(
+        &self,
+        model: &str,
+        long_context_allowed: bool,
+        ephemeral: bool,
+    ) -> Result<Vec<Arc<InferenceProviderTrait>>, AttestationError> {
+        // Select and filter under one guard so the boundary and providers match.
+        let mappings = self.provider_mappings.read().await;
+        let providers = mappings
+            .model_to_providers
+            .get(model)
+            .cloned()
+            .ok_or_else(|| AttestationError::ProviderNotFound(model.to_owned()))?;
+
+        Ok(if long_context_allowed && ephemeral {
+            if let Some(boundary) = self.long_context_base_capacity(model) {
+                let states = self
+                    .provider_load_state
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner());
+                let long: Vec<_> = providers
+                    .iter()
+                    .filter(|provider| {
+                        let ptr = Arc::as_ptr(provider) as *const () as usize;
+                        provider.tier() == inference_providers::ProviderTier::Near
+                            && states
+                                .get(&ptr)
+                                .and_then(|state| state.max_context_tokens)
+                                .is_some_and(|capacity| capacity > boundary)
+                    })
+                    .cloned()
+                    .collect();
+                if long.is_empty() {
+                    providers
+                } else {
+                    long
+                }
+            } else {
+                providers
+            }
+        } else if long_context_allowed {
+            providers
+        } else {
+            self.drop_long_context_tier(model, providers)
+        })
+    }
+
+    pub async fn get_ephemeral_attestation_reports(
+        &self,
+        model: String,
+        signing_algo: String,
+        nonce: String,
+        signing_address: Option<String>,
+        long_context_allowed: bool,
+    ) -> Result<Vec<serde_json::Map<String, serde_json::Value>>, AttestationError> {
+        let providers = self
+            .attestation_providers_for_model(&model, long_context_allowed, true)
+            .await?;
+        use futures::StreamExt as _;
+
+        let mut collections = futures::stream::FuturesUnordered::new();
+        for provider in providers
+            .iter()
+            .filter(|provider| provider.tier() == inference_providers::ProviderTier::Near)
+        {
+            collections.push(provider.get_ephemeral_attestation_reports(
+                model.clone(),
+                signing_algo.clone(),
+                nonce.clone(),
+                signing_address.clone(),
+            ));
+        }
+        let mut deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut reports = Vec::new();
+        let mut last_error = None;
+        loop {
+            let result = match tokio::time::timeout_at(deadline, collections.next()).await {
+                Ok(Some(result)) => result,
+                Ok(None) => break,
+                Err(_) => {
+                    last_error = Some(AttestationError::FetchError(
+                        "Ephemeral discovery timed out".into(),
+                    ));
+                    break;
+                }
+            };
+            match result {
+                Ok(batch) => {
+                    if reports.is_empty() && !batch.is_empty() {
+                        deadline =
+                            deadline.min(tokio::time::Instant::now() + Duration::from_secs(2));
+                    }
+                    reports.extend(batch.into_iter().map(|mut report| {
+                        report.remove("all_attestations");
+                        report
+                    }));
+                }
+                Err(error) => last_error = Some(error),
+            }
+        }
+
+        if reports.is_empty() {
+            return Err(last_error.unwrap_or(AttestationError::ProviderNotFound(model)));
+        }
+        Ok(reports)
+    }
+
     /// `provider_filter`: when `Some`, only providers matching the filter (NEAR tier,
     /// or attested 3P of the given source) are tried. NEAR reports cover every
     /// registered NEAR fleet for the model; other sources retain first-success
@@ -4638,21 +4833,9 @@ impl InferenceProviderPool {
         provider_filter: Option<inference_providers::ProviderFilter>,
         long_context_allowed: bool,
     ) -> Result<Vec<serde_json::Map<String, serde_json::Value>>, AttestationError> {
-        // Filter under the mapping read lock, so the boundary and the
-        // providers come from the same load (see `long_context_boundaries`).
-        let all_providers = {
-            let mappings = self.provider_mappings.read().await;
-            let providers = mappings
-                .model_to_providers
-                .get(&model)
-                .cloned()
-                .ok_or_else(|| AttestationError::ProviderNotFound(model.clone()))?;
-            if long_context_allowed {
-                providers
-            } else {
-                self.drop_long_context_tier(&model, providers)
-            }
-        };
+        let all_providers = self
+            .attestation_providers_for_model(&model, long_context_allowed, false)
+            .await?;
 
         let all_providers = self.drop_disabled_sources(all_providers);
 
@@ -4934,6 +5117,7 @@ impl InferenceProviderPool {
                 model_pub_key,
                 needs_client_e2ee,
                 is_e2ee_v4,
+                params.extra.get(encryption_headers::KEY_MODE).and_then(|mode| mode.as_str()) == Some("ephemeral"),
                 &hints,
                 |provider| {
                     let params = params_for_provider.clone();
@@ -5142,6 +5326,11 @@ impl InferenceProviderPool {
                 model_pub_key,
                 needs_client_e2ee || is_e2ee_v4,
                 is_e2ee_v4,
+                params
+                    .extra
+                    .get(encryption_headers::KEY_MODE)
+                    .and_then(|mode| mode.as_str())
+                    == Some("ephemeral"),
                 &hints,
                 |provider| {
                     let params = params_for_provider.clone();
@@ -5303,6 +5492,7 @@ impl InferenceProviderPool {
                 model_pub_key,
                 needs_client_e2ee,
                 is_e2ee_v4,
+                false,
                 &ChatRoutingHints::default(),
                 |provider| {
                     let params = cloned_params.clone();
@@ -9180,6 +9370,59 @@ mod tests {
             )),
             "non_retryable_client_media_error",
         );
+    }
+
+    #[test]
+    fn ephemeral_dispatch_error_sanitization_preserves_recovery_codes() {
+        let error = CompletionError::HttpError {
+            status_code: 422,
+            message: "Provider rejected https://example.test/resource".to_string(),
+            is_external: false,
+        };
+
+        let sanitized = InferenceProviderPool::sanitize_completion_error(error, "test-model");
+
+        assert!(matches!(
+            sanitized,
+            CompletionError::HttpError {
+                status_code: 422,
+                message,
+                is_external: false,
+            } if message.contains("[URL_REDACTED]") && !message.contains("example.test")
+        ));
+
+        for status_code in [429, 503] {
+            let code =
+                inference_providers::attested::nearai::ephemeral::EPHEMERAL_REPLICA_UNAVAILABLE;
+            let error = CompletionError::HttpError {
+                status_code,
+                message: code.into(),
+                is_external: false,
+            };
+            let sanitized = InferenceProviderPool::sanitize_completion_error(error, "test-model");
+            assert!(
+                matches!(sanitized, CompletionError::HttpError {status_code: actual, message, ..}
+                if actual == status_code && message == code)
+            );
+        }
+
+        let stale_code = inference_providers::attested::nearai::ephemeral::STALE_MODEL_KEY;
+        let stale = CompletionError::HttpError {
+            status_code: 409,
+            message: stale_code.to_string(),
+            is_external: false,
+        };
+
+        let sanitized = InferenceProviderPool::sanitize_completion_error(stale, "test-model");
+
+        assert!(matches!(
+            sanitized,
+            CompletionError::HttpError {
+                status_code: 409,
+                message,
+                is_external: false,
+            } if message == stale_code
+        ));
     }
 
     #[test]
@@ -14242,6 +14485,113 @@ mod tests {
                 .any(|tag| tag.contains("overloaded")),
             "provider-attempt metric tags must not include raw provider errors: {attempt_metrics:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn ephemeral_model_without_near_provider_is_a_bad_request() {
+        let pool = InferenceProviderPool::new(None, ExternalProvidersConfig::default());
+        let result = pool
+            .resolve_ephemeral_provider(
+                "test-model",
+                Some(&"ab".repeat(32)),
+                &ChatRoutingHints::default(),
+            )
+            .await;
+
+        assert!(matches!(
+            result,
+            Err(CompletionError::HttpError {
+                status_code: 400,
+                ..
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn ephemeral_inference_records_one_provider_attempt() {
+        use crate::metrics::capturing::CapturingMetricsService;
+        use crate::metrics::consts::{METRIC_PROVIDER_ATTEMPTS, METRIC_PROVIDER_REQUESTS};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let backend = MockServer::start().await;
+        let model = "test-model";
+        let key = "ab".repeat(32);
+        Mock::given(method("GET"))
+            .and(path("/v1/attestation/report"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "key_mode": "ephemeral",
+                "model_name": model,
+                "signing_algo": "ed25519",
+                "signing_public_key": key,
+            })))
+            .expect(2)
+            .mount(&backend)
+            .await;
+
+        for fail in [false, true] {
+            let pool = InferenceProviderPool::new(None, ExternalProvidersConfig::default());
+            let metrics = Arc::new(CapturingMetricsService::new());
+            pool.set_metrics_service(metrics.clone());
+            let provider = Arc::new(nearai::Provider::new(nearai::Config::new(
+                backend.uri(),
+                None,
+                Some(2),
+            )));
+            pool.provider_mappings
+                .write()
+                .await
+                .model_to_providers
+                .insert(model.to_string(), vec![provider]);
+            let dispatches = AtomicUsize::new(0);
+
+            let result = with_test_budget(pool.retry_with_fallback_inner(
+                model,
+                BudgetOperation::Chat,
+                Some(&key),
+                true,
+                true,
+                true,
+                &ChatRoutingHints::default(),
+                |_| {
+                    dispatches.fetch_add(1, Ordering::Relaxed);
+                    std::future::ready(if fail {
+                        Err(CompletionError::HttpError {
+                            status_code: 503,
+                            message: "temporarily unavailable".into(),
+                            is_external: false,
+                        })
+                    } else {
+                        Ok(())
+                    })
+                },
+            ))
+            .await;
+
+            assert_eq!(result.is_err(), fail);
+            assert_eq!(dispatches.load(Ordering::Relaxed), 1);
+            let captured = metrics.get_metrics();
+            let attempts: Vec<_> = captured
+                .iter()
+                .filter(|metric| metric.name == METRIC_PROVIDER_ATTEMPTS)
+                .collect();
+            assert_eq!(attempts.len(), 1);
+            let outcome = if fail {
+                "attempt_result:short_circuited"
+            } else {
+                "attempt_result:success"
+            };
+            assert!(attempts[0].tags.iter().any(|tag| tag == outcome));
+            assert_eq!(
+                captured
+                    .iter()
+                    .filter(|metric| metric.name == METRIC_PROVIDER_REQUESTS)
+                    .count(),
+                usize::from(!fail)
+            );
+        }
+        backend.verify().await;
     }
 
     #[tokio::test]

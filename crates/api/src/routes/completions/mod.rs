@@ -103,6 +103,7 @@ pub(super) fn strip_encryption_headers(
         service_encryption_headers::CLIENT_PUB_KEY,
         service_encryption_headers::MODEL_PUB_KEY,
         service_encryption_headers::ENCRYPTION_VERSION,
+        service_encryption_headers::KEY_MODE,
         service_encryption_headers::ENCRYPT_ALL_FIELDS,
     ] {
         extra.remove(key);
@@ -138,6 +139,12 @@ fn insert_encryption_headers(
         extra.insert(
             service_encryption_headers::ENCRYPTION_VERSION.to_string(),
             serde_json::Value::String(encryption_version.clone()),
+        );
+    }
+    if let Some(ref mode) = encryption_headers.key_mode {
+        extra.insert(
+            service_encryption_headers::KEY_MODE.to_string(),
+            serde_json::Value::String(mode.clone()),
         );
     }
     if let Some(ref encrypt_all_fields) = encryption_headers.encrypt_all_fields {

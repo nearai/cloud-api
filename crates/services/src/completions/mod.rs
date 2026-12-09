@@ -1710,6 +1710,12 @@ impl CompletionServiceImpl {
                 message: message.clone(),
             },
             inference_providers::CompletionError::HttpError {
+                status_code, message, is_external: false,
+            } if matches!(status_code, 429 | 503)
+                && message == inference_providers::attested::nearai::ephemeral::EPHEMERAL_REPLICA_UNAVAILABLE => {
+                ports::CompletionError::ProviderError { status_code: *status_code, message: message.clone() }
+            }
+            inference_providers::CompletionError::HttpError {
                 status_code,
                 message,
                 is_external,
@@ -5356,6 +5362,29 @@ mod tests {
     // ============================================
     // vLLM error mapping tests (is_external: false)
     // ============================================
+
+    #[test]
+    fn ephemeral_replica_unavailable_survives_service_error_mapping() {
+        for status_code in [429, 503] {
+            let error = inference_providers::CompletionError::HttpError {
+                status_code,
+                message:
+                    inference_providers::attested::nearai::ephemeral::EPHEMERAL_REPLICA_UNAVAILABLE
+                        .into(),
+                is_external: false,
+            };
+            let mapped = CompletionServiceImpl::map_provider_error(
+                "test-model",
+                &error,
+                "test",
+                Uuid::nil(),
+            );
+            assert!(
+                matches!(mapped, ports::CompletionError::ProviderError {status_code: actual, message}
+                if actual == status_code && message == "ephemeral_replica_unavailable")
+            );
+        }
+    }
 
     #[test]
     fn test_map_provider_error_400_preserves_message() {

@@ -46,8 +46,6 @@ services = { path = "../services" }
 config = { path = "../config" }
 
 # For hashing API keys and session tokens
-base64 = "0.23"
-rand = "0.10.1"
 
 # For Patroni discovery
 reqwest = { version = "0.12", features = ["json"] }

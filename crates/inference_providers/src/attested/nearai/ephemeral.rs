@@ -195,14 +195,13 @@ impl Fleet {
         if !force && state.misses.contains_key(&cache_key) {
             return Ok(false);
         }
-        if !force
-            && state
-                .last_started
-                .is_some_and(|time| now.duration_since(time) < Duration::from_millis(100))
-        {
-            return Err(unavailable());
+        if !force {
+            if let Some(started) = state.last_started {
+                let remaining = Duration::from_millis(100).saturating_sub(started.elapsed());
+                tokio::time::sleep(remaining).await;
+            }
         }
-        state.last_started = Some(now);
+        state.last_started = Some(Instant::now());
 
         match self.collect_ephemeral_key_report(model, key).await {
             Ok(()) => Ok(true),
@@ -981,6 +980,37 @@ mod tests {
             })
         ));
         assert_eq!(provider.fleet.ephemeral_route(&key), Some(None));
+        backend.verify().await;
+    }
+
+    #[tokio::test]
+    async fn distinct_cold_pins_both_resolve() {
+        let backend = MockServer::start().await;
+        let provider = Provider::new(Config::new(backend.uri(), None, Some(2)));
+        let key_a = "ab".repeat(32);
+        let key_b = "cd".repeat(32);
+
+        for key in [&key_a, &key_b] {
+            Mock::given(method("GET"))
+                .and(query_param("signing_address", key))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "key_mode": "ephemeral",
+                    "model_name": "test-model",
+                    "signing_algo": "ed25519",
+                    "signing_public_key": key,
+                })))
+                .expect(1)
+                .mount(&backend)
+                .await;
+        }
+
+        let (first, second) = tokio::join!(
+            provider.fleet.resolve_ephemeral_route("test-model", &key_a),
+            provider.fleet.resolve_ephemeral_route("test-model", &key_b),
+        );
+
+        assert!(first.unwrap());
+        assert!(second.unwrap());
         backend.verify().await;
     }
 }

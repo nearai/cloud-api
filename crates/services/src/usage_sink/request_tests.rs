@@ -457,6 +457,35 @@ async fn a_cancelled_request_with_no_usage_is_billed_the_admission_estimate() {
     );
 }
 
+/// Without a dispatch loop, a cancel estimate is priced at the route candidate of the provider
+/// type the request was last sent to, and a cancel that bills no estimate counts no fallback.
+#[tokio::test]
+async fn a_cancel_estimate_is_priced_at_the_candidate_the_request_was_sent_to() {
+    let installed = install_sink(1);
+    let usage = RequestUsage::new(installed.router.clone(), facts(2, 0, Tier::Headroom));
+    usage.sent_to(candidate_type(1));
+    usage.mark_dispatched();
+    usage.owe_estimate(CancelKind::MidStream);
+    drop(usage);
+    let published = usage_records(&installed.sink, 1).await;
+    assert_eq!(published[0].payload.status, UsageStatus::ClientCancelled);
+    assert_eq!(published[0].payload.provider_id.as_deref(), Some("prov-1"));
+
+    // No estimate to bill: nothing is priced, so no fallback is counted.
+    let mut facts = facts(2, 0, Tier::Headroom);
+    facts.input_tokens_est = 0;
+    let usage = RequestUsage::new(installed.router.clone(), facts);
+    usage.mark_dispatched();
+    usage.owe_estimate(CancelKind::MidStream);
+    drop(usage);
+    usage_records(&installed.sink, 2).await;
+    assert!(installed
+        .metrics
+        .get_metrics()
+        .iter()
+        .all(|m| m.name != METRIC_SERVED_CANDIDATE_FALLBACK));
+}
+
 /// A cancel estimate bills the input line only. When the candidate's admitted list has no
 /// input price, that line is unpriced and the request is not floored at the whole
 /// reservation: the floor is for the extra dimensions, and a request that produced nothing

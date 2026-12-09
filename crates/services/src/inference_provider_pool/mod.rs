@@ -4117,6 +4117,7 @@ impl InferenceProviderPool {
                 // Admission failures are local: do not retry them as provider failures.
                 let dispatch = || {
                     // From here a cancel by the client is owed to the provider.
+                    crate::usage_sink::sent_to(provider.provider_source());
                     crate::usage_sink::mark_dispatched();
                     provider_fn(provider.clone())
                 };
@@ -5802,6 +5803,7 @@ impl InferenceProviderPool {
         // Try reranking with each provider (with fallback)
         let mut last_error: Option<RerankError> = None;
         for provider in providers {
+            crate::usage_sink::sent_to(provider.provider_source());
             match provider.rerank(params.clone()).await {
                 Ok(response) => {
                     tracing::info!(
@@ -5958,6 +5960,7 @@ impl InferenceProviderPool {
         // Try with each provider (with fallback)
         let mut last_error: Option<inference_providers::EmbeddingError> = None;
         for provider in providers {
+            crate::usage_sink::sent_to(provider.provider_source());
             match provider.embeddings_raw(body.clone(), extra.clone()).await {
                 Ok(response) => {
                     tracing::info!(model = %model, "Embeddings completed successfully");
@@ -6117,6 +6120,7 @@ impl InferenceProviderPool {
         crate::usage::budget::before_attempt()
             .await
             .map_err(crate::usage::budget::completion_error)?;
+        crate::usage_sink::sent_to(provider.provider_source());
         let response = provider.responses_raw(body).await;
         if response.is_err() {
             inference_providers::retry_admission::attempt_failed().await;
@@ -6152,6 +6156,7 @@ impl InferenceProviderPool {
                 }
             })?;
         }
+        crate::usage_sink::sent_to(provider.provider_source());
         let response = provider.anthropic_raw(request).await;
         if response.is_err() {
             inference_providers::retry_admission::attempt_failed().await;
@@ -6195,6 +6200,7 @@ impl InferenceProviderPool {
         let mut overloaded = None;
         let mut client_error = None;
         for provider in providers {
+            crate::usage_sink::sent_to(provider.provider_source());
             match provider
                 .privacy_classify_raw(body.clone(), extra.clone())
                 .await
@@ -6309,6 +6315,7 @@ impl InferenceProviderPool {
         // Try scoring with each provider (with fallback)
         let mut last_error: Option<inference_providers::ScoreError> = None;
         for provider in providers {
+            crate::usage_sink::sent_to(provider.provider_source());
             match provider.score(params.clone(), request_hash.clone()).await {
                 Ok(response) => {
                     tracing::info!(

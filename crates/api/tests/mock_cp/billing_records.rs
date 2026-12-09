@@ -273,6 +273,29 @@ async fn each_route_publishes_the_unit_it_bills_under_its_request_id() {
     stack.published_exactly(8).await;
 }
 
+/// A route whose usage carries no provider type (embeddings here) is priced at the route
+/// candidate of the type the provider pool sent it to, not at candidate 0.
+#[tokio::test]
+async fn usage_without_a_provider_type_is_priced_at_the_candidate_of_the_type_that_served_it() {
+    let stack = stack().await;
+    let api_key = crate::cp::key("served-type");
+    let grant = crate::cp::GrantFixture::tenant();
+    let mut admitted = grant.admitted();
+    let mut first = crate::admit::candidate(0);
+    first.provider_type = cp_client::admit::ServedProviderType::Vllm;
+    admitted.route = vec![first, crate::admit::candidate(1)];
+    stack.cp.grant_admitted(&api_key, &grant, admitted).await;
+
+    // The mock provider is an `external` one: candidate 1.
+    let response = Embeddings.send(&stack, &api_key).await;
+    assert_eq!(response.status_code(), 200, "{}", response.text());
+    let event = stack.published(1).await[0].clone();
+    assert_eq!(
+        event["payload"]["provider_id"], "fixture-provider-1",
+        "{event}"
+    );
+}
+
 /// An image or audio line the admit answer has no price for is still published with its
 /// quantity: it is counted by meter, priced by the platform's ledger, and the record reports
 /// at least the admitted estimate as its cost. Once the admit answer lists the price, the same request carries it in

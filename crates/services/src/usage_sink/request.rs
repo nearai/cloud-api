@@ -18,7 +18,10 @@
 //! A request that no dispatch loop reports (every route today: the provider pool fails over
 //! on its own, without reporting attempts) is one attempt, `a0`: the first usage it records is
 //! its final, priced at the route candidate whose provider type served it (candidate 0, counted,
-//! when that is unknown).
+//! when that is unknown). The type comes from the usage itself when the route reports it, and
+//! otherwise from the provider pool, which notes on the request in scope the source of each
+//! provider it sends the request to ([`sent_to`]): the last one sent to is the one that
+//! answered.
 //!
 //! The telemetry record of the request is published when its last handle is dropped, after
 //! the response status is known.
@@ -129,6 +132,8 @@ struct State {
     cancel_counted: bool,
     /// The request to the provider was sent (see [`RequestUsage::mark_dispatched`]).
     dispatched: bool,
+    /// The provider type the request was last sent to ([`RequestUsage::sent_to`]).
+    sent_to: Option<cloud_platform_events::ServedProviderType>,
     /// The provider had answered when the client left, so its input is owed.
     estimate_owed: bool,
 }
@@ -183,7 +188,8 @@ impl RequestUsage {
     /// request's records when this usage ends it (no dispatch loop reports its attempts),
     /// otherwise none.
     ///
-    /// `served` is the provider type the provider pool reports served the request. With no
+    /// `served` is the provider type the route reports served the request; when it reports
+    /// none, the type the pool last sent the request to ([`Self::sent_to`]) is used. With no
     /// dispatch loop reporting attempts, the request is attempt `a0` and is priced at the
     /// route candidate of that type ([`record::served_candidate`]); when that candidate is
     /// unknown it is billed at candidate 0 and counted.
@@ -196,12 +202,12 @@ impl RequestUsage {
         if state.closed {
             return Err(RecordError::Closed);
         }
-        if state.started.is_none() {
-            usage.candidate = Some(self.served_candidate(served));
-        }
         let attempt = state.started.unwrap_or(self.facts.first_attempt);
         if state.usage.contains_key(&attempt) {
             return Err(RecordError::Duplicate);
+        }
+        if state.started.is_none() {
+            usage.candidate = Some(self.served_candidate(served.or(state.sent_to)));
         }
         state.usage.insert(attempt, usage);
         if state.started.is_some() {
@@ -334,19 +340,18 @@ impl RequestUsage {
             self.facts.product,
             Product::Chat | Product::Completion | Product::Embedding
         );
-        // With a dispatch loop the attempt names its candidate. Without one, which provider
-        // answered is not known here: the estimate is priced as a request with no served type
-        // ([`Self::served_candidate`]).
+        if state.usage.contains_key(&last) || !tokens_billed || self.facts.input_tokens_est == 0 {
+            return false;
+        }
+        // With a dispatch loop the attempt names its candidate. Without one, the estimate is
+        // priced at the candidate of the provider type the request was last sent to.
         let k = match state.started {
             Some(_) => last.checked_sub(self.facts.first_attempt),
-            None => Some(self.served_candidate(None)),
+            None => Some(self.served_candidate(state.sent_to)),
         };
         let Some(candidate) = k.and_then(|k| self.facts.allowed.route.get(usize::from(k))) else {
             return false;
         };
-        if state.usage.contains_key(&last) || !tokens_billed || self.facts.input_tokens_est == 0 {
-            return false;
-        }
         let mut usage = AttemptUsage::cancelled_estimate(
             &candidate.upstream_model,
             self.facts.input_tokens_est,
@@ -391,6 +396,15 @@ impl RequestUsage {
     /// request goes out; a cancel that lands before it costs the provider nothing.
     pub fn mark_dispatched(&self) {
         self.state().dispatched = true;
+    }
+
+    /// The request is being sent to a provider of type `ty`. Set by the provider pool before
+    /// each provider call, so after a failover the last one noted is the one that answered.
+    pub fn sent_to(&self, ty: cloud_platform_events::ServedProviderType) {
+        let mut state = self.state();
+        if !state.closed {
+            state.sent_to = Some(ty);
+        }
     }
 
     /// Whether the request to the provider was sent.
@@ -540,6 +554,14 @@ pub fn current_request_usage() -> Option<Arc<RequestUsage>> {
 pub fn mark_dispatched() {
     if let Some(usage) = current_request_usage() {
         usage.mark_dispatched();
+    }
+}
+
+/// The request in scope is being sent to a provider of `source` (see
+/// [`RequestUsage::sent_to`]). Does nothing outside an admitted request.
+pub fn sent_to(source: inference_providers::ProviderSource) {
+    if let Some(usage) = current_request_usage() {
+        usage.sent_to(record::served_provider_type(source.into()));
     }
 }
 

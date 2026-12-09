@@ -40,7 +40,7 @@ pub use recorder::{
 };
 pub use reports::{publish_report, ReportError};
 pub use request::{
-    current_request_usage, mark_dispatched, ticket, with_request_usage, AttemptOutcome,
+    current_request_usage, mark_dispatched, sent_to, ticket, with_request_usage, AttemptOutcome,
     AttemptSink, CancelKind, NoAttemptSink, RecordError, RequestUsage, UsageTicket,
 };
 pub use signatures::{

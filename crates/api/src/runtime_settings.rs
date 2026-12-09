@@ -34,8 +34,8 @@ pub(crate) fn new_tinfoil_trust_handle() -> TinfoilTrustHandle {
     ))
 }
 
-/// Registers every setting key on its owner's handle (`attested_3p` on the pool,
-/// `tinfoil_trust` on `tinfoil_trust`), then loads the runtime configuration: one bounded
+/// Registers every setting key on its owner's handle (`attested_3p` on the pool, seeded
+/// with every attested third party off; `tinfoil_trust` on `tinfoil_trust`), then loads the runtime configuration: one bounded
 /// attempt series now, and a poll for the life of the process. A cloud-platform that is down
 /// leaves the process not ready and the handles at their fail-closed initial values; it never
 /// panics.
@@ -45,6 +45,8 @@ pub(crate) async fn start(
     cloud_platform: &CloudPlatform,
     metrics: Arc<dyn MetricsServiceTrait>,
 ) -> RuntimeSettings {
+    pool.attested_3p_disabled()
+        .store(Arc::new(Attested3pKey::fail_closed_initial()));
     let settings = Arc::new(
         AdminSettingsService::builder()
             .register::<Attested3pKey>(pool.attested_3p_disabled())

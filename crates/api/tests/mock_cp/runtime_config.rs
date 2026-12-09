@@ -97,6 +97,10 @@ async fn the_process_is_not_ready_until_the_first_load() {
     assert_eq!(body["status"], "starting");
     assert_eq!(refreshes(&stack, "changed", None), 0);
     assert!(
+        chutes_is_disabled(&stack),
+        "the attested third-party kill switch fails closed until the first load"
+    );
+    assert!(
         refreshes(&stack, "error", None) >= 2,
         "the first load retried"
     );

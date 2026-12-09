@@ -1128,7 +1128,8 @@ pub struct InferenceProviderPool {
     /// loads a stored setting, and for good when placement is off.
     placement_tuning: Arc<arc_swap::ArcSwap<placement::Tuning>>,
     /// Attested third-party sources an admin has switched off (admin setting
-    /// `attested_3p`). Chat routing and attestation reports skip them.
+    /// `attested_3p`). Chat routing and attestation reports skip them. Empty here; the
+    /// runtime settings seed it closed until the first served value is applied.
     attested_3p_disabled: Arc<arc_swap::ArcSwap<inference_providers::DisabledSources>>,
     /// Providers explicitly registered as fallbacks, keyed by model id. This
     /// role is configuration metadata rather than an inference from whichever

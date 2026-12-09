@@ -46,6 +46,17 @@ impl Attested3pSettings {
 /// The `attested_3p` setting: the attested third-party kill switch.
 pub struct Attested3pKey;
 
+impl Attested3pKey {
+    /// The kill switch before any served value is applied: every attested third party is
+    /// off, so the switch fails closed until the first load publishes the served value.
+    pub fn fail_closed_initial() -> DisabledSources {
+        let mut disabled = DisabledSources::default();
+        disabled.insert(ProviderSource::Chutes);
+        disabled.insert(ProviderSource::Tinfoil);
+        disabled
+    }
+}
+
 impl SettingKey for Attested3pKey {
     const NAME: &'static str = "attested_3p";
     type Value = Attested3pSettings;

@@ -44,7 +44,11 @@ fn a_billed_final_conforms_and_carries_the_admission_verbatim() {
     let header = &record.header;
     assert_eq!(header.org_id.0, ORG);
     assert_eq!(header.partition_key, ORG.to_string());
-    assert_eq!(header.occurred_at, usage.occurred_at);
+    // The header carries microseconds; the producer clock can be finer (nanoseconds on Linux).
+    assert_eq!(
+        header.occurred_at.0.as_microsecond(),
+        usage.occurred_at.0.as_microsecond()
+    );
     let payload = &record.payload;
     assert_eq!(payload.request_id.0, REQUEST);
     assert_eq!(payload.attempt, 0);

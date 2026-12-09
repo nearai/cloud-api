@@ -232,10 +232,15 @@ impl Held {
 /// handed back as a [`UsageDeferral`]. For a route that signs the response after the service
 /// that recorded it has returned. Only for work awaited in the same task. In a process with
 /// no destination the record is written inline as always.
+///
+/// The deferral exists before `fut` is polled, so a caller dropped after the record was kept
+/// but before `fut` returned still publishes it (from the deferral's drop).
 pub async fn defer_usage<F: Future>(fut: F) -> (F::Output, UsageDeferral) {
-    let slot = Arc::new(Mutex::new(None));
-    let output = DEFERRED.scope(slot.clone(), fut).await;
-    (output, UsageDeferral { slot })
+    let deferral = UsageDeferral {
+        slot: Arc::new(Mutex::new(None)),
+    };
+    let output = DEFERRED.scope(deferral.slot.clone(), fut).await;
+    (output, deferral)
 }
 
 /// The record kept by [`defer_usage`], if any. Dropped unsent (a route that returns early),

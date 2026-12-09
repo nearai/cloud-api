@@ -366,6 +366,31 @@ async fn a_deferral_dropped_unsent_still_publishes_the_usage() {
     assert_eq!(installed.sink.sent_to(Destination::Usage).len(), 1);
 }
 
+/// The caller is dropped after the record was kept but before the deferred work returned: the
+/// kept record is still published.
+#[tokio::test]
+async fn a_deferral_whose_caller_is_dropped_before_it_returns_still_publishes_the_usage() {
+    let installed = install_sink(1);
+    let usage = crate::test_utils::CapturingUsageService::new();
+    let ticket = ticket_of(&installed);
+    {
+        let caller = defer_usage(async {
+            let recorded = record(&usage, chat_request(ORG), Some(ticket), "org/model").await;
+            std::future::pending::<()>().await;
+            recorded
+        });
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(10), caller).await;
+    }
+    crate::detached::join().await;
+    let sent = installed.sink.sent_to(Destination::Usage);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        usage_of(&sent[0]).payload.status,
+        UsageStatus::Ok,
+        "billed, not closed unbilled"
+    );
+}
+
 #[tokio::test]
 async fn a_cap_that_ends_a_record_is_counted_with_the_exhausted_publishes() {
     let installed = install_sink(1);

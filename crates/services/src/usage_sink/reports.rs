@@ -10,7 +10,7 @@ use super::installed;
 use super::record::{self, ExternalReport};
 use crate::usage::{
     BillingIdentity, InferenceType, RecordUsageApiRequest, RecordUsageServiceRequest,
-    EXTERNAL_USAGE_ID_NAMESPACE,
+    UsageDiscount, EXTERNAL_USAGE_ID_NAMESPACE,
 };
 
 /// Why a report was not published.
@@ -23,22 +23,20 @@ pub enum ReportError {
     Unavailable,
 }
 
-/// The most a report's `discount_to_user` can be: the whole price.
-const MAX_DISCOUNT_BP: f64 = 10_000.0;
-
-/// `provider_discount_bp` of a `discount_to_user` fraction: `round(fraction x 10000)`, `None`
-/// for zero, at most 10000 (a larger fraction is the whole price, as the ledger bounds it).
+/// `provider_discount_bp` of a `discount_to_user` fraction, by the rules the usage service has
+/// always applied (`UsageDiscount::from_fraction`): a multiple of 0.0001 in `[0, 1)`; `None`
+/// for zero. Anything else is invalid, never adjusted.
 fn discount_bp(discount_to_user: Option<f64>) -> Result<Option<u16>, ReportError> {
     let Some(fraction) = discount_to_user else {
         return Ok(None);
     };
-    if !fraction.is_finite() || fraction < 0.0 {
-        return Err(ReportError::Invalid(
-            "discount_to_user must be a non-negative number",
-        ));
-    }
-    let bp = (fraction * MAX_DISCOUNT_BP).round().min(MAX_DISCOUNT_BP) as u16;
-    Ok((bp > 0).then_some(bp))
+    UsageDiscount::from_fraction(fraction)
+        .map(|discount| discount.map(|discount| discount.basis_points()))
+        .map_err(|_| {
+            ReportError::Invalid(
+                "discount_to_user must be a number in [0, 1) and a multiple of 0.0001",
+            )
+        })
 }
 
 fn require_id(id: &str) -> Result<(), ReportError> {

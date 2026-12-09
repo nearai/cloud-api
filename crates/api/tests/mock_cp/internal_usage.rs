@@ -143,6 +143,15 @@ async fn a_malformed_report_is_a_400_and_publishes_nothing() {
             Some(json!({"input_tokens": 0, "output_tokens": 0})),
         ),
         ("negative discount", Some(json!({"discount_to_user": -0.1}))),
+        (
+            "whole-price discount",
+            Some(json!({"discount_to_user": 1.0})),
+        ),
+        ("above one", Some(json!({"discount_to_user": 1.5}))),
+        (
+            "not a basis point",
+            Some(json!({"discount_to_user": 0.00005})),
+        ),
         ("empty model", Some(json!({"model": ""}))),
     ];
     for (why, extra) in bad {
@@ -159,6 +168,57 @@ async fn a_malformed_report_is_a_400_and_publishes_nothing() {
         assert_eq!(response.status_code(), 400, "{why}: {}", response.text());
     }
     assert_eq!(stack.usage_offers(), 0, "nothing was offered to a topic");
+}
+
+/// The discount rules are the usage service's: zero is no discount, a multiple of 0.0001 below
+/// one is that many basis points, and anything else is a 400 with nothing published.
+#[tokio::test]
+async fn a_discount_is_accepted_or_refused_by_the_usage_services_rules() {
+    let stack = stack().await;
+    let org = Uuid::new_v4();
+    let cases: [(f64, Option<u16>); 4] = [
+        (0.0, None),
+        (0.25, Some(2500)),
+        (1.0, None),
+        (0.00005, None),
+    ];
+    let mut published = 0;
+    for (n, (fraction, bp)) in cases.into_iter().enumerate() {
+        let id = format!("discount-{n}");
+        let body = chat_report(org, &id, json!({"discount_to_user": fraction}));
+        let response = send(&stack, &body).await;
+        match (fraction, bp) {
+            (0.0, _) | (_, Some(_)) => {
+                assert_eq!(
+                    response.status_code(),
+                    200,
+                    "{fraction}: {}",
+                    response.text()
+                );
+                published += 1;
+                let records = stack.published_exactly(published).await;
+                let payload = &records[published - 1]["payload"];
+                assert_eq!(payload["request_id"], request_id_of(&id));
+                match bp {
+                    Some(bp) => assert_eq!(payload["provider_discount_bp"], bp),
+                    None => assert_eq!(payload["provider_discount_bp"], Value::Null),
+                }
+            }
+            _ => {
+                assert_eq!(
+                    response.status_code(),
+                    400,
+                    "{fraction}: {}",
+                    response.text()
+                );
+                assert_eq!(
+                    stack.usage_offers(),
+                    published,
+                    "{fraction} published nothing"
+                );
+            }
+        }
+    }
 }
 
 /// A report that cannot be published is a 5xx, so the sender retries it; once the topic works

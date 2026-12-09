@@ -32,7 +32,6 @@ pub struct StackOptions {
     pub enable_anthropic_messages: bool,
     /// The service token of the `/v1/internal/*` routes; they answer 503 without one.
     pub internal_usage_token: Option<String>,
-    /// The largest `discount_to_user` an internal usage report may carry.
     /// Bill an estimate for a stream that ended without the provider's usage (on by default).
     pub estimate_incomplete_streams: Option<bool>,
     /// How the runtime configuration is first loaded and retried while nothing has loaded.

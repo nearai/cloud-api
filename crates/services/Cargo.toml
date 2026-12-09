@@ -14,7 +14,7 @@ serde_urlencoded = "0.7"
 uuid = { version = "1.23", features = ["v4", "v5", "serde"] }
 opentelemetry = { version = "0.33", features = ["metrics"] }
 opentelemetry_sdk = { version = "0.33", features = ["rt-tokio", "metrics"] }
-jiff = { version = "0.2.46", default-features = false, features = ["std", "serde"] }
+jiff = { version = "1.1.0", default-features = false, features = ["std", "serde"] }
 anyhow = "1.0"
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
@@ -40,12 +40,12 @@ zeroize = "1.8.2"
 # NEAR wallet authentication (NEP-413)
 near-kit = { version = "0.19.0", default-features = false, features = ["rpc"] }
 dstack-sdk = "0.1.3"
-dstack-sdk-types = "0.1.2"
+dstack-sdk-types = "0.6.0"
 ed25519-dalek = { version = "3.0", features = ["rand_core"] }
 k256 = { version = "0.14", features = ["ecdsa", "arithmetic"] }
 sha3 = "0.12"
 # AWS-LC avoids the affected RustCrypto elliptic-curve dependency chain.
-jsonwebtoken = { version = "11.1.0", features = ["aws_lc_rs"] }
+jsonwebtoken = { version = "12.0.0", features = ["aws_lc_rs"] }
 regex = "1.12"
 # Regional S3 uses SigV4; SigV4a pulls in crypto-bigint affected by RUSTSEC-2026-0387.
 aws-config = { version = "1.8", features = ["behavior-version-latest"] }
@@ -55,7 +55,7 @@ aws-sdk-s3 = { version = "1.134", default-features = false, features = [
     "rt-tokio",
 ] }
 # Usage messages published to a queue instead of written to the database.
-aws-sdk-sqs = { version = "=1.97.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
+aws-sdk-sqs = { version = "=1.101.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
 cloud-platform-events = { git = "https://github.com/nearai/cloud-platform-events", tag = "v3.0.0" }
 # Encryption for file storage
 aes-gcm = "0.11"

@@ -3,7 +3,10 @@
 //! Discovery maintains routing keys and TLS pins, but its reports use internal
 //! nonces. A public request must collect evidence for its own challenge instead.
 
-use super::{ephemeral::ephemeral_report_key, fleet::Fleet};
+use super::{
+    ephemeral::{bounded_error_body, ephemeral_report_key},
+    fleet::Fleet,
+};
 use crate::rotation::{self, CountFetch, UrlParts};
 use crate::spki_verifier::FingerprintState;
 use crate::AttestationError;
@@ -123,7 +126,12 @@ impl Fleet {
 
         if query.key_mode.is_some() && response.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE
         {
-            let body: Value = response.json().await.unwrap_or_default();
+            let body: Value = serde_json::from_str(
+                &bounded_error_body(response)
+                    .await
+                    .map_err(AttestationError::FetchError)?,
+            )
+            .unwrap_or_default();
             if body.pointer("/error/type").and_then(Value::as_str)
                 == Some("ephemeral_model_key_unavailable")
             {
@@ -145,13 +153,12 @@ impl Fleet {
             ));
         }
         if !response.status().is_success() {
+            let status = response.status();
+            let message = bounded_error_body(response)
+                .await
+                .map_err(AttestationError::FetchError)?;
             return Err(AttestationError::FetchError(format!(
-                "HTTP {}: {}",
-                response.status(),
-                response.text().await.unwrap_or_else(|error| format!(
-                    "Failed to read error response body: {}",
-                    error.without_url()
-                ))
+                "HTTP {status}: {message}"
             )));
         }
         response
@@ -320,6 +327,25 @@ impl Fleet {
                 }
             }
             found
+        } else if query.key_mode.is_some() {
+            let mut pending = requests.buffered(COLLECTION_CONCURRENCY);
+            let mut found = Vec::new();
+            let mut first_error = None;
+            while let Some(result) = pending.next().await {
+                match result {
+                    Ok(Some(report)) => found.push(report),
+                    Ok(None) => {}
+                    Err(error) => {
+                        first_error.get_or_insert(error);
+                    }
+                }
+            }
+            if found.is_empty() {
+                if let Some(error) = first_error {
+                    return Err(error);
+                }
+            }
+            found
         } else {
             let reports: Vec<_> = requests
                 .buffered(COLLECTION_CONCURRENCY)
@@ -328,28 +354,31 @@ impl Fleet {
             reports.into_iter().flatten().collect()
         };
 
-        // Detect an observable membership change instead of publishing a
-        // known-partial set. Equal counts cannot rule out same-size membership
-        // replacement; index routing is a discovery observation, not an atomic
-        // fleet snapshot.
-        let rechecked_count = read_backend_count(count_client, parts)
-            .await
-            .map_err(|error| {
+        // Do not cache indices across an observable membership change.
+        // Public ephemeral discovery can still return independently verifiable
+        // reports. Equal counts cannot rule out same-size replacement.
+        let public_ephemeral = query.key_mode.is_some() && routing_key.is_none();
+        let rechecked_count = read_backend_count(count_client, parts).await;
+        let count_stable = matches!(&rechecked_count, Ok(value) if *value == count);
+        if !public_ephemeral {
+            let rechecked_count = rechecked_count.map_err(|error| {
                 AttestationError::FetchError(format!(
                     "Backend count recheck failed after querying {count} backends: {error}"
                 ))
             })?;
-        if rechecked_count != count {
-            return Err(AttestationError::FetchError(
-                "Backend count changed during attestation collection".into(),
-            ));
+            if rechecked_count != count {
+                return Err(AttestationError::FetchError(
+                    "Backend count changed during attestation collection".into(),
+                ));
+            }
         }
         let current_generation = generation.map(|_| {
             self.count_generation
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
         });
-        if current_generation.as_deref().copied() != generation {
+        let generation_stable = current_generation.as_deref().copied() == generation;
+        if !generation_stable && !public_ephemeral {
             return Err(AttestationError::FetchError(
                 "Backend discovery changed during attestation collection".into(),
             ));
@@ -357,21 +386,29 @@ impl Fleet {
         let reports: Vec<_> = found
             .into_iter()
             .filter_map(|(index, report)| {
-                (query.key_mode.is_none()
-                    || self.observe_ephemeral_report(
+                let accepted = if query.key_mode.is_none() {
+                    true
+                } else if count_stable && generation_stable {
+                    self.observe_ephemeral_report(
                         Some(index),
                         &report,
                         &query.model,
                         query.signing_algo.as_deref(),
-                    ))
-                .then_some(report)
+                    )
+                } else {
+                    // Evidence is still valid, but changed indices must be rediscovered before dispatch.
+                    ephemeral_report_key(&report, &query.model, query.signing_algo.as_deref())
+                        .is_some()
+                };
+                accepted.then_some(report)
             })
             .collect();
         drop(current_generation);
         if reports.is_empty() {
-            return Err(AttestationError::SigningAddressNotFound(
-                query.signer_filter().unwrap_or_default().to_owned(),
-            ));
+            return Err(match query.signer_filter() {
+                Some(signer) => AttestationError::SigningAddressNotFound(signer.to_owned()),
+                None => AttestationError::ProviderNotFound(query.model.clone()),
+            });
         }
         // Public collection preserves the evidence from every matching index,
         // even when multiple replicas share a signer.

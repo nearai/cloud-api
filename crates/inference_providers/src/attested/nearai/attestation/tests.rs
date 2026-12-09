@@ -227,10 +227,7 @@ async fn ephemeral_routing_uses_a_matching_report_despite_an_unrelated_failure()
         .fleet
         .collect_indexed_reports(&parts, &client, &client, &public_query, None)
         .await;
-    assert!(matches!(
-        public_result,
-        Err(AttestationError::FetchError(_))
-    ));
+    assert_eq!(public_result.unwrap().len(), 1);
 }
 
 struct ChangingCount(AtomicUsize);
@@ -478,5 +475,56 @@ fn attestation_collection_requires_known_or_discovered_proxy_capability() {
     assert!(
         custom.fleet.attestation_rotation_parts().is_some(),
         "an empty or unavailable registry must not downgrade a known proxy to singleton"
+    );
+}
+
+#[tokio::test]
+async fn ephemeral_public_collection_keeps_evidence_when_membership_changes() {
+    let server = MockServer::start().await;
+    Mock::given(path("/backends/count"))
+        .respond_with(ChangingCount(AtomicUsize::new(0)))
+        .mount(&server)
+        .await;
+    let key = "ab".repeat(32);
+    Mock::given(path("/v1/attestation/report"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "key_mode": "ephemeral", "model_name": "test/model", "signing_algo": "ed25519",
+            "signing_public_key": key, "intel_quote": "opaque-quote"
+        })))
+        .mount(&server)
+        .await;
+    let (provider, client, parts) = harness(&server);
+    let query =
+        ReportQuery::ephemeral("test/model".into(), "ed25519".into(), "aa".repeat(32), None);
+
+    let reports = provider
+        .fleet
+        .collect_indexed_reports(&parts, &client, &client, &query, None)
+        .await
+        .unwrap();
+
+    assert_eq!(reports.len(), 3);
+    assert_eq!(reports[0]["intel_quote"], "opaque-quote");
+    assert!(provider.fleet.ephemeral_routes.read().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn ephemeral_public_collection_with_only_legacy_reports_returns_provider_unavailable() {
+    let server = MockServer::start().await;
+    count_mock(&server, 3).await;
+    for index in 0..3 {
+        report_mock(&server, index, 200).await;
+    }
+    let (provider, client, parts) = harness(&server);
+    let query =
+        ReportQuery::ephemeral("test/model".into(), "ed25519".into(), "aa".repeat(32), None);
+
+    let result = provider
+        .fleet
+        .collect_indexed_reports(&parts, &client, &client, &query, None)
+        .await;
+
+    assert!(
+        matches!(result, Err(AttestationError::ProviderNotFound(model)) if model == "test/model")
     );
 }

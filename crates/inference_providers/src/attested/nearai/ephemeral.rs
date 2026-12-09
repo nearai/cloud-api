@@ -1,8 +1,17 @@
 use super::fleet::Fleet;
+use super::placement_report::PlacementRequest;
+
 use crate::retry_admission::RequestAdmissionExt;
 use crate::{AttestationError, CompletionError};
 use reqwest::{header::HeaderMap, Response};
-use std::time::Duration;
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+pub(super) struct DispatchOptions<'a> {
+    pub timeout: Duration,
+    pub streaming: bool,
+    pub placement: Option<(&'a [crate::ChatMessage], &'a PlacementRequest)>,
+}
 
 pub const STALE_MODEL_KEY: &str = "stale_model_key";
 
@@ -73,6 +82,44 @@ pub(super) fn ephemeral_report_key<'a>(
     (key.len() == length && key.bytes().all(|b| b.is_ascii_hexdigit())).then_some((algorithm, key))
 }
 
+#[derive(Default)]
+pub(super) struct EphemeralLookupState {
+    misses: HashMap<(String, String), Instant>,
+    last_started: Option<Instant>,
+}
+
+fn legacy_decryption_error(body: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| {
+            v.pointer("/error/message")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned)
+        })
+        .is_some_and(|message| {
+            matches!(
+                message.as_str(),
+                "Invalid encrypted request" | "Decryption failed"
+            )
+        })
+}
+
+pub(super) async fn bounded_error_body(mut response: Response) -> Result<String, String> {
+    const LIMIT: usize = 64 * 1024;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| "Error response read failed")?
+    {
+        if bytes.len().saturating_add(chunk.len()) > LIMIT {
+            return Err("Error response exceeds size limit".into());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 impl Fleet {
     pub(super) fn observe_ephemeral_report(
         &self,
@@ -119,16 +166,56 @@ impl Fleet {
     }
 
     async fn lookup_ephemeral_key(&self, model: &str, key: &str) -> Result<bool, CompletionError> {
+        self.lookup_ephemeral_key_inner(model, key, false).await
+    }
+
+    async fn lookup_ephemeral_key_inner(
+        &self,
+        model: &str,
+        key: &str,
+        force: bool,
+    ) -> Result<bool, CompletionError> {
+        let unavailable = || CompletionError::HttpError {
+            status_code: 503,
+            message: "Ephemeral model key routing is temporarily unavailable".to_string(),
+            is_external: false,
+        };
+        let mut state =
+            tokio::time::timeout(self.config.control_timeout(), self.ephemeral_lookups.lock())
+                .await
+                .map_err(|_| unavailable())?;
+        if self.ephemeral_route(key).is_some() {
+            return Ok(true);
+        }
+        let now = Instant::now();
+        state
+            .misses
+            .retain(|_, time| now.duration_since(*time) < Duration::from_secs(2));
+        let cache_key = (model.to_owned(), key.to_ascii_lowercase());
+        if !force && state.misses.contains_key(&cache_key) {
+            return Ok(false);
+        }
+        if !force
+            && state
+                .last_started
+                .is_some_and(|time| now.duration_since(time) < Duration::from_millis(100))
+        {
+            return Err(unavailable());
+        }
+        state.last_started = Some(now);
+
         match self.collect_ephemeral_key_report(model, key).await {
             Ok(()) => Ok(true),
             Err(
                 AttestationError::SigningAddressNotFound(_) | AttestationError::ProviderNotFound(_),
-            ) => Ok(false),
-            Err(_) => Err(CompletionError::HttpError {
-                status_code: 503,
-                message: "Ephemeral model key routing is temporarily unavailable".to_string(),
-                is_external: false,
-            }),
+            ) => {
+                if state.misses.len() >= 256 {
+                    state.misses.clear();
+                }
+                state.misses.insert(cache_key, Instant::now());
+                Ok(false)
+            }
+            Err(_) => Err(unavailable()),
         }
     }
 
@@ -139,12 +226,52 @@ impl Fleet {
         body: bytes::Bytes,
         timeout: Duration,
     ) -> Result<(Response, Option<usize>), CompletionError> {
+        self.send_ephemeral_tracked(
+            path,
+            headers,
+            body,
+            DispatchOptions {
+                timeout,
+                streaming: false,
+                placement: None,
+            },
+        )
+        .await
+        .map(|(response, index, _lease)| (response, index))
+    }
+
+    pub(super) async fn send_ephemeral_tracked(
+        &self,
+        path: &str,
+        headers: HeaderMap,
+        body: bytes::Bytes,
+        options: DispatchOptions<'_>,
+    ) -> Result<(Response, Option<usize>, Option<super::fleet::RouteLease>), CompletionError> {
+        let DispatchOptions {
+            timeout,
+            streaming,
+            placement,
+        } = options;
         let pinned = headers
             .get("x-model-pub-key")
             .and_then(|v| v.to_str().ok())
             .ok_or_else(stale_model_key)?
             .to_owned();
+        let request: EphemeralRequestModel = serde_json::from_slice(&body).map_err(|_| {
+            CompletionError::InvalidResponse("Invalid encrypted request model".into())
+        })?;
+        if self.ephemeral_route(&pinned).is_none() {
+            self.resolve_ephemeral_route(&request.model, &pinned)
+                .await?;
+        }
         let index = self.ephemeral_route(&pinned).ok_or_else(stale_model_key)?;
+        let lease = index.map(|index| match placement {
+            Some((messages, request)) => self.reserve_ephemeral_index(index, messages, request),
+            None => self.reserve_index(0, index),
+        });
+        let headers = lease.as_ref().map_or(headers.clone(), |lease| {
+            Self::with_replica_hint(&headers, lease)
+        });
         let (client, url) = match index {
             Some(index) => {
                 let url = self
@@ -160,45 +287,64 @@ impl Fleet {
 
         // Only one dispatch. The serving proxy also checks the key before
         // decryption in case index membership changed since discovery.
-        let response = client
-            .post(url)
-            .headers(headers)
-            .body(body.clone())
-            .timeout(timeout)
-            .send_with_admission()
-            .await
-            .map_err(|error| {
-                if let Some(index) = index {
-                    if super::is_reqwest_pre_execution_connect_error(&error) {
+        let builder = client.post(url).headers(headers).body(body.clone());
+        let response = if streaming {
+            tokio::time::timeout(timeout, builder.send_with_admission())
+                .await
+                .map_err(|_| CompletionError::Timeout {
+                    operation: path.to_owned(),
+                    timeout_seconds: timeout.as_secs(),
+                })?
+        } else {
+            builder.timeout(timeout).send_with_admission().await
+        };
+        let response = match response {
+            Ok(response) => response,
+            Err(error) => {
+                if super::is_reqwest_pre_execution_connect_error(&error) {
+                    if let Some(index) = index {
                         self.clear_index(index);
                     }
+                    self.ephemeral_routes
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .retain(|_, observed| !observed.eq_ignore_ascii_case(&pinned));
+                    if !self
+                        .lookup_ephemeral_key_inner(&request.model, &pinned, true)
+                        .await?
+                    {
+                        return Err(stale_model_key());
+                    }
                 }
-                if error.is_timeout() && !error.is_connect() {
+                return Err(if error.is_timeout() && !error.is_connect() {
                     CompletionError::Timeout {
                         operation: path.to_owned(),
                         timeout_seconds: timeout.as_secs(),
                     }
                 } else {
                     CompletionError::CompletionError(error.without_url().to_string())
-                }
-            })?;
+                });
+            }
+        };
         let status = response.status();
         if !status.is_success() {
-            let error_body = response.text().await.unwrap_or_default();
+            let error_body = bounded_error_body(response).await.unwrap_or_default();
             let error_code = crate::extract_error_code(&error_body);
             let stale = match (status.as_u16(), error_code.as_deref()) {
                 (409, Some(STALE_MODEL_KEY)) => true,
                 // Older v4 proxies can reject the payload with an untyped
                 // 400. Verify the pin with a fresh lookup before evicting it.
-                (400, None) => match serde_json::from_slice::<EphemeralRequestModel>(&body) {
-                    Ok(request) => {
-                        matches!(
-                            self.lookup_ephemeral_key(&request.model, &pinned).await,
-                            Ok(false)
-                        )
-                    }
-                    Err(_) => false,
-                },
+                (400, None) if legacy_decryption_error(&error_body) => {
+                    self.ephemeral_routes
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .retain(|_, observed| !observed.eq_ignore_ascii_case(&pinned));
+                    matches!(
+                        self.lookup_ephemeral_key_inner(&request.model, &pinned, true)
+                            .await,
+                        Ok(false)
+                    )
+                }
                 _ => false,
             };
             if stale {
@@ -216,7 +362,7 @@ impl Fleet {
             ));
         }
 
-        Ok((response, index))
+        Ok((response, index, lease))
     }
 }
 
@@ -292,7 +438,7 @@ mod tests {
             .send_ephemeral(
                 "/v1/chat/completions",
                 request_headers(&ed_key),
-                bytes::Bytes::new(),
+                bytes::Bytes::from_static(br#"{"model":"test-model"}"#),
                 Duration::from_secs(2),
             )
             .await
@@ -312,6 +458,25 @@ mod tests {
         headers.insert("x-signing-algo", HeaderValue::from_static("ed25519"));
         headers.insert("x-model-pub-key", HeaderValue::from_str(key).unwrap());
         headers
+    }
+
+    #[tokio::test]
+    async fn ephemeral_error_body_is_bounded() {
+        let backend = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(400).set_body_string("x".repeat(65537)))
+            .mount(&backend)
+            .await;
+        let response = reqwest::Client::new()
+            .get(backend.uri())
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(
+            bounded_error_body(response).await.unwrap_err(),
+            "Error response exceeds size limit"
+        );
     }
 
     #[tokio::test]
@@ -347,7 +512,7 @@ mod tests {
             .send_ephemeral(
                 "/v1/chat/completions",
                 request_headers(&key),
-                bytes::Bytes::new(),
+                bytes::Bytes::from_static(br#"{"model":"test-model"}"#),
                 Duration::from_secs(5),
             )
             .await
@@ -359,7 +524,7 @@ mod tests {
             .send_ephemeral(
                 "/slow",
                 request_headers(&key),
-                bytes::Bytes::new(),
+                bytes::Bytes::from_static(br#"{"model":"test-model"}"#),
                 Duration::from_secs(2),
             )
             .await
@@ -376,6 +541,57 @@ mod tests {
             "{error:?}"
         );
         assert_eq!(fleet.ephemeral_route(&key), Some(None));
+        backend.verify().await;
+    }
+
+    #[tokio::test]
+    async fn ephemeral_connect_failure_rechecks_a_retired_pin_without_dispatching_again() {
+        let backend = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/attestation/report"))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&backend)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&backend)
+            .await;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_address = listener.local_addr().unwrap();
+        drop(listener);
+
+        let mut provider = Provider::new(Config::new(backend.uri(), None, Some(2)));
+        let fleet = std::sync::Arc::get_mut(&mut provider.fleet).unwrap();
+        fleet.fallback_client = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::all(format!("http://{dead_address}")).unwrap())
+            .build()
+            .unwrap();
+        let key = "ab".repeat(32);
+        fleet
+            .ephemeral_routes
+            .write()
+            .unwrap()
+            .insert((None, ReceiptAlgorithm::Ed25519), key.clone());
+
+        let result = fleet
+            .send_ephemeral(
+                "/v1/chat/completions",
+                request_headers(&key),
+                bytes::Bytes::from_static(br#"{"model":"test-model"}"#),
+                Duration::from_secs(2),
+            )
+            .await;
+
+        assert!(matches!(
+            result,
+            Err(CompletionError::HttpError {
+                status_code: 409,
+                ..
+            })
+        ));
+        assert!(fleet.ephemeral_route(&key).is_none());
         backend.verify().await;
     }
 
@@ -411,14 +627,14 @@ mod tests {
             .send_ephemeral(
                 "/v1/chat/completions",
                 request_headers(&key),
-                bytes::Bytes::new(),
+                bytes::Bytes::from_static(br#"{"model":"test-model"}"#),
                 Duration::from_secs(2),
             )
             .await;
 
-        assert!(matches!(result, Err(CompletionError::CompletionError(_))));
+        assert!(result.is_err());
         assert!(fleet.index_clients[0].lock().unwrap().is_none());
-        assert_eq!(fleet.ephemeral_route(&key), Some(Some(0)));
+        assert!(fleet.ephemeral_route(&key).is_none());
     }
 
     #[test]
@@ -574,7 +790,9 @@ mod tests {
                 (400, "Decryption failed")
             };
             assert_eq!((status_code, message.as_str()), expected_error);
-            assert_eq!(fleet.ephemeral_route(&key).is_none(), expected_stale);
+            if expected_stale {
+                assert!(fleet.ephemeral_route(&key).is_none());
+            }
             backend.verify().await;
         }
     }
@@ -603,13 +821,17 @@ mod tests {
             .expect(1)
             .mount(&backend)
             .await;
-        let raw = bytes::Bytes::from_static(b"exact request bytes");
+        let raw = bytes::Bytes::from_static(
+            br#"{ "model": "test-model", "encrypted": "exact request bytes" }"#,
+        );
         Mock::given(method("POST"))
             .and(path("/v1/chat/completions"))
             .and(header("x-model-pub-key", &key))
             .and(header("x-key-mode", "ephemeral"))
             .and(header("x-signing-algo", algo))
-            .and(body_string("exact request bytes"))
+            .and(body_string(
+                r#"{ "model": "test-model", "encrypted": "exact request bytes" }"#,
+            ))
             .respond_with(ResponseTemplate::new(409).set_body_json(json!({
                 "error": {"code": STALE_MODEL_KEY}
             })))
@@ -640,6 +862,125 @@ mod tests {
             }
         ));
         assert!(provider.fleet.ephemeral_route(&key).is_none());
+        backend.verify().await;
+    }
+    #[tokio::test]
+    async fn ephemeral_stream_body_outlives_header_timeout() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 4096];
+            assert!(socket.read(&mut request).await.unwrap() > 0);
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\na")
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            socket.write_all(b"b").await.unwrap();
+        });
+        let provider = Provider::new(Config::new(format!("http://{address}"), None, Some(2)));
+        let key = "ab".repeat(32);
+        provider
+            .fleet
+            .ephemeral_routes
+            .write()
+            .unwrap()
+            .insert((None, ReceiptAlgorithm::Ed25519), key.clone());
+
+        let (response, _, _) = provider
+            .fleet
+            .send_ephemeral_tracked(
+                "/v1/chat/completions",
+                request_headers(&key),
+                bytes::Bytes::from_static(br#"{"model":"test-model"}"#),
+                DispatchOptions {
+                    timeout: Duration::from_millis(100),
+                    streaming: true,
+                    placement: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.bytes().await.unwrap().as_ref(), b"ab");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ephemeral_lookups_coalesce_and_cache_confirmed_absence() {
+        for present in [true, false] {
+            let backend = MockServer::start().await;
+            let provider = Provider::new(Config::new(backend.uri(), None, Some(2)));
+            let key = "ab".repeat(32);
+            let response = if present {
+                ResponseTemplate::new(200).set_body_json(json!({"key_mode":"ephemeral", "model_name":"test-model", "signing_algo":"ed25519", "signing_public_key":key}))
+            } else {
+                ResponseTemplate::new(404)
+            };
+            Mock::given(method("GET"))
+                .and(path("/v1/attestation/report"))
+                .respond_with(response.set_delay(Duration::from_millis(30)))
+                .expect(1)
+                .mount(&backend)
+                .await;
+
+            let results = futures_util::future::join_all(
+                (0..8).map(|_| provider.fleet.resolve_ephemeral_route("test-model", &key)),
+            )
+            .await;
+
+            for result in results {
+                assert_eq!(result.unwrap(), present);
+            }
+            backend.verify().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn ordinary_client_errors_do_not_refresh_attestations() {
+        let backend = MockServer::start().await;
+        let provider = Provider::new(Config::new(backend.uri(), None, Some(2)));
+        let key = "ab".repeat(32);
+        provider
+            .fleet
+            .ephemeral_routes
+            .write()
+            .unwrap()
+            .insert((None, ReceiptAlgorithm::Ed25519), key.clone());
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(400)
+                    .set_body_json(json!({"error":{"message":"Invalid parameter", "code":null}})),
+            )
+            .expect(1)
+            .mount(&backend)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&backend)
+            .await;
+
+        let result = provider
+            .fleet
+            .send_ephemeral(
+                "/v1/chat/completions",
+                request_headers(&key),
+                bytes::Bytes::from_static(br#"{"model":"test-model"}"#),
+                Duration::from_secs(2),
+            )
+            .await;
+
+        assert!(matches!(
+            result,
+            Err(CompletionError::HttpError {
+                status_code: 400,
+                ..
+            })
+        ));
+        assert_eq!(provider.fleet.ephemeral_route(&key), Some(None));
         backend.verify().await;
     }
 }

@@ -2690,12 +2690,17 @@ impl InferenceProvider for Fleet {
                 )
             })?;
             let (headers, _) = payload.headers_and_body(true, None)?;
-            let (response, index) = self
-                .send_ephemeral(
+            let started = std::time::Instant::now();
+            let (response, index, lease) = self
+                .send_ephemeral_tracked(
                     "/v1/chat/completions",
                     headers,
                     raw,
-                    self.config.completion_timeout(),
+                    ephemeral::DispatchOptions {
+                        timeout: self.config.control_timeout(),
+                        streaming: true,
+                        placement: Some((&payload.params.messages, &placement_request)),
+                    },
                 )
                 .await?;
             self.pending_ephemeral_receipts
@@ -2708,10 +2713,18 @@ impl InferenceProvider for Fleet {
                     .unwrap_or_else(|e| e.into_inner())
                     .insert(request_hash, index as u64);
             }
-            return Ok(Box::pin(crate::new_v4_sse_parser(
-                response.bytes_stream(),
-                true,
-            )));
+            let stream = crate::new_v4_sse_parser(response.bytes_stream(), true);
+            return Ok(match index {
+                Some(index) => Box::pin(TtftProbe::new(
+                    stream,
+                    self.backend_stats.clone(),
+                    index,
+                    payload.params.placement.prompt_tokens,
+                    started,
+                    lease,
+                )),
+                None => Box::pin(stream),
+            });
         }
 
         let is_v4 = payload.is_e2ee_v4();
@@ -2991,8 +3004,17 @@ impl InferenceProvider for Fleet {
                 )
             })?;
             let (headers, _) = payload.headers_and_body(true, None)?;
-            let (response, index) = self
-                .send_ephemeral("/v1/chat/completions", headers, raw, timeout)
+            let (response, index, _lease) = self
+                .send_ephemeral_tracked(
+                    "/v1/chat/completions",
+                    headers,
+                    raw,
+                    ephemeral::DispatchOptions {
+                        timeout,
+                        streaming: false,
+                        placement: Some((&payload.params.messages, &placement_request)),
+                    },
+                )
                 .await?;
             let raw_bytes = response.bytes().await.map_err(map_send_err)?.to_vec();
             let response = crate::parse_v4_chat_completion_response(&raw_bytes)
@@ -7666,6 +7688,53 @@ mod tests {
                 })
                 .collect();
             leases.iter().map(|l| l.index()).collect()
+        }
+
+        #[test]
+        fn ephemeral_placement_keeps_the_pin_and_records_load() {
+            let built = fresh_ms();
+            let snap = Snapshot {
+                built_ms: built,
+                replicas: vec![ready_view("h-a", built), ready_view("h-b", built)],
+                ..Snapshot::default()
+            };
+            let mut h = harness(&[("h-a", 2), ("h-b", 1)], snap);
+            let req = request("test-model");
+            let lease = h
+                .provider
+                .fleet
+                .reserve_ephemeral_index(2, &messages_avoiding(2), &req);
+
+            assert_eq!(lease.index(), 2);
+            assert_eq!(lease.replica_host(), Some("h-a"));
+            assert_eq!(h.provider.fleet.active_prefix_loads(), 1);
+            match h.writes.try_recv().expect("routed write queued") {
+                Write::Routed { slot: chosen, .. } => assert_eq!(chosen, slot("h-a", 0)),
+                Write::Pin { .. } => panic!("keyless request writes no pin"),
+            }
+            assert!(h
+                .provider
+                .fleet
+                .placement_mine(now_ms() / 1000)
+                .contains_key(&slot("h-a", 0)));
+
+            drop(lease);
+
+            assert_eq!(h.provider.fleet.active_prefix_loads(), 0);
+        }
+
+        #[test]
+        fn ephemeral_placement_never_moves_to_another_ready_host() {
+            let h = harness(
+                &[("h-a", 2), ("h-b", 1)],
+                snapshot("h-b", fresh_ms(), PinTable::default()),
+            );
+            let req = request("test-model");
+            let lease = h.provider.fleet.reserve_ephemeral_index(2, &[], &req);
+
+            assert_eq!(lease.index(), 2);
+            assert_eq!(lease.replica(), None);
+            assert!(h.provider.fleet.placement_mine(now_ms() / 1000).is_empty());
         }
 
         #[test]

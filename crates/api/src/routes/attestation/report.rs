@@ -250,7 +250,7 @@ pub async fn get_attestation_report(
         let (Some(model), Some(nonce), true) = (params.model, params.nonce, valid) else {
             return Err(error_response(
                 StatusCode::BAD_REQUEST,
-                "Ephemeral attestation requires a model, a caller nonce, and the NEAR provider"
+                "Ephemeral attestation requires a model, caller nonce, ed25519 or ecdsa, provider near, and no TLS fingerprint"
                     .to_string(),
                 "invalid_request_error",
                 Some("key_mode"),

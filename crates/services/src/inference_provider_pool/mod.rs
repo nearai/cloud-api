@@ -3792,11 +3792,19 @@ impl InferenceProviderPool {
             .get_providers_with_fallback(model_id, None, hints)
             .await
             .unwrap_or_default();
-        let mut discovery_error = None;
-        for provider in providers
+        let providers: Vec<_> = providers
             .into_iter()
             .filter(|provider| provider.tier() == inference_providers::ProviderTier::Near)
-        {
+            .collect();
+        if providers.is_empty() {
+            return Err(CompletionError::HttpError {
+                status_code: 400,
+                message: "Ephemeral model keys require a NEAR provider".into(),
+                is_external: false,
+            });
+        }
+        let mut discovery_error = None;
+        for provider in providers {
             match provider.resolve_ephemeral_model_key(model_id, pin).await {
                 Ok(true) => return Ok(provider),
                 Ok(false) => {}
@@ -14411,6 +14419,26 @@ mod tests {
                 .any(|tag| tag.contains("overloaded")),
             "provider-attempt metric tags must not include raw provider errors: {attempt_metrics:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn ephemeral_model_without_near_provider_is_a_bad_request() {
+        let pool = InferenceProviderPool::new(None, ExternalProvidersConfig::default());
+        let result = pool
+            .resolve_ephemeral_provider(
+                "test-model",
+                Some(&"ab".repeat(32)),
+                &ChatRoutingHints::default(),
+            )
+            .await;
+
+        assert!(matches!(
+            result,
+            Err(CompletionError::HttpError {
+                status_code: 400,
+                ..
+            })
+        ));
     }
 
     #[tokio::test]

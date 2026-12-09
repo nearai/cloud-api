@@ -315,6 +315,7 @@ pub(super) struct Fleet {
     /// last discovery cycle. Empty means no restriction. A backend-count
     /// change clears this because the index-to-backend binding is then stale.
     backend_keys: Arc<RwLock<HashMap<String, Vec<usize>>>>,
+    pub(super) ephemeral_lookups: tokio::sync::Mutex<super::ephemeral::EphemeralLookupState>,
     // One observed ephemeral key per index and signing algorithm.
     pub(super) ephemeral_routes:
         RwLock<HashMap<(Option<usize>, super::ephemeral::ReceiptAlgorithm), String>>,
@@ -427,6 +428,7 @@ impl Fleet {
             prefix_loads: Arc::new(Mutex::new(HashMap::new())),
             backend_keys: Arc::new(RwLock::new(HashMap::new())),
             ephemeral_routes: RwLock::new(HashMap::new()),
+            ephemeral_lookups: tokio::sync::Mutex::new(Default::default()),
             known_backend_keys: Arc::new(RwLock::new(HashSet::new())),
             backend_hosts: Arc::new(ArcSwap::from_pointee(BackendHosts::default())),
             placement: ArcSwapOption::empty(),
@@ -1163,7 +1165,7 @@ impl Fleet {
         request: &PlacementRequest,
         empty_messages_hash: Option<&str>,
     ) -> Option<RouteLease> {
-        if let Some(lease) = self.try_place(messages, pinned_pub_key, request) {
+        if let Some(lease) = self.try_place(messages, pinned_pub_key, request, None) {
             return Some(lease);
         }
         let mut lease = if let Some(affinity) = &request.legacy_session_affinity {
@@ -1195,11 +1197,35 @@ impl Fleet {
         lease
     }
 
+    pub(super) fn reserve_ephemeral_index(
+        &self,
+        index: usize,
+        messages: &[crate::ChatMessage],
+        request: &PlacementRequest,
+    ) -> RouteLease {
+        if let Some(lease) = self.try_place(messages, None, request, Some(index)) {
+            return lease;
+        }
+
+        let mut lease = self.reserve_index(self.route_key(messages), index);
+        if let Some(handles) = self.placement.load().as_ref() {
+            if handles.any_host_publishes() {
+                lease.latency = Some(LeaseLatency::new(
+                    handles,
+                    latency_tags(None, request.size),
+                    request,
+                ));
+            }
+        }
+        lease
+    }
+
     fn try_place(
         &self,
         messages: &[crate::ChatMessage],
         pinned_pub_key: Option<&str>,
         request: &PlacementRequest,
+        required_index: Option<usize>,
     ) -> Option<RouteLease> {
         let guard = self.placement.load();
         let handles = guard.as_ref()?;
@@ -1231,9 +1257,31 @@ impl Fleet {
         // lock-free state (an `ArcSwap` load and this Fleet's own backend
         // map), independent of the placement ledger, so both are computed
         // before taking the ledger lock below.
-        let snapshot = handles.io.snapshot.load();
-        let incomplete = self.host_map_incomplete(&snapshot);
-        let host_stale = !incomplete && self.host_map_has_stale_host(&snapshot, now_ms);
+        let full_snapshot = handles.io.snapshot.load();
+        // A pinned key permits placement only among replicas on its own host.
+        let restricted;
+        let snapshot = if let Some(index) = required_index {
+            restricted = Snapshot {
+                built_ms: full_snapshot.built_ms,
+                replicas: full_snapshot
+                    .replicas
+                    .iter()
+                    .filter(|replica| self.index_for_host(&replica.slot.host, count) == Some(index))
+                    .cloned()
+                    .collect(),
+                routed: full_snapshot.routed.clone(),
+                routed_read_ms: full_snapshot.routed_read_ms,
+                pins: full_snapshot.pins.clone(),
+                disabled: full_snapshot.disabled,
+                host_boots: full_snapshot.host_boots.clone(),
+                host_reported_ms: full_snapshot.host_reported_ms.clone(),
+            };
+            &restricted
+        } else {
+            &**full_snapshot
+        };
+        let incomplete = self.host_map_incomplete(&full_snapshot);
+        let host_stale = !incomplete && self.host_map_has_stale_host(snapshot, now_ms);
 
         // One critical section from reading this node's own pending load to
         // reserving the chosen host in it, so concurrent requests on this
@@ -1246,10 +1294,10 @@ impl Fleet {
         // happen after the lock is released.
         let placed = {
             let mut ledger = lock(&self.placement_ledger);
-            let mine = mine_in(&ledger, now_s, &snapshot);
+            let mine = mine_in(&ledger, now_s, snapshot);
             let decision = handles
                 .placer
-                .place(&input, &snapshot, &mine, &mut rand::rng());
+                .place(&input, snapshot, &mine, &mut rand::rng());
             match decision {
                 // A busy/capped verdict is only as good as the picture it was
                 // made on: on a partial or stale picture it is demoted with the
@@ -1287,6 +1335,10 @@ impl Fleet {
                     pin_write,
                 } => match self.index_for_host(&slot.host, count) {
                     None => {
+                        demote(&mut record, LegacyReason::HostUnmapped);
+                        Err(record)
+                    }
+                    Some(index) if required_index.is_some_and(|required| required != index) => {
                         demote(&mut record, LegacyReason::HostUnmapped);
                         Err(record)
                     }

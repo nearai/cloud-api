@@ -3641,9 +3641,8 @@ impl InferenceProviderPool {
     /// re-appended and deduped by Arc pointer (`[fresh NEAR..] + [Chutes]`).
     ///
     /// This is **re-append only** and touches ONLY the models present in
-    /// `discovered`, so it is safe for a PARTIAL batch (e.g. the admin
-    /// `PATCH /v1/admin/models` runtime registration): models not in the batch are
-    /// untouched. The stale-prune of pinned ids that have *left* discovery lives in
+    /// `discovered`, so it is safe for a PARTIAL batch (a registration that names only
+    /// some models): models not in the batch are untouched. The stale-prune of pinned ids that have *left* discovery lives in
     /// [`Self::prune_stale_pinned`], which is complete-set-only.
     ///
     /// Pure (no I/O / no locks) so the merge logic is unit-testable.
@@ -3677,9 +3676,9 @@ impl InferenceProviderPool {
     /// counters so they don't linger as orphaned / `NoPubKeyProvider`-routable entries.
     ///
     /// MUST be called ONLY on the complete-discovery path (the periodic refresh via
-    /// [`Self::sync_inference_url_models`]), NEVER on a partial batch like the admin
-    /// `PATCH /v1/admin/models` runtime registration — otherwise it would reset
-    /// models merely absent from the batch to pinned-only.
+    /// [`Self::sync_inference_url_models`]), NEVER on a partial batch (a registration
+    /// that names only some models) — otherwise it would reset models merely absent
+    /// from the batch to pinned-only.
     async fn prune_stale_pinned(&self, complete_names: &std::collections::HashSet<String>) {
         let pinned_providers = self
             .pinned_providers
@@ -10523,9 +10522,8 @@ mod tests {
 
     /// The shared merge is re-append-only and PARTIAL-BATCH SAFE (review round 2,
     /// Pierre's blocking): it re-attaches pinned providers for the DISCOVERED models
-    /// and never emits/rebuilds a pinned id absent from this batch — so an admin
-    /// `PATCH /v1/admin/models` carrying a partial inference_url batch can't reset
-    /// unrelated NEAR+Chutes models to Chutes-only.
+    /// and never emits/rebuilds a pinned id absent from this batch — so a partial
+    /// inference_url batch can't reset unrelated NEAR+Chutes models to Chutes-only.
     #[test]
     fn merge_discovered_and_pinned_reappends_and_leaves_absent_pinned_untouched() {
         use inference_providers::mock::MockProvider;

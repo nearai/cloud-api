@@ -17,7 +17,8 @@
 //!
 //! A request that no dispatch loop reports (every route today: the provider pool fails over
 //! on its own, without reporting attempts) is one attempt, `a0`: the first usage it records is
-//! its final, priced at the route candidate whose provider type served it.
+//! its final, priced at the route candidate whose provider type served it (candidate 0, counted,
+//! when that is unknown).
 //!
 //! The telemetry record of the request is published when its last handle is dropped, after
 //! the response status is known.
@@ -38,7 +39,7 @@ use cloud_platform_events::v3::UsageRecord;
 use uuid::Uuid;
 
 use super::record::{self, AdmissionFacts, AttemptUsage, BuildError, Built};
-use super::{UsageSinkRouter, METRIC_CANCELLED_BILLED};
+use super::{UsageSinkRouter, METRIC_CANCELLED_BILLED, METRIC_SERVED_CANDIDATE_FALLBACK};
 
 /// Where a request was when its client went away.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -184,9 +185,8 @@ impl RequestUsage {
     ///
     /// `served` is the provider type the provider pool reports served the request. With no
     /// dispatch loop reporting attempts, the request is attempt `a0` and is priced at the
-    /// route candidate of that type ([`record::served_candidate`]), never at a candidate that
-    /// did not serve it: usage whose candidate is unknown is refused and the request ends
-    /// `not_billed`.
+    /// route candidate of that type ([`record::served_candidate`]); when that candidate is
+    /// unknown it is billed at candidate 0 and counted.
     pub fn record(
         &self,
         mut usage: AttemptUsage,
@@ -197,10 +197,7 @@ impl RequestUsage {
             return Err(RecordError::Closed);
         }
         if state.started.is_none() {
-            usage.candidate = Some(
-                record::served_candidate(&self.facts.allowed, served)
-                    .map_err(RecordError::Build)?,
-            );
+            usage.candidate = Some(self.served_candidate(served));
         }
         let attempt = state.started.unwrap_or(self.facts.first_attempt);
         if state.usage.contains_key(&attempt) {
@@ -338,11 +335,11 @@ impl RequestUsage {
             Product::Chat | Product::Completion | Product::Embedding
         );
         // With a dispatch loop the attempt names its candidate. Without one, which provider
-        // answered is not known here, so the estimate is billed only when every candidate is
-        // priced alike ([`record::served_candidate`] with no served type).
+        // answered is not known here: the estimate is priced as a request with no served type
+        // ([`Self::served_candidate`]).
         let k = match state.started {
             Some(_) => last.checked_sub(self.facts.first_attempt),
-            None => record::served_candidate(&self.facts.allowed, None).ok(),
+            None => Some(self.served_candidate(None)),
         };
         let Some(candidate) = k.and_then(|k| self.facts.allowed.route.get(usize::from(k))) else {
             return false;
@@ -360,6 +357,20 @@ impl RequestUsage {
         }
         state.usage.insert(last, usage);
         true
+    }
+
+    /// The route candidate a request no dispatch loop reports is priced at
+    /// ([`record::served_candidate`]), counting a fallback to candidate 0 by its reason.
+    fn served_candidate(&self, served: Option<cloud_platform_events::ServedProviderType>) -> u16 {
+        let (k, fallback) = record::served_candidate(&self.facts.allowed, served);
+        if let Some(reason) = fallback {
+            self.router.metrics.record_count(
+                METRIC_SERVED_CANDIDATE_FALLBACK,
+                1,
+                &[&format!("reason:{}", reason.label())],
+            );
+        }
+        k
     }
 
     /// Counts the cancelled request once, when its final is built.

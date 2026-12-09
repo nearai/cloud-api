@@ -9,7 +9,9 @@ use super::*;
 use crate::usage_sink::test_support::{
     candidate_type, chat_usage, facts, install_sink, telemetry_of, usage_of,
 };
-use crate::usage_sink::{Destination, MemorySink, METRIC_ATTEMPT_MISMATCH};
+use crate::usage_sink::{
+    Destination, MemorySink, METRIC_ATTEMPT_MISMATCH, METRIC_SERVED_CANDIDATE_FALLBACK,
+};
 
 /// The usage records published to `sink` so far, once `count` have arrived.
 async fn usage_records(sink: &MemorySink, count: usize) -> Vec<UsageRecord> {
@@ -120,26 +122,25 @@ async fn a_request_no_loop_reports_is_priced_at_the_candidate_that_served_it() {
 }
 
 #[tokio::test]
-async fn usage_whose_serving_candidate_is_unknown_is_never_priced() {
-    // Served by a provider type the route does not name, or with no served type reported
-    // while the candidates are priced differently: refused, and the request ends `not_billed`.
-    for served in [Some(candidate_type(3)), None] {
-        let installed = install_sink(1);
-        let usage = RequestUsage::new(installed.router.clone(), facts(2, 0, Tier::Headroom));
-        assert!(matches!(
-            usage.record(chat_usage(4_000_000, 9_000_000), served),
-            Err(RecordError::Build(record::BuildError::ServedCandidate))
-        ));
-        drop(usage);
-        let published = usage_records(&installed.sink, 1).await;
-        assert_eq!(published.len(), 1);
-        assert_eq!(published[0].payload.status, UsageStatus::NotBilled);
-        assert_eq!(published[0].payload.gross_nano, 0);
-    }
-    // One candidate: no served type is needed to know its price.
-    let single = served_record(1, None).await;
-    assert_eq!(single.payload.provider_id.as_deref(), Some("prov-0"));
-    assert_eq!(single.payload.status, UsageStatus::Ok);
+async fn usage_whose_serving_candidate_is_unknown_is_billed_at_candidate_0_and_counted() {
+    // Served by a provider type the route does not name: billed as usual, at candidate 0.
+    let installed = install_sink(1);
+    let usage = RequestUsage::new(installed.router.clone(), facts(2, 0, Tier::Headroom));
+    let records = usage
+        .record(chat_usage(4_000_000, 9_000_000), Some(candidate_type(3)))
+        .unwrap();
+    publish(&installed.router, records).await;
+    let published = usage_records(&installed.sink, 1).await;
+    assert_eq!(published[0].payload.status, UsageStatus::Ok);
+    assert_eq!(published[0].payload.provider_id.as_deref(), Some("prov-0"));
+    let fallbacks: Vec<_> = installed
+        .metrics
+        .get_metrics()
+        .into_iter()
+        .filter(|m| m.name == METRIC_SERVED_CANDIDATE_FALLBACK)
+        .collect();
+    assert_eq!(fallbacks.len(), 1);
+    assert_eq!(fallbacks[0].tags, vec!["reason:no_match".to_string()]);
 }
 
 #[tokio::test]

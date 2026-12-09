@@ -181,16 +181,39 @@ pub struct AttemptUsage {
     pub candidate: Option<u16>,
 }
 
-/// The route candidate that served a request no dispatch loop reports, by the provider type
-/// the provider pool says served it (`None` when the route did not report one). The request
-/// is priced at that candidate's list. Candidates of the served type that share one price
-/// list are equivalent for pricing and the first is taken; when the route has no candidate of
-/// the served type, or its candidates of that type are priced differently, which one served
-/// is unknown and the usage is not priced as any of them ([`BuildError::ServedCandidate`]).
+/// Why a request no dispatch loop reports was priced at route candidate 0 rather than at the
+/// candidate that served it. A metric label; never carries an id or content.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CandidateFallback {
+    /// The route reported no served provider type, and the candidates are priced differently.
+    NoServedType,
+    /// The route names no candidate of the served provider type.
+    NoMatch,
+    /// Several candidates of the served provider type are priced differently.
+    Ambiguous,
+}
+
+impl CandidateFallback {
+    /// A metric label value.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NoServedType => "no_served_type",
+            Self::NoMatch => "no_match",
+            Self::Ambiguous => "ambiguous",
+        }
+    }
+}
+
+/// The route candidate a request no dispatch loop reports is priced at, by the provider type
+/// the provider pool says served it (`None` when the route did not report one). Candidates of
+/// the served type (every candidate, with no served type) that share one price list are
+/// equivalent, and the first is taken. Otherwise which candidate served is unknown: the
+/// request is still billed, at candidate 0, and the reason is returned for a counter, so a
+/// mismatch between the route and the pool never fails a request or drops its billing.
 pub fn served_candidate(
     allowed: &AdmitAllowed,
     served: Option<ev::ServedProviderType>,
-) -> Result<u16, BuildError> {
+) -> (u16, Option<CandidateFallback>) {
     let prices = |candidate: &ev::admit::RouteCandidate| {
         allowed.admission.prices.get(candidate.price_idx as usize)
     };
@@ -199,12 +222,21 @@ pub fn served_candidate(
         .iter()
         .enumerate()
         .filter(|(_, candidate)| served.is_none_or(|ty| candidate.provider_type == ty));
-    let (k, first) = matching.next().ok_or(BuildError::ServedCandidate)?;
-    let list = prices(first).ok_or(BuildError::Attempt)?;
-    if matching.any(|(_, other)| prices(other) != Some(list)) {
-        return Err(BuildError::ServedCandidate);
+    let Some((k, first)) = matching.next() else {
+        return (0, Some(CandidateFallback::NoMatch));
+    };
+    let list = prices(first);
+    if matching.any(|(_, other)| prices(other) != list) {
+        let reason = match served {
+            Some(_) => CandidateFallback::Ambiguous,
+            None => CandidateFallback::NoServedType,
+        };
+        return (0, Some(reason));
     }
-    u16::try_from(k).map_err(|_| BuildError::Attempt)
+    match u16::try_from(k) {
+        Ok(k) => (k, None),
+        Err(_) => (0, Some(CandidateFallback::Ambiguous)),
+    }
 }
 
 /// The events crate's name for a provider type the pool reports.
@@ -394,9 +426,6 @@ impl AttemptUsage {
 pub enum BuildError {
     /// The attempt is not one of the admission's route candidates.
     Attempt,
-    /// The route names no candidate that matches the provider that served the request, or
-    /// several that are priced differently.
-    ServedCandidate,
     /// A price does not fit, or the gross overflows.
     Overflow,
     /// The record could not be encoded.
@@ -418,7 +447,6 @@ impl BuildError {
     pub fn kind(&self) -> &'static str {
         match self {
             Self::Attempt => "attempt",
-            Self::ServedCandidate => "served_candidate",
             Self::Overflow => "overflow",
             Self::Encode => "encode",
             Self::TooLarge => "too_large",

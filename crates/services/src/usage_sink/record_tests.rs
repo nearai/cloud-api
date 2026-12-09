@@ -572,22 +572,27 @@ fn a_companion_is_at_the_admitted_attempt_and_never_touches_the_reservation() {
 }
 
 #[test]
-fn served_candidate_takes_the_first_of_a_type_only_when_its_price_is_unambiguous() {
+fn served_candidate_is_the_unambiguous_match_or_candidate_0_with_a_reason() {
     use cloud_platform_events::ServedProviderType as Ty;
+    use CandidateFallback::*;
+    let single = facts(1, 0, Tier::Headroom);
     let mut facts = facts(3, 0, Tier::Headroom);
     let allowed = &mut facts.allowed;
     allowed.route[2].provider_type = Ty::Chutes;
-    // Two Chutes candidates priced differently: which one served is unknown.
+    assert_eq!(served_candidate(allowed, Some(Ty::Vllm)), (0, None));
+    // Two Chutes candidates priced differently, a type the route lacks, no type reported.
     assert_eq!(
         served_candidate(allowed, Some(Ty::Chutes)),
-        Err(BuildError::ServedCandidate)
+        (0, Some(Ambiguous))
     );
-    assert_eq!(served_candidate(allowed, Some(Ty::Vllm)), Ok(0));
     assert_eq!(
         served_candidate(allowed, Some(Ty::External)),
-        Err(BuildError::ServedCandidate)
+        (0, Some(NoMatch))
     );
+    assert_eq!(served_candidate(allowed, None), (0, Some(NoServedType)));
     // Priced alike, they are equivalent: the first is taken.
     allowed.route[2].price_idx = 1;
-    assert_eq!(served_candidate(allowed, Some(Ty::Chutes)), Ok(1));
+    assert_eq!(served_candidate(allowed, Some(Ty::Chutes)), (1, None));
+    // Every candidate priced alike: no served type is needed.
+    assert_eq!(served_candidate(&single.allowed, None), (0, None));
 }

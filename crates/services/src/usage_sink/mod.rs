@@ -67,6 +67,9 @@ pub const METRIC_RECORD_REFUSED: &str = "cloud_api.usage_sink.record_refused";
 /// An attempt the dispatch loop reported billed with no usage recorded, or the reverse, by
 /// `reported` (`billed`, `unbilled`).
 pub const METRIC_ATTEMPT_MISMATCH: &str = "cloud_api.usage_sink.attempt_mismatch";
+/// A request billed at route candidate 0 because the candidate that served it is unknown, by
+/// `reason` (`no_served_type`, `no_match`, `ambiguous`). The request is billed as usual.
+pub const METRIC_SERVED_CANDIDATE_FALLBACK: &str = "cloud_api.usage_sink.served_candidate_fallback";
 
 /// A request whose client went away, billed when its final was built, by `kind`
 /// (`pre_first_byte`, `non_streaming`, `mid_stream`) and `basis` (`provider`: the usage its

@@ -14542,18 +14542,19 @@ mod tests {
         );
         pool.register_pinned_secondary_provider(model.to_string(), chutes, None)
             .await;
-        let admitted = |types: &[Ty]| {
+        let admitted = |types: &[Ty], fallback: bool| {
             let mut facts = facts(types.len() as u32, 0, Tier::Headroom);
+            facts.allowed.dispatch.fallback_enabled = fallback;
             for (candidate, ty) in facts.allowed.route.iter_mut().zip(types) {
                 candidate.provider_type = *ty;
             }
             crate::usage_sink::request_usage(facts)
         };
-        let sources = |types: &'static [Ty]| {
+        let sources = |types: &'static [Ty], fallback: bool| {
             let pool = &pool;
             async move {
                 crate::usage_sink::with_request_usage(
-                    admitted(types),
+                    admitted(types, fallback),
                     pool.get_providers_with_fallback(model, None, &ChatRoutingHints::default()),
                 )
                 .await
@@ -14564,17 +14565,23 @@ mod tests {
             }
         };
 
-        // One candidate: no fallback, so the registered fallback is left out.
-        assert_eq!(sources(&[Ty::Vllm]).await, vec![ProviderSource::Vllm]);
+        // No fallback flag: the registered fallback is left out, whatever the route's length.
+        assert_eq!(
+            sources(&[Ty::Vllm], false).await,
+            vec![ProviderSource::Vllm]
+        );
+        let mut two = sources(&[Ty::Vllm, Ty::External], false).await;
+        two.sort_by_key(|s| s.as_str());
+        assert_eq!(two, vec![ProviderSource::Vllm]);
         // Fallback allowed: the registered fallback joins the fleet the route names.
-        let mut both = sources(&[Ty::Vllm, Ty::External]).await;
+        let mut both = sources(&[Ty::Vllm], true).await;
         both.sort_by_key(|s| s.as_str());
         assert_eq!(both, vec![ProviderSource::Chutes, ProviderSource::Vllm]);
         // A route that names no candidate of the fleet's type: nothing is dispatched.
-        assert!(sources(&[Ty::External]).await.is_empty());
+        assert!(sources(&[Ty::External], false).await.is_empty());
 
         let pinned = crate::usage_sink::with_request_usage(
-            admitted(&[Ty::External]),
+            admitted(&[Ty::External], true),
             pool.resolve_ephemeral_provider(
                 model,
                 Some(&"ab".repeat(32)),

@@ -249,6 +249,19 @@ impl Fleet {
         query: &ReportQuery,
         routing_key: Option<&str>,
     ) -> Result<Vec<Map<String, Value>>, AttestationError> {
+        // Public ephemeral collection owns its deadline so completed reports survive it.
+        if query.key_mode.is_some() && routing_key.is_none() {
+            return self
+                .collect_indexed_reports_inner(
+                    parts,
+                    count_client,
+                    model_client,
+                    query,
+                    routing_key,
+                )
+                .await;
+        }
+
         tokio::time::timeout(
             self.config.control_timeout(),
             self.collect_indexed_reports_inner(
@@ -271,8 +284,12 @@ impl Fleet {
         query: &ReportQuery,
         routing_key: Option<&str>,
     ) -> Result<Vec<Map<String, Value>>, AttestationError> {
+        let deadline = tokio::time::Instant::now() + self.config.control_timeout();
+        let timed_out = || AttestationError::FetchError("Attestation collection timed out".into());
         let generation = query.key_mode.map(|_| self.current_count_generation());
-        let count = read_backend_count(count_client, parts).await?;
+        let count = tokio::time::timeout_at(deadline, read_backend_count(count_client, parts))
+            .await
+            .map_err(|_| timed_out())??;
         if count == 0 {
             return Err(AttestationError::ProviderNotFound(query.model.clone()));
         }
@@ -321,6 +338,7 @@ impl Fleet {
                     }
                 }
             }
+
             if found.is_empty() {
                 if let Some(error) = first_error {
                     return Err(error);
@@ -328,10 +346,20 @@ impl Fleet {
             }
             found
         } else if query.key_mode.is_some() {
-            let mut pending = requests.buffered(COLLECTION_CONCURRENCY);
+            let mut pending = requests.buffer_unordered(COLLECTION_CONCURRENCY);
             let mut found = Vec::new();
             let mut first_error = None;
-            while let Some(result) = pending.next().await {
+
+            loop {
+                let result = match tokio::time::timeout_at(deadline, pending.next()).await {
+                    Ok(Some(result)) => result,
+                    Ok(None) => break,
+                    Err(_) => {
+                        first_error.get_or_insert_with(timed_out);
+                        break;
+                    }
+                };
+
                 match result {
                     Ok(Some(report)) => found.push(report),
                     Ok(None) => {}
@@ -340,11 +368,15 @@ impl Fleet {
                     }
                 }
             }
+
             if found.is_empty() {
                 if let Some(error) = first_error {
                     return Err(error);
                 }
             }
+
+            // Completion order must not change the public report ordering.
+            found.sort_by_key(|(index, _)| *index);
             found
         } else {
             let reports: Vec<_> = requests
@@ -358,7 +390,10 @@ impl Fleet {
         // Public ephemeral discovery can still return independently verifiable
         // reports. Equal counts cannot rule out same-size replacement.
         let public_ephemeral = query.key_mode.is_some() && routing_key.is_none();
-        let rechecked_count = read_backend_count(count_client, parts).await;
+        let rechecked_count =
+            tokio::time::timeout_at(deadline, read_backend_count(count_client, parts))
+                .await
+                .unwrap_or_else(|_| Err(timed_out()));
         let count_stable = matches!(&rechecked_count, Ok(value) if *value == count);
         if !public_ephemeral {
             let rechecked_count = rechecked_count.map_err(|error| {

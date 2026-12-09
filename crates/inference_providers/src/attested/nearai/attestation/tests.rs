@@ -528,3 +528,84 @@ async fn ephemeral_public_collection_with_only_legacy_reports_returns_provider_u
         matches!(result, Err(AttestationError::ProviderNotFound(model)) if model == "test/model")
     );
 }
+
+#[tokio::test]
+async fn ephemeral_public_collection_preserves_success_at_deadline_in_both_orders() {
+    for slow_index in [0, 1] {
+        let server = MockServer::start().await;
+        count_mock(&server, 2).await;
+
+        for index in 0..2 {
+            let delay = if index == slow_index {
+                Duration::from_secs(3)
+            } else {
+                Duration::from_millis(20)
+            };
+            Mock::given(path("/v1/attestation/report"))
+                .and(header(
+                    "host",
+                    format!("model-i{index}.mock.test:{}", server.address().port()),
+                ))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({
+                            "key_mode": "ephemeral",
+                            "model_name": "test/model",
+                            "signing_algo": "ed25519",
+                            "signing_public_key": "ab".repeat(32),
+                            "intel_quote": format!("quote-{index}"),
+                        }))
+                        .set_delay(delay),
+                )
+                .mount(&server)
+                .await;
+        }
+
+        let (mut provider, client, parts) = harness(&server);
+        Arc::get_mut(&mut provider.fleet)
+            .unwrap()
+            .config
+            .control_timeout_seconds = 1;
+        let query =
+            ReportQuery::ephemeral("test/model".into(), "ed25519".into(), "aa".repeat(32), None);
+
+        let reports = provider
+            .fleet
+            .collect_indexed_reports(&parts, &client, &client, &query, None)
+            .await
+            .unwrap();
+
+        assert_eq!(reports.len(), 1);
+        assert_eq!(
+            reports[0]["intel_quote"],
+            format!("quote-{}", 1 - slow_index)
+        );
+        // The deadline prevents confirming membership, so do not cache indices.
+        assert!(provider.fleet.ephemeral_routes.read().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn ephemeral_public_collection_without_success_returns_collection_error() {
+    let server = MockServer::start().await;
+    count_mock(&server, 1).await;
+    Mock::given(path("/v1/attestation/report"))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(3)))
+        .mount(&server)
+        .await;
+
+    let (mut provider, client, parts) = harness(&server);
+    Arc::get_mut(&mut provider.fleet)
+        .unwrap()
+        .config
+        .control_timeout_seconds = 1;
+    let query =
+        ReportQuery::ephemeral("test/model".into(), "ed25519".into(), "aa".repeat(32), None);
+
+    let result = provider
+        .fleet
+        .collect_indexed_reports(&parts, &client, &client, &query, None)
+        .await;
+
+    assert!(matches!(result, Err(AttestationError::FetchError(_))));
+}

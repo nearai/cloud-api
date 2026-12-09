@@ -774,3 +774,59 @@ async fn a_full_refresh_forgets_boundaries_of_models_it_no_longer_lists() {
     .await;
     assert_eq!(pool.long_context_base_capacity(lingering), None);
 }
+
+#[tokio::test]
+async fn attestation_selection_filters_a_consistent_catalog_snapshot() {
+    let pool = InferenceProviderPool::new(None, ExternalProvidersConfig::default());
+    let base = Arc::new(MockProvider::new_accept_all().with_tier(ProviderTier::Near));
+    let long = Arc::new(MockProvider::new_accept_all().with_tier(ProviderTier::Near));
+    register(
+        &pool,
+        MODEL,
+        &[(&base, Some(BASE_CAPACITY)), (&long, Some(LONG_CAPACITY))],
+    )
+    .await;
+    configure_tiers(&pool, MODEL);
+
+    let restricted = pool
+        .attestation_providers_for_model(MODEL, false, false)
+        .await
+        .unwrap();
+    let full = pool
+        .attestation_providers_for_model(MODEL, true, false)
+        .await
+        .unwrap();
+
+    assert_eq!(restricted.len(), 1);
+    assert_eq!(full.len(), 2);
+    let ephemeral = pool
+        .attestation_providers_for_model(MODEL, true, true)
+        .await
+        .unwrap();
+    assert_eq!(ephemeral.len(), 1);
+    assert!(Arc::ptr_eq(&ephemeral[0], &full[1]));
+    let ephemeral_base = pool
+        .attestation_providers_for_model(MODEL, false, true)
+        .await
+        .unwrap();
+    assert_eq!(ephemeral_base.len(), 1);
+    assert!(Arc::ptr_eq(&ephemeral_base[0], &full[0]));
+
+    assert!(Arc::ptr_eq(&restricted[0], &full[0]));
+
+    // Publish a single-tier mapping and its boundary under the same write guard.
+    {
+        let mut mappings = pool.provider_mappings.write().await;
+        mappings
+            .model_to_providers
+            .insert(MODEL.into(), vec![full[0].clone()]);
+        pool.long_context_boundaries.write().unwrap().remove(MODEL);
+    }
+
+    let refreshed = pool
+        .attestation_providers_for_model(MODEL, false, false)
+        .await
+        .unwrap();
+    assert_eq!(refreshed.len(), 1);
+    assert!(Arc::ptr_eq(&refreshed[0], &full[0]));
+}

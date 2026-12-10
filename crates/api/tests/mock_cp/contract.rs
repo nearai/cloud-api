@@ -44,7 +44,7 @@ const MAX_SAFE: i64 = (1 << 53) - 1;
 const QUEUE_MESSAGE_LIMIT: usize = 262_144;
 
 fn hello() -> Value {
-    json!({"model": MODEL, "messages": [{"role": "user", "content": "Hello"}]})
+    json!({"model": MODEL, "max_tokens": 16, "messages": [{"role": "user", "content": "Hello"}]})
 }
 
 fn client(cp: &MockCp) -> Arc<CpClient> {

@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
 
 fn hello() -> Value {
-    json!({"model": MODEL, "messages": [{"role": "user", "content": "Hello"}]})
+    json!({"model": MODEL, "max_tokens": 16, "messages": [{"role": "user", "content": "Hello"}]})
 }
 
 /// The `Inference-Id` a response carries is the `request_id` of the usage record it bills, and

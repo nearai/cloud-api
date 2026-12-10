@@ -9,6 +9,7 @@ description.workspace = true
 [dependencies]
 services = { path = "../services" }
 async-trait = "0.1"
+cloud-platform-events = { git = "https://github.com/nearai/cloud-platform-events", tag = "v3.3.1" }
 bytes = "1.11"
 jiff = { version = "0.2.46", default-features = false, features = ["std", "serde"] }
 reqwest = { version = "0.12", features = ["json"] }
@@ -22,5 +23,7 @@ uuid = { version = "1.23", features = ["v4", "serde"] }
 anyhow = "1.0"
 
 [dev-dependencies]
+arc-swap = "1.9.1"
+inference_providers = { path = "../inference_providers" }
 wiremock = "0.6"
 tokio = { version = "1", features = ["full", "test-util"] }

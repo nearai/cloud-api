@@ -80,7 +80,7 @@ use tracing::{debug, info, warn};
 
 mod context_routing;
 pub(crate) use context_routing::estimate_input_with;
-pub use context_routing::expand_inference_endpoints;
+pub use context_routing::{body_requirement, expand_inference_endpoints};
 mod long_context_gate;
 pub use long_context_gate::limit_message as long_context_limit_message;
 
@@ -1128,7 +1128,8 @@ pub struct InferenceProviderPool {
     /// loads a stored setting, and for good when placement is off.
     placement_tuning: Arc<arc_swap::ArcSwap<placement::Tuning>>,
     /// Attested third-party sources an admin has switched off (admin setting
-    /// `attested_3p`). Chat routing and attestation reports skip them.
+    /// `attested_3p`). Chat routing and attestation reports skip them. Empty here; the
+    /// runtime settings seed it closed until the first served value is applied.
     attested_3p_disabled: Arc<arc_swap::ArcSwap<inference_providers::DisabledSources>>,
     /// Providers explicitly registered as fallbacks, keyed by model id. This
     /// role is configuration metadata rather than an inference from whichever
@@ -2990,13 +2991,31 @@ impl InferenceProviderPool {
             providers
         };
 
-        let providers = if hints.fallback_disabled {
+        // An admitted request is served only by what its route allows: a provider whose type
+        // a route candidate names, or a provider registered as a fallback for the model when
+        // the route allows fallback (an attested third party behind the platform's own fleet
+        // is such a fallback; the route lists catalog rows, not it). The route's fallback
+        // permission holds on every path, not only where the caller passes it as a hint.
+        let route = crate::usage_sink::admitted_route();
+        let fallback_disabled =
+            hints.fallback_disabled || route.as_ref().is_some_and(|route| !route.fallback);
+        let providers = if fallback_disabled {
             providers
                 .into_iter()
                 .filter(|candidate| !self.is_registered_fallback_provider(model_id, candidate))
                 .collect()
         } else {
             providers
+        };
+        let providers = match &route {
+            Some(route) => providers
+                .into_iter()
+                .filter(|candidate| {
+                    route.names(candidate.provider_source())
+                        || self.is_registered_fallback_provider(model_id, candidate)
+                })
+                .collect(),
+            None => providers,
         };
 
         let providers = self.drop_disabled_sources(providers);
@@ -3622,9 +3641,8 @@ impl InferenceProviderPool {
     /// re-appended and deduped by Arc pointer (`[fresh NEAR..] + [Chutes]`).
     ///
     /// This is **re-append only** and touches ONLY the models present in
-    /// `discovered`, so it is safe for a PARTIAL batch (e.g. the admin
-    /// `PATCH /v1/admin/models` runtime registration): models not in the batch are
-    /// untouched. The stale-prune of pinned ids that have *left* discovery lives in
+    /// `discovered`, so it is safe for a PARTIAL batch (a registration that names only
+    /// some models): models not in the batch are untouched. The stale-prune of pinned ids that have *left* discovery lives in
     /// [`Self::prune_stale_pinned`], which is complete-set-only.
     ///
     /// Pure (no I/O / no locks) so the merge logic is unit-testable.
@@ -3658,9 +3676,9 @@ impl InferenceProviderPool {
     /// counters so they don't linger as orphaned / `NoPubKeyProvider`-routable entries.
     ///
     /// MUST be called ONLY on the complete-discovery path (the periodic refresh via
-    /// [`Self::sync_inference_url_models`]), NEVER on a partial batch like the admin
-    /// `PATCH /v1/admin/models` runtime registration — otherwise it would reset
-    /// models merely absent from the batch to pinned-only.
+    /// [`Self::sync_inference_url_models`]), NEVER on a partial batch (a registration
+    /// that names only some models) — otherwise it would reset models merely absent
+    /// from the batch to pinned-only.
     async fn prune_stale_pinned(&self, complete_names: &std::collections::HashSet<String>) {
         let pinned_providers = self
             .pinned_providers
@@ -4114,7 +4132,12 @@ impl InferenceProviderPool {
                 );
 
                 // Admission failures are local: do not retry them as provider failures.
-                let dispatch = || provider_fn(provider.clone());
+                let dispatch = || {
+                    // From here a cancel by the client is owed to the provider.
+                    crate::usage_sink::sent_to(provider.provider_source());
+                    crate::usage_sink::mark_dispatched();
+                    provider_fn(provider.clone())
+                };
                 let result = if operation.requires_admission() {
                     crate::usage::budget::run_provider_attempt(provider.provider_source(), dispatch)
                         .await
@@ -5797,6 +5820,7 @@ impl InferenceProviderPool {
         // Try reranking with each provider (with fallback)
         let mut last_error: Option<RerankError> = None;
         for provider in providers {
+            crate::usage_sink::sent_to(provider.provider_source());
             match provider.rerank(params.clone()).await {
                 Ok(response) => {
                     tracing::info!(
@@ -5953,6 +5977,7 @@ impl InferenceProviderPool {
         // Try with each provider (with fallback)
         let mut last_error: Option<inference_providers::EmbeddingError> = None;
         for provider in providers {
+            crate::usage_sink::sent_to(provider.provider_source());
             match provider.embeddings_raw(body.clone(), extra.clone()).await {
                 Ok(response) => {
                     tracing::info!(model = %model, "Embeddings completed successfully");
@@ -6112,6 +6137,7 @@ impl InferenceProviderPool {
         crate::usage::budget::before_attempt()
             .await
             .map_err(crate::usage::budget::completion_error)?;
+        crate::usage_sink::sent_to(provider.provider_source());
         let response = provider.responses_raw(body).await;
         if response.is_err() {
             inference_providers::retry_admission::attempt_failed().await;
@@ -6147,6 +6173,7 @@ impl InferenceProviderPool {
                 }
             })?;
         }
+        crate::usage_sink::sent_to(provider.provider_source());
         let response = provider.anthropic_raw(request).await;
         if response.is_err() {
             inference_providers::retry_admission::attempt_failed().await;
@@ -6190,6 +6217,7 @@ impl InferenceProviderPool {
         let mut overloaded = None;
         let mut client_error = None;
         for provider in providers {
+            crate::usage_sink::sent_to(provider.provider_source());
             match provider
                 .privacy_classify_raw(body.clone(), extra.clone())
                 .await
@@ -6304,6 +6332,7 @@ impl InferenceProviderPool {
         // Try scoring with each provider (with fallback)
         let mut last_error: Option<inference_providers::ScoreError> = None;
         for provider in providers {
+            crate::usage_sink::sent_to(provider.provider_source());
             match provider.score(params.clone(), request_hash.clone()).await {
                 Ok(response) => {
                     tracing::info!(
@@ -6465,7 +6494,7 @@ impl InferenceProviderPool {
             );
             return Err(
                 "providerConfig.api_key is the redaction placeholder \"***\", not a key; \
-                 set the real key with the admin API's PATCH /v1/admin/models"
+                 set the real key in the model's provider configuration"
                     .to_string(),
             );
         }
@@ -10493,9 +10522,8 @@ mod tests {
 
     /// The shared merge is re-append-only and PARTIAL-BATCH SAFE (review round 2,
     /// Pierre's blocking): it re-attaches pinned providers for the DISCOVERED models
-    /// and never emits/rebuilds a pinned id absent from this batch — so an admin
-    /// `PATCH /v1/admin/models` carrying a partial inference_url batch can't reset
-    /// unrelated NEAR+Chutes models to Chutes-only.
+    /// and never emits/rebuilds a pinned id absent from this batch — so a partial
+    /// inference_url batch can't reset unrelated NEAR+Chutes models to Chutes-only.
     #[test]
     fn merge_discovered_and_pinned_reappends_and_leaves_absent_pinned_untouched() {
         use inference_providers::mock::MockProvider;
@@ -14485,6 +14513,89 @@ mod tests {
                 .any(|tag| tag.contains("overloaded")),
             "provider-attempt metric tags must not include raw provider errors: {attempt_metrics:?}"
         );
+    }
+
+    /// An admitted request reaches only the providers its route allows: a provider whose type
+    /// a candidate names, and a registered fallback only when the route allows fallback, on
+    /// every path. A pinned (ephemeral) request whose route names no NEAR type is refused
+    /// before any key discovery.
+    #[tokio::test]
+    async fn an_admitted_request_is_dispatched_only_to_providers_its_route_allows() {
+        use crate::usage_sink::test_support::{facts, install_sink};
+        use cloud_platform_events::registry::Tier;
+        use cloud_platform_events::ServedProviderType as Ty;
+        use inference_providers::{MockProvider, ProviderSource};
+
+        let _installed = install_sink(1);
+        let model = "test-model";
+        let pool = InferenceProviderPool::new(None, ExternalProvidersConfig::default());
+        let near = Arc::new(
+            MockProvider::new_accept_all()
+                .with_tier(inference_providers::ProviderTier::Near)
+                .with_provider_source(ProviderSource::Vllm),
+        );
+        pool.register_provider(model.to_string(), near).await;
+        let chutes = Arc::new(
+            MockProvider::new_accept_all()
+                .with_tier(inference_providers::ProviderTier::Attested3p)
+                .with_provider_source(ProviderSource::Chutes),
+        );
+        pool.register_pinned_secondary_provider(model.to_string(), chutes, None)
+            .await;
+        let admitted = |types: &[Ty], fallback: bool| {
+            let mut facts = facts(types.len() as u32, 0, Tier::Headroom);
+            facts.allowed.dispatch.fallback_enabled = fallback;
+            for (candidate, ty) in facts.allowed.route.iter_mut().zip(types) {
+                candidate.provider_type = *ty;
+            }
+            crate::usage_sink::request_usage(facts)
+        };
+        let sources = |types: &'static [Ty], fallback: bool| {
+            let pool = &pool;
+            async move {
+                crate::usage_sink::with_request_usage(
+                    admitted(types, fallback),
+                    pool.get_providers_with_fallback(model, None, &ChatRoutingHints::default()),
+                )
+                .await
+                .unwrap_or_default()
+                .iter()
+                .map(|p| p.provider_source())
+                .collect::<Vec<_>>()
+            }
+        };
+
+        // No fallback flag: the registered fallback is left out, whatever the route's length.
+        assert_eq!(
+            sources(&[Ty::Vllm], false).await,
+            vec![ProviderSource::Vllm]
+        );
+        let mut two = sources(&[Ty::Vllm, Ty::External], false).await;
+        two.sort_by_key(|s| s.as_str());
+        assert_eq!(two, vec![ProviderSource::Vllm]);
+        // Fallback allowed: the registered fallback joins the fleet the route names.
+        let mut both = sources(&[Ty::Vllm], true).await;
+        both.sort_by_key(|s| s.as_str());
+        assert_eq!(both, vec![ProviderSource::Chutes, ProviderSource::Vllm]);
+        // A route that names no candidate of the fleet's type: nothing is dispatched.
+        assert!(sources(&[Ty::External], false).await.is_empty());
+
+        let pinned = crate::usage_sink::with_request_usage(
+            admitted(&[Ty::External], true),
+            pool.resolve_ephemeral_provider(
+                model,
+                Some(&"ab".repeat(32)),
+                &ChatRoutingHints::default(),
+            ),
+        )
+        .await;
+        assert!(matches!(
+            pinned,
+            Err(CompletionError::HttpError {
+                status_code: 400,
+                ..
+            })
+        ));
     }
 
     #[tokio::test]

@@ -170,7 +170,7 @@ mod rerank_response_options_tests {
     tag = "Rerank",
     request_body = crate::models::RerankRequest,
     responses(
-        (status = 200, description = "Successful rerank", body = crate::models::RerankResponse, headers(("Inference-Id" = String, description = "Billing UUID of the request, usable with /v1/billing/costs"))),
+        (status = 200, description = "Successful rerank", body = crate::models::RerankResponse, headers(("Inference-Id" = String, description = "Request id of the call, the same value as x-request-id"))),
         (status = 400, description = "Invalid request (empty documents, invalid model, etc.)", body = ErrorResponse),
         (status = 401, description = "Unauthorized (missing or invalid API key)", body = ErrorResponse),
         (status = 404, description = "Model not found", body = ErrorResponse),
@@ -189,8 +189,8 @@ pub async fn rerank(
 ) -> axum::response::Response {
     requested_model.set(&request.model);
     debug!(
-        "Rerank request: model={}, org={}, workspace={}",
-        request.model, api_key.organization.id, api_key.workspace.id.0
+        "Rerank request: org={}, workspace={}",
+        api_key.organization.id, api_key.workspace.id.0
     );
 
     // Extract and validate encryption headers before body validation so E2EE v4
@@ -344,8 +344,10 @@ pub async fn rerank(
                 Err(response) => return *response,
             };
 
-            let minted_inference_id = services::usage_sink::mint();
-            let inference_id = minted_inference_id.unwrap_or_else(uuid::Uuid::new_v4);
+            let usage_ticket = services::usage_sink::ticket();
+            let inference_id = usage_ticket
+                .as_ref()
+                .map_or_else(uuid::Uuid::new_v4, |ticket| ticket.request_id());
             let usage_request = services::usage::RecordUsageServiceRequest {
                 input_tokens: token_count,
                 inference_id: Some(inference_id),
@@ -366,7 +368,7 @@ pub async fn rerank(
             if services::usage_sink::record(
                 app_state.usage_service.as_ref(),
                 usage_request,
-                minted_inference_id,
+                usage_ticket,
                 &model.model_name,
             )
             .await
@@ -385,7 +387,7 @@ pub async fn rerank(
                     .into_response();
             }
 
-            let http_response = if response.encrypted_response.is_some() {
+            if response.encrypted_response.is_some() {
                 if let Some(raw_bytes) = response.raw_bytes {
                     Response::builder()
                         .status(StatusCode::OK)
@@ -397,8 +399,7 @@ pub async fn rerank(
                 }
             } else {
                 (StatusCode::OK, ResponseJson(response)).into_response()
-            };
-            with_billing_inference_id(http_response, inference_id)
+            }
         }
         Err(e) => {
             if let services::completions::ports::CompletionError::E2eeReplay(msg) = e {

@@ -139,9 +139,7 @@ fn response(
     let mut response = Response::new(body);
     *response.status_mut() = status;
     for (name, value) in upstream_headers {
-        if let Some(name) =
-            name.filter(|n| matches!(n.as_str(), "content-type" | "x-request-id" | "retry-after"))
-        {
+        if let Some(name) = name.filter(|n| matches!(n.as_str(), "content-type" | "retry-after")) {
             response.headers_mut().insert(name, value);
         }
     }

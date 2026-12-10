@@ -7,7 +7,7 @@ SGLang waiting queue. The default is `0`; the supported range is `-1000` through
 
 ## Setting the priority
 
-The priority is set through the admin API (`GET`/`PATCH /v1/admin/organizations/{org_id}/priority`,
+The priority is set through cloud-platform's admin API (`GET`/`PATCH /v1/admin/organizations/{org_id}/priority`,
 range `-1000` to `1000`, `0` restores the default). Cloud API only reads it. The value is stored
 separately from organization JSON settings and omitted from customer-facing responses.
 

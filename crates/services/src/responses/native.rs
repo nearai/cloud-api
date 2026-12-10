@@ -196,7 +196,7 @@ impl NativeResponsesService {
                 }
                 _ => NativeResponsesError::Provider("Native OpenAI Responses request failed"),
             })?;
-        let minted = crate::usage_sink::mint();
+        let ticket = crate::usage_sink::ticket();
         let billing = Billing {
             budget_id: budget
                 .id()
@@ -204,8 +204,10 @@ impl NativeResponsesService {
                 .map_err(|_| NativeResponsesError::Internal("Missing budget reservation"))?,
             usage_service: self.usage_service.clone(),
             attestation_service: self.attestation_service.clone(),
-            inference_id: minted.unwrap_or_else(Uuid::new_v4),
-            minted,
+            inference_id: ticket
+                .as_ref()
+                .map_or_else(Uuid::new_v4, |ticket| ticket.request_id()),
+            ticket,
             request_hash: context.request_hash,
             organization_id: context.organization_id,
             workspace_id: context.workspace_id,
@@ -219,6 +221,7 @@ impl NativeResponsesService {
             },
             attribution,
             caller: None,
+            request_id: None,
         };
         account(upstream, stream, billing, guard).await
     }
@@ -267,10 +270,10 @@ struct Billing {
     budget_id: Option<Uuid>,
     usage_service: Arc<dyn UsageServiceTrait + Send + Sync>,
     attestation_service: Arc<dyn AttestationServiceTrait>,
-    /// Generated per request; the usage row is written under exactly this id.
+    /// The request id (a fresh id for a process with no usage destination).
     inference_id: Uuid,
-    /// The id when the record goes to the queue sink (then equal to `inference_id`).
-    minted: Option<Uuid>,
+    /// The usage of the admitted request, when it goes to the usage destination.
+    ticket: Option<crate::usage_sink::UsageTicket>,
     request_hash: String,
     organization_id: Uuid,
     workspace_id: Uuid,
@@ -283,6 +286,8 @@ struct Billing {
     /// The caller's key, taken by [`account`] while the request's scope lasts: a stream
     /// ends after that scope, and its signature write is made with this key.
     caller: Option<String>,
+    /// The request's id, taken with the caller's key for the same reason.
+    request_id: Option<Uuid>,
 }
 /// Preserve native fields; only validate gateway-supported features and policy.
 fn validate(body: &Value) -> Result<(), &'static str> {
@@ -489,10 +494,10 @@ impl Billing {
         let (verdict, recorded) = oneshot::channel();
         // The spawned task leaves the request's scope; its signature write needs the key.
         let caller = self.caller.clone();
+        let request_id = self.request_id;
         let done = runtime.spawn(crate::detached::track(async move {
-            // The signature joins the usage message, so it is stored first. A response with
-            // no usage to record has no message to join and is stored by the platform on
-            // its own. Both writes are made with the caller's key.
+            // The signature is stored first, then the usage. A response with no usage to
+            // record is stored with no deadline. Both writes are made with the caller's key.
             let store = async {
                 if usage.tokens.is_some() {
                     self.store_signature(usage.id.clone(), digest).await;
@@ -503,7 +508,7 @@ impl Billing {
                     .await;
                 }
             };
-            crate::caller_credential::with_optional_caller_credential(caller, store).await;
+            crate::caller_credential::with_carried(caller, request_id, store).await;
             let outcome = self.record(&usage, reason).await;
             let _ = verdict.send(outcome);
             if outcome == BillingVerdict::Recorded {
@@ -553,7 +558,7 @@ impl Billing {
         match crate::usage_sink::record(
             self.usage_service.as_ref(),
             request,
-            self.minted,
+            self.ticket.clone(),
             &self.model_name,
         )
         .await
@@ -614,6 +619,7 @@ async fn account(
     guard: ConcurrentRequestGuard,
 ) -> Result<NativeResponse, NativeResponsesError> {
     billing.caller = crate::caller_credential::current_caller_credential();
+    billing.request_id = crate::request_id::current_request_id();
     let mut outcome = crate::usage::budget::OutcomeGuard::new(
         billing.usage_service.clone(),
         billing.organization_id,

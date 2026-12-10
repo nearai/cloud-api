@@ -1,9 +1,12 @@
-//! Key admission through cloud-platform: every verdict the platform can give and what
-//! cloud-api does with it, with the inference provider never reached on a refusal.
+//! Key admission through cloud-platform (`POST /v1/admission/admit`): the verdicts tenants
+//! meet and what cloud-api does with them, with the inference provider never reached on a
+//! refusal. `admit_flow.rs` covers every contract status, the retries and the breaker.
 
+use crate::admit::AdmitAnswer;
 use crate::common::E2E_QWEN_MODEL_NAME as MODEL;
 use crate::cp::{key, signed_completion_calls, GrantFixture};
-use crate::stack::{Stack, StackOptions};
+use crate::stack::Stack;
+use cp_client::admit::ErrorCode;
 use serde_json::{json, Value};
 use std::time::Duration;
 
@@ -26,16 +29,29 @@ async fn an_admitted_key_reaches_the_provider_with_the_platforms_identity() {
     let response = stack.chat(&api_key, hello()).await;
     assert_eq!(response.status_code(), 200, "{}", response.text());
 
-    // One admission call with the caller's own key, and the identity it returned is the
-    // one usage is attributed to.
+    // One admission call: cloud-api's service token on the call, the caller's own key in the
+    // body, and the identity it returned is the one usage is attributed to. The answer names
+    // no workspace, so the record carries none.
     assert_eq!(
-        stack.cp.bearers("POST", "/v1/check_api_key").await,
-        vec![api_key.clone()]
+        stack.cp.bearers("POST", "/v1/admission/admit").await,
+        vec![crate::cp::SERVICE_TOKEN.to_string()]
     );
-    let usage = &stack.published(1).await[0]["usage"];
-    assert_eq!(usage["organization_id"], grant.organization_id.to_string());
-    assert_eq!(usage["workspace_id"], grant.workspace_id.to_string());
-    assert_eq!(usage["api_key_id"], grant.api_key_id.to_string());
+    let admitted = stack.cp.admit_requests_since(0).await;
+    assert_eq!(admitted.len(), 1);
+    assert_eq!(admitted[0].key_credential, api_key);
+    let record = &stack.published(1).await[0];
+    assert_eq!(
+        record["header"]["org_id"],
+        grant.organization_id.to_string()
+    );
+    assert_eq!(
+        record["payload"]["workspace_id"],
+        grant.workspace_id.to_string()
+    );
+    assert_eq!(
+        record["payload"]["api_key_id"],
+        grant.api_key_id.to_string()
+    );
     stack
         .cp
         .assert_only_calls(0, &signed_completion_calls())
@@ -49,7 +65,10 @@ async fn an_admitted_key_reaches_the_provider_with_the_platforms_identity() {
         .cp
         .assert_calls_since(
             mark,
-            &["POST /v1/check_api_key", "PUT /v1/internal/chat-signatures"],
+            &[
+                "POST /v1/admission/admit",
+                "PUT /v1/internal/chat-signatures",
+            ],
         )
         .await;
 }
@@ -65,7 +84,7 @@ async fn a_revoked_or_unknown_key_is_401_and_no_provider_call_is_made() {
     assert_eq!(error_type(&response), "invalid_api_key");
     stack
         .cp
-        .assert_calls_since(0, &["POST /v1/check_api_key"])
+        .assert_calls_since(0, &["POST /v1/admission/admit"])
         .await;
     assert_eq!(stack.provider.chat_completion_call_count(), 0);
     assert!(
@@ -84,7 +103,7 @@ async fn a_key_that_is_not_well_formed_never_reaches_the_platform() {
         .requests()
         .await
         .iter()
-        .all(|r| r.url.path() != "/v1/check_api_key"));
+        .all(|r| r.url.path() != "/v1/check_api_key" && r.url.path() != "/v1/admission/admit"));
 
     let response = stack
         .server
@@ -121,64 +140,71 @@ async fn a_platform_outage_is_503_never_401() {
 
 #[tokio::test]
 async fn a_platform_that_answers_too_slowly_is_503_and_fails_closed() {
-    let stack = Stack::start_with(StackOptions {
-        authorize_timeout: Duration::from_millis(200),
-        ..StackOptions::default()
-    })
-    .await;
+    let stack = Stack::start().await;
     let slow = key("slow");
     stack
         .cp
         .grant_after(&slow, &GrantFixture::tenant(), Duration::from_secs(2))
         .await;
 
+    let started = std::time::Instant::now();
     let response = stack.chat(&slow, hello()).await;
     assert_eq!(response.status_code(), 503);
+    // The bootstrap budget is 300 ms for all attempts together.
+    assert!(
+        started.elapsed() < Duration::from_millis(1500),
+        "{:?}",
+        started.elapsed()
+    );
     assert_eq!(stack.provider.chat_completion_call_count(), 0);
 }
 
 #[tokio::test]
-async fn an_answer_missing_a_grant_field_is_not_an_admission() {
+async fn an_allow_that_does_not_decode_is_not_an_admission() {
     let stack = Stack::start().await;
     let odd = key("odd");
-    // Every field of the grant must be present; a platform that drops one is broken.
-    let mut grant = GrantFixture::tenant().json();
-    grant.as_object_mut().unwrap().remove("allowed_models");
+    // A 200 without the route is not a usable admission; it is not a fault either, so it is
+    // not retried.
+    let mut body = serde_json::to_value(GrantFixture::tenant().admitted()).unwrap();
+    body.as_object_mut().unwrap().remove("route");
     stack
         .cp
         .mount(
             wiremock::Mock::given(wiremock::matchers::method("POST"))
-                .and(wiremock::matchers::path("/v1/check_api_key"))
-                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(grant)),
+                .and(wiremock::matchers::path("/v1/admission/admit"))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(body)),
         )
         .await;
 
     let response = stack.chat(&odd, hello()).await;
     assert_eq!(response.status_code(), 503);
+    stack
+        .cp
+        .assert_calls_since(0, &["POST /v1/admission/admit"])
+        .await;
     assert_eq!(stack.provider.chat_completion_call_count(), 0);
 }
 
 #[tokio::test]
-async fn the_organizations_model_allow_list_comes_from_the_grant() {
+async fn a_model_the_key_may_not_use_is_refused_as_today_and_never_dispatched() {
     let stack = Stack::start().await;
-    let restricted = key("restricted");
-    stack
-        .cp
-        .grant(
-            &restricted,
-            &GrantFixture::tenant().allowed_models(&["some/other-model"]),
-        )
-        .await;
-
-    let response = stack.chat(&restricted, hello()).await;
-    assert_eq!(response.status_code(), 400);
+    for (label, code) in [
+        ("restricted", ErrorCode::ModelNotAllowed),
+        ("unknown", ErrorCode::ModelNotFound),
+    ] {
+        let api_key = key(label);
+        stack.cp.admit_for(&api_key, AdmitAnswer::Deny(code)).await;
+        let response = stack.chat(&api_key, hello()).await;
+        assert_eq!(response.status_code(), 400, "{label}");
+        assert_eq!(
+            response.json::<Value>()["error"]["param"],
+            "model",
+            "{label}"
+        );
+    }
     assert_eq!(stack.provider.chat_completion_call_count(), 0);
 
-    let permitted = key("permitted");
-    stack
-        .cp
-        .grant(&permitted, &GrantFixture::tenant().allowed_models(&[MODEL]))
-        .await;
+    let (permitted, _) = stack.tenant("permitted").await;
     assert_eq!(stack.chat(&permitted, hello()).await.status_code(), 200);
 }
 
@@ -203,41 +229,22 @@ async fn routes_that_are_not_metered_ask_for_the_identity_scope() {
 }
 
 #[tokio::test]
-async fn a_grant_for_an_inactive_key_workspace_or_organization_is_401() {
+async fn an_inactive_key_workspace_or_organization_is_401() {
     let stack = Stack::start().await;
-    type Deactivate = fn(&mut GrantFixture);
-    let cases: [(&str, Deactivate, &str); 3] = [
-        (
-            "inactivekey",
-            |g| g.api_key_active = false,
-            "Invalid or expired API key",
-        ),
-        (
-            "inactivews",
-            |g| g.workspace_active = false,
-            "Workspace not found for API key",
-        ),
-        (
-            "inactiveorg",
-            |g| g.organization_active = false,
-            "Workspace not found for API key",
-        ),
-    ];
-    for (label, deactivate, message) in cases {
-        let api_key = key(label);
-        let mut grant = GrantFixture::tenant();
-        deactivate(&mut grant);
-        stack.cp.grant(&api_key, &grant).await;
+    let inactive = key("inactive");
+    stack
+        .cp
+        .admit_for(&inactive, AdmitAnswer::Deny(ErrorCode::Inactive))
+        .await;
 
-        let response = stack.chat(&api_key, hello()).await;
-        assert_eq!(response.status_code(), 401, "{label}: {}", response.text());
-        assert_eq!(error_type(&response), "invalid_api_key", "{label}");
-        assert_eq!(
-            response.json::<Value>()["error"]["message"],
-            message,
-            "{label}"
-        );
-    }
+    let response = stack.chat(&inactive, hello()).await;
+    assert_eq!(response.status_code(), 401, "{}", response.text());
+    assert_eq!(error_type(&response), "invalid_api_key");
+    // The contract does not say which of the three is inactive: the key's message is used.
+    assert_eq!(
+        response.json::<Value>()["error"]["message"],
+        "Invalid or expired API key"
+    );
     assert_eq!(stack.provider.chat_completion_call_count(), 0);
     assert!(stack.usage.sent().is_empty());
 }

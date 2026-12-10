@@ -24,9 +24,8 @@ pub struct CpClientConfig {
     pub write_timeout: Duration,
     /// `CLOUD_PLATFORM_SIGNATURE_WRITE_TIMEOUT_MS` (default 250): the deadline of
     /// the synchronous chat-signature write, which runs before the final byte of a
-    /// signed response. Past it the signature is queued for the usage message
-    /// instead. A write with no usage message to fall back to (a response signature)
-    /// keeps `CLOUD_PLATFORM_WRITE_TIMEOUT_MS`.
+    /// signed response. A write that fails or runs past it is counted failed; it has no
+    /// fallback. A response signature stored directly keeps `CLOUD_PLATFORM_WRITE_TIMEOUT_MS`.
     pub signature_write_timeout: Duration,
     /// `CLOUD_PLATFORM_CONNECT_TIMEOUT_MS` (default 500).
     pub connect_timeout: Duration,

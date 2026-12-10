@@ -23,19 +23,15 @@ The NEAR AI Cloud API is a **multi-tenant AI inference platform** running in a *
    - Stateless Responses compatibility API
    - TEE attestation
 
-2. **Admin Plane** (admin tokens or admin sessions)
-   - Platform administration under `/v1/admin/*`
-
 Account, organization, workspace, API key, usage, billing and sign-in endpoints are served by cloud-platform; this service answers them with `410 Gone`.
 
 ### Authentication Model
 
 | Use Case | Auth Method | Endpoints |
 |----------|-------------|-----------|
-| **Administration** | Admin access token or admin session token | `/v1/admin/*` |
 | **AI Inference** | API Key (Bearer Token) | `/v1/chat/completions`, `/v1/responses` |
 
-> **Important**: These authentication methods are **mutually exclusive**. Administration requires an admin credential, while AI operations require workspace-scoped API keys.
+> **Important**: AI operations require workspace-scoped API keys.
 
 ### Key Features
 
@@ -65,8 +61,6 @@ graph TB
     
     Developer["<b>Developer</b><br/>[Person]<br/><br/>Builds applications<br/>using the platform"]
     
-    OrgAdmin["<b>Organization Admin</b><br/>[Person]<br/><br/>Operates the platform<br/>through the admin API"]
-    
     EndUser["<b>End User</b><br/>[Person]<br/><br/>Uses AI inference<br/>capabilities through<br/>client applications"]
     
     %% External Systems
@@ -78,7 +72,6 @@ graph TB
     
     %% User Interactions
     Developer -->|Uses API keys| PlatformAPI
-    OrgAdmin -->|Admin credentials| PlatformAPI
     EndUser -->|Authenticates with| PlatformAPI
     
     WebApp -->|HTTPS/REST API| PlatformAPI
@@ -97,7 +90,7 @@ graph TB
     classDef externalApp fill:#6b6b6b,stroke:#3d3d3d,color:#fff
     
     class PlatformAPI teeSystem
-    class Developer,OrgAdmin,EndUser externalPerson
+    class Developer,EndUser externalPerson
     class PostgreSQL,ModelDiscovery,InferenceProviders externalSystem
     class WebApp,APIClient externalApp
 ```
@@ -130,7 +123,7 @@ graph TB
             end
             
             subgraph Middleware["Middleware Layer"]
-                AuthMiddleware["<b>Auth Middleware</b><br/>Admin credential & API key<br/>validation"]
+                AuthMiddleware["<b>Auth Middleware</b><br/>API key<br/>validation"]
                 UsageMiddleware["<b>Usage Middleware</b><br/>Track token usage"]
             end
             
@@ -171,7 +164,7 @@ graph TB
     
     InferenceCluster["<b>vLLM Inference Cluster</b><br/>[External Infrastructure]<br/><br/>Multiple inference servers:<br/>• Chat completions<br/>• Text completions<br/>• Attestation reports"]
     
-    Client["<b>Client Application</b><br/>[Web/Mobile/API]<br/><br/>Authenticates with:<br/>• Admin credentials (operators)<br/>• API Keys (services)"]
+    Client["<b>Client Application</b><br/>[Web/Mobile/API]<br/><br/>Authenticates with:<br/>• API Keys (services)"]
     
     %% Client to Routes
     Client -->|HTTPS/REST API<br/>SSE Streaming<br/>API Key Auth| CompletionRoutes
@@ -271,7 +264,7 @@ graph TB
 #### Domain Services Layer
 | Service | Responsibility | Key Dependencies |
 |---------|----------------|------------------|
-| **Auth Service** | Admin session & API key validation | User Repo, Session Repo, API Key Repo |
+| **Auth Service** | API key validation | API Key Repo |
 | **Response Service** | Stateless inference: native Responses with upstream web search for canonical `openai/` models; typed Chat Completions for other models | Completion Service, Usage Service |
 | **Completion Service** | Coordinates with inference providers | Provider Pool, Model Service |
 | **Model Service** | Manages model catalog & pricing | Model Repo |
@@ -623,7 +616,6 @@ flowchart TD
     CheckPath -->|/v1/completions| APIKeyAuth
     CheckPath -->|/v1/responses| APIKeyAuth
     CheckPath -->|/v1/attestation/*| APIKeyAuth
-    CheckPath -->|/v1/admin/*| AdminAuth[Admin Session Auth]
     
     Public --> AllowPublic[Allow Request]
     
@@ -643,33 +635,18 @@ flowchart TD
     CheckLimits -->|Exceeded| Return429[429 Too Many Requests]
     CheckLimits -->|OK| AllowAPI[Allow Request]
     
-    AdminAuth --> CheckAdminCookie{Session Cookie<br/>Present?}
-    CheckAdminCookie -->|No| Return401Admin[401 Unauthorized]
-    CheckAdminCookie -->|Yes| ValidateAdminSession{Validate Session}
-    ValidateAdminSession -->|Invalid| Return401Admin
-    ValidateAdminSession -->|Valid| CheckAdminDomain{User Email in<br/>Admin Domains?}
-    CheckAdminDomain -->|No| Return403Admin[403 Forbidden]
-    CheckAdminDomain -->|Yes| AllowAdmin[Allow Admin Request]
-    
     AllowPublic --> ProcessRequest[Process Request]
     AllowAPI --> ProcessRequest
-    AllowAdmin --> ProcessRequest
     
     ProcessRequest --> End([Return Response])
     Return401Key --> End
-    Return401Admin --> End
-    Return403Admin --> End
     Return429 --> End
     
     style CheckPath fill:#e3f2fd
     style APIKeyAuth fill:#e8f5e9
-    style AdminAuth fill:#fce4ec
     style AllowPublic fill:#c8e6c9
     style AllowAPI fill:#c8e6c9
-    style AllowAdmin fill:#c8e6c9
     style Return401Key fill:#ffcdd2
-    style Return401Admin fill:#ffcdd2
-    style Return403Admin fill:#ffcdd2
     style Return429 fill:#ffe0b2
 ```
 
@@ -811,17 +788,9 @@ Database
 
 ### 3. Authentication Strategy
 
-**Two Exclusive Authentication Methods:**
+**API Key Authentication:**
 
-1. **Admin credentials** - For platform administration:
-   ```
-   Operator → Admin access token (adm_...) or admin session access token → Cloud API
-   ```
-   - Admin tokens carry an immutable read-only or read-write permission
-   - **Used for**: platform administration
-   - **Endpoints**: `/v1/admin/*`
-
-2. **API Key-Based** - For AI inference operations:
+1. **API Key-Based** - For AI inference operations:
    ```
    Client → API Key (Header: Authorization: Bearer sk-...) → Workspace → Organization
    ```
@@ -1030,11 +999,7 @@ erDiagram
 ### Authentication & Authorization
 
 **Authentication Methods:**
-1. **Admin credentials**
-   - Admin access tokens (`adm_`, SHA-256 hashed, immutable permission)
-   - Admin session access tokens (JWT), unless admin tokens are required
-
-2. **API Keys**
+1. **API Keys**
    - Workspace-scoped
    - SHA-256 hashed storage
    - Optional expiration

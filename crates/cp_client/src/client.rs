@@ -21,24 +21,17 @@ pub const METRIC_CP_BREAKER_STATE: &str = "cloud_api.cp_client.breaker_state";
 /// A read answered from the last good copy because cloud-platform failed.
 pub const METRIC_CP_STALE: &str = "cloud_api.cp_client.stale_served";
 
-tokio::task_local! {
-    static REQUEST_ID: Uuid;
-}
-
 // The caller's key lives in `services` so request work spawned there (the
 // Responses worker) can carry it into the spawned task.
 pub use services::caller_credential::{current_caller_credential, with_caller_credential};
 
-/// Run `fut` with `request_id` sent as `x-request-id` on every
-/// cloud-platform call it makes. Calls outside a scope get a fresh id.
-pub async fn with_request_id<F: std::future::Future>(request_id: Uuid, fut: F) -> F::Output {
-    REQUEST_ID.scope(request_id, fut).await
-}
+pub use services::request_id::with_request_id;
 
+/// The id of the request being served: sent as `x-request-id` on every cloud-platform call
+/// it makes. A call made outside any request (a background refresh) is not a hop of a
+/// customer request and gets an id of its own.
 fn current_request_id() -> Uuid {
-    REQUEST_ID
-        .try_with(|id| *id)
-        .unwrap_or_else(|_| Uuid::new_v4())
+    services::request_id::current_request_id().unwrap_or_else(Uuid::new_v4)
 }
 
 /// Each call type has its own deadline class and breaker.
@@ -53,16 +46,25 @@ pub enum CallType {
     /// The per-request key and credit decision. Its own breaker, so a slow or
     /// failing decision call never opens the breaker of the key-check route.
     Authorize,
+    /// The runtime configuration poll (`GET /v1/internal/runtime-config`). Its own
+    /// breaker, so a failing config route never opens the breaker of a request-path call
+    /// and request-path failures never stop the config poll.
+    RuntimeConfig,
+    /// The per-request admission (`POST /v1/admission/admit`). Its own breaker, which counts
+    /// faults only: a denial is an answer and never opens it.
+    Admit,
 }
 
 impl CallType {
-    const ALL: [CallType; 6] = [
+    const ALL: [CallType; 8] = [
         CallType::CatalogRead,
         CallType::ModelAccessRead,
         CallType::SignatureRead,
         CallType::SignatureWrite,
         CallType::CheckApiKey,
         CallType::Authorize,
+        CallType::RuntimeConfig,
+        CallType::Admit,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -73,6 +75,8 @@ impl CallType {
             Self::SignatureWrite => "signature_write",
             Self::CheckApiKey => "check_api_key",
             Self::Authorize => "authorize",
+            Self::RuntimeConfig => "runtime_config",
+            Self::Admit => "admit",
         }
     }
 
@@ -80,16 +84,19 @@ impl CallType {
         self as usize
     }
 
-    /// The largest response body read for this call type. The catalog list is
-    /// the one large answer; every other answer is a single small object.
+    /// The largest response body read for this call type. The catalog list and
+    /// the runtime configuration (which can carry up to 1 MiB of Tinfoil trust
+    /// pins besides the provider list) are the large answers; every other answer
+    /// is a single small object.
     fn body_limit(self) -> usize {
         match self {
-            Self::CatalogRead => 4 * 1024 * 1024,
+            Self::CatalogRead | Self::RuntimeConfig => 4 * 1024 * 1024,
             Self::ModelAccessRead
             | Self::SignatureRead
             | Self::SignatureWrite
             | Self::CheckApiKey
-            | Self::Authorize => 1024 * 1024,
+            | Self::Authorize
+            | Self::Admit => 1024 * 1024,
         }
     }
 
@@ -153,6 +160,10 @@ impl CpError {
 pub struct CpResponse {
     pub status: StatusCode,
     pub body: Bytes,
+    /// The `ETag` response header, when it is present and readable.
+    pub etag: Option<String>,
+    /// Whether `Cache-Control` carries `no-store`.
+    pub no_store: bool,
 }
 
 impl CpResponse {
@@ -295,7 +306,7 @@ pub struct CpClient {
     read_timeout: Duration,
     write_timeout: Duration,
     signature_write_timeout: Duration,
-    breakers: [Breaker; 6],
+    breakers: [Breaker; CallType::ALL.len()],
     metrics: Option<Arc<dyn MetricsServiceTrait>>,
 }
 
@@ -339,14 +350,7 @@ impl CpClient {
             read_timeout: config.read_timeout,
             write_timeout: config.write_timeout,
             signature_write_timeout: config.signature_write_timeout,
-            breakers: [
-                breaker(),
-                breaker(),
-                breaker(),
-                breaker(),
-                breaker(),
-                breaker(),
-            ],
+            breakers: CallType::ALL.map(|_| breaker()),
             metrics,
         })
     }
@@ -390,6 +394,35 @@ impl CpClient {
             .await
     }
 
+    /// A `GET` that revalidates a copy the caller holds: `if_none_match` (a strong
+    /// entity tag taken from an earlier answer) is sent as `If-None-Match`, so an
+    /// unchanged resource answers 304 with no body. The answer's `ETag` and
+    /// `Cache-Control: no-store` are reported on the [`CpResponse`].
+    pub async fn get_conditional(
+        &self,
+        call: CallType,
+        segments: &[&str],
+        credential: Credential<'_>,
+        if_none_match: Option<&str>,
+        deadline: Duration,
+    ) -> Result<CpResponse, CpError> {
+        let started = Instant::now();
+        let result = self
+            .send_inner(
+                call,
+                Method::GET,
+                segments,
+                &[],
+                credential,
+                None,
+                Some(deadline),
+                if_none_match,
+            )
+            .await;
+        self.observe(call, started.elapsed(), &result);
+        result
+    }
+
     /// [`Self::send`] with the request deadline set by the caller instead of
     /// the configured read or write timeout.
     #[allow(clippy::too_many_arguments)]
@@ -405,9 +438,82 @@ impl CpClient {
     ) -> Result<CpResponse, CpError> {
         let started = Instant::now();
         let result = self
-            .send_inner(call, method, segments, query, credential, body, deadline)
+            .send_inner(
+                call, method, segments, query, credential, body, deadline, None,
+            )
             .await;
         self.observe(call, started.elapsed(), &result);
+        result
+    }
+
+    /// A `POST` whose every answer is read, 5xx included, for a contract that gives a 5xx a
+    /// meaning (a coded denial). `is_fault` decides whether an answer counts against the call
+    /// type's breaker and is reported as an error in the call metrics; a timeout, a transport
+    /// error or an unreadable body always counts. The body is sent as it is.
+    pub async fn send_contract(
+        &self,
+        call: CallType,
+        segments: &[&str],
+        credential: Credential<'_>,
+        body: &serde_json::Value,
+        deadline: Duration,
+        is_fault: &(dyn Fn(&CpResponse) -> bool + Sync),
+    ) -> Result<CpResponse, CpError> {
+        self.send_contract_judged(call, segments, credential, body, deadline, is_fault, false)
+            .await
+    }
+
+    /// As [`Self::send_contract`], for a call made after the call type's breaker already
+    /// judged the request: the breaker does not refuse it and does not count its outcome.
+    pub async fn send_contract_outside_breaker(
+        &self,
+        call: CallType,
+        segments: &[&str],
+        credential: Credential<'_>,
+        body: &serde_json::Value,
+        deadline: Duration,
+        is_fault: &(dyn Fn(&CpResponse) -> bool + Sync),
+    ) -> Result<CpResponse, CpError> {
+        self.send_contract_judged(call, segments, credential, body, deadline, is_fault, true)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_contract_judged(
+        &self,
+        call: CallType,
+        segments: &[&str],
+        credential: Credential<'_>,
+        body: &serde_json::Value,
+        deadline: Duration,
+        is_fault: &(dyn Fn(&CpResponse) -> bool + Sync),
+        outside_breaker: bool,
+    ) -> Result<CpResponse, CpError> {
+        let started = Instant::now();
+        let judge = if outside_breaker {
+            Judge::ContractOutsideBreaker(is_fault)
+        } else {
+            Judge::Contract(is_fault)
+        };
+        let result = self
+            .send_judged(
+                call,
+                Method::POST,
+                segments,
+                &[],
+                credential,
+                Some(body),
+                Some(deadline),
+                None,
+                judge,
+            )
+            .await;
+        let observed = match &result {
+            Ok(response) if is_fault(response) => Err(CpError::Status(response.status)),
+            Ok(_) => Ok(()),
+            Err(error) => Err(error.clone()),
+        };
+        self.observe_outcome(call, started.elapsed(), observed.as_ref().err());
         result
     }
 
@@ -421,6 +527,34 @@ impl CpClient {
         credential: Credential<'_>,
         body: Option<&serde_json::Value>,
         deadline: Option<Duration>,
+        if_none_match: Option<&str>,
+    ) -> Result<CpResponse, CpError> {
+        self.send_judged(
+            call,
+            method,
+            segments,
+            query,
+            credential,
+            body,
+            deadline,
+            if_none_match,
+            Judge::Standard,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_judged(
+        &self,
+        call: CallType,
+        method: Method,
+        segments: &[&str],
+        query: &[(&str, &str)],
+        credential: Credential<'_>,
+        body: Option<&serde_json::Value>,
+        deadline: Option<Duration>,
+        if_none_match: Option<&str>,
+        judge: Judge<'_>,
     ) -> Result<CpResponse, CpError> {
         let bearer = match credential {
             Credential::Caller(token) => token,
@@ -428,14 +562,20 @@ impl CpClient {
         };
         let url = self.url(segments, query)?;
         let breaker = &self.breakers[call.index()];
-        let ticket = breaker.try_acquire().map_err(|()| CpError::BreakerOpen)?;
-        if ticket.probe {
+        // A call outside the breaker neither asks it nor tells it anything.
+        let ticket = if matches!(judge, Judge::ContractOutsideBreaker(_)) {
+            None
+        } else {
+            Some(breaker.try_acquire().map_err(|()| CpError::BreakerOpen)?)
+        };
+        let probing = ticket.is_some_and(|ticket| ticket.probe);
+        if probing {
             self.breaker_changed(call, BreakerState::HalfOpen);
         }
         let mut probe_guard = ProbeGuard {
             breaker,
             ticket,
-            armed: ticket.probe,
+            armed: probing,
         };
         let timeout = deadline.unwrap_or(if call.is_write() {
             self.write_timeout
@@ -451,18 +591,44 @@ impl CpClient {
         if let Some(body) = body {
             request = request.json(body);
         }
+        if let Some(etag) = if_none_match {
+            request = request.header(reqwest::header::IF_NONE_MATCH, etag);
+        }
         let outcome = async {
             let response = request.send().await.map_err(classify)?;
             let status = response.status();
+            let etag = response
+                .headers()
+                .get(reqwest::header::ETAG)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            let no_store = response
+                .headers()
+                .get_all(reqwest::header::CACHE_CONTROL)
+                .iter()
+                .filter_map(|value| value.to_str().ok())
+                .flat_map(|value| value.split(','))
+                .any(|directive| directive.trim().eq_ignore_ascii_case("no-store"));
             let body = read_body(response, call.body_limit()).await?;
-            if status.is_server_error() {
+            if matches!(judge, Judge::Standard) && status.is_server_error() {
                 return Err(CpError::Status(status));
             }
-            Ok(CpResponse { status, body })
+            Ok(CpResponse {
+                status,
+                body,
+                etag,
+                no_store,
+            })
         }
         .await;
         probe_guard.armed = false;
-        if let Some(state) = breaker.record(ticket, outcome.is_ok()) {
+        let success = match (&outcome, &judge) {
+            (Ok(response), Judge::Contract(is_fault) | Judge::ContractOutsideBreaker(is_fault)) => {
+                !is_fault(response)
+            }
+            (outcome, _) => outcome.is_ok(),
+        };
+        if let Some(state) = ticket.and_then(|ticket| breaker.record(ticket, success)) {
             self.breaker_changed(call, state);
         }
         outcome
@@ -479,15 +645,19 @@ impl CpClient {
     }
 
     fn observe(&self, call: CallType, elapsed: Duration, result: &Result<CpResponse, CpError>) {
+        self.observe_outcome(call, elapsed, result.as_ref().err());
+    }
+
+    fn observe_outcome(&self, call: CallType, elapsed: Duration, error: Option<&CpError>) {
         let Some(metrics) = &self.metrics else {
             return;
         };
         let call_tag = format!("call:{}", call.as_str());
-        let outcome = if result.is_ok() { "ok" } else { "error" };
+        let outcome = if error.is_none() { "ok" } else { "error" };
         let outcome_tag = format!("outcome:{outcome}");
         metrics.record_count(METRIC_CP_CALLS, 1, &[&call_tag, &outcome_tag]);
         metrics.record_latency(METRIC_CP_LATENCY, elapsed, &[&call_tag]);
-        if let Err(error) = result {
+        if let Some(error) = error {
             let kind_tag = format!("kind:{}", error.kind());
             metrics.record_count(METRIC_CP_ERRORS, 1, &[&call_tag, &kind_tag]);
         }
@@ -502,19 +672,30 @@ impl CpClient {
     }
 }
 
+/// How an answer that reached us is judged.
+enum Judge<'a> {
+    /// A 5xx is an error and a fault; anything below it is an answer.
+    Standard,
+    /// Every status is an answer; the function says which ones are faults.
+    Contract(&'a (dyn Fn(&CpResponse) -> bool + Sync)),
+    /// As `Contract`, but the call is not held back by the call type's breaker and its
+    /// outcome is not counted by it.
+    ContractOutsideBreaker(&'a (dyn Fn(&CpResponse) -> bool + Sync)),
+}
+
 /// Settles a half-open probe whose call is dropped before it completes (the
 /// caller went away). The probe counts as a failure, so the breaker reopens
 /// for a fresh cooldown instead of staying "probe in flight" forever.
 struct ProbeGuard<'a> {
     breaker: &'a Breaker,
-    ticket: Ticket,
+    ticket: Option<Ticket>,
     armed: bool,
 }
 
 impl Drop for ProbeGuard<'_> {
     fn drop(&mut self) {
-        if self.armed {
-            let _ = self.breaker.record(self.ticket, false);
+        if let (true, Some(ticket)) = (self.armed, self.ticket) {
+            let _ = self.breaker.record(ticket, false);
         }
     }
 }

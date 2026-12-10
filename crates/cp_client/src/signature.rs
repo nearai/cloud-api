@@ -271,8 +271,9 @@ impl AttestationRepository for ChatSignatureReads {
         chat_id: &str,
         signatures: Vec<ChatSignature>,
     ) -> Result<(), AttestationError> {
-        // The write runs before the final byte of the response and has the usage message
-        // to fall back to: it gets the short signature deadline.
+        // The write runs before the final byte of the response, so it gets the short
+        // signature deadline. Nothing falls back to it: the caller retries once and counts
+        // a failure as a dropped signature.
         self.put(
             chat_id,
             &signatures,

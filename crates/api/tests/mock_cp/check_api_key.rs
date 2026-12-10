@@ -35,7 +35,7 @@ async fn an_unknown_key_a_missing_header_and_a_key_without_credit_get_their_refu
     let unknown = key("unknown");
     stack.cp.reject_key(&unknown).await;
     let broke = key("broke");
-    stack.cp.refuse_credit(&broke).await;
+    stack.cp.refuse_credit_on_key_check(&broke).await;
 
     assert_eq!(check(&stack, Some(&unknown)).await.status_code(), 401);
     assert_eq!(check(&stack, None).await.status_code(), 401);
@@ -63,9 +63,14 @@ async fn key_checks_are_not_counted_against_the_per_key_inference_limit() {
         );
     }
 
-    // An empty body is refused with 400 after the limiter has counted the request, so no
-    // provider call is needed to spend the bucket.
-    let inference = || stack.chat(&api_key, json!({}));
+    // A body with a model but no messages is admitted, counted by the limiter and refused by
+    // the handler with 400, so no provider call is needed to spend the bucket.
+    let inference = || {
+        stack.chat(
+            &api_key,
+            json!({"model": crate::common::E2E_QWEN_MODEL_NAME}),
+        )
+    };
     assert_eq!(
         inference().await.status_code(),
         400,

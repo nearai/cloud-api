@@ -1,6 +1,4 @@
-use api::{
-    build_app_with_config, init_auth_services, init_database, init_domain_services, telemetry,
-};
+use api::{build_app_with_config, init_database, init_domain_services, telemetry};
 use config::{ApiConfig, LoggingConfig};
 use database::{Database, ShutdownCoordinator, ShutdownStage};
 use opentelemetry::global;
@@ -56,7 +54,6 @@ async fn main() {
 
     // Initialize core services
     let database = init_database(&config.database).await;
-    let auth_components = init_auth_services(database.clone(), &config);
 
     // Initialize OpenTelemetry pipeline
     let exporter = MetricExporter::builder()
@@ -81,26 +78,15 @@ async fn main() {
     let metrics_service =
         Arc::new(OtlpMetricsService::new(&meter_provider)) as Arc<dyn MetricsServiceTrait>;
 
-    api::install_usage_queue(metrics_service.clone())
-        .unwrap_or_else(|error| panic!("usage queue configuration: {error}"));
+    api::install_usage_events(metrics_service.clone())
+        .unwrap_or_else(|error| panic!("usage events configuration: {error}"));
 
     let domain_services = init_domain_services(database.clone(), &config, metrics_service).await;
-
-    // Every request's key and credit decision comes from the platform API.
-    assert!(
-        domain_services.admission.is_some(),
-        "CLOUD_PLATFORM_URL and CLOUD_PLATFORM_API_KEY_FILE are required"
-    );
 
     let config = Arc::new(config);
 
     // Build application router with config
-    let app = build_app_with_config(
-        database.clone(),
-        auth_components,
-        domain_services.clone(),
-        config.clone(),
-    );
+    let app = build_app_with_config(domain_services.clone(), config.clone());
 
     // Start server with graceful shutdown handling
     start_server(
@@ -138,22 +124,24 @@ async fn start_server(
         .expect("Failed to bind to address");
 
     tracing::debug!(address = %bind_address, "Server started successfully");
-    tracing::info!(
-        "Authentication: {}",
-        if config.auth.mock {
-            "MOCK MODE"
-        } else {
-            "PRODUCTION MODE"
-        }
-    );
 
     let server = axum::serve(listener, app).with_graceful_shutdown(shutdown_signal());
 
     let result = server.await;
     // Requests are done: wait for the usage messages still being published. Nothing is
     // waited for with the default database sink.
-    if services::usage_sink::installed().is_some() {
-        services::detached::join().await;
+    // Bounded: the container's stop grace must exceed USAGE_EVENTS_DRAIN_SECONDS.
+    if let Some(router) = services::usage_sink::installed() {
+        if tokio::time::timeout(router.drain_timeout(), services::detached::join())
+            .await
+            .is_err()
+        {
+            tracing::error!(
+                still_running = services::detached::live(),
+                error_kind = "usage_drain_timeout",
+                "Shutdown stopped waiting for records still being published"
+            );
+        }
     }
     match result {
         Ok(_) => {

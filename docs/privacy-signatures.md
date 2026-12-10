@@ -7,8 +7,9 @@ when constructing the lookup path. Both `signing_algo=ecdsa` and
 
 - `id` is the classifier's response ID. Classify preserves the entire upstream
   response body byte for byte. Redact carries that ID into its final JSON.
-- `Inference-Id` is `hash_inference_id_to_uuid(id)`, the existing UUIDv5 billing
-  lookup key. The usage record stores the original ID as `provider_request_id`.
+- `Inference-Id` is the request id (`docs/request-id.md`), and it is the billing key: the
+  usage record is keyed by the request id and its attempt. The classifier's `id` is not
+  sent with the usage record.
 - No `X-Generation-Id`, separate signature ID, or second redaction ID is added.
 
 Privacy uses the same ID and lookup contract as other inference endpoints:
@@ -29,12 +30,12 @@ and the response hash covers the final redacted JSON, including its ID, rather
 than the classifier's spans.
 
 After inference succeeds, usage settlement and receipt storage continue if the
-client disconnects during finalization. The initial usage write and signature
-storage each have a five-second deadline. A usage write failure or timeout
-preserves the successful response and retries billing asynchronously with the
-same `Inference-Id`, including the random fallback ID. The database's per-org
-idempotency key prevents that retry from charging twice if the original write
-later commits. A signature failure or timeout also preserves the response;
+client disconnects during finalization. The route waits five seconds for each.
+The usage record is published on a task of its own with its whole retry budget
+(its topic, then the spill queue), so a wait that ends first preserves the
+successful response and the charge lands when the publish ends. Every copy of a
+record carries the same bytes, and the platform deduplicates on the request id
+and attempt, so a resend never charges twice. A signature failure or timeout also preserves the response;
 neither path replays inference. A successful signature write is visible when
 the HTTP response completes; clients must fail verification if the receipt
 cannot be retrieved or validated. A timed-out database write may finish later,
@@ -42,8 +43,8 @@ and an unsuccessful billing retry is logged for investigation.
 
 Legacy responses with a missing, malformed, empty, control-character-containing,
 or longer-than-255-byte ID keep their classification/redaction behavior. They
-receive no receipt or invented response ID; billing retains a random UUID,
-exposed through `Inference-Id`, and no `provider_request_id`.
+receive no receipt or invented response ID; billing retains a random UUID
+and no `provider_request_id`.
 
 These signatures authenticate bytes observed and emitted by the gateway. The
 Privacy transport currently has no per-response signing contract with the model
@@ -79,22 +80,18 @@ complete finds it. The write has its own deadline,
 `CLOUD_PLATFORM_SIGNATURE_WRITE_TIMEOUT_MS` (default 250 ms), and its own
 breaker: while the breaker is open the write fails at once and adds no latency.
 
-When the write fails or runs out of time, the signature is held for the usage
-message of the same request, which carries it to cloud-platform instead. The
-platform stores one signature per chat id and algorithm and accepts a repeat, so
-a write that lands after its deadline and the copy in the message do not
-conflict. A signature that can be neither written nor held is counted
-(`cloud_api.usage_sink.signature_write_outcome`, `outcome:failed`) and logged
-with the organization id and an error kind only (never the chat id, key or
-signature); the request itself is not failed.
+A usage record carries no signature, so a write that fails or runs out of time
+has no fallback: the signature is lost, counted
+(`cloud_api.usage_sink.signature_write_outcome`, `outcome:failed`, and
+`cloud_api.usage_sink.signature_dropped`, `kind:no_carry`) and logged with the
+organization id and an error kind only (never the chat id, key or signature);
+the request itself is not failed. A write that lands after its deadline is still
+stored by the platform.
 
 Metrics, all under `cloud_api.usage_sink.`: `signature_write_seconds`
 (histogram, label `outcome`), and `signature_write_outcome` (counter) with
-`outcome:ok`, `outcome:fallback_queue` and `outcome:failed`; the last two carry
-`kind:` `timeout`, `breaker_open`, `no_credential`, `refused` (the platform
-answered 4xx) or `server_error`. A signature with no usage message to fall back to
-(a response signature) is written under `CLOUD_PLATFORM_WRITE_TIMEOUT_MS` (default
-1 s) instead of the short deadline.
-`signature_queued` now counts only signatures held after a failed write, and
-`signature_stored_directly` still counts signatures that have no usage message
-(a response signature under an id of its own). Alert on `outcome:failed`.
+`outcome:ok` and `outcome:failed`; the latter carries `kind:` `timeout`,
+`breaker_open`, `no_credential`, `refused` (the platform answered 4xx) or
+`server_error`. A response signature under an id of its own is written under
+`CLOUD_PLATFORM_WRITE_TIMEOUT_MS` (default 1 s) instead of the short deadline,
+and counted in `signature_stored_directly`. Alert on `outcome:failed`.

@@ -141,21 +141,6 @@ fn privacy_error_response(
     response
 }
 
-/// The engine assigns its own request id: drop a client `rid` (SGLang) or
-/// `request_id` (vLLM) from a classify body. Any other body is forwarded byte
-/// for byte.
-fn strip_client_request_ids(body: Bytes) -> Bytes {
-    let Ok(serde_json::Value::Object(mut fields)) = serde_json::from_slice(&body) else {
-        return body;
-    };
-    let removed_rid = fields.remove("rid").is_some();
-    let removed_request_id = fields.remove("request_id").is_some();
-    if !removed_rid && !removed_request_id {
-        return body;
-    }
-    serde_json::to_vec(&fields).map_or(body, Bytes::from)
-}
-
 /// Upper bound on input tokens billed for one privacy call; larger provider
 /// reports are treated as anomalies and capped.
 const MAX_REASONABLE_PRIVACY_TOKENS: i32 = 1_000_000;
@@ -282,7 +267,7 @@ async fn settle_privacy_usage(
         app_state.usage_service.clone(),
         usage_request,
         endpoint.label(),
-        identity.minted_inference_id,
+        identity.usage.clone(),
         model_name,
     )
     .await?;
@@ -330,7 +315,7 @@ struct PrivacyClassifyResponseDoc {
     tag = "Privacy",
     request_body = PrivacyClassifyRequestDoc,
     responses(
-        (status = 200, description = "Classification supports a Gateway receipt keyed by a valid upstream id. Inference-Id is the billing key.", body = PrivacyClassifyResponseDoc, headers(("Inference-Id" = String, description = "Billing UUID of the usage record, usable with /v1/billing/costs"))),
+        (status = 200, description = "Classification supports a Gateway receipt keyed by a valid upstream id. Inference-Id is the request id of the call.", body = PrivacyClassifyResponseDoc, headers(("Inference-Id" = String, description = "Request id of the call, the same value as x-request-id"))),
         (status = 400, description = "Invalid request", body = ErrorResponse),
         (status = 401, description = "Unauthorized", body = ErrorResponse),
         (status = 404, description = "Model not found", body = ErrorResponse),
@@ -438,7 +423,7 @@ pub async fn privacy_classify(
             organization_id,
             model_id,
             &model_name,
-            strip_client_request_ids(body),
+            crate::routes::common::strip_client_engine_control(body),
             extra,
         )
         .await
@@ -522,7 +507,7 @@ struct PrivacyRedactResponseDoc {
     tag = "Privacy",
     request_body = PrivacyRedactRequestDoc,
     responses(
-        (status = 200, description = "Redacted text supports a Gateway receipt keyed by a valid upstream id. Inference-Id is the billing key.", body = PrivacyRedactResponseDoc, headers(("Inference-Id" = String, description = "Billing UUID of the usage record, usable with /v1/billing/costs"))),
+        (status = 200, description = "Redacted text supports a Gateway receipt keyed by a valid upstream id. Inference-Id is the request id of the call.", body = PrivacyRedactResponseDoc, headers(("Inference-Id" = String, description = "Request id of the call, the same value as x-request-id"))),
         (status = 400, description = "Invalid request", body = ErrorResponse),
         (status = 401, description = "Unauthorized", body = ErrorResponse),
         (status = 404, description = "Model not found", body = ErrorResponse),
@@ -844,21 +829,6 @@ pub async fn privacy_redact(
 mod tests {
     use super::*;
     use services::completions::ports::CompletionError;
-
-    #[test]
-    fn classify_body_drops_client_request_ids_only() {
-        let stripped = strip_client_request_ids(Bytes::from_static(
-            br#"{"model":"m","input":["a"],"rid":"x","request_id":"y","threshold":0.5}"#,
-        ));
-        let value: serde_json::Value = serde_json::from_slice(&stripped).unwrap();
-        assert_eq!(
-            value,
-            serde_json::json!({"model": "m", "input": ["a"], "threshold": 0.5})
-        );
-
-        let untouched = Bytes::from_static(br#"{"model":"m",  "input":"a"}"#);
-        assert_eq!(strip_client_request_ids(untouched.clone()), untouched);
-    }
 
     fn parts(endpoint: PrivacyEndpoint, e: CompletionError) -> (u16, &'static str, String) {
         let (status, ty, msg) = privacy_error_parts(endpoint, e);

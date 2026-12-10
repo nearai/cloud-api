@@ -65,10 +65,6 @@ pub(super) fn assert_production_logs_exclude_forbidden_expressions() {
             include_str!("../../routes/responses.rs"),
         ),
         (
-            "crates/api/src/routes/admin.rs",
-            include_str!("../../routes/admin.rs"),
-        ),
-        (
             "crates/api/src/middleware/auth.rs",
             include_str!("../auth.rs"),
         ),

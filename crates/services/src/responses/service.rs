@@ -959,9 +959,11 @@ impl ResponseServiceImpl {
             );
         }
 
-        // The round's usage record goes to the queue sink or the database; decided here,
-        // with its id, and carried to the write.
-        let minted_inference_id = crate::usage_sink::mint();
+        // The round's usage is recorded against the admitted request (or written to the
+        // database by a process with no usage destination); decided here and carried to the
+        // write.
+        let usage_ticket = crate::usage_sink::ticket();
+        let minted_inference_id = usage_ticket.as_ref().map(|ticket| ticket.request_id());
 
         // `session_hint` stays None: /responses does not read or forward
         // `x-session-id` (unlike /chat/completions).
@@ -985,7 +987,7 @@ impl ResponseServiceImpl {
             store: process_context.request.store,
             body_hash: process_context.body_hash.clone(),
             response_id: None,
-            inference_id: minted_inference_id,
+            usage: usage_ticket,
             skip_provider_chat_signature: false,
             original_request: None,
             raw_body: None,

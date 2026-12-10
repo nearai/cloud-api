@@ -1,13 +1,16 @@
 //! Zero-retention canary. A unique token is placed in every content field of the inference
 //! request bodies, in the provider's response and error text, in the API key, in user-supplied
 //! headers and in the request URL query, then every place the service can leak it is searched:
-//! all tracing output (every level and target, `log` records included), the usage queue
-//! messages, the metrics, and everything each outbound mock received (cloud-platform requests
+//! all tracing output (every level and target, `log` records included), the usage and
+//! telemetry records (offered and spilled), the metrics, and everything each outbound mock received (cloud-platform requests
 //! with headers, query and body). The content may reach the inference provider and the client
-//! response, and nothing else; the API key may also reach cloud-platform in the `Authorization`
-//! header of the admission call, which is how it is checked, and of the signature write, which
-//! stores the signatures under the caller's identity. The write's body is two hashes and the
-//! signing identity of the gateway or the provider.
+//! response, and nothing else; the API key may also reach cloud-platform in the
+//! `key_credential` field of the admission call's body, which is how it is checked, and in the
+//! `Authorization` header of the signature write, which stores the signatures under the
+//! caller's identity. The write's body is two hashes and the signing identity of the gateway or
+//! the provider. Every other field of the admission body is searched (it holds the model name,
+//! counts and ids only). cloud-api's own service token carries the canary prefix too: it may
+//! only be the `Authorization` of its own calls, never in a log line or a metric.
 //!
 //! Each field has its own token (`ZDRCANARY`, a short field tag, one id per run), so a copy that
 //! is truncated, upper- or lower-cased or cut to its prefix still matches: every search is
@@ -20,6 +23,9 @@
 //! The logs are read only after the exact number of expected usage events has been published
 //! and the capture has stopped growing, so tasks detached from the request are covered.
 //!
+//! The client's `x-request-id` is one more token (a well formed UUID, which a service that
+//! honoured it would log or forward): the server mints its own id and never reads the client's.
+//!
 //! Standard output and standard error are not captured: the process-level file descriptors
 //! cannot be swapped without `unsafe` code in a test, the production crates do not print request
 //! values (the static check rejects `println!`/`eprintln!` that format one), and what the
@@ -29,9 +35,11 @@
 //! Paths exercised: chat completions (plain, streamed, provider failure before the stream,
 //! provider failure in the middle of a stream, a body that fails to decode), text completions,
 //! the Anthropic `/v1/messages` envelope (plain and streamed), rerank (query and documents,
-//! plain and with a provider failure that echoes a token) and a request with an unknown API
-//! key. NOT covered yet: `/v1/responses` and the other routes that read or write conversations
-//! (they need the database and stay in the database tier), embeddings, images, audio, score,
+//! plain and with a provider failure that echoes a token), a request with an unknown API
+//! key, and a request whose model name is a token (it may reach the platform as the model
+//! name, in the admit body and the catalog lookup, and nowhere else). NOT covered yet:
+//! `/v1/responses` and the other routes that read or write conversations (they need the
+//! database and stay in the database tier), embeddings, images, audio, score,
 //! the privacy routes, model listing, and the signature reads. A new route that carries request
 //! content needs a case here first; rerank is the pattern for the non-chat routes.
 //!
@@ -52,6 +60,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::util::SubscriberInitExt;
+use uuid::Uuid;
 
 /// The constant part of every token: a log line holding it is a leak, whatever follows.
 const PREFIX: &str = "ZDRCANARY";
@@ -59,14 +68,19 @@ const PREFIX: &str = "ZDRCANARY";
 /// One token per field and one id per run.
 struct Tokens {
     run: String,
+    /// The client's `x-request-id`: a well formed UUID, so a service that honoured, logged or
+    /// forwarded it would not drop it as malformed. The server mints its own.
+    client_request_id: String,
     issued: Mutex<Vec<String>>,
 }
 
 impl Tokens {
     fn new() -> Self {
+        let client_request_id = uuid::Uuid::new_v4().to_string();
         Self {
             run: uuid::Uuid::new_v4().simple().to_string()[..12].to_string(),
-            issued: Mutex::default(),
+            issued: Mutex::new(vec![client_request_id.clone()]),
+            client_request_id,
         }
     }
 
@@ -144,10 +158,10 @@ impl Capture {
 /// takes the owner of a signature from the caller's key) and nowhere else, so those headers
 /// are replaced by a placeholder; a key anywhere else in this traffic, the write's body
 /// included, is a leak.
-async fn cp_traffic(cp: &MockCp) -> String {
+async fn cp_traffic(cp: &MockCp, model_marker: &str) -> String {
     let mut all = String::new();
     for request in cp.requests().await {
-        let admission = (request.method.as_str() == "POST"
+        let caller_keyed = (request.method.as_str() == "POST"
             && request.url.path() == "/v1/check_api_key")
             || (request.method.as_str() == "PUT"
                 && request.url.path() == "/v1/internal/chat-signatures");
@@ -155,19 +169,40 @@ async fn cp_traffic(cp: &MockCp) -> String {
             .headers
             .iter()
             .map(|(name, value)| {
-                if admission && name.as_str() == "authorization" {
+                let service = value.to_str().ok()
+                    == Some(format!("Bearer {}", crate::cp::SERVICE_TOKEN).as_str());
+                if name.as_str() == "authorization" && service {
+                    format!("{name}: <service credential>")
+                } else if caller_keyed && name.as_str() == "authorization" {
                     format!("{name}: <admission credential>")
                 } else {
                     format!("{name}: {value:?}")
                 }
             })
             .collect();
+        // The admit body carries the caller's key, which is how admission checks it; every
+        // other field of it is searched.
+        let mut body = String::from_utf8_lossy(&request.body).into_owned();
+        if request.url.path() == cp_client::admit::ADMIT_PATH {
+            let mut decoded: Value = serde_json::from_slice(&request.body).unwrap();
+            decoded["key_credential"] = json!("<admission credential>");
+            // The model as the caller wrote it is the one request text the contract carries.
+            if decoded["model"] == model_marker {
+                decoded["model"] = json!("<model as written>");
+            }
+            body = decoded.to_string();
+        }
+        // The catalog is asked for the model by name, which its contract allows too.
+        let mut url = request.url.to_string();
+        if request.url.path() == "/v1/internal/catalog/model-lookup" {
+            url = url.replace(model_marker, "<model as written>");
+        }
         all.push_str(&format!(
             "{} {}\n{}\n{}\n",
             request.method,
-            request.url,
+            url,
             headers.join("\n"),
-            String::from_utf8_lossy(&request.body)
+            body
         ));
     }
     all
@@ -203,13 +238,15 @@ fn content_fields(t: &Tokens) -> Value {
 }
 
 /// A POST carrying the token in every client-controlled place outside the body and the URL
-/// query: the key (set by the caller), user-supplied headers, a cookie and a referrer.
+/// query: the key (set by the caller), user-supplied headers (the client request id among
+/// them), a cookie and a referrer.
 fn post(stack: &Stack, path: &str, t: &Tokens) -> axum_test::TestRequest {
     stack
         .server
         .post(path)
         .add_header("User-Agent", MOCK_USER_AGENT)
         .add_header("x-canary-header", t.tok("hdr"))
+        .add_header("x-request-id", &t.client_request_id)
         .add_header("Cookie", format!("session={}", t.tok("cookie")))
         .add_header(
             "Referer",
@@ -239,11 +276,21 @@ async fn pinned(
 const RERANKER: &str = "Qwen/Qwen3-Reranker-0.6B";
 
 /// A successful admission and nothing else: the catalog is cached by then.
-const ADMISSION: &[&str] = &["POST /v1/check_api_key"];
+const ADMISSION: &[&str] = &["POST /v1/admission/admit"];
 
 /// A signed completion: the admission and the one write of its signatures. The write body is
 /// two hashes and the signing identity, searched with the rest of the traffic below.
-const SIGNED: &[&str] = &["POST /v1/check_api_key", "PUT /v1/internal/chat-signatures"];
+const SIGNED: &[&str] = &[
+    "POST /v1/admission/admit",
+    "PUT /v1/internal/chat-signatures",
+];
+
+/// A signed completion whose write the platform refuses: the write is tried twice.
+const SIGNED_REFUSED: &[&str] = &[
+    "POST /v1/admission/admit",
+    "PUT /v1/internal/chat-signatures",
+    "PUT /v1/internal/chat-signatures",
+];
 
 #[tokio::test]
 async fn request_and_response_content_never_leaves_through_logs_or_outbound_calls() {
@@ -267,6 +314,8 @@ async fn request_and_response_content_never_leaves_through_logs_or_outbound_call
             ),
             CatalogModelFixture::listed(RERANKER, 1_000, 0),
         ],
+        // The reporter's service token carries a token too.
+        internal_usage_token: Some(t.tok("usagetoken")),
         ..StackOptions::default()
     })
     .await;
@@ -298,6 +347,11 @@ async fn request_and_response_content_never_leaves_through_logs_or_outbound_call
     assert!(
         response.text().contains(&answer),
         "positive control: client sees the answer"
+    );
+    // The client's request id is not the one the service used.
+    assert_ne!(
+        response.header("x-request-id").to_str().unwrap(),
+        t.client_request_id
     );
     let mut streamed = content_fields(&t);
     streamed["stream"] = json!(true);
@@ -379,10 +433,15 @@ async fn request_and_response_content_never_leaves_through_logs_or_outbound_call
     .await;
     assert_eq!(response.status_code(), 400, "{}", response.text());
 
-    // A platform that refuses the signature write: the signatures ride the usage message
-    // instead, and the fallback leaves no content in the logs or the labels of its counters.
+    // A platform that fails the signature write: the write is retried once, and the failure
+    // leaves no content in the logs or the labels of its counters.
     stack.cp.signature_writes_fail(503).await;
-    let response = pinned(&stack, SIGNED, chat(&stack, &key, &t, content_fields(&t))).await;
+    let response = pinned(
+        &stack,
+        SIGNED_REFUSED,
+        chat(&stack, &key, &t, content_fields(&t)),
+    )
+    .await;
     assert_eq!(response.status_code(), 200, "{}", response.text());
 
     // The provider failing in the middle of a stream, with a token in its error text.
@@ -460,6 +519,31 @@ async fn request_and_response_content_never_leaves_through_logs_or_outbound_call
         response.status_code()
     );
 
+    // A usage report whose service token and every free-text body field carry a token: it is
+    // published as one record (its ids are ours, its model a catalog name) and nothing of the
+    // reporter's `id` or the extra field is kept, logged or sent to the platform. A malformed
+    // one is refused and leaves nothing either.
+    let report = json!({"type": "chat_completion", "model": crate::common::E2E_QWEN_MODEL_NAME,
+        "input_tokens": 1, "output_tokens": 1, "id": t.tok("rid"), "extra": t.tok("rextra"),
+        "organization_id": Uuid::new_v4(), "workspace_id": Uuid::new_v4(),
+        "api_key_id": Uuid::new_v4()});
+    let response = stack
+        .server
+        .post("/v1/internal/usage")
+        .add_header("Authorization", format!("Bearer {}", t.tok("usagetoken")))
+        .json(&report)
+        .await;
+    assert_eq!(response.status_code(), 200, "{}", response.text());
+    let response = stack
+        .server
+        .post("/v1/internal/usage")
+        .add_header("Authorization", format!("Bearer {}", t.tok("usagetoken")))
+        .json(&json!({"type": "chat_completion", "model": t.tok("rmodel"),
+            "input_tokens": t.tok("rbad"), "id": t.tok("rid2"),
+            "organization_id": t.tok("rorg")}))
+        .await;
+    assert_eq!(response.status_code(), 400, "{}", response.text());
+
     // An unknown API key that carries a token.
     let unknown = crate::cp::key(&t.tok("unk"));
     stack.cp.reject_key(&unknown).await;
@@ -471,10 +555,34 @@ async fn request_and_response_content_never_leaves_through_logs_or_outbound_call
     .await;
     assert_eq!(response.status_code(), 401, "{}", response.text());
 
+    // The model is free text the caller chooses: a marker in it may reach the platform as the
+    // model name (admission and the catalog lookup) and nowhere else. The model is unknown,
+    // so the request is refused after admission and before the provider.
+    let marked_model = t.tok("model");
+    let mut unknown_model = content_fields(&t);
+    unknown_model["model"] = json!(marked_model);
+    let mark = stack.cp.mark().await;
+    let response = chat(&stack, &key, &t, unknown_model).await;
+    assert_eq!(response.status_code(), 400, "{}", response.text());
+    let admitted = stack.cp.admit_requests_since(mark).await;
+    assert_eq!(admitted.len(), 1);
+    assert_eq!(
+        admitted[0].model, marked_model,
+        "positive control: admission saw the model as written"
+    );
+
     // Wait for the exact number of usage events (a streamed record is written after the
     // response ends), then for detached work, then for the log capture to stop growing, before reading either.
     let events = stack.published_exactly(PUBLISHED_EVENTS).await;
     assert_eq!(events.len(), PUBLISHED_EVENTS);
+    let not_billed = events
+        .iter()
+        .filter(|e| e["payload"]["status"] == "not_billed")
+        .count();
+    assert_eq!(
+        not_billed, NOT_BILLED_EVENTS,
+        "each admitted request that failed ends with one not_billed final"
+    );
     // Usage and metrics of a streamed response are written by tasks detached from the request:
     // wait for every tracked one to end before the final captures.
     tokio::time::timeout(Duration::from_secs(10), services::detached::join())
@@ -509,19 +617,57 @@ async fn request_and_response_content_never_leaves_through_logs_or_outbound_call
         "log capture holds the completed line of the refused key"
     );
 
-    let sink = stack.usage.offered.lock().unwrap().join("\n");
-    assert!(!sink.is_empty());
+    // The runtime configuration the service loaded carries a credential-shaped value that
+    // starts with the canary prefix, so every search below also covers it. Positive controls:
+    // the configuration was loaded and its load was logged and counted.
+    assert!(crate::cp::RUNTIME_CONFIG_SECRET.starts_with(PREFIX));
     assert!(
-        sink.contains("signing_algo"),
-        "positive control: the refused write's signatures rode the usage message"
+        !stack
+            .cp
+            .calls("GET", "/v1/internal/runtime-config")
+            .await
+            .is_empty(),
+        "the runtime configuration was loaded"
+    );
+    assert!(
+        logged.contains("Runtime config applied"),
+        "the load of the runtime configuration is in the log capture"
+    );
+    assert!(
+        stack
+            .metrics
+            .get_metrics()
+            .iter()
+            .any(|m| m.name == "cloud_api.runtime_config.refresh"),
+        "the load of the runtime configuration was counted"
+    );
+
+    // Every record offered to a topic, refused ones included, and every spilled record.
+    let mut records: Vec<String> = stack
+        .usage
+        .offered
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, body)| body.clone())
+        .collect();
+    records.extend(stack.usage.spilled());
+    let sink = records.join("\n");
+    assert!(
+        sink.contains("\"type\":\"usage\"") && sink.contains("\"type\":\"telemetry\""),
+        "positive control: usage and telemetry records were published"
+    );
+    assert!(
+        sink.contains("\"status\":\"not_billed\""),
+        "positive control: the failed requests' not_billed finals are searched too"
     );
     assert_eq!(
         t.found_in(&sink),
         Vec::<String>::new(),
-        "usage queue messages carry no content"
+        "usage and telemetry records carry no content"
     );
     assert_eq!(
-        t.found_in(&cp_traffic(&stack.cp).await),
+        t.found_in(&cp_traffic(&stack.cp, &marked_model).await),
         Vec::<String>::new(),
         "cloud-platform calls carry no content"
     );
@@ -543,17 +689,20 @@ async fn request_and_response_content_never_leaves_through_logs_or_outbound_call
 }
 
 const FIRST_CHAT: &[&str] = &[
-    "POST /v1/check_api_key",
+    "POST /v1/admission/admit",
     "GET /v1/internal/catalog/model-lookup",
     "GET /v1/internal/catalog/models",
     "PUT /v1/internal/chat-signatures",
 ];
 /// The model is looked up twice, with and without alias resolution.
 const FIRST_RERANK: &[&str] = &[
-    "POST /v1/check_api_key",
+    "POST /v1/admission/admit",
     "GET /v1/internal/catalog/model-lookup",
     "GET /v1/internal/catalog/model-lookup",
 ];
 const MESSAGES_QUERY_REFUSED: &[&str] = ADMISSION;
-const PUBLISHED_EVENTS: usize = 8;
-const FINISHED_LINES: usize = 12;
+/// One final per admitted request: eight billed, and the not_billed finals of the admitted
+/// requests that failed.
+const PUBLISHED_EVENTS: usize = 14;
+const NOT_BILLED_EVENTS: usize = 5;
+const FINISHED_LINES: usize = 13;

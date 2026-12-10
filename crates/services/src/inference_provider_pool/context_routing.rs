@@ -133,7 +133,10 @@ pub(crate) fn estimate_input_with(
                 for p in parts {
                     match p.get("text").and_then(|t| t.as_str()) {
                         Some(s) => bytes += s.len(),
-                        None => media_parts += 1,
+                        None => match text_source_len(p) {
+                            Some(len) => bytes += len,
+                            None => media_parts += 1,
+                        },
                     }
                 }
             }
@@ -235,7 +238,7 @@ impl std::io::Write for ByteCounter {
 }
 
 /// Serialized size of `value` in bytes (0 if it cannot be serialized).
-fn serialized_len(value: &impl serde::Serialize) -> usize {
+pub(super) fn serialized_len(value: &impl serde::Serialize) -> usize {
     let mut counter = ByteCounter(0);
     match serde_json::to_writer(&mut counter, value) {
         Ok(()) => counter.0,
@@ -254,6 +257,47 @@ pub(crate) fn systemone_requirement(request: &inference_providers::SystemOneRequ
         countable_tokens: (bytes / 4) as u64,
         uncounted_tokens: assets * media_part_tokens(),
     })
+}
+
+/// The content part types that carry media, each counted at the flat media cost.
+pub(super) const MEDIA_PART_TYPES: [&str; 9] = [
+    "image_url",
+    "image",
+    "input_image",
+    "input_audio",
+    "audio",
+    "file",
+    "input_file",
+    "document",
+    "video_url",
+];
+
+/// The length of the text a document part carries inline: a `source` of type `text` (its
+/// `data`) or of type `content` (its text blocks, or a plain string). The engine renders it
+/// as prompt text, so it counts as text, not as one flat media part; base64 and URL sources,
+/// and a `content` source without text, keep the flat media cost.
+pub(super) fn text_source_len(part: &serde_json::Value) -> Option<usize> {
+    let source = part.get("source")?;
+    match source.get("type").and_then(|t| t.as_str()) {
+        Some("text") => source.get("data").and_then(|d| d.as_str()).map(str::len),
+        Some("content") => match source.get("content")? {
+            serde_json::Value::String(s) => Some(s.len()),
+            serde_json::Value::Array(blocks) => {
+                let mut total = 0;
+                let mut any = false;
+                for text in blocks
+                    .iter()
+                    .filter_map(|block| block.get("text").and_then(|t| t.as_str()))
+                {
+                    total += text.len();
+                    any = true;
+                }
+                any.then_some(total)
+            }
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// The typed placement context for a chat request: its size
@@ -389,6 +433,7 @@ pub(crate) fn pin_near_tier_for_low_priority(
 
 #[cfg(test)]
 mod tests {
+    use super::super::body_size::body_requirement;
     use super::*;
 
     fn cfg(json: &str) -> serde_json::Value {
@@ -666,5 +711,120 @@ mod tests {
         let est = estimate_input(&params);
         assert_eq!(est.countable_tokens, 10_000);
         assert_eq!(est.uncounted_tokens, 0);
+    }
+
+    /// The body estimate counts a chat request as the typed estimate does.
+    #[test]
+    fn body_requirement_matches_the_typed_estimate_for_chat() {
+        let body = serde_json::json!({
+            "model": "m",
+            "messages": [
+                {"role": "system", "content": "s".repeat(400)},
+                {"role": "user", "content": [
+                    {"type": "text", "text": "t".repeat(800)},
+                    {"type": "image_url", "image_url": {"url": "data:x"}}
+                ]},
+                {"role": "assistant", "content": "a", "reasoning_content": "r".repeat(40)}
+            ],
+            "tools": [{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}],
+        });
+        let mut plain = body.clone();
+        plain.as_object_mut().unwrap().remove("tools");
+        let params: ChatCompletionParams = serde_json::from_value(plain.clone()).unwrap();
+        assert_eq!(
+            body_requirement(&plain),
+            requirement(&estimate_input(&params))
+        );
+        assert!(body_requirement(&plain) > 300);
+        // Tool definitions count as the client wrote them (the typed estimate counts their
+        // re-serialized form, a few bytes longer).
+        assert!(body_requirement(&body) > body_requirement(&plain));
+    }
+
+    /// A document whose source is inline text counts as that text; a base64 source keeps the
+    /// flat media cost.
+    #[test]
+    fn body_requirement_counts_a_text_document_as_text() {
+        let document = |source: serde_json::Value| {
+            serde_json::json!({"model": "m", "messages": [{"role": "user", "content": [
+                {"type": "document", "source": source}
+            ]}]})
+        };
+        let text = document(
+            serde_json::json!({"type": "text", "media_type": "text/plain", "data": "x".repeat(4_000_000)}),
+        );
+        assert!(body_requirement(&text) >= 1_000_000);
+        let params: ChatCompletionParams = serde_json::from_value(text.clone()).unwrap();
+        assert_eq!(
+            body_requirement(&text),
+            requirement(&estimate_input(&params))
+        );
+        let base64 = document(
+            serde_json::json!({"type": "base64", "media_type": "application/pdf", "data": "x".repeat(4_000_000)}),
+        );
+        assert!(body_requirement(&base64) < 10 * media_part_tokens());
+        // A `content` source counts the text of its blocks, in both estimates.
+        let content = document(serde_json::json!({"type": "content", "content": [
+            {"type": "text", "text": "x".repeat(2_000_000)},
+            {"type": "text", "text": "y".repeat(2_000_000)}]}));
+        assert!(body_requirement(&content) >= 1_000_000);
+        let params: ChatCompletionParams = serde_json::from_value(content.clone()).unwrap();
+        assert_eq!(
+            body_requirement(&content),
+            requirement(&estimate_input(&params))
+        );
+    }
+
+    #[test]
+    fn body_requirement_counts_the_other_request_shapes() {
+        let text = |field: &str| serde_json::json!({"model": "m", field: "x".repeat(4000)});
+        for field in ["prompt", "input", "system", "query", "text_1"] {
+            assert!(body_requirement(&text(field)) >= 1000, "{field}");
+        }
+        assert_eq!(body_requirement(&serde_json::json!({"model": "m"})), 0);
+    }
+
+    /// Text inside tool results, tool calls and function outputs counts as text, not as one
+    /// flat media part: a large payload there needs the long tier (above a 262,144-token
+    /// base window, the largest declared base capacity in the catalog example).
+    #[test]
+    fn body_requirement_counts_the_text_of_tool_blocks_and_function_items() {
+        let big = "x".repeat(1_200_000);
+        let threshold = 262_144;
+        let cases = [
+            serde_json::json!({"messages": [{"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t", "content": big.clone()}]}]}),
+            serde_json::json!({"messages": [{"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t",
+                 "content": [{"type": "text", "text": big.clone()}]}]}]}),
+            serde_json::json!({"messages": [{"role": "assistant", "content": [
+                {"type": "tool_use", "id": "t", "name": "f", "input": {"q": big.clone()}}]}]}),
+            serde_json::json!({"input": [
+                {"type": "function_call_output", "call_id": "c", "output": big.clone()}]}),
+            serde_json::json!({"input": [
+                {"type": "function_call", "call_id": "c", "name": "f", "arguments": big.clone()}]}),
+            // A part of a shape this build does not know: its serialized length, at bytes/3.
+            serde_json::json!({"messages": [{"role": "user", "content": [
+                {"type": "a_future_part", "payload": big.clone()}]}]}),
+        ];
+        // The same text as a plain message: tool blocks and function items count as that
+        // text (a few bytes of names and keys aside), an unknown part by the stricter rule.
+        let reference = body_requirement(
+            &serde_json::json!({"messages": [{"role": "user", "content": big.clone()}]}),
+        );
+        let (known, unknown) = cases.split_at(5);
+        for body in known {
+            let estimate = body_requirement(body);
+            assert!(estimate > threshold, "{}", &body.to_string()[..60]);
+            assert!(
+                estimate.abs_diff(reference) <= 10,
+                "{estimate} vs {reference}"
+            );
+        }
+        assert!(body_requirement(&unknown[0]) > reference * 13 / 10);
+        // Media stays one flat part, whatever its encoded size.
+        let image = serde_json::json!({"messages": [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": big}}]}]});
+        assert!(body_requirement(&image) < 2_000);
     }
 }

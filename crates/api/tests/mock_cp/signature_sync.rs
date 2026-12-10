@@ -14,7 +14,6 @@ use cp_client::CpClientConfig;
 use inference_providers::mock::MockProvider;
 use inference_providers::SystemOneResponseWithBytes;
 use serde_json::{json, Value};
-use services::usage_sink::METRIC_SIGNATURE_MISSING;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -204,11 +203,13 @@ async fn post(stack: &Stack, key: &str, route: &Route) -> axum_test::TestRespons
         .await
 }
 
-fn signature_rows(message: &Value) -> Vec<Value> {
-    message["usage"]["signatures"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
+/// A version 3 usage record has no field for a signature: it never carries one.
+fn assert_no_signature(record: &Value) {
+    let text = record.to_string();
+    assert!(
+        !text.contains("signing_algo") && !text.contains("\"signatures\""),
+        "a usage record carries no signature: {record}"
+    );
 }
 
 #[tokio::test]
@@ -266,11 +267,8 @@ async fn every_signed_route_has_its_signature_at_the_platform_when_the_response_
     // The usage messages do not repeat what the platform stores, and none counts a signature
     // missing; every write was a success on the first try.
     let messages = stack.published_exactly(routes.len()).await;
-    assert!(
-        messages.iter().all(|m| signature_rows(m).is_empty()),
-        "a written signature does not ride the message"
-    );
-    assert_eq!(count(&stack, METRIC_SIGNATURE_MISSING, &[]), 0);
+    messages.iter().for_each(assert_no_signature);
+    assert_writes_name_their_usage_event(&stack, &messages).await;
     let outcomes = metric_tags(&stack, WRITE_OUTCOME);
     let writes: usize = routes.iter().map(|r| r.writes).sum();
     assert_eq!(outcomes.len(), writes);
@@ -282,6 +280,42 @@ async fn every_signed_route_has_its_signature_at_the_platform_when_the_response_
     assert!(metric_tags(&stack, WRITE_SECONDS)
         .iter()
         .all(|tags| tags == &["outcome:ok"]));
+}
+
+/// Every signature write of a metered response names the `request_id` and `attempt` of the
+/// usage event that bills it, both or neither. The only writes with neither are the two
+/// Responses adapters' response signatures, stored under an id of their own.
+async fn assert_writes_name_their_usage_event(stack: &Stack, events: &[Value]) {
+    let writes = stack.cp.calls("PUT", "/v1/internal/chat-signatures").await;
+    let mut unnamed = 0;
+    let mut named = std::collections::HashSet::new();
+    for write in &writes {
+        let rows: Vec<Value> = serde_json::from_slice(&write.body).unwrap();
+        let ids: Vec<(Option<&str>, Option<u64>)> = rows
+            .iter()
+            .map(|row| (row["request_id"].as_str(), row["attempt"].as_u64()))
+            .collect();
+        match ids[0] {
+            (None, None) => {
+                assert!(ids.iter().all(|id| id == &(None, None)), "{rows:?}");
+                unnamed += 1;
+            }
+            (Some(request_id), Some(attempt)) => {
+                assert!(ids
+                    .iter()
+                    .all(|id| id == &(Some(request_id), Some(attempt))));
+                let event = events
+                    .iter()
+                    .find(|event| event["payload"]["request_id"] == request_id)
+                    .unwrap_or_else(|| panic!("no usage event for {request_id}"));
+                assert_eq!(event["payload"]["attempt"], attempt, "{event}");
+                named.insert(request_id.to_string());
+            }
+            other => panic!("request_id and attempt travel together: {other:?}"),
+        }
+    }
+    assert_eq!(unnamed, 2, "the Responses response signatures");
+    assert_eq!(named.len(), events.len(), "one named write per usage event");
 }
 
 #[tokio::test]
@@ -296,7 +330,10 @@ async fn a_signed_completion_makes_one_key_check_and_one_write_and_nothing_else(
         .cp
         .assert_calls_since(
             mark,
-            &["POST /v1/check_api_key", "PUT /v1/internal/chat-signatures"],
+            &[
+                "POST /v1/admission/admit",
+                "PUT /v1/internal/chat-signatures",
+            ],
         )
         .await;
     stack
@@ -305,8 +342,11 @@ async fn a_signed_completion_makes_one_key_check_and_one_write_and_nothing_else(
         .await;
 }
 
+/// A write slower than its deadline is counted failed and the request does not wait for it.
+/// A usage record has no place for the signature, so until the signatures topic takes over
+/// the fallback, only the late write itself stores it.
 #[tokio::test]
-async fn a_write_slower_than_its_deadline_rides_the_usage_message_and_the_request_does_not_wait() {
+async fn a_write_slower_than_its_deadline_is_counted_and_the_request_does_not_wait() {
     let deadline = Duration::from_millis(150);
     let stack = stack_with(CpClientConfig {
         signature_write_timeout: deadline,
@@ -329,26 +369,20 @@ async fn a_write_slower_than_its_deadline_rides_the_usage_message_and_the_reques
     );
     let id = first_id(&response.text());
 
-    let message = stack.published(1).await[0].clone();
-    let rows = signature_rows(&message);
-    assert_eq!(rows.len(), 2, "the signatures ride the usage message");
-    assert!(rows.iter().all(|row| row["chat_id"] == id));
+    assert_no_signature(&stack.published(1).await[0]);
     assert_eq!(
-        count(
-            &stack,
-            WRITE_OUTCOME,
-            &["outcome:fallback_queue", "kind:timeout"]
-        ),
+        count(&stack, WRITE_OUTCOME, &["outcome:failed", "kind:timeout"]),
         1
     );
-    assert_eq!(count(&stack, METRIC_SIGNATURE_MISSING, &[]), 0);
-
-    // The write that landed late and the copy in the message are the same rows: the platform
-    // keeps one per chat id and algorithm and the consumer's store of the message is a repeat.
+    // The write that landed late is what stores it.
     let store = stack.cp.stored_signatures();
+    for _ in 0..200 {
+        if store.len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     assert_eq!(store.len(), 2, "the late write was stored");
-    store.put_rows(&rows);
-    assert_eq!(store.len(), 2, "the queued copy adds nothing");
     read_signature(&stack, &key, &id, "ecdsa").await;
 }
 
@@ -366,18 +400,17 @@ async fn with_the_platform_down_the_breaker_opens_and_later_requests_add_no_writ
     let (key, _) = stack.tenant("down").await;
     stack.cp.signature_writes_slow(Duration::from_secs(3)).await;
 
-    // Two writes time out and open the breaker; each request waited for its deadline.
-    for _ in 0..2 {
-        let started = Instant::now();
-        assert_eq!(stack.chat(&key, chat()).await.status_code(), 200);
-        let elapsed = started.elapsed();
-        assert!(
-            elapsed >= deadline && elapsed < deadline + Duration::from_millis(900),
-            "a timed out write is waited for up to the deadline, not longer: {elapsed:?}"
-        );
-    }
-    // Now the breaker answers at once: no network call, no wait.
-    for _ in 0..2 {
+    // The first request's write and its one retry both time out and open the breaker; the
+    // request waited for each deadline.
+    let started = Instant::now();
+    assert_eq!(stack.chat(&key, chat()).await.status_code(), 200);
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= deadline * 2 && elapsed < deadline * 2 + Duration::from_millis(900),
+        "a timed out write is waited for up to the deadline, twice: {elapsed:?}"
+    );
+    // Now the breaker answers at once: no network call, no retry, no wait.
+    for _ in 0..3 {
         let started = Instant::now();
         assert_eq!(stack.chat(&key, chat()).await.status_code(), 200);
         assert!(
@@ -395,53 +428,52 @@ async fn with_the_platform_down_the_breaker_opens_and_later_requests_add_no_writ
         2,
         "the open breaker makes no call"
     );
-    // Every request still carries its signatures in its usage message.
+    // Every request is still billed; no record carries a signature.
     let messages = stack.published_exactly(4).await;
-    assert!(messages.iter().all(|m| signature_rows(m).len() == 2));
+    messages.iter().for_each(assert_no_signature);
     assert_eq!(
-        count(
-            &stack,
-            WRITE_OUTCOME,
-            &["outcome:fallback_queue", "kind:timeout"]
-        ),
-        2
+        count(&stack, WRITE_OUTCOME, &["outcome:failed", "kind:timeout"]),
+        1
     );
     assert_eq!(
         count(
             &stack,
             WRITE_OUTCOME,
-            &["outcome:fallback_queue", "kind:breaker_open"]
+            &["outcome:failed", "kind:breaker_open"]
         ),
-        2
+        3
     );
-    assert_eq!(count(&stack, METRIC_SIGNATURE_MISSING, &[]), 0);
 }
 
+/// A write the platform refuses is counted failed (and dropped, `kind:no_carry`); the request
+/// succeeds and is billed. Until the signatures topic carries the fallback, nothing else
+/// stores that signature.
 #[tokio::test]
-async fn a_failing_platform_write_falls_back_to_the_message_and_the_consumer_stores_it() {
+async fn a_failing_platform_write_is_counted_and_the_request_is_still_served_and_billed() {
     let stack = stack_with(CpClientConfig::default()).await;
     let (key, _) = stack.tenant("failing").await;
     stack.cp.signature_writes_fail(503).await;
 
     let response = stack.chat(&key, chat()).await;
     assert_eq!(response.status_code(), 200, "{}", response.text());
-    let id = first_id(&response.text());
-    let message = stack.published(1).await[0].clone();
-    let rows = signature_rows(&message);
-    assert_eq!(rows.len(), 2);
+    assert_no_signature(&stack.published_exactly(1).await[0]);
     assert_eq!(
         count(
             &stack,
             WRITE_OUTCOME,
-            &["outcome:fallback_queue", "kind:server_error"]
+            &["outcome:failed", "kind:server_error"]
         ),
         1
     );
-    // Until the consumer stores the message there is nothing to read; then there is.
-    let store = stack.cp.stored_signatures();
-    assert_eq!(store.len(), 0);
-    store.put_rows(&rows);
-    read_signature(&stack, &key, &id, "ed25519").await;
+    assert_eq!(
+        count(
+            &stack,
+            "cloud_api.usage_sink.signature_dropped",
+            &["kind:no_carry"]
+        ),
+        1
+    );
+    assert_eq!(stack.cp.stored_signatures().len(), 0);
 }
 
 #[tokio::test]
@@ -456,12 +488,14 @@ async fn a_response_signature_that_cannot_be_written_is_counted_failed_and_the_r
 
     let response = post(&stack, &key, &route).await;
     assert_eq!(response.status_code(), 200, "{}", response.text());
-    // The response signature has no usage message to fall back to: it is lost and counted.
-    assert_eq!(count(&stack, WRITE_OUTCOME, &["outcome:failed"]), 1);
-    // The chat signature of the same request rides its message.
-    assert_eq!(count(&stack, WRITE_OUTCOME, &["outcome:fallback_queue"]), 1);
-    let message = stack.published(1).await[0].clone();
-    assert_eq!(signature_rows(&message).len(), 2);
+    // The response signature and the chat signature of the same request are both lost and
+    // counted; the request is billed.
+    let failed = metric_tags(&stack, WRITE_OUTCOME)
+        .into_iter()
+        .filter(|tags| tags.first().map(String::as_str) == Some("outcome:failed"))
+        .count();
+    assert_eq!(failed, 2);
+    assert_no_signature(&stack.published_exactly(1).await[0]);
 }
 
 #[tokio::test]
@@ -495,8 +529,7 @@ async fn a_privacy_receipt_is_written_with_the_callers_key_before_the_response()
             .await,
         vec![key]
     );
-    let message = stack.published_exactly(1).await[0].clone();
-    assert!(signature_rows(&message).is_empty());
+    assert_no_signature(&stack.published_exactly(1).await[0]);
     assert_eq!(count(&stack, WRITE_OUTCOME, &["outcome:ok"]), 1);
 }
 

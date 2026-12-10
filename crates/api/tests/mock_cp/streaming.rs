@@ -4,6 +4,7 @@
 
 use crate::common::E2E_QWEN_MODEL_NAME as MODEL;
 use crate::cp::CatalogModelFixture;
+use crate::records::qty;
 use crate::stack::{Stack, StackOptions, QWEN_INPUT_COST, QWEN_OUTPUT_COST};
 use inference_providers::mock::{RequestMatcher, ResponseTemplate};
 use inference_providers::CompletionError;
@@ -91,8 +92,8 @@ async fn a_stream_that_did_not_ask_for_usage_carries_none_and_no_usage_only_chun
             sent += 1;
             // Billing reads the provider's usage upstream of this rewrite.
             let events = stack.published(sent).await;
-            assert!(events[sent - 1]["usage"]["input_tokens"].as_i64().unwrap() > 0);
-            assert!(events[sent - 1]["usage"]["output_tokens"].as_i64().unwrap() > 0);
+            assert!(qty(&events[sent - 1], "input_tokens").unwrap() > 0);
+            assert!(qty(&events[sent - 1], "output_tokens").unwrap() > 0);
         }
     }
 }
@@ -182,6 +183,15 @@ async fn a_stream_that_fails_midway_sends_an_error_frame_and_no_clean_usage() {
             .all(|chunk| !chunk.get("usage").is_some_and(Value::is_object)),
         "a failed stream must not append a clean final usage chunk: {text}"
     );
+    // The provider had started: its input is billed (an estimate, as it reported no usage)
+    // as one final, and the error is the stream's end.
+    let record = &stack.published_exactly(1).await[0];
+    assert_eq!(
+        record["payload"]["status"], "upstream_error_billed",
+        "{record}"
+    );
+    assert!(qty(record, "input_tokens").unwrap() > 0, "{record}");
+    assert_eq!(record["payload"]["admission"]["final"], true, "{record}");
 }
 
 #[tokio::test]
@@ -198,17 +208,22 @@ async fn a_stream_without_provider_usage_bills_an_estimate_marked_incomplete() {
     let text = response.text();
     assert!(text.contains("hello") && text.contains("[DONE]"));
 
-    let usage = &stack.published_exactly(1).await[0]["usage"];
+    let record = &stack.published_exactly(1).await[0];
     assert_eq!(
-        usage["input_tokens"], 5,
+        qty(record, "input_tokens"),
+        Some(5),
         "5 prompt bytes / 4 plus 4 per message"
     );
-    assert_eq!(usage["output_tokens"], 5, "21 streamed bytes / 4");
-    assert_eq!(usage["stop_reason"], "incomplete");
+    assert_eq!(
+        qty(record, "output_tokens"),
+        Some(5),
+        "21 streamed bytes / 4"
+    );
+    assert_eq!(record["payload"]["stop_reason"], "incomplete");
 }
 
 #[tokio::test]
-async fn with_estimates_off_a_stream_without_provider_usage_publishes_nothing() {
+async fn with_estimates_off_a_stream_without_provider_usage_bills_nothing() {
     let stack = Stack::start_with(StackOptions {
         estimate_incomplete_streams: Some(false),
         ..StackOptions::default()
@@ -223,8 +238,11 @@ async fn with_estimates_off_a_stream_without_provider_usage_publishes_nothing() 
     let response = stack.chat_once(&key, stream_body(MODEL, json!({}))).await;
     assert_eq!(response.status_code(), 200, "{}", response.text());
     assert!(response.text().contains("[DONE]"));
+    // The admitted request ends with nothing billed: its one final is `not_billed`.
     // `published_exactly` waits for a late record and fails on one.
-    stack.published_exactly(0).await;
+    let record = &stack.published_exactly(1).await[0];
+    assert_eq!(record["payload"]["status"], "not_billed");
+    assert_eq!(record["payload"]["meters"], json!([]));
 }
 
 /// The cached prompt tokens the provider reports are in the response and in the event.
@@ -272,15 +290,20 @@ async fn cached_prompt_tokens_reach_the_response_and_the_event_for_chat_and_stre
 
     let events = stack.published_exactly(2).await;
     for event in &events {
-        assert_eq!(event["usage"]["cache_read_tokens"], cache_tokens);
+        assert_eq!(
+            qty(event, "cached_input_tokens"),
+            Some(u64::try_from(cache_tokens).unwrap())
+        );
     }
+    // The input line is the prompt less its cached part, which has a line of its own.
     assert_eq!(
-        events[1]["usage"]["input_tokens"], last_usage["prompt_tokens"],
+        qty(&events[1], "input_tokens"),
+        Some(last_usage["prompt_tokens"].as_u64().unwrap() - u64::try_from(cache_tokens).unwrap()),
         "the streamed record bills what the final chunk reported"
     );
     assert_eq!(
-        events[1]["usage"]["output_tokens"],
-        last_usage["completion_tokens"]
+        qty(&events[1], "output_tokens"),
+        last_usage["completion_tokens"].as_u64()
     );
 }
 
@@ -318,8 +341,11 @@ async fn responses_report_cached_tokens_in_the_object_and_in_the_event() {
 
     let events = stack.published_exactly(2).await;
     for event in &events {
-        assert_eq!(event["usage"]["cache_read_tokens"], cache_tokens);
-        assert!(event["usage"]["input_tokens"].as_i64().unwrap() > 0);
+        assert_eq!(
+            qty(event, "cached_input_tokens"),
+            Some(u64::try_from(cache_tokens).unwrap())
+        );
+        assert!(qty(event, "input_tokens").unwrap() > 0);
     }
 }
 

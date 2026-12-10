@@ -1,18 +1,20 @@
-//! The usage message each non-chat route publishes: the unit it bills, the id it carries and
-//! what the route does when the queue refuses the message.
+//! The usage record each non-chat route publishes: the unit it bills, the id it carries and
+//! what the route does when the record cannot be published.
 //!
 //! The per-route differences pinned here are deliberate:
-//! - `inference_id` is minted for the message, a random v4, never derived from the provider's
-//!   id. The provider's id travels in `id` for the routes that have one (images, System One)
-//!   and is absent for audio, rerank, embeddings, score and the privacy routes.
-//! - Audio, rerank and embeddings fail closed on a refused message. Image generation and
-//!   edit, score, privacy classify and redact and System One retry once before returning a
-//!   billable response; the auto-redact classify charge is best effort.
-//! - A completed provider response that reports no billable unit is a 502 without a billing
-//!   id and nothing is published.
+//! - Every record is keyed by the request: its `request_id` is the response's `Inference-Id`,
+//!   at the admitted attempt. No provider id travels in a record.
+//! - Audio, rerank and embeddings fail closed when the record cannot be published (neither on
+//!   its topic nor on the spill queue). Image generation and edit, score, privacy classify and
+//!   redact and System One retry once before returning a billable response.
+//! - A completed provider response that reports no billable unit is a 502, and the request
+//!   ends with one `not_billed` final.
+//! - The auto-redact classify pass has no record of its own: a record is priced from the
+//!   request's admission, which priced the chat's model.
 
 use crate::common::{E2E_QWEN_MODEL_NAME as MODEL, MOCK_USER_AGENT};
 use crate::cp::CatalogModelFixture;
+use crate::records::qty;
 use crate::stack::{Stack, StackOptions, QWEN_INPUT_COST, QWEN_OUTPUT_COST};
 use inference_providers::mock::MockProvider;
 use inference_providers::SystemOneResponseWithBytes;
@@ -171,151 +173,241 @@ impl Route {
     }
 }
 
-/// The published message must carry the id the response advertises.
-fn assert_billing_header(response: &axum_test::TestResponse, event: &Value) {
+/// The record is the request's: keyed by the response's `Inference-Id`, at the admitted
+/// attempt, as its one final.
+fn assert_keyed_by(event: &Value, response: &axum_test::TestResponse) {
+    crate::request_id::assert_request_id_headers(response);
     assert_eq!(
-        response.header("Inference-Id").to_str().unwrap(),
-        event["usage"]["inference_id"].as_str().unwrap()
+        event["payload"]["request_id"],
+        response.header("inference-id").to_str().unwrap(),
+        "{event}"
     );
-    let exposed = response.header("Access-Control-Expose-Headers");
-    let exposed = exposed.to_str().expect("a valid CORS exposure header");
-    assert!(
-        exposed == "*"
-            || exposed
-                .split(',')
-                .any(|name| name.trim().eq_ignore_ascii_case("Inference-Id")),
-        "Inference-Id must be readable by browser clients"
-    );
+    assert_eq!(event["payload"]["attempt"], 0);
+    assert_eq!(event["payload"]["admission"]["final"], true);
+    assert_eq!(event["payload"]["admission"]["billed_attempts"], json!([0]));
 }
 
-fn inference_id(event: &Value) -> Uuid {
-    event["usage"]["inference_id"]
-        .as_str()
-        .unwrap()
-        .parse()
-        .unwrap()
-}
-
-/// The id is minted for the message: a v4, not derived from the provider's id.
-fn assert_minted(event: &Value) {
-    assert_eq!(
-        inference_id(event).get_version_num(),
-        4,
-        "inference_id is a random v4: {event}"
-    );
-}
-
-fn assert_random_v4(event: &Value) {
-    assert_minted(event);
-    assert!(event["usage"].get("id").is_none(), "{event}");
+fn product(event: &Value) -> &str {
+    event["payload"]["product"].as_str().unwrap()
 }
 
 #[tokio::test]
-async fn each_route_publishes_the_unit_it_bills_with_a_minted_id() {
+async fn each_route_publishes_the_unit_it_bills_under_its_request_id() {
     let stack = stack().await;
     let (key, _) = stack.tenant("billing").await;
-    let usage = |event: &Value, field: &str| event["usage"][field].clone();
 
     let response = ImageGeneration.send(&stack, &key).await;
     assert_eq!(response.status_code(), 200, "{}", response.text());
     let event = stack.published(1).await[0].clone();
-    assert_eq!(usage(&event, "inference_type"), "image_generation");
-    assert_eq!(usage(&event, "image_count"), 1);
-    assert!(event["usage"].get("input_tokens").is_none());
-    assert!(usage(&event, "id")
-        .as_str()
-        .is_some_and(|id| !id.is_empty()));
-    assert_minted(&event);
-    assert_billing_header(&response, &event);
+    assert_eq!(product(&event), "image");
+    assert_eq!(qty(&event, "images"), Some(1));
+    assert_eq!(qty(&event, "input_tokens"), None);
+    assert_keyed_by(&event, &response);
 
     let response = ImageEdit.send(&stack, &key).await;
     assert_eq!(response.status_code(), 200, "{}", response.text());
     let event = stack.published(2).await[1].clone();
-    assert_eq!(usage(&event, "inference_type"), "image_edit");
-    assert_eq!(usage(&event, "image_count"), 1);
-    assert!(usage(&event, "id")
-        .as_str()
-        .is_some_and(|id| !id.is_empty()));
-    assert_minted(&event);
-    assert_billing_header(&response, &event);
+    assert_eq!(product(&event), "image");
+    assert_eq!(qty(&event, "images"), Some(1));
+    assert_keyed_by(&event, &response);
 
     // The mock provider reports the duration as the file size in KB times 0.1 s: 100 KB is 10 s.
     let response = Audio.send(&stack, &key).await;
     assert_eq!(response.status_code(), 200, "{}", response.text());
     let event = stack.published(3).await[2].clone();
-    assert_eq!(usage(&event, "inference_type"), "audio_transcription");
-    assert_eq!(usage(&event, "duration_seconds"), 10, "{event}");
-    assert_random_v4(&event);
-    assert_billing_header(&response, &event);
+    assert_eq!(product(&event), "audio");
+    assert_eq!(qty(&event, "audio_seconds"), Some(10), "{event}");
+    assert_keyed_by(&event, &response);
 
     // The mock provider reports a fixed 50 tokens for rerank and 10 for embeddings.
     let response = Rerank.send(&stack, &key).await;
     assert_eq!(response.status_code(), 200, "{}", response.text());
     let event = stack.published(4).await[3].clone();
-    assert_eq!(usage(&event, "inference_type"), "rerank");
-    assert_eq!(usage(&event, "input_tokens"), 50);
-    assert_random_v4(&event);
-    assert_billing_header(&response, &event);
+    assert_eq!(product(&event), "embedding");
+    assert_eq!(qty(&event, "input_tokens"), Some(50));
+    assert_eq!(qty(&event, "output_tokens"), None);
+    assert_keyed_by(&event, &response);
 
     let response = Embeddings.send(&stack, &key).await;
     assert_eq!(response.status_code(), 200, "{}", response.text());
     let event = stack.published(5).await[4].clone();
-    assert_eq!(usage(&event, "inference_type"), "embedding");
-    assert_eq!(usage(&event, "input_tokens"), 10);
-    assert_random_v4(&event);
-    assert_billing_header(&response, &event);
+    assert_eq!(product(&event), "embedding");
+    assert_eq!(qty(&event, "input_tokens"), Some(10));
+    assert_keyed_by(&event, &response);
 
     // Score bills the tokens the response reports.
     let response = Score.send(&stack, &key).await;
     assert_eq!(response.status_code(), 200, "{}", response.text());
     let body: Value = response.json();
-    let reported = body["usage"]["prompt_tokens"].as_i64().unwrap();
+    let reported = body["usage"]["prompt_tokens"].as_u64().unwrap();
     assert!(
         reported > 1,
         "the fixture must tell measured usage from one flat unit"
     );
     let event = stack.published(6).await[5].clone();
-    assert_eq!(usage(&event, "inference_type"), "score");
-    assert_eq!(usage(&event, "input_tokens"), reported);
-    assert_random_v4(&event);
-    assert_billing_header(&response, &event);
+    assert_eq!(product(&event), "embedding");
+    assert_eq!(qty(&event, "input_tokens"), Some(reported));
+    assert_keyed_by(&event, &response);
 
-    // Classify bills the sum of the entries' tokens; redact is billed as a classify.
+    // Classify bills the sum of the entries' tokens; redact is billed as a classify. Both are
+    // admitted as chat.
     let response = PrivacyClassify.send(&stack, &key).await;
     assert_eq!(response.status_code(), 200, "{}", response.text());
-    let expected: i64 = response.json::<Value>()["data"]
+    let expected: u64 = response.json::<Value>()["data"]
         .as_array()
         .expect("data entries")
         .iter()
-        .filter_map(|d| d["usage"]["input_tokens"].as_i64())
-        .filter(|t| *t >= 0)
+        .filter_map(|d| d["usage"]["input_tokens"].as_u64())
         .sum();
     let event = stack.published(7).await[6].clone();
-    assert_eq!(usage(&event, "inference_type"), "privacy_classify");
+    assert_eq!(product(&event), "chat");
     assert!(expected > 0);
-    assert_eq!(usage(&event, "input_tokens"), expected);
-    assert_random_v4(&event);
+    assert_eq!(qty(&event, "input_tokens"), Some(expected));
+    assert_keyed_by(&event, &response);
 
     let response = PrivacyRedact.send(&stack, &key).await;
     assert_eq!(response.status_code(), 200, "{}", response.text());
     let event = stack.published(8).await[7].clone();
-    assert_eq!(usage(&event, "inference_type"), "privacy_classify");
-    assert!(usage(&event, "input_tokens").as_i64().unwrap() > 0);
-    assert_random_v4(&event);
+    assert!(qty(&event, "input_tokens").unwrap() > 0);
+    assert_keyed_by(&event, &response);
     stack.published_exactly(8).await;
 }
 
-/// One refused message: the routes that retry answer 200 with the one message published by
-/// the second attempt; the routes that fail closed answer 500 and publish nothing.
+/// A route whose usage carries no provider type (embeddings here) is priced at the route
+/// candidate of the type the provider pool sent it to, not at candidate 0.
 #[tokio::test]
-async fn a_refused_message_is_retried_once_or_fails_the_route_closed() {
+async fn usage_without_a_provider_type_is_priced_at_the_candidate_of_the_type_that_served_it() {
+    let stack = stack().await;
+    let api_key = crate::cp::key("served-type");
+    let grant = crate::cp::GrantFixture::tenant();
+    let mut admitted = grant.admitted();
+    let mut first = crate::admit::candidate(0);
+    first.provider_type = cp_client::admit::ServedProviderType::Vllm;
+    admitted.route = vec![first, crate::admit::candidate(1)];
+    stack.cp.grant_admitted(&api_key, &grant, admitted).await;
+
+    // The mock provider is an `external` one: candidate 1.
+    let response = Embeddings.send(&stack, &api_key).await;
+    assert_eq!(response.status_code(), 200, "{}", response.text());
+    let event = stack.published(1).await[0].clone();
+    assert_eq!(
+        event["payload"]["provider_id"], "fixture-provider-1",
+        "{event}"
+    );
+}
+
+/// An image or audio line the admit answer has no price for is still published with its
+/// quantity: it is counted by meter, priced by the platform's ledger, and the record reports
+/// at least the admitted estimate as its cost. Once the admit answer lists the price, the same request carries it in
+/// the gross and the cost.
+#[tokio::test]
+async fn an_image_and_an_audio_line_are_published_whether_or_not_admit_priced_them() {
+    use cp_client::admit::Meter;
+    let stack = stack().await;
+
+    let unpriced_key = crate::cp::key("unpricedmeters");
+    let grant = crate::cp::GrantFixture::tenant();
+    let mut admitted = grant.admitted();
+    for list in &mut admitted.admission.prices {
+        list.retain(|price| !matches!(price.meter, Meter::Images | Meter::AudioSeconds));
+    }
+    stack
+        .cp
+        .grant_admitted(&unpriced_key, &grant, admitted)
+        .await;
+    assert_eq!(
+        ImageGeneration
+            .send(&stack, &unpriced_key)
+            .await
+            .status_code(),
+        200
+    );
+    assert_eq!(Audio.send(&stack, &unpriced_key).await.status_code(), 200);
+    let records = stack.published(2).await;
+    assert_eq!(qty(&records[0], "images"), Some(1), "{}", records[0]);
+    assert_eq!(
+        qty(&records[1], "audio_seconds"),
+        Some(10),
+        "{}",
+        records[1]
+    );
+    // The unpriced line cannot make the request cheaper than what was reserved for it: the
+    // release books the record's cost, so it is at least the admitted estimate.
+    for record in &records {
+        let est_micro = record["payload"]["admission"]["est_micro"]
+            .as_u64()
+            .unwrap();
+        assert!(est_micro > 0, "{record}");
+        assert_eq!(
+            record["payload"]["admission"]["cost_micro"], est_micro,
+            "{record}"
+        );
+        assert_eq!(
+            record["payload"]["gross_nano"],
+            est_micro * 1000,
+            "{record}"
+        );
+    }
+    let mut counted: Vec<Vec<String>> = stack
+        .metrics
+        .get_metrics()
+        .into_iter()
+        .filter(|m| m.name == services::usage_sink::METRIC_UNPRICED_METER)
+        .map(|m| m.tags)
+        .collect();
+    counted.sort();
+    let model = |name: &str| format!("model:{name}");
+    assert_eq!(
+        counted,
+        vec![
+            vec!["meter:audio_seconds".to_string(), model(AUDIO)],
+            vec!["meter:images".to_string(), model(IMAGE)],
+        ]
+    );
+
+    // The same requests once the admit answer lists both prices.
+    let (priced_key, _) = stack.tenant("pricedmeters").await;
+    assert_eq!(
+        ImageGeneration
+            .send(&stack, &priced_key)
+            .await
+            .status_code(),
+        200
+    );
+    assert_eq!(Audio.send(&stack, &priced_key).await.status_code(), 200);
+    let records = stack.published(4).await;
+    for (record, meter) in records[2..].iter().zip(["images", "audio_seconds"]) {
+        let (gross, cost) = crate::records::fixture_cost(record);
+        assert!(gross > 0 && cost > 0, "{record}");
+        assert_eq!(record["payload"]["gross_nano"], gross, "{record}");
+        assert_eq!(
+            record["payload"]["admission"]["cost_micro"], cost,
+            "{record}"
+        );
+        assert!(qty(record, meter).is_some(), "{record}");
+    }
+    let still_counted = stack
+        .metrics
+        .get_metrics()
+        .into_iter()
+        .filter(|m| m.name == services::usage_sink::METRIC_UNPRICED_METER)
+        .count();
+    assert_eq!(still_counted, 2, "a priced line is not counted");
+}
+
+/// One refused record, with the spill queue down too: the routes that retry answer 200 with
+/// the one record published by the second attempt; the routes that fail closed answer 500 and
+/// publish nothing.
+#[tokio::test]
+async fn a_refused_record_is_retried_once_or_fails_the_route_closed() {
     let stack = stack().await;
     let (key, _) = stack.tenant("refused").await;
+    stack.usage.spill_down.store(true, Ordering::SeqCst);
 
     let mut published = 0;
-    let mut attempts = stack.usage.attempts.load(Ordering::SeqCst);
+    let mut attempts = stack.usage_offers();
     for route in RETRIES_ONCE {
-        stack.usage.fail_next.store(1, Ordering::SeqCst);
+        stack.usage.fail_next_usage.store(1, Ordering::SeqCst);
         let response = route.send(&stack, &key).await;
         assert_eq!(
             response.status_code(),
@@ -324,14 +416,14 @@ async fn a_refused_message_is_retried_once_or_fails_the_route_closed() {
             response.text()
         );
         published += 1;
-        let events = stack.published(published).await;
-        assert_billing_header(&response, &events[published - 1]);
-        let now = stack.usage.attempts.load(Ordering::SeqCst);
+        stack.published(published).await;
+        crate::request_id::assert_request_id_headers(&response);
+        let now = stack.usage_offers();
         assert_eq!(now - attempts, 2, "{route:?}: one refusal, one retry");
         attempts = now;
     }
     for route in FAILS_CLOSED {
-        stack.usage.fail_next.store(1, Ordering::SeqCst);
+        stack.usage.fail_next_usage.store(1, Ordering::SeqCst);
         let response = route.send(&stack, &key).await;
         assert_eq!(
             response.status_code(),
@@ -339,25 +431,54 @@ async fn a_refused_message_is_retried_once_or_fails_the_route_closed() {
             "{route:?}: {}",
             response.text()
         );
-        assert!(
-            response.maybe_header("Inference-Id").is_none(),
-            "{route:?} must not advertise an unrecorded id"
-        );
-        let now = stack.usage.attempts.load(Ordering::SeqCst);
+        crate::request_id::assert_request_id_headers(&response);
+        let now = stack.usage_offers();
         assert_eq!(now - attempts, 1, "{route:?}: no retry");
         attempts = now;
     }
     stack.published_exactly(published).await;
 }
 
-/// Two refused messages: the routes that retry once give up with a 500 and no billing id.
+/// A refused record goes to the spill queue: the route answers 200 at once, with no retry.
 #[tokio::test]
-async fn a_message_refused_twice_leaves_no_billing_id_on_the_response() {
+async fn a_refused_record_is_spilled_and_the_route_succeeds() {
+    let stack = stack().await;
+    let (key, _) = stack.tenant("spill").await;
+    for route in RETRIES_ONCE.into_iter().chain(FAILS_CLOSED) {
+        let before = stack.usage_offers();
+        let spilled = stack.usage.spilled().len();
+        stack.usage.fail_next_usage.store(1, Ordering::SeqCst);
+        let response = route.send(&stack, &key).await;
+        assert_eq!(
+            response.status_code(),
+            200,
+            "{route:?}: {}",
+            response.text()
+        );
+        assert_eq!(
+            stack.usage_offers() - before,
+            1,
+            "{route:?}: no second send"
+        );
+        let spill = stack.usage.spilled();
+        assert_eq!(spill.len(), spilled + 1, "{route:?}");
+        let record = crate::records::checked(&spill[spilled]);
+        assert_eq!(
+            record["payload"]["request_id"],
+            response.header("inference-id").to_str().unwrap()
+        );
+    }
+}
+
+/// Two refused records: the routes that retry once give up with a 500.
+#[tokio::test]
+async fn a_record_refused_twice_fails_the_route() {
     let stack = stack().await;
     let (key, _) = stack.tenant("refusedtwice").await;
+    stack.usage.spill_down.store(true, Ordering::SeqCst);
     let mut attempts = 0;
     for route in RETRIES_ONCE {
-        stack.usage.fail_next.store(2, Ordering::SeqCst);
+        stack.usage.fail_next_usage.store(2, Ordering::SeqCst);
         let response = route.send(&stack, &key).await;
         assert_eq!(
             response.status_code(),
@@ -365,20 +486,18 @@ async fn a_message_refused_twice_leaves_no_billing_id_on_the_response() {
             "{route:?}: {}",
             response.text()
         );
-        assert!(
-            response.maybe_header("Inference-Id").is_none(),
-            "{route:?} must not advertise an unrecorded id"
-        );
-        let now = stack.usage.attempts.load(Ordering::SeqCst);
+        crate::request_id::assert_request_id_headers(&response);
+        let now = stack.usage_offers();
         assert_eq!(now - attempts, 2, "{route:?} retries once");
         attempts = now;
     }
-    assert!(stack.usage.sent().is_empty());
+    stack.published_exactly(0).await;
 }
 
-/// A completed provider response that reports no billable unit is not a success.
+/// A completed provider response that reports no billable unit is not a success, and the
+/// request ends with nothing billed.
 #[tokio::test]
-async fn a_response_without_billable_units_is_a_502_with_no_billing_id() {
+async fn a_response_without_billable_units_is_a_502() {
     let silent = Arc::new(MockProvider::new_accept_all());
     silent.set_report_zero_usage(true).await;
     let stack = stack().await;
@@ -392,6 +511,7 @@ async fn a_response_without_billable_units_is_a_502_with_no_billing_id() {
             .await;
     }
 
+    let mut ids = Vec::new();
     for (route, response) in [
         (Embeddings, Embeddings.send(&stack, &key).await),
         (Rerank, Rerank.send(&stack, &key).await),
@@ -405,88 +525,133 @@ async fn a_response_without_billable_units_is_a_502_with_no_billing_id() {
             body["error"]["message"], "Provider did not return billable usage",
             "{route:?}"
         );
-        assert!(
-            response.maybe_header("Inference-Id").is_none(),
-            "{route:?}: a response without billable usage must not advertise a billing id"
+        crate::request_id::assert_request_id_headers(&response);
+        ids.push(
+            response
+                .header("inference-id")
+                .to_str()
+                .unwrap()
+                .to_string(),
         );
     }
-    assert!(stack.usage.sent().is_empty());
+    let records = stack.published_exactly(3).await;
+    for record in &records {
+        assert_eq!(record["payload"]["status"], "not_billed", "{record}");
+        assert_eq!(record["payload"]["meters"], json!([]));
+        assert_eq!(record["payload"]["admission"]["cost_micro"], 0);
+        assert!(ids.contains(
+            &record["payload"]["request_id"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        ));
+    }
 }
 
-/// With auto-redact on, the classify charge is a message of its own next to the chat's. A
-/// streamed chat bills the classify charge before the stream ends: a refused classify
-/// message neither fails the chat nor is retried.
+/// The companion key of a request's auto-redact classify pass (spec v1.5.4 producer
+/// pricing): `UUIDv5(NS_COMPANION, lower(request_id) ":auto_redact_classify")`.
+fn classify_companion_id(request_id: &str) -> String {
+    let ns = Uuid::parse_str("3f7c1e86-5a2d-4b90-9c3e-6d1a8b4f2e07").unwrap();
+    Uuid::new_v5(&ns, format!("{request_id}:auto_redact_classify").as_bytes()).to_string()
+}
+
+/// P7: with auto-redact on, a chat publishes its own record and the classify pass's companion
+/// record, keyed by the rule, unadmitted, at the classify model, with no producer price.
 #[tokio::test]
-async fn the_auto_redact_classify_charge_is_published_and_is_best_effort() {
+async fn an_auto_redact_chat_publishes_its_record_and_a_classify_companion() {
     let stack = stack().await;
     let (key, _) = stack.tenant("autoredact").await;
-    let chat = |stream: bool| {
-        stack
+    for stream in [false, true] {
+        let before = stack.published(0).await.len();
+        let began = std::time::Instant::now();
+        let response = stack
             .chat(
                 &key,
                 json!({"model": MODEL, "stream": stream, "messages": [{"role": "user",
                     "content": "Please reach out to alice@example.com"}]}),
             )
             .add_header("x-auto-redact", "on")
-    };
-
-    let response = chat(false).await;
-    assert_eq!(response.status_code(), 200, "{}", response.text());
-    let events = stack.published_exactly(2).await;
-    let classify: Vec<&Value> = events
-        .iter()
-        .filter(|e| e["usage"]["inference_type"] == "privacy_classify")
-        .collect();
-    assert_eq!(classify.len(), 1, "one classify charge: {events:?}");
-    assert_eq!(classify[0]["usage"]["model"], PRIVACY);
-    assert!(classify[0]["usage"]["input_tokens"].as_i64().unwrap() > 0);
-    assert_random_v4(classify[0]);
-    assert!(events
-        .iter()
-        .any(|e| e["usage"]["inference_type"] == "chat_completion"));
-
-    // The classify charge is published by a task detached from the response, so it and the
-    // stream's own message reach the queue in either order. Refuse the classify message by its
-    // type, not by position, so the same message is refused on every run.
-    let offered_before = stack.offered(2).await.len();
-    *stack.usage.fail_matching.lock().unwrap() = Some("privacy_classify".to_string());
-    let response = chat(true).await;
-    assert_eq!(response.status_code(), 200, "{}", response.text());
-    assert!(response.text().contains("[DONE]"));
-    // Both messages of the streamed request have been offered once the count has grown by two;
-    // the refused one is not offered again.
-    let offered = stack.offered(offered_before + 2).await;
-    let new_offers = &offered[offered_before..];
-    let classify_offers = new_offers
-        .iter()
-        .filter(|e| e["usage"]["inference_type"] == "privacy_classify")
-        .count();
-    assert_eq!(
-        classify_offers, 1,
-        "the refused classify charge was offered once"
-    );
-    let events = stack.published_exactly(3).await;
-    assert_eq!(
-        events
+            .await;
+        assert_eq!(response.status_code(), 200, "{}", response.text());
+        let _ = response.text();
+        let request_id = response
+            .header("inference-id")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let records = stack.published(before + 2).await;
+        let parent = records
             .iter()
-            .filter(|e| e["usage"]["inference_type"] == "privacy_classify")
-            .count(),
-        1,
-        "the refused classify charge was not published, nor retried"
-    );
-    assert_eq!(
-        events
+            .find(|r| r["payload"]["request_id"] == request_id.as_str())
+            .expect("the chat's own record");
+        assert_eq!(parent["payload"]["model_id"], MODEL);
+        assert_eq!(parent["payload"]["admission"]["path"], "admitted");
+        // The request's wall time: present, and no longer than the test has run.
+        let duration = parent["payload"]["duration_ms"]
+            .as_u64()
+            .expect("duration_ms");
+        assert!(duration <= began.elapsed().as_millis() as u64, "{duration}");
+        let companion = records
             .iter()
-            .filter(|e| e["usage"]["inference_type"] == "chat_completion_stream")
-            .count(),
-        1,
-        "the stream's own message was published"
-    );
-    assert_eq!(
-        stack.usage.offered.lock().unwrap().len() - offered_before,
-        2,
-        "one refused classify message and the stream's own message, no retry"
-    );
+            .find(|r| r["payload"]["request_id"] == classify_companion_id(&request_id).as_str())
+            .expect("the classify companion");
+        let payload = &companion["payload"];
+        assert_eq!(payload["attempt"], 0);
+        assert_eq!(payload["model_id"], PRIVACY);
+        assert_eq!(payload["product"], "chat");
+        assert_eq!(payload["status"], "ok");
+        assert!(qty(companion, "input_tokens").unwrap() > 0);
+        assert_eq!(payload["gross_nano"], 0);
+        assert_eq!(
+            payload["admission"],
+            json!({"path": "unadmitted", "tier": parent["payload"]["admission"]["tier"],
+                "final": true, "billed_attempts": [0], "est_micro": 0, "cost_micro": 0,
+                "scopes": [], "holder": null, "reserved_attempt": null})
+        );
+    }
+    stack.published_exactly(4).await;
+    // The old "skipped and counted" outcome is gone.
+    assert!(!stack.metrics.get_metrics().into_iter().any(|m| m
+        .tags
+        .contains(&"result:auto_redact_classify_unpriced".to_string())));
+}
+
+/// P8: the completion fails after the classify pass: the companion is still published, and
+/// the request ends with its own `not_billed` final.
+#[tokio::test]
+async fn a_failed_completion_still_publishes_its_classify_companion() {
+    let stack = stack().await;
+    let (key, _) = stack.tenant("autoredactfail").await;
+    stack
+        .provider
+        .set_stream_error_override(Some(inference_providers::CompletionError::HttpError {
+            status_code: 500,
+            message: "upstream failed".to_string(),
+            is_external: false,
+        }))
+        .await;
+    let response = stack
+        .chat(
+            &key,
+            json!({"model": MODEL, "stream": true, "messages": [{"role": "user",
+                "content": "Please reach out to alice@example.com"}]}),
+        )
+        .add_header("x-auto-redact", "on")
+        .await;
+    assert_ne!(response.status_code(), 200, "{}", response.text());
+    let request_id = response
+        .header("inference-id")
+        .to_str()
+        .unwrap()
+        .to_string();
+    let records = stack.published_exactly(2).await;
+    assert!(records.iter().any(|r| r["payload"]["request_id"]
+        == classify_companion_id(&request_id).as_str()
+        && r["payload"]["status"] == "ok"));
+    assert!(records
+        .iter()
+        .any(|r| r["payload"]["request_id"] == request_id.as_str()
+            && r["payload"]["status"] == "not_billed"));
 }
 
 async fn decisions_stack() -> Stack {
@@ -523,9 +688,10 @@ fn systemone(stack: &Stack, key: &str) -> axum_test::TestRequest {
 }
 
 #[tokio::test]
-async fn system_one_publishes_its_tokens_with_the_decision_id_and_retries_once() {
+async fn system_one_publishes_its_tokens_under_its_request_id_and_retries_once() {
     let stack = decisions_stack().await;
     let (key, _) = stack.tenant("decisions").await;
+    stack.usage.spill_down.store(true, Ordering::SeqCst);
 
     let response = systemone(&stack, &key).await;
     assert_eq!(response.status_code(), 200, "{}", response.text());
@@ -535,26 +701,52 @@ async fn system_one_publishes_its_tokens_with_the_decision_id_and_retries_once()
         .expect("generation id header")
         .to_string();
     let event = stack.published(1).await[0].clone();
-    assert_eq!(event["usage"]["inference_type"], "decisions");
-    assert_eq!(event["usage"]["input_tokens"], 10);
-    assert_eq!(event["usage"]["output_tokens"], 3);
-    assert_eq!(event["usage"]["id"], decision_id);
-    assert_minted(&event);
-    assert_billing_header(&response, &event);
+    assert_eq!(product(&event), "chat");
+    assert_eq!(qty(&event, "input_tokens"), Some(10));
+    assert_eq!(qty(&event, "output_tokens"), Some(3));
+    assert!(!event.to_string().contains(&decision_id));
+    assert_keyed_by(&event, &response);
 
-    // One refused message is retried; two leave the response without a billing id.
-    let attempts = stack.usage.attempts.load(Ordering::SeqCst);
-    stack.usage.fail_next.store(1, Ordering::SeqCst);
+    // One refused record is retried; two fail the route.
+    let attempts = stack.usage_offers();
+    stack.usage.fail_next_usage.store(1, Ordering::SeqCst);
     let response = systemone(&stack, &key).await;
     assert_eq!(response.status_code(), 200, "{}", response.text());
-    assert_eq!(stack.usage.attempts.load(Ordering::SeqCst) - attempts, 2);
+    assert_eq!(stack.usage_offers() - attempts, 2);
     stack.published(2).await;
 
-    let attempts = stack.usage.attempts.load(Ordering::SeqCst);
-    stack.usage.fail_next.store(2, Ordering::SeqCst);
+    let attempts = stack.usage_offers();
+    stack.usage.fail_next_usage.store(2, Ordering::SeqCst);
     let response = systemone(&stack, &key).await;
     assert_eq!(response.status_code(), 500, "{}", response.text());
-    assert!(response.maybe_header("Inference-Id").is_none());
-    assert_eq!(stack.usage.attempts.load(Ordering::SeqCst) - attempts, 2);
+    crate::request_id::assert_request_id_headers(&response);
+    assert_eq!(stack.usage_offers() - attempts, 2);
     stack.published_exactly(2).await;
+}
+
+/// A route that records before its response stops waiting at its own limit (5 s) while the
+/// record is still being published: the response is delivered, and the publish ends on its
+/// own with the request's one final.
+#[tokio::test]
+async fn a_pre_response_route_delivers_when_its_publish_outlasts_its_limit() {
+    let stack = stack().await;
+    let (key, _) = stack.tenant("slowtopic").await;
+    // Longer than the route's 5 s limit, shorter than one topic call's own bound.
+    stack.usage.delay_ms.store(5_500, Ordering::SeqCst);
+    let started = std::time::Instant::now();
+    let response = ImageGeneration.send(&stack, &key).await;
+    assert_eq!(response.status_code(), 200, "{}", response.text());
+    assert!(started.elapsed() < std::time::Duration::from_millis(5_500));
+    for _ in 0..100 {
+        if !stack.usage.sent().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let records = stack.published_exactly(1).await;
+    assert_eq!(records[0]["payload"]["status"], "ok");
+    assert_eq!(
+        records[0]["payload"]["request_id"],
+        response.header("inference-id").to_str().unwrap()
+    );
 }

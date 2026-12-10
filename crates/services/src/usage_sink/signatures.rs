@@ -1,22 +1,20 @@
-//! Chat signatures: written to the platform before the response ends, or carried in the
-//! usage message of their request.
+//! Chat signatures: written to the platform before the response ends.
 //!
-//! The attestation repository stores a signature for a chat id. With a usage queue
-//! installed, [`SignatureQueueRepository`] first writes it through that repository (the
-//! platform's signature API) under a short deadline, so that a client that fetches the
-//! signature as soon as the response ends finds it. The write is idempotent: the platform
-//! keeps the first signature of a chat id and algorithm and answers a repeat with success.
-//! When the write fails or runs out of time, the signature is held instead, keyed by
-//! (organization, chat id), and the usage record with that chat id as its upstream request
-//! id takes it into its message. A route that is still producing a signature when its
-//! record is planned holds a ticket ([`expect_signature`]); the record waits for the
-//! tickets of its chat to end (the work holding a ticket is itself bounded, and ending or
-//! dropping it ends the wait), and goes without a signature that did not arrive, counting
-//! it unless the write went through. A signature that can be neither written nor held (it
-//! arrives after its record was planned, or the outbox is full) is dropped and counted as
-//! a failed write; one that no record claims within [`PENDING_AGE`] is dropped the next time
-//! the outbox is used. A signature is never written to the database from these paths. Only
-//! identifiers and hashes are held or counted.
+//! The attestation repository stores a signature for a chat id. With a usage destination
+//! installed, [`SignatureQueueRepository`] writes it through that repository (the platform's
+//! signature API) under a short deadline, so that a client that fetches the signature as soon
+//! as the response ends finds it. The write is idempotent: the platform keeps the first
+//! signature of a chat id and algorithm and answers a repeat with success.
+//!
+//! A version 3 usage record carries no signature, so a failed write has no message to ride
+//! in: it is counted as a failed write (`outcome:failed`, with the `kind` of the failure) and
+//! never fails the request. The signatures-topic fallback replaces this.
+//!
+//! A route that signs its response announces it with a ticket ([`expect_signature`]). From
+//! then until the usage of that chat is recorded, the route's deferred usage leaves in the
+//! background rather than holding the response
+//! ([`super::UsageDeferral::send_unless_signing`]), as it did when the signature rode in the
+//! usage message. Only identifiers are held or counted.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -28,130 +26,95 @@ use uuid::Uuid;
 
 use super::installed;
 use crate::attestation::ports::AttestationRepository;
-use crate::attestation::{AttestationError, ChatSignature, SignatureKind, SignatureOwner};
+use crate::attestation::{
+    AttestationError, ChatSignature, SignatureKind, SignatureOwner, SignatureRequest,
+};
 
-pub const METRIC_SIGNATURE_QUEUED: &str = "cloud_api.usage_sink.signature_queued";
 pub const METRIC_SIGNATURE_STORED_DIRECTLY: &str = "cloud_api.usage_sink.signature_stored_directly";
 pub const METRIC_SIGNATURE_DROPPED: &str = "cloud_api.usage_sink.signature_dropped";
-
-pub const METRIC_SIGNATURE_MISSING: &str = "cloud_api.usage_sink.signature_missing";
 /// Seconds spent writing a signature to the platform, labelled by `outcome`.
 pub const METRIC_SIGNATURE_WRITE_SECONDS: &str = "cloud_api.usage_sink.signature_write_seconds";
-/// One count per signature write: `outcome:ok` (stored by the platform),
-/// `outcome:fallback_queue` (held for the usage message, with the `kind` of the failed
-/// write) or `outcome:failed` (neither written nor held: alert on this one).
+/// One count per signature write: `outcome:ok` (stored by the platform) or `outcome:failed`
+/// (not stored, with the `kind` of the failed write: alert on this one).
 pub const METRIC_SIGNATURE_WRITE_OUTCOME: &str = "cloud_api.usage_sink.signature_write_outcome";
-
-/// How long a queued signature waits for its record.
-const PENDING_AGE: Duration = Duration::from_secs(120);
-const MAX_PENDING: usize = 2_048;
-const MAX_PLANNED: usize = 8_192;
 
 type Key = (Uuid, String);
 
-struct Pending {
-    signatures: Vec<ChatSignature>,
-    at: Instant,
-}
+/// Most chats announced and not yet recorded that are remembered; the oldest is forgotten.
+const MAX_ANNOUNCED: usize = 8_192;
+
+/// Most answered chats whose request and attempt are remembered for their signature write;
+/// the oldest is forgotten.
+const MAX_SERVED: usize = 65_536;
 
 #[derive(Default)]
 struct State {
-    pending: HashMap<Key, Pending>,
-    /// Chats whose record was planned, oldest first.
-    planned: HashSet<Key>,
-    planned_order: VecDeque<Key>,
-    /// Signatures a route is still producing, per chat.
+    /// Signatures routes are still producing, per (organization, chat id).
     expected: HashMap<Key, u32>,
-    /// Chats a route has said it would sign, until their record claims.
-    awaited: HashSet<Key>,
-    /// Awaited chats whose signature was written to the platform, so their record does not
-    /// count it missing.
-    written: HashSet<Key>,
+    /// Chats a route announced it would sign, until their usage is recorded.
+    announced: HashSet<Key>,
+    announced_order: VecDeque<Key>,
+    /// The request and attempt each answered chat is billed under, per (organization, chat id).
+    served: HashMap<Key, SignatureRequest>,
+    served_order: VecDeque<Key>,
 }
 
 #[derive(Default)]
 pub(super) struct SignatureOutbox {
     state: std::sync::Mutex<State>,
-    changed: tokio::sync::Notify,
-}
-
-pub(super) enum Queued {
-    Held,
-    /// The record was planned already: the signature cannot join it.
-    Late,
-    /// The outbox is full.
-    Full,
 }
 
 impl SignatureOutbox {
-    /// Holds `signatures` for the record of (`organization_id`, `chat_id`). Returns how
-    /// many unclaimed signatures were dropped as too old.
-    pub(super) fn queue(
-        &self,
-        organization_id: Uuid,
-        chat_id: &str,
-        signatures: Vec<ChatSignature>,
-    ) -> (Queued, usize) {
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let key = (organization_id, chat_id.to_string());
-        if state.planned.contains(&key) {
-            return (Queued::Late, 0);
-        }
-        let before = state
-            .pending
-            .values()
-            .map(|p| p.signatures.len())
-            .sum::<usize>();
-        state
-            .pending
-            .retain(|_, pending| pending.at.elapsed() < PENDING_AGE);
-        let after = state
-            .pending
-            .values()
-            .map(|p| p.signatures.len())
-            .sum::<usize>();
-        let expired = before - after;
-        if state.pending.len() >= MAX_PENDING && !state.pending.contains_key(&key) {
-            return (Queued::Full, expired);
-        }
-        let entry = state.pending.entry(key).or_insert_with(|| Pending {
-            signatures: Vec::new(),
-            at: Instant::now(),
-        });
-        for signature in signatures {
-            // A later signature of the same algorithm replaces the earlier one.
-            entry
-                .signatures
-                .retain(|held| held.signing_algo != signature.signing_algo);
-            entry.signatures.push(signature);
-        }
-        drop(state);
-        self.changed.notify_waiters();
-        (Queued::Held, expired)
+    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// Notes that a route is producing a signature for `chat_id`.
-    pub(super) fn expect(&self, organization_id: Uuid, chat_id: &str) {
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+    fn expect(&self, organization_id: Uuid, chat_id: &str) {
+        let mut state = self.state();
         let key = (organization_id, chat_id.to_string());
-        state.awaited.insert(key.clone());
-        *state.expected.entry(key).or_insert(0) += 1;
-    }
-
-    /// Notes that the signature of `chat_id` was written to the platform, so the record
-    /// does not count it missing. The expectation itself ends when its ticket does.
-    pub(super) fn written(&self, organization_id: Uuid, chat_id: &str) {
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let key = (organization_id, chat_id.to_string());
-        if state.awaited.contains(&key) {
-            state.written.insert(key);
+        *state.expected.entry(key.clone()).or_insert(0) += 1;
+        if state.announced.insert(key.clone()) {
+            state.announced_order.push_back(key);
+            if state.announced_order.len() > MAX_ANNOUNCED {
+                if let Some(oldest) = state.announced_order.pop_front() {
+                    state.announced.remove(&oldest);
+                }
+            }
         }
     }
 
-    /// Notes that a signature for `chat_id` is stored or will not come. Nothing happens for
-    /// a chat whose record already took its signatures.
-    pub(super) fn settle(&self, organization_id: Uuid, chat_id: &str) {
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+    /// Notes the request and attempt the provider's answer `chat_id` is billed under.
+    pub(super) fn note_served(
+        &self,
+        organization_id: Uuid,
+        chat_id: &str,
+        request: SignatureRequest,
+    ) {
+        let mut state = self.state();
+        let key = (organization_id, chat_id.to_string());
+        if state.served.insert(key.clone(), request).is_none() {
+            state.served_order.push_back(key);
+            if state.served_order.len() > MAX_SERVED {
+                if let Some(oldest) = state.served_order.pop_front() {
+                    state.served.remove(&oldest);
+                }
+            }
+        }
+    }
+
+    /// The request and attempt `chat_id` is billed under, when its answer was noted.
+    fn served_request(&self, organization_id: Uuid, chat_id: &str) -> Option<SignatureRequest> {
+        let state = self.state();
+        state
+            .served
+            .get(&(organization_id, chat_id.to_string()))
+            .copied()
+    }
+
+    /// Notes that a signature for `chat_id` is stored or will not come.
+    fn settle(&self, organization_id: Uuid, chat_id: &str) {
+        let mut state = self.state();
         let key = (organization_id, chat_id.to_string());
         if let Some(count) = state.expected.get_mut(&key) {
             *count -= 1;
@@ -159,61 +122,21 @@ impl SignatureOutbox {
                 state.expected.remove(&key);
             }
         }
-        drop(state);
-        self.changed.notify_waiters();
     }
 
-    /// Whether a route has announced a signature for `chat_id` and its record has not
-    /// claimed it yet: the signature is being produced, or was and the record is still to
-    /// leave. A route does not wait for the record in either case.
+    /// Whether a route announced a signature for `chat_id` whose usage is not recorded yet.
     pub(super) fn is_signing(&self, organization_id: Uuid, chat_id: &str) -> bool {
-        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let state = self.state();
         let key = (organization_id, chat_id.to_string());
-        state.expected.contains_key(&key) || state.awaited.contains(&key)
+        state.expected.contains_key(&key) || state.announced.contains(&key)
     }
 
-    /// Waits until no signature is expected for `chat_id`.
-    pub(super) async fn wait_ready(&self, organization_id: Uuid, chat_id: &str) {
+    /// The usage of `chat_id` is being recorded: its announcement ends.
+    pub(super) fn recorded(&self, organization_id: Uuid, chat_id: &str) {
+        let mut state = self.state();
         let key = (organization_id, chat_id.to_string());
-        loop {
-            let notified = self.changed.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            let waiting = self
-                .state
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .expected
-                .contains_key(&key);
-            if !waiting {
-                return;
-            }
-            notified.await;
-        }
-    }
-
-    /// The signatures waiting for the record of (`organization_id`, `chat_id`); later ones
-    /// are stored directly.
-    pub(super) fn claim(&self, organization_id: Uuid, chat_id: &str) -> (Vec<ChatSignature>, bool) {
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let key = (organization_id, chat_id.to_string());
-        state.expected.remove(&key);
-        let written = state.written.remove(&key);
-        let awaited = state.awaited.remove(&key) && !written;
-        let taken = state
-            .pending
-            .remove(&key)
-            .map(|pending| pending.signatures)
-            .unwrap_or_default();
-        if state.planned.insert(key.clone()) {
-            state.planned_order.push_back(key);
-            if state.planned_order.len() > MAX_PLANNED {
-                if let Some(oldest) = state.planned_order.pop_front() {
-                    state.planned.remove(&oldest);
-                }
-            }
-        }
-        (taken, awaited)
+        // Its place in the order stays until it is the oldest; forgetting it then is a no-op.
+        state.announced.remove(&key);
     }
 }
 
@@ -221,16 +144,15 @@ tokio::task_local! {
     static STORE_DIRECTLY: ();
 }
 
-/// Runs `fut` with chat signatures stored through the attestation repository (the platform's
-/// signature API) instead of queued. For a signature whose
-/// id no usage record carries (a response signature under an id of its own, or the signature
-/// of a response that has no usage to bill).
+/// Runs `fut` with chat signatures stored through the attestation repository with no
+/// deadline. For a signature under an id of its own (a response signature), or the signature
+/// of a response that has no usage to bill.
 pub async fn store_signatures_directly<F: std::future::Future>(fut: F) -> F::Output {
     STORE_DIRECTLY.scope((), fut).await
 }
 
-/// A signature a route is still producing. The usage record of its chat waits for it
-/// until the ticket is dropped.
+/// A signature a route is still producing. The route's deferred usage does not hold the
+/// response for it until the ticket is dropped.
 pub struct SignatureTicket {
     organization_id: Uuid,
     chat_id: String,
@@ -238,7 +160,7 @@ pub struct SignatureTicket {
 }
 
 impl SignatureTicket {
-    /// Ends the wait of the record without waiting for a drop.
+    /// Ends the expectation without waiting for a drop.
     pub fn settle(self) {}
 
     /// Keeps the expectation open after the ticket goes: for a signature that another part
@@ -256,8 +178,8 @@ impl Drop for SignatureTicket {
     }
 }
 
-/// Tells the usage record of `chat_id` that a signature is on its way. `None` in a process
-/// with no usage queue. Take the ticket before the work that produces the signature starts.
+/// Notes that a signature for `chat_id` is on its way. `None` in a process with no usage
+/// destination. Take the ticket before the work that produces the signature starts.
 pub fn expect_signature(organization_id: Uuid, chat_id: &str) -> Option<SignatureTicket> {
     let router = installed()?;
     router.signatures.expect(organization_id, chat_id);
@@ -275,7 +197,7 @@ pub fn settle_signature(organization_id: Uuid, chat_id: &str) {
     }
 }
 
-/// The attestation repository with signatures queued for the usage message.
+/// The attestation repository with signature writes bounded and counted.
 pub struct SignatureQueueRepository {
     inner: Arc<dyn AttestationRepository>,
 }
@@ -305,14 +227,14 @@ impl AttestationRepository for SignatureQueueRepository {
         signatures: Vec<ChatSignature>,
     ) -> Result<(), AttestationError> {
         let Some(router) = installed() else {
-            // No usage queue (tests): the signature is stored as before.
+            // No usage destination (tests): the signature is stored as before.
             return self
                 .inner
                 .add_chat_signatures(owner, chat_id, signatures)
                 .await;
         };
         // The platform stores what it is given and the lookups lowercase the algorithm, so
-        // a signature is sent only in the form the usage message would carry it.
+        // a signature is sent only well-formed, lowercased, and the first of its algorithm.
         let (kept, dropped) = select(chat_id, &signatures);
         report_dropped(&router, owner.organization_id, &dropped);
         let signatures: Vec<ChatSignature> = kept.into_iter().map(|(held, _)| held).collect();
@@ -320,12 +242,11 @@ impl AttestationRepository for SignatureQueueRepository {
             return Ok(());
         }
         let count = signatures.len() as i64;
+        let started = Instant::now();
         if STORE_DIRECTLY.try_with(|_| ()).is_ok() {
             router
                 .metrics
                 .record_count(METRIC_SIGNATURE_STORED_DIRECTLY, count, &[]);
-            // No usage record carries this signature: the write is its only way in.
-            let started = Instant::now();
             let result = self
                 .inner
                 .add_chat_signatures(owner, chat_id, signatures)
@@ -337,59 +258,45 @@ impl AttestationRepository for SignatureQueueRepository {
             record_write(&router, started.elapsed(), outcome, failure_kind(&result));
             return result;
         }
-        // The write comes first, so the signature exists when the response ends. The queue
-        // is the fallback: the usage message carries it.
-        let started = Instant::now();
-        let kind = match self
+        // The write names the request and attempt of the usage event that bills this chat, so
+        // the platform can join them. A chat with none noted (a route that is not metered)
+        // names neither.
+        let request = router
+            .signatures
+            .served_request(owner.organization_id, chat_id);
+        // The write comes first, so the signature exists when the response ends.
+        let mut result = self
             .inner
-            .add_chat_signatures_bounded(owner, chat_id, signatures.clone())
-            .await
-        {
+            .add_chat_signatures_bounded(owner, chat_id, signatures.clone(), request)
+            .await;
+        // One more attempt after a short, jittered pause, for a failure another attempt can
+        // cure: not an open breaker, a refusal or a missing credential.
+        if matches!(&result, Err(error) if is_retryable(failure_kind_of(error))) {
+            let jitter = u64::from(rand::random::<u8>());
+            tokio::time::sleep(Duration::from_millis(SIGNATURE_RETRY_PAUSE_MS + jitter)).await;
+            result = self
+                .inner
+                .add_chat_signatures_bounded(owner, chat_id, signatures, request)
+                .await;
+        }
+        let kind = match result {
             Ok(()) => {
-                router.signatures.written(owner.organization_id, chat_id);
                 record_write(&router, started.elapsed(), "ok", None);
                 return Ok(());
             }
             Err(error) => failure_kind_of(&error),
         };
-        let write_elapsed = started.elapsed();
-        let (queued, expired) = router
-            .signatures
-            .queue(owner.organization_id, chat_id, signatures);
-        if expired > 0 {
-            router.metrics.record_count(
-                METRIC_SIGNATURE_DROPPED,
-                expired as i64,
-                &["kind:unclaimed"],
-            );
-        }
-        match queued {
-            Queued::Held => {
-                router
-                    .metrics
-                    .record_count(METRIC_SIGNATURE_QUEUED, count, &[]);
-                // One count per write, never a log line: an open breaker would repeat it
-                // for every request.
-                record_write(&router, write_elapsed, "fallback_queue", Some(kind));
-            }
-            Queued::Late | Queued::Full => {
-                let queue_kind = if matches!(queued, Queued::Late) {
-                    "kind:late"
-                } else {
-                    "kind:full"
-                };
-                router
-                    .metrics
-                    .record_count(METRIC_SIGNATURE_DROPPED, count, &[queue_kind]);
-                record_write(&router, write_elapsed, "failed", Some(kind));
-                tracing::error!(
-                    organization_id = %owner.organization_id,
-                    error_kind = queue_kind,
-                    write_error_kind = kind,
-                    "A chat signature was neither written nor queued"
-                );
-            }
-        }
+        // No usage record carries a signature any more: the write was its only way in.
+        router
+            .metrics
+            .record_count(METRIC_SIGNATURE_DROPPED, count, &["kind:no_carry"]);
+        record_write(&router, started.elapsed(), "failed", Some(kind));
+        tracing::error!(
+            organization_id = %owner.organization_id,
+            error_kind = "signature_not_written",
+            write_error_kind = kind,
+            "A chat signature was not written"
+        );
         Ok(())
     }
 
@@ -400,6 +307,14 @@ impl AttestationRepository for SignatureQueueRepository {
     ) -> Result<ChatSignature, AttestationError> {
         self.inner.get_chat_signature(chat_id, signing_algo).await
     }
+}
+
+/// The pause before the one retry of a failed signature write, before up to 255 ms of jitter.
+const SIGNATURE_RETRY_PAUSE_MS: u64 = 50;
+
+/// Whether a failed write is worth one more attempt.
+fn is_retryable(kind: &str) -> bool {
+    !matches!(kind, "breaker_open" | "refused" | "no_credential")
 }
 
 /// The reason a signature write failed, as a metric label from a fixed set:
@@ -521,24 +436,4 @@ fn report_dropped(router: &super::UsageSinkRouter, organization_id: Uuid, droppe
             "A chat signature was not sent with its usage"
         );
     }
-}
-
-/// The signatures to send with the record of `chat_id`: the well-formed ones, at most
-/// [`ev::MAX_SIGNATURES`], one per algorithm. An invalid one is dropped and counted by
-/// reason; the usage is always sent.
-pub(super) fn wire_signatures(
-    router: &super::UsageSinkRouter,
-    organization_id: Uuid,
-    chat_id: &str,
-) -> Vec<ev::ChatSignatureV2> {
-    let (claimed, awaited) = router.signatures.claim(organization_id, chat_id);
-    if awaited && claimed.is_empty() {
-        router
-            .metrics
-            .record_count(METRIC_SIGNATURE_MISSING, 1, &[]);
-        tracing::warn!(%organization_id, "A chat signature did not arrive before its usage was sent");
-    }
-    let (kept, dropped) = select(chat_id, &claimed);
-    report_dropped(router, organization_id, &dropped);
-    kept.into_iter().map(|(_, wire)| wire).collect()
 }

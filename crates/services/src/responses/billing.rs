@@ -7,7 +7,7 @@
 //! round that could not be billed. Provider IDs stay inside this record; only
 //! the derived UUIDs are returned.
 
-use crate::completions::hash_inference_id_to_uuid;
+use crate::usage::database_row_id as hash_inference_id_to_uuid;
 use std::sync::{Arc, Mutex, MutexGuard};
 use uuid::Uuid;
 
@@ -20,8 +20,8 @@ struct BillingRound {
     /// Whether the last reported usage had any tokens. The completion layer
     /// writes no row for a round with zero input and zero output tokens.
     has_tokens: bool,
-    /// Id minted for this round's usage record when it goes to the queue sink. It is
-    /// the round's id for the header and for confirmation; the provider's id is not used.
+    /// The request id this round's usage is published under when it goes to the usage
+    /// destination. It is the round's id for confirmation; the provider's id is not used.
     minted: Option<Uuid>,
     /// Result of the round's publish, taken when the request confirms its usage.
     watch: Option<crate::usage_sink::PublishWatch>,
@@ -239,7 +239,8 @@ mod tests {
     async fn a_minted_round_is_identified_and_watched_without_a_provider_id() {
         let installed = crate::usage_sink::test_support::install_sink(2);
         let billing = ResponseBilling::default();
-        let minted = Uuid::new_v4();
+        let ticket = crate::usage_sink::test_support::test_ticket(&installed);
+        let minted = ticket.request_id();
         billing.begin_round_minted(Some(minted));
         billing.record_usage(5, 2);
         // The round has no provider id and still confirms under its minted id.
@@ -264,21 +265,27 @@ mod tests {
         let usage = crate::test_utils::CapturingUsageService::new();
         let request = crate::usage::RecordUsageServiceRequest::base(
             crate::usage::BillingIdentity {
-                organization_id: Uuid::new_v4(),
+                organization_id: crate::usage_sink::test_support::ORG,
                 workspace_id: Uuid::new_v4(),
                 api_key_id: Uuid::new_v4(),
                 model_id: Uuid::new_v4(),
             },
             crate::usage::InferenceType::ChatCompletionStream,
         );
-        crate::usage_sink::record(&usage, request, Some(minted), "canonical-model")
+        crate::usage_sink::record(&usage, request, Some(ticket), "canonical-model")
             .await
             .unwrap();
         assert_eq!(
             watches[0].wait(std::time::Duration::from_secs(1)).await,
             Ok(())
         );
-        assert_eq!(installed.sink.sent().len(), 1);
+        assert_eq!(
+            installed
+                .sink
+                .sent_to(crate::usage_sink::Destination::Usage)
+                .len(),
+            1
+        );
         assert_eq!(
             again[0].wait(std::time::Duration::from_secs(1)).await,
             Ok(())

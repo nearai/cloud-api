@@ -1,8 +1,6 @@
 mod bounded_timestamp;
 pub mod cluster_manager;
 pub mod constants;
-pub mod field_encryption;
-pub mod mock;
 pub mod models;
 pub mod patroni_discovery;
 pub mod pool;
@@ -12,12 +10,10 @@ pub mod shutdown_coordinator;
 pub use constants::*;
 pub use models::*;
 pub use pool::DbPool;
-pub use repositories::{
-    ApiKeyRepository, PgAttestationRepository, PgOrganizationRepository, SessionRepository,
-    UserRepository,
-};
+pub use repositories::{ApiKeyRepository, PgAttestationRepository, PgOrganizationRepository};
 pub use shutdown_coordinator::{ShutdownCoordinator, ShutdownStage, ShutdownStageResult};
 
+use crate::pool::create_pool_with_native_tls;
 use anyhow::Result;
 use cluster_manager::{ClusterManager, DatabaseConfig as ClusterDbConfig, ReadPreference};
 use deadpool::Runtime;
@@ -25,9 +21,6 @@ use patroni_discovery::PatroniDiscovery;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{debug, info};
-// Re-export mock function
-use crate::pool::create_pool_with_native_tls;
-pub use mock::create_mock_database;
 
 /// Database service combining all repositories
 pub struct Database {
@@ -46,12 +39,6 @@ impl Database {
 
     /// Create a database service using direct connectivity or Patroni discovery.
     pub async fn from_config(config: &config::DatabaseConfig) -> Result<Self> {
-        // If mock flag is set, use mock database
-        if config.mock {
-            info!("Using mock database for testing");
-            return create_mock_database().await;
-        }
-
         if config.connection_mode == config::DatabaseConnectionMode::Direct {
             info!("Initializing database with a direct PostgreSQL endpoint");
             return Self::from_direct_postgres_config(config).await;
@@ -302,7 +289,6 @@ mod direct_connection_tests {
             tls_enabled: true,
             tls_ca_cert_path: None,
             refresh_interval: 30,
-            mock: false,
         }
     }
 

@@ -1,0 +1,23 @@
+{
+  "version": 17,
+  "settings": {
+    "attested_3p": {
+      "disabled_sources": [
+        "chutes"
+      ]
+    },
+    "tinfoil_trust": {
+      "router_sigstore": true,
+      "admin_model_pins": true,
+      "model_pins": []
+    }
+  },
+  "client": {
+    "config_poll_secs": 30,
+    "admit_attempt_timeout_ms": 100,
+    "admit_attempts": 3,
+    "admit_total_budget_ms": 300,
+    "admit_repeat_timeout_ms": 3000,
+    "a_key_this_build_does_not_know": 1
+  }
+}

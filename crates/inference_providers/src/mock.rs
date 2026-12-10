@@ -242,6 +242,10 @@ impl ToolCall {
 pub struct ResponseTemplate {
     content: String,
     completion_gate: Option<Arc<tokio::sync::Semaphore>>,
+    /// Fail the call, once any completion gate is released, with this error and no usage.
+    error_after_gate: Option<CompletionError>,
+    /// Hold a stream after this many events until the gate is released.
+    stream_pause: Option<(usize, Arc<tokio::sync::Semaphore>)>,
     reasoning_content: Option<String>,
     /// Simulate client disconnect after N chunks (stream ends without final usage chunk)
     disconnect_after_chunks: Option<usize>,
@@ -271,6 +275,8 @@ impl ResponseTemplate {
         Self {
             content: content.into(),
             completion_gate: None,
+            error_after_gate: None,
+            stream_pause: None,
             reasoning_content: None,
             disconnect_after_chunks: None,
             stream_error_after_chunks: None,
@@ -297,12 +303,34 @@ impl ResponseTemplate {
         self
     }
 
-    async fn wait_for_completion(&self) {
+    /// Fail the call with `error`, after the completion gate (if any) is released: the
+    /// provider took the request and then failed without reporting usage.
+    pub fn with_error_after_gate(mut self, error: CompletionError) -> Self {
+        self.error_after_gate = Some(error);
+        self
+    }
+
+    /// Hold a stream before its event number `events` (counting from zero) until `gate` is
+    /// released: a stream that is half sent, for a client that leaves in the middle of it.
+    pub fn with_stream_pause_after(
+        mut self,
+        events: usize,
+        gate: Arc<tokio::sync::Semaphore>,
+    ) -> Self {
+        self.stream_pause = Some((events, gate));
+        self
+    }
+
+    async fn wait_for_completion(&self) -> Result<(), CompletionError> {
         if let Some(gate) = &self.completion_gate {
             gate.acquire()
                 .await
                 .expect("test gate remains open")
                 .forget();
+        }
+        match &self.error_after_gate {
+            Some(error) => Err(error.clone()),
+            None => Ok(()),
         }
     }
 
@@ -774,6 +802,9 @@ struct MockConfig {
     privacy_classify_override: Option<PrivacyClassifyOverride>,
     /// When set, embeddings and rerank responses report zero usage.
     report_zero_usage: bool,
+    /// When set, every call that is not chat completion waits on this semaphore before it
+    /// answers; a test that releases no permit holds the call for good.
+    operation_gate: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 /// Scripted privacy-classify outcome for [`MockProvider::set_privacy_classify_override`].
@@ -805,6 +836,11 @@ impl MockExpectationBuilder {
     }
 }
 
+type AnthropicRawHandler = Arc<
+    dyn Fn(crate::anthropic_raw::AnthropicRawRequest) -> crate::anthropic_raw::AnthropicRawResponse
+        + Send
+        + Sync,
+>;
 type ResponsesHandler =
     Arc<dyn Fn(serde_json::Value) -> crate::responses_raw::ResponsesRawResponse + Send + Sync>;
 type AttestationReportsHandler = Arc<
@@ -834,6 +870,7 @@ type SystemOneHandler = Arc<
 /// Mock provider that implements InferenceProvider for testing
 pub struct MockProvider {
     responses_handler: Option<ResponsesHandler>,
+    anthropic_raw_handler: Option<AnthropicRawHandler>,
     attestation_reports_handler: Option<AttestationReportsHandler>,
     systemone_handler: Option<SystemOneHandler>,
     privacy_classify_handler: Option<PrivacyClassifyHandler>,
@@ -882,6 +919,8 @@ pub struct MockProvider {
     /// order. Lets lifecycle tests assert the signature-fetch routing pin was
     /// released. `std::sync::Mutex` because the trait method is synchronous.
     unpinned_chat_ids: Arc<std::sync::Mutex<Vec<String>>>,
+    /// Chat ids passed to [`InferenceProvider::pin_chat_connection`], in call order.
+    pinned_chat_ids: Arc<std::sync::Mutex<Vec<String>>>,
     chat_id_override: Option<String>,
     /// `signing_algo` of every [`InferenceProvider::get_attestation_report`]
     /// call, in call order, so tests can assert what the gateway forwarded.
@@ -892,6 +931,8 @@ pub struct MockProvider {
     /// The tracing context each inference call saw, in call order, so tests
     /// can assert which tenant ids a self-hosted backend would receive.
     tracing_calls: Arc<std::sync::Mutex<Vec<TracingCall>>>,
+    /// The JSON each non-chat inference call would send upstream, by operation.
+    request_bodies: Arc<std::sync::Mutex<Vec<(&'static str, serde_json::Value)>>>,
 }
 
 /// One inference call and the tracing context in scope when it was made.
@@ -944,6 +985,37 @@ impl MockProvider {
     ) -> Self {
         self.responses_handler = Some(Arc::new(handler));
         self
+    }
+
+    /// Install a native Anthropic Messages fixture without affecting chat fixtures.
+    pub fn with_anthropic_raw_handler(
+        mut self,
+        handler: impl Fn(
+                crate::anthropic_raw::AnthropicRawRequest,
+            ) -> crate::anthropic_raw::AnthropicRawResponse
+            + Send
+            + Sync
+            + 'static,
+    ) -> Self {
+        self.anthropic_raw_handler = Some(Arc::new(handler));
+        self
+    }
+
+    /// Hold every call that is not chat completion (embeddings, rerank, score, images,
+    /// privacy classify, native Responses and Anthropic) on `gate` until it has a permit.
+    /// Pass `None` to release them.
+    pub async fn set_operation_gate(&self, gate: Option<Arc<tokio::sync::Semaphore>>) {
+        self.config.lock().await.operation_gate = gate;
+    }
+
+    async fn pass_operation_gate(&self) {
+        let gate = self.config.lock().await.operation_gate.clone();
+        if let Some(gate) = gate {
+            gate.acquire()
+                .await
+                .expect("test gate remains open")
+                .forget();
+        }
     }
 
     /// Supply a fleet report collection for provider-pool tests.
@@ -1016,6 +1088,7 @@ impl MockProvider {
                 audio_usage_seconds: None,
                 privacy_classify_override: None,
                 report_zero_usage: false,
+                operation_gate: None,
             })),
             last_chat_params: Arc::new(Mutex::new(None)),
             chat_request_priorities: Arc::new(Mutex::new(Vec::new())),
@@ -1030,10 +1103,13 @@ impl MockProvider {
             count_poll: crate::CountPoll::Skipped,
             per_request_public_key: None,
             unpinned_chat_ids: Arc::new(std::sync::Mutex::new(Vec::new())),
+            pinned_chat_ids: Arc::new(std::sync::Mutex::new(Vec::new())),
             chat_id_override: None,
             attestation_signing_algos: Arc::new(std::sync::Mutex::new(Vec::new())),
             tracing_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+            request_bodies: Arc::new(std::sync::Mutex::new(Vec::new())),
             responses_handler: None,
+            anthropic_raw_handler: None,
             attestation_reports_handler: None,
             systemone_handler: None,
             privacy_classify_handler: None,
@@ -1062,6 +1138,7 @@ impl MockProvider {
                 audio_usage_seconds: None,
                 privacy_classify_override: None,
                 report_zero_usage: false,
+                operation_gate: None,
             })),
             last_chat_params: Arc::new(Mutex::new(None)),
             chat_request_priorities: Arc::new(Mutex::new(Vec::new())),
@@ -1076,10 +1153,13 @@ impl MockProvider {
             count_poll: crate::CountPoll::Skipped,
             per_request_public_key: None,
             unpinned_chat_ids: Arc::new(std::sync::Mutex::new(Vec::new())),
+            pinned_chat_ids: Arc::new(std::sync::Mutex::new(Vec::new())),
             chat_id_override: None,
             attestation_signing_algos: Arc::new(std::sync::Mutex::new(Vec::new())),
             tracing_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+            request_bodies: Arc::new(std::sync::Mutex::new(Vec::new())),
             responses_handler: None,
+            anthropic_raw_handler: None,
             attestation_reports_handler: None,
             systemone_handler: None,
             privacy_classify_handler: None,
@@ -1106,6 +1186,7 @@ impl MockProvider {
                 audio_usage_seconds: None,
                 privacy_classify_override: None,
                 report_zero_usage: false,
+                operation_gate: None,
             })),
             last_chat_params: Arc::new(Mutex::new(None)),
             chat_request_priorities: Arc::new(Mutex::new(Vec::new())),
@@ -1120,10 +1201,13 @@ impl MockProvider {
             count_poll: crate::CountPoll::Skipped,
             per_request_public_key: None,
             unpinned_chat_ids: Arc::new(std::sync::Mutex::new(Vec::new())),
+            pinned_chat_ids: Arc::new(std::sync::Mutex::new(Vec::new())),
             chat_id_override: None,
             attestation_signing_algos: Arc::new(std::sync::Mutex::new(Vec::new())),
             tracing_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+            request_bodies: Arc::new(std::sync::Mutex::new(Vec::new())),
             responses_handler: None,
+            anthropic_raw_handler: None,
             attestation_reports_handler: None,
             systemone_handler: None,
             privacy_classify_handler: None,
@@ -1207,6 +1291,25 @@ impl MockProvider {
             });
     }
 
+    fn record_body(&self, operation: &'static str, body: serde_json::Value) {
+        self.request_bodies
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((operation, body));
+    }
+
+    /// The JSON the last call of `operation` (`image_generation`, `score`, `rerank`,
+    /// `embeddings_raw`, `privacy_classify_raw`) would have sent upstream.
+    pub fn last_request_body(&self, operation: &str) -> Option<serde_json::Value> {
+        self.request_bodies
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .rev()
+            .find(|(op, _)| *op == operation)
+            .map(|(_, body)| body.clone())
+    }
+
     pub async fn last_chat_params(&self) -> Option<ChatCompletionParams> {
         self.last_chat_params.lock().await.clone()
     }
@@ -1215,6 +1318,15 @@ impl MockProvider {
     pub fn chat_completion_call_count(&self) -> usize {
         self.chat_completion_call_count
             .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Chat ids passed to [`crate::InferenceProvider::pin_chat_connection`], in call order; an
+    /// empty id is a pin released without a chat.
+    pub fn pinned_chat_ids(&self) -> Vec<String> {
+        self.pinned_chat_ids
+            .lock()
+            .map(|ids| ids.clone())
+            .unwrap_or_default()
     }
 
     /// Chat ids for which [`crate::InferenceProvider::unpin_chat_connection`]
@@ -1502,10 +1614,27 @@ impl crate::InferenceProvider for MockProvider {
         self.responses_handler.is_some()
     }
 
+    fn supports_anthropic_raw(&self) -> bool {
+        self.anthropic_raw_handler.is_some()
+    }
+
+    async fn anthropic_raw(
+        &self,
+        request: crate::anthropic_raw::AnthropicRawRequest,
+    ) -> Result<crate::anthropic_raw::AnthropicRawResponse, crate::anthropic_raw::AnthropicRawError>
+    {
+        self.pass_operation_gate().await;
+        self.anthropic_raw_handler
+            .as_ref()
+            .map(|handler| handler(request))
+            .ok_or(crate::anthropic_raw::AnthropicRawError::UnsupportedProvider)
+    }
+
     async fn responses_raw(
         &self,
         body: serde_json::Value,
     ) -> Result<crate::responses_raw::ResponsesRawResponse, CompletionError> {
+        self.pass_operation_gate().await;
         self.responses_handler
             .as_ref()
             .map(|handler| handler(body))
@@ -1543,6 +1672,12 @@ impl crate::InferenceProvider for MockProvider {
 
     fn supports_per_request_pubkey_routing(&self, public_key: &str) -> bool {
         self.per_request_public_key.as_deref() == Some(public_key)
+    }
+
+    fn pin_chat_connection(&self, _request_hash: &str, chat_id: &str) {
+        if let Ok(mut ids) = self.pinned_chat_ids.lock() {
+            ids.push(chat_id.to_string());
+        }
     }
 
     fn unpin_chat_connection(&self, chat_id: &str) {
@@ -1603,7 +1738,7 @@ impl crate::InferenceProvider for MockProvider {
                 .unwrap_or_else(|| config.default_response.clone())
         };
 
-        response_template.wait_for_completion().await;
+        response_template.wait_for_completion().await?;
 
         // Calculate input tokens from messages (rough estimate: 1 word ≈ 1 token)
         let input_tokens: i32 = params
@@ -1708,6 +1843,22 @@ impl crate::InferenceProvider for MockProvider {
                 .chain(stream_error.into_iter().map(Err)),
         );
 
+        if let Some((paused_at, gate)) = response_template.stream_pause.clone() {
+            use futures_util::StreamExt as _;
+            let paused = stream.enumerate().then(move |(index, event)| {
+                let gate = gate.clone();
+                async move {
+                    if index == paused_at {
+                        gate.acquire()
+                            .await
+                            .expect("test gate remains open")
+                            .forget();
+                    }
+                    event
+                }
+            });
+            return Ok(Box::pin(paused));
+        }
         Ok(Box::pin(stream))
     }
 
@@ -1766,7 +1917,7 @@ impl crate::InferenceProvider for MockProvider {
         // Ensure at least some input tokens for very short messages
         let input_tokens = input_tokens.max(6);
 
-        response_template.wait_for_completion().await;
+        response_template.wait_for_completion().await?;
 
         // Keep a stable chat_id for both the response and signature registration.
         let response = response_template.generate_response(
@@ -1827,6 +1978,11 @@ impl crate::InferenceProvider for MockProvider {
         _request_hash: String,
     ) -> Result<ImageGenerationResponseWithBytes, ImageGenerationError> {
         self.record_tracing("image_generation");
+        self.pass_operation_gate().await;
+        self.record_body(
+            "image_generation",
+            serde_json::to_value(&params).unwrap_or_default(),
+        );
         if let Some(ref error) = self.config.lock().await.image_generation_error_override {
             return Err(error.clone());
         }
@@ -1874,6 +2030,7 @@ impl crate::InferenceProvider for MockProvider {
         _request_hash: String,
     ) -> Result<ImageEditResponseWithBytes, ImageEditError> {
         self.record_tracing("image_edit");
+        self.pass_operation_gate().await;
         // Check for invalid model
         if !self.is_valid_model(&params.model) {
             return Err(ImageEditError::EditError(format!(
@@ -1915,6 +2072,8 @@ impl crate::InferenceProvider for MockProvider {
         _request_hash: String,
     ) -> Result<ScoreResponse, ScoreError> {
         self.record_tracing("score");
+        self.pass_operation_gate().await;
+        self.record_body("score", serde_json::to_value(&params).unwrap_or_default());
         if let Some(ref error) = self.config.lock().await.score_error_override {
             return Err(error.clone());
         }
@@ -1946,6 +2105,8 @@ impl crate::InferenceProvider for MockProvider {
 
     async fn rerank(&self, params: RerankParams) -> Result<RerankResponse, RerankError> {
         self.record_tracing("rerank");
+        self.pass_operation_gate().await;
+        self.record_body("rerank", serde_json::to_value(&params).unwrap_or_default());
         if let Some(ref error) = self.config.lock().await.rerank_error_override {
             return Err(error.clone());
         }
@@ -2001,10 +2162,15 @@ impl crate::InferenceProvider for MockProvider {
 
     async fn embeddings_raw(
         &self,
-        _body: bytes::Bytes,
+        body: bytes::Bytes,
         _extra: std::collections::HashMap<String, serde_json::Value>,
     ) -> Result<bytes::Bytes, EmbeddingError> {
         self.record_tracing("embeddings_raw");
+        self.pass_operation_gate().await;
+        self.record_body(
+            "embeddings_raw",
+            serde_json::from_slice(&body).unwrap_or_default(),
+        );
         let tokens = {
             let config = self.config.lock().await;
             if let Some(ref error) = config.embedding_error_override {
@@ -2041,6 +2207,11 @@ impl crate::InferenceProvider for MockProvider {
         _extra: std::collections::HashMap<String, serde_json::Value>,
     ) -> Result<bytes::Bytes, PrivacyClassifyError> {
         self.record_tracing("privacy_classify_raw");
+        self.pass_operation_gate().await;
+        self.record_body(
+            "privacy_classify_raw",
+            serde_json::from_slice(&body).unwrap_or_default(),
+        );
         if let Some(handler) = &self.privacy_classify_handler {
             return handler(body);
         }

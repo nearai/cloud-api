@@ -100,8 +100,8 @@ pub(crate) fn convert_chat_request_to_service(
         store: None,
         body_hash,
         response_id: None, // Direct chat completions API calls don't have a response_id
-        // Decided with the id: the queue sink for this record, or the database write.
-        inference_id: services::usage_sink::mint(),
+        // The admitted request's usage, which the record is taken against.
+        usage: services::usage_sink::ticket(),
         skip_provider_chat_signature: false,
         original_request,
         raw_body: None,
@@ -240,8 +240,8 @@ pub async fn chat_completions(
         api_key.api_key.id
     );
     debug!(
-        "Request model: {}, stream: {:?}, org: {}, workspace: {}",
-        request.model, request.stream, api_key.organization.id, api_key.workspace.id.0
+        "Request stream: {:?}, org: {}, workspace: {}",
+        request.stream, api_key.organization.id, api_key.workspace.id.0
     );
 
     let request_id = correlation.request_id;
@@ -259,8 +259,6 @@ pub async fn chat_completions(
         request_id = %request_id,
         org_id = %api_key.organization.id.0,
         workspace_id = %api_key.workspace.id.0,
-        // Client input: kept local, never exported with the span.
-        requested_model = %request.model,
         // Canonical catalog name, recorded once the request resolves to a
         // known model this organization may use.
         model = tracing::field::Empty,
@@ -487,17 +485,29 @@ pub(super) async fn chat_completions_inner(
     if auto_redact_requested {
         let app_state = app_state.clone();
         let api_key = api_key.clone();
-        tokio::spawn(services::detached::track(async move {
-            if tokio::time::timeout(
-                AUTO_REDACT_BILL_TIMEOUT,
-                bill_auto_redact_classify(&app_state, &api_key, auto_redact_classify_tokens),
-            )
-            .await
-            .is_err()
-            {
-                tracing::error!("auto_redact: classify billing timed out; usage not recorded");
-            }
-        }));
+        // The model lookup can reach the platform; it runs under this request's id.
+        let caller_credential = services::caller_credential::current_caller_credential();
+        let request_id = services::request_id::current_request_id();
+        // Taken here: the request's usage does not follow the spawn on its own.
+        let usage_ticket = services::usage_sink::ticket();
+        tokio::spawn(services::detached::track(
+            services::caller_credential::with_carried(caller_credential, request_id, async move {
+                if tokio::time::timeout(
+                    AUTO_REDACT_BILL_TIMEOUT,
+                    bill_auto_redact_classify(
+                        &app_state,
+                        &api_key,
+                        auto_redact_classify_tokens,
+                        usage_ticket,
+                    ),
+                )
+                .await
+                .is_err()
+                {
+                    tracing::error!("auto_redact: classify billing timed out; usage not recorded");
+                }
+            }),
+        ));
     }
     // Treat auto-redact as effectively *enabled* only when the detector
     // actually minted placeholders. A request that opts in but contains no
@@ -517,7 +527,9 @@ pub(super) async fn chat_completions_inner(
     let non_attested_requires_gateway_signature = model_attestation_supported == Some(false);
     // Any gateway-side request body mutation prevents verbatim byte forwarding
     // to an attested NEAR backend; sign those requests at the Gateway so every
-    // published receipt matches the exact bytes exchanged with the client.
+    // published receipt matches the exact bytes exchanged with the client. Output caps are not
+    // applied by the gateway (the platform refuses, at admit, a request that exceeds the route's
+    // cap), and E2EE v4 is not bounded by output caps.
     let request_body_mutated_by_gateway = alias_canonical.is_some()
         || auto_redact_enabled
         || auto_redact_body_field_present
@@ -559,7 +571,11 @@ pub(super) async fn chat_completions_inner(
     // Never publish a provider signature over bytes that this route rewrites.
     // The actual provider can additionally require Gateway signing once the
     // stream starts, even if no public bytes need rewriting.
-    let minted_inference_id = service_request.inference_id;
+    // The id the usage is recorded under, and the `Inference-Id` of the response.
+    let request_usage_id = service_request
+        .usage
+        .as_ref()
+        .map(|ticket| ticket.request_id());
     service_request.skip_provider_chat_signature =
         gateway_signature_enabled || public_response_rewritten;
     // Defer an upstream terminator whenever this route would otherwise relay it
@@ -602,7 +618,7 @@ pub(super) async fn chat_completions_inner(
                 // Raw chat_id string captured alongside the hashed UUID so we can
                 // look up the serving-provider tier from the pool's chat_id mapping.
                 let mut stream_chat_id: Option<String> = None;
-                let inference_id = loop {
+                let first_chunk = loop {
                     let is_control = match peekable_stream.as_mut().peek().await {
                         Some(Ok(event)) => {
                             if let Some(chunk) = &event.chunk {
@@ -612,7 +628,7 @@ pub(super) async fn chat_completions_inner(
                                     inference_providers::StreamChunk::Text(c) => c.id.clone(),
                                 })
                                 .filter(|id| !id.is_empty());
-                                break extract_inference_id_from_chunk(chunk);
+                                break Some(());
                             }
                             true
                         }
@@ -628,9 +644,7 @@ pub(super) async fn chat_completions_inner(
                     }
                 };
 
-                // A minted id is the header id, known before the first chunk.
-                let inference_id =
-                    services::usage_sink::exposed_id(minted_inference_id, inference_id);
+                let inference_id = request_usage_id;
 
                 // The model may have fallen back to Chutes, which attests its
                 // deployment but does not sign individual responses. Decide
@@ -670,7 +684,7 @@ pub(super) async fn chat_completions_inner(
                 // signs under the canonical model name anyway.
                 let alias_served = alias_canonical.is_some();
 
-                if inference_id.is_none() {
+                if first_chunk.is_none() {
                     tracing::warn!(
                         organization_id = %api_key.organization.id.0,
                         model = %request.model,
@@ -1135,7 +1149,8 @@ pub(super) async fn chat_completions_inner(
                             // signature write at its end is made with the caller's key.
                             let caller_credential =
                                 services::caller_credential::current_caller_credential();
-                            services::caller_credential::with_optional_caller_credential(caller_credential, async move {
+                            let request_id = services::request_id::current_request_id();
+                            services::caller_credential::with_carried(caller_credential, request_id, async move {
                                 let mut combined: Vec<u8> = Vec::new();
                                 let error_count_final =
                                     stream_error_count.load(std::sync::atomic::Ordering::Relaxed);
@@ -1396,7 +1411,7 @@ pub(super) async fn chat_completions_inner(
         }
     } else {
         // Call the non-streaming completion service. Its usage record is held until the
-        // signature of the final bytes exists, so both leave in one message.
+        // signature of the final bytes is being written.
         let (completion, usage_deferral) = services::usage_sink::defer_usage(
             app_state
                 .completion_service
@@ -1405,11 +1420,7 @@ pub(super) async fn chat_completions_inner(
         .await;
         match completion {
             Ok(mut response_with_bytes) => {
-                // Extract inference ID from response ID (reuse same hashing as usage tracking)
-                let inference_id = services::usage_sink::exposed_id(
-                    minted_inference_id,
-                    Some(hash_inference_id_to_uuid(&response_with_bytes.response.id)),
-                );
+                let inference_id = request_usage_id;
 
                 // When auto-redact is enabled, we substitute placeholders back to
                 // originals and re-serialize. The provider's raw_bytes are over the

@@ -29,7 +29,7 @@ inference_providers = { path = "../inference_providers", features = ["openapi"] 
 # Authentication dependencies
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.7", features = ["cors", "compression-gzip", "compression-br", "set-header"] }
-uuid = { version = "1.23", features = ["v4", "serde"] }
+uuid = { version = "1.23", features = ["v4", "v7", "serde"] }
 opentelemetry = { version = "0.33", features = ["metrics", "trace"] }
 opentelemetry_sdk = { version = "0.33", features = ["rt-tokio", "trace"] }
 opentelemetry-otlp = { version = "0.33", features = ["metrics", "trace", "grpc-tonic"] }
@@ -49,13 +49,6 @@ subtle = "2.6"
 bytes = "1.11"
 http-body = "1"
 http-body-util = "0.1"
-# Regional S3 uses SigV4; SigV4a pulls in crypto-bigint affected by RUSTSEC-2026-0387.
-aws-config = { version = "1.8", features = ["behavior-version-latest"] }
-aws-sdk-s3 = { version = "1.134", default-features = false, features = [
-    "http-1x",
-    "default-https-client",
-    "rt-tokio",
-] }
 base64 = "0.23"
 # Ordered collections
 moka = { version = "0.12.15", features = ["future"] }
@@ -67,9 +60,13 @@ tokio-util = { version = "0.7", features = ["compat", "io"] }
 reqwest = { version = "0.12", features = ["json", "stream"] }
 
 [dev-dependencies]
+# The admit contract fixtures, for the mock platform's answers.
+cloud-platform-events = { git = "https://github.com/nearai/cloud-platform-events", tag = "v3.3.1", features = ["fixtures"] }
 opentelemetry_sdk = { version = "0.33", features = ["rt-tokio", "trace", "testing"] }
 database = { path = "../database", features = ["test-support"] }
 axum-test = "21"
+# Validates published v3 records against the JSON Schema the events crate generates.
+jsonschema = { version = "0.46", default-features = false }
 wiremock = "0.6"
 serde_json = "1.0"
 url = "2.5"

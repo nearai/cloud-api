@@ -44,7 +44,7 @@ use async_trait::async_trait;
 use reqwest::{Method, StatusCode};
 use serde::Deserialize;
 use services::attestation::models::{
-    AttestationError, ChatSignature, SignatureKind, SignatureOwner,
+    AttestationError, ChatSignature, SignatureKind, SignatureOwner, SignatureRequest,
 };
 use services::attestation::ports::AttestationRepository;
 
@@ -125,6 +125,7 @@ impl ChatSignatureReads {
         &self,
         chat_id: &str,
         signatures: &[ChatSignature],
+        request: Option<SignatureRequest>,
         deadline: Option<std::time::Duration>,
     ) -> Result<(), CpError> {
         let token = current_caller_credential().ok_or(CpError::NoCallerCredential)?;
@@ -139,6 +140,11 @@ impl ChatSignatureReads {
                         "signature": signature.signature,
                         "signing_address": signature.signing_address,
                     });
+                    // Both or neither: the ids of the usage event that bills the chat.
+                    if let Some(request) = request {
+                        row["request_id"] = request.request_id.to_string().into();
+                        row["attempt"] = request.attempt.into();
+                    }
                     if let Some(kind) = signature.signature_kind {
                         row["signature_kind"] = match kind {
                             SignatureKind::ProviderTee => "provider_tee",
@@ -260,7 +266,7 @@ impl AttestationRepository for ChatSignatureReads {
     ) -> Result<(), AttestationError> {
         // The platform takes the owner from the caller's key. A write with nothing to fall
         // back to keeps the configured write timeout.
-        self.put(chat_id, &signatures, None)
+        self.put(chat_id, &signatures, None, None)
             .await
             .map_err(write_error)
     }
@@ -270,12 +276,15 @@ impl AttestationRepository for ChatSignatureReads {
         _owner: SignatureOwner,
         chat_id: &str,
         signatures: Vec<ChatSignature>,
+        request: Option<SignatureRequest>,
     ) -> Result<(), AttestationError> {
-        // The write runs before the final byte of the response and has the usage message
-        // to fall back to: it gets the short signature deadline.
+        // The write runs before the final byte of the response, so it gets the short
+        // signature deadline. Nothing falls back to it: the caller retries once and counts
+        // a failure as a dropped signature.
         self.put(
             chat_id,
             &signatures,
+            request,
             Some(self.client.signature_write_timeout()),
         )
         .await
@@ -455,6 +464,49 @@ mod tests {
         let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
         assert_eq!(body[0]["chat_id"], "resp_1");
         assert_eq!(body[0]["signature_kind"], "gateway");
+    }
+
+    #[tokio::test]
+    async fn a_bounded_write_names_the_request_and_attempt_of_its_usage_event_or_neither() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/v1/internal/chat-signatures"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+        let adapter = reads(&server);
+        let request_id = uuid::Uuid::new_v4();
+        let request = SignatureRequest {
+            request_id,
+            attempt: 2,
+        };
+        for request in [Some(request), None] {
+            with_caller_credential(
+                CALLER_KEY.to_string(),
+                adapter.add_chat_signatures_bounded(
+                    owner(),
+                    "resp_1",
+                    vec![gateway_signature(), gateway_signature()],
+                    request,
+                ),
+            )
+            .await
+            .unwrap();
+        }
+        let bodies: Vec<serde_json::Value> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| serde_json::from_slice(&r.body).unwrap())
+            .collect();
+        for row in bodies[0].as_array().unwrap() {
+            assert_eq!(row["request_id"], request_id.to_string());
+            assert_eq!(row["attempt"], 2);
+        }
+        for row in bodies[1].as_array().unwrap() {
+            assert!(row.get("request_id").is_none() && row.get("attempt").is_none());
+        }
     }
 
     #[tokio::test]
@@ -748,7 +800,7 @@ mod tests {
         let started = std::time::Instant::now();
         let result = with_caller_credential(
             CALLER_KEY.to_string(),
-            adapter.add_chat_signatures_bounded(owner(), "resp_1", vec![gateway_signature()]),
+            adapter.add_chat_signatures_bounded(owner(), "resp_1", vec![gateway_signature()], None),
         )
         .await;
         assert!(matches!(result, Err(AttestationError::InternalError(kind)) if kind == "timeout"));
@@ -761,7 +813,7 @@ mod tests {
         );
         let again = with_caller_credential(
             CALLER_KEY.to_string(),
-            adapter.add_chat_signatures_bounded(owner(), "resp_1", vec![gateway_signature()]),
+            adapter.add_chat_signatures_bounded(owner(), "resp_1", vec![gateway_signature()], None),
         )
         .await;
         assert!(
@@ -793,7 +845,7 @@ mod tests {
         .expect("a direct write has the write timeout");
         let bounded = with_caller_credential(
             CALLER_KEY.to_string(),
-            adapter.add_chat_signatures_bounded(owner(), "resp_2", vec![gateway_signature()]),
+            adapter.add_chat_signatures_bounded(owner(), "resp_2", vec![gateway_signature()], None),
         )
         .await;
         assert!(matches!(bounded, Err(AttestationError::InternalError(kind)) if kind == "timeout"));
@@ -813,6 +865,7 @@ mod tests {
                     owner(),
                     "resp_1",
                     vec![gateway_signature()],
+                    None,
                 ),
             )
             .await;

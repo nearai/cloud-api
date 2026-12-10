@@ -140,6 +140,16 @@ pub struct SignatureOwner {
     pub workspace_id: uuid::Uuid,
 }
 
+/// The request and attempt whose usage event bills the response a signature is for: the
+/// `request_id` and `attempt` of that event, taken from the request's usage and nowhere else.
+///
+/// Not part of [`ChatSignature`], which is returned to customers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SignatureRequest {
+    pub request_id: uuid::Uuid,
+    pub attempt: u16,
+}
+
 /// Chat signature for cryptographic verification
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatSignature {

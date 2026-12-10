@@ -3,6 +3,7 @@
 //! (no platform or database read); the sender retries on 5xx and drops on 4xx.
 
 use crate::common::E2E_QWEN_MODEL_NAME as MODEL;
+use crate::cp::CatalogModelFixture;
 use crate::stack::{Stack, StackOptions};
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -136,6 +137,29 @@ async fn a_report_for_an_unknown_model_is_a_404_and_publishes_nothing() {
     assert_eq!(response.status_code(), 404, "{}", response.text());
     assert_eq!(response.json::<Value>()["error"]["type"], "model_not_found");
     assert!(stack.usage.sent().is_empty());
+}
+
+/// A report that names a model by an alias is published under the canonical model name.
+#[tokio::test]
+async fn a_report_naming_an_alias_is_published_under_the_canonical_name() {
+    let stack = Stack::start_with(StackOptions {
+        internal_usage_token: Some(TOKEN.to_string()),
+        models: vec![
+            CatalogModelFixture::listed("alias-org/canonical-model", 1_000, 1_000)
+                .alias("canonical-alias"),
+        ],
+        ..StackOptions::default()
+    })
+    .await;
+    let mut body = chat_report(Uuid::new_v4(), "report-alias", json!({}));
+    body["model"] = json!("canonical-alias");
+    let response = send(&stack, &body).await;
+    assert_eq!(response.status_code(), 200, "{}", response.text());
+    let records = stack.published_exactly(1).await;
+    assert_eq!(
+        records[0]["payload"]["model_id"],
+        "alias-org/canonical-model"
+    );
 }
 
 #[tokio::test]

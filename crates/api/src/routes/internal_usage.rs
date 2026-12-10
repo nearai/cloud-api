@@ -193,6 +193,9 @@ pub async fn record_usage_internal(
     struct ReportedModel {
         model: String,
     }
+    // The record is priced and published under the catalog's name for the model, so a report
+    // that names an alias is published under the canonical name.
+    let mut canonical_model = None;
     if let Ok(ReportedModel { model }) = serde_json::from_slice(&body) {
         if !model.trim().is_empty() {
             use services::models::{ModelCaller, ModelsError};
@@ -201,7 +204,11 @@ pub async fn record_usage_internal(
                 .resolve_and_get_model(&model, ModelCaller::Trusted)
                 .await
             {
-                Ok(_) => {}
+                Ok(resolved) => {
+                    if resolved.model_name != model {
+                        canonical_model = Some(resolved.model_name);
+                    }
+                }
                 Err(ModelsError::NotFound(_)) => {
                     return (
                         StatusCode::NOT_FOUND,
@@ -225,6 +232,21 @@ pub async fn record_usage_internal(
             }
         }
     }
+    let report = match canonical_model {
+        Some(name) => {
+            let renamed = serde_json::from_slice::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|mut value| {
+                    value["model"] = serde_json::Value::String(name);
+                    serde_json::from_value::<RecordUsageInternalRequest>(value).ok()
+                });
+            match renamed {
+                Some(renamed) => renamed,
+                None => return invalid(StatusCode::BAD_REQUEST, "Malformed usage report"),
+            }
+        }
+        None => report,
+    };
     let identity = services::usage::BillingIdentity {
         organization_id,
         workspace_id,

@@ -1112,6 +1112,12 @@ impl CompletionServiceImpl {
         organization_id: Uuid,
         chat_params: &inference_providers::ChatCompletionParams,
     ) -> Result<bool, ports::CompletionError> {
+        // Accepted gap: an E2EE v4 request is never bounded or refused on context length
+        // by the gateway, which cannot see the plaintext size. The flag returned here
+        // feeds the routing hints, so the pool's tier checks see "allowed" as well.
+        if Self::extra_is_e2ee_v4(&chat_params.extra) {
+            return Ok(true);
+        }
         let allowed = self
             .try_resolve_long_context_allowed(organization_id, &chat_params.model)
             .await?;
@@ -1467,10 +1473,7 @@ impl CompletionServiceImpl {
             ]
             .iter()
             .any(|key| extra.get(*key).and_then(|v| v.as_str()).is_some())
-                || extra
-                    .get(crate::common::encryption_headers::ENCRYPTION_VERSION)
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|v| v.trim() == "4");
+                || Self::extra_is_e2ee_v4(extra);
             if has_e2ee {
                 return Err(ports::CompletionError::InvalidModel(format!(
                     "Model '{}' does not support encryption. \
@@ -1532,6 +1535,14 @@ impl CompletionServiceImpl {
         };
         chat_params.placement.affinity = Some(key);
         chat_params.placement.affinity_source = source;
+    }
+
+    /// Whether `extra` marks an E2EE v4 request (`x_encryption_version` == "4").
+    fn extra_is_e2ee_v4(extra: &std::collections::HashMap<String, serde_json::Value>) -> bool {
+        extra
+            .get(crate::common::encryption_headers::ENCRYPTION_VERSION)
+            .and_then(|v| v.as_str())
+            .is_some_and(|v| v.trim() == "4")
     }
 
     /// Whether `extra` carries any client-facing E2EE marker: the model
@@ -2337,11 +2348,7 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
         // Compute routing hints from the request messages for adaptive load balancing.
         let estimated_input_tokens = estimate_input_tokens(&chat_params);
         let client_encryption = Self::extra_has_client_encryption(&chat_params.extra);
-        let is_e2ee_v4 = chat_params
-            .extra
-            .get(crate::common::encryption_headers::ENCRYPTION_VERSION)
-            .and_then(|v| v.as_str())
-            .is_some_and(|v| v.trim() == "4");
+        let is_e2ee_v4 = Self::extra_is_e2ee_v4(&chat_params.extra);
         let routing_hints = super::inference_provider_pool::ChatRoutingHints {
             prefix_hash: Some(compute_prefix_hash(&chat_params.messages)),
             estimated_tokens: Some(estimate_text_input_tokens(&chat_params)),

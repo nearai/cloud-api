@@ -1012,6 +1012,129 @@ async fn the_long_context_flag_of_the_admit_answer_decides_whether_the_long_tier
     );
 }
 
+/// The ECDSA signing key every mock provider reports in its attestation.
+const MOCK_SIGNING_KEY: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+/// An E2EE v4 envelope is never refused or kept off the long tier on context length, whatever
+/// the admit answer says: the gateway cannot see the plaintext size (accepted gap). The same
+/// restriction still keeps a plain request off the long tier.
+#[tokio::test]
+async fn an_e2ee_v4_request_may_use_the_long_tier_when_the_admit_answer_restricts_it() {
+    let model = format!("nearai/long-context-v4-{}", uuid::Uuid::new_v4());
+    let cp = MockCp::start().await;
+    let models = vec![CatalogModelFixture::listed(
+        &model,
+        QWEN_INPUT_COST,
+        QWEN_OUTPUT_COST,
+    )];
+    cp.catalog(&models).await;
+    cp.accept_signature_writes().await;
+    let stack = Stack::build(
+        cp,
+        StackOptions {
+            models,
+            ..StackOptions::default()
+        },
+    )
+    .await;
+    stack.pool.record_long_context_boundaries(&[
+        (model.clone(), "https://base.example".into(), Some(262_144)),
+        (
+            model.clone(),
+            "https://long.example".into(),
+            Some(1_000_000),
+        ),
+    ]);
+    let near = || {
+        Arc::new(
+            MockProvider::new_accept_all()
+                .with_tier(ProviderTier::Near)
+                .with_provider_source(ProviderSource::Vllm),
+        )
+    };
+    let base = near();
+    base.set_error_override(Some(CompletionError::HttpError {
+        status_code: 400,
+        message: "This model's maximum context length is 262144 tokens".to_string(),
+        is_external: false,
+    }))
+    .await;
+    let long = near();
+    // Both replicas answer to the mock's signing key, so a pinned v4 request can reach either.
+    stack
+        .pool
+        .register_provider(model.clone(), base.clone())
+        .await;
+    stack
+        .pool
+        .register_provider(model.clone(), long.clone())
+        .await;
+    for (provider, window) in [(&base, 262_144), (&long, 1_000_000)] {
+        stack
+            .pool
+            .register_pinned_provider(
+                model.clone(),
+                provider.clone(),
+                Some(window),
+                services::inference_provider_pool::ProviderPoolRole::Primary,
+            )
+            .await;
+    }
+    let restricted = |label: &str| {
+        let api_key = key(label);
+        let grant = GrantFixture::tenant();
+        let mut admitted = grant.admitted();
+        for candidate in &mut admitted.route {
+            candidate.provider_type = cp_client::admit::ServedProviderType::Vllm;
+        }
+        (api_key, grant, admitted)
+    };
+
+    // Plain request, restricted: refused on the base tier, long tier never called.
+    let (api_key, grant, admitted) = restricted("plain");
+    stack
+        .cp
+        .grant_answered(
+            &api_key,
+            &grant,
+            AdmitAnswer::AllowWithLongContext(Box::new(admitted), false),
+        )
+        .await;
+    let response = stack
+        .chat(
+            &api_key,
+            json!({"model": model, "messages": [{"role": "user", "content": "Hello"}],
+                "max_tokens": 16}),
+        )
+        .await;
+    assert_eq!(response.status_code(), 400, "{}", response.text());
+    assert_eq!(long.chat_completion_call_count(), 0);
+
+    // E2EE v4 envelope, same restriction: the base tier's context-length 400 falls through to
+    // the long tier, which serves.
+    let (api_key, grant, admitted) = restricted("v4");
+    stack
+        .cp
+        .grant_answered(
+            &api_key,
+            &grant,
+            AdmitAnswer::AllowWithLongContext(Box::new(admitted), false),
+        )
+        .await;
+    let response = stack
+        .chat(
+            &api_key,
+            json!({"model": model, "stream": true, "encrypted_request": "ab".repeat(4_000_000)}),
+        )
+        .add_header("x-encryption-version", "4")
+        .add_header("x-signing-algo", "ecdsa")
+        .add_header("x-client-pub-key", "04".repeat(65))
+        .add_header("x-model-pub-key", MOCK_SIGNING_KEY)
+        .await;
+    assert_eq!(response.status_code(), 200, "{}", response.text());
+    assert_eq!(long.chat_completion_call_count(), 1);
+}
+
 /// `/v1/messages` admits a bare model name under the name its handler serves: `anthropic/`
 /// first, when the catalog has it.
 #[tokio::test]

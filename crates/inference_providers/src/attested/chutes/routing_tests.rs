@@ -67,7 +67,7 @@ async fn fixture(
     instances: &[(&str, &str)],
     verifier: Arc<RecordingVerifier>,
 ) -> (Provider, MockServer) {
-    let server = MockServer::builder().start().await;
+    let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/v1/models"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -654,54 +654,4 @@ async fn concurrent_requests_share_verification_until_expiry() {
             .count(),
         2
     );
-}
-
-#[tokio::test]
-async fn evidence_reports_and_inference_share_retry_after() {
-    let (_, pk) = instance_keypair();
-    let (provider, server) = fixture(&[("instance", &b64(&pk))], Arc::default()).await;
-    Mock::given(method("GET"))
-        .and(path("/chutes/chute/evidence"))
-        .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "30"))
-        .with_priority(1)
-        .expect(1)
-        .mount(&server)
-        .await;
-    assert!(matches!(
-        provider.verify_and_prepare(&json!({}), None).await,
-        Err(CompletionError::HttpError {
-            status_code: 429,
-            ..
-        })
-    ));
-    assert!(matches!(
-        provider.client.fetch_public_evidence("chute", "new").await,
-        Err(client::ChutesClientError::EvidenceRateLimited(1..=30))
-    ));
-}
-
-#[tokio::test]
-async fn missing_retry_after_shares_a_window_across_credentials() {
-    let server = MockServer::builder().start().await;
-    Mock::given(method("GET"))
-        .and(path("/chutes/a/evidence"))
-        .respond_with(ResponseTemplate::new(429))
-        .expect(1)
-        .mount(&server)
-        .await;
-    let client = ChutesClient::new("first".into(), 5)
-        .unwrap()
-        .with_hosts(server.uri(), server.uri());
-    let other = ChutesClient::public(5)
-        .unwrap()
-        .with_hosts(server.uri(), server.uri());
-    assert!(matches!(
-        client.fetch_evidence("a", "one").await,
-        Err(ChutesClientError::EvidenceRateLimited(60))
-    ));
-    assert!(matches!(
-        other.fetch_public_evidence("b", "two").await,
-        Err(ChutesClientError::EvidenceRateLimited(1..=60))
-    ));
-    assert_eq!(server.received_requests().await.unwrap().len(), 1);
 }

@@ -22,8 +22,6 @@ use super::evidence::{EvidenceResponse, PublicEvidenceResponse};
 pub enum ChutesClientError {
     #[error("HTTP transport error: {0}")]
     Http(#[from] reqwest::Error),
-    #[error("Chutes evidence returned HTTP 429; retry after {0}s")]
-    EvidenceRateLimited(u64),
     #[error("Chutes returned HTTP {status}{}", body_suffix(.body))]
     Status { status: u16, body: String },
     #[error("Chutes response body exceeds the {max_bytes}-byte cap ({what})")]
@@ -263,29 +261,13 @@ impl ChutesClient {
         })
     }
 
-    async fn evidence_response(
+    /// Fetch TEE evidence (TDX quote + GPU + cert) for every live instance of a
+    /// chute, bound to `boot_nonce` (the freshness anchor in `report_data[0:32]`).
+    pub async fn fetch_evidence(
         &self,
         chute_id: &str,
         boot_nonce: &str,
-    ) -> Result<reqwest::Response, ChutesClientError> {
-        use std::collections::HashMap;
-        use std::sync::{LazyLock, Mutex};
-        use std::time::{Duration, Instant};
-        // The upstream evidence limit is shared across chutes and credentials,
-        // including requests from separately constructed provider instances.
-        type Cooldowns = HashMap<String, (Instant, Duration)>;
-        static COOLDOWNS: LazyLock<Mutex<Cooldowns>> = LazyLock::new(Default::default);
-        let scope = self.api_base.trim_end_matches('/');
-        {
-            let mut cooldowns = COOLDOWNS.lock().unwrap();
-            cooldowns.retain(|_, (start, wait)| start.elapsed() < *wait);
-            if let Some((start, wait)) = cooldowns.get(scope) {
-                let left = wait.saturating_sub(start.elapsed());
-                return Err(ChutesClientError::EvidenceRateLimited(
-                    left.as_secs() + u64::from(left.subsec_nanos() != 0),
-                ));
-            }
-        }
+    ) -> Result<EvidenceResponse, ChutesClientError> {
         let url = format!("{}/chutes/{}/evidence", self.api_base, chute_id);
         let resp = self
             .http
@@ -295,45 +277,7 @@ impl ChutesClient {
             .timeout(std::time::Duration::from_secs(self.request_timeout_secs))
             .send()
             .await?;
-        if resp.status().as_u16() == 429 {
-            let delay = resp
-                .headers()
-                .get(reqwest::header::RETRY_AFTER)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| {
-                    v.parse::<u64>()
-                        .ok()
-                        .map(std::time::Duration::from_secs)
-                        .or_else(|| {
-                            httpdate::parse_http_date(v).ok().map(|d| {
-                                d.duration_since(std::time::SystemTime::now())
-                                    .unwrap_or_default()
-                            })
-                        })
-                })
-                .unwrap_or(Duration::from_secs(60));
-            let mut cooldowns = COOLDOWNS.lock().unwrap();
-            let remaining = cooldowns
-                .get(scope)
-                .map(|(start, wait)| wait.saturating_sub(start.elapsed()))
-                .unwrap_or_default();
-            let delay = delay.max(remaining);
-            cooldowns.insert(scope.to_owned(), (Instant::now(), delay));
-            return Err(ChutesClientError::EvidenceRateLimited(
-                delay.as_secs() + u64::from(delay.subsec_nanos() != 0),
-            ));
-        }
-        error_for_status(resp).await
-    }
-
-    /// Fetch TEE evidence (TDX quote + GPU + cert) for every live instance of a
-    /// chute, bound to `boot_nonce` (the freshness anchor in `report_data[0:32]`).
-    pub async fn fetch_evidence(
-        &self,
-        chute_id: &str,
-        boot_nonce: &str,
-    ) -> Result<EvidenceResponse, ChutesClientError> {
-        let resp = self.evidence_response(chute_id, boot_nonce).await?;
+        let resp = error_for_status(resp).await?;
         resp.json().await.map_err(|e| ChutesClientError::Decode {
             what: "/evidence",
             source: e,
@@ -348,7 +292,16 @@ impl ChutesClient {
         chute_id: &str,
         nonce: &str,
     ) -> Result<PublicEvidenceResponse, ChutesClientError> {
-        let resp = self.evidence_response(chute_id, nonce).await?;
+        let url = format!("{}/chutes/{}/evidence", self.api_base, chute_id);
+        let resp = self
+            .http
+            .get(&url)
+            .query(&[("nonce", nonce)])
+            .headers(self.auth_headers())
+            .timeout(std::time::Duration::from_secs(self.request_timeout_secs))
+            .send()
+            .await?;
+        let resp = error_for_status(resp).await?;
         resp.json().await.map_err(|e| ChutesClientError::Decode {
             what: "/evidence",
             source: e,

@@ -61,8 +61,6 @@ use crate::{
     StreamChunk, StreamingResult,
 };
 
-pub const EVIDENCE_COOLDOWN_PREFIX: &str = "Chutes evidence rate limited; retry after ";
-
 /// Sane fallback when a non-positive timeout is supplied; a non-positive value
 /// would otherwise underflow the `as u64` cast in the HTTP layer.
 const DEFAULT_TIMEOUT_SECONDS: i64 = 300;
@@ -519,11 +517,6 @@ impl Provider {
             } => CompletionError::HttpError {
                 status_code: status,
                 message: format!("{ctx}: Chutes returned HTTP {status}"),
-                is_external: true,
-            },
-            client::ChutesClientError::EvidenceRateLimited(seconds) => CompletionError::HttpError {
-                status_code: 429,
-                message: format!("{EVIDENCE_COOLDOWN_PREFIX}{seconds}s"),
                 is_external: true,
             },
             client::ChutesClientError::Http(_) => {

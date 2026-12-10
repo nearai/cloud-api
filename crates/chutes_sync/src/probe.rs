@@ -121,7 +121,7 @@ where
 
 fn client_retryable(e: &ChutesClientError) -> bool {
     match e {
-        ChutesClientError::Http(_) | ChutesClientError::EvidenceRateLimited(_) => true,
+        ChutesClientError::Http(_) => true,
         ChutesClientError::Status { status, .. } => *status == 429 || *status >= 500,
         ChutesClientError::BodyTooLarge { .. }
         | ChutesClientError::ModelNotFound(_)
@@ -133,9 +133,6 @@ fn client_retryable(e: &ChutesClientError) -> bool {
 /// Status and category only: never the upstream body.
 fn reason(e: &ChutesClientError) -> String {
     match e {
-        ChutesClientError::EvidenceRateLimited(seconds) => {
-            format!("HTTP 429; retry after {seconds}s")
-        }
         ChutesClientError::Status { status, .. } => format!("HTTP {status}"),
         ChutesClientError::Http(_) => "transport error".to_string(),
         ChutesClientError::BodyTooLarge { .. } => "response too large".to_string(),

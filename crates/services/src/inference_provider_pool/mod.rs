@@ -3410,20 +3410,6 @@ impl InferenceProviderPool {
                     "non_retryable_no_keyword_match"
                 }
             }
-            // Other providers still get their turn in this round. A new round
-            // cannot bypass the shared evidence cooldown.
-            CompletionError::HttpError {
-                status_code: 429,
-                message,
-                is_external: true,
-            } if message
-                .strip_prefix(inference_providers::attested::chutes::EVIDENCE_COOLDOWN_PREFIX)
-                .and_then(|s| s.strip_suffix('s'))
-                .and_then(|s| s.parse::<u64>().ok())
-                .is_some_and(|seconds| seconds > 0) =>
-            {
-                "non_retryable_evidence_cooldown"
-            }
             CompletionError::HttpError {
                 status_code,
                 message,
@@ -9039,18 +9025,6 @@ mod tests {
 
     #[test]
     fn test_classify_retry_decision() {
-        let evidence_limit = CompletionError::HttpError {
-            status_code: 429,
-            message: format!(
-                "{}30s",
-                inference_providers::attested::chutes::EVIDENCE_COOLDOWN_PREFIX
-            ),
-            is_external: true,
-        };
-        assert_eq!(
-            InferenceProviderPool::classify_retry_decision(&evidence_limit),
-            "non_retryable_evidence_cooldown"
-        );
         // The "Failed to create verified client … Attestation request timed out"
         // string is what we suspect is leaking through as non-retryable on prod;
         // pin its label here so a later refactor can't silently change it.

@@ -223,6 +223,36 @@ async fn an_admit_whose_answer_is_lost_is_repeated_once_and_its_hold_released() 
     assert_eq!(stack.provider.chat_completion_call_count(), 0);
 }
 
+/// The repeat's own answer can be a 200 whose route is unusable: its grant is released like
+/// the first call's, not counted as a failure.
+#[tokio::test]
+async fn a_repeat_answered_with_an_unusable_route_still_releases_its_grant() {
+    let stack = Stack::start().await;
+    let api_key = key("lostunusable");
+    let grant = GrantFixture::tenant();
+    let slow = || AdmitAnswer::Timeout(Duration::from_secs(2));
+    let mut unusable = grant.admitted();
+    unusable.route.clear();
+    stack
+        .cp
+        .admit_sequence_for(
+            &api_key,
+            vec![
+                slow(),
+                slow(),
+                slow(),
+                AdmitAnswer::Allow(Box::new(unusable)),
+            ],
+        )
+        .await;
+    let mark = stack.cp.mark().await;
+    let response = stack.chat(&api_key, hello()).await;
+    assert_eq!(response.status_code(), 503);
+    stack.settled().await;
+    assert_eq!(stack.cp.admit_requests_since(mark).await.len(), 4);
+    assert_eq!(lost_answer_results(&stack), ["result:released"]);
+}
+
 /// A caller that leaves during the admit call does not cancel it: the answer that arrives is
 /// released with a `not_billed` final.
 #[tokio::test]

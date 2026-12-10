@@ -425,6 +425,12 @@ impl AdmitTask {
                 self.count_lost("released");
             }
             Ok(AdmitOutcome::Denied { .. }) => self.count_lost("no_hold"),
+            Err(AdmitError::Unusable {
+                grant: Some(grant), ..
+            }) => {
+                self.release(*grant);
+                self.count_lost("released");
+            }
             Err(_) => self.count_lost("failed"),
         }
     }

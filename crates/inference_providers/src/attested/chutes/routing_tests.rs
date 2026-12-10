@@ -621,3 +621,61 @@ async fn late_nonce_rejection_does_not_invalidate_a_refreshed_batch() {
         .unwrap();
     assert!(nonce.generation > prepared.nonce.generation);
 }
+
+#[tokio::test]
+async fn concurrent_requests_share_verification_until_expiry() {
+    let (_, pk) = instance_keypair();
+    let key = b64(&pk);
+    let verifier = Arc::new(RecordingVerifier::default());
+    let (provider, server) = fixture(&[("instance", &key)], verifier.clone()).await;
+    Mock::given(method("GET")).and(path("/e2e/instances/chute"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "nonce_expires_in":120, "instances":[{"instance_id":"instance","e2e_pubkey":key,"nonces":["a","b","c"]}]
+        }))).with_priority(1).mount(&server).await;
+    let body = json!({});
+    let (first, second) = tokio::join!(
+        provider.verify_and_prepare(&body, None),
+        provider.verify_and_prepare(&body, None)
+    );
+    assert_ne!(first.unwrap().nonce.token, second.unwrap().nonce.token);
+    assert_eq!(verifier.calls.lock().unwrap().len(), 1);
+    for (started, _) in provider.verified.lock().await.values_mut() {
+        *started -= std::time::Duration::from_secs(31);
+    }
+    provider.verify_and_prepare(&body, None).await.unwrap();
+    assert_eq!(verifier.calls.lock().unwrap().len(), 2);
+    assert_eq!(
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.path() == "/chutes/chute/evidence")
+            .count(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn evidence_reports_and_inference_share_retry_after() {
+    let (_, pk) = instance_keypair();
+    let (provider, server) = fixture(&[("instance", &b64(&pk))], Arc::default()).await;
+    Mock::given(method("GET"))
+        .and(path("/chutes/chute/evidence"))
+        .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "30"))
+        .with_priority(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    assert!(matches!(
+        provider.verify_and_prepare(&json!({}), None).await,
+        Err(CompletionError::HttpError {
+            status_code: 429,
+            ..
+        })
+    ));
+    assert!(matches!(
+        provider.client.fetch_public_evidence("chute", "new").await,
+        Err(client::ChutesClientError::EvidenceRateLimited(1..=30))
+    ));
+}

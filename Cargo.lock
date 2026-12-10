@@ -3127,6 +3127,7 @@ dependencies = [
  "hex",
  "hkdf",
  "http 1.5.0",
+ "httpdate",
  "jiff",
  "ml-kem",
  "opentelemetry",

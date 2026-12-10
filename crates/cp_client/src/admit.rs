@@ -11,7 +11,7 @@
 pub use cloud_platform_events::admit::{
     candidate_attempt, is_incarnation, AdmissionGrant, AdmitAllowed, AdmitDenied, AdmitRequest,
     Capabilities, Decision, DenialReason, DenialStatus, Dispatch, ErrorCode, Identity, MeterPrice,
-    RouteCandidate, RouteLimits, Status,
+    RouteCandidate, RouteLimits, Status, MAX_MODEL_LEN,
 };
 pub use cloud_platform_events::ids::MAX_ATTEMPT;
 pub use cloud_platform_events::registry::{Meter, Product, ScopeKind, Tier};

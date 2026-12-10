@@ -568,7 +568,7 @@ fn invalid_request() -> AuthRejection {
     )
 }
 
-fn unavailable() -> AuthRejection {
+pub(super) fn unavailable() -> AuthRejection {
     AuthRejection::new(
         StatusCode::SERVICE_UNAVAILABLE,
         "Key verification is temporarily unavailable",

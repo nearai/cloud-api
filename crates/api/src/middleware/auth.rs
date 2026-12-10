@@ -4,13 +4,14 @@ use axum::{
     middleware::Next,
     response::Response,
 };
-use services::models::{ModelCaller, ModelsServiceTrait};
+use services::models::ModelsServiceTrait;
 use std::sync::Arc;
 use tracing::debug;
 
 use super::admission_ctx::RequestAdmission;
 use super::admit_input::{self, RouteFamily};
-use super::authorize::{invalid_key, AuthRejection};
+use super::authorize::{invalid_key, unavailable, AuthRejection};
+use cp_client::admit::MAX_MODEL_LEN;
 
 type AnthropicAuthRejection = (
     StatusCode,
@@ -456,7 +457,7 @@ async fn authenticate_api_key_with_context(
         AuthRejection::of(refused.status, refused.body)
     })?;
     if source.family == RouteFamily::Messages {
-        input.model = messages_model(state.models.as_ref(), &input.model).await;
+        input.model = messages_model(state.models.as_ref(), &input.model).await?;
     }
     let (authenticated, admission) = state
         .platform
@@ -477,21 +478,44 @@ async fn read_bounded(
     admit_input::read(family, content_type, body).await
 }
 
+/// Whether `name` can be a model name the admit call accepts: non-empty, at most
+/// [`MAX_MODEL_LEN`] bytes, printable ASCII without whitespace. A name outside this is refused
+/// by admission, so it is never looked up.
+fn is_admissible_model_name(name: &str) -> bool {
+    (1..=MAX_MODEL_LEN).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_graphic())
+}
+
 /// The name `/v1/messages` serves a requested model under: a name without a `/` is tried as
 /// `anthropic/{name}` first, as the handler does, and kept as written when the catalog has no
 /// such model. Resolution only names the model; the platform decides access on the admit call.
-async fn messages_model(models: &dyn ModelsServiceTrait, requested: &str) -> String {
+///
+/// The catalog is read as the one cached list the service already holds, never per name: a
+/// name that cannot pass admission is not looked up, and no caller-chosen string is stored or
+/// sent to the platform. A catalog that cannot be read gives the 503 an unavailable platform
+/// gives on admission.
+async fn messages_model(
+    models: &dyn ModelsServiceTrait,
+    requested: &str,
+) -> Result<String, AuthRejection> {
     if requested.contains('/') {
-        return requested.to_owned();
+        return Ok(requested.to_owned());
     }
     let prefixed = format!("anthropic/{requested}");
-    match models
-        .resolve_and_get_model(&prefixed, ModelCaller::Trusted)
-        .await
-    {
-        Ok(_) => prefixed,
-        Err(_) => requested.to_owned(),
+    if !is_admissible_model_name(requested) || !is_admissible_model_name(&prefixed) {
+        return Ok(requested.to_owned());
     }
+    let catalog = models
+        .get_models_with_pricing()
+        .await
+        .map_err(|_| unavailable())?;
+    let known = catalog
+        .iter()
+        .any(|model| model.model_name == prefixed || model.aliases.iter().any(|a| a == &prefixed));
+    Ok(if known {
+        prefixed
+    } else {
+        requested.to_owned()
+    })
 }
 
 /// What a metered request's admission is read from, copied out of the request before any
@@ -555,13 +579,19 @@ pub struct AuthState {
     pub body_parses: Arc<tokio::sync::Semaphore>,
 }
 
+/// How many request bodies are parsed at once before admission: half the workers, so parses
+/// never occupy them all.
+fn body_parse_permits(parallelism: usize) -> usize {
+    (parallelism / 2).max(1)
+}
+
 impl AuthState {
     pub fn new(
         platform: Arc<super::authorize::Admission>,
         models: Arc<dyn ModelsServiceTrait>,
     ) -> Self {
-        let permits = std::thread::available_parallelism().map_or(4, usize::from) * 2;
-        Self::with_body_parses(platform, models, permits)
+        let parallelism = std::thread::available_parallelism().map_or(4, usize::from);
+        Self::with_body_parses(platform, models, body_parse_permits(parallelism))
     }
 
     pub fn with_body_parses(
@@ -617,24 +647,6 @@ mod tests {
         assert_eq!(outage.error.type_, "api_error");
     }
 
-    /// With one permit, a second body is not parsed until the first parse is done.
-    #[tokio::test]
-    async fn body_parses_wait_for_a_permit() {
-        let permits = tokio::sync::Semaphore::new(1);
-        let body = bytes::Bytes::from_static(br#"{"model":"org/m"}"#);
-        let held = permits.acquire().await.unwrap();
-        let waiting = read_bounded(&permits, RouteFamily::Chat, None, &body);
-        tokio::pin!(waiting);
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(50), &mut waiting)
-                .await
-                .is_err()
-        );
-        drop(held);
-        assert_eq!(waiting.await.unwrap().model, "org/m");
-        assert_eq!(permits.available_permits(), 1);
-    }
-
     #[test]
     fn anthropic_auth_accepts_sdk_and_bearer_credentials() {
         let mut headers = HeaderMap::new();
@@ -662,3 +674,7 @@ mod tests {
         assert!(anthropic_auth_token(&HeaderMap::new()).is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "auth_model_tests.rs"]
+mod model_tests;

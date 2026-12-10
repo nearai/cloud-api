@@ -8,18 +8,12 @@ const BODY_BUDGET: usize = 60_000;
 
 /// Shown when the run produced admin pins. Fixed text, so it is not sanitised.
 const APPLY_SECTION: &str = "\n## Apply without a deploy\n\n\
-**Note:** cloud-api no longer reads this setting from its own store. The platform serves it in \
-the runtime configuration that cloud-api polls, so the steps below apply only as far as the \
-platform's settings flow accepts them. This wording will change when that flow is final.\n\n\
-`tinfoil-admin-pins.json` in this run's audit artifact is a ready-to-PATCH body \
-for the model releases above that this run saw live, each carrying its Sigstore bundle (the admin API \
-verifies every bundle at PATCH, and cloud-api verifies it again on load).\n\n\
-**The PATCH replaces the whole `model_pins` list.** Merge these rows with the \
-current value from `GET /v1/admin/settings/tinfoil_trust` first. `$ADMIN_API` is the \
-base URL of the admin API.\n\n\
-```\n\
-curl -X PATCH \"$ADMIN_API/v1/admin/settings/tinfoil_trust\" -H \"Authorization: Bearer $ADMIN_TOKEN\" -H 'Content-Type: application/json' --data @tinfoil-admin-pins.json\n\
-```\n";
+`tinfoil-admin-pins.json` in this run's audit artifact is a ready-to-use `model_pins` body \
+for the model releases above that this run saw live, each carrying its Sigstore bundle \
+(cloud-api verifies every bundle when it loads the setting).\n\n\
+Cloud-api reads the setting from the runtime configuration the platform serves (the \
+`tinfoil_trust` entry of `settings`). **The setting holds the whole `model_pins` list.** \
+Merge these rows with the current list in the platform's settings first.\n";
 
 /// Keep only characters that can appear in slugs, repos, tags and hex, so
 /// upstream-supplied text cannot inject markdown or mentions (`@` is not
@@ -199,16 +193,13 @@ mod tests {
     }
 
     #[test]
-    fn pr_body_contains_apply_command() {
+    fn pr_body_contains_apply_section() {
         let md = render_markdown(&[added(Some("m"), "v2")], &[], "2026-10-07", true);
         assert!(md.contains("## Apply without a deploy"));
         assert!(md.contains("tinfoil-admin-pins.json"));
-        assert!(md.contains("served in") || md.contains("serves it in"));
-        assert!(md.contains("replaces the whole `model_pins` list"));
-        assert!(md.contains("GET /v1/admin/settings/tinfoil_trust"));
-        assert!(md.contains(
-            "curl -X PATCH \"$ADMIN_API/v1/admin/settings/tinfoil_trust\" -H \"Authorization: Bearer $ADMIN_TOKEN\" -H 'Content-Type: application/json' --data @tinfoil-admin-pins.json"
-        ));
+        assert!(md.contains("runtime configuration the platform serves"));
+        assert!(md.contains("holds the whole `model_pins` list"));
+        assert!(!md.contains("PATCH"));
         let none = render_markdown(&[added(Some("m"), "v2")], &[], "2026-10-07", false);
         assert!(!none.contains("Apply without a deploy"));
         // The section survives truncation of rows and notes.
@@ -220,6 +211,6 @@ mod tests {
             .collect();
         let big = render_markdown(&many, &notes, "2026-10-07", true);
         assert!(big.len() <= 65_000, "{} bytes", big.len());
-        assert!(big.contains("--data @tinfoil-admin-pins.json"));
+        assert!(big.contains("holds the whole `model_pins` list"));
     }
 }

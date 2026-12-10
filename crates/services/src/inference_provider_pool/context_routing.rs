@@ -270,12 +270,12 @@ pub(crate) fn systemone_requirement(request: &inference_providers::SystemOneRequ
 /// embedding, rerank, score and privacy routes. Nothing else of the body is read.
 pub fn body_requirement(body: &serde_json::Value) -> u64 {
     let mut size = BodySize::default();
-    let items = |value: Option<&serde_json::Value>| {
+    // The arrays are read in place: the body is the caller's, and can be large.
+    fn items(value: Option<&serde_json::Value>) -> &[serde_json::Value] {
         value
             .and_then(serde_json::Value::as_array)
-            .cloned()
-            .unwrap_or_default()
-    };
+            .map_or(&[], Vec::as_slice)
+    }
     for message in items(body.get("messages")) {
         size.messages += 1;
         if let Some(value) = message.get("content") {

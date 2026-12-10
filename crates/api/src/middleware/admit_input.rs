@@ -140,8 +140,23 @@ struct ModelHead {
     n: Option<serde_json::Value>,
     #[serde(default)]
     stream: Option<serde_json::Value>,
-    #[serde(flatten)]
-    sized: SizedFields,
+    // The body fields `body_requirement` counts. They are declared here, not read through a
+    // flattened struct, so serde skips every other key unread instead of buffering the body.
+    messages: Option<serde_json::Value>,
+    input: Option<serde_json::Value>,
+    system: Option<serde_json::Value>,
+    instructions: Option<serde_json::Value>,
+    prompt: Option<serde_json::Value>,
+    query: Option<serde_json::Value>,
+    documents: Option<serde_json::Value>,
+    text_1: Option<serde_json::Value>,
+    text_2: Option<serde_json::Value>,
+    tools: Option<serde_json::Value>,
+    tool_choice: Option<serde_json::Value>,
+    state: Option<serde_json::Value>,
+    questions: Option<serde_json::Value>,
+    assets: Option<serde_json::Value>,
+    encrypted_request: Option<serde_json::Value>,
 }
 
 impl ModelHead {
@@ -232,27 +247,8 @@ fn first_set(fields: &[&Option<serde_json::Value>]) -> Option<Limit> {
         .find(|limit| !matches!(limit, Limit::Absent))
 }
 
-/// The body fields `body_requirement` counts.
-#[derive(Deserialize, Default)]
-struct SizedFields {
-    messages: Option<serde_json::Value>,
-    input: Option<serde_json::Value>,
-    system: Option<serde_json::Value>,
-    instructions: Option<serde_json::Value>,
-    prompt: Option<serde_json::Value>,
-    query: Option<serde_json::Value>,
-    documents: Option<serde_json::Value>,
-    text_1: Option<serde_json::Value>,
-    text_2: Option<serde_json::Value>,
-    tools: Option<serde_json::Value>,
-    tool_choice: Option<serde_json::Value>,
-    state: Option<serde_json::Value>,
-    questions: Option<serde_json::Value>,
-    assets: Option<serde_json::Value>,
-    encrypted_request: Option<serde_json::Value>,
-}
-
-impl SizedFields {
+impl ModelHead {
+    /// The estimate of the counted fields, as `body_requirement` reads a body.
     fn tokens(self) -> u64 {
         let fields = [
             ("messages", self.messages),
@@ -315,8 +311,17 @@ pub async fn read(
     });
     let (model, max_tokens, input_tokens_est, stream) = match multipart {
         Some(content_type) => {
-            let (model, sized) = multipart_model(content_type, body).await?;
-            (model, None, sized.tokens(), false)
+            let (model, prompt) = multipart_model(content_type, body).await?;
+            // The prompt of an image edit is the form's only text the estimate counts.
+            let est = match prompt {
+                Some(prompt) => services::inference_provider_pool::body_requirement(
+                    &serde_json::json!({ "prompt": prompt }),
+                ),
+                None => {
+                    services::inference_provider_pool::body_requirement(&serde_json::Value::Null)
+                }
+            };
+            (model, None, est, false)
         }
         None => {
             // The JSON extractor's own wording, in the envelope the routes give it. A
@@ -331,7 +336,8 @@ pub async fn read(
             })?;
             let max_tokens = head.output_cap(family);
             let stream = head.stream == Some(serde_json::Value::Bool(true));
-            (head.model, max_tokens, head.sized.tokens(), stream)
+            let model = head.model.clone();
+            (model, max_tokens, head.tokens(), stream)
         }
     };
     Ok(AdmitInput {
@@ -350,7 +356,7 @@ pub async fn read(
 async fn multipart_model(
     content_type: &str,
     body: &bytes::Bytes,
-) -> Result<(String, SizedFields), Unreadable> {
+) -> Result<(String, Option<String>), Unreadable> {
     let malformed = || Unreadable::new("malformed_form", "Invalid multipart request".to_string());
     let request = Request::builder()
         .header(axum::http::header::CONTENT_TYPE, content_type)
@@ -369,7 +375,7 @@ async fn multipart_model(
         .await
         .map_err(|_| malformed())?;
     let mut model = None;
-    let mut sized = SizedFields::default();
+    let mut prompt_text = None;
     loop {
         match form.next_field().await {
             Ok(Some(field)) if field.name() == Some("model") => {
@@ -383,8 +389,7 @@ async fn multipart_model(
             }
             // The prompt of an image edit is the form's only text the estimate counts.
             Ok(Some(field)) if field.name() == Some("prompt") && field.file_name().is_none() => {
-                let prompt = field.text().await.map_err(|_| malformed())?;
-                sized.prompt = Some(serde_json::Value::String(prompt));
+                prompt_text = Some(field.text().await.map_err(|_| malformed())?);
             }
             Ok(Some(_)) => {}
             Ok(None) => break,
@@ -393,7 +398,7 @@ async fn multipart_model(
     }
     let model = model
         .ok_or_else(|| Unreadable::new("no_model", "Missing required field: model".to_string()))?;
-    Ok((model, sized))
+    Ok((model, prompt_text))
 }
 
 #[cfg(test)]
@@ -602,6 +607,54 @@ mod tests {
             .unwrap();
         assert_eq!(input.model, "org/whisper");
         assert_eq!(input.max_tokens, None);
+    }
+
+    /// Keys the head does not name are skipped unread: the head holds the counted fields and
+    /// nothing else, so a large unknown key costs nothing to keep and changes no estimate.
+    #[tokio::test]
+    async fn unknown_top_level_keys_are_not_retained() {
+        let small = r#"{"model":"m","messages":[{"role":"user","content":"hello"}]}"#;
+        let big = format!(
+            r#"{{"model":"m","junk":{{"a":[{}]}},"messages":[{{"role":"user","content":"hello"}}]}}"#,
+            vec!["\"xxxxxxxxxxxxxxxx\""; 200_000].join(",")
+        );
+        let head: ModelHead = serde_json::from_str(&big).unwrap();
+        // Every field of the head, named: a catch-all field (a flattened map or struct) would
+        // be one more and fail this pattern.
+        let ModelHead {
+            model: _,
+            max_completion_tokens: _,
+            max_tokens: _,
+            max_output_tokens: _,
+            n: _,
+            stream: _,
+            messages: _,
+            input: _,
+            system: _,
+            instructions: _,
+            prompt: _,
+            query: _,
+            documents: _,
+            text_1: _,
+            text_2: _,
+            tools: _,
+            tool_choice: _,
+            state: _,
+            questions: _,
+            assets: _,
+            encrypted_request: _,
+        } = head;
+        let estimate = |body: String| async move {
+            read(
+                RouteFamily::Chat,
+                Some("application/json"),
+                &bytes::Bytes::from(body),
+            )
+            .await
+            .unwrap()
+            .input_tokens_est
+        };
+        assert_eq!(estimate(small.to_string()).await, estimate(big).await);
     }
 
     /// A file part above the extractor's own 2 MiB default is read: the body was capped to

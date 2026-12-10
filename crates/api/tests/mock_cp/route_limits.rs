@@ -1,7 +1,7 @@
-//! The caps of the route candidate a request is sent to (`RouteCandidate.limits`): the output
-//! cap is the stricter of the candidate's and the request's (a cap field the body carries in
-//! `extra` as well), and a provider attempt that runs past the candidate's `timeout_ms` ends as
-//! the provider's own timeout error does.
+//! The limits of the route candidate a request is sent to (`RouteCandidate.limits`): a provider
+//! attempt that runs past the candidate's `timeout_ms` ends as the provider's own timeout error
+//! does. The candidate's `max_tokens` is not applied by the gateway (the platform refuses a
+//! request that exceeds it at admit): the request is sent as the caller made it.
 
 use crate::admit::route;
 use crate::common::E2E_QWEN_MODEL_NAME as MODEL;
@@ -41,154 +41,41 @@ fn body(stream: bool, requested: Option<i64>) -> Value {
     body
 }
 
-/// The output cap the provider received for a request that asks `requested`, on a route whose
-/// candidates allow `candidate_cap`; both the streamed and the whole-body path.
-async fn sent_caps(
-    stack: &Stack,
-    label: &str,
-    candidate_cap: Option<u32>,
-    requested: Option<i64>,
-) -> Vec<Option<i64>> {
-    let api_key = tenant_with_limits(
-        stack,
-        label,
-        RouteLimits {
-            max_tokens: candidate_cap,
-            timeout_ms: None,
-        },
-    )
-    .await;
-    let mut seen = Vec::new();
-    for stream in [false, true] {
-        let response = stack.chat(&api_key, body(stream, requested)).await;
-        assert_eq!(response.status_code(), 200, "{}", response.text());
-        let params = stack.provider.last_chat_params().await.expect("a call");
-        assert_eq!(params.max_completion_tokens, None);
-        seen.push(params.max_tokens);
-    }
-    seen
-}
-
+/// A candidate's `max_tokens` does not change the request: the provider receives the caller's
+/// output cap (or none) and the caller's bytes, so its signature covers them.
 #[tokio::test]
-async fn a_candidate_cap_below_the_requests_lowers_it() {
-    let stack = Stack::start().await;
-    assert_eq!(
-        sent_caps(&stack, "a", Some(10), Some(100)).await,
-        [Some(10), Some(10)]
-    );
-}
-
-#[tokio::test]
-async fn a_request_with_no_cap_gets_the_candidates() {
-    let stack = Stack::start().await;
-    assert_eq!(
-        sent_caps(&stack, "b", Some(10), None).await,
-        [Some(10), Some(10)]
-    );
-}
-
-#[tokio::test]
-async fn a_request_cap_below_the_candidates_is_kept() {
-    let stack = Stack::start().await;
-    assert_eq!(
-        sent_caps(&stack, "c", Some(10), Some(5)).await,
-        [Some(5), Some(5)]
-    );
-}
-
-#[tokio::test]
-async fn a_candidate_with_no_cap_leaves_the_request_as_it_is() {
-    let stack = Stack::start().await;
-    assert_eq!(
-        sent_caps(&stack, "d", None, Some(100)).await,
-        [Some(100), Some(100)]
-    );
-    assert_eq!(sent_caps(&stack, "e", None, None).await, [None, None]);
-}
-
-/// `/v1/completions` has no typed `max_completion_tokens`: a client's one is forwarded to the
-/// engine from `extra`, so the route's cap has to lower it too, whatever its JSON type.
-#[tokio::test]
-async fn a_cap_field_carried_in_extra_on_completions_is_capped_too() {
+async fn a_candidate_cap_does_not_change_the_request() {
     let stack = Stack::start().await;
     let api_key = tenant_with_limits(
         &stack,
-        "extra",
+        "uncapped",
         RouteLimits {
             max_tokens: Some(10),
             timeout_ms: None,
         },
     )
     .await;
-    let cases = [
-        (json!(100_000), json!(10)),
-        (json!(1.5), json!(10)),
-        (json!("100000"), json!(10)),
-        (json!(u64::MAX), json!(10)),
-        (json!(5), json!(5)),
-        // A null field is dropped, not sent next to the typed cap.
-        (json!(null), Value::Null),
-    ];
     for stream in [false, true] {
-        for (requested, expected) in &cases {
-            let body = json!({"model": MODEL, "prompt": "synthetic test", "stream": stream,
-                "max_completion_tokens": requested});
-            let response = stack.post(&api_key, "/v1/completions", body).await;
-            assert_eq!(response.status_code(), 200, "{}", response.text());
-            let params = stack.provider.last_chat_params().await.expect("a call");
-            let carried = if requested.is_null() {
-                None
-            } else {
-                Some(expected)
-            };
-            assert_eq!(
-                params.extra.get("max_completion_tokens"),
-                carried,
-                "stream {stream}, asked {requested}"
-            );
-            assert_eq!(params.max_tokens, Some(10), "stream {stream}");
-        }
-    }
-}
-
-/// A request the cap changes reaches the provider as the capped parameters, not as the
-/// caller's bytes (which an attested backend would forward as they are), and the copy of the
-/// request an Anthropic backend builds its body from is capped too. A request the cap leaves
-/// alone keeps its bytes.
-#[tokio::test]
-async fn a_cap_that_changes_the_request_replaces_the_callers_bytes() {
-    let stack = Stack::start().await;
-    let api_key = tenant_with_limits(
-        &stack,
-        "bytes",
-        RouteLimits {
-            max_tokens: Some(1000),
-            timeout_ms: None,
-        },
-    )
-    .await;
-    for stream in [false, true] {
-        for (requested, changed) in [(Some(64_000), true), (None, true), (Some(5), false)] {
+        for requested in [Some(100), None] {
             let response = stack.chat(&api_key, body(stream, requested)).await;
             assert_eq!(response.status_code(), 200, "{}", response.text());
             let params = stack.provider.last_chat_params().await.expect("a call");
             assert_eq!(
-                params.raw_body.is_none(),
-                changed,
+                params.max_tokens, requested,
                 "stream {stream}, asked {requested:?}"
             );
-            let sent = params.max_tokens.or(params.max_completion_tokens);
-            assert_eq!(sent, Some(requested.map_or(1000, |r| r.min(1000))));
-            let original = params.original_request.expect("the original request");
-            let wire = original["max_tokens"].as_i64();
-            assert_eq!(wire, sent, "stream {stream}, asked {requested:?}");
+            assert_eq!(params.max_completion_tokens, None);
+            assert!(
+                params.raw_body.is_some(),
+                "stream {stream}, asked {requested:?}: the caller's bytes are kept"
+            );
         }
     }
 }
 
-/// A route's cap of 0 would fail every attempt: it is no cap.
+/// A route's timeout of 0 would fail every attempt: it is no limit.
 #[tokio::test]
-async fn a_route_limit_of_zero_is_no_limit() {
+async fn a_route_timeout_of_zero_is_no_limit() {
     let stack = Stack::start().await;
     let api_key = tenant_with_limits(
         &stack,
@@ -202,8 +89,6 @@ async fn a_route_limit_of_zero_is_no_limit() {
     for stream in [false, true] {
         let response = stack.chat(&api_key, body(stream, Some(100))).await;
         assert_eq!(response.status_code(), 200, "{}", response.text());
-        let params = stack.provider.last_chat_params().await.expect("a call");
-        assert_eq!(params.max_tokens, Some(100), "stream {stream}");
     }
 }
 
@@ -414,11 +299,10 @@ async fn a_held_attempt_of_every_other_route_ends_at_the_candidates_timeout() {
 const NATIVE_RESPONSES: &str = "openai/route-limits";
 const NATIVE_ANTHROPIC: &str = "anthropic/route-limits";
 
-/// The native Responses and Anthropic routes: each is served by a provider of its own that
-/// records the output cap it was sent. A route cap lowers it, and a provider that holds the
-/// call is answered with the route's timeout.
+/// The native Responses and Anthropic routes: a provider that holds the call is answered with
+/// the route's timeout.
 #[tokio::test]
-async fn the_native_routes_carry_the_candidates_cap_and_timeout() {
+async fn the_native_routes_end_at_the_candidates_timeout() {
     let stack = Stack::start_with(StackOptions {
         models: vec![
             CatalogModelFixture::listed(NATIVE_RESPONSES, 1_000, 1_000),
@@ -428,31 +312,19 @@ async fn the_native_routes_carry_the_candidates_cap_and_timeout() {
         ..StackOptions::default()
     })
     .await;
-    let sent = Arc::new(std::sync::Mutex::new(Vec::<(&'static str, Value)>::new()));
-    let (responses_log, anthropic_log) = (sent.clone(), sent.clone());
     let provider = Arc::new(
         MockProvider::new_accept_all()
-            .with_responses_handler(move |body| {
-                responses_log
-                    .lock()
-                    .unwrap()
-                    .push(("responses", body["max_output_tokens"].clone()));
-                inference_providers::responses_raw::ResponsesRawResponse {
+            .with_responses_handler(
+                |_| inference_providers::responses_raw::ResponsesRawResponse {
                     status: axum::http::StatusCode::OK,
                     headers: Default::default(),
                     body: Box::pin(futures::stream::empty()),
-                }
-            })
-            .with_anthropic_raw_handler(move |request| {
-                anthropic_log
-                    .lock()
-                    .unwrap()
-                    .push(("anthropic", request.body["max_tokens"].clone()));
-                inference_providers::AnthropicRawResponse {
-                    status: axum::http::StatusCode::OK,
-                    headers: Default::default(),
-                    body: Box::pin(futures::stream::empty()),
-                }
+                },
+            )
+            .with_anthropic_raw_handler(|_| inference_providers::AnthropicRawResponse {
+                status: axum::http::StatusCode::OK,
+                headers: Default::default(),
+                body: Box::pin(futures::stream::empty()),
             }),
     );
     for model in [NATIVE_RESPONSES, NATIVE_ANTHROPIC] {
@@ -468,7 +340,7 @@ async fn the_native_routes_carry_the_candidates_cap_and_timeout() {
         &stack,
         "native",
         RouteLimits {
-            max_tokens: Some(1000),
+            max_tokens: None,
             timeout_ms: Some(100),
         },
     )
@@ -486,14 +358,6 @@ async fn the_native_routes_carry_the_candidates_cap_and_timeout() {
                 .add_header("anthropic-version", "2023-06-01"),
         ]
     };
-    for request in requests(&stack) {
-        let _ = request.await;
-    }
-    assert_eq!(
-        *sent.lock().unwrap(),
-        [("responses", json!(1000)), ("anthropic", json!(1000))]
-    );
-
     provider
         .set_operation_gate(Some(Arc::new(Semaphore::new(0))))
         .await;

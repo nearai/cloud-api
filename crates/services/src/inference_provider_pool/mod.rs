@@ -4142,7 +4142,7 @@ impl InferenceProviderPool {
                     crate::usage_sink::sent_to(provider.provider_source());
                     crate::usage_sink::mark_dispatched();
                     route_limits::bound_attempt(
-                        crate::usage_sink::attempt_limits(provider.provider_source()).timeout_ms,
+                        crate::usage_sink::attempt_timeout_ms(provider.provider_source()),
                         |seconds| route_limits::completion_timeout(operation_name, seconds),
                         provider_fn(provider.clone()),
                     )
@@ -5152,11 +5152,7 @@ impl InferenceProviderPool {
                 params.extra.get(encryption_headers::KEY_MODE).and_then(|mode| mode.as_str()) == Some("ephemeral"),
                 &hints,
                 |provider| {
-                    let mut params = params_for_provider.clone();
-                    route_limits::cap_attempt_output(
-                        &mut params,
-                        crate::usage_sink::attempt_limits(provider.provider_source()).max_tokens,
-                    );
+                    let params = params_for_provider.clone();
                     let request_hash = request_hash.clone();
                     async move {
                         let stream = provider
@@ -5374,11 +5370,7 @@ impl InferenceProviderPool {
                     == Some("ephemeral"),
                 &hints,
                 |provider| {
-                    let mut params = params_for_provider.clone();
-                    route_limits::cap_attempt_output(
-                        &mut params,
-                        crate::usage_sink::attempt_limits(provider.provider_source()).max_tokens,
-                    );
+                    let params = params_for_provider.clone();
                     let request_hash = request_hash.clone();
                     async move { provider.chat_completion(params, request_hash).await }
                 },
@@ -5861,7 +5853,7 @@ impl InferenceProviderPool {
         for provider in providers {
             crate::usage_sink::sent_to(provider.provider_source());
             match route_limits::bound_attempt(
-                crate::usage_sink::attempt_limits(provider.provider_source()).timeout_ms,
+                crate::usage_sink::attempt_timeout_ms(provider.provider_source()),
                 |seconds| RerankError::HttpError {
                     status_code: 504,
                     message: route_limits::timeout_message(seconds),
@@ -6027,7 +6019,7 @@ impl InferenceProviderPool {
         for provider in providers {
             crate::usage_sink::sent_to(provider.provider_source());
             match route_limits::bound_attempt(
-                crate::usage_sink::attempt_limits(provider.provider_source()).timeout_ms,
+                crate::usage_sink::attempt_timeout_ms(provider.provider_source()),
                 |seconds| inference_providers::EmbeddingError::HttpError {
                     status_code: 504,
                     message: route_limits::timeout_message(seconds),
@@ -6159,7 +6151,7 @@ impl InferenceProviderPool {
     pub async fn responses_raw(
         &self,
         model: &str,
-        mut body: serde_json::Value,
+        body: serde_json::Value,
         fallback_enabled: bool,
     ) -> Result<
         (
@@ -6195,10 +6187,8 @@ impl InferenceProviderPool {
             .await
             .map_err(crate::usage::budget::completion_error)?;
         crate::usage_sink::sent_to(provider.provider_source());
-        let limits = crate::usage_sink::attempt_limits(provider.provider_source());
-        route_limits::cap_body_field(&mut body, "max_output_tokens", limits.max_tokens);
         let response = route_limits::bound_attempt(
-            limits.timeout_ms,
+            crate::usage_sink::attempt_timeout_ms(provider.provider_source()),
             |seconds| route_limits::completion_timeout("responses_raw", seconds),
             provider.responses_raw(body),
         )
@@ -6215,7 +6205,7 @@ impl InferenceProviderPool {
     pub async fn anthropic_raw(
         &self,
         model: &str,
-        mut request: AnthropicRawRequest,
+        request: AnthropicRawRequest,
     ) -> Result<AttributedAnthropicRawResponse, AnthropicRawError> {
         tracing::debug!(model = %model, endpoint = ?request.endpoint, "Starting native Anthropic request");
 
@@ -6238,12 +6228,8 @@ impl InferenceProviderPool {
             })?;
         }
         crate::usage_sink::sent_to(provider.provider_source());
-        let limits = crate::usage_sink::attempt_limits(provider.provider_source());
-        if request.endpoint == inference_providers::AnthropicRawEndpoint::Messages {
-            route_limits::cap_body_field(&mut request.body, "max_tokens", limits.max_tokens);
-        }
         let response = route_limits::bound_attempt(
-            limits.timeout_ms,
+            crate::usage_sink::attempt_timeout_ms(provider.provider_source()),
             |seconds| AnthropicRawError::Transport(route_limits::timeout_message(seconds)),
             provider.anthropic_raw(request),
         )
@@ -6292,7 +6278,7 @@ impl InferenceProviderPool {
         for provider in providers {
             crate::usage_sink::sent_to(provider.provider_source());
             match route_limits::bound_attempt(
-                crate::usage_sink::attempt_limits(provider.provider_source()).timeout_ms,
+                crate::usage_sink::attempt_timeout_ms(provider.provider_source()),
                 |seconds| inference_providers::PrivacyClassifyError::HttpError {
                     status_code: 504,
                     message: route_limits::timeout_message(seconds),
@@ -6413,7 +6399,7 @@ impl InferenceProviderPool {
         for provider in providers {
             crate::usage_sink::sent_to(provider.provider_source());
             match route_limits::bound_attempt(
-                crate::usage_sink::attempt_limits(provider.provider_source()).timeout_ms,
+                crate::usage_sink::attempt_timeout_ms(provider.provider_source()),
                 |seconds| inference_providers::ScoreError::HttpError {
                     status_code: 504,
                     message: route_limits::timeout_message(seconds),

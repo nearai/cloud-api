@@ -535,11 +535,6 @@ impl UsageTicket {
         self.0.request_id()
     }
 
-    /// The route the request was admitted with.
-    pub fn admitted_route(&self) -> AdmittedRoute {
-        self.0.admitted_route()
-    }
-
     pub(super) fn usage(&self) -> &RequestUsage {
         &self.0
     }
@@ -621,26 +616,6 @@ impl AdmittedRoute {
         self.limits(source).is_some()
     }
 
-    /// Whether the output cap of any candidate of the route changes a request carrying these
-    /// output caps, so that its attempt sends the capped parameters instead of the caller's
-    /// bytes. The route signs such a request itself. E2EE v4 is never changed (its body is
-    /// encrypted to the model key); it is exempt from the cap.
-    pub fn changes_output_cap(
-        &self,
-        max_completion_tokens: Option<i64>,
-        max_tokens: Option<i64>,
-        extra: &std::collections::HashMap<String, serde_json::Value>,
-    ) -> bool {
-        self.candidates.iter().any(|(_, limits)| {
-            crate::inference_provider_pool::route_limits::output_cap_changes(
-                limits.max_tokens.filter(|cap| *cap > 0),
-                max_completion_tokens,
-                max_tokens,
-                extra,
-            )
-        })
-    }
-
     /// The caps of the first candidate whose provider type is that of `source`.
     pub fn limits(
         &self,
@@ -688,19 +663,16 @@ pub fn sent_to(source: inference_providers::ProviderSource) {
     }
 }
 
-/// The caps of the route candidate the request in scope is sent to when it goes to a provider
-/// of `source`. No caps outside an admitted request, nor under [`for_other_model`]. A cap of 0
-/// is no cap: it would fail every attempt.
-pub fn attempt_limits(
-    source: inference_providers::ProviderSource,
-) -> cloud_platform_events::admit::RouteLimits {
-    let limits = admitted_route()
+/// The time bound of the route candidate the request in scope is sent to when it goes to a
+/// provider of `source`. No bound outside an admitted request, nor under [`for_other_model`].
+/// A bound of 0 is no bound: it would fail every attempt. The candidate's output cap is not
+/// applied by the gateway: the platform refuses, at admit, a request that exceeds it (E2EE v4
+/// is not bounded by output caps).
+pub fn attempt_timeout_ms(source: inference_providers::ProviderSource) -> Option<u32> {
+    admitted_route()
         .and_then(|route| route.limits(source))
-        .unwrap_or_default();
-    cloud_platform_events::admit::RouteLimits {
-        max_tokens: limits.max_tokens.filter(|cap| *cap > 0),
-        timeout_ms: limits.timeout_ms.filter(|cap| *cap > 0),
-    }
+        .and_then(|limits| limits.timeout_ms)
+        .filter(|timeout| *timeout > 0)
 }
 
 /// The ticket of the request in scope. `None` outside an admitted request, and in a process

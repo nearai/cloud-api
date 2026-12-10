@@ -140,7 +140,6 @@ pub(crate) fn facts(
         request_id: REQUEST,
         first_attempt: first,
         product: Product::Chat,
-        input_tokens_est: ESTIMATE,
         allowed: AdmitAllowed {
             decision: Decision::Allow,
             status: Status::Ok,

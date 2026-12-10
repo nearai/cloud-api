@@ -229,7 +229,6 @@ impl Admission {
                         *allowed,
                         request_id,
                         input.family,
-                        input.input_tokens_est,
                         input.stream,
                     )),
                 ))
@@ -316,7 +315,6 @@ fn request_admission(
     allowed: AdmitAllowed,
     request_id: Uuid,
     family: RouteFamily,
-    input_tokens_est: u64,
     stream: bool,
 ) -> RequestAdmission {
     RequestAdmission::new(
@@ -324,7 +322,6 @@ fn request_admission(
         0,
         request_id,
         family.product(),
-        input_tokens_est,
         stream,
         // The routes whose dispatch reports when the provider request goes out.
         matches!(
@@ -378,7 +375,6 @@ impl AdmitTask {
             allowed,
             self.request_id,
             self.family,
-            self.input_tokens_est,
             self.stream,
         ));
     }

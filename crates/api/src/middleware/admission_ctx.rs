@@ -40,15 +40,13 @@ pub struct RequestAdmission {
 }
 
 impl RequestAdmission {
-    /// The admission of a request admitted at attempt `first_attempt` as `product`, with the
-    /// input-token estimate it was admitted with (what a cancelled request that measured
-    /// nothing is billed). Its attempts report to the request's usage.
+    /// The admission of a request admitted at attempt `first_attempt` as `product`. Its
+    /// attempts report to the request's usage.
     pub fn new(
         allowed: AdmitAllowed,
         first_attempt: u16,
         request_id: Uuid,
         product: Product,
-        input_tokens_est: u64,
         streams: bool,
         reports_dispatch: bool,
     ) -> Self {
@@ -56,7 +54,6 @@ impl RequestAdmission {
             request_id,
             first_attempt,
             product,
-            input_tokens_est,
             allowed: allowed.clone(),
         });
         let sink: Arc<dyn AttemptSink> = match &usage {

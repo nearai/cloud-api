@@ -340,14 +340,18 @@ where
 
         let mark_unknown = || {
             // A stream the client dropped before the provider reported anything, with no
-            // upstream error, is a cancel: it is billed at the request's admitted estimate
-            // when the request ends.
+            // upstream error, is a cancel: it is billed at the stream's own input estimate
+            // (none when the stream withholds it) when the request ends.
             if self.last_usage_stats.is_none()
                 && self.last_error.is_none()
                 && !self.stream_completed
             {
                 if let Some(ticket) = &self.usage_ticket {
-                    ticket.mark_cancelled(crate::usage_sink::CancelKind::MidStream);
+                    ticket.mark_cancelled(
+                        crate::usage_sink::CancelKind::MidStream,
+                        &self.model_name,
+                        u64::from(self.estimated_input_tokens),
+                    );
                 }
             }
             crate::usage::budget::spawn_unknown_outcome(
@@ -403,14 +407,9 @@ where
                     mark_unknown();
                     return;
                 }
-                // A caller that gave the stream no estimate bills the one its admission carried.
-                let estimated_input = match (self.estimated_input_tokens, &self.usage_ticket) {
-                    (0, Some(ticket)) => {
-                        u32::try_from(ticket.input_tokens_est()).unwrap_or(u32::MAX)
-                    }
-                    (tokens, _) => tokens,
-                };
-                let input_tokens = i32::try_from(estimated_input).unwrap_or(i32::MAX);
+                // The stream's own estimate, and only that: a stream that withholds it
+                // (client-encrypted bodies) bills no estimate.
+                let input_tokens = i32::try_from(self.estimated_input_tokens).unwrap_or(i32::MAX);
                 let output_tokens =
                     if self.streamed_output_bytes == 0 || !self.usage_estimate_incomplete_streams {
                         0
@@ -3490,9 +3489,9 @@ mod tests {
     }
 
     /// A client that drops a stream before the provider sent anything is billed what its
-    /// provider charges for the input: the estimate the request was admitted with.
+    /// provider charges for the input: the stream's own input estimate.
     #[tokio::test]
-    async fn a_stream_dropped_before_any_chunk_is_billed_the_admission_estimate() {
+    async fn a_stream_dropped_before_any_chunk_is_billed_the_stream_estimate() {
         use cloud_platform_events::registry::{BillingBasis, UsageStatus};
 
         let installed = crate::usage_sink::test_support::install_sink(3);
@@ -3501,6 +3500,7 @@ mod tests {
         stream.budget_id = None;
         stream.organization_id = crate::usage_sink::test_support::ORG;
         stream.usage_ticket = Some(ticket);
+        stream.estimated_input_tokens = crate::usage_sink::test_support::ESTIMATE as u32;
         drop(stream);
         let _published = tokio::time::timeout(Duration::from_secs(2), async {
             loop {
@@ -3532,7 +3532,7 @@ mod tests {
     }
 
     /// Switching the output estimate off does not make a dropped stream free: the provider
-    /// had answered, so the input estimate of its admission is billed, with no output.
+    /// had answered, so the stream's own input estimate is billed, with no output.
     #[tokio::test]
     async fn a_dropped_stream_with_output_estimates_off_is_billed_the_input_estimate() {
         let installed = crate::usage_sink::test_support::install_sink(3);
@@ -3542,7 +3542,7 @@ mod tests {
         stream.budget_id = None;
         stream.organization_id = crate::usage_sink::test_support::ORG;
         stream.usage_ticket = Some(ticket);
-        stream.estimated_input_tokens = 0;
+        stream.estimated_input_tokens = crate::usage_sink::test_support::ESTIMATE as u32;
         stream.usage_estimate_incomplete_streams = false;
         assert!(stream.next().await.unwrap().is_ok());
         drop(stream);
@@ -3571,6 +3571,91 @@ mod tests {
         );
         assert_eq!(record.payload.meters[1].qty, 0, "no output estimate");
         assert!(record.payload.admission.is_final);
+    }
+
+    /// The one final a dropped stream publishes, built from `events` and `stream_estimate`.
+    async fn final_of_dropped_stream(
+        events: Vec<Result<SSEEvent, inference_providers::CompletionError>>,
+        stream_estimate: u32,
+        output_estimates: bool,
+        model_name: &str,
+    ) -> cloud_platform_events::v3::UsageRecord {
+        let installed = crate::usage_sink::test_support::install_sink(3);
+        let ticket = crate::usage_sink::test_support::test_ticket(&installed);
+        let chunks = events.len();
+        let mut stream = terminal_test_stream(events);
+        stream.budget_id = None;
+        stream.organization_id = crate::usage_sink::test_support::ORG;
+        stream.usage_ticket = Some(ticket);
+        stream.estimated_input_tokens = stream_estimate;
+        stream.usage_estimate_incomplete_streams = output_estimates;
+        stream.model_name = model_name.to_string();
+        // The client reads the chunks there are, then leaves before the stream ends.
+        for _ in 0..chunks {
+            assert!(stream.next().await.unwrap().is_ok());
+        }
+        drop(stream);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while installed
+                .sink
+                .sent_to(crate::usage_sink::Destination::Usage)
+                .is_empty()
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the final is published");
+        crate::detached::join().await;
+        let sent = installed
+            .sink
+            .sent_to(crate::usage_sink::Destination::Usage);
+        assert_eq!(sent.len(), 1, "exactly one final");
+        crate::usage_sink::test_support::usage_of(&sent[0])
+    }
+
+    /// A stream that withholds its estimate (client-encrypted body: byte counts over
+    /// ciphertext are not a prompt size) and is cut after chunks that carry an id but no usage
+    /// is not billed an estimate: neither its own nor the admission's.
+    #[tokio::test]
+    async fn an_encrypted_stream_cut_after_id_only_chunks_is_not_billed_an_estimate() {
+        use cloud_platform_events::registry::UsageStatus;
+        let record = final_of_dropped_stream(
+            vec![Ok(usage_test_chunk(None, None, None, None))],
+            0,
+            false,
+            "test-model",
+        )
+        .await;
+        assert_eq!(record.payload.status, UsageStatus::NotBilled);
+        assert!(record.payload.admission.is_final);
+    }
+
+    /// The input estimate of a cut stream is the same number whether it is cut before or after
+    /// its first data chunk, and is recorded under the catalog name: a 40,000-byte user
+    /// message is 10,004 tokens both ways (no safety factor).
+    #[tokio::test]
+    async fn a_cut_stream_bills_the_same_input_before_and_after_its_first_chunk() {
+        let params: inference_providers::ChatCompletionParams =
+            serde_json::from_value(serde_json::json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": "a".repeat(40_000)}]
+            }))
+            .unwrap();
+        let tokens = estimate_input_tokens(&params);
+        assert_eq!(tokens, 10_004);
+        let before = final_of_dropped_stream(vec![], tokens, false, "catalog-model").await;
+        let after = final_of_dropped_stream(
+            vec![Ok(usage_test_chunk(Some("hi"), None, None, None))],
+            tokens,
+            false,
+            "catalog-model",
+        )
+        .await;
+        for record in [&before, &after] {
+            assert_eq!(record.payload.meters[0].qty, 10_004);
+            assert_eq!(record.payload.model_id, "catalog-model");
+        }
     }
 
     #[tokio::test]

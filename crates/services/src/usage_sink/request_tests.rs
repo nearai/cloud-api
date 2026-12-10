@@ -7,7 +7,7 @@ use cloud_platform_events::v3::UsageRecord;
 
 use super::*;
 use crate::usage_sink::test_support::{
-    candidate_type, chat_usage, facts, install_sink, telemetry_of, usage_of,
+    candidate_type, chat_usage, facts, install_sink, telemetry_of, usage_of, ESTIMATE,
 };
 use crate::usage_sink::{
     Destination, MemorySink, METRIC_ATTEMPT_MISMATCH, METRIC_SERVED_CANDIDATE_FALLBACK,
@@ -423,9 +423,9 @@ async fn a_cancelled_request_with_no_usage_is_billed_the_admission_estimate() {
     let usage = RequestUsage::new(installed.router.clone(), facts(1, 0, Tier::Headroom));
     usage.set_http_status(502);
     usage.mark_dispatched();
-    usage.owe_estimate(CancelKind::PreFirstByte);
+    usage.owe_estimate(CancelKind::PreFirstByte, "catalog-model", ESTIMATE);
     // The first mark wins: a later one (the dropped stream) does not change the kind.
-    usage.owe_estimate(CancelKind::MidStream);
+    usage.owe_estimate(CancelKind::MidStream, "catalog-model", ESTIMATE);
     drop(usage);
     let published = usage_records(&installed.sink, 1).await;
     crate::detached::join().await;
@@ -447,7 +447,9 @@ async fn a_cancelled_request_with_no_usage_is_billed_the_admission_estimate() {
         )]
     );
     assert!(payload.gross_nano > 0);
-    assert_eq!(payload.model_id, "upstream-model");
+    // The estimate is recorded under the catalog name the stream gave, not the candidate's
+    // upstream name.
+    assert_eq!(payload.model_id, "catalog-model");
     assert_eq!(
         cancelled_counts(&installed),
         vec![vec![
@@ -465,18 +467,17 @@ async fn a_cancel_estimate_is_priced_at_the_candidate_the_request_was_sent_to() 
     let usage = RequestUsage::new(installed.router.clone(), facts(2, 0, Tier::Headroom));
     usage.sent_to(candidate_type(1));
     usage.mark_dispatched();
-    usage.owe_estimate(CancelKind::MidStream);
+    usage.owe_estimate(CancelKind::MidStream, "catalog-model", ESTIMATE);
     drop(usage);
     let published = usage_records(&installed.sink, 1).await;
     assert_eq!(published[0].payload.status, UsageStatus::ClientCancelled);
     assert_eq!(published[0].payload.provider_id.as_deref(), Some("prov-1"));
 
-    // No estimate to bill: nothing is priced, so no fallback is counted.
-    let mut facts = facts(2, 0, Tier::Headroom);
-    facts.input_tokens_est = 0;
-    let usage = RequestUsage::new(installed.router.clone(), facts);
+    // A stream with no estimate of its own owes none: nothing is priced, so no fallback is
+    // counted.
+    let usage = RequestUsage::new(installed.router.clone(), facts(2, 0, Tier::Headroom));
     usage.mark_dispatched();
-    usage.owe_estimate(CancelKind::MidStream);
+    usage.owe_estimate(CancelKind::MidStream, "catalog-model", 0);
     drop(usage);
     usage_records(&installed.sink, 2).await;
     assert!(installed
@@ -499,7 +500,7 @@ async fn a_cancel_estimate_with_no_input_price_is_not_floored_at_the_reservation
     let usage = RequestUsage::new(installed.router.clone(), facts);
     usage.set_http_status(502);
     usage.mark_dispatched();
-    usage.owe_estimate(CancelKind::PreFirstByte);
+    usage.owe_estimate(CancelKind::PreFirstByte, "catalog-model", ESTIMATE);
     drop(usage);
     let published = usage_records(&installed.sink, 1).await;
     crate::detached::join().await;
@@ -547,7 +548,7 @@ async fn a_cancel_and_a_completion_never_bill_twice() {
     // arrives after it is refused.
     let usage = RequestUsage::new(installed.router.clone(), facts(1, 0, Tier::Headroom));
     usage.mark_dispatched();
-    usage.owe_estimate(CancelKind::MidStream);
+    usage.owe_estimate(CancelKind::MidStream, "catalog-model", ESTIMATE);
     usage.request_finished();
     assert!(matches!(
         usage.record(chat_usage(10, 5), None),
@@ -576,7 +577,7 @@ async fn a_cancel_is_billed_only_when_the_provider_was_sent_the_request_and_answ
     let installed = install_sink(1);
     // Before dispatch: the stream is not even there to owe anything.
     let usage = RequestUsage::new(installed.router.clone(), facts(1, 0, Tier::Headroom));
-    usage.owe_estimate(CancelKind::PreFirstByte);
+    usage.owe_estimate(CancelKind::PreFirstByte, "catalog-model", ESTIMATE);
     drop(usage);
     // Dispatched, but the provider failed with no response: the middleware only marks it.
     let usage = RequestUsage::new(installed.router.clone(), facts(1, 0, Tier::Headroom));
@@ -602,7 +603,7 @@ async fn the_estimate_does_not_trip_the_attempt_mismatch_counter() {
         billed: false,
     });
     usage.mark_dispatched();
-    usage.owe_estimate(CancelKind::MidStream);
+    usage.owe_estimate(CancelKind::MidStream, "catalog-model", ESTIMATE);
     usage.request_finished();
     let published = usage_records(&installed.sink, 1).await;
     assert_eq!(published[0].payload.status, UsageStatus::ClientCancelled);

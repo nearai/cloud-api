@@ -143,9 +143,6 @@ pub struct AdmissionFacts {
     pub first_attempt: u16,
     /// The product the request was admitted as.
     pub product: Product,
-    /// The input-token estimate the admit call carried: what a request billed with no measured
-    /// usage (a cancelled one) is billed at.
-    pub input_tokens_est: u64,
     pub allowed: AdmitAllowed,
 }
 

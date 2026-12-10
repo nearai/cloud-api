@@ -134,8 +134,9 @@ struct State {
     dispatched: bool,
     /// The provider type the request was last sent to ([`RequestUsage::sent_to`]).
     sent_to: Option<cloud_platform_events::ServedProviderType>,
-    /// The provider had answered when the client left, so its input is owed.
-    estimate_owed: bool,
+    /// The provider had answered when the client left, so its input is owed: the catalog
+    /// model name and the input tokens the stream estimated. Never set for zero tokens.
+    estimate_owed: Option<(String, u64)>,
 }
 
 /// The usage of one admitted request.
@@ -333,14 +334,17 @@ impl RequestUsage {
             }
             return false;
         }
-        if !state.estimate_owed || !state.dispatched {
+        let Some((model, input_tokens)) = state.estimate_owed.clone() else {
+            return false;
+        };
+        if !state.dispatched {
             return false;
         }
         let tokens_billed = matches!(
             self.facts.product,
             Product::Chat | Product::Completion | Product::Embedding
         );
-        if state.usage.contains_key(&last) || !tokens_billed || self.facts.input_tokens_est == 0 {
+        if state.usage.contains_key(&last) || !tokens_billed {
             return false;
         }
         // With a dispatch loop the attempt names its candidate. Without one, the estimate is
@@ -349,14 +353,12 @@ impl RequestUsage {
             Some(_) => last.checked_sub(self.facts.first_attempt),
             None => Some(self.served_candidate(state.sent_to)),
         };
-        let Some(candidate) = k.and_then(|k| self.facts.allowed.route.get(usize::from(k))) else {
+        if k.and_then(|k| self.facts.allowed.route.get(usize::from(k)))
+            .is_none()
+        {
             return false;
-        };
-        let mut usage = AttemptUsage::cancelled_estimate(
-            &candidate.upstream_model,
-            self.facts.input_tokens_est,
-            record::now(),
-        );
+        }
+        let mut usage = AttemptUsage::cancelled_estimate(&model, input_tokens, record::now());
         if state.started.is_none() {
             usage.candidate = k;
         }
@@ -422,13 +424,14 @@ impl RequestUsage {
     }
 
     /// The client went away after the provider had answered (a stream existed, cut before it
-    /// ended): the request owes its input estimate if it ends with no usage. Callable from a
-    /// drop.
-    pub fn owe_estimate(&self, kind: CancelKind) {
+    /// ended): the request owes `input_tokens` under the catalog name `model` if it ends with
+    /// no usage. The stream's own input estimate is what is owed; a stream that has none (0)
+    /// owes nothing. Callable from a drop.
+    pub fn owe_estimate(&self, kind: CancelKind, model: &str, input_tokens: u64) {
         {
             let mut state = self.state();
-            if !state.closed {
-                state.estimate_owed = true;
+            if !state.closed && input_tokens > 0 {
+                state.estimate_owed = Some((model.to_owned(), input_tokens));
             }
         }
         self.mark_cancelled(kind);
@@ -523,13 +526,8 @@ impl UsageTicket {
 
     /// The client went away after the provider had answered; see
     /// [`RequestUsage::owe_estimate`].
-    pub fn mark_cancelled(&self, kind: CancelKind) {
-        self.0.owe_estimate(kind);
-    }
-
-    /// The input-token estimate the request was admitted with.
-    pub fn input_tokens_est(&self) -> u64 {
-        self.0.facts.input_tokens_est
+    pub fn mark_cancelled(&self, kind: CancelKind, model: &str, input_tokens: u64) {
+        self.0.owe_estimate(kind, model, input_tokens);
     }
 }
 

@@ -326,6 +326,15 @@ pub async fn read(
         None => {
             // The JSON extractor's own wording, in the envelope the routes give it. A
             // duplicate `model` key is a data error here too.
+            // Only an object is read: a derived struct also accepts a JSON array and would
+            // fill the fields by position.
+            if body.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+                return Err(Unreadable::new(
+                    "malformed_body",
+                    "Failed to deserialize the JSON body into the target type: expected a JSON object"
+                        .to_string(),
+                ));
+            }
             let head: ModelHead = serde_json::from_slice(body).map_err(|error| {
                 let message = if error.is_data() {
                     format!("Failed to deserialize the JSON body into the target type: {error}")
@@ -475,13 +484,16 @@ mod tests {
                 .max_tokens,
             None
         );
+        // An array with as many elements as the head has fields is not read by position.
+        let array = format!(r#"["m"{}]"#, ",null".repeat(20));
         for malformed in [
             r#"{"messages":[]}"#,
             "not json",
             r#"{"model":7}"#,
             r#"{"model":"a","model":"b"}"#,
+            array.as_str(),
         ] {
-            let body = bytes::Bytes::from(malformed);
+            let body = bytes::Bytes::from(malformed.to_owned());
             let refused = read(RouteFamily::Chat, None, &body).await.unwrap_err();
             assert_eq!(refused.reason, "malformed_body", "{malformed}");
             assert_eq!(refused.status, StatusCode::BAD_REQUEST);

@@ -89,10 +89,12 @@ pub const METRIC_PUBLISHES_IN_FLIGHT: &str = "cloud_api.usage_sink.publishes_in_
 pub const PRODUCER_RETRY: Duration = Duration::from_secs(30);
 
 /// How long the shutdown drain waits by default: one record's whole publish budget under an
-/// outage with the default 5 attempts (`PRODUCER_RETRY` on the topic, then 5 spill sends of at
-/// most `SEND_TIMEOUT` = 5 s, about 55 s in all), plus a margin. The container's stop grace
+/// outage (`PRODUCER_RETRY` on the topic, then `max_attempts` spill sends of at most
+/// `SEND_TIMEOUT` each: 55 s with the default 5), plus a margin. The container's stop grace
 /// must be longer.
-pub const DEFAULT_DRAIN: Duration = Duration::from_secs(60);
+pub fn default_drain(max_attempts: u32) -> Duration {
+    PRODUCER_RETRY + sink::SEND_TIMEOUT * max_attempts + Duration::from_secs(5)
+}
 
 #[derive(Debug, Clone)]
 pub struct UsageSinkConfig {
@@ -159,7 +161,7 @@ impl UsageSinkConfig {
                 .filter(|n| (1..=600).contains(n))
                 .map(Duration::from_secs)
                 .ok_or("USAGE_EVENTS_DRAIN_SECONDS must be a whole number from 1 to 600")?,
-            None => DEFAULT_DRAIN,
+            None => default_drain(max_attempts),
         };
         let missing: Vec<&str> = REQUIRED
             .into_iter()

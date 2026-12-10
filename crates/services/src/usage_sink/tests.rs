@@ -66,6 +66,14 @@ fn every_setting_is_required_and_named_and_attempts_default_to_five() {
         UsageSinkConfig::from_lookup(lookup(with(settings(), "USAGE_EVENTS_MAX_ATTEMPTS", "3")))
             .unwrap();
     assert_eq!(config.max_attempts, 3);
+    // The default drain covers one record's whole budget at the attempts in force.
+    assert_eq!(config.drain, Duration::from_secs(50));
+    let config =
+        UsageSinkConfig::from_lookup(lookup(with(settings(), "USAGE_EVENTS_MAX_ATTEMPTS", "20")))
+            .unwrap();
+    assert_eq!(config.drain, Duration::from_secs(135));
+    let config = UsageSinkConfig::from_lookup(lookup(settings())).unwrap();
+    assert_eq!(config.drain, Duration::from_secs(60));
 
     let error = UsageSinkConfig::from_lookup(|_| None).unwrap_err();
     assert_eq!(error, format!("usage events need {}", REQUIRED.join(", ")));

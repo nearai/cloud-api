@@ -211,6 +211,9 @@ impl Admission {
         match result {
             Ok(AdmitOutcome::Allowed(allowed)) => {
                 self.count_admit("allowed", None);
+                // A degraded allow holds no concurrency slot: the platform gives it only to
+                // unmetered organizations while its budget store is down, under a
+                // per-organization rate cap, so concurrency is not counted for it.
                 if allowed.decision == cp_client::admit::Decision::DegradedAllow {
                     self.metrics
                         .record_count(METRIC_ADMIT_DEGRADED_ALLOW, 1, &[]);

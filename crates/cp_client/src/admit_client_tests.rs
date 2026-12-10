@@ -309,6 +309,38 @@ async fn faults_open_the_breaker_and_an_open_breaker_makes_no_call() {
     assert_eq!(server.received_requests().await.unwrap().len(), before);
 }
 
+/// The extra call for a lost answer is one attempt, whatever the attempt count, and sits
+/// outside the breaker: it is not held back by an open one and its faults are not counted.
+#[tokio::test]
+async fn the_repeat_call_is_one_attempt_outside_the_breaker() {
+    let server = MockServer::start().await;
+    serve(&server, vec![ResponseTemplate::new(503)]).await;
+    let admit = admit_client(&server, tunables(3, 200, 2000));
+    for _ in 0..4 {
+        assert!(admit.admit_again(&call("m")).await.is_err());
+    }
+    assert_eq!(
+        server.received_requests().await.unwrap().len(),
+        4,
+        "one each"
+    );
+    assert_eq!(
+        admit.client.breaker_state(CallType::Admit),
+        BreakerState::Closed
+    );
+    // One real fault short of opening, then an open breaker still lets the repeat out.
+    for _ in 0..5 {
+        assert!(admit.admit(&call("m")).await.is_err());
+    }
+    assert_eq!(
+        admit.client.breaker_state(CallType::Admit),
+        BreakerState::Open
+    );
+    let before = server.received_requests().await.unwrap().len();
+    assert!(admit.admit_again(&call("m")).await.is_err());
+    assert_eq!(server.received_requests().await.unwrap().len(), before + 1);
+}
+
 #[tokio::test]
 async fn the_total_budget_bounds_the_attempts() {
     let server = MockServer::start().await;

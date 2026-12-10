@@ -9,8 +9,8 @@
 //! `request_id` in every answer, as the platform does, and records every request so a test pins
 //! the number of admit calls with [`MockCp::admit_requests_since`].
 //!
-//! Every metered request of cloud-api makes one admit call (plus one repeat when its answer
-//! was lost); [`MockCp::admit_for`] answers the
+//! Every metered request of cloud-api makes one admit call (plus at most one extra call when
+//! its answer was lost); [`MockCp::admit_for`] answers the
 //! calls of one key (the key travels in the body's `key_credential`).
 
 use std::sync::atomic::{AtomicUsize, Ordering};

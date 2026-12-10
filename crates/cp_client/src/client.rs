@@ -459,7 +459,42 @@ impl CpClient {
         deadline: Duration,
         is_fault: &(dyn Fn(&CpResponse) -> bool + Sync),
     ) -> Result<CpResponse, CpError> {
+        self.send_contract_judged(call, segments, credential, body, deadline, is_fault, false)
+            .await
+    }
+
+    /// As [`Self::send_contract`], for a call made after the call type's breaker already
+    /// judged the request: the breaker does not refuse it and does not count its outcome.
+    pub async fn send_contract_outside_breaker(
+        &self,
+        call: CallType,
+        segments: &[&str],
+        credential: Credential<'_>,
+        body: &serde_json::Value,
+        deadline: Duration,
+        is_fault: &(dyn Fn(&CpResponse) -> bool + Sync),
+    ) -> Result<CpResponse, CpError> {
+        self.send_contract_judged(call, segments, credential, body, deadline, is_fault, true)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_contract_judged(
+        &self,
+        call: CallType,
+        segments: &[&str],
+        credential: Credential<'_>,
+        body: &serde_json::Value,
+        deadline: Duration,
+        is_fault: &(dyn Fn(&CpResponse) -> bool + Sync),
+        outside_breaker: bool,
+    ) -> Result<CpResponse, CpError> {
         let started = Instant::now();
+        let judge = if outside_breaker {
+            Judge::ContractOutsideBreaker(is_fault)
+        } else {
+            Judge::Contract(is_fault)
+        };
         let result = self
             .send_judged(
                 call,
@@ -470,7 +505,7 @@ impl CpClient {
                 Some(body),
                 Some(deadline),
                 None,
-                Judge::Contract(is_fault),
+                judge,
             )
             .await;
         let observed = match &result {
@@ -527,14 +562,20 @@ impl CpClient {
         };
         let url = self.url(segments, query)?;
         let breaker = &self.breakers[call.index()];
-        let ticket = breaker.try_acquire().map_err(|()| CpError::BreakerOpen)?;
-        if ticket.probe {
+        // A call outside the breaker neither asks it nor tells it anything.
+        let ticket = if matches!(judge, Judge::ContractOutsideBreaker(_)) {
+            None
+        } else {
+            Some(breaker.try_acquire().map_err(|()| CpError::BreakerOpen)?)
+        };
+        let probing = ticket.is_some_and(|ticket| ticket.probe);
+        if probing {
             self.breaker_changed(call, BreakerState::HalfOpen);
         }
         let mut probe_guard = ProbeGuard {
             breaker,
             ticket,
-            armed: ticket.probe,
+            armed: probing,
         };
         let timeout = deadline.unwrap_or(if call.is_write() {
             self.write_timeout
@@ -582,10 +623,12 @@ impl CpClient {
         .await;
         probe_guard.armed = false;
         let success = match (&outcome, &judge) {
-            (Ok(response), Judge::Contract(is_fault)) => !is_fault(response),
+            (Ok(response), Judge::Contract(is_fault) | Judge::ContractOutsideBreaker(is_fault)) => {
+                !is_fault(response)
+            }
             (outcome, _) => outcome.is_ok(),
         };
-        if let Some(state) = breaker.record(ticket, success) {
+        if let Some(state) = ticket.and_then(|ticket| breaker.record(ticket, success)) {
             self.breaker_changed(call, state);
         }
         outcome
@@ -635,6 +678,9 @@ enum Judge<'a> {
     Standard,
     /// Every status is an answer; the function says which ones are faults.
     Contract(&'a (dyn Fn(&CpResponse) -> bool + Sync)),
+    /// As `Contract`, but the call is not held back by the call type's breaker and its
+    /// outcome is not counted by it.
+    ContractOutsideBreaker(&'a (dyn Fn(&CpResponse) -> bool + Sync)),
 }
 
 /// Settles a half-open probe whose call is dropped before it completes (the
@@ -642,14 +688,14 @@ enum Judge<'a> {
 /// for a fresh cooldown instead of staying "probe in flight" forever.
 struct ProbeGuard<'a> {
     breaker: &'a Breaker,
-    ticket: Ticket,
+    ticket: Option<Ticket>,
     armed: bool,
 }
 
 impl Drop for ProbeGuard<'_> {
     fn drop(&mut self) {
-        if self.armed {
-            let _ = self.breaker.record(self.ticket, false);
+        if let (true, Some(ticket)) = (self.armed, self.ticket) {
+            let _ = self.breaker.record(ticket, false);
         }
     }
 }

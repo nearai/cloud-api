@@ -9,10 +9,10 @@
 //!   (`POST /v1/check_api_key?scope=identity`, [`Admission::identify`]), which never refuses
 //!   for credit or spend.
 //!
-//! Call budget: one admit call per metered request, plus at most one repeat of it when the
-//! answer was lost (every attempt faulted, or the caller left during the call), made with the
-//! same request id so a reservation the platform took is answered as a duplicate and then
-//! freed by the request's `not_billed` final. See [`AdmitTask::run`].
+//! Call budget: one admit call per metered request, plus at most one extra call when every
+//! attempt faulted (a single attempt, made with the same request id so a reservation the
+//! platform took is answered as a duplicate and then freed by the request's `not_billed`
+//! final; it is outside the breaker). See [`AdmitTask::run`].
 //!
 //! When the platform cannot answer (faults on every attempt, timeout, open breaker) the request
 //! gets 503. The per-key request limiter is not part of this decision and stays local.
@@ -345,18 +345,21 @@ struct AdmitTask {
 }
 
 impl AdmitTask {
-    async fn call(&self) -> Result<AdmitOutcome, AdmitError> {
-        self.admit
-            .admit(&AdmitCall {
-                request_id: self.request_id,
-                key_credential: &self.bearer,
-                product: self.family.product(),
-                model: &self.model,
-                input_bytes: self.input_bytes,
-                max_tokens: self.max_tokens,
-                input_tokens_est: Some(self.input_tokens_est),
-            })
-            .await
+    async fn call(&self, again: bool) -> Result<AdmitOutcome, AdmitError> {
+        let call = AdmitCall {
+            request_id: self.request_id,
+            key_credential: &self.bearer,
+            product: self.family.product(),
+            model: &self.model,
+            input_bytes: self.input_bytes,
+            max_tokens: self.max_tokens,
+            input_tokens_est: Some(self.input_tokens_est),
+        };
+        if again {
+            self.admit.admit_again(&call).await
+        } else {
+            self.admit.admit(&call).await
+        }
     }
 
     /// Ends a request admission: a 200 nobody will use is dropped as a request that billed
@@ -376,16 +379,20 @@ impl AdmitTask {
     /// - the request is gone (the caller left during the call): the 200 is released;
     /// - every attempt faulted: the call is made once more with the same ids (a held
     ///   reservation is answered as a duplicate with its grant), and that grant is released.
-    ///   If this call fails too, it is counted and left to the platform's age-based release;
+    ///   The repeat is one attempt with its own per-attempt deadline, outside the breaker.
+    ///   If it fails too, it is counted and left to the platform's age-based release;
     /// - a 200 for this request with an unusable route: its grant is released.
     ///
-    /// This is the one extra admit call a request can cause; there is no loop.
+    /// This is the one extra admit call a request can cause: one HTTP call, no loop.
     async fn run(self, answer: tokio::sync::oneshot::Sender<Result<AdmitOutcome, AdmitError>>) {
-        let result = self.call().await;
+        let result = self.call(false).await;
         match result {
-            Err(error @ AdmitError::Unavailable { .. }) => {
+            Err(error @ AdmitError::Unavailable { last_fault }) => {
                 let _ = answer.send(Err(error));
-                self.repeat().await;
+                // An open breaker means no call went out, so nothing can be held.
+                if last_fault != "breaker_open" {
+                    self.repeat().await;
+                }
             }
             Err(AdmitError::Unusable { kind, grant }) => {
                 let _ = answer.send(Err(AdmitError::Unusable { kind, grant: None }));
@@ -404,7 +411,7 @@ impl AdmitTask {
     }
 
     async fn repeat(&self) {
-        match self.call().await {
+        match self.call(true).await {
             Ok(AdmitOutcome::Allowed(allowed)) => {
                 self.release(*allowed);
                 self.count_lost("released");

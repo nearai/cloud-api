@@ -13,11 +13,12 @@
 //! reaches another platform replica is decided by the platform's balancer (cloud-api has one
 //! admit endpoint).
 //!
-//! Call budget: one admit call per request, plus at most one repeat when the answer was lost
-//! (every attempt faulted, or the caller left during the call). The repeat is made by the
-//! caller of this client with the same request id, incarnation and key, so the platform
+//! Call budget: one admit call per request, plus at most one extra call when every attempt
+//! faulted. The extra call is [`AdmitClient::admit_again`]: a single attempt with the
+//! per-attempt deadline, made with the same request id, incarnation and key, so the platform
 //! answers a reservation it already holds as a duplicate with its grant; the request then
-//! ends without usage, which frees the hold. There is no retry loop beyond that one call.
+//! ends without usage, which frees the hold. It is not retried and the breaker does not
+//! count its outcome.
 //!
 //! The body is built from the events crate's [`AdmitRequest`]: ids, the caller's credential,
 //! the product, the model name as written, byte and token counts. Never any request content
@@ -136,6 +137,20 @@ impl AdmitClient {
 
     /// Asks admission once for `call`, retrying faults within the budget.
     pub async fn admit(&self, call: &AdmitCall<'_>) -> Result<AdmitOutcome, AdmitError> {
+        self.admit_within(call, false).await
+    }
+
+    /// One more call for a request whose answer was lost: a single attempt with the
+    /// per-attempt deadline, no retry, outside the breaker (its outcome is not counted).
+    pub async fn admit_again(&self, call: &AdmitCall<'_>) -> Result<AdmitOutcome, AdmitError> {
+        self.admit_within(call, true).await
+    }
+
+    async fn admit_within(
+        &self,
+        call: &AdmitCall<'_>,
+        again: bool,
+    ) -> Result<AdmitOutcome, AdmitError> {
         let request = AdmitRequest {
             request_id: Id(call.request_id),
             attempt: 0,
@@ -159,13 +174,18 @@ impl AdmitClient {
         let tunables = (self.tunables)();
         let budget_end = Instant::now() + tunables.admit_total_budget;
         let mut last_fault = "budget";
-        for _ in 0..tunables.admit_attempts.max(1) {
+        let attempts = if again {
+            1
+        } else {
+            tunables.admit_attempts.max(1)
+        };
+        for _ in 0..attempts {
             let remaining = budget_end.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 break;
             }
             let deadline = tunables.admit_attempt_timeout.min(remaining);
-            match self.attempt(&body, call.request_id, deadline).await {
+            match self.attempt(&body, call.request_id, deadline, again).await {
                 Attempt::Decided(outcome) => return Ok(outcome),
                 Attempt::Unusable(kind, grant) => return Err(AdmitError::Unusable { kind, grant }),
                 Attempt::Fault(kind) => last_fault = kind,
@@ -179,16 +199,34 @@ impl AdmitClient {
         body: &serde_json::Value,
         request_id: Uuid,
         deadline: Duration,
+        outside_breaker: bool,
     ) -> Attempt {
         let segments: Vec<&str> = ADMIT_PATH.trim_start_matches('/').split('/').collect();
-        let call = self.client.send_contract(
-            CallType::Admit,
-            &segments,
-            Credential::Service,
-            body,
-            deadline,
-            &is_fault,
-        );
+        let call = async {
+            if outside_breaker {
+                self.client
+                    .send_contract_outside_breaker(
+                        CallType::Admit,
+                        &segments,
+                        Credential::Service,
+                        body,
+                        deadline,
+                        &is_fault,
+                    )
+                    .await
+            } else {
+                self.client
+                    .send_contract(
+                        CallType::Admit,
+                        &segments,
+                        Credential::Service,
+                        body,
+                        deadline,
+                        &is_fault,
+                    )
+                    .await
+            }
+        };
         let response = match tokio::time::timeout(deadline, call).await {
             Err(_) => return Attempt::Fault(CpError::Timeout.kind()),
             Ok(Err(error)) => return Attempt::Fault(error.kind()),

@@ -167,10 +167,11 @@ async fn when_every_attempt_faults_the_caller_gets_503_within_the_budget() {
         "{:?}",
         started.elapsed()
     );
-    // Three attempts, then the one repeat call a lost answer gets, which the breaker (opened
-    // by five consecutive faults) stops after two more.
+    // Three attempts on the caller's path, then at most one repeat call (a single attempt
+    // outside the breaker) for the lost answer.
     stack.settled().await;
-    assert_eq!(stack.cp.admit_requests_since(mark).await.len(), 5);
+    let calls = stack.cp.admit_requests_since(mark).await.len();
+    assert_eq!(calls, 3 + 1, "three attempts and one repeat");
     assert_eq!(stack.provider.chat_completion_call_count(), 0);
 }
 
@@ -475,13 +476,13 @@ async fn the_attempt_budget_follows_the_runtime_config_without_a_restart() {
 
     let mark = stack.cp.mark().await;
     assert_eq!(stack.chat(&down, hello()).await.status_code(), 503);
-    // The one repeat call a lost answer gets makes the configured attempts again.
+    // The caller's one attempt, and the one repeat call a lost answer gets.
     stack.settled().await;
-    assert_eq!(stack.cp.admit_requests_since(mark).await.len(), 2);
+    assert_eq!(stack.cp.admit_requests_since(mark).await.len(), 1 + 1);
 
     // Wait for the poll to apply the new document (no request in between: faults count
     // against the breaker), then one request makes the new number of attempts.
-    stack.cp.runtime_config.serve(with_attempts(2, 3));
+    stack.cp.runtime_config.serve(with_attempts(2, 4));
     let applied = || {
         stack
             .metrics
@@ -499,9 +500,11 @@ async fn the_attempt_budget_follows_the_runtime_config_without_a_restart() {
     let mark = stack.cp.mark().await;
     assert_eq!(stack.chat(&down, hello()).await.status_code(), 503);
     stack.settled().await;
-    // Three attempts; the faults of the first request and these open the breaker (five in a
-    // row), so the repeat call that follows is refused without a call.
-    assert_eq!(stack.cp.admit_requests_since(mark).await.len(), 3);
+    // Four attempts on the caller's path, plus at most one repeat call, which is outside the
+    // breaker (the faults of the first request and these open it: five in a row).
+    let calls = stack.cp.admit_requests_since(mark).await.len();
+    let repeat = calls - 4;
+    assert!(calls >= 4 && repeat <= 1, "{calls} calls");
 }
 
 /// Every metered route makes its one admit call with the route's product, the model as

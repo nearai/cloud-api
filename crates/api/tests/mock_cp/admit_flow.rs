@@ -223,10 +223,61 @@ async fn an_admit_whose_answer_is_lost_is_repeated_once_and_its_hold_released() 
     assert_eq!(stack.provider.chat_completion_call_count(), 0);
 }
 
-/// The repeat's own answer can be a 200 whose route is unusable: its grant is released like
-/// the first call's, not counted as a failure.
+/// The repeat call has its own deadline: a duplicate answer that arrives after the attempt
+/// timeout (and the whole admission budget) is still used to end the request, while the caller
+/// has been refused within the budget.
 #[tokio::test]
-async fn a_repeat_answered_with_an_unusable_route_still_releases_its_grant() {
+async fn a_slow_answer_to_the_repeat_call_still_releases_the_hold() {
+    let stack = Stack::start().await;
+    let api_key = key("slowrepeat");
+    let grant = GrantFixture::tenant();
+    let slow = || AdmitAnswer::Timeout(Duration::from_secs(2));
+    stack
+        .cp
+        .admit_sequence_for(
+            &api_key,
+            vec![
+                slow(),
+                slow(),
+                slow(),
+                AdmitAnswer::AllowAfter(Duration::from_millis(500), Box::new(grant.admitted())),
+            ],
+        )
+        .await;
+    let mark = stack.cp.mark().await;
+    let started = Instant::now();
+    let response = stack.chat(&api_key, hello()).await;
+    assert_eq!(response.status_code(), 503);
+    assert!(
+        started.elapsed() < Duration::from_millis(450),
+        "{:?}",
+        started.elapsed()
+    );
+    let id = request_id(&response);
+
+    let records = stack.published_exactly(1).await;
+    crate::records::assert_not_billed(&records);
+    assert_eq!(records[0]["payload"]["request_id"], id.as_str());
+    assert_eq!(stack.cp.admit_requests_since(mark).await.len(), 4);
+    assert_eq!(lost_answer_results(&stack), ["result:released"]);
+    assert_eq!(stack.provider.chat_completion_call_count(), 0);
+}
+
+/// How many times the usage sink counted a record it could not build.
+fn record_invalid_count(stack: &Stack) -> usize {
+    stack
+        .metrics
+        .get_metrics()
+        .into_iter()
+        .filter(|m| m.name == "cloud_api.usage_sink.record_invalid")
+        .count()
+}
+
+/// The repeat's own answer can be a 200 with an empty route: the grant has no candidate to
+/// build a final from, so nothing is published or raised, and the loss is counted as
+/// `unreleasable` (the platform's age-based release is the backstop).
+#[tokio::test]
+async fn a_repeat_answered_with_an_empty_route_is_counted_unreleasable_and_publishes_nothing() {
     let stack = Stack::start().await;
     let api_key = key("lostunusable");
     let grant = GrantFixture::tenant();
@@ -248,9 +299,31 @@ async fn a_repeat_answered_with_an_unusable_route_still_releases_its_grant() {
     let mark = stack.cp.mark().await;
     let response = stack.chat(&api_key, hello()).await;
     assert_eq!(response.status_code(), 503);
-    stack.settled().await;
+    stack.published_exactly(0).await;
     assert_eq!(stack.cp.admit_requests_since(mark).await.len(), 4);
-    assert_eq!(lost_answer_results(&stack), ["result:released"]);
+    assert_eq!(lost_answer_results(&stack), ["result:unreleasable"]);
+    assert_eq!(record_invalid_count(&stack), 0);
+}
+
+/// The first call's 200 can carry an empty route too: same outcome as for the repeat.
+#[tokio::test]
+async fn a_first_answer_with_an_empty_route_is_counted_unreleasable_and_publishes_nothing() {
+    let stack = Stack::start().await;
+    let api_key = key("emptyroute");
+    let mut unusable = GrantFixture::tenant().admitted();
+    unusable.route.clear();
+    stack
+        .cp
+        .admit_for(&api_key, AdmitAnswer::Allow(Box::new(unusable)))
+        .await;
+    let mark = stack.cp.mark().await;
+    let response = stack.chat(&api_key, hello()).await;
+    assert_eq!(response.status_code(), 503);
+    stack.published_exactly(0).await;
+    assert_eq!(stack.cp.admit_requests_since(mark).await.len(), 1);
+    assert_eq!(lost_answer_results(&stack), ["result:unreleasable"]);
+    assert_eq!(record_invalid_count(&stack), 0);
+    assert_eq!(stack.provider.chat_completion_call_count(), 0);
 }
 
 /// A caller that leaves during the admit call does not cancel it: the answer that arrives is
@@ -655,7 +728,16 @@ async fn the_admitted_cap_is_what_the_handler_forwards() {
         let admits = stack.cp.admit_requests_since(mark).await;
         assert_eq!(admits.len(), 1, "{path}");
         let params = stack.provider.last_chat_params().await.unwrap();
+        // The chat route sends the caller's bytes on, so both of its caps reach the engine
+        // whichever one the parsed params carry.
+        let body_caps = if path == "chat/completions" {
+            ["max_tokens", "max_completion_tokens"].map(|key| body[key].as_i64())
+        } else {
+            [None, None]
+        };
         let forwarded = [
+            body_caps[0],
+            body_caps[1],
             params.max_tokens,
             params.max_completion_tokens,
             params
@@ -674,6 +756,46 @@ async fn the_admitted_cap_is_what_the_handler_forwards() {
             "{path} {body}"
         );
     }
+}
+
+/// A `max_completion_tokens` the text route carries on to the engine must be a whole number of
+/// at least 1, or the request is refused before it is served; null is dropped, not forwarded.
+#[tokio::test]
+async fn a_text_completion_refuses_an_unusable_max_completion_tokens() {
+    let stack = crate::usage_routes::stack().await;
+    let (api_key, _) = stack.tenant("textcap").await;
+    for bad in [json!(0), json!(false), json!("100000"), json!(1.5)] {
+        let body = json!({
+            "model": MODEL, "prompt": "synthetic test",
+            "max_tokens": 8, "max_completion_tokens": bad,
+        });
+        let response = stack.post(&api_key, "/v1/completions", body).await;
+        assert_eq!(response.status_code(), 400, "{bad}: {}", response.text());
+        assert_eq!(
+            response.json::<Value>()["error"]["param"],
+            "max_completion_tokens",
+            "{bad}"
+        );
+    }
+    assert_eq!(stack.provider.chat_completion_call_count(), 0);
+
+    let ok = json!({
+        "model": MODEL, "prompt": "synthetic test",
+        "max_tokens": 8, "max_completion_tokens": 100,
+    });
+    let response = stack.post(&api_key, "/v1/completions", ok).await;
+    assert_eq!(response.status_code(), 200, "{}", response.text());
+    let params = stack.provider.last_chat_params().await.unwrap();
+    assert_eq!(params.extra.get("max_completion_tokens"), Some(&json!(100)));
+
+    let null = json!({
+        "model": MODEL, "prompt": "synthetic test",
+        "max_tokens": 8, "max_completion_tokens": null,
+    });
+    let response = stack.post(&api_key, "/v1/completions", null).await;
+    assert_eq!(response.status_code(), 200, "{}", response.text());
+    let params = stack.provider.last_chat_params().await.unwrap();
+    assert!(!params.extra.contains_key("max_completion_tokens"));
 }
 
 /// The audio upload is admitted with the model of its multipart form, and a file above the
@@ -832,6 +954,239 @@ async fn the_fallback_flag_of_the_admit_answer_decides_whether_a_fallback_may_se
             );
         }
     }
+}
+
+/// The long-context permission is the admit answer's `long_context_allowed`: a base-fleet
+/// context-length 400 falls through to the long-context sibling only when it is true or absent.
+/// When it is false the long tier is not a candidate, so the 400 is the final answer and the
+/// long provider is never called.
+#[tokio::test]
+async fn the_long_context_flag_of_the_admit_answer_decides_whether_the_long_tier_may_serve() {
+    let model = format!("nearai/long-context-flag-{}", uuid::Uuid::new_v4());
+    let cp = MockCp::start().await;
+    let models = vec![CatalogModelFixture::listed(
+        &model,
+        QWEN_INPUT_COST,
+        QWEN_OUTPUT_COST,
+    )];
+    cp.catalog(&models).await;
+    cp.accept_signature_writes().await;
+    let stack = Stack::build(
+        cp,
+        StackOptions {
+            models,
+            ..StackOptions::default()
+        },
+    )
+    .await;
+
+    // The model's configured tiers: a 262k base fleet and a 1M long-context fleet.
+    stack.pool.record_long_context_boundaries(&[
+        (model.clone(), "https://base.example".into(), Some(262_144)),
+        (
+            model.clone(),
+            "https://long.example".into(),
+            Some(1_000_000),
+        ),
+    ]);
+    let near = || {
+        Arc::new(
+            MockProvider::new_accept_all()
+                .with_tier(ProviderTier::Near)
+                .with_provider_source(ProviderSource::Vllm),
+        )
+    };
+    let base = near();
+    base.set_error_override(Some(CompletionError::HttpError {
+        status_code: 400,
+        message: "This model's maximum context length is 262144 tokens".to_string(),
+        is_external: false,
+    }))
+    .await;
+    let long = near();
+    for (provider, window) in [(&base, 262_144), (&long, 1_000_000)] {
+        stack
+            .pool
+            .register_pinned_provider(
+                model.clone(),
+                provider.clone(),
+                Some(window),
+                services::inference_provider_pool::ProviderPoolRole::Primary,
+            )
+            .await;
+    }
+
+    let admitted = || {
+        let grant = GrantFixture::tenant();
+        let mut admitted = grant.admitted();
+        for candidate in &mut admitted.route {
+            candidate.provider_type = cp_client::admit::ServedProviderType::Vllm;
+        }
+        (grant, admitted)
+    };
+    let body = json!({
+        "model": model,
+        "messages": [{"role": "user", "content": "Hello"}],
+        "max_tokens": 16,
+    });
+
+    // Absent: the field is not sent, so the long tier is a candidate and serves.
+    let api_key = key("absent");
+    let (grant, allowed) = admitted();
+    stack.cp.grant_admitted(&api_key, &grant, allowed).await;
+    let response = stack.chat(&api_key, body.clone()).await;
+    assert_eq!(response.status_code(), 200, "{}", response.text());
+    assert_eq!(base.chat_completion_call_count(), 1);
+    assert_eq!(long.chat_completion_call_count(), 1);
+
+    // False: the long tier is dropped, the base 400 is final and the long provider is not
+    // called.
+    let api_key = key("restricted");
+    let (grant, allowed) = admitted();
+    stack
+        .cp
+        .grant_answered(
+            &api_key,
+            &grant,
+            AdmitAnswer::AllowWithLongContext(Box::new(allowed), false),
+        )
+        .await;
+    let response = stack.chat(&api_key, body).await;
+    assert_eq!(response.status_code(), 400, "{}", response.text());
+    assert_eq!(base.chat_completion_call_count(), 2);
+    assert_eq!(
+        long.chat_completion_call_count(),
+        1,
+        "the long tier was not called for the restricted request"
+    );
+}
+
+/// The ECDSA signing key every mock provider reports in its attestation.
+const MOCK_SIGNING_KEY: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+/// An E2EE v4 envelope is never refused or kept off the long tier on context length, whatever
+/// the admit answer says: the gateway cannot see the plaintext size (accepted gap). The same
+/// restriction still keeps a plain request off the long tier.
+#[tokio::test]
+async fn an_e2ee_v4_request_may_use_the_long_tier_when_the_admit_answer_restricts_it() {
+    let model = format!("nearai/long-context-v4-{}", uuid::Uuid::new_v4());
+    let cp = MockCp::start().await;
+    let models = vec![CatalogModelFixture::listed(
+        &model,
+        QWEN_INPUT_COST,
+        QWEN_OUTPUT_COST,
+    )];
+    cp.catalog(&models).await;
+    cp.accept_signature_writes().await;
+    let stack = Stack::build(
+        cp,
+        StackOptions {
+            models,
+            ..StackOptions::default()
+        },
+    )
+    .await;
+    stack.pool.record_long_context_boundaries(&[
+        (model.clone(), "https://base.example".into(), Some(262_144)),
+        (
+            model.clone(),
+            "https://long.example".into(),
+            Some(1_000_000),
+        ),
+    ]);
+    let near = || {
+        Arc::new(
+            MockProvider::new_accept_all()
+                .with_tier(ProviderTier::Near)
+                .with_provider_source(ProviderSource::Vllm),
+        )
+    };
+    let base = near();
+    base.set_error_override(Some(CompletionError::HttpError {
+        status_code: 400,
+        message: "This model's maximum context length is 262144 tokens".to_string(),
+        is_external: false,
+    }))
+    .await;
+    let long = near();
+    // Both replicas answer to the mock's signing key, so a pinned v4 request can reach either.
+    stack
+        .pool
+        .register_provider(model.clone(), base.clone())
+        .await;
+    stack
+        .pool
+        .register_provider(model.clone(), long.clone())
+        .await;
+    for (provider, window) in [(&base, 262_144), (&long, 1_000_000)] {
+        stack
+            .pool
+            .register_pinned_provider(
+                model.clone(),
+                provider.clone(),
+                Some(window),
+                services::inference_provider_pool::ProviderPoolRole::Primary,
+            )
+            .await;
+    }
+    let restricted = |label: &str| {
+        let api_key = key(label);
+        let grant = GrantFixture::tenant();
+        let mut admitted = grant.admitted();
+        for candidate in &mut admitted.route {
+            candidate.provider_type = cp_client::admit::ServedProviderType::Vllm;
+        }
+        (api_key, grant, admitted)
+    };
+
+    // Plain request, restricted: refused on the base tier, long tier never called.
+    let (api_key, grant, admitted) = restricted("plain");
+    stack
+        .cp
+        .grant_answered(
+            &api_key,
+            &grant,
+            AdmitAnswer::AllowWithLongContext(Box::new(admitted), false),
+        )
+        .await;
+    let response = stack
+        .chat(
+            &api_key,
+            json!({"model": model, "messages": [{"role": "user", "content": "Hello"}],
+                "max_tokens": 16}),
+        )
+        .await;
+    assert_eq!(response.status_code(), 400, "{}", response.text());
+    assert_eq!(long.chat_completion_call_count(), 0);
+
+    // E2EE v4 envelope, same restriction: the base tier's context-length 400 falls through to
+    // the long tier, which serves.
+    let (api_key, grant, admitted) = restricted("v4");
+    stack
+        .cp
+        .grant_answered(
+            &api_key,
+            &grant,
+            AdmitAnswer::AllowWithLongContext(Box::new(admitted), false),
+        )
+        .await;
+    let mark = stack.cp.mark().await;
+    let response = stack
+        .chat(
+            &api_key,
+            json!({"model": model, "stream": true, "encrypted_request": "ab".repeat(4_000_000)}),
+        )
+        .add_header("x-encryption-version", "4")
+        .add_header("x-signing-algo", "ecdsa")
+        .add_header("x-client-pub-key", "04".repeat(65))
+        .add_header("x-model-pub-key", MOCK_SIGNING_KEY)
+        .await;
+    assert_eq!(response.status_code(), 200, "{}", response.text());
+    assert_eq!(long.chat_completion_call_count(), 1);
+    // The gateway cannot see the size of the encrypted request: admission gets no estimate.
+    let admits = stack.cp.admit_requests_since(mark).await;
+    assert_eq!(admits.len(), 1);
+    assert_eq!(admits[0].input_tokens_est, None);
 }
 
 /// `/v1/messages` admits a bare model name under the name its handler serves: `anthropic/`

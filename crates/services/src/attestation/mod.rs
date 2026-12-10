@@ -47,6 +47,7 @@ pub use ita::{ModelAttestationCollector, ModelAttestationInput};
 pub use measurement::MeasurementPolicy;
 pub use models::{
     AttestationError, ChatSignature, SignatureKind, SignatureLookupResult, SignatureOwner,
+    SignatureRequest,
 };
 pub(in crate::attestation) use report::{decode_nonce_hex, generate_nonce_hex};
 pub use report_data::{ReportDataVerifier, StrictBoundReportDataVerifier};

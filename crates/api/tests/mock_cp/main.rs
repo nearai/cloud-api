@@ -27,6 +27,7 @@ mod removed_routes;
 mod request_id;
 mod request_priority;
 mod retired_routes;
+mod route_limits;
 mod runtime_config;
 mod signature_sync;
 mod signatures;

@@ -132,7 +132,7 @@ async fn an_allow_is_one_call_with_the_service_credential_and_only_the_contract_
         .admit(&call("org/model"))
         .await
         .unwrap();
-    let AdmitOutcome::Allowed(allowed) = outcome else {
+    let AdmitOutcome::Allowed { allowed, .. } = outcome else {
         panic!("allowed");
     };
     assert_eq!(allowed.catalog_version, 7);
@@ -234,7 +234,7 @@ async fn faults_are_retried_with_the_same_request_and_then_the_allow_is_used() {
             .admit(&call("m"))
             .await
             .unwrap();
-        assert!(matches!(outcome, AdmitOutcome::Allowed(_)));
+        assert!(matches!(outcome, AdmitOutcome::Allowed { .. }));
         let bodies = admit_bodies(&server).await;
         assert_eq!(bodies.len(), 2);
         assert_eq!(
@@ -366,6 +366,98 @@ async fn the_repeat_call_is_one_attempt_outside_the_breaker() {
     let before = server.received_requests().await.unwrap().len();
     assert!(admit.admit_again(&call("m")).await.is_err());
     assert_eq!(server.received_requests().await.unwrap().len(), before + 1);
+}
+
+/// The repeat has its own deadline: an answer slower than the per-attempt timeout and the
+/// total budget is a fault for the call on the caller's path, but the repeat waits for it.
+#[tokio::test]
+async fn the_repeat_call_waits_for_its_own_deadline_not_the_attempt_budget() {
+    let server = MockServer::start().await;
+    serve(
+        &server,
+        vec![ResponseTemplate::new(200)
+            .set_body_json(allowed_body(REQUEST_ID))
+            .set_delay(Duration::from_millis(250))],
+    )
+    .await;
+    let admit = admit_client(
+        &server,
+        ClientTunables {
+            admit_repeat_timeout: Duration::from_secs(5),
+            ..tunables(1, 50, 100)
+        },
+    );
+    assert_eq!(
+        admit.admit(&call("m")).await.unwrap_err(),
+        AdmitError::Unavailable {
+            last_fault: "timeout"
+        }
+    );
+    let again = admit.admit_again(&call("m")).await.unwrap();
+    assert!(matches!(again, AdmitOutcome::Allowed { .. }), "{again:?}");
+
+    // A repeat slower than its own deadline is a fault.
+    let slow = admit_client(
+        &server,
+        ClientTunables {
+            admit_repeat_timeout: Duration::from_millis(100),
+            ..tunables(1, 50, 100)
+        },
+    );
+    assert_eq!(
+        slow.admit_again(&call("m")).await.unwrap_err(),
+        AdmitError::Unavailable {
+            last_fault: "timeout"
+        }
+    );
+}
+
+/// The long-context permission is a top-level field of the 200 body, read next to the
+/// allow; a body without it, or with `null`, is unrestricted, and a field of the wrong type is unusable.
+#[tokio::test]
+async fn the_long_context_permission_is_read_from_the_body_and_defaults_to_allowed() {
+    let with = |field: Option<Value>| {
+        let mut body = allowed_body(REQUEST_ID);
+        if let Some(value) = field {
+            body["long_context_allowed"] = value;
+        }
+        ResponseTemplate::new(200).set_body_json(body)
+    };
+    for (field, expected) in [
+        (Some(json!(false)), false),
+        (Some(json!(true)), true),
+        (Some(Value::Null), true),
+        (None, true),
+    ] {
+        let server = MockServer::start().await;
+        serve(&server, vec![with(field.clone())]).await;
+        let outcome = admit_client(&server, tunables(1, 500, 1500))
+            .admit(&call("m"))
+            .await
+            .unwrap();
+        let AdmitOutcome::Allowed {
+            allowed,
+            long_context_allowed,
+        } = outcome
+        else {
+            panic!("allowed");
+        };
+        assert_eq!(long_context_allowed, expected, "{field:?}");
+        assert_eq!(allowed.catalog_version, 7, "the allow decodes as before");
+    }
+
+    let server = MockServer::start().await;
+    serve(&server, vec![with(Some(json!("no")))]).await;
+    match admit_client(&server, tunables(1, 500, 1500))
+        .admit(&call("m"))
+        .await
+    {
+        Err(AdmitError::Unusable { kind, grant }) => {
+            assert_eq!(kind, "decode");
+            assert!(grant.is_some(), "its hold is released");
+        }
+        other => panic!("{other:?}"),
+    }
 }
 
 #[tokio::test]

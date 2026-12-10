@@ -27,6 +27,9 @@ pub(super) struct MessageSigningContext {
     /// written from a spawned task or after the body started streaming.
     caller_credential: Option<String>,
     request_id: Option<uuid::Uuid>,
+    /// The request's usage, taken with the key: the receipt names the request and attempt
+    /// its usage event carries.
+    usage: Option<Arc<services::usage_sink::RequestUsage>>,
 }
 
 impl MessageSigningContext {
@@ -41,10 +44,14 @@ impl MessageSigningContext {
             request_hash,
             caller_credential: services::caller_credential::current_caller_credential(),
             request_id: services::request_id::current_request_id(),
+            usage: services::usage_sink::current_request_usage(),
         }
     }
 
     pub(super) async fn store(self, id: String, response_hash: String) {
+        if let Some(usage) = &self.usage {
+            services::usage_sink::note_served_chat_of(usage, &id);
+        }
         // Native Messages never pins a provider connection: the gateway signs
         // these bytes. Bound the database write as well as signature creation.
         let result = services::caller_credential::with_carried(

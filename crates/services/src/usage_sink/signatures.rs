@@ -222,11 +222,21 @@ impl AttestationRepository for SignatureQueueRepository {
             return result;
         }
         // The write comes first, so the signature exists when the response ends.
-        let kind = match self
+        let mut result = self
             .inner
-            .add_chat_signatures_bounded(owner, chat_id, signatures)
-            .await
-        {
+            .add_chat_signatures_bounded(owner, chat_id, signatures.clone())
+            .await;
+        // One more attempt after a short, jittered pause, for a failure another attempt can
+        // cure: not an open breaker, a refusal or a missing credential.
+        if matches!(&result, Err(error) if is_retryable(failure_kind_of(error))) {
+            let jitter = u64::from(rand::random::<u8>());
+            tokio::time::sleep(Duration::from_millis(SIGNATURE_RETRY_PAUSE_MS + jitter)).await;
+            result = self
+                .inner
+                .add_chat_signatures_bounded(owner, chat_id, signatures)
+                .await;
+        }
+        let kind = match result {
             Ok(()) => {
                 record_write(&router, started.elapsed(), "ok", None);
                 return Ok(());
@@ -254,6 +264,14 @@ impl AttestationRepository for SignatureQueueRepository {
     ) -> Result<ChatSignature, AttestationError> {
         self.inner.get_chat_signature(chat_id, signing_algo).await
     }
+}
+
+/// The pause before the one retry of a failed signature write, before up to 255 ms of jitter.
+const SIGNATURE_RETRY_PAUSE_MS: u64 = 50;
+
+/// Whether a failed write is worth one more attempt.
+fn is_retryable(kind: &str) -> bool {
+    !matches!(kind, "breaker_open" | "refused" | "no_credential")
 }
 
 /// The reason a signature write failed, as a metric label from a fixed set:

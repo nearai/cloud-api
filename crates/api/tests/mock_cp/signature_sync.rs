@@ -363,18 +363,17 @@ async fn with_the_platform_down_the_breaker_opens_and_later_requests_add_no_writ
     let (key, _) = stack.tenant("down").await;
     stack.cp.signature_writes_slow(Duration::from_secs(3)).await;
 
-    // Two writes time out and open the breaker; each request waited for its deadline.
-    for _ in 0..2 {
-        let started = Instant::now();
-        assert_eq!(stack.chat(&key, chat()).await.status_code(), 200);
-        let elapsed = started.elapsed();
-        assert!(
-            elapsed >= deadline && elapsed < deadline + Duration::from_millis(900),
-            "a timed out write is waited for up to the deadline, not longer: {elapsed:?}"
-        );
-    }
-    // Now the breaker answers at once: no network call, no wait.
-    for _ in 0..2 {
+    // The first request's write and its one retry both time out and open the breaker; the
+    // request waited for each deadline.
+    let started = Instant::now();
+    assert_eq!(stack.chat(&key, chat()).await.status_code(), 200);
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= deadline * 2 && elapsed < deadline * 2 + Duration::from_millis(900),
+        "a timed out write is waited for up to the deadline, twice: {elapsed:?}"
+    );
+    // Now the breaker answers at once: no network call, no retry, no wait.
+    for _ in 0..3 {
         let started = Instant::now();
         assert_eq!(stack.chat(&key, chat()).await.status_code(), 200);
         assert!(
@@ -397,7 +396,7 @@ async fn with_the_platform_down_the_breaker_opens_and_later_requests_add_no_writ
     messages.iter().for_each(assert_no_signature);
     assert_eq!(
         count(&stack, WRITE_OUTCOME, &["outcome:failed", "kind:timeout"]),
-        2
+        1
     );
     assert_eq!(
         count(
@@ -405,7 +404,7 @@ async fn with_the_platform_down_the_breaker_opens_and_later_requests_add_no_writ
             WRITE_OUTCOME,
             &["outcome:failed", "kind:breaker_open"]
         ),
-        2
+        3
     );
 }
 

@@ -285,6 +285,13 @@ const SIGNED: &[&str] = &[
     "PUT /v1/internal/chat-signatures",
 ];
 
+/// A signed completion whose write the platform refuses: the write is tried twice.
+const SIGNED_REFUSED: &[&str] = &[
+    "POST /v1/admission/admit",
+    "PUT /v1/internal/chat-signatures",
+    "PUT /v1/internal/chat-signatures",
+];
+
 #[tokio::test]
 async fn request_and_response_content_never_leaves_through_logs_or_outbound_calls() {
     let logs = Capture::default();
@@ -426,10 +433,15 @@ async fn request_and_response_content_never_leaves_through_logs_or_outbound_call
     .await;
     assert_eq!(response.status_code(), 400, "{}", response.text());
 
-    // A platform that refuses the signature write: the signatures ride the usage message
-    // instead, and the fallback leaves no content in the logs or the labels of its counters.
+    // A platform that fails the signature write: the write is retried once, and the failure
+    // leaves no content in the logs or the labels of its counters.
     stack.cp.signature_writes_fail(503).await;
-    let response = pinned(&stack, SIGNED, chat(&stack, &key, &t, content_fields(&t))).await;
+    let response = pinned(
+        &stack,
+        SIGNED_REFUSED,
+        chat(&stack, &key, &t, content_fields(&t)),
+    )
+    .await;
     assert_eq!(response.status_code(), 200, "{}", response.text());
 
     // The provider failing in the middle of a stream, with a token in its error text.

@@ -734,6 +734,61 @@ fn write_outcomes(installed: &super::test_support::Installed) -> Vec<Vec<String>
         .collect()
 }
 
+/// Fails the first `failures` writes with `kind`, then stores; counts the attempts.
+struct Flaky {
+    kind: &'static str,
+    failures: usize,
+    attempts: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl AttestationRepository for Flaky {
+    async fn add_chat_signature(
+        &self,
+        _: SignatureOwner,
+        _: &str,
+        _: ChatSignature,
+    ) -> Result<(), AttestationError> {
+        let attempt = self.attempts.fetch_add(1, Ordering::SeqCst);
+        if attempt < self.failures {
+            return Err(AttestationError::InternalError(self.kind.to_string()));
+        }
+        Ok(())
+    }
+    async fn get_chat_signature(
+        &self,
+        _: &str,
+        _: &str,
+    ) -> Result<ChatSignature, AttestationError> {
+        Err(AttestationError::InternalError("none".into()))
+    }
+}
+
+/// A failed write is tried once more, except when another attempt cannot help.
+#[tokio::test]
+async fn a_failed_signature_write_is_retried_once_unless_it_cannot_help() {
+    for (kind, failures, attempts, outcome) in [
+        ("status", 1, 2, "outcome:ok"),
+        ("timeout", 5, 2, "outcome:failed"),
+        ("breaker_open", 5, 1, "outcome:failed"),
+        ("refused", 5, 1, "outcome:failed"),
+        ("no_credential", 5, 1, "outcome:failed"),
+    ] {
+        let installed = install_sink(1);
+        let inner = Arc::new(Flaky {
+            kind,
+            failures,
+            attempts: Default::default(),
+        });
+        SignatureQueueRepository::new(inner.clone())
+            .add_chat_signatures(owner(), "chat-r", vec![provider_signature()])
+            .await
+            .unwrap();
+        assert_eq!(inner.attempts.load(Ordering::SeqCst), attempts, "{kind}");
+        assert_eq!(write_outcomes(&installed)[0][0], outcome, "{kind}");
+    }
+}
+
 #[tokio::test]
 async fn a_signature_is_written_and_no_usage_record_carries_one() {
     let installed = install_sink(1);

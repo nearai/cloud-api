@@ -14,12 +14,8 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use crate::config::CpClientConfig;
-
 /// Bootstrap defaults of the `client` tunables. A value is used only until the answer
-/// that carries the tunable has been applied, or when the answer leaves it out. The
-/// admission numbers are the request-path budget; the rest are the values the
-/// corresponding environment settings already default to, so they are taken from there.
+/// that carries the tunable has been applied, or when the answer leaves it out.
 mod bootstrap {
     use std::time::Duration;
 
@@ -51,11 +47,6 @@ pub struct ClientSection {
     pub admit_attempt_timeout_ms: Option<u64>,
     pub admit_attempts: Option<u32>,
     pub admit_total_budget_ms: Option<u64>,
-    pub signature_write_deadline_ms: Option<u64>,
-    pub signature_breaker_threshold: Option<u32>,
-    pub signature_breaker_cooldown_ms: Option<u64>,
-    pub catalog_cache_ttl_secs: Option<u64>,
-    pub model_list_cache_ttl_secs: Option<u64>,
 }
 
 /// The tunables in force: each value the answer carried, else its bootstrap default.
@@ -69,31 +60,15 @@ pub struct ClientTunables {
     pub admit_attempts: u32,
     /// The deadline of all admission attempts of one request together.
     pub admit_total_budget: Duration,
-    /// The deadline of the synchronous chat-signature write.
-    pub signature_write_deadline: Duration,
-    /// Consecutive signature-write failures that open its breaker.
-    pub signature_breaker_threshold: u32,
-    /// How long the signature-write breaker stays open before a probe.
-    pub signature_breaker_cooldown: Duration,
-    /// How long a catalog answer is fresh.
-    pub catalog_cache_ttl: Duration,
-    /// How long the assembled model list is cached.
-    pub model_list_cache_ttl: Duration,
 }
 
 impl Default for ClientTunables {
     fn default() -> Self {
-        let transport = CpClientConfig::default();
         Self {
             config_poll: bootstrap::CONFIG_POLL,
             admit_attempt_timeout: bootstrap::ADMIT_ATTEMPT_TIMEOUT,
             admit_attempts: bootstrap::ADMIT_ATTEMPTS,
             admit_total_budget: bootstrap::ADMIT_TOTAL_BUDGET,
-            signature_write_deadline: transport.signature_write_timeout,
-            signature_breaker_threshold: transport.breaker_failures,
-            signature_breaker_cooldown: transport.breaker_open,
-            catalog_cache_ttl: transport.catalog_ttl,
-            model_list_cache_ttl: Duration::from_secs(services::models::MODELS_LIST_CACHE_TTL_SECS),
         }
     }
 }
@@ -109,11 +84,6 @@ pub mod bounds {
     pub const ADMIT_ATTEMPT_TIMEOUT_MS: RangeInclusive<u64> = 10..=5_000;
     pub const ADMIT_ATTEMPTS: RangeInclusive<u32> = 1..=10;
     pub const ADMIT_TOTAL_BUDGET_MS: RangeInclusive<u64> = 50..=30_000;
-    pub const SIGNATURE_WRITE_DEADLINE_MS: RangeInclusive<u64> = 10..=30_000;
-    pub const SIGNATURE_BREAKER_THRESHOLD: RangeInclusive<u32> = 1..=1_000;
-    pub const SIGNATURE_BREAKER_COOLDOWN_MS: RangeInclusive<u64> = 100..=600_000;
-    pub const CATALOG_CACHE_TTL_SECS: RangeInclusive<u64> = 1..=3_600;
-    pub const MODEL_LIST_CACHE_TTL_SECS: RangeInclusive<u64> = 1..=3_600;
 }
 
 impl ClientSection {
@@ -165,36 +135,6 @@ impl ClientSection {
                 &bounds::ADMIT_ATTEMPTS,
             )?,
             admit_total_budget,
-            signature_write_deadline: Duration::from_millis(pick(
-                self.signature_write_deadline_ms,
-                "client.signature_write_deadline_ms",
-                defaults.signature_write_deadline.as_millis() as u64,
-                &bounds::SIGNATURE_WRITE_DEADLINE_MS,
-            )?),
-            signature_breaker_threshold: pick(
-                self.signature_breaker_threshold,
-                "client.signature_breaker_threshold",
-                defaults.signature_breaker_threshold,
-                &bounds::SIGNATURE_BREAKER_THRESHOLD,
-            )?,
-            signature_breaker_cooldown: Duration::from_millis(pick(
-                self.signature_breaker_cooldown_ms,
-                "client.signature_breaker_cooldown_ms",
-                defaults.signature_breaker_cooldown.as_millis() as u64,
-                &bounds::SIGNATURE_BREAKER_COOLDOWN_MS,
-            )?),
-            catalog_cache_ttl: Duration::from_secs(pick(
-                self.catalog_cache_ttl_secs,
-                "client.catalog_cache_ttl_secs",
-                defaults.catalog_cache_ttl.as_secs(),
-                &bounds::CATALOG_CACHE_TTL_SECS,
-            )?),
-            model_list_cache_ttl: Duration::from_secs(pick(
-                self.model_list_cache_ttl_secs,
-                "client.model_list_cache_ttl_secs",
-                defaults.model_list_cache_ttl.as_secs(),
-                &bounds::MODEL_LIST_CACHE_TTL_SECS,
-            )?),
         })
     }
 }
@@ -256,7 +196,7 @@ mod tests {
     #[test]
     fn a_tunable_outside_its_range_refuses_the_document_by_name() {
         // (field, name, lowest accepted, highest accepted)
-        let fields: [(&str, &str, u64, u64); 9] = [
+        let fields: [(&str, &str, u64, u64); 4] = [
             ("config_poll_secs", "client.config_poll_secs", 1, 300),
             (
                 "admit_attempt_timeout_ms",
@@ -270,36 +210,6 @@ mod tests {
                 "client.admit_total_budget_ms",
                 50,
                 30_000,
-            ),
-            (
-                "signature_write_deadline_ms",
-                "client.signature_write_deadline_ms",
-                10,
-                30_000,
-            ),
-            (
-                "signature_breaker_threshold",
-                "client.signature_breaker_threshold",
-                1,
-                1_000,
-            ),
-            (
-                "signature_breaker_cooldown_ms",
-                "client.signature_breaker_cooldown_ms",
-                100,
-                600_000,
-            ),
-            (
-                "catalog_cache_ttl_secs",
-                "client.catalog_cache_ttl_secs",
-                1,
-                3_600,
-            ),
-            (
-                "model_list_cache_ttl_secs",
-                "client.model_list_cache_ttl_secs",
-                1,
-                3_600,
             ),
         ];
         let with = |field: &str, value: u64| -> RuntimeConfigDoc {
@@ -317,7 +227,7 @@ mod tests {
         };
         for (field, name, low, high) in fields {
             // The u32 fields cannot hold u64::MAX: that is a decode error, still a refusal.
-            let u32_field = matches!(field, "admit_attempts" | "signature_breaker_threshold");
+            let u32_field = field == "admit_attempts";
             let huge = if u32_field {
                 u64::from(u32::MAX)
             } else {
@@ -332,6 +242,17 @@ mod tests {
                     .unwrap_or_else(|e| panic!("{field}={good} refused: {e}"));
             }
         }
+    }
+
+    /// A document from a platform that still sends a retired tunable is read all the same.
+    #[test]
+    fn a_retired_tunable_in_an_answer_is_ignored() {
+        let doc: RuntimeConfigDoc = serde_json::from_str(
+            r#"{"version": 1, "settings": {}, "client":
+                {"signature_write_deadline_ms": 0, "catalog_cache_ttl_secs": 999999}}"#,
+        )
+        .unwrap();
+        assert_eq!(doc.check().unwrap(), ClientTunables::default());
     }
 
     #[test]
@@ -351,12 +272,5 @@ mod tests {
         let t = ClientTunables::default();
         assert!(bounds::CONFIG_POLL_SECS.contains(&t.config_poll.as_secs()));
         assert!(bounds::ADMIT_ATTEMPTS.contains(&t.admit_attempts));
-        assert!(bounds::CATALOG_CACHE_TTL_SECS.contains(&t.catalog_cache_ttl.as_secs()));
-        assert!(bounds::MODEL_LIST_CACHE_TTL_SECS.contains(&t.model_list_cache_ttl.as_secs()));
-        assert!(bounds::SIGNATURE_WRITE_DEADLINE_MS
-            .contains(&(t.signature_write_deadline.as_millis() as u64)));
-        assert!(bounds::SIGNATURE_BREAKER_COOLDOWN_MS
-            .contains(&(t.signature_breaker_cooldown.as_millis() as u64)));
-        assert!(bounds::SIGNATURE_BREAKER_THRESHOLD.contains(&t.signature_breaker_threshold));
     }
 }

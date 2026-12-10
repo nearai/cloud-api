@@ -17,11 +17,6 @@
     "admit_attempt_timeout_ms": 100,
     "admit_attempts": 3,
     "admit_total_budget_ms": 300,
-    "signature_write_deadline_ms": 250,
-    "signature_breaker_threshold": 5,
-    "signature_breaker_cooldown_ms": 5000,
-    "catalog_cache_ttl_secs": 30,
-    "model_list_cache_ttl_secs": 300,
     "a_key_this_build_does_not_know": 1
   }
 }

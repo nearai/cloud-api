@@ -389,6 +389,7 @@ fn a_model_refusal_is_the_one_the_route_gives_today() {
         RouteFamily::ImageGeneration,
         RouteFamily::AudioTranscription,
         RouteFamily::PrivacyClassify,
+        RouteFamily::Messages,
     ] {
         let got = refusal(
             &denial(ErrorCode::ModelNotAllowed, None),

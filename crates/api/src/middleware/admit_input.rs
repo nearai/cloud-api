@@ -78,12 +78,20 @@ impl RouteFamily {
         let message = format!("Model '{model}' not found. It's not a valid model name or alias.");
         match self {
             // The completion service's invalid-model error, on the `model` parameter.
-            Self::Chat | Self::Text | Self::Responses | Self::SystemOne | Self::Messages => (
+            Self::Chat | Self::Text | Self::Responses | Self::SystemOne => (
                 StatusCode::BAD_REQUEST,
                 ErrorResponse::with_param(
                     message,
                     "invalid_request_error".to_string(),
                     "model".to_string(),
+                ),
+            ),
+            // The messages route answers with its own fixed text.
+            Self::Messages => (
+                StatusCode::NOT_FOUND,
+                ErrorResponse::new(
+                    "The requested model was not found".to_string(),
+                    "not_found_error".to_string(),
                 ),
             ),
             Self::Embeddings

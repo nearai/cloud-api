@@ -98,6 +98,7 @@ mod long_context_gate_tests;
 mod privacy_classify_tests;
 
 mod provider_attribution;
+mod route_limits;
 use provider_attribution::{served_provider_attribution, ServedProviderResult};
 pub use provider_attribution::{
     AttributedAnthropicRawResponse, AttributedChatCompletion, AttributedChatCompletionStream,
@@ -4138,7 +4139,11 @@ impl InferenceProviderPool {
                     // From here a cancel by the client is owed to the provider.
                     crate::usage_sink::sent_to(provider.provider_source());
                     crate::usage_sink::mark_dispatched();
-                    provider_fn(provider.clone())
+                    route_limits::bound_attempt(
+                        crate::usage_sink::attempt_limits(provider.provider_source()).timeout_ms,
+                        operation_name,
+                        provider_fn(provider.clone()),
+                    )
                 };
                 let result = if operation.requires_admission() {
                     crate::usage::budget::run_provider_attempt(provider.provider_source(), dispatch)
@@ -5145,7 +5150,11 @@ impl InferenceProviderPool {
                 params.extra.get(encryption_headers::KEY_MODE).and_then(|mode| mode.as_str()) == Some("ephemeral"),
                 &hints,
                 |provider| {
-                    let params = params_for_provider.clone();
+                    let mut params = params_for_provider.clone();
+                    route_limits::cap_output_tokens(
+                        &mut params,
+                        crate::usage_sink::attempt_limits(provider.provider_source()).max_tokens,
+                    );
                     let request_hash = request_hash.clone();
                     async move {
                         let stream = provider
@@ -5358,7 +5367,11 @@ impl InferenceProviderPool {
                     == Some("ephemeral"),
                 &hints,
                 |provider| {
-                    let params = params_for_provider.clone();
+                    let mut params = params_for_provider.clone();
+                    route_limits::cap_output_tokens(
+                        &mut params,
+                        crate::usage_sink::attempt_limits(provider.provider_source()).max_tokens,
+                    );
                     let request_hash = request_hash.clone();
                     async move { provider.chat_completion(params, request_hash).await }
                 },

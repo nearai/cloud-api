@@ -413,7 +413,7 @@ impl RequestUsage {
     pub fn admitted_route(&self) -> AdmittedRoute {
         let route = &self.facts.allowed.route;
         AdmittedRoute {
-            types: route.iter().map(|c| c.provider_type).collect(),
+            candidates: route.iter().map(|c| (c.provider_type, c.limits)).collect(),
             fallback: self.facts.allowed.dispatch.fallback_enabled,
         }
     }
@@ -567,8 +567,11 @@ pub fn mark_dispatched() {
 /// What dispatch reads from the route a request was admitted with.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AdmittedRoute {
-    /// The provider types the route's candidates name.
-    types: Vec<cloud_platform_events::ServedProviderType>,
+    /// The route's candidates in order: the provider type each names and its caps.
+    candidates: Vec<(
+        cloud_platform_events::ServedProviderType,
+        cloud_platform_events::admit::RouteLimits,
+    )>,
     /// The admit answer's dispatch fields allow a fallback to the model's registered
     /// fallback providers (the organization's setting).
     pub fallback: bool,
@@ -577,8 +580,19 @@ pub struct AdmittedRoute {
 impl AdmittedRoute {
     /// Whether a candidate of the route has the provider type of `source`.
     pub fn names(&self, source: inference_providers::ProviderSource) -> bool {
-        self.types
-            .contains(&record::served_provider_type(source.into()))
+        self.limits(source).is_some()
+    }
+
+    /// The caps of the first candidate whose provider type is that of `source`.
+    pub fn limits(
+        &self,
+        source: inference_providers::ProviderSource,
+    ) -> Option<cloud_platform_events::admit::RouteLimits> {
+        let ty = record::served_provider_type(source.into());
+        self.candidates
+            .iter()
+            .find(|(candidate, _)| *candidate == ty)
+            .map(|(_, limits)| *limits)
     }
 }
 
@@ -614,6 +628,16 @@ pub fn sent_to(source: inference_providers::ProviderSource) {
     if let Some(usage) = admitted_dispatch() {
         usage.sent_to(record::served_provider_type(source.into()));
     }
+}
+
+/// The caps of the route candidate the request in scope is sent to when it goes to a provider
+/// of `source`. No caps outside an admitted request, nor under [`for_other_model`].
+pub fn attempt_limits(
+    source: inference_providers::ProviderSource,
+) -> cloud_platform_events::admit::RouteLimits {
+    admitted_route()
+        .and_then(|route| route.limits(source))
+        .unwrap_or_default()
 }
 
 /// The ticket of the request in scope. `None` outside an admitted request, and in a process

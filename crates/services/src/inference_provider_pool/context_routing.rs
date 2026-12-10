@@ -133,7 +133,10 @@ pub(crate) fn estimate_input_with(
                 for p in parts {
                     match p.get("text").and_then(|t| t.as_str()) {
                         Some(s) => bytes += s.len(),
-                        None => media_parts += 1,
+                        None => match text_source_len(p) {
+                            Some(len) => bytes += len,
+                            None => media_parts += 1,
+                        },
                     }
                 }
             }
@@ -347,6 +350,17 @@ const MEDIA_PART_TYPES: [&str; 9] = [
     "video_url",
 ];
 
+/// The length of the text a document part carries inline (`source` of type `text`). The
+/// engine renders it as prompt text, so it counts as text, not as one flat media part;
+/// base64 and URL sources keep the flat media cost.
+fn text_source_len(part: &serde_json::Value) -> Option<usize> {
+    let source = part.get("source")?;
+    if source.get("type").and_then(|t| t.as_str()) != Some("text") {
+        return None;
+    }
+    source.get("data").and_then(|d| d.as_str()).map(str::len)
+}
+
 /// What [`body_requirement`] has counted so far.
 #[derive(Default)]
 struct BodySize {
@@ -376,6 +390,8 @@ impl BodySize {
             self.text_bytes += s.len();
         } else if let Some(text) = part.get("text").and_then(|t| t.as_str()) {
             self.text_bytes += text.len();
+        } else if let Some(len) = text_source_len(part) {
+            self.text_bytes += len;
         } else if MEDIA_PART_TYPES.contains(&kind) {
             self.media_parts += 1;
         } else if kind == "tool_result" {
@@ -838,6 +854,30 @@ mod tests {
         // Tool definitions count as the client wrote them (the typed estimate counts their
         // re-serialized form, a few bytes longer).
         assert!(body_requirement(&body) > body_requirement(&plain));
+    }
+
+    /// A document whose source is inline text counts as that text; a base64 source keeps the
+    /// flat media cost.
+    #[test]
+    fn body_requirement_counts_a_text_document_as_text() {
+        let document = |source: serde_json::Value| {
+            serde_json::json!({"model": "m", "messages": [{"role": "user", "content": [
+                {"type": "document", "source": source}
+            ]}]})
+        };
+        let text = document(
+            serde_json::json!({"type": "text", "media_type": "text/plain", "data": "x".repeat(4_000_000)}),
+        );
+        assert!(body_requirement(&text) >= 1_000_000);
+        let params: ChatCompletionParams = serde_json::from_value(text.clone()).unwrap();
+        assert_eq!(
+            body_requirement(&text),
+            requirement(&estimate_input(&params))
+        );
+        let base64 = document(
+            serde_json::json!({"type": "base64", "media_type": "application/pdf", "data": "x".repeat(4_000_000)}),
+        );
+        assert!(body_requirement(&base64) < 10 * media_part_tokens());
     }
 
     #[test]

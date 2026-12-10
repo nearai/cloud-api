@@ -5,8 +5,9 @@ permissions:
 
 on:
   schedule:
-    # Thursday 00:00 UTC — promote frozen :staging → :prod
-    - cron: "0 0 * * 4"
+    # 00:00 UTC Tue-Sat = 16:00 Pacific standard time Mon-Fri (17:00 during
+    # daylight time) — promote frozen :staging → :prod
+    - cron: "0 0 * * 2-6"
   workflow_dispatch:
     inputs:
       target:

@@ -538,32 +538,35 @@ async fn the_admitted_cap_is_what_the_handler_forwards() {
     }
 }
 
-/// The audio upload is admitted with the model of its multipart form.
+/// The audio upload is admitted with the model of its multipart form, and a file above the
+/// extractor's own 2 MiB default (within the route's 25 MiB) is admitted and served as well.
 #[tokio::test]
 async fn an_audio_upload_is_admitted_with_the_model_of_its_form() {
     let stack = crate::usage_routes::stack().await;
     let (api_key, _) = stack.tenant("audioform").await;
-    let response = stack
-        .server
-        .post("/v1/audio/transcriptions")
-        .add_header("Authorization", format!("Bearer {api_key}"))
-        .multipart(
-            axum_test::multipart::MultipartForm::new()
-                .add_part(
-                    "file",
-                    axum_test::multipart::Part::bytes(vec![0u8; 1024])
-                        .file_name("test.mp3")
-                        .mime_type("audio/mpeg"),
-                )
-                .add_text("model", crate::usage_routes::AUDIO),
-        )
-        .await;
-    assert_eq!(response.status_code(), 200, "{}", response.text());
-    let admits = stack.cp.admit_requests_since(0).await;
-    assert_eq!(admits.len(), 1);
-    assert_eq!(admits[0].product, Product::Audio);
-    assert_eq!(admits[0].model, crate::usage_routes::AUDIO);
-    assert_eq!(admits[0].max_tokens, None);
+    for (round, size) in [1024usize, 3 * 1024 * 1024].into_iter().enumerate() {
+        let response = stack
+            .server
+            .post("/v1/audio/transcriptions")
+            .add_header("Authorization", format!("Bearer {api_key}"))
+            .multipart(
+                axum_test::multipart::MultipartForm::new()
+                    .add_part(
+                        "file",
+                        axum_test::multipart::Part::bytes(vec![0u8; size])
+                            .file_name("test.mp3")
+                            .mime_type("audio/mpeg"),
+                    )
+                    .add_text("model", crate::usage_routes::AUDIO),
+            )
+            .await;
+        assert_eq!(response.status_code(), 200, "{size}: {}", response.text());
+        let admits = stack.cp.admit_requests_since(0).await;
+        assert_eq!(admits.len(), round + 1);
+        assert_eq!(admits[round].product, Product::Audio);
+        assert_eq!(admits[round].model, crate::usage_routes::AUDIO);
+        assert_eq!(admits[round].max_tokens, None);
+    }
 }
 
 /// One id names the request everywhere: the admit call carries it, the usage record is keyed by

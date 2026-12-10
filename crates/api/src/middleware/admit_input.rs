@@ -8,10 +8,11 @@
 //! read, kept or sent.
 
 use axum::body::Body;
-use axum::extract::{FromRequest, Multipart, Request};
+use axum::extract::{DefaultBodyLimit, FromRequest, Multipart, Request};
 use axum::http::StatusCode;
 use cp_client::admit::Product;
 use serde::Deserialize;
+use tower::{Layer, ServiceExt};
 
 use crate::models::ErrorResponse;
 
@@ -355,7 +356,16 @@ async fn multipart_model(
         .header(axum::http::header::CONTENT_TYPE, content_type)
         .body(Body::from(body.clone()))
         .map_err(|_| malformed())?;
-    let mut form = Multipart::from_request(request, &())
+    // The extractor reads a 2 MiB limit unless the request carries a body-limit setting. The
+    // body was already capped to the route's own limit when it was buffered, so the parse runs
+    // under a layer that lifts the extractor's limit.
+    let parse =
+        tower::service_fn(
+            |request: Request| async move { Multipart::from_request(request, &()).await },
+        );
+    let mut form = DefaultBodyLimit::disable()
+        .layer(parse)
+        .oneshot(request)
         .await
         .map_err(|_| malformed())?;
     let mut model = None;
@@ -592,6 +602,33 @@ mod tests {
             .unwrap();
         assert_eq!(input.model, "org/whisper");
         assert_eq!(input.max_tokens, None);
+    }
+
+    /// A file part above the extractor's own 2 MiB default is read: the body was capped to
+    /// the route's limit before this parse.
+    #[tokio::test]
+    async fn a_multipart_upload_over_two_mib_is_read() {
+        let boundary = "XBOUNDARYX";
+        let mut raw = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n\
+             Content-Type: audio/wav\r\n\r\n"
+        )
+        .into_bytes();
+        raw.extend(std::iter::repeat_n(b'x', 3 * 1024 * 1024));
+        raw.extend(
+            format!(
+                "\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n\
+                 org/whisper\r\n--{boundary}--\r\n"
+            )
+            .into_bytes(),
+        );
+        let body = bytes::Bytes::from(raw);
+        let content_type = format!("multipart/form-data; boundary={boundary}");
+        let input = read(RouteFamily::AudioTranscription, Some(&content_type), &body)
+            .await
+            .unwrap();
+        assert_eq!(input.model, "org/whisper");
+        assert_eq!(input.input_bytes, body.len() as u64);
     }
 
     fn form(fields: &[(&str, &str)]) -> (String, bytes::Bytes) {

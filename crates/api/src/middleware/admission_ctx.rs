@@ -32,8 +32,9 @@ pub struct RequestAdmission {
     pub usage: Option<Arc<services::usage_sink::RequestUsage>>,
     /// Whether the request asked for a streamed response.
     pub streams: bool,
-    /// Whether the route's dispatch reports when its provider request goes out (chat and
-    /// text completions). A client that leaves one of these before that point stops the
+    /// Whether the route's dispatch reports when its provider request goes out (chat, text,
+    /// image generation, image edit, audio transcription and System One; embeddings, rerank
+    /// and score never mark dispatch). A client that leaves one of these before that point stops the
     /// request: the provider has charged nothing.
     pub reports_dispatch: bool,
 }

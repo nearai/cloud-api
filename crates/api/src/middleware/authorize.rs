@@ -326,7 +326,16 @@ fn request_admission(
         family.product(),
         input_tokens_est,
         stream,
-        matches!(family, RouteFamily::Chat | RouteFamily::Text),
+        // The routes whose dispatch reports when the provider request goes out.
+        matches!(
+            family,
+            RouteFamily::Chat
+                | RouteFamily::Text
+                | RouteFamily::ImageGeneration
+                | RouteFamily::ImageEdit
+                | RouteFamily::AudioTranscription
+                | RouteFamily::SystemOne
+        ),
     )
 }
 

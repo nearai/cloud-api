@@ -116,21 +116,16 @@ fn assert_one_final(record: &Value) {
 }
 
 /// The client leaves while the platform is still answering the catalog read that precedes the
-/// provider request: nothing was sent to the provider, so the request stops and nothing is
-/// billed.
-#[tokio::test]
-async fn a_cancel_before_dispatch_is_not_billed_and_never_reaches_the_provider() {
+/// provider request. The catalog answers late, but validly: a request that was not stopped
+/// would go on to the provider once it does. Returns the records published, after the wait
+/// that proves nothing went on.
+async fn leave_during_catalog_read(
+    stack: &Stack,
+    model: crate::cp::CatalogModelFixture,
+    request: axum_test::TestRequest,
+) -> Vec<Value> {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, ResponseTemplate};
-    let stack = Stack::start().await;
-    let (key, _) = stack.tenant("cancel-predispatch").await;
-    // The catalog answers late, but validly: a request that was not stopped would go on to the
-    // provider once it does.
-    let model = crate::cp::CatalogModelFixture::listed(
-        MODEL,
-        crate::stack::QWEN_INPUT_COST,
-        crate::stack::QWEN_OUTPUT_COST,
-    );
     stack
         .cp
         .mount(
@@ -144,8 +139,7 @@ async fn a_cancel_before_dispatch_is_not_billed_and_never_reaches_the_provider()
                 .with_priority(1),
         )
         .await;
-    let request = std::future::IntoFuture::into_future(stack.chat(&key, body(false)));
-    let mut request = Box::pin(request);
+    let mut request = Box::pin(std::future::IntoFuture::into_future(request));
     let waiting = async {
         for _ in 0..500 {
             if !stack
@@ -170,10 +164,53 @@ async fn a_cancel_before_dispatch_is_not_billed_and_never_reaches_the_provider()
     // The catalog has answered by now (the wait is longer than its delay): a request that
     // was not stopped would have reached the provider.
     tokio::time::sleep(Duration::from_millis(400)).await;
-    assert_eq!(stack.provider.chat_completion_call_count(), 0);
     assert_eq!(stack.published_exactly(1).await, records);
     crate::records::assert_not_billed(&records);
-    assert_no_cancel_counted(&stack);
+    assert_no_cancel_counted(stack);
+    records
+}
+
+/// Nothing was sent to the provider, so the request stops and nothing is billed.
+#[tokio::test]
+async fn a_cancel_before_dispatch_is_not_billed_and_never_reaches_the_provider() {
+    let stack = Stack::start().await;
+    let (key, _) = stack.tenant("cancel-predispatch").await;
+    let model = crate::cp::CatalogModelFixture::listed(
+        MODEL,
+        crate::stack::QWEN_INPUT_COST,
+        crate::stack::QWEN_OUTPUT_COST,
+    );
+    leave_during_catalog_read(&stack, model, stack.chat(&key, body(false))).await;
+    assert_eq!(stack.provider.chat_completion_call_count(), 0);
+}
+
+/// The same stop for an image request: four images are not generated for a client that left
+/// before anything was sent to the provider, and nothing is billed.
+#[tokio::test]
+async fn an_image_cancel_before_dispatch_is_not_billed_and_never_reaches_the_provider() {
+    const IMAGE: &str = "Qwen/Qwen-Image-2512";
+    let model = crate::cp::CatalogModelFixture::listed(IMAGE, 0, 0);
+    let stack = Stack::start_with(StackOptions {
+        models: vec![model.clone()],
+        ..StackOptions::default()
+    })
+    .await;
+    let (key, _) = stack.tenant("cancel-predispatch-image").await;
+    let request = stack.post(
+        &key,
+        "/v1/images/generations",
+        json!({"model": IMAGE, "prompt": "A sunset over mountains", "n": 4,
+               "response_format": "b64_json"}),
+    );
+    leave_during_catalog_read(&stack, model, request).await;
+    assert!(
+        stack
+            .provider
+            .tracing_calls()
+            .iter()
+            .all(|call| call.operation != "image_generation"),
+        "the provider generated images for a client that had left"
+    );
 }
 
 /// Before any response: the provider is still working when the client leaves, and then

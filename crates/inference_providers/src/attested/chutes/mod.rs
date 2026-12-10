@@ -196,11 +196,12 @@ pub struct Provider {
         >,
     >,
     // Each provider owns one chute and one immutable verifier policy snapshot.
-    verified: tokio::sync::Mutex<VerifiedInstances>,
+    verified: std::sync::Mutex<VerifiedInstances>,
 }
 
-type VerifiedInstances =
-    HashMap<(String, String), (std::time::Instant, verifier_port::VerifiedInstanceInfo)>;
+type Verification = (std::time::Instant, verifier_port::VerifiedInstanceInfo);
+type VerificationSlot = Arc<tokio::sync::Mutex<Option<Verification>>>;
+type VerifiedInstances = HashMap<(String, String), VerificationSlot>;
 /// Inference may reuse a successful verdict for 30 seconds from the evidence challenge.
 const VERIFICATION_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -452,7 +453,7 @@ impl Provider {
                 if invalidated {
                     self.verified
                         .lock()
-                        .await
+                        .unwrap()
                         .retain(|(id, _), _| id != instance_id);
                 }
                 tracing::warn!(
@@ -598,9 +599,28 @@ impl Provider {
             let inst = candidates[(start + off) % n];
             let e2e_pubkey = inst.e2e_pubkey.trim();
             let key = (inst.instance_id.clone(), e2e_pubkey.to_owned());
-            let mut verified = self.verified.lock().await;
-            verified.retain(|_, (started, _)| started.elapsed() < VERIFICATION_TTL);
-            let info = if let Some((_, info)) = verified.get(&key) {
+            let slot = {
+                let mut entries = self.verified.lock().unwrap();
+                if let Some(slot) = entries.get(&key) {
+                    slot.clone()
+                } else {
+                    entries.retain(|_, slot| {
+                        // Keep in-flight verifications and waiters attached to the same slot.
+                        Arc::strong_count(slot) > 1
+                            || slot.try_lock().is_ok_and(|value| {
+                                value.as_ref().is_some_and(|(started, _)| {
+                                    started.elapsed() < VERIFICATION_TTL
+                                })
+                            })
+                    });
+                    entries.entry(key).or_default().clone()
+                }
+            };
+            let mut verified = slot.lock().await;
+            let info = if let Some((_, info)) = verified
+                .as_ref()
+                .filter(|(started, _)| started.elapsed() < VERIFICATION_TTL)
+            {
                 info.clone()
             } else {
                 let (started, boot_nonce, response) = match &fresh_evidence {
@@ -628,7 +648,7 @@ impl Provider {
                     .await
                 {
                     Ok(info) => {
-                        verified.insert(key, (*started, info.clone()));
+                        *verified = Some((*started, info.clone()));
                         info
                     }
                     Err(e) => {

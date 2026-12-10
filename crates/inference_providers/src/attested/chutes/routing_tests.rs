@@ -639,9 +639,15 @@ async fn concurrent_requests_share_verification_until_expiry() {
     );
     assert_ne!(first.unwrap().nonce.token, second.unwrap().nonce.token);
     assert_eq!(verifier.calls.lock().unwrap().len(), 1);
-    for (started, _) in provider.verified.lock().await.values_mut() {
-        *started -= std::time::Duration::from_secs(31);
-    }
+    let slot = provider
+        .verified
+        .lock()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap()
+        .clone();
+    slot.lock().await.as_mut().unwrap().0 -= std::time::Duration::from_secs(31);
     provider.verify_and_prepare(&body, None).await.unwrap();
     assert_eq!(verifier.calls.lock().unwrap().len(), 2);
     assert_eq!(
@@ -654,4 +660,29 @@ async fn concurrent_requests_share_verification_until_expiry() {
             .count(),
         2
     );
+}
+
+#[tokio::test]
+async fn slow_verification_does_not_block_another_instance() {
+    let first = b64(&instance_keypair().1);
+    let second = b64(&instance_keypair().1);
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let verifier = Arc::new(RecordingVerifier {
+        pause_first: Some(barrier.clone()),
+        ..Default::default()
+    });
+    let (provider, _server) = fixture(&[("first", &first), ("second", &second)], verifier).await;
+    let body = json!({});
+    let (first_result, ()) =
+        tokio::join!(provider.verify_and_prepare(&body, Some(&first)), async {
+            barrier.wait().await;
+            let independent = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                provider.verify_and_prepare(&body, Some(&second)),
+            )
+            .await;
+            barrier.wait().await;
+            assert_eq!(independent.unwrap().unwrap().instance_id, "second");
+        });
+    assert_eq!(first_result.unwrap().instance_id, "first");
 }

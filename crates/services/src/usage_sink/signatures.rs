@@ -26,7 +26,9 @@ use uuid::Uuid;
 
 use super::installed;
 use crate::attestation::ports::AttestationRepository;
-use crate::attestation::{AttestationError, ChatSignature, SignatureKind, SignatureOwner};
+use crate::attestation::{
+    AttestationError, ChatSignature, SignatureKind, SignatureOwner, SignatureRequest,
+};
 
 pub const METRIC_SIGNATURE_STORED_DIRECTLY: &str = "cloud_api.usage_sink.signature_stored_directly";
 pub const METRIC_SIGNATURE_DROPPED: &str = "cloud_api.usage_sink.signature_dropped";
@@ -41,6 +43,10 @@ type Key = (Uuid, String);
 /// Most chats announced and not yet recorded that are remembered; the oldest is forgotten.
 const MAX_ANNOUNCED: usize = 8_192;
 
+/// Most answered chats whose request and attempt are remembered for their signature write;
+/// the oldest is forgotten.
+const MAX_SERVED: usize = 65_536;
+
 #[derive(Default)]
 struct State {
     /// Signatures routes are still producing, per (organization, chat id).
@@ -48,6 +54,9 @@ struct State {
     /// Chats a route announced it would sign, until their usage is recorded.
     announced: HashSet<Key>,
     announced_order: VecDeque<Key>,
+    /// The request and attempt each answered chat is billed under, per (organization, chat id).
+    served: HashMap<Key, SignatureRequest>,
+    served_order: VecDeque<Key>,
 }
 
 #[derive(Default)]
@@ -73,6 +82,34 @@ impl SignatureOutbox {
                 }
             }
         }
+    }
+
+    /// Notes the request and attempt the provider's answer `chat_id` is billed under.
+    pub(super) fn note_served(
+        &self,
+        organization_id: Uuid,
+        chat_id: &str,
+        request: SignatureRequest,
+    ) {
+        let mut state = self.state();
+        let key = (organization_id, chat_id.to_string());
+        if state.served.insert(key.clone(), request).is_none() {
+            state.served_order.push_back(key);
+            if state.served_order.len() > MAX_SERVED {
+                if let Some(oldest) = state.served_order.pop_front() {
+                    state.served.remove(&oldest);
+                }
+            }
+        }
+    }
+
+    /// The request and attempt `chat_id` is billed under, when its answer was noted.
+    fn served_request(&self, organization_id: Uuid, chat_id: &str) -> Option<SignatureRequest> {
+        let state = self.state();
+        state
+            .served
+            .get(&(organization_id, chat_id.to_string()))
+            .copied()
     }
 
     /// Notes that a signature for `chat_id` is stored or will not come.
@@ -221,10 +258,16 @@ impl AttestationRepository for SignatureQueueRepository {
             record_write(&router, started.elapsed(), outcome, failure_kind(&result));
             return result;
         }
+        // The write names the request and attempt of the usage event that bills this chat, so
+        // the platform can join them. A chat with none noted (a route that is not metered)
+        // names neither.
+        let request = router
+            .signatures
+            .served_request(owner.organization_id, chat_id);
         // The write comes first, so the signature exists when the response ends.
         let mut result = self
             .inner
-            .add_chat_signatures_bounded(owner, chat_id, signatures.clone())
+            .add_chat_signatures_bounded(owner, chat_id, signatures.clone(), request)
             .await;
         // One more attempt after a short, jittered pause, for a failure another attempt can
         // cure: not an open breaker, a refusal or a missing credential.
@@ -233,7 +276,7 @@ impl AttestationRepository for SignatureQueueRepository {
             tokio::time::sleep(Duration::from_millis(SIGNATURE_RETRY_PAUSE_MS + jitter)).await;
             result = self
                 .inner
-                .add_chat_signatures_bounded(owner, chat_id, signatures)
+                .add_chat_signatures_bounded(owner, chat_id, signatures, request)
                 .await;
         }
         let kind = match result {

@@ -2889,6 +2889,8 @@ impl InferenceProviderPool {
         chat_id: String,
         provider: Arc<dyn InferenceProvider + Send + Sync>,
     ) {
+        // The answer of this provider call is billed under the request's current attempt.
+        crate::usage_sink::note_served_chat(&chat_id);
         let mut mapping = self.chat_id_mapping.write().await;
         mapping.insert(chat_id.clone(), provider);
         tracing::debug!("Stored chat_id mapping: {}", chat_id);
@@ -5467,6 +5469,11 @@ impl InferenceProviderPool {
                 crate::attestation::SignatureKind::Gateway,
             )
         };
+        if !provider_signs {
+            // No chat-id mapping for a gateway-signed decision; its answer is still billed
+            // under the request's current attempt.
+            crate::usage_sink::note_served_chat(&decision_id);
+        }
         if provider_signs {
             // Providers may promote a pending request pin here. NEAR's System
             // One transport already pinned the successful response ID directly,

@@ -268,6 +268,7 @@ async fn every_signed_route_has_its_signature_at_the_platform_when_the_response_
     // missing; every write was a success on the first try.
     let messages = stack.published_exactly(routes.len()).await;
     messages.iter().for_each(assert_no_signature);
+    assert_writes_name_their_usage_event(&stack, &messages).await;
     let outcomes = metric_tags(&stack, WRITE_OUTCOME);
     let writes: usize = routes.iter().map(|r| r.writes).sum();
     assert_eq!(outcomes.len(), writes);
@@ -279,6 +280,42 @@ async fn every_signed_route_has_its_signature_at_the_platform_when_the_response_
     assert!(metric_tags(&stack, WRITE_SECONDS)
         .iter()
         .all(|tags| tags == &["outcome:ok"]));
+}
+
+/// Every signature write of a metered response names the `request_id` and `attempt` of the
+/// usage event that bills it, both or neither. The only writes with neither are the two
+/// Responses adapters' response signatures, stored under an id of their own.
+async fn assert_writes_name_their_usage_event(stack: &Stack, events: &[Value]) {
+    let writes = stack.cp.calls("PUT", "/v1/internal/chat-signatures").await;
+    let mut unnamed = 0;
+    let mut named = std::collections::HashSet::new();
+    for write in &writes {
+        let rows: Vec<Value> = serde_json::from_slice(&write.body).unwrap();
+        let ids: Vec<(Option<&str>, Option<u64>)> = rows
+            .iter()
+            .map(|row| (row["request_id"].as_str(), row["attempt"].as_u64()))
+            .collect();
+        match ids[0] {
+            (None, None) => {
+                assert!(ids.iter().all(|id| id == &(None, None)), "{rows:?}");
+                unnamed += 1;
+            }
+            (Some(request_id), Some(attempt)) => {
+                assert!(ids
+                    .iter()
+                    .all(|id| id == &(Some(request_id), Some(attempt))));
+                let event = events
+                    .iter()
+                    .find(|event| event["payload"]["request_id"] == request_id)
+                    .unwrap_or_else(|| panic!("no usage event for {request_id}"));
+                assert_eq!(event["payload"]["attempt"], attempt, "{event}");
+                named.insert(request_id.to_string());
+            }
+            other => panic!("request_id and attempt travel together: {other:?}"),
+        }
+    }
+    assert_eq!(unnamed, 2, "the Responses response signatures");
+    assert_eq!(named.len(), events.len(), "one named write per usage event");
 }
 
 #[tokio::test]

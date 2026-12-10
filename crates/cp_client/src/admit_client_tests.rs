@@ -309,6 +309,33 @@ async fn faults_open_the_breaker_and_an_open_breaker_makes_no_call() {
     assert_eq!(server.received_requests().await.unwrap().len(), before);
 }
 
+/// A breaker that opens on an attempt's own fault leaves the next attempt refused: the call
+/// still went out once, so the error keeps that fault and not `breaker_open`.
+#[tokio::test]
+async fn a_breaker_refusal_after_a_sent_attempt_keeps_the_sent_fault() {
+    let server = MockServer::start().await;
+    serve(&server, vec![ResponseTemplate::new(503)]).await;
+    let admit = admit_client(&server, tunables(1, 200, 2000));
+    // The test client opens after five consecutive failures: four are already counted.
+    for _ in 0..4 {
+        assert!(admit.admit(&call("m")).await.is_err());
+    }
+    let before = server.received_requests().await.unwrap().len();
+    let t = tunables(3, 200, 2000);
+    let admit = AdmitClient::new(
+        admit.client.clone(),
+        Arc::new(move || t),
+        INCARNATION.into(),
+    );
+    assert_eq!(
+        admit.admit(&call("m")).await.unwrap_err(),
+        AdmitError::Unavailable {
+            last_fault: "status"
+        }
+    );
+    assert_eq!(server.received_requests().await.unwrap().len(), before + 1);
+}
+
 /// The extra call for a lost answer is one attempt, whatever the attempt count, and sits
 /// outside the breaker: it is not held back by an open one and its faults are not counted.
 #[tokio::test]

@@ -74,7 +74,8 @@ pub enum AdmitError {
     /// The request breaks the contract's limits; nothing was sent.
     #[error("admit request is outside the contract")]
     InvalidRequest,
-    /// Every attempt faulted, or the budget ran out.
+    /// Every attempt faulted, or the budget ran out. `last_fault` is the last fault of a call
+    /// that was sent, or `breaker_open` when the breaker refused every attempt.
     #[error("admission unavailable")]
     Unavailable { last_fault: &'static str },
     /// An answer that is not a fault but cannot be used (an undecodable 200 or denial, an
@@ -188,6 +189,9 @@ impl AdmitClient {
             match self.attempt(&body, call.request_id, deadline, again).await {
                 Attempt::Decided(outcome) => return Ok(outcome),
                 Attempt::Unusable(kind, grant) => return Err(AdmitError::Unusable { kind, grant }),
+                // An attempt the open breaker refused sent nothing: it must not hide the
+                // fault of an earlier one that did go out.
+                Attempt::Fault("breaker_open") if last_fault != "budget" => {}
                 Attempt::Fault(kind) => last_fault = kind,
             }
         }

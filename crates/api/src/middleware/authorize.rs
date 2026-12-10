@@ -397,7 +397,7 @@ impl AdmitTask {
         match result {
             Err(error @ AdmitError::Unavailable { last_fault }) => {
                 let _ = answer.send(Err(error));
-                // An open breaker means no call went out, so nothing can be held.
+                // Only when the open breaker refused every attempt did no call go out.
                 if last_fault != "breaker_open" {
                     self.repeat().await;
                 }

@@ -90,7 +90,7 @@ async fn fixture(
         .mount(&server)
         .await;
     let provider = Provider::new(
-        Config::new("synthetic-test-key".into(), "upstream".into(), 5)
+        Config::new(uuid::Uuid::new_v4().to_string(), "upstream".into(), 5)
             .with_canonical_id("model")
             .with_streaming(true)
             .with_hosts(server.uri(), server.uri()),

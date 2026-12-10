@@ -371,7 +371,7 @@ struct AdmitTask {
     model: String,
     input_bytes: u64,
     max_tokens: Option<u32>,
-    input_tokens_est: u64,
+    input_tokens_est: Option<u64>,
     stream: bool,
 }
 
@@ -384,7 +384,7 @@ impl AdmitTask {
             model: &self.model,
             input_bytes: self.input_bytes,
             max_tokens: self.max_tokens,
-            input_tokens_est: Some(self.input_tokens_est),
+            input_tokens_est: self.input_tokens_est,
         };
         if again {
             self.admit.admit_again(&call).await

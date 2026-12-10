@@ -159,14 +159,18 @@ impl RequirementCounter {
         self.messages += fold.messages;
     }
 
+    /// Whether the body read is an E2EE v4 envelope: an `encrypted_request` and no messages.
+    /// The one rule that decides when [`Self::requirement`] counts the encrypted request.
+    pub fn is_encrypted_envelope(&self) -> bool {
+        self.encrypted_len.is_some() && self.messages == 0
+    }
+
     /// The estimate of the fields read: text at bytes/4, a part of unknown shape at its
     /// serialized bytes/3 (a conservative rule: more tokens per byte than text), a flat cost
     /// per media part and per message.
     pub fn requirement(mut self) -> u64 {
-        if self.messages == 0 {
-            if let Some(len) = self.encrypted_len {
-                self.counts.text += (len / 2).saturating_sub(128);
-            }
+        if let Some(len) = self.encrypted_len.filter(|_| self.messages == 0) {
+            self.counts.text += (len / 2).saturating_sub(128);
         }
         requirement(&InputEstimate {
             countable_tokens: (self.counts.text / 4 + self.counts.opaque / 3) as u64,

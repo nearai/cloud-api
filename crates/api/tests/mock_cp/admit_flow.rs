@@ -1170,6 +1170,7 @@ async fn an_e2ee_v4_request_may_use_the_long_tier_when_the_admit_answer_restrict
             AdmitAnswer::AllowWithLongContext(Box::new(admitted), false),
         )
         .await;
+    let mark = stack.cp.mark().await;
     let response = stack
         .chat(
             &api_key,
@@ -1182,6 +1183,10 @@ async fn an_e2ee_v4_request_may_use_the_long_tier_when_the_admit_answer_restrict
         .await;
     assert_eq!(response.status_code(), 200, "{}", response.text());
     assert_eq!(long.chat_completion_call_count(), 1);
+    // The gateway cannot see the size of the encrypted request: admission gets no estimate.
+    let admits = stack.cp.admit_requests_since(mark).await;
+    assert_eq!(admits.len(), 1);
+    assert_eq!(admits[0].input_tokens_est, None);
 }
 
 /// `/v1/messages` admits a bare model name under the name its handler serves: `anthropic/`

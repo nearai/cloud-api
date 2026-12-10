@@ -121,8 +121,8 @@ pub struct AdmitInput {
     pub input_bytes: u64,
     pub max_tokens: Option<u32>,
     /// The tokens the request needs from the context window, estimated from the body as the
-    /// long-context check estimated it (`body_requirement`).
-    pub input_tokens_est: u64,
+    /// long-context check estimated it (`body_requirement`). `None` for an E2EE v4 envelope.
+    pub input_tokens_est: Option<u64>,
     /// Whether the body asked for a streamed response (`"stream": true`). Read only to say
     /// where a cancelled request was; it changes nothing the request does.
     pub stream: bool,
@@ -138,8 +138,9 @@ struct ModelHead {
     max_output_tokens: Limit,
     n: Limit,
     stream: bool,
-    /// The estimate of the counted fields (`body_requirement`'s rules).
-    tokens: u64,
+    /// The estimate of the counted fields (`body_requirement`'s rules); `None` for an E2EE v4
+    /// envelope.
+    tokens: Option<u64>,
 }
 
 /// The keys of the body the head reads.
@@ -235,7 +236,14 @@ impl<'de> Deserialize<'de> for ModelHead {
                     max_output_tokens: max_output_tokens.unwrap_or(Limit::Absent),
                     n: n.unwrap_or(Limit::Absent),
                     stream: stream.unwrap_or(false),
-                    tokens: counter.requirement(),
+                    // Accepted gap: the gateway cannot see the plaintext size of an E2EE v4
+                    // request, so it sends no input estimate and admission does not apply
+                    // context-length limits to it.
+                    tokens: if counter.is_encrypted_envelope() {
+                        None
+                    } else {
+                        Some(counter.requirement())
+                    },
                 })
             }
         }
@@ -483,7 +491,7 @@ pub async fn read(
                     services::inference_provider_pool::body_requirement(&serde_json::Value::Null)
                 }
             };
-            (model, None, est, false)
+            (model, None, Some(est), false)
         }
         None => {
             // The JSON extractor's own wording, in the envelope the routes give it. A
@@ -623,11 +631,11 @@ mod tests {
         let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(
             input.input_tokens_est,
-            services::inference_provider_pool::body_requirement(
+            Some(services::inference_provider_pool::body_requirement(
                 &serde_json::json!({"messages": value["messages"]})
-            )
+            ))
         );
-        assert!(input.input_tokens_est > 0);
+        assert!(input.input_tokens_est.unwrap() > 0);
 
         let responses = bytes::Bytes::from(r#"{"model":"m","max_output_tokens":9}"#);
         let input = read(RouteFamily::Responses, None, &responses)
@@ -817,6 +825,7 @@ mod tests {
             .await
             .unwrap()
             .input_tokens_est
+            .unwrap()
         };
         assert_eq!(estimate(small.to_string()).await, estimate(big).await);
     }
@@ -1025,8 +1034,28 @@ mod tests {
             .unwrap();
         assert_eq!(
             input.input_tokens_est,
-            services::inference_provider_pool::body_requirement(&body)
+            Some(services::inference_provider_pool::body_requirement(&body))
         );
-        assert!(input.input_tokens_est > 0);
+        assert!(input.input_tokens_est.unwrap() > 0);
+    }
+
+    /// An E2EE v4 envelope (an `encrypted_request` and no messages) carries no input estimate;
+    /// the body size and the output cap read as they do for any body.
+    #[tokio::test]
+    async fn an_encrypted_v4_envelope_has_no_input_estimate() {
+        let envelope = serde_json::json!({"model": "m", "encrypted_request": "ab".repeat(500)});
+        let raw = envelope.to_string();
+        let input = read_json(RouteFamily::Chat, &raw).await.unwrap();
+        assert_eq!(input.input_tokens_est, None);
+        assert_eq!(input.input_bytes, raw.len() as u64);
+        assert_eq!(input.max_tokens, None);
+
+        let plain = read_json(
+            RouteFamily::Chat,
+            r#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#,
+        )
+        .await
+        .unwrap();
+        assert!(plain.input_tokens_est.is_some());
     }
 }

@@ -167,7 +167,7 @@ fn input(family: RouteFamily) -> AdmitInput {
         model: "org/model".into(),
         input_bytes: 10,
         max_tokens: None,
-        input_tokens_est: 3,
+        input_tokens_est: Some(3),
         stream: false,
     }
 }

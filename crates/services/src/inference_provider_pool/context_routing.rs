@@ -350,15 +350,32 @@ const MEDIA_PART_TYPES: [&str; 9] = [
     "video_url",
 ];
 
-/// The length of the text a document part carries inline (`source` of type `text`). The
-/// engine renders it as prompt text, so it counts as text, not as one flat media part;
-/// base64 and URL sources keep the flat media cost.
+/// The length of the text a document part carries inline: a `source` of type `text` (its
+/// `data`) or of type `content` (its text blocks, or a plain string). The engine renders it
+/// as prompt text, so it counts as text, not as one flat media part; base64 and URL sources,
+/// and a `content` source without text, keep the flat media cost.
 fn text_source_len(part: &serde_json::Value) -> Option<usize> {
     let source = part.get("source")?;
-    if source.get("type").and_then(|t| t.as_str()) != Some("text") {
-        return None;
+    match source.get("type").and_then(|t| t.as_str()) {
+        Some("text") => source.get("data").and_then(|d| d.as_str()).map(str::len),
+        Some("content") => match source.get("content")? {
+            serde_json::Value::String(s) => Some(s.len()),
+            serde_json::Value::Array(blocks) => {
+                let mut total = 0;
+                let mut any = false;
+                for text in blocks
+                    .iter()
+                    .filter_map(|block| block.get("text").and_then(|t| t.as_str()))
+                {
+                    total += text.len();
+                    any = true;
+                }
+                any.then_some(total)
+            }
+            _ => None,
+        },
+        _ => None,
     }
-    source.get("data").and_then(|d| d.as_str()).map(str::len)
 }
 
 /// What [`body_requirement`] has counted so far.
@@ -878,6 +895,16 @@ mod tests {
             serde_json::json!({"type": "base64", "media_type": "application/pdf", "data": "x".repeat(4_000_000)}),
         );
         assert!(body_requirement(&base64) < 10 * media_part_tokens());
+        // A `content` source counts the text of its blocks, in both estimates.
+        let content = document(serde_json::json!({"type": "content", "content": [
+            {"type": "text", "text": "x".repeat(2_000_000)},
+            {"type": "text", "text": "y".repeat(2_000_000)}]}));
+        assert!(body_requirement(&content) >= 1_000_000);
+        let params: ChatCompletionParams = serde_json::from_value(content.clone()).unwrap();
+        assert_eq!(
+            body_requirement(&content),
+            requirement(&estimate_input(&params))
+        );
     }
 
     #[test]

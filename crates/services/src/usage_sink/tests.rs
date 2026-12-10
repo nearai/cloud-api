@@ -152,6 +152,7 @@ fn usage_built(body: &str) -> Built {
         org_id: Uuid::nil(),
         usage: true,
         is_final: true,
+        bills: true,
     }
 }
 
@@ -235,6 +236,7 @@ async fn telemetry_is_never_spilled_and_never_fails_its_request() {
         destination: Destination::Telemetry,
         usage: false,
         is_final: false,
+        bills: false,
         ..usage_built("telemetry-bytes")
     };
     assert!(installed.router.publish(&telemetry).await.is_err());

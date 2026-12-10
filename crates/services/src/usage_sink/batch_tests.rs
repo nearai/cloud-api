@@ -168,6 +168,7 @@ fn built(body: &str) -> Built {
         org_id: uuid::Uuid::nil(),
         usage: false,
         is_final: false,
+        bills: false,
     }
 }
 

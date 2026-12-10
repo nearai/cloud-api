@@ -467,6 +467,9 @@ pub struct Built {
     pub usage: bool,
     /// Whether this is the request's `final` usage record.
     pub is_final: bool,
+    /// Whether this record bills something (a usage record whose status is not `not_billed`).
+    /// A final that bills nothing does not confirm that the request was billed.
+    pub bills: bool,
 }
 
 /// A usage record, built and decoded.
@@ -705,6 +708,7 @@ pub fn usage_record_floored(
     let mut header = producer.header(EventType::Usage, org_id, partition_key, occurred_at);
     header.emitted_at = now();
     let destination = Destination::of_topic(topic_for(&payload.admission));
+    let payload_bills = payload.status != UsageStatus::NotBilled;
     let record = UsageRecord { header, payload };
     let body = encode(RecordKind::Usage, &record)?;
     Ok(BuiltUsage {
@@ -716,6 +720,7 @@ pub fn usage_record_floored(
             org_id,
             usage: true,
             is_final,
+            bills: payload_bills,
         },
         record,
         unpriced,
@@ -817,6 +822,7 @@ pub fn companion_record(
         org_id,
         usage: true,
         is_final: true,
+        bills: true,
     })
 }
 
@@ -897,6 +903,7 @@ pub fn external_report_record(
         org_id: report.org_id,
         usage: true,
         is_final: true,
+        bills: true,
     })
 }
 
@@ -973,6 +980,7 @@ pub fn telemetry_record(
         org_id,
         usage: false,
         is_final: false,
+        bills: false,
     })
 }
 

@@ -381,6 +381,7 @@ async fn an_unpriced_meter_is_published_and_counted_by_meter_and_model() {
 async fn a_final_that_cannot_be_built_is_replaced_by_a_not_billed_final() {
     let installed = install_sink(1);
     let usage = RequestUsage::new(installed.router.clone(), facts(1, 0, Tier::Headroom));
+    let mut watch = installed.router.watch(usage.request_id());
     let mut measured = chat_usage(10, 5);
     measured.model_id = "not a catalog id".into();
     assert!(matches!(
@@ -388,6 +389,11 @@ async fn a_final_that_cannot_be_built_is_replaced_by_a_not_billed_final() {
         Err(RecordError::Build(BuildError::Manifest(_)))
     ));
     let published = usage_records(&installed.sink, 1).await;
+    // The fallback final is published, but it bills nothing: it does not confirm billing.
+    assert_eq!(
+        watch.wait(Duration::from_secs(1)).await,
+        Err(crate::usage_sink::WatchError::Failed)
+    );
     assert_eq!(published.len(), 1);
     assert_eq!(published[0].payload.status, UsageStatus::NotBilled);
     assert!(published[0].payload.admission.is_final);

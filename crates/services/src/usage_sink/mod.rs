@@ -396,7 +396,11 @@ impl UsageSinkRouter {
         let results = futures::future::join_all(records.iter().map(|built| async move {
             let result = self.publish(built).await;
             if built.is_final {
-                self.outcomes.report(built.request_id, result.is_ok());
+                // A final that bills nothing (the `not_billed` one sent when the measured
+                // final could not be built, or when a request ends with no usage) does not
+                // confirm that the request was billed.
+                self.outcomes
+                    .report(built.request_id, result.is_ok() && built.bills);
             }
             (built.usage, result)
         }))

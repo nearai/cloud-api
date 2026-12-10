@@ -268,22 +268,18 @@ impl ChutesClient {
         chute_id: &str,
         boot_nonce: &str,
     ) -> Result<reqwest::Response, ChutesClientError> {
-        use sha2::{Digest, Sha256};
         use std::collections::HashMap;
         use std::sync::{LazyLock, Mutex};
         use std::time::{Duration, Instant};
-        // Evidence requests to the same host using the same credential share quota,
+        // The upstream evidence limit is shared across chutes and credentials,
         // including requests from separately constructed provider instances.
-        type Cooldowns = HashMap<(String, Option<[u8; 32]>), (Instant, Duration)>;
+        type Cooldowns = HashMap<String, (Instant, Duration)>;
         static COOLDOWNS: LazyLock<Mutex<Cooldowns>> = LazyLock::new(Default::default);
-        let scope = (
-            self.api_base.clone(),
-            self.api_key.as_ref().map(|key| Sha256::digest(key).into()),
-        );
+        let scope = self.api_base.trim_end_matches('/');
         {
             let mut cooldowns = COOLDOWNS.lock().unwrap();
             cooldowns.retain(|_, (start, wait)| start.elapsed() < *wait);
-            if let Some((start, wait)) = cooldowns.get(&scope) {
+            if let Some((start, wait)) = cooldowns.get(scope) {
                 let left = wait.saturating_sub(start.elapsed());
                 return Err(ChutesClientError::EvidenceRateLimited(
                     left.as_secs() + u64::from(left.subsec_nanos() != 0),
@@ -315,14 +311,14 @@ impl ChutesClient {
                             })
                         })
                 })
-                .unwrap_or(std::time::Duration::from_secs(2));
+                .unwrap_or(Duration::from_secs(60));
             let mut cooldowns = COOLDOWNS.lock().unwrap();
             let remaining = cooldowns
-                .get(&scope)
+                .get(scope)
                 .map(|(start, wait)| wait.saturating_sub(start.elapsed()))
                 .unwrap_or_default();
             let delay = delay.max(remaining);
-            cooldowns.insert(scope, (Instant::now(), delay));
+            cooldowns.insert(scope.to_owned(), (Instant::now(), delay));
             return Err(ChutesClientError::EvidenceRateLimited(
                 delay.as_secs() + u64::from(delay.subsec_nanos() != 0),
             ));

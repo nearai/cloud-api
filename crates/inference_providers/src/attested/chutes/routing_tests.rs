@@ -67,7 +67,7 @@ async fn fixture(
     instances: &[(&str, &str)],
     verifier: Arc<RecordingVerifier>,
 ) -> (Provider, MockServer) {
-    let server = MockServer::start().await;
+    let server = MockServer::builder().start().await;
     Mock::given(method("GET"))
         .and(path("/v1/models"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -90,7 +90,7 @@ async fn fixture(
         .mount(&server)
         .await;
     let provider = Provider::new(
-        Config::new(uuid::Uuid::new_v4().to_string(), "upstream".into(), 5)
+        Config::new("synthetic-test-key".into(), "upstream".into(), 5)
             .with_canonical_id("model")
             .with_streaming(true)
             .with_hosts(server.uri(), server.uri()),
@@ -678,4 +678,30 @@ async fn evidence_reports_and_inference_share_retry_after() {
         provider.client.fetch_public_evidence("chute", "new").await,
         Err(client::ChutesClientError::EvidenceRateLimited(1..=30))
     ));
+}
+
+#[tokio::test]
+async fn missing_retry_after_shares_a_window_across_credentials() {
+    let server = MockServer::builder().start().await;
+    Mock::given(method("GET"))
+        .and(path("/chutes/a/evidence"))
+        .respond_with(ResponseTemplate::new(429))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let client = ChutesClient::new("first".into(), 5)
+        .unwrap()
+        .with_hosts(server.uri(), server.uri());
+    let other = ChutesClient::public(5)
+        .unwrap()
+        .with_hosts(server.uri(), server.uri());
+    assert!(matches!(
+        client.fetch_evidence("a", "one").await,
+        Err(ChutesClientError::EvidenceRateLimited(60))
+    ));
+    assert!(matches!(
+        other.fetch_public_evidence("b", "two").await,
+        Err(ChutesClientError::EvidenceRateLimited(1..=60))
+    ));
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
 }

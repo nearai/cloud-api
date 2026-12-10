@@ -30,7 +30,7 @@ use crate::organization_model_filter::OrganizationModelFilterSource;
 /// pagination is pointless and the result rarely changes, so we cache it
 /// in-process for a short window and invalidate explicitly on admin writes
 /// (see `invalidate_models_cache`).
-const MODELS_LIST_CACHE_TTL_SECS: u64 = 300;
+pub const MODELS_LIST_CACHE_TTL_SECS: u64 = 300;
 const BACKEND_MODEL_METADATA_FETCH_TIMEOUT_SECS: u64 = 5;
 
 /// Capacity for the model-list cache. We only ever store one entry

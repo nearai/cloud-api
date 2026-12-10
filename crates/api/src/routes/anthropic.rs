@@ -35,7 +35,6 @@ use inference_providers::{
     anthropic_raw::AnthropicRawBody, AnthropicRawEndpoint, AnthropicRawError, AnthropicRawHeaders,
     AnthropicRawRequest, AnthropicRawResponse,
 };
-use services::completions::hash_inference_id_to_uuid;
 use services::completions::ports::{CompletionError, ConcurrentRequestGuard};
 use services::models::{ModelCaller, ModelWithPricing, ModelsError, ModelsServiceTrait};
 use services::usage::{
@@ -55,7 +54,7 @@ const MAX_SSE_USAGE_LINE_BYTES: usize = 256 * 1024;
 /// Cap on bytes buffered while waiting for `message_start` to reveal the
 /// provider message id at stream start. The id normally arrives in the first
 /// few hundred bytes; past the cap the response streams without an
-/// `inference-id` header rather than stalling or buffering unbounded.
+/// message id rather than stalling or buffering unbounded.
 const MAX_STREAM_ID_PEEK_BYTES: usize = 64 * 1024;
 /// Elapsed-time bound on the same peek. The provider timeout covers only
 /// connection setup, not body reads, so an upstream that stalls (or drips
@@ -181,15 +180,15 @@ impl NativeUsage {
             .min(input_tokens.saturating_sub(self.cache_read_tokens_for_billing()))
     }
 
-    /// Billing lookup key for /v1/billing/costs: the same deterministic hash
-    /// of the provider message id that the OpenAI-compatible plane stores and
-    /// exposes via the `inference-id` header. `None` when the upstream
+    /// Usage-record key: the same deterministic hash of the provider message
+    /// id that the OpenAI-compatible plane stores. The `inference-id` response
+    /// header is the request id, not this key. `None` when the upstream
     /// response carried no id (the usage record then falls back to a random
     /// UUID so the row still exists, but it is not client-correlatable).
     fn inference_id(&self) -> Option<Uuid> {
         self.provider_request_id
             .as_deref()
-            .map(hash_inference_id_to_uuid)
+            .map(services::usage::database_row_id)
     }
 }
 
@@ -205,8 +204,8 @@ struct NativeBillingContext {
     provider_attribution: ProviderAttribution,
     cache_write_cost_per_token: i64,
     estimate_incomplete_streams: bool,
-    /// The id minted for this request's usage record when it goes to the queue sink.
-    minted_inference_id: Option<Uuid>,
+    /// The admitted request's usage, when it goes to the usage destination.
+    usage_ticket: Option<services::usage_sink::UsageTicket>,
     /// Canonical name of the model that served the request.
     model_name: String,
 }
@@ -422,7 +421,7 @@ fn spawn_native_usage_recording(
     let task_handle = handle.clone();
     // A record published to the queue keeps the stream cap of the chat path, so its
     // attempts are not cut short; a database write keeps its short one.
-    let cap = if context.minted_inference_id.is_some() {
+    let cap = if context.usage_ticket.is_some() {
         Duration::from_secs(30)
     } else {
         Duration::from_secs(2)
@@ -494,8 +493,8 @@ impl Drop for NativeUsageStream {
 
 impl NativeUsageStream {
     /// Read leading upstream bytes until the SSE parser sees the
-    /// `message_start` id, so the response can expose the same `inference-id`
-    /// header as the OpenAI-compatible plane before the body starts. Peeked
+    /// `message_start` id, so the usage key is known before the body starts.
+    /// Peeked
     /// bytes (and a terminal error, if one arrives) land in `self.prelude`
     /// for verbatim replay to the client.
     ///
@@ -772,7 +771,7 @@ async fn handle_request(
         provider_attribution: served.provider_attribution,
         cache_write_cost_per_token: seed.cache_write_cost_per_token,
         estimate_incomplete_streams: app_state.config.usage_estimate_incomplete_streams,
-        minted_inference_id: services::usage_sink::mint(),
+        usage_ticket: services::usage_sink::ticket(),
         model_name: model.model_name.clone(),
     });
 
@@ -1242,24 +1241,16 @@ async fn build_upstream_response(
             }
         };
         let reason = usage.stop_reason.clone().unwrap_or(StopReason::Incomplete);
-        let inference_id = services::usage_sink::exposed_id(
-            billing.as_ref().and_then(|b| b.minted_inference_id),
-            usage.inference_id(),
-        );
+        let inference_id = billing
+            .as_ref()
+            .and_then(|b| b.usage_ticket.as_ref())
+            .map(|ticket| ticket.request_id());
         let message_id = usage.provider_request_id.clone();
         let response_hash = signatures::body_hash(&bytes);
         // Once a full response has arrived, cancellation must not interrupt
         // billing or receipt storage. Only hashes/IDs enter the signing task.
         let finalized = tokio::spawn(services::detached::track(async move {
-            // With a usage queue the receipt is stored first: it leaves in the usage
-            // message of this response.
-            let receipts_first = services::usage_sink::carries_signatures();
             let mut receipt = signing.zip(message_id);
-            if receipts_first {
-                if let Some((signing, id)) = receipt.take() {
-                    signing.store(id, response_hash.clone()).await;
-                }
-            }
             if let Some(billing) = billing {
                 record_native_usage(billing, usage, reason).await?;
             }
@@ -1301,7 +1292,10 @@ async fn build_upstream_response(
         return response_from_bytes(status, upstream.headers, bytes, alias_from, inference_id);
     }
 
-    let minted_inference_id = billing.as_ref().and_then(|b| b.minted_inference_id);
+    let request_usage_id = billing
+        .as_ref()
+        .and_then(|b| b.usage_ticket.as_ref())
+        .map(|ticket| ticket.request_id());
     let mut inference_id = None;
     let body = if status.is_success() && endpoint == AnthropicRawEndpoint::Messages && stream {
         // Construct the billing-owning stream before the first await so a
@@ -1322,11 +1316,8 @@ async fn build_upstream_response(
             outcome.disarm();
         }
         let _ = tokio::time::timeout(STREAM_ID_PEEK_TIMEOUT, usage_stream.peek_message_id()).await;
-        inference_id = services::usage_sink::exposed_id(
-            minted_inference_id,
-            usage_stream.parser.usage.inference_id(),
-        );
-        if inference_id.is_none() {
+        inference_id = request_usage_id;
+        if usage_stream.parser.usage.provider_request_id.is_none() {
             tracing::warn!(
                 "Native Anthropic stream did not reveal a message id before response start"
             );
@@ -1407,13 +1398,12 @@ async fn record_native_usage(
         return Ok(());
     }
 
-    // Key the usage row by the deterministic hash of the provider message id
-    // (also exposed as the `inference-id` response header) so data-plane
-    // clients can look the request up via /v1/billing/costs, exactly like the
-    // OpenAI-compatible plane. Random fallback keeps the row when the
-    // upstream response carried no id.
+    // The request id when the usage goes to the usage destination; a process with none keys
+    // its database row by the provider message id (a random id when it has none).
     let inference_id = context
-        .minted_inference_id
+        .usage_ticket
+        .as_ref()
+        .map(|ticket| ticket.request_id())
         .or_else(|| usage.inference_id())
         .unwrap_or_else(Uuid::new_v4);
     let request = RecordUsageServiceRequest {
@@ -1443,7 +1433,7 @@ async fn record_native_usage(
     services::usage_sink::record(
         context.usage_service.as_ref(),
         request,
-        context.minted_inference_id,
+        context.usage_ticket,
         &context.model_name,
     )
     .await
@@ -1996,7 +1986,7 @@ redact-thinking-2026-02-12";
         .unwrap();
         assert_eq!(
             usage.inference_id(),
-            Some(hash_inference_id_to_uuid("msg_1"))
+            Some(services::usage::database_row_id("msg_1"))
         );
 
         let no_id =
@@ -2006,7 +1996,7 @@ redact-thinking-2026-02-12";
 
     #[test]
     fn responses_expose_the_inference_id_header_when_known() {
-        let inference_id = hash_inference_id_to_uuid("msg_header");
+        let inference_id = services::usage::database_row_id("msg_header");
         let response = response_from_bytes(
             StatusCode::OK,
             HeaderMap::new(),
@@ -2056,7 +2046,7 @@ redact-thinking-2026-02-12";
 
         assert_eq!(
             stream.parser.usage.inference_id(),
-            Some(hash_inference_id_to_uuid("msg_stream"))
+            Some(services::usage::database_row_id("msg_stream"))
         );
         assert!(!stream.inner_done);
 
@@ -2216,7 +2206,7 @@ redact-thinking-2026-02-12";
             provider_attribution: ProviderAttribution::default(),
             cache_write_cost_per_token: 0,
             estimate_incomplete_streams: true,
-            minted_inference_id: None,
+            usage_ticket: None,
             model_name: "claude-test".to_string(),
         }
     }
@@ -2296,7 +2286,7 @@ redact-thinking-2026-02-12";
         assert_eq!(recorded.budget_id, budget_id);
         assert_eq!(
             recorded.inference_id,
-            Some(hash_inference_id_to_uuid("msg_stream"))
+            Some(services::usage::database_row_id("msg_stream"))
         );
         assert_eq!(recorded.provider_request_id.as_deref(), Some("msg_stream"));
         assert_eq!(recorded.stop_reason, Some(StopReason::Completed));
@@ -2305,23 +2295,62 @@ redact-thinking-2026-02-12";
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_queue_sink_stream_exposes_and_publishes_the_minted_id() {
+    async fn a_published_stream_records_under_its_request_id() {
         let sink = Arc::new(services::usage_sink::MemorySink::default());
         services::usage_sink::install_from_config(
             services::usage_sink::UsageSinkConfig {
                 max_attempts: 2,
-                queue_url: "queue-location".into(),
+                topics: services::usage_sink::TopicArns {
+                    usage: "usage-topic".into(),
+                    usage_priority: "usage-priority-topic".into(),
+                    telemetry: "telemetry-topic".into(),
+                },
+                spill_queue_url: "spill-location".into(),
                 credentials_url: "http://127.0.0.1:9912".into(),
                 region: "us-east-1".into(),
+                test_endpoint_url: None,
+                producer: services::usage_sink::Producer::new(
+                    "dev",
+                    "api-test",
+                    "api-test",
+                    &"0".repeat(40),
+                )
+                .unwrap(),
+                drain: std::time::Duration::from_secs(60),
             },
+            sink.clone(),
             sink.clone(),
             Arc::new(services::metrics::capturing::CapturingMetricsService::new()),
         );
         let usage_service = Arc::new(RecordingUsageService::default());
         let mut context = billing_context(usage_service.clone());
         context.budget_id = None;
-        let minted = services::usage_sink::mint().expect("a usage queue is installed");
-        context.minted_inference_id = Some(minted);
+        let request_id = Uuid::now_v7();
+        let allowed: cp_client::admit::AdmitAllowed = serde_json::from_value(serde_json::json!({
+            "decision": "allow", "status": "ok", "tier": "headroom",
+            "org_id": context.organization_id.to_string(),
+            "api_key_id": context.api_key_id.to_string(),
+            "identity": {"workspace_id": context.workspace_id.to_string(),
+                "created_by_user_id": Uuid::nil().to_string()},
+            "admission": {"est_micro": 10, "est_tokens": 10, "dp": "dp1", "scopes": [],
+                "prices": [[{"meter": "input_tokens", "price_per_m_nano": 1000},
+                            {"meter": "output_tokens", "price_per_m_nano": 2000}]]},
+            "route": [{"provider_id": "p", "provider_type": "vllm", "upstream_model": "m",
+                "endpoint_ref": "f", "price_idx": 0}],
+            "catalog_version": 1, "request_id": request_id.to_string(),
+        }))
+        .unwrap();
+        let usage = services::usage_sink::request_usage(services::usage_sink::AdmissionFacts {
+            started: std::time::Instant::now(),
+            request_id,
+            first_attempt: 0,
+            product: cp_client::admit::Product::Chat,
+            allowed,
+        });
+        context.usage_ticket = services::usage_sink::with_request_usage(usage, async {
+            services::usage_sink::ticket()
+        })
+        .await;
         let mut stream = usage_stream_over(
             vec![
                 Ok(Bytes::from_static(
@@ -2334,11 +2363,6 @@ redact-thinking-2026-02-12";
             Some(context),
         );
         stream.peek_message_id().await;
-        // The header id: the minted one wins over the id derived from the message id.
-        assert_eq!(
-            services::usage_sink::exposed_id(Some(minted), stream.parser.usage.inference_id()),
-            Some(minted)
-        );
 
         use futures_util::StreamExt as _;
         let mut stream = Box::pin(stream);
@@ -2346,17 +2370,23 @@ redact-thinking-2026-02-12";
             item.unwrap();
         }
         drop(stream);
+        let usage_topic = services::usage_sink::Destination::Usage;
         for _ in 0..100 {
-            if !sink.sent().is_empty() {
+            if !sink.sent_to(usage_topic).is_empty() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        let sent = sink.sent();
+        let sent = sink.sent_to(usage_topic);
         assert_eq!(sent.len(), 1);
-        let message: serde_json::Value = serde_json::from_str(&sent[0]).unwrap();
-        assert_eq!(message["usage"]["inference_id"], minted.to_string());
-        assert_eq!(message["usage"]["id"], "msg_stream");
+        let record: serde_json::Value = serde_json::from_str(&sent[0]).unwrap();
+        assert_eq!(record["payload"]["request_id"], request_id.to_string());
+        assert_eq!(record["payload"]["meters"][0]["qty"], 4);
+        assert_eq!(record["payload"]["meters"][1]["qty"], 9);
+        assert!(
+            !sent[0].contains("msg_stream"),
+            "no provider id in a record"
+        );
         assert!(usage_service.records.lock().unwrap().is_empty());
         services::usage_sink::uninstall();
     }
@@ -2452,7 +2482,7 @@ redact-thinking-2026-02-12";
         assert_eq!(recorded.budget_id, budget_id);
         assert_eq!(
             recorded.inference_id,
-            Some(hash_inference_id_to_uuid("msg_stream"))
+            Some(services::usage::database_row_id("msg_stream"))
         );
         assert_eq!(recorded.stop_reason, Some(StopReason::ProviderError));
         assert_eq!(recorded.input_tokens, 4);

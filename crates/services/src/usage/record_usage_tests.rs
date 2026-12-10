@@ -9,19 +9,11 @@ use std::sync::Mutex;
 /// Captures the persisted request and echoes it back as an inserted row.
 #[derive(Default)]
 struct CapturingUsageRepository {
-    admissions: Mutex<Vec<budget::BudgetReservation>>,
     requests: Mutex<Vec<RecordUsageDbRequest>>,
 }
 
 #[async_trait::async_trait]
 impl UsageRepository for CapturingUsageRepository {
-    async fn admit_budget(
-        &self,
-        reservation: &budget::BudgetReservation,
-    ) -> Result<(), UsageError> {
-        self.admissions.lock().unwrap().push(reservation.clone());
-        Ok(())
-    }
     async fn record_usage(&self, request: RecordUsageDbRequest) -> anyhow::Result<UsageLogEntry> {
         let entry = UsageLogEntry {
             id: Uuid::new_v4(),

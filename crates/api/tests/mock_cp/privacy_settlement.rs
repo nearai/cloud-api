@@ -1,7 +1,7 @@
 //! Error mapping and usage settlement for `/v1/privacy/classify` and `/v1/privacy/redact`,
 //! driven through scripted upstream outcomes (`MockProvider::set_privacy_classify_override`).
 //! Each case pins the client-visible status and error, or the `input_tokens` of the one usage
-//! message published, for one upstream shape.
+//! record published, for one upstream shape.
 
 use crate::common::E2E_PRIVACY_FILTER_MODEL_NAME as FILTER;
 use crate::cp::CatalogModelFixture;
@@ -108,7 +108,8 @@ async fn an_upstream_http_error_maps_to_the_clients_status_and_is_not_billed() {
             );
         }
     }
-    stack.published_exactly(0).await;
+    // Each admitted request ended with nothing billed: one `not_billed` final each.
+    crate::records::assert_not_billed(&stack.published_exactly(20).await);
 }
 
 /// An overloaded filter (503) is a 429 with a `Retry-After`: the filter's own value when it
@@ -150,7 +151,7 @@ async fn an_overloaded_filter_is_429_with_a_retry_hint_and_a_timeout_is_504_with
         assert_eq!(response.status_code(), 504, "{path}");
         assert_eq!(retry_after(&response), None, "{path}");
     }
-    stack.published_exactly(0).await;
+    crate::records::assert_not_billed(&stack.published_exactly(6).await);
 }
 
 /// A connection failure is a generic 500, and the single registered filter receives each
@@ -263,13 +264,13 @@ async fn the_billed_tokens_follow_the_filters_usage_entries() {
             published += 1;
             let events = stack.published(published).await;
             assert_eq!(
-                events[published - 1]["usage"]["input_tokens"],
-                *billed,
+                crate::records::qty(&events[published - 1], "input_tokens"),
+                u64::try_from(*billed).ok(),
                 "{path}: {why}"
             );
             assert_eq!(
-                events[published - 1]["usage"]["inference_type"],
-                "privacy_classify"
+                events[published - 1]["payload"]["request_id"],
+                response.header("inference-id").to_str().unwrap()
             );
             if path == REDACT && *why == "same-index entries are summed" {
                 assert_eq!(

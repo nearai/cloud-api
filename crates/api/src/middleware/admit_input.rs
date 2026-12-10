@@ -1,0 +1,735 @@
+//! What the admit call needs from a metered request, read before the handler runs: the route
+//! family (the `product` and the shape of a model refusal), the model as the caller wrote it,
+//! the body's length and the output cap the caller asked for.
+//!
+//! The body was buffered by `body_hash_middleware`, which runs before the key middleware. Only
+//! the model name and the output cap are read from it, with the same parsers the handlers use
+//! (JSON, or the multipart form of audio and image-edit uploads); nothing else of the body is
+//! read, kept or sent.
+
+use axum::body::Body;
+use axum::extract::{DefaultBodyLimit, FromRequest, Multipart, Request};
+use axum::http::StatusCode;
+use cp_client::admit::Product;
+use serde::Deserialize;
+use tower::{Layer, ServiceExt};
+
+use crate::models::ErrorResponse;
+
+/// The metered route a request is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteFamily {
+    Chat,
+    Text,
+    Responses,
+    Messages,
+    SystemOne,
+    Embeddings,
+    Rerank,
+    Score,
+    ImageGeneration,
+    ImageEdit,
+    AudioTranscription,
+    PrivacyClassify,
+    PrivacyRedact,
+}
+
+impl RouteFamily {
+    /// The family of a request path (nested or not). `None` for a path that is not metered.
+    pub fn of_path(path: &str) -> Option<Self> {
+        let path = path.trim_end_matches('/');
+        // Longest suffixes first: `/chat/completions` also ends with `/completions`.
+        const FAMILIES: [(&str, RouteFamily); 13] = [
+            ("/chat/completions", RouteFamily::Chat),
+            ("/completions", RouteFamily::Text),
+            ("/responses", RouteFamily::Responses),
+            ("/messages", RouteFamily::Messages),
+            ("/systemone", RouteFamily::SystemOne),
+            ("/embeddings", RouteFamily::Embeddings),
+            ("/rerank", RouteFamily::Rerank),
+            ("/score", RouteFamily::Score),
+            ("/images/generations", RouteFamily::ImageGeneration),
+            ("/images/edits", RouteFamily::ImageEdit),
+            ("/audio/transcriptions", RouteFamily::AudioTranscription),
+            ("/privacy/classify", RouteFamily::PrivacyClassify),
+            ("/privacy/redact", RouteFamily::PrivacyRedact),
+        ];
+        FAMILIES
+            .iter()
+            .find(|(suffix, _)| path.ends_with(suffix))
+            .map(|(_, family)| *family)
+    }
+
+    /// The `product` the admit request names. The events registry has no product of its own
+    /// for rerank, score or the privacy routes; they are sent as the nearest kind of work.
+    pub fn product(self) -> Product {
+        match self {
+            Self::Chat | Self::Responses | Self::Messages | Self::SystemOne => Product::Chat,
+            Self::PrivacyClassify | Self::PrivacyRedact => Product::Chat,
+            Self::Text => Product::Completion,
+            Self::Embeddings | Self::Rerank | Self::Score => Product::Embedding,
+            Self::ImageGeneration | Self::ImageEdit => Product::Image,
+            Self::AudioTranscription => Product::Audio,
+        }
+    }
+
+    /// The refusal this route gives today for a model the caller may not use or that does
+    /// not exist (the two are not told apart, so a refusal does not reveal a hidden model).
+    pub fn model_refusal(self, model: &str) -> (StatusCode, ErrorResponse) {
+        let message = format!("Model '{model}' not found. It's not a valid model name or alias.");
+        match self {
+            // The completion service's invalid-model error, on the `model` parameter.
+            Self::Chat | Self::Text | Self::Responses | Self::SystemOne => (
+                StatusCode::BAD_REQUEST,
+                ErrorResponse::with_param(
+                    message,
+                    "invalid_request_error".to_string(),
+                    "model".to_string(),
+                ),
+            ),
+            // The messages route answers with its own fixed text.
+            Self::Messages => (
+                StatusCode::NOT_FOUND,
+                ErrorResponse::new(
+                    "The requested model was not found".to_string(),
+                    "not_found_error".to_string(),
+                ),
+            ),
+            Self::Embeddings
+            | Self::Rerank
+            | Self::Score
+            | Self::ImageGeneration
+            | Self::ImageEdit
+            | Self::AudioTranscription
+            | Self::PrivacyClassify
+            | Self::PrivacyRedact => (
+                StatusCode::NOT_FOUND,
+                ErrorResponse::new(message, "not_found_error".to_string()),
+            ),
+        }
+    }
+}
+
+/// The admit inputs of one request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdmitInput {
+    pub family: RouteFamily,
+    pub model: String,
+    pub input_bytes: u64,
+    pub max_tokens: Option<u32>,
+    /// The tokens the request needs from the context window, estimated from the body as the
+    /// long-context check estimated it (`body_requirement`).
+    pub input_tokens_est: u64,
+    /// Whether the body asked for a streamed response (`"stream": true`). Read only to say
+    /// where a cancelled request was; it changes nothing the request does.
+    pub stream: bool,
+}
+
+/// The fields read from a JSON body: the model, the output cap and what the input estimate
+/// counts. Anything else in the body is skipped unread. A repeated field is a data error.
+#[derive(Deserialize)]
+struct ModelHead {
+    model: String,
+    #[serde(default)]
+    max_completion_tokens: Option<serde_json::Value>,
+    #[serde(default)]
+    max_tokens: Option<serde_json::Value>,
+    #[serde(default)]
+    max_output_tokens: Option<serde_json::Value>,
+    #[serde(default)]
+    n: Option<serde_json::Value>,
+    #[serde(default)]
+    stream: Option<serde_json::Value>,
+    // The body fields `body_requirement` counts. They are declared here, not read through a
+    // flattened struct, so serde skips every other key unread instead of buffering the body.
+    messages: Option<serde_json::Value>,
+    input: Option<serde_json::Value>,
+    system: Option<serde_json::Value>,
+    instructions: Option<serde_json::Value>,
+    prompt: Option<serde_json::Value>,
+    query: Option<serde_json::Value>,
+    documents: Option<serde_json::Value>,
+    text_1: Option<serde_json::Value>,
+    text_2: Option<serde_json::Value>,
+    tools: Option<serde_json::Value>,
+    tool_choice: Option<serde_json::Value>,
+    state: Option<serde_json::Value>,
+    questions: Option<serde_json::Value>,
+    assets: Option<serde_json::Value>,
+    encrypted_request: Option<serde_json::Value>,
+}
+
+impl ModelHead {
+    /// The output the request can ask the engine for, in tokens: the cap the family's handler
+    /// forwards, times the number of choices where the route has them. Admission reserves
+    /// against this, so it reads what the handler reads and nothing else:
+    /// - chat forwards `max_completion_tokens`, else `max_tokens`;
+    /// - text completions forward `max_tokens`, and a `max_completion_tokens` in the body
+    ///   travels on to the engine unread, so the larger of the two bounds the output;
+    /// - responses forward `max_output_tokens`, messages forward `max_tokens`;
+    /// - the other routes have no output cap.
+    ///
+    /// A cap the handler would refuse is not sent, and neither is the request's cap when any
+    /// field that can set it is unusable: the answer is never the next, smaller field.
+    fn output_cap(&self, family: RouteFamily) -> Option<u32> {
+        let cap = match family {
+            RouteFamily::Chat => {
+                match first_set(&[&self.max_completion_tokens, &self.max_tokens])? {
+                    Limit::Usable(cap) => cap,
+                    _ => return None,
+                }
+            }
+            RouteFamily::Text => {
+                let mut cap = None;
+                for field in [&self.max_tokens, &self.max_completion_tokens] {
+                    match Limit::of(field) {
+                        Limit::Absent => {}
+                        Limit::Usable(next) => cap = cap.max(Some(next)),
+                        Limit::Unusable => return None,
+                    }
+                }
+                cap?
+            }
+            RouteFamily::Responses => match first_set(&[&self.max_output_tokens])? {
+                Limit::Usable(cap) => cap,
+                _ => return None,
+            },
+            RouteFamily::Messages => match first_set(&[&self.max_tokens])? {
+                Limit::Usable(cap) => cap,
+                _ => return None,
+            },
+            // Named, so a new family has to choose its cap here.
+            RouteFamily::SystemOne
+            | RouteFamily::Embeddings
+            | RouteFamily::Rerank
+            | RouteFamily::Score
+            | RouteFamily::ImageGeneration
+            | RouteFamily::ImageEdit
+            | RouteFamily::AudioTranscription
+            | RouteFamily::PrivacyClassify
+            | RouteFamily::PrivacyRedact => return None,
+        };
+        let choices = match (family, Limit::of(&self.n)) {
+            (RouteFamily::Chat | RouteFamily::Text, Limit::Usable(n)) => n,
+            _ => 1,
+        };
+        Some(cap.saturating_mul(choices))
+    }
+}
+
+/// What one token-count field of a body says.
+enum Limit {
+    /// Not in the body, or null: the handler treats it as unset.
+    Absent,
+    /// A whole number of at least 1, saturated at `u32::MAX` (the handler forwards it as is).
+    Usable(u32),
+    /// Anything else; the handler or the engine refuses it.
+    Unusable,
+}
+
+impl Limit {
+    fn of(value: &Option<serde_json::Value>) -> Self {
+        match value {
+            None | Some(serde_json::Value::Null) => Self::Absent,
+            Some(value) => match value.as_i64().filter(|n| *n >= 1) {
+                Some(n) => Self::Usable(u32::try_from(n).unwrap_or(u32::MAX)),
+                None => Self::Unusable,
+            },
+        }
+    }
+}
+
+/// The first field that is set, as `Option::or` over the handler's fields would pick it.
+fn first_set(fields: &[&Option<serde_json::Value>]) -> Option<Limit> {
+    fields
+        .iter()
+        .map(|field| Limit::of(field))
+        .find(|limit| !matches!(limit, Limit::Absent))
+}
+
+impl ModelHead {
+    /// The estimate of the counted fields, as `body_requirement` reads a body.
+    fn tokens(self) -> u64 {
+        let fields = [
+            ("messages", self.messages),
+            ("input", self.input),
+            ("system", self.system),
+            ("instructions", self.instructions),
+            ("prompt", self.prompt),
+            ("query", self.query),
+            ("documents", self.documents),
+            ("text_1", self.text_1),
+            ("text_2", self.text_2),
+            ("tools", self.tools),
+            ("tool_choice", self.tool_choice),
+            ("state", self.state),
+            ("questions", self.questions),
+            ("assets", self.assets),
+            ("encrypted_request", self.encrypted_request),
+        ];
+        let body: serde_json::Map<String, serde_json::Value> = fields
+            .into_iter()
+            .filter_map(|(name, value)| value.map(|value| (name.to_string(), value)))
+            .collect();
+        services::inference_provider_pool::body_requirement(&serde_json::Value::Object(body))
+    }
+}
+
+/// Why a metered request cannot be admitted, and the refusal it gets instead. The reason is a
+/// fixed label (`no_model`, `duplicate_model`, `malformed_body`, `malformed_form`).
+#[derive(Debug, Clone)]
+pub struct Unreadable {
+    pub reason: &'static str,
+    pub status: StatusCode,
+    pub body: ErrorResponse,
+}
+
+impl Unreadable {
+    fn new(reason: &'static str, message: String) -> Self {
+        Self {
+            reason,
+            status: StatusCode::BAD_REQUEST,
+            body: ErrorResponse::new(message, "invalid_request_error".to_string()),
+        }
+    }
+}
+
+/// Reads the admit inputs of a request on `family` from its buffered body, or the 400 the
+/// request gets when its body names no single model: it is refused before admission and
+/// never reaches a handler, so no handler can read a model admission did not see.
+pub async fn read(
+    family: RouteFamily,
+    content_type: Option<&str>,
+    body: &bytes::Bytes,
+) -> Result<AdmitInput, Unreadable> {
+    let input_bytes = body.len() as u64;
+    let multipart = content_type.filter(|value| {
+        value
+            .trim_start()
+            .to_ascii_lowercase()
+            .starts_with("multipart/form-data")
+    });
+    let (model, max_tokens, input_tokens_est, stream) = match multipart {
+        Some(content_type) => {
+            let (model, prompt) = multipart_model(content_type, body).await?;
+            // The prompt of an image edit is the form's only text the estimate counts.
+            let est = match prompt {
+                Some(prompt) => services::inference_provider_pool::body_requirement(
+                    &serde_json::json!({ "prompt": prompt }),
+                ),
+                None => {
+                    services::inference_provider_pool::body_requirement(&serde_json::Value::Null)
+                }
+            };
+            (model, None, est, false)
+        }
+        None => {
+            // The JSON extractor's own wording, in the envelope the routes give it. A
+            // duplicate `model` key is a data error here too.
+            // Only an object is read: a derived struct also accepts a JSON array and would
+            // fill the fields by position.
+            if body.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+                return Err(Unreadable::new(
+                    "malformed_body",
+                    "Failed to deserialize the JSON body into the target type: expected a JSON object"
+                        .to_string(),
+                ));
+            }
+            let head: ModelHead = serde_json::from_slice(body).map_err(|error| {
+                let message = if error.is_data() {
+                    format!("Failed to deserialize the JSON body into the target type: {error}")
+                } else {
+                    format!("Failed to parse the request body as JSON: {error}")
+                };
+                Unreadable::new("malformed_body", message)
+            })?;
+            let max_tokens = head.output_cap(family);
+            let stream = head.stream == Some(serde_json::Value::Bool(true));
+            let model = head.model.clone();
+            (model, max_tokens, head.tokens(), stream)
+        }
+    };
+    Ok(AdmitInput {
+        family,
+        model,
+        input_bytes,
+        max_tokens,
+        input_tokens_est,
+        stream,
+    })
+}
+
+/// The one `model` field of a multipart form, read with the extractor the upload handlers
+/// use. Every field is read: a second `model` field refuses the request, because the
+/// handlers keep the last one and admission must see the model that is served.
+async fn multipart_model(
+    content_type: &str,
+    body: &bytes::Bytes,
+) -> Result<(String, Option<String>), Unreadable> {
+    let malformed = || Unreadable::new("malformed_form", "Invalid multipart request".to_string());
+    let request = Request::builder()
+        .header(axum::http::header::CONTENT_TYPE, content_type)
+        .body(Body::from(body.clone()))
+        .map_err(|_| malformed())?;
+    // The extractor reads a 2 MiB limit unless the request carries a body-limit setting. The
+    // body was already capped to the route's own limit when it was buffered, so the parse runs
+    // under a layer that lifts the extractor's limit.
+    let parse =
+        tower::service_fn(
+            |request: Request| async move { Multipart::from_request(request, &()).await },
+        );
+    let mut form = DefaultBodyLimit::disable()
+        .layer(parse)
+        .oneshot(request)
+        .await
+        .map_err(|_| malformed())?;
+    let mut model = None;
+    let mut prompt_text = None;
+    loop {
+        match form.next_field().await {
+            Ok(Some(field)) if field.name() == Some("model") => {
+                if model.is_some() {
+                    return Err(Unreadable::new(
+                        "duplicate_model",
+                        "Duplicate field in multipart request: model".to_string(),
+                    ));
+                }
+                model = Some(field.text().await.map_err(|_| malformed())?);
+            }
+            // The prompt of an image edit is the form's only text the estimate counts.
+            Ok(Some(field)) if field.name() == Some("prompt") && field.file_name().is_none() => {
+                prompt_text = Some(field.text().await.map_err(|_| malformed())?);
+            }
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            Err(_) => return Err(malformed()),
+        }
+    }
+    let model = model
+        .ok_or_else(|| Unreadable::new("no_model", "Missing required field: model".to_string()))?;
+    Ok((model, prompt_text))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_metered_path_has_its_family_and_others_none() {
+        let cases = [
+            ("/v1/chat/completions", RouteFamily::Chat),
+            ("/chat/completions", RouteFamily::Chat),
+            ("/v1/completions", RouteFamily::Text),
+            ("/v1/responses", RouteFamily::Responses),
+            ("/v1/messages", RouteFamily::Messages),
+            ("/v1/embeddings", RouteFamily::Embeddings),
+            ("/v1/rerank", RouteFamily::Rerank),
+            ("/v1/score", RouteFamily::Score),
+            ("/v1/images/generations", RouteFamily::ImageGeneration),
+            ("/v1/images/edits", RouteFamily::ImageEdit),
+            ("/v1/audio/transcriptions", RouteFamily::AudioTranscription),
+            ("/v1/systemone", RouteFamily::SystemOne),
+            ("/v1/privacy/classify", RouteFamily::PrivacyClassify),
+            ("/v1/privacy/redact", RouteFamily::PrivacyRedact),
+        ];
+        for (path, family) in cases {
+            assert_eq!(RouteFamily::of_path(path), Some(family), "{path}");
+        }
+        assert_eq!(RouteFamily::of_path("/v1/models"), None);
+        assert_eq!(RouteFamily::of_path("/v1/messages/count_tokens"), None);
+    }
+
+    #[tokio::test]
+    async fn the_model_and_the_cap_are_read_from_json_and_nothing_else() {
+        let body = bytes::Bytes::from(
+            r#"{"messages":[{"role":"user","content":"x"}],"model":"org/m","max_tokens":64}"#,
+        );
+        let input = read(RouteFamily::Chat, Some("application/json"), &body)
+            .await
+            .unwrap();
+        assert_eq!(input.model, "org/m");
+        assert_eq!(input.max_tokens, Some(64));
+        assert_eq!(input.input_bytes, body.len() as u64);
+        assert!(!input.stream);
+        let streamed = bytes::Bytes::from(r#"{"model":"org/m","stream":true}"#);
+        let input = read(RouteFamily::Chat, Some("application/json"), &streamed)
+            .await
+            .unwrap();
+        assert!(input.stream);
+        let input = read(RouteFamily::Chat, Some("application/json"), &body)
+            .await
+            .unwrap();
+        // The estimate counts the messages, not the model or the cap.
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            input.input_tokens_est,
+            services::inference_provider_pool::body_requirement(
+                &serde_json::json!({"messages": value["messages"]})
+            )
+        );
+        assert!(input.input_tokens_est > 0);
+
+        let responses = bytes::Bytes::from(r#"{"model":"m","max_output_tokens":9}"#);
+        let input = read(RouteFamily::Responses, None, &responses)
+            .await
+            .unwrap();
+        assert_eq!(input.max_tokens, Some(9));
+
+        // A cap the handler would refuse is not sent; the model still is.
+        let odd = bytes::Bytes::from(r#"{"model":"m","max_tokens":-1}"#);
+        assert_eq!(
+            read(RouteFamily::Chat, None, &odd)
+                .await
+                .unwrap()
+                .max_tokens,
+            None
+        );
+        // An array with as many elements as the head has fields is not read by position.
+        let array = format!(r#"["m"{}]"#, ",null".repeat(20));
+        for malformed in [
+            r#"{"messages":[]}"#,
+            "not json",
+            r#"{"model":7}"#,
+            r#"{"model":"a","model":"b"}"#,
+            array.as_str(),
+        ] {
+            let body = bytes::Bytes::from(malformed.to_owned());
+            let refused = read(RouteFamily::Chat, None, &body).await.unwrap_err();
+            assert_eq!(refused.reason, "malformed_body", "{malformed}");
+            assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+            assert_eq!(refused.body.error.r#type, "invalid_request_error");
+        }
+    }
+
+    /// The cap admission reserves against is the one the family's handler forwards, times the
+    /// choices it asks for. A body that sets a field the handler does not read, or one the
+    /// handler refuses, cannot choose the reservation; an unusable cap is never replaced by a
+    /// smaller field.
+    #[tokio::test]
+    async fn the_admitted_cap_is_the_cap_the_family_forwards() {
+        use RouteFamily::*;
+        let cases: [(RouteFamily, &str, Option<u32>); 22] = [
+            // Chat: `max_completion_tokens`, else `max_tokens`; `max_output_tokens` is no cap.
+            (Chat, r#"{"model":"m","max_tokens":7}"#, Some(7)),
+            (
+                Chat,
+                r#"{"model":"m","max_completion_tokens":5,"max_tokens":9}"#,
+                Some(5),
+            ),
+            (
+                Chat,
+                r#"{"model":"m","max_completion_tokens":null,"max_tokens":9}"#,
+                Some(9),
+            ),
+            (Chat, r#"{"model":"m","max_output_tokens":1}"#, None),
+            // Past `u32` the handler still forwards the value: the cap saturates, it does not
+            // fall through to the smaller field.
+            (
+                Chat,
+                r#"{"model":"m","max_completion_tokens":5000000000,"max_tokens":1}"#,
+                Some(u32::MAX),
+            ),
+            (
+                Chat,
+                r#"{"model":"m","max_completion_tokens":-3,"max_tokens":1}"#,
+                None,
+            ),
+            (
+                Chat,
+                r#"{"model":"m","max_completion_tokens":"9","max_tokens":1}"#,
+                None,
+            ),
+            // Choices multiply the output, saturating.
+            (Chat, r#"{"model":"m","max_tokens":100,"n":10}"#, Some(1000)),
+            (
+                Chat,
+                r#"{"model":"m","max_tokens":4294967295,"n":2}"#,
+                Some(u32::MAX),
+            ),
+            (Chat, r#"{"model":"m","max_tokens":100,"n":0}"#, Some(100)),
+            (Chat, r#"{"model":"m","n":10}"#, None),
+            // Text completions: `max_tokens`; a `max_completion_tokens` reaches the engine in
+            // the body, so the larger of the two is what the output can be.
+            (
+                Text,
+                r#"{"model":"m","max_completion_tokens":1,"max_tokens":100000}"#,
+                Some(100_000),
+            ),
+            (
+                Text,
+                r#"{"model":"m","max_tokens":1,"max_completion_tokens":100000}"#,
+                Some(100_000),
+            ),
+            (
+                Text,
+                r#"{"model":"m","max_tokens":8,"max_completion_tokens":true}"#,
+                None,
+            ),
+            (Text, r#"{"model":"m","max_tokens":50,"n":3}"#, Some(150)),
+            // Responses: `max_output_tokens` only, no choices.
+            (
+                Responses,
+                r#"{"model":"m","max_tokens":1,"max_output_tokens":100000}"#,
+                Some(100_000),
+            ),
+            (
+                Responses,
+                r#"{"model":"m","max_completion_tokens":1,"max_tokens":2,"n":9}"#,
+                None,
+            ),
+            (Responses, r#"{"model":"m","max_output_tokens":2.5}"#, None),
+            // Messages: `max_tokens` only.
+            (
+                Messages,
+                r#"{"model":"m","max_completion_tokens":1,"max_tokens":300}"#,
+                Some(300),
+            ),
+            // Routes with no output cap read none, whatever the body says.
+            (Embeddings, r#"{"model":"m","max_tokens":5}"#, None),
+            (Rerank, r#"{"model":"m","max_output_tokens":5,"n":4}"#, None),
+            (
+                ImageGeneration,
+                r#"{"model":"m","max_tokens":5,"n":4}"#,
+                None,
+            ),
+        ];
+        for (family, body, expected) in cases {
+            let body = bytes::Bytes::from(body);
+            let input = read(family, None, &body).await.unwrap();
+            assert_eq!(
+                input.max_tokens,
+                expected,
+                "{family:?} {}",
+                String::from_utf8_lossy(&body)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_model_of_a_multipart_upload_is_its_form_field() {
+        let boundary = "XBOUNDARYX";
+        let body = bytes::Bytes::from(format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n\
+             Content-Type: audio/wav\r\n\r\nRIFF\r\n--{boundary}\r\nContent-Disposition: form-data; \
+             name=\"model\"\r\n\r\norg/whisper\r\n--{boundary}--\r\n"
+        ));
+        let content_type = format!("multipart/form-data; boundary={boundary}");
+        let input = read(RouteFamily::AudioTranscription, Some(&content_type), &body)
+            .await
+            .unwrap();
+        assert_eq!(input.model, "org/whisper");
+        assert_eq!(input.max_tokens, None);
+    }
+
+    /// Keys the head does not name are skipped unread: the head holds the counted fields and
+    /// nothing else, so a large unknown key costs nothing to keep and changes no estimate.
+    #[tokio::test]
+    async fn unknown_top_level_keys_are_not_retained() {
+        let small = r#"{"model":"m","messages":[{"role":"user","content":"hello"}]}"#;
+        let big = format!(
+            r#"{{"model":"m","junk":{{"a":[{}]}},"messages":[{{"role":"user","content":"hello"}}]}}"#,
+            vec!["\"xxxxxxxxxxxxxxxx\""; 200_000].join(",")
+        );
+        let head: ModelHead = serde_json::from_str(&big).unwrap();
+        // Every field of the head, named: a catch-all field (a flattened map or struct) would
+        // be one more and fail this pattern.
+        let ModelHead {
+            model: _,
+            max_completion_tokens: _,
+            max_tokens: _,
+            max_output_tokens: _,
+            n: _,
+            stream: _,
+            messages: _,
+            input: _,
+            system: _,
+            instructions: _,
+            prompt: _,
+            query: _,
+            documents: _,
+            text_1: _,
+            text_2: _,
+            tools: _,
+            tool_choice: _,
+            state: _,
+            questions: _,
+            assets: _,
+            encrypted_request: _,
+        } = head;
+        let estimate = |body: String| async move {
+            read(
+                RouteFamily::Chat,
+                Some("application/json"),
+                &bytes::Bytes::from(body),
+            )
+            .await
+            .unwrap()
+            .input_tokens_est
+        };
+        assert_eq!(estimate(small.to_string()).await, estimate(big).await);
+    }
+
+    /// A file part above the extractor's own 2 MiB default is read: the body was capped to
+    /// the route's limit before this parse.
+    #[tokio::test]
+    async fn a_multipart_upload_over_two_mib_is_read() {
+        let boundary = "XBOUNDARYX";
+        let mut raw = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n\
+             Content-Type: audio/wav\r\n\r\n"
+        )
+        .into_bytes();
+        raw.extend(std::iter::repeat_n(b'x', 3 * 1024 * 1024));
+        raw.extend(
+            format!(
+                "\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n\
+                 org/whisper\r\n--{boundary}--\r\n"
+            )
+            .into_bytes(),
+        );
+        let body = bytes::Bytes::from(raw);
+        let content_type = format!("multipart/form-data; boundary={boundary}");
+        let input = read(RouteFamily::AudioTranscription, Some(&content_type), &body)
+            .await
+            .unwrap();
+        assert_eq!(input.model, "org/whisper");
+        assert_eq!(input.input_bytes, body.len() as u64);
+    }
+
+    fn form(fields: &[(&str, &str)]) -> (String, bytes::Bytes) {
+        let boundary = "XBOUNDARYX";
+        let mut body = String::new();
+        for (name, value) in fields {
+            body.push_str(&format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+            ));
+        }
+        body.push_str(&format!("--{boundary}--\r\n"));
+        (
+            format!("multipart/form-data; boundary={boundary}"),
+            bytes::Bytes::from(body),
+        )
+    }
+
+    /// The upload handlers keep the last `model` field; admission must not see another one,
+    /// so a form with two is refused before admission, whichever comes first.
+    #[tokio::test]
+    async fn a_form_with_two_model_fields_or_none_is_refused() {
+        for family in [RouteFamily::AudioTranscription, RouteFamily::ImageEdit] {
+            let (content_type, body) =
+                form(&[("model", "cheap"), ("prompt", "p"), ("model", "costly")]);
+            let refused = read(family, Some(&content_type), &body).await.unwrap_err();
+            assert_eq!(refused.reason, "duplicate_model");
+            assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+
+            let (content_type, body) = form(&[("prompt", "p")]);
+            let refused = read(family, Some(&content_type), &body).await.unwrap_err();
+            assert_eq!(refused.reason, "no_model");
+
+            let refused = read(family, Some("multipart/form-data; boundary=Q"), &body)
+                .await
+                .unwrap_err();
+            assert_eq!(refused.reason, "malformed_form");
+        }
+    }
+}

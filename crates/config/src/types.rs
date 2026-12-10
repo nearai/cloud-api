@@ -2,83 +2,9 @@ use crate::ita::ItaAttestationConfig;
 use rustls_pki_types::{pem::PemObject, CertificateDer};
 use std::{collections::HashMap, env};
 
-/// Source of one encryption key. Inline key material is redacted.
-#[derive(Clone)]
-pub enum KeySource {
-    File(std::path::PathBuf),
-    Dstack(String),
-    Hex(String),
-}
-
-impl std::fmt::Debug for KeySource {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::File(path) => f.debug_tuple("File").field(path).finish(),
-            Self::Dstack(path) => f.debug_tuple("Dstack").field(path).finish(),
-            Self::Hex(_) => f.debug_tuple("Hex").field(&"<redacted>").finish(),
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct KeySourceSpec {
-    pub key_id: String,
-    pub source: KeySource,
-}
-
 /// Debug stand-in for an optional secret: shows whether it is set, never its value.
 fn redact_opt(secret: &Option<String>) -> Option<&'static str> {
     secret.as_ref().map(|_| "<redacted>")
-}
-
-/// Parse ordered `<key_id>=file:...|dstack:...|hex:...` entries.
-pub fn parse_key_source_specs(raw: &str) -> Result<Vec<KeySourceSpec>, String> {
-    parse_key_source_specs_for(raw, "DB_ENCRYPTION_KEYS")
-}
-
-fn parse_key_source_specs_for(raw: &str, variable: &str) -> Result<Vec<KeySourceSpec>, String> {
-    let mut ids = std::collections::HashSet::new();
-    raw.split(',')
-        .enumerate()
-        .map(|(index, entry)| {
-            let error = |reason: &str| format!("{variable} entry {index}: {reason}");
-            let (key_id, source) = entry
-                .trim()
-                .split_once('=')
-                .ok_or_else(|| error("expected key_id=source"))?;
-            if key_id.is_empty()
-                || key_id.len() > 64
-                || !key_id
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-            {
-                return Err(error("invalid key id"));
-            }
-            if !ids.insert(key_id.to_string()) {
-                return Err(error("duplicate key id"));
-            }
-            let source =
-                if let Some(path) = source.strip_prefix("file:").filter(|path| !path.is_empty()) {
-                    KeySource::File(path.into())
-                } else if let Some(path) = source
-                    .strip_prefix("dstack:")
-                    .filter(|path| !path.is_empty())
-                {
-                    KeySource::Dstack(path.into())
-                } else if let Some(key) = source.strip_prefix("hex:") {
-                    if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
-                        return Err(error("hex key must contain 64 hexadecimal characters"));
-                    }
-                    KeySource::Hex(key.into())
-                } else {
-                    return Err(error("expected nonempty file:, dstack: or hex: source"));
-                };
-            Ok(KeySourceSpec {
-                key_id: key_id.into(),
-                source,
-            })
-        })
-        .collect()
 }
 
 #[derive(Clone)]
@@ -95,7 +21,7 @@ pub struct ApiConfig {
     pub internal_usage_token: Option<String>,
     /// Ceiling for the `discount_to_user` fraction accepted on
     /// `POST /v1/internal/usage` (`INTERNAL_USAGE_MAX_DISCOUNT`, default
-    /// [`DEFAULT_INTERNAL_USAGE_MAX_DISCOUNT`]). Rows are never recorded
+    /// [`DEFAULT_INTERNAL_USAGE_MAX_DISCOUNT`]). A report is never published
     /// below `(1 - ceiling)` of the list price, however a reporter is
     /// configured; `0` refuses every non-zero discount.
     pub internal_usage_max_discount: f64,
@@ -106,22 +32,8 @@ pub struct ApiConfig {
     pub dstack_client: DstackClientConfig,
     pub auth: AuthConfig,
     pub database: DatabaseConfig,
-    /// Dedicated AES-256 key for confidential database fields. This must not
-    /// reuse the object-storage encryption key.
-    pub database_encryption_key: String,
-    /// Ordered key sources; first writes and all entries read.
-    pub database_encryption_keys: Option<Vec<KeySourceSpec>>,
-    /// Identifier embedded in database envelopes. In ring mode the write id is
-    /// the first entry's id.
-    pub database_encryption_key_id: String,
-    /// Enables encryption for newly written confidential database fields.
-    /// Defaults off so dual-read support can be deployed fleet-wide first.
-    pub database_encryption_write_enabled: bool,
-    pub s3: S3Config,
     pub otlp: OtlpConfig,
-    pub cors: CorsConfig,
     pub external_providers: ExternalProvidersConfig,
-    pub infra: InfraConfig,
     pub staking_farm: StakingFarmConfig,
     pub aml: AmlConfig,
     pub usage_estimate_incomplete_streams: bool,
@@ -146,15 +58,8 @@ impl std::fmt::Debug for ApiConfig {
             dstack_client,
             auth,
             database,
-            database_encryption_key: _,
-            database_encryption_keys,
-            database_encryption_key_id,
-            database_encryption_write_enabled,
-            s3,
             otlp,
-            cors,
             external_providers,
-            infra,
             staking_farm,
             aml,
             usage_estimate_incomplete_streams,
@@ -172,18 +77,8 @@ impl std::fmt::Debug for ApiConfig {
             .field("dstack_client", dstack_client)
             .field("auth", auth)
             .field("database", database)
-            .field("database_encryption_key", &"<redacted>")
-            .field("database_encryption_keys", database_encryption_keys)
-            .field("database_encryption_key_id", database_encryption_key_id)
-            .field(
-                "database_encryption_write_enabled",
-                database_encryption_write_enabled,
-            )
-            .field("s3", s3)
             .field("otlp", otlp)
-            .field("cors", cors)
             .field("external_providers", external_providers)
-            .field("infra", infra)
             .field("staking_farm", staking_farm)
             .field("aml", aml)
             .field(
@@ -201,47 +96,6 @@ impl ApiConfig {
     /// Load configuration from environment variables
     pub fn from_env() -> Result<Self, String> {
         let auth = AuthConfig::from_env()?;
-        let database_encryption_keys = non_empty_env("DB_ENCRYPTION_KEYS")
-            .map(|raw| {
-                let specs = parse_key_source_specs(&raw)?;
-                if env::var("DB_ENCRYPTION_ALLOW_INLINE_KEYS").as_deref() != Ok("true") {
-                    if let Some(index) = specs
-                        .iter()
-                        .position(|spec| matches!(spec.source, KeySource::Hex(_)))
-                    {
-                        return Err(format!("DB_ENCRYPTION_KEYS entry {index}: hex sources require DB_ENCRYPTION_ALLOW_INLINE_KEYS=true (local development and tests only)"));
-                    }
-                }
-                Ok(specs)
-            })
-            .transpose()?;
-        let (database_encryption_key, database_encryption_key_id) = if let Some(specs) =
-            &database_encryption_keys
-        {
-            if [
-                "DB_ENCRYPTION_KEY_FILE",
-                "DB_ENCRYPTION_KEY",
-                "DB_ENCRYPTION_KEY_ID",
-            ]
-            .iter()
-            .any(|name| env::var_os(name).is_some())
-            {
-                eprintln!("WARN: DB_ENCRYPTION_KEY_FILE, DB_ENCRYPTION_KEY and DB_ENCRYPTION_KEY_ID are ignored when DB_ENCRYPTION_KEYS is set; the legacy key must be listed as a read entry if it is still needed");
-            }
-            (
-                String::new(),
-                specs
-                    .first()
-                    .ok_or("DB_ENCRYPTION_KEYS must contain at least one entry")?
-                    .key_id
-                    .clone(),
-            )
-        } else {
-            (
-                read_required_secret_env("DB_ENCRYPTION_KEY_FILE", "DB_ENCRYPTION_KEY")?,
-                non_empty_env("DB_ENCRYPTION_KEY_ID").unwrap_or_else(|| "db-v1".to_string()),
-            )
-        };
         Ok(Self {
             server: ServerConfig::from_env()?,
             inference_api_key: env::var("INFERENCE_API_KEY")
@@ -251,9 +105,9 @@ impl ApiConfig {
             // cloud-api). Operators set both to the same secret string;
             // unsetting either side disables the new reporting path
             // without breaking anything.
-            internal_usage_token: env::var("CLOUD_API_USAGE_TOKEN")
-                .ok()
-                .filter(|s| !s.is_empty()),
+            internal_usage_token: parse_internal_usage_token(
+                env::var("CLOUD_API_USAGE_TOKEN").ok().as_deref(),
+            )?,
             internal_usage_max_discount: parse_internal_usage_max_discount(
                 non_empty_env(INTERNAL_USAGE_MAX_DISCOUNT_ENV).as_deref(),
             )?,
@@ -265,18 +119,8 @@ impl ApiConfig {
             staking_farm: StakingFarmConfig::from_env(&auth.near),
             auth,
             database: DatabaseConfig::from_env()?,
-            database_encryption_key,
-            database_encryption_keys,
-            database_encryption_key_id,
-            database_encryption_write_enabled: parse_bool_env(
-                "DB_ENCRYPTION_WRITE_ENABLED",
-                false,
-            )?,
-            s3: S3Config::from_env()?,
             otlp: OtlpConfig::from_env()?,
-            cors: CorsConfig::default(),
             external_providers: ExternalProvidersConfig::from_env(),
-            infra: InfraConfig::from_env()?,
             aml: AmlConfig::from_env()?,
             ita: ItaAttestationConfig::from_env()?,
             usage_estimate_incomplete_streams: parse_bool_env(
@@ -646,74 +490,19 @@ impl StakingFarmConfig {
     }
 }
 
-/// Configuration for the executive "Stats" dashboard's infra burn metric.
-///
-/// Values are environment-specific and supplied via deployment env. When a
-/// source is unset, the corresponding infra-summary data is marked stale.
-#[derive(Clone, Default)]
-pub struct InfraConfig {
-    /// Internal host-inventory endpoint. `None` when unset.
-    pub machines_url: Option<String>,
-    /// Flat planning cost per GPU host per month (USD). `0.0` when unset.
-    pub cost_per_host_usd_month: f64,
-    /// Prometheus-compatible base URL used for current GPU allocation.
-    pub prometheus_url: Option<String>,
-    /// Optional bearer token for the Prometheus-compatible endpoint.
-    pub prometheus_bearer_token: Option<String>,
-    /// Environment label selected from DCGM metrics.
-    pub prometheus_environment: String,
-    /// Flat planning cost per allocated physical GPU-hour (USD).
-    pub cost_per_gpu_hour_usd: f64,
-}
+/// The shortest `CLOUD_API_USAGE_TOKEN` accepted. The token is a shared secret checked in
+/// constant time, so a short one is the only way to guess it.
+pub const MIN_INTERNAL_USAGE_TOKEN_LEN: usize = 32;
 
-impl std::fmt::Debug for InfraConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("InfraConfig")
-            .field("machines_url", &self.machines_url)
-            .field("cost_per_host_usd_month", &self.cost_per_host_usd_month)
-            .field("prometheus_url", &self.prometheus_url)
-            .field(
-                "prometheus_bearer_token",
-                &self.prometheus_bearer_token.as_ref().map(|_| "<redacted>"),
-            )
-            .field("prometheus_environment", &self.prometheus_environment)
-            .field("cost_per_gpu_hour_usd", &self.cost_per_gpu_hour_usd)
-            .finish()
-    }
-}
-
-impl InfraConfig {
-    pub fn from_env() -> Result<Self, String> {
-        let prometheus_url = env::var("INFRA_PROMETHEUS_URL")
-            .ok()
-            .filter(|s| !s.is_empty());
-        let prometheus_environment = env::var("INFRA_PROMETHEUS_ENV")
-            .ok()
-            .filter(|s| !s.is_empty());
-        if prometheus_url.is_some() && prometheus_environment.is_none() {
-            return Err(
-                "INFRA_PROMETHEUS_ENV must be set when INFRA_PROMETHEUS_URL is configured"
-                    .to_string(),
-            );
-        }
-        if let Some(environment) = prometheus_environment.as_deref() {
-            if !matches!(environment, "prod" | "staging") {
-                return Err("INFRA_PROMETHEUS_ENV must be prod or staging".to_string());
-            }
-        }
-
-        Ok(Self {
-            machines_url: env::var("INFRA_MACHINES_URL")
-                .ok()
-                .filter(|s| !s.is_empty()),
-            cost_per_host_usd_month: parse_nonnegative_finite_env("INFRA_COST_PER_HOST_USD_MONTH")?,
-            prometheus_url,
-            prometheus_bearer_token: env::var("INFRA_PROMETHEUS_BEARER_TOKEN")
-                .ok()
-                .filter(|s| !s.is_empty()),
-            prometheus_environment: prometheus_environment.unwrap_or_default(),
-            cost_per_gpu_hour_usd: parse_nonnegative_finite_env("INFRA_COST_PER_GPU_HOUR_USD")?,
-        })
+/// Parse `CLOUD_API_USAGE_TOKEN`: unset or empty disables the endpoint; a set value must be at
+/// least [`MIN_INTERNAL_USAGE_TOKEN_LEN`] bytes. The error never carries the value.
+fn parse_internal_usage_token(raw: Option<&str>) -> Result<Option<String>, String> {
+    match raw {
+        None | Some("") => Ok(None),
+        Some(token) if token.len() >= MIN_INTERNAL_USAGE_TOKEN_LEN => Ok(Some(token.to_string())),
+        Some(_) => Err(format!(
+            "CLOUD_API_USAGE_TOKEN must be at least {MIN_INTERNAL_USAGE_TOKEN_LEN} bytes"
+        )),
     }
 }
 
@@ -728,20 +517,6 @@ pub const MIN_E2EE_VERSION_ENV: &str = "CLOUD_API_MIN_E2EE_VERSION";
 
 /// Default minimum E2EE protocol version accepted.
 pub const DEFAULT_MIN_E2EE_VERSION: u8 = 1;
-
-/// Parse `CLOUD_API_MIN_E2EE_VERSION`: unset means the default (1); a set value
-/// must be 1, 2, 3, or 4.
-fn parse_min_e2ee_version(raw: Option<&str>) -> Result<u8, String> {
-    let Some(raw) = raw else {
-        return Ok(DEFAULT_MIN_E2EE_VERSION);
-    };
-    let invalid = || format!("{MIN_E2EE_VERSION_ENV} must be 1, 2, 3, or 4");
-    let value = raw.trim().parse::<u8>().map_err(|_| invalid())?;
-    if !matches!(value, 1..=4) {
-        return Err(invalid());
-    }
-    Ok(value)
-}
 
 /// Parse `INTERNAL_USAGE_MAX_DISCOUNT`: unset means the default; a set value
 /// must be a finite number in `[0, 1)`.
@@ -766,15 +541,16 @@ fn parse_internal_usage_max_discount(raw: Option<&str>) -> Result<f64, String> {
     Ok(value)
 }
 
-fn parse_nonnegative_finite_env(key: &str) -> Result<f64, String> {
-    let Some(raw) = env::var(key).ok() else {
-        return Ok(0.0);
+/// Parse `CLOUD_API_MIN_E2EE_VERSION`: unset means the default (1); a set value
+/// must be 1, 2, 3, or 4.
+fn parse_min_e2ee_version(raw: Option<&str>) -> Result<u8, String> {
+    let Some(raw) = raw else {
+        return Ok(DEFAULT_MIN_E2EE_VERSION);
     };
-    let value = raw
-        .parse::<f64>()
-        .map_err(|_| format!("{key} must be a nonnegative finite number"))?;
-    if !value.is_finite() || value < 0.0 {
-        return Err(format!("{key} must be a nonnegative finite number"));
+    let invalid = || format!("{MIN_E2EE_VERSION_ENV} must be 1, 2, 3, or 4");
+    let value = raw.trim().parse::<u8>().map_err(|_| invalid())?;
+    if !matches!(value, 1..=4) {
+        return Err(invalid());
     }
     Ok(value)
 }
@@ -881,8 +657,6 @@ pub struct DatabaseConfig {
     pub tls_ca_cert_path: Option<String>,
     /// Interval in seconds for refreshing cluster state
     pub refresh_interval: u64,
-    /// Use mock database for testing (bypasses Patroni discovery and real database)
-    pub mock: bool,
 }
 
 impl std::fmt::Debug for DatabaseConfig {
@@ -901,7 +675,6 @@ impl std::fmt::Debug for DatabaseConfig {
             tls_enabled,
             tls_ca_cert_path,
             refresh_interval,
-            mock,
         } = self;
         f.debug_struct("DatabaseConfig")
             .field("connection_mode", connection_mode)
@@ -917,7 +690,6 @@ impl std::fmt::Debug for DatabaseConfig {
             .field("tls_enabled", tls_enabled)
             .field("tls_ca_cert_path", tls_ca_cert_path)
             .field("refresh_interval", refresh_interval)
-            .field("mock", mock)
             .finish()
     }
 }
@@ -987,7 +759,6 @@ impl DatabaseConfig {
                 .parse()
                 .map_err(|_| "DATABASE_REFRESH_INTERVAL must be a valid number")?,
             password,
-            mock: false, // Default to real database in production
         })
     }
 }
@@ -1085,135 +856,68 @@ pub struct DomainConfig {
     pub external_providers: ExternalProvidersConfig,
 }
 
-// Simplified Authentication Configuration
+// Authentication configuration
 #[derive(Clone, Default)]
 pub struct AuthConfig {
-    pub mock: bool,
-    pub encoding_key: String,
     pub near: NearConfig,
-    /// Explicit email addresses that are granted platform admin access
-    /// An empty list denies admin access; domain-wide grants are not supported.
-    pub admin_emails: Vec<String>,
-    /// Reject session access tokens that carry no `sid` (session id) claim.
-    ///
-    /// Access tokens minted since session binding was introduced are tied to
-    /// their refresh-token session and die with it on logout. Tokens issued
-    /// before that carry no `sid` and cannot be tied to a live session.
-    ///
-    /// Default `false`: legacy tokens keep validating during the cutover
-    /// window (they age out naturally — access tokens live at most a few
-    /// hours). Set `AUTH_REQUIRE_SESSION_BOUND_ACCESS_TOKENS=true` once all
-    /// outstanding legacy tokens have expired to reject any token that cannot
-    /// be tied to a live session.
-    pub require_session_bound_access_tokens: bool,
-    /// Accept only admin access tokens (`adm_`) on admin routes.
-    ///
-    /// Default `false`: admin routes accept a session token from an allowlisted
-    /// user or an admin access token. Set `AUTH_ADMIN_TOKENS_ONLY=true` to refuse
-    /// session tokens on admin routes with 401. An admin access token is then
-    /// also accepted only while its creator has at least one admin passkey.
-    pub admin_tokens_only: bool,
+    /// The previous gateway's session signing key. Used only to derive the legacy
+    /// session-affinity secret so sessions routed before the move keep their replica.
+    pub legacy_session_affinity_key: String,
 }
 
 impl std::fmt::Debug for AuthConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Self {
-            mock,
-            encoding_key: _,
-            near,
-            admin_emails,
-            require_session_bound_access_tokens,
-            admin_tokens_only,
-        } = self;
         f.debug_struct("AuthConfig")
-            .field("mock", mock)
-            .field("encoding_key", &"<redacted>")
-            .field("near", near)
-            .field("admin_emails", admin_emails)
-            .field(
-                "require_session_bound_access_tokens",
-                require_session_bound_access_tokens,
-            )
-            .field("admin_tokens_only", admin_tokens_only)
+            .field("near", &self.near)
+            .field("legacy_session_affinity_key", &"<redacted>")
             .finish()
     }
 }
 
 impl AuthConfig {
-    /// Load from environment variables
+    pub const LEGACY_SESSION_AFFINITY_KEY_FILE: &'static str = "LEGACY_SESSION_AFFINITY_KEY_FILE";
+    pub const LEGACY_SESSION_AFFINITY_KEY: &'static str = "LEGACY_SESSION_AFFINITY_KEY";
+
+    /// Load from environment variables. The legacy session-affinity key is required:
+    /// the file named by `LEGACY_SESSION_AFFINITY_KEY_FILE`, else `LEGACY_SESSION_AFFINITY_KEY`.
+    ///
+    /// The key is kept byte for byte, never trimmed: the derived secret must equal the one
+    /// the previous gateway derived from its raw `AUTH_ENCODING_KEY` value, or sessions lose
+    /// their replica. The env form is taken as set. A file loses exactly one trailing line
+    /// ending (`\n` or `\r\n`), which a written secret file usually ends with and an env
+    /// value never carried; any other byte is kept. A value that is empty or only whitespace
+    /// is treated as missing.
     pub fn from_env() -> Result<Self, String> {
-        if env::var_os("AUTH_ADMIN_DOMAINS").is_some() {
-            return Err(
-                "AUTH_ADMIN_DOMAINS is retired; remove it and configure AUTH_ADMIN_EMAILS with complete email addresses"
-                    .to_string(),
-            );
-        }
-
-        let admin_emails: Vec<String> = env::var("AUTH_ADMIN_EMAILS")
-            .ok()
-            .map(|emails| {
-                emails
-                    .split(',')
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        for (index, entry) in admin_emails.iter().enumerate() {
-            if admin_email_domain(entry).is_none() || entry.contains('*') {
-                return Err(format!(
-                    "AUTH_ADMIN_EMAILS entry {} is invalid; configure complete email addresses without wildcards",
-                    index + 1,
-                ));
+        let legacy_session_affinity_key =
+            match non_empty_env(Self::LEGACY_SESSION_AFFINITY_KEY_FILE) {
+                Some(path) => {
+                    let raw = std::fs::read_to_string(&path).map_err(|e| {
+                        format!(
+                            "Failed to read {}: {e}",
+                            Self::LEGACY_SESSION_AFFINITY_KEY_FILE
+                        )
+                    })?;
+                    let key = raw
+                        .strip_suffix("\r\n")
+                        .or_else(|| raw.strip_suffix('\n'))
+                        .unwrap_or(&raw);
+                    Some(key.to_string())
+                }
+                None => env::var(Self::LEGACY_SESSION_AFFINITY_KEY).ok(),
             }
-        }
-
-        let near = NearConfig::from_env();
-
+            .filter(|key| !key.trim().is_empty())
+            .ok_or_else(|| {
+                format!(
+                    "{} (or {}) is required",
+                    Self::LEGACY_SESSION_AFFINITY_KEY_FILE,
+                    Self::LEGACY_SESSION_AFFINITY_KEY
+                )
+            })?;
         Ok(Self {
-            mock: env::var("AUTH_MOCK")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(false),
-            encoding_key: env::var("AUTH_ENCODING_KEY")
-                .expect("AUTH_ENCODING_KEY environment variable is required"),
-            near,
-            admin_emails,
-            require_session_bound_access_tokens: parse_bool_env(
-                "AUTH_REQUIRE_SESSION_BOUND_ACCESS_TOKENS",
-                false,
-            )?,
-            admin_tokens_only: parse_bool_env("AUTH_ADMIN_TOKENS_ONLY", false)?,
+            near: NearConfig::from_env(),
+            legacy_session_affinity_key,
         })
     }
-
-    /// Check if a complete email address is explicitly allowed admin access
-    pub fn is_admin_email(&self, email: &str) -> bool {
-        email_matches_admin_allowlist(&self.admin_emails, email)
-    }
-}
-
-pub fn email_matches_admin_allowlist(admin_emails: &[String], email: &str) -> bool {
-    admin_email_domain(email).is_some()
-        && admin_emails
-            .iter()
-            .any(|admin_email| email.eq_ignore_ascii_case(admin_email))
-}
-
-/// The domain of a well-formed email: exactly one `@`, a non-empty local part and a non-empty
-/// domain with no whitespace or control characters. Anything else is `None`, so an email such
-/// as `x@near.ai@vpc.internal.near.ai` can never pass the admin email allowlist.
-pub fn admin_email_domain(email: &str) -> Option<&str> {
-    let (local_part, domain) = email.split_once('@')?;
-    if local_part.is_empty()
-        || domain.is_empty()
-        || domain.contains('@')
-        || email.chars().any(|c| c.is_whitespace() || c.is_control())
-    {
-        return None;
-    }
-    Some(domain)
 }
 
 /// NEAR wallet authentication configuration
@@ -1259,9 +963,6 @@ impl From<ApiConfig> for DomainConfig {
         }
     }
 }
-
-mod s3;
-pub use s3::S3Config;
 
 /// Smart placement. Its runtime inputs are the placement Valkey endpoint
 /// ([`PlacementEndpoint`]: host, port, TLS and CA, none of them secret) and
@@ -1417,11 +1118,6 @@ fn read_optional_secret_env(file_key: &str, value_key: &str) -> Result<Option<St
     read_optional_non_empty_file_env(file_key, Some(value_key))
 }
 
-fn read_required_secret_env(file_key: &str, value_key: &str) -> Result<String, String> {
-    read_optional_secret_env(file_key, value_key)?
-        .ok_or_else(|| format!("Either {file_key} or {value_key} environment variable must be set"))
-}
-
 pub(crate) fn read_optional_secret_env_absent_empty(
     file_key: &str,
     value_key: &str,
@@ -1456,61 +1152,10 @@ fn read_optional_non_empty_file_env(
 }
 
 #[cfg(test)]
-#[path = "types/s3_tests.rs"]
-mod s3_tests;
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use serial_test::serial;
     use std::ffi::OsString;
-
-    #[test]
-    fn key_source_specs_preserve_order_and_redact_hex() {
-        let raw = format!(
-            " db-v2=dstack:/keys/v2, db-v1=file:/config/v1,db-v0=hex:{} ",
-            "AB".repeat(32)
-        );
-        let specs = parse_key_source_specs(&raw).unwrap();
-        assert_eq!(
-            specs
-                .iter()
-                .map(|spec| spec.key_id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["db-v2", "db-v1", "db-v0"]
-        );
-        assert!(matches!(&specs[0].source, KeySource::Dstack(path) if path == "/keys/v2"));
-        assert!(
-            matches!(&specs[1].source, KeySource::File(path) if path == std::path::Path::new("/config/v1"))
-        );
-        assert_eq!(format!("{:?}", specs[2].source), "Hex(\"<redacted>\")");
-        assert!(!format!("{specs:?}").contains(&"AB".repeat(32)));
-    }
-
-    #[test]
-    fn key_source_specs_reject_malformed_entries_without_key_values() {
-        for raw in [
-            "",
-            " ",
-            "db-v1",
-            "=file:/key",
-            "bad id=file:/key",
-            "db-v1=unknown:/key",
-            "db-v1=file:",
-            "db-v1=dstack:",
-            "db-v1=hex:1234",
-            "db-v1=hex:zzzz",
-            "db-v1=file:/key,",
-            "db-v1=file:/one,db-v1=file:/two",
-        ] {
-            let error = parse_key_source_specs(raw).unwrap_err();
-            assert!(error.contains("entry "), "{error}");
-            assert!(!error.contains("1234") && !error.contains("zzzz"));
-        }
-        assert!(parse_key_source_specs(&format!("{}=file:/key", "a".repeat(65))).is_err());
-        let error = parse_key_source_specs("db-v2=file:/one,db-v1=hex:1234").unwrap_err();
-        assert!(error.contains("entry 1"));
-    }
 
     #[test]
     fn database_connection_mode_requires_exact_values() {
@@ -1929,199 +1574,6 @@ mod tests {
         }
     }
 
-    #[test]
-    #[serial]
-    fn admin_email_environment_has_no_domain_fallback() {
-        let keys = [
-            "AUTH_ADMIN_EMAILS",
-            "AUTH_ADMIN_DOMAINS",
-            "AUTH_ENCODING_KEY",
-        ];
-        let previous = keys.map(|key| (key, env::var_os(key)));
-
-        struct RestoreEnv([(&'static str, Option<std::ffi::OsString>); 3]);
-
-        impl Drop for RestoreEnv {
-            fn drop(&mut self) {
-                for (key, value) in &self.0 {
-                    match value {
-                        Some(value) => env::set_var(key, value),
-                        None => env::remove_var(key),
-                    }
-                }
-            }
-        }
-
-        let _restore = RestoreEnv(previous);
-        env::set_var("AUTH_ENCODING_KEY", "test-encoding-key");
-        env::set_var("AUTH_ADMIN_DOMAINS", "near.ai");
-        env::remove_var("AUTH_ADMIN_EMAILS");
-
-        let error = AuthConfig::from_env().unwrap_err();
-
-        assert!(error.contains("AUTH_ADMIN_DOMAINS is retired"));
-        assert!(error.contains("AUTH_ADMIN_EMAILS"));
-
-        // Even a populated replacement requires removal of the retired setting.
-        env::set_var("AUTH_ADMIN_EMAILS", "alice@near.ai");
-        assert!(AuthConfig::from_env().is_err());
-
-        env::set_var("AUTH_ADMIN_DOMAINS", "");
-        assert!(AuthConfig::from_env().is_err());
-
-        env::remove_var("AUTH_ADMIN_DOMAINS");
-        env::remove_var("AUTH_ADMIN_EMAILS");
-
-        let config = AuthConfig::from_env().unwrap();
-
-        assert!(config.admin_emails.is_empty());
-        assert!(!config.is_admin_email("alice@near.ai"));
-
-        env::set_var("AUTH_ADMIN_EMAILS", " , Alice@near.ai, bob@near.org, , ");
-
-        let config = AuthConfig::from_env().unwrap();
-
-        assert_eq!(config.admin_emails, ["Alice@near.ai", "bob@near.org"]);
-        assert!(config.is_admin_email("ALICE@NEAR.AI"));
-        assert!(!config.is_admin_email("other@near.ai"));
-
-        env::set_var("AUTH_ADMIN_EMAILS", " , , ");
-
-        let config = AuthConfig::from_env().unwrap();
-
-        assert!(config.admin_emails.is_empty());
-        assert!(!config.is_admin_email("alice@near.ai"));
-
-        for invalid in ["near.ai", "*@near.ai", "x y@near.ai", "x@evil.com@near.ai"] {
-            env::set_var("AUTH_ADMIN_EMAILS", format!("alice@near.ai,{invalid}"));
-
-            let error = AuthConfig::from_env().unwrap_err();
-
-            assert!(error.contains("AUTH_ADMIN_EMAILS entry 2 is invalid"));
-            assert!(!error.contains(invalid));
-            assert!(!error.contains("alice@near.ai"));
-        }
-    }
-
-    #[test]
-    fn test_is_admin_email() {
-        let config = AuthConfig {
-            mock: false,
-            encoding_key: "mock_encoding_key".to_string(),
-            near: NearConfig::default(),
-            admin_emails: vec!["alice@near.ai".to_string(), "bob@near.org".to_string()],
-            require_session_bound_access_tokens: false,
-            admin_tokens_only: false,
-        };
-
-        // Explicitly allowed addresses
-        assert!(config.is_admin_email("alice@near.ai"));
-        assert!(config.is_admin_email("bob@near.org"));
-        assert!(config.is_admin_email("ALICE@NEAR.AI")); // Case insensitive
-
-        // Other addresses, including users in an allowed user's domain
-        assert!(!config.is_admin_email("user@example.com"));
-        assert!(!config.is_admin_email("attacker@near.ai.evil.com"));
-        for email in [
-            "x@near.ai@vpc.internal.near.ai",
-            "x@evil.com@near.ai",
-            "x@near.ai@",
-            "x@near.ai.",
-            "x@nеar.ai",
-            "x@near.ai ",
-            "@near.ai",
-            "x@",
-            "near.ai",
-            "x y@near.ai",
-            "x@near.ai\n",
-        ] {
-            assert!(!config.is_admin_email(email), "{email:?} must not be admin");
-        }
-        assert!(!config.is_admin_email("x@NEAR.AI"));
-        assert!(!config.is_admin_email("x@near.ai"));
-        assert!(!config.is_admin_email("invalid-email"));
-        assert!(!config.is_admin_email(""));
-    }
-
-    #[test]
-    fn test_admin_email_domain() {
-        assert_eq!(admin_email_domain("x@near.ai"), Some("near.ai"));
-        assert_eq!(admin_email_domain("x@NEAR.AI"), Some("NEAR.AI"));
-        assert_eq!(admin_email_domain("x@near.ai."), Some("near.ai."));
-        assert_eq!(admin_email_domain("x@nеar.ai"), Some("nеar.ai"));
-        for email in [
-            "x@near.ai@vpc.internal.near.ai",
-            "x@evil.com@near.ai",
-            "x@near.ai@",
-            "@near.ai",
-            "x@",
-            "near.ai",
-            "x y@near.ai",
-            "x@near.ai\n",
-            "x@near.ai ",
-        ] {
-            assert_eq!(admin_email_domain(email), None, "{email:?}");
-        }
-    }
-
-    #[test]
-    fn test_email_matches_admin_allowlist() {
-        let admin_emails = vec!["alice@near.ai".to_string(), "bob@near.org".to_string()];
-
-        for email in ["alice@near.ai", "bob@near.org", "ALICE@NEAR.AI"] {
-            assert!(
-                email_matches_admin_allowlist(&admin_emails, email),
-                "{email:?}"
-            );
-        }
-        for email in [
-            "other@near.ai",
-            "alice+other@near.ai",
-            "user@example.com",
-            "attacker@near.ai.evil.com",
-            "x@near.ai@vpc.internal.near.ai",
-            "x@evil.com@near.ai",
-            "x@near.ai.",
-            "x@nеar.ai",
-            "x@near.ai ",
-            "invalid-email",
-            "",
-        ] {
-            assert!(
-                !email_matches_admin_allowlist(&admin_emails, email),
-                "{email:?}"
-            );
-        }
-
-        assert!(!email_matches_admin_allowlist(&[], "admin@near.ai"));
-        assert!(!email_matches_admin_allowlist(
-            &["*@near.ai".to_string()],
-            "admin@near.ai"
-        ));
-
-        for entry in ["near.ai", "x@evil.com@near.ai", "x y@near.ai"] {
-            let allowlist = vec![entry.to_string()];
-
-            assert!(!email_matches_admin_allowlist(&allowlist, "admin@near.ai"));
-            assert!(!email_matches_admin_allowlist(&allowlist, entry));
-        }
-    }
-
-    #[test]
-    fn test_is_admin_email_empty_config() {
-        let config = AuthConfig {
-            mock: false,
-            encoding_key: "mock_encoding_key".to_string(),
-            near: NearConfig::default(),
-            admin_emails: vec![],
-            require_session_bound_access_tokens: false,
-            admin_tokens_only: false,
-        };
-
-        // Should return false when no admin emails configured
-        assert!(!config.is_admin_email("admin@near.ai"));
-    }
-
     fn clear_staking_farm_env() {
         for key in [
             "STAKING_FARM_ENABLED",
@@ -2156,31 +1608,6 @@ mod tests {
         }
     }
 
-    fn clear_infra_env() {
-        for key in [
-            "INFRA_MACHINES_URL",
-            "INFRA_COST_PER_HOST_USD_MONTH",
-            "INFRA_PROMETHEUS_URL",
-            "INFRA_PROMETHEUS_BEARER_TOKEN",
-            "INFRA_PROMETHEUS_ENV",
-            "INFRA_COST_PER_GPU_HOUR_USD",
-        ] {
-            std::env::remove_var(key);
-        }
-    }
-
-    #[test]
-    fn infra_config_debug_redacts_prometheus_bearer_token() {
-        let config = InfraConfig {
-            prometheus_bearer_token: Some("grafana-secret-token".to_string()),
-            ..InfraConfig::default()
-        };
-
-        let debug = format!("{config:?}");
-        assert!(debug.contains("<redacted>"));
-        assert!(!debug.contains("grafana-secret-token"));
-    }
-
     fn sample_database_config() -> DatabaseConfig {
         DatabaseConfig {
             connection_mode: DatabaseConnectionMode::Direct,
@@ -2196,15 +1623,6 @@ mod tests {
             tls_enabled: true,
             tls_ca_cert_path: None,
             refresh_interval: 30,
-            mock: false,
-        }
-    }
-
-    fn sample_auth_config() -> AuthConfig {
-        AuthConfig {
-            encoding_key: "sentinel-jwt-encoding-key".to_string(),
-            admin_emails: vec!["admin@example.test".to_string()],
-            ..AuthConfig::default()
         }
     }
 
@@ -2215,13 +1633,6 @@ mod tests {
         assert!(debug.contains("password: \"<redacted>\""));
         assert!(debug.contains("cloud_user"));
         assert!(debug.contains("db.internal"));
-    }
-
-    #[test]
-    fn auth_config_debug_redacts_signing_key() {
-        let debug = format!("{:?}", sample_auth_config());
-        assert!(!debug.contains("sentinel-jwt-encoding-key"));
-        assert!(debug.contains("admin@example.test"));
     }
 
     #[test]
@@ -2240,21 +1651,8 @@ mod tests {
             dstack_client: DstackClientConfig {
                 url: "http://localhost:8000".to_string(),
             },
-            auth: sample_auth_config(),
+            auth: AuthConfig::default(),
             database: sample_database_config(),
-            database_encryption_key: "sentinel-database-encryption-key".to_string(),
-            database_encryption_keys: None,
-            database_encryption_key_id: "db-key-1".to_string(),
-            database_encryption_write_enabled: false,
-            s3: S3Config {
-                mock: true,
-                bucket: "bucket".to_string(),
-                region: "us-west-2".to_string(),
-                encryption_key: "sentinel-s3-encryption-key".to_string(),
-                encryption_keys: None,
-                object_rewrap_max_bytes: 1024,
-                object_encryption_write_enabled: false,
-            },
             otlp: OtlpConfig {
                 endpoint: "http://localhost:4317".to_string(),
                 protocol: "grpc".to_string(),
@@ -2262,17 +1660,9 @@ mod tests {
                 traces_enabled: false,
                 traces_sample_ratio: 0.01,
             },
-            cors: CorsConfig {
-                exact_matches: Vec::new(),
-                wildcard_suffixes: Vec::new(),
-            },
             external_providers: ExternalProvidersConfig {
                 openai_api_key: Some("sentinel-openai-key".to_string()),
                 ..ExternalProvidersConfig::default()
-            },
-            infra: InfraConfig {
-                prometheus_bearer_token: Some("sentinel-prometheus-token".to_string()),
-                ..InfraConfig::default()
             },
             staking_farm: StakingFarmConfig::default(),
             aml: AmlConfig {
@@ -2292,18 +1682,13 @@ mod tests {
         for secret in [
             "sentinel-inference-api-key",
             "sentinel-internal-usage-token",
-            "sentinel-jwt-encoding-key",
             "sentinel-db-password",
-            "sentinel-database-encryption-key",
-            "sentinel-s3-encryption-key",
             "sentinel-openai-key",
-            "sentinel-prometheus-token",
             "sentinel-lukka-token",
             "sentinel-redis-password",
         ] {
             assert!(!debug.contains(secret), "Debug output leaked {secret}");
         }
-        assert!(debug.contains("db-key-1"));
         assert!(debug.contains("cloud_user"));
     }
 
@@ -2511,40 +1896,6 @@ mod tests {
 
     #[test]
     #[serial]
-    fn infra_config_rejects_invalid_gpu_rates() {
-        clear_infra_env();
-        for invalid in ["-2", "NaN", "inf", "not-a-number"] {
-            std::env::set_var("INFRA_COST_PER_GPU_HOUR_USD", invalid);
-            let error = InfraConfig::from_env().unwrap_err();
-            assert!(error.contains("INFRA_COST_PER_GPU_HOUR_USD"));
-        }
-
-        std::env::set_var("INFRA_COST_PER_GPU_HOUR_USD", "2");
-        let config = InfraConfig::from_env().unwrap();
-        assert_eq!(config.cost_per_gpu_hour_usd, 2.0);
-        clear_infra_env();
-    }
-
-    #[test]
-    #[serial]
-    fn infra_config_requires_environment_with_prometheus_url() {
-        clear_infra_env();
-        std::env::set_var("INFRA_PROMETHEUS_URL", "https://prometheus.example");
-        let error = InfraConfig::from_env().unwrap_err();
-        assert!(error.contains("INFRA_PROMETHEUS_ENV"));
-
-        std::env::set_var("INFRA_PROMETHEUS_ENV", "staging");
-        let config = InfraConfig::from_env().unwrap();
-        assert_eq!(config.prometheus_environment, "staging");
-
-        std::env::set_var("INFRA_PROMETHEUS_ENV", "production");
-        let error = InfraConfig::from_env().unwrap_err();
-        assert!(error.contains("prod or staging"));
-        clear_infra_env();
-    }
-
-    #[test]
-    #[serial]
     fn aml_refresh_window_rejects_out_of_range_values() {
         clear_aml_env();
         std::env::set_var("LUKKA_AML_REPORT_REFRESH_DAYS", "366");
@@ -2676,6 +2027,62 @@ mod tests {
 
     #[test]
     #[serial]
+    fn legacy_session_affinity_key_is_required_and_read_from_file_or_env() {
+        let file_key = AuthConfig::LEGACY_SESSION_AFFINITY_KEY_FILE;
+        let env_key = AuthConfig::LEGACY_SESSION_AFFINITY_KEY;
+        std::env::remove_var(file_key);
+        std::env::remove_var(env_key);
+        let error = AuthConfig::from_env().unwrap_err();
+        assert!(
+            error.contains(file_key) && error.contains(env_key),
+            "{error}"
+        );
+
+        std::env::set_var(env_key, "   ");
+        assert!(AuthConfig::from_env().is_err());
+
+        std::env::set_var(env_key, "from-env");
+        let config = AuthConfig::from_env().unwrap();
+        assert_eq!(config.legacy_session_affinity_key, "from-env");
+        assert!(!format!("{config:?}").contains("from-env"));
+
+        // Kept byte for byte, as the previous gateway read its key.
+        std::env::set_var(env_key, " spaced-key\n");
+        let config = AuthConfig::from_env().unwrap();
+        assert_eq!(config.legacy_session_affinity_key, " spaced-key\n");
+
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        std::io::Write::write_all(&mut file, b"from-file\n").unwrap();
+        std::env::set_var(file_key, file.path());
+        let config = AuthConfig::from_env().unwrap();
+        assert_eq!(config.legacy_session_affinity_key, "from-file");
+
+        // A file loses one trailing line ending, nothing else.
+        for (contents, key) in [
+            (&b" from-file \n\n"[..], " from-file \n"),
+            (b"from-file\r\n", "from-file"),
+            (b"from-file", "from-file"),
+        ] {
+            let mut file = tempfile::NamedTempFile::new().unwrap();
+            std::io::Write::write_all(&mut file, contents).unwrap();
+            std::env::set_var(file_key, file.path());
+            let config = AuthConfig::from_env().unwrap();
+            assert_eq!(config.legacy_session_affinity_key, key);
+        }
+        let mut empty = tempfile::NamedTempFile::new().unwrap();
+        std::io::Write::write_all(&mut empty, b"\n").unwrap();
+        std::env::set_var(file_key, empty.path());
+        assert!(AuthConfig::from_env().is_err());
+
+        std::env::set_var(file_key, "/nonexistent/legacy-key");
+        assert!(AuthConfig::from_env().unwrap_err().contains(file_key));
+
+        std::env::remove_var(file_key);
+        std::env::remove_var(env_key);
+    }
+
+    #[test]
+    #[serial]
     fn staking_farm_config_uses_shared_near_network() {
         clear_staking_farm_env();
         std::env::set_var("STAKING_FARM_ENABLED", "true");
@@ -2694,93 +2101,6 @@ mod tests {
         assert_eq!(config.farm_product_id, "cloud-credits");
 
         clear_staking_farm_env();
-    }
-
-    #[test]
-    #[serial]
-    fn test_cors_config_parsing_exact_matches() {
-        std::env::set_var(
-            "CORS_ALLOWED_ORIGINS",
-            "https://example.com,http://test.com",
-        );
-        let config = CorsConfig::default();
-        assert!(config
-            .exact_matches
-            .contains(&"https://example.com".to_string()));
-        assert!(config
-            .exact_matches
-            .contains(&"http://test.com".to_string()));
-        assert!(config.wildcard_suffixes.is_empty());
-        std::env::remove_var("CORS_ALLOWED_ORIGINS");
-    }
-
-    #[test]
-    #[serial]
-    fn test_cors_config_parsing_wildcard_with_dot() {
-        std::env::set_var("CORS_ALLOWED_ORIGINS", "*.near.ai");
-        let config = CorsConfig::default();
-        assert_eq!(config.wildcard_suffixes, vec![".near.ai"]);
-        assert!(config.exact_matches.is_empty());
-        std::env::remove_var("CORS_ALLOWED_ORIGINS");
-    }
-
-    #[test]
-    #[serial]
-    fn test_cors_config_parsing_wildcard_without_dot() {
-        std::env::set_var("CORS_ALLOWED_ORIGINS", "*near.ai");
-        let config = CorsConfig::default();
-        assert_eq!(config.wildcard_suffixes, vec![".near.ai"]);
-        std::env::remove_var("CORS_ALLOWED_ORIGINS");
-    }
-
-    #[test]
-    #[serial]
-    fn test_cors_config_parsing_wildcard_with_hyphen() {
-        std::env::set_var("CORS_ALLOWED_ORIGINS", "*-example.com");
-        let config = CorsConfig::default();
-        assert_eq!(config.wildcard_suffixes, vec!["-example.com"]);
-        std::env::remove_var("CORS_ALLOWED_ORIGINS");
-    }
-
-    #[test]
-    #[serial]
-    fn test_cors_config_parsing_mixed() {
-        std::env::set_var(
-            "CORS_ALLOWED_ORIGINS",
-            "https://example.com,*.near.ai,http://test.com",
-        );
-        let config = CorsConfig::default();
-        assert_eq!(config.exact_matches.len(), 2);
-        assert!(config
-            .exact_matches
-            .contains(&"https://example.com".to_string()));
-        assert!(config
-            .exact_matches
-            .contains(&"http://test.com".to_string()));
-        assert_eq!(config.wildcard_suffixes, vec![".near.ai"]);
-        std::env::remove_var("CORS_ALLOWED_ORIGINS");
-    }
-
-    #[test]
-    #[serial]
-    fn test_cors_config_parsing_whitespace() {
-        std::env::set_var("CORS_ALLOWED_ORIGINS", " https://example.com , *.near.ai ");
-        let config = CorsConfig::default();
-        assert!(config
-            .exact_matches
-            .contains(&"https://example.com".to_string()));
-        assert_eq!(config.wildcard_suffixes, vec![".near.ai"]);
-        std::env::remove_var("CORS_ALLOWED_ORIGINS");
-    }
-
-    #[test]
-    #[serial]
-    fn test_cors_config_parsing_empty_entries() {
-        std::env::set_var("CORS_ALLOWED_ORIGINS", "https://example.com,,*.near.ai,");
-        let config = CorsConfig::default();
-        assert_eq!(config.exact_matches.len(), 1);
-        assert_eq!(config.wildcard_suffixes.len(), 1);
-        std::env::remove_var("CORS_ALLOWED_ORIGINS");
     }
 
     #[test]
@@ -3482,43 +2802,30 @@ impl Default for OtlpConfig {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct CorsConfig {
-    pub exact_matches: Vec<String>,
-    pub wildcard_suffixes: Vec<String>,
-}
+#[cfg(test)]
+mod min_e2ee_version_tests {
+    use super::{parse_min_e2ee_version, DEFAULT_MIN_E2EE_VERSION};
 
-impl Default for CorsConfig {
-    fn default() -> Self {
-        // CORS_ALLOWED_ORIGINS restricts admin HTTP and OAuth callback origins.
-        // Other API routes allow any origin without credentialed browser access.
-        let raw_origins = env::var("CORS_ALLOWED_ORIGINS")
-            .unwrap_or_else(|_| "http://localhost:3000,https://near.ai,*.near.ai".to_string());
+    #[test]
+    fn unset_uses_the_default() {
+        assert_eq!(
+            parse_min_e2ee_version(None).unwrap(),
+            DEFAULT_MIN_E2EE_VERSION
+        );
+    }
 
-        let mut exact_matches = Vec::new();
-        let mut wildcard_suffixes = Vec::new();
+    #[test]
+    fn accepts_supported_versions() {
+        assert_eq!(parse_min_e2ee_version(Some("1")).unwrap(), 1);
+        assert_eq!(parse_min_e2ee_version(Some(" 2 ")).unwrap(), 2);
+        assert_eq!(parse_min_e2ee_version(Some("3")).unwrap(), 3);
+        assert_eq!(parse_min_e2ee_version(Some("4")).unwrap(), 4);
+    }
 
-        for origin in raw_origins.split(',') {
-            let s = origin.trim();
-            if s.is_empty() {
-                continue;
-            }
-
-            if let Some(suffix) = s.strip_prefix('*') {
-                let safe_suffix = if suffix.starts_with('.') || suffix.starts_with('-') {
-                    suffix.to_string()
-                } else {
-                    format!(".{suffix}")
-                };
-                wildcard_suffixes.push(safe_suffix);
-            } else {
-                exact_matches.push(s.to_string());
-            }
-        }
-
-        Self {
-            exact_matches,
-            wildcard_suffixes,
+    #[test]
+    fn rejects_out_of_range_and_non_numeric() {
+        for bad in ["0", "5", "-1", "v3", "abc", ""] {
+            assert!(parse_min_e2ee_version(Some(bad)).is_err(), "{bad}");
         }
     }
 }
@@ -3562,29 +2869,20 @@ mod internal_usage_max_discount_tests {
 }
 
 #[cfg(test)]
-mod min_e2ee_version_tests {
-    use super::{parse_min_e2ee_version, DEFAULT_MIN_E2EE_VERSION};
+mod internal_usage_token_tests {
+    use super::{parse_internal_usage_token, MIN_INTERNAL_USAGE_TOKEN_LEN};
 
     #[test]
-    fn unset_uses_the_default() {
+    fn unset_or_empty_disables_the_endpoint_and_a_short_token_is_refused() {
+        assert_eq!(parse_internal_usage_token(None), Ok(None));
+        assert_eq!(parse_internal_usage_token(Some("")), Ok(None));
+        let short = "x".repeat(MIN_INTERNAL_USAGE_TOKEN_LEN - 1);
+        let error = parse_internal_usage_token(Some(&short)).unwrap_err();
+        assert!(!error.contains(&short), "the error never carries the value");
+        let enough = "x".repeat(MIN_INTERNAL_USAGE_TOKEN_LEN);
         assert_eq!(
-            parse_min_e2ee_version(None).unwrap(),
-            DEFAULT_MIN_E2EE_VERSION
+            parse_internal_usage_token(Some(&enough)),
+            Ok(Some(enough.clone()))
         );
-    }
-
-    #[test]
-    fn accepts_supported_versions() {
-        assert_eq!(parse_min_e2ee_version(Some("1")).unwrap(), 1);
-        assert_eq!(parse_min_e2ee_version(Some(" 2 ")).unwrap(), 2);
-        assert_eq!(parse_min_e2ee_version(Some("3")).unwrap(), 3);
-        assert_eq!(parse_min_e2ee_version(Some("4")).unwrap(), 4);
-    }
-
-    #[test]
-    fn rejects_out_of_range_and_non_numeric() {
-        for bad in ["0", "5", "-1", "v3", "abc", ""] {
-            assert!(parse_min_e2ee_version(Some(bad)).is_err(), "{bad}");
-        }
     }
 }

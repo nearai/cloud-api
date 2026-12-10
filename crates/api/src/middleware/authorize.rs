@@ -227,7 +227,10 @@ impl Admission {
             last_fault: "task_ended",
         }));
         match result {
-            Ok(AdmitOutcome::Allowed(allowed)) => {
+            Ok(AdmitOutcome::Allowed {
+                allowed,
+                long_context_allowed,
+            }) => {
                 self.count_admit("allowed", None);
                 // A degraded allow holds no concurrency slot: the platform gives it only to
                 // unmetered organizations while its budget store is down, under a
@@ -243,7 +246,7 @@ impl Admission {
                         &[],
                     );
                 }
-                let authenticated = authenticated_from_admit(&allowed);
+                let authenticated = authenticated_from_admit(&allowed, long_context_allowed);
                 Ok((
                     authenticated,
                     Arc::new(request_admission(
@@ -436,7 +439,7 @@ impl AdmitTask {
                 }
             }
             result => {
-                if let Err(Ok(AdmitOutcome::Allowed(allowed))) = answer.send(result) {
+                if let Err(Ok(AdmitOutcome::Allowed { allowed, .. })) = answer.send(result) {
                     self.release(*allowed, "caller_left");
                 }
             }
@@ -450,7 +453,7 @@ impl AdmitTask {
             return;
         };
         match self.call(true).await {
-            Ok(AdmitOutcome::Allowed(allowed)) => self.release(*allowed, "released"),
+            Ok(AdmitOutcome::Allowed { allowed, .. }) => self.release(*allowed, "released"),
             Ok(AdmitOutcome::Denied { .. }) => self.count_lost("no_hold"),
             Err(AdmitError::Unusable {
                 grant: Some(grant), ..
@@ -585,10 +588,14 @@ fn code_label(code: ErrorCode) -> &'static str {
 /// The key context of an admitted request, built from the admit answer alone: the
 /// organization, key, workspace and creating user from its identity, the scheduling priority
 /// from its dispatch fields. Model access, concurrency and the long-context limit were
-/// decided by admission, so the policy in scope allows every model and the long-context
-/// tier. A fallback to another provider is allowed only when the answer's dispatch fields say
+/// decided by admission, so the policy in scope allows every model. The long-context tier is
+/// allowed unless the answer says it is not (`long_context_allowed`), which drops the tier for
+/// this request. A fallback to another provider is allowed only when the answer's dispatch fields say
 /// the organization allows it; the route's length is not consulted.
-fn authenticated_from_admit(allowed: &AdmitAllowed) -> AuthenticatedApiKey {
+fn authenticated_from_admit(
+    allowed: &AdmitAllowed,
+    long_context_allowed: bool,
+) -> AuthenticatedApiKey {
     use services::organization::{Organization, OrganizationId};
     use services::request_policy::RequestPolicy;
     use services::workspace::{ApiKey, ApiKeyId, Workspace, WorkspaceId};
@@ -602,7 +609,8 @@ fn authenticated_from_admit(allowed: &AdmitAllowed) -> AuthenticatedApiKey {
         "fallback_enabled".into(),
         serde_json::json!(allowed.dispatch.fallback_enabled),
     );
-    let policy = RequestPolicy::default();
+    let mut policy = RequestPolicy::default();
+    policy.long_context.disabled_all = !long_context_allowed;
     AuthenticatedApiKey {
         api_key: ApiKey {
             id: ApiKeyId(allowed.api_key_id.0.to_string()),

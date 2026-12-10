@@ -449,7 +449,7 @@ fn allowed(candidates: usize) -> AdmitAllowed {
 /// long-context tier to admission.
 #[test]
 fn an_admitted_key_context_comes_from_the_answer_alone() {
-    let one = authenticated_from_admit(&allowed(1));
+    let one = authenticated_from_admit(&allowed(1), true);
     assert_eq!(one.organization.id.0.to_string(), ORG);
     assert_eq!(one.workspace.organization_id.0.to_string(), ORG);
     assert_eq!(one.api_key.id.0, KEY);
@@ -466,15 +466,21 @@ fn an_admitted_key_context_comes_from_the_answer_alone() {
         "admission decides the limit"
     );
 
+    // The long-context tier is dropped for the request only when the answer says so.
+    let restricted = authenticated_from_admit(&allowed(1), false)
+        .policy
+        .expect("a policy");
+    assert!(!restricted.long_context.allows("m"));
+
     // The permission is the answer's flag, not the route's length.
     let mut with_flag = allowed(1);
     with_flag.dispatch.fallback_enabled = true;
-    assert!(authenticated_from_admit(&with_flag)
+    assert!(authenticated_from_admit(&with_flag, true)
         .organization
         .fallback_enabled());
     let mut two_without = allowed(2);
     two_without.dispatch.fallback_enabled = false;
-    assert!(!authenticated_from_admit(&two_without)
+    assert!(!authenticated_from_admit(&two_without, true)
         .organization
         .fallback_enabled());
 }

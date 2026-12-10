@@ -480,12 +480,17 @@ impl MockCp {
         grant: &GrantFixture,
         admitted: cp_client::admit::AdmitAllowed,
     ) {
+        self.grant_answered(key, grant, AdmitAnswer::Allow(Box::new(admitted)))
+            .await;
+    }
+
+    /// [`MockCp::grant`] with `answer` as the answer the key's admit calls get.
+    pub async fn grant_answered(&self, key: &str, grant: &GrantFixture, answer: AdmitAnswer) {
         Self::authorized(key)
             .respond_with(ResponseTemplate::new(200).set_body_json(grant.json()))
             .mount(&self.server)
             .await;
-        self.admit_for(key, AdmitAnswer::Allow(Box::new(admitted)))
-            .await;
+        self.admit_for(key, answer).await;
     }
 
     /// `key` is valid, but the platform answers only after `delay`.

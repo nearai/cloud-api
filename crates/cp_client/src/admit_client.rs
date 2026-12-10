@@ -61,12 +61,34 @@ pub struct AdmitCall<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AdmitOutcome {
     /// 200: `allow` or `degraded_allow`, with a usable route.
-    Allowed(Box<AdmitAllowed>),
+    Allowed {
+        allowed: Box<AdmitAllowed>,
+        /// Whether the request may be served from a long-context tier ([`AdmitExtras`]).
+        long_context_allowed: bool,
+    },
     /// A coded denial other than `admission_unavailable`, with the status it came with.
     Denied {
         denial: Box<AdmitDenied>,
         status: StatusCode,
     },
+}
+
+/// Fields of the 200 body that cloud-api reads next to [`AdmitAllowed`] and that the events
+/// crate does not define. They are decoded from the same body by a second, separate pass,
+/// so `AdmitAllowed` (with its own route decoding) is not wrapped or flattened.
+#[derive(serde::Deserialize)]
+struct AdmitExtras {
+    /// Whether the platform lets this request be served from a long-context tier of the
+    /// model: `false` when the organization's long-context limit rules it out. It decides
+    /// the request's policy, so the pool drops the long-context tier before routing. Absent
+    /// means `true` (no restriction): a platform that does not send the field, before a
+    /// rollout or after a rollback, must not shut every organization out of that tier.
+    #[serde(default = "default_true")]
+    long_context_allowed: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// Why no decision is available. Never carries anything from the request or the answer.
@@ -266,7 +288,15 @@ fn classify(response: &CpResponse, request_id: Uuid) -> Attempt {
         if !allowed.route_is_consistent() {
             return Attempt::Unusable("inconsistent_route", Some(Box::new(allowed)));
         }
-        return Attempt::Decided(AdmitOutcome::Allowed(Box::new(allowed)));
+        // A field of the wrong type is not read as absent: the answer is unusable and its
+        // grant is released.
+        let Ok(extras) = response.json::<AdmitExtras>() else {
+            return Attempt::Unusable("decode", Some(Box::new(allowed)));
+        };
+        return Attempt::Decided(AdmitOutcome::Allowed {
+            allowed: Box::new(allowed),
+            long_context_allowed: extras.long_context_allowed,
+        });
     }
     match response.json::<AdmitDenied>() {
         Ok(denial) if denial.code.is_fault() => Attempt::Fault("admission_unavailable"),

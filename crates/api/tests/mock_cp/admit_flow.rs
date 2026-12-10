@@ -907,6 +907,111 @@ async fn the_fallback_flag_of_the_admit_answer_decides_whether_a_fallback_may_se
     }
 }
 
+/// The long-context permission is the admit answer's `long_context_allowed`: a base-fleet
+/// context-length 400 falls through to the long-context sibling only when it is true or absent.
+/// When it is false the long tier is not a candidate, so the 400 is the final answer and the
+/// long provider is never called.
+#[tokio::test]
+async fn the_long_context_flag_of_the_admit_answer_decides_whether_the_long_tier_may_serve() {
+    let model = format!("nearai/long-context-flag-{}", uuid::Uuid::new_v4());
+    let cp = MockCp::start().await;
+    let models = vec![CatalogModelFixture::listed(
+        &model,
+        QWEN_INPUT_COST,
+        QWEN_OUTPUT_COST,
+    )];
+    cp.catalog(&models).await;
+    cp.accept_signature_writes().await;
+    let stack = Stack::build(
+        cp,
+        StackOptions {
+            models,
+            ..StackOptions::default()
+        },
+    )
+    .await;
+
+    // The model's configured tiers: a 262k base fleet and a 1M long-context fleet.
+    stack.pool.record_long_context_boundaries(&[
+        (model.clone(), "https://base.example".into(), Some(262_144)),
+        (
+            model.clone(),
+            "https://long.example".into(),
+            Some(1_000_000),
+        ),
+    ]);
+    let near = || {
+        Arc::new(
+            MockProvider::new_accept_all()
+                .with_tier(ProviderTier::Near)
+                .with_provider_source(ProviderSource::Vllm),
+        )
+    };
+    let base = near();
+    base.set_error_override(Some(CompletionError::HttpError {
+        status_code: 400,
+        message: "This model's maximum context length is 262144 tokens".to_string(),
+        is_external: false,
+    }))
+    .await;
+    let long = near();
+    for (provider, window) in [(&base, 262_144), (&long, 1_000_000)] {
+        stack
+            .pool
+            .register_pinned_provider(
+                model.clone(),
+                provider.clone(),
+                Some(window),
+                services::inference_provider_pool::ProviderPoolRole::Primary,
+            )
+            .await;
+    }
+
+    let admitted = || {
+        let grant = GrantFixture::tenant();
+        let mut admitted = grant.admitted();
+        for candidate in &mut admitted.route {
+            candidate.provider_type = cp_client::admit::ServedProviderType::Vllm;
+        }
+        (grant, admitted)
+    };
+    let body = json!({
+        "model": model,
+        "messages": [{"role": "user", "content": "Hello"}],
+        "max_tokens": 16,
+    });
+
+    // Absent: the field is not sent, so the long tier is a candidate and serves.
+    let api_key = key("absent");
+    let (grant, allowed) = admitted();
+    stack.cp.grant_admitted(&api_key, &grant, allowed).await;
+    let response = stack.chat(&api_key, body.clone()).await;
+    assert_eq!(response.status_code(), 200, "{}", response.text());
+    assert_eq!(base.chat_completion_call_count(), 1);
+    assert_eq!(long.chat_completion_call_count(), 1);
+
+    // False: the long tier is dropped, the base 400 is final and the long provider is not
+    // called.
+    let api_key = key("restricted");
+    let (grant, allowed) = admitted();
+    stack
+        .cp
+        .grant_answered(
+            &api_key,
+            &grant,
+            AdmitAnswer::AllowWithLongContext(Box::new(allowed), false),
+        )
+        .await;
+    let response = stack.chat(&api_key, body).await;
+    assert_eq!(response.status_code(), 400, "{}", response.text());
+    assert_eq!(base.chat_completion_call_count(), 2);
+    assert_eq!(
+        long.chat_completion_call_count(),
+        1,
+        "the long tier was not called for the restricted request"
+    );
+}
+
 /// `/v1/messages` admits a bare model name under the name its handler serves: `anthropic/`
 /// first, when the catalog has it.
 #[tokio::test]

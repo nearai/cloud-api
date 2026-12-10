@@ -20,9 +20,8 @@ Also: API keys and session tokens are SHA-256 hashed before storage, customer da
 
 NEAR AI Cloud API is a Rust multi-tenant AI inference platform running in a TEE:
 - **Data plane** (API key auth): OpenAI-compatible inference with streaming.
-- **Admin plane** (admin tokens or admin sessions): platform administration under `/v1/admin/*`.
 
-Account, organization, workspace, API key, usage balance and history, credit transfer, billing cost, sign-in and access-token endpoints are served by cloud-platform at the same paths. Here they answer a static `410 Gone` (`routes::unsupported::removed_read_routes` and `removed_write_routes`) without authentication or database access. The Files endpoints (`/v1/files*`) are not registered and answer the generic `404`.
+Nothing under `/v1/admin` is served: it answers the generic `404`. Account, organization, workspace, API key, usage balance and history, credit transfer, billing cost, sign-in and access-token endpoints are served by cloud-platform at the same paths. Here they answer a static `410 Gone` (`routes::unsupported::removed_read_routes` and `removed_write_routes`) without authentication or database access. The Files endpoints (`/v1/files*`) are not registered and answer the generic `404`.
 
 ## Commands
 
@@ -77,12 +76,9 @@ Organization (tenant root)
 └── Rate limits
 ```
 
-### Authentication (two mutually exclusive methods)
+### Authentication
 
-- **Admin tokens and admin sessions** for `/v1/admin/*`: `Authorization: Bearer adm_...` admin access tokens, or an admin user's session access token unless `AUTH_ADMIN_TOKENS_ONLY` is set. This service no longer issues session or admin tokens; tokens issued earlier are honored until they expire.
-- **API keys** for inference: `/v1/chat/completions`, `/v1/responses/*`, attestation. `Authorization: Bearer sk-live-...` or `sk-test-...`; SHA-256 hashed, workspace-scoped, with last-used tracking and optional expiry.
-
-The separation is deliberate: administrators operate the platform, programs run inference, and each plane has a clear security boundary. Never let one route accept both.
+**API keys** authenticate inference: `/v1/chat/completions`, `/v1/responses/*`, attestation. `Authorization: Bearer sk-live-...` or `sk-test-...`; SHA-256 hashed, workspace-scoped, with last-used tracking and optional expiry. This service accepts no session or admin credential.
 
 ### Inference
 
@@ -96,7 +92,7 @@ The separation is deliberate: administrators operate the platform, programs run 
   - Generated tool calls finish with `response.output_item.done`; a successful model turn ends with `response.completed`, including when tools await client execution. Reasoning uses `response.reasoning_text.delta`; failures expose `response.error` in `response.failed` and preserve partial usage. Native hosted tools are limited to `web_search`; other builtin/remote tools, file input, and image-generation/editing output models are rejected. MCP tools are no longer supported: any `mcp` tool returns 400 (`param: "tools"`) before model resolution, and cloud-api has no MCP client.
   - Completed-response gateway attestation remains best-effort: when persistence succeeds, `GET /v1/signature/resp_*` returns signatures over request/response digests, not raw content. Interrupted streams create no partial `resp_*` attestation record.
   - Every stored signature records the organization and workspace of the API key that created it, and only that owner may replace it. `GET /v1/signature/{id}` returns a stored signature to any valid API key, whichever workspace created it, including rows with no owner (stored before owners were recorded), so responses stay verifiable across workspaces. When no signature is stored for the ID but cloud-platform reports that the caller's workspace has a stream for it that ended with a client disconnect, the route returns 200 with `error_code: "STREAM_DISCONNECTED"`; cloud-platform scopes that answer to the caller's organization and workspace, so another workspace's disconnect is 404, and a cloud-platform failure is a 5xx, never 404.
-  - Signatures are written to cloud-platform before the response ends, so `GET /v1/signature/{id}` finds one as soon as the response is complete. With a usage queue, `SignatureQueueRepository` first sends `PUT /v1/internal/chat-signatures` under the caller's key and a short deadline (`CLOUD_PLATFORM_SIGNATURE_WRITE_TIMEOUT_MS`, default 250 ms, inside the client call so the `SignatureWrite` breaker counts a timeout). Only a failed write (timeout, 5xx, open breaker, no key) falls back to holding the signature for the usage message; a write that fails and cannot be held is counted as `cloud_api.usage_sink.signature_write_outcome` with `outcome:failed` and never fails the request. Work that runs outside the request's scope (a stream tail, a spawned finalizer) takes `current_caller_credential()` before it leaves and re-enters it with `with_optional_caller_credential`; a missing key shows as `kind:no_credential` on the fallback counter.
+  - Signatures are written to cloud-platform before the response ends, so `GET /v1/signature/{id}` finds one as soon as the response is complete. With a usage destination installed, `SignatureQueueRepository` sends `PUT /v1/internal/chat-signatures` under the caller's key and a short deadline (`CLOUD_PLATFORM_SIGNATURE_WRITE_TIMEOUT_MS`, default 250 ms, inside the client call so the `SignatureWrite` breaker counts a timeout). A usage record carries no signature, so a failed write (timeout, 5xx, open breaker, no key) has no fallback: the signature is lost, counted as `cloud_api.usage_sink.signature_write_outcome` with `outcome:failed` and the `kind` of the failure, and the request is never failed for it. Work that runs outside the request's scope (a stream tail, a spawned finalizer) takes `current_caller_credential()` before it leaves and re-enters it with `with_optional_caller_credential`; a missing key shows as `kind:no_credential` on that counter.
   - Named response-history routes (`/v1/responses/{id}`, its `/cancel` and `/input_items` paths) return authenticated `410 Gone`.
 
 Streaming flow:
@@ -108,6 +104,18 @@ Client → CompletionService → Provider Pool → provider → inference server
 
 The engine is streaming-first: tokens reach users in real time, usage is tracked during the stream rather than after, and non-streaming clients get the collected stream.
 
+### Cancelled requests
+
+A client that goes away after the provider was sent its request is billed for what the provider charges, so cancelling is never free provider work. A cancel the provider never saw, and a provider that failed without a byte, cost it nothing and are not billed.
+
+- A metered request with a usage destination runs on a task of its own (`with_inference_scope`, `crates/api/src/middleware/auth.rs`). When the server drops the handler future, the request still runs to its end, so the usage the provider reports is recorded and published as the request's one final.
+- Dispatch marker: the provider pool marks the request's usage (`usage_sink::mark_dispatched`) just before each provider request goes out. For chat, text, image generation, image edit, audio transcription and System One, a client that leaves before that mark stops the request (the task is aborted) and it ends `not_billed`; nothing reached the provider. Embeddings, rerank, score and the other routes never mark dispatch and run to their end.
+- A provider that failed with no response at all (refused connection, an error before any byte) is `not_billed` whether or not the client was still there.
+- A stream the provider had started (a chat id or a byte arrived) that is cut short with no usage report (the client left, or the provider failed mid-stream) is billed the stream's own input-token estimate (the same number whether it is cut before or after its first chunk), no output unless the byte estimate adds some: status `client_cancelled` / `upstream_error_billed`, `billing_basis: input_only` for a pure estimate. A stream dropped before any chunk, after dispatch, is billed that same estimate. A stream that withholds its estimate (a client-encrypted request) bills none. `USAGE_ESTIMATE_INCOMPLETE_STREAMS=false` switches off only the byte estimate of output tokens (`docs/billing/stream-usage-estimates.md`).
+- Requests that bill in tokens get the estimate (chat, text, the typed responses adapter, messages). Native `openai/` Responses streams bill only the usage the provider reports. Images and audio bill by count and seconds, have no token estimate, and are billed only for the usage their provider reports.
+- One final per request: it is built under the request's lock (`RequestUsage`), so a cancel and a completion that race cannot both bill; whichever builds it first wins and the other is refused. The final also releases the reservation. The ledger must accept a final that bills input tokens only and no output, with `billing_basis: input_only` and `model_id` = the catalog name of the model (the stream's own model name), as for measured usage. The events crate has no `estimated` basis: a stream's byte estimate is recorded as `actual`.
+- `cloud_api.usage_sink.cancelled_billed{kind: pre_first_byte|non_streaming|mid_stream, basis: provider|estimate}` counts each billed cancel once. `basis:estimate` is the admission estimate; a stream's own estimate counts as `provider`.
+
 ### Model discovery
 
 A discovery server is polled (every 5 minutes by default). `GET /models` returns models and their endpoints, and the provider pool updates dynamically, so there are no hardcoded models: capacity scales as servers are added or removed and failed providers drop out. New requests are balanced round-robin; conversations use sticky routing.
@@ -118,7 +126,7 @@ PostgreSQL 16 with deadpool pooling and Patroni (automatic leader discovery, rea
 
 ### Configuration
 
-Static config: environment variables or a `.env` file (see `env.example`), structs in `crates/config/src/types.rs`, YAML templates in `config/`. Runtime-changeable config uses the `admin_settings` KV store: `.claude/rules/architecture.md`.
+Static config: environment variables or a `.env` file (see `env.example`), structs in `crates/config/src/types.rs`, YAML templates in `config/`. Runtime-changeable config is served by cloud-platform in its runtime configuration and applied to registered setting keys: `.claude/rules/architecture.md`.
 
 ### Observability
 
@@ -126,7 +134,7 @@ Structured logging with `tracing`; production runs at `info` with per-module lev
 
 ### External billing service
 
-Cloud API has no direct Stripe integration. Billing lives in a separate web app, which updates organization spend limits through the admin API (`PATCH /v1/admin/organizations/{org_id}/limits`); Cloud API reads the limits from the database.
+Cloud API has no direct Stripe integration. Billing, credits and spend limits live in cloud-platform: Cloud API gets each request's credit decision from the platform's admission call and publishes usage records; it reads no limits from a database.
 
 ## Rules index
 

@@ -8,7 +8,7 @@ use utoipa::{Modify, OpenApi};
 #[openapi(
     info(
         title = "NEAR AI Cloud API",
-        description = "A comprehensive cloud API for AI model inference and platform administration.\n\n## Authentication\n\nThis API supports three authentication methods:\n\n1. **Access Token (JWT)**: Use `Authorization: Bearer <jwt_token>` for session-authenticated administrative endpoints.\n2. **API Key (Programmatic Access)**: Use `Authorization: Bearer sk-<api_key>` with an API key (prefix: `sk-`).\n3. **Admin Access Token**: Use `Authorization: Bearer adm_<token>` with approved admin operations. `read_only` permits explicitly approved reads across organizations; `read_write` preserves admin-token write access.\n\nClick the **Authorize** button above to configure authentication.
+        description = "A cloud API for AI model inference.\n\n## Authentication\n\nInference endpoints authenticate with an API key: `Authorization: Bearer sk-<api_key>` (prefix: `sk-`).\n\nClick the **Authorize** button above to configure authentication.
 
 ## Removed endpoints
 
@@ -35,18 +35,8 @@ Account, organization, workspace, API key, usage, billing and service endpoints,
         (name = "Health", description = "Health check endpoints"),
         (name = "Attestation", description = "Attestation and verification endpoints"),
         (name = "Gateway", description = "Model gateway integration endpoints"),
-        (name = "Admin", description = "Administrative endpoints (admin access required)"),
     ),
     paths(
-        crate::database_encryption::get_keys,
-        crate::object_encryption::get_keys,
-        crate::object_encryption::scan,
-        crate::object_encryption::create_job,
-        crate::object_encryption::get_job,
-        crate::object_encryption::cancel_job,
-        crate::object_encryption::verify,
-        crate::database_encryption::create_job,
-        crate::database_encryption::verify,
         // Chat completion endpoints (most important for users)
         crate::routes::completions::chat_completions,
         crate::routes::completions::image_generations,
@@ -65,9 +55,7 @@ Account, organization, workspace, API key, usage, billing and service endpoints,
         // Response endpoints
         crate::routes::responses::create_response,
         // Gateway endpoints (model gateway integration)
-        crate::routes::gateway::check_api_key,
-        // Admin endpoints (less frequently used)
-        crate::routes::admin::get_infra_summary,
+        crate::cloud_platform::check_api_key_from_cloud_platform,
         // Health check endpoint
         crate::routes::health::health_check,
         // Attestation endpoints
@@ -110,102 +98,18 @@ Account, organization, workspace, API key, usage, billing and service endpoints,
             // Model pricing models
             ModelListResponse, ModelWithPricing, UpcomingPricing,
             DecimalPrice, ModelMetadata, CreditType,
-            crate::routes::internal_usage::RecordUsageResponse,
             // Gateway models
             crate::routes::gateway::CheckApiKeyResponse,
             // Organization metrics (admin)
-            services::admin::InfraSummary,
-            services::admin::ModelGpuAllocation,
         ),
     ),
     modifiers(
         &SecurityAddon,
-        &AdminPermissionsAddon,
         &DeprecatedRoutesAddon
     )
     // No servers - let client determine the URL dynamically
 )]
 pub struct ApiDoc;
-
-/// Keep endpoint permission documentation tied to the authorization registry.
-struct AdminPermissionsAddon;
-
-impl Modify for AdminPermissionsAddon {
-    fn modify(&self, openapi: &mut utoipa::openapi::OpenApi) {
-        use crate::middleware::admin_policy::{admin_operation, AdminOperation};
-        use axum::http::Method;
-        use utoipa::openapi::security::SecurityRequirement;
-        use utoipa::openapi::{ContentBuilder, Ref, RefOr, ResponseBuilder};
-
-        if let Some(components) = openapi.components.as_mut() {
-            components.add_security_scheme(
-                "admin_token",
-                SecurityScheme::Http(
-                    HttpBuilder::new()
-                        .scheme(HttpAuthScheme::Bearer)
-                        .bearer_format("adm_")
-                        .description(Some("Opaque admin access token. Permission is immutable and applies across organizations: read_only allows approved reads; read_write allows admin mutations. Both require the creator to remain an admin. Usage bookkeeping and audit logging remain enabled."))
-                        .build(),
-                ),
-            );
-        }
-        for (path, item) in &mut openapi.paths.paths {
-            if !path.starts_with("/v1/admin/") {
-                continue;
-            }
-            for (method, operation) in [
-                (Method::GET, &mut item.get),
-                (Method::HEAD, &mut item.head),
-                (Method::POST, &mut item.post),
-                (Method::PUT, &mut item.put),
-                (Method::PATCH, &mut item.patch),
-                (Method::DELETE, &mut item.delete),
-                (Method::OPTIONS, &mut item.options),
-                (Method::TRACE, &mut item.trace),
-            ] {
-                let Some(operation) = operation else { continue };
-                let policy = admin_operation(&method, path);
-                let description = match policy {
-                    AdminOperation::Read => "Admin permissions: admin session, read_write token, or read_only token. Approved read across organizations; does not mutate business state.",
-                    AdminOperation::Write => "Admin permissions: admin session or read_write token. A read_only token receives HTTP 403 with error.type insufficient_permissions before the handler runs.",
-                };
-                let existing = operation.description.get_or_insert_default();
-                if !existing.is_empty() {
-                    existing.push_str("\n\n");
-                }
-                existing.push_str(description);
-                operation.security = Some(vec![
-                    SecurityRequirement::new("session_token", Vec::<String>::new()),
-                    SecurityRequirement::new("admin_token", Vec::<String>::new()),
-                ]);
-
-                let forbidden = "Missing admin privileges (forbidden) or insufficient token permission (insufficient_permissions).";
-                let response = operation
-                    .responses
-                    .responses
-                    .entry("403".to_string())
-                    .or_insert_with(|| {
-                        ResponseBuilder::new()
-                            .description("")
-                            .content(
-                                "application/json",
-                                ContentBuilder::new()
-                                    .schema(Some(Ref::from_schema_name("ErrorResponse")))
-                                    .build(),
-                            )
-                            .build()
-                            .into()
-                    });
-                if let RefOr::T(response) = response {
-                    if !response.description.is_empty() {
-                        response.description.push(' ');
-                    }
-                    response.description.push_str(forbidden);
-                }
-            }
-        }
-    }
-}
 
 /// Security configuration for OpenAPI
 pub struct SecurityAddon;
@@ -213,17 +117,6 @@ pub struct SecurityAddon;
 impl Modify for SecurityAddon {
     fn modify(&self, openapi: &mut utoipa::openapi::OpenApi) {
         if let Some(components) = openapi.components.as_mut() {
-            // Access Token (JWT) authentication - primary method for user authentication
-            components.add_security_scheme(
-                "session_token",
-                SecurityScheme::Http(
-                    HttpBuilder::new()
-                        .scheme(HttpAuthScheme::Bearer)
-                        .bearer_format("JWT")
-                        .description(Some("JWT access token for session-authenticated administrative endpoints (Authorization: Bearer <jwt_token>)."))
-                        .build(),
-                ),
-            );
             // API Key authentication (Programmatic access)
             components.add_security_scheme(
                 "api_key",
@@ -239,157 +132,12 @@ impl Modify for SecurityAddon {
             );
         }
 
-        // Set global security requirement - endpoints need at least one of these
-        openapi.security = Some(vec![
-            // Allow JWT Access Token (primary for users)
-            utoipa::openapi::security::SecurityRequirement::new(
-                "session_token",
-                Vec::<String>::new(),
-            ),
-            // OR API key
-            utoipa::openapi::security::SecurityRequirement::new("api_key", Vec::<String>::new()),
-        ]);
+        // Set global security requirement
+        openapi.security = Some(vec![utoipa::openapi::security::SecurityRequirement::new(
+            "api_key",
+            Vec::<String>::new(),
+        )]);
     }
 }
 
 // Server URL will be determined dynamically on the client side
-
-#[cfg(test)]
-mod admin_token_permission_tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn database_encryption_schema_exposes_rotation_requests_and_keys() {
-        let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
-        let schemas = &doc["components"]["schemas"];
-        for (path, schema) in [
-            ("/v1/admin/database-encryption/jobs", "CreateJobRequest"),
-            ("/v1/admin/database-encryption/verify", "VerifyRequest"),
-        ] {
-            assert_eq!(
-                doc["paths"][path]["post"]["requestBody"]["content"]["application/json"]["schema"]
-                    ["$ref"],
-                format!("#/components/schemas/{schema}")
-            );
-            assert_eq!(
-                schemas[schema]["properties"]["scope"]["$ref"],
-                "#/components/schemas/Scope"
-            );
-            assert!(doc["paths"][path]["post"]["security"]
-                .as_array()
-                .unwrap()
-                .contains(&json!({"admin_token": []})));
-        }
-        for schema in ["CreateJobRequest", "VerifyRequest", "JobOptions"] {
-            let delay = &schemas[schema]["properties"]["batch_delay_ms"];
-            assert_eq!(delay["minimum"].as_f64(), Some(0.0));
-            assert_eq!(delay["maximum"].as_f64(), Some(10000.0));
-        }
-        assert_eq!(
-            schemas["CreateJobRequest"]["properties"]["actions"]["items"]["type"],
-            "string"
-        );
-        assert_eq!(
-            schemas["Scope"]["properties"]["options"]["$ref"],
-            "#/components/schemas/JobOptions"
-        );
-        assert_eq!(
-            doc["paths"]["/v1/admin/database-encryption/keys"]["get"]["responses"]["200"]
-                ["content"]["application/json"]["schema"]["$ref"],
-            "#/components/schemas/KeysResponse"
-        );
-        let keys = &schemas["KeysResponse"];
-        assert_eq!(keys["properties"]["write_key_id"]["type"], "string");
-        assert_eq!(keys["properties"]["read_key_ids"]["type"], "array");
-        assert_eq!(
-            keys["properties"]["read_key_ids"]["items"]["type"],
-            "string"
-        );
-        assert_eq!(keys["properties"]["fingerprints"]["type"], "object");
-        assert_eq!(
-            keys["properties"]["fingerprints"]["additionalProperties"]["type"],
-            "string"
-        );
-        assert_eq!(keys["properties"]["write_enabled"]["type"], "boolean");
-        for field in [
-            "write_key_id",
-            "read_key_ids",
-            "fingerprints",
-            "write_enabled",
-        ] {
-            assert!(keys["required"].as_array().unwrap().contains(&json!(field)));
-        }
-    }
-
-    #[test]
-    fn object_encryption_schema_keeps_permissions_and_job_shapes_distinct() {
-        let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
-        for (path, method) in [
-            ("keys", "get"),
-            ("scan", "post"),
-            ("jobs", "post"),
-            ("jobs/{id}", "get"),
-            ("jobs/{id}/cancel", "post"),
-            ("verify", "post"),
-        ] {
-            let operation = &doc["paths"][format!("/v1/admin/object-encryption/{path}")][method];
-            assert!(operation.is_object(), "missing {method} {path}");
-            assert!(operation["security"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|value| value.get("session_token").is_some()));
-            assert!(operation["security"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|value| value.get("admin_token").is_some()));
-        }
-        for schema in [
-            "ObjectCreateJobRequest",
-            "ObjectVerifyRequest",
-            "ObjectEncryptionOptions",
-        ] {
-            let delay = &doc["components"]["schemas"][schema]["properties"]["batch_delay_ms"];
-            assert_eq!(delay["minimum"].as_f64(), Some(0.0));
-            assert_eq!(delay["maximum"].as_f64(), Some(10000.0));
-        }
-        assert!(doc["components"]["schemas"]["JobResponse"].is_object());
-        assert!(doc["components"]["schemas"]["ObjectJobResponse"].is_object());
-        let scan_response = &doc["paths"]["/v1/admin/object-encryption/scan"]["post"]["responses"]
-            ["200"]["content"]["application/json"]["schema"];
-        assert_eq!(
-            scan_response["$ref"],
-            "#/components/schemas/ObjectScanResponse"
-        );
-        assert_eq!(
-            doc["components"]["schemas"]["ObjectScanResponse"]["properties"]["cursor"]["$ref"],
-            "#/components/schemas/SignedScanCursor"
-        );
-        let scan_cursor = &doc["components"]["schemas"]["SignedScanCursor"];
-        for field in ["version", "key_id", "state", "tag"] {
-            assert!(scan_cursor["properties"][field].is_object());
-        }
-    }
-
-    #[test]
-    fn admin_authorization_is_documented() {
-        let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
-        let (path, method) = ("/v1/admin/platform/infra-summary", "get");
-        let operation = &doc["paths"][path][method];
-        assert!(
-            operation["description"]
-                .as_str()
-                .unwrap()
-                .contains("read_only token"),
-            "{method} {path}"
-        );
-        assert!(operation["responses"].get("403").is_some());
-        assert!(operation["security"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|s| s.get("admin_token").is_some()));
-    }
-}

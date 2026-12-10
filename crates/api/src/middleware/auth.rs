@@ -1,18 +1,21 @@
-use super::admin_audit::{AdminAudit, AdminCredentialKind};
 use axum::{
-    extract::{MatchedPath, Request, State},
+    extract::{Request, State},
     http::StatusCode,
     middleware::Next,
     response::Response,
 };
-use database::models::AdminAccessTokenPermission;
-use database::User as DbUser;
-use services::auth::{AuthError, AuthServiceTrait};
+use services::models::ModelsServiceTrait;
 use std::sync::Arc;
-use tracing::{debug, error};
+use tracing::debug;
+
+use super::admission_ctx::RequestAdmission;
+use super::admit_input::{self, RouteFamily};
+use super::authorize::{invalid_key, unavailable, AuthRejection};
+use cp_client::admit::MAX_MODEL_LEN;
 
 type AnthropicAuthRejection = (
     StatusCode,
+    axum::http::HeaderMap,
     axum::Json<crate::models::AnthropicErrorResponse>,
 );
 
@@ -38,86 +41,32 @@ fn anthropic_auth_rejection(
     message: impl Into<String>,
 ) -> AnthropicAuthRejection {
     // A 402 for credit or spend keeps the type the usage check gave it.
-    let error_type = if status == StatusCode::UNAUTHORIZED {
-        "authentication_error"
-    } else {
-        super::usage::anthropic_refusal_type(status)
+    let error_type = match status {
+        StatusCode::UNAUTHORIZED => "authentication_error",
+        StatusCode::NOT_FOUND => "not_found_error",
+        StatusCode::TOO_MANY_REQUESTS => "rate_limit_error",
+        _ => super::usage::anthropic_refusal_type(status),
     };
     (
         status,
+        axum::http::HeaderMap::new(),
         axum::Json(crate::models::AnthropicErrorResponse::new(
             error_type, message,
         )),
     )
 }
 
-/// Authenticated user information passed to route handlers
-#[derive(Clone)]
-pub struct AuthenticatedUser(pub DbUser);
-
-/// Authenticated admin user (extends AuthenticatedUser)
-#[derive(Clone)]
-pub struct AdminUser(pub DbUser);
-
-/// Authentication source and immutable token permission retained alongside
-/// AdminUser. Session access and opaque admin tokens have different privileges.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AdminAuthContext {
-    Session,
-    AccessToken {
-        token_id: uuid::Uuid,
-        permission: AdminAccessTokenPermission,
-    },
-}
-
-fn authorize_admin_operation(
-    context: AdminAuthContext,
-    request: &Request,
-) -> Result<(), (StatusCode, axum::Json<crate::models::ErrorResponse>)> {
-    use super::admin_policy::{admin_operation, AdminOperation};
-
-    let AdminAuthContext::AccessToken { permission, .. } = context else {
-        return Ok(());
-    };
-    let matched_path = request
-        .extensions()
-        .get::<MatchedPath>()
-        .map(|p| p.as_str());
-    // Missing route metadata is unclassified and must never grant read access.
-    let operation = admin_operation(request.method(), matched_path.unwrap_or(""));
-    if permission == AdminAccessTokenPermission::ReadOnly && operation != AdminOperation::Read {
-        return Err((
-            StatusCode::FORBIDDEN,
-            axum::Json(crate::models::ErrorResponse::new(
-                "Admin access token does not have permission for this operation".to_string(),
-                "insufficient_permissions".to_string(),
-            )),
-        ));
+/// A key-middleware refusal in the Anthropic envelope, keeping its `Retry-After`.
+fn anthropic_from(rejection: AuthRejection) -> AnthropicAuthRejection {
+    let (status, mut headers, body) =
+        anthropic_auth_rejection(rejection.status, rejection.body.error.message);
+    if let Some(secs) = rejection.retry_after_secs {
+        headers.insert(
+            axum::http::header::RETRY_AFTER,
+            axum::http::HeaderValue::from(secs),
+        );
     }
-    Ok(())
-}
-
-/// Get admin user by ID from database
-async fn get_admin_user_by_id(
-    state: &AuthState,
-    user_id: uuid::Uuid,
-) -> Result<DbUser, StatusCode> {
-    debug!("Querying admin user by ID: {}", user_id);
-
-    match state
-        .auth_service
-        .get_user_by_id(services::auth::UserId(user_id))
-        .await
-    {
-        Ok(user) => {
-            debug!(admin_user_id = %user.id, "Found admin user");
-            Ok(convert_user_to_db_user(user))
-        }
-        Err(_) => {
-            error!("Failed to get admin user by ID");
-            Err(StatusCode::INTERNAL_SERVER_ERROR)
-        }
-    }
+    (status, headers, body)
 }
 
 /// Authenticated API key with workspace and organization context
@@ -204,13 +153,102 @@ pub(crate) fn record_tenant_on_span(api_key: &AuthenticatedApiKey) {
 
 /// Runs the rest of an inference request with the caller's key and the
 /// request's tenant ids in scope.
+///
+/// A metered request with a usage destination runs on a task of its own: when the client goes
+/// away the server drops this future, and the request still runs to its end there, so the
+/// usage the provider reports is recorded and billed (a cancelled request is billed for what
+/// its provider charges). A request that finished before the client left is unaffected.
 async fn with_inference_scope(
     token: Option<String>,
     policy: Option<Arc<services::request_policy::RequestPolicy>>,
     tracing: Option<inference_providers::tracing_context::TracingContext>,
+    admission: Option<&RequestAdmission>,
+    request: impl std::future::Future<Output = Response> + Send + 'static,
+) -> Response {
+    // The request's usage is in scope for the work that records it, and learns the status
+    // the request was answered with for its telemetry.
+    let usage = admission.and_then(|admission| admission.usage.clone());
+    let Some(usage) = usage else {
+        return run_in_scope(token, policy, tracing, None, request).await;
+    };
+    let gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let streams = admission.is_some_and(|admission| admission.streams);
+    let stops_before_dispatch = admission.is_some_and(|admission| admission.reports_dispatch);
+    let task = {
+        let gone = gone.clone();
+        let usage = usage.clone();
+        let request_id = services::request_id::current_request_id();
+        let span = tracing::Span::current();
+        services::detached::spawn_tracked(tracing::Instrument::instrument(
+            services::request_id::with_optional_request_id(request_id, async move {
+                let response =
+                    run_in_scope(token, policy, tracing, Some(usage.clone()), request).await;
+                if gone.load(std::sync::atomic::Ordering::SeqCst) {
+                    // The client left before the response: say where, before the response (a
+                    // stream) is dropped with nobody to send it to, so what that drop
+                    // records is billed as a cancel.
+                    usage.mark_cancelled(if streams {
+                        services::usage_sink::CancelKind::PreFirstByte
+                    } else {
+                        services::usage_sink::CancelKind::NonStreaming
+                    });
+                }
+                response
+            }),
+            span,
+        ))
+    };
+    let mut waiting = ClientGone {
+        gone: Some(gone),
+        stop: stops_before_dispatch.then(|| (task.abort_handle(), usage)),
+    };
+    let joined = task.await;
+    waiting.gone = None;
+    match joined {
+        Ok(response) => response,
+        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+        Err(_) => {
+            // The runtime is shutting down: the request did not finish.
+            let mut response = Response::new(axum::body::Body::empty());
+            *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+            response
+        }
+    }
+}
+
+/// Set when the handler future is dropped while its request still runs: the client left.
+struct ClientGone {
+    gone: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// The request and its usage, for a route that reports its dispatch.
+    stop: Option<(
+        tokio::task::AbortHandle,
+        Arc<services::usage_sink::RequestUsage>,
+    )>,
+}
+
+impl Drop for ClientGone {
+    fn drop(&mut self) {
+        let Some(gone) = self.gone.take() else { return };
+        gone.store(true, std::sync::atomic::Ordering::SeqCst);
+        // A client that leaves before its request went out to the provider costs the provider
+        // nothing: the request stops, and ends `not_billed`. After that point it runs on.
+        if let Some((task, usage)) = self.stop.take() {
+            if !usage.dispatched() {
+                task.abort();
+            }
+        }
+    }
+}
+
+async fn run_in_scope(
+    token: Option<String>,
+    policy: Option<Arc<services::request_policy::RequestPolicy>>,
+    tracing: Option<inference_providers::tracing_context::TracingContext>,
+    usage: Option<Arc<services::usage_sink::RequestUsage>>,
     request: impl std::future::Future<Output = Response>,
 ) -> Response {
-    match tracing {
+    let request = services::usage_sink::with_request_usage(usage.clone(), request);
+    let response = match tracing {
         Some(context) => {
             inference_providers::tracing_context::with_tracing_context(
                 context,
@@ -219,60 +257,11 @@ async fn with_inference_scope(
             .await
         }
         None => with_caller_key(token, policy, request).await,
-    }
-}
-
-pub async fn auth_middleware_with_api_key(
-    State(state): State<AuthState>,
-    request: Request,
-    next: Next,
-) -> Result<Response, (StatusCode, axum::Json<crate::models::ErrorResponse>)> {
-    let auth_header = request
-        .headers()
-        .get("authorization")
-        .and_then(|h| h.to_str().ok());
-
-    tracing::debug!(
-        authorization_present = auth_header.is_some(),
-        "Auth API KEY middleware"
-    );
-
-    let auth_result = if let Some(auth_value) = auth_header {
-        debug!("Found Authorization header");
-        if let Some(token) = auth_value.strip_prefix("Bearer ") {
-            authenticate_api_key(&state, token).await
-        } else {
-            debug!("Authorization header uses unsupported scheme");
-            Err((
-                StatusCode::UNAUTHORIZED,
-                axum::Json(crate::models::ErrorResponse::new(
-                    "Invalid authorization header format".to_string(),
-                    "invalid_auth_header".to_string(),
-                )),
-            ))
-        }
-    } else {
-        Err((
-            StatusCode::UNAUTHORIZED,
-            axum::Json(crate::models::ErrorResponse::new(
-                "Missing authorization header".to_string(),
-                "missing_auth_header".to_string(),
-            )),
-        ))
     };
-
-    match auth_result {
-        Ok(authenticated) => {
-            // Clone request to add extension
-            debug!(api_key_id = %authenticated.api_key.id.0, "Adding API key to request");
-            let caller_token = caller_key(bearer(auth_header));
-            let policy = authenticated.policy.clone();
-            let mut request = request;
-            request.extensions_mut().insert(authenticated.api_key);
-            Ok(with_caller_key(caller_token, policy, next.run(request)).await)
-        }
-        Err(error) => Err(error),
+    if let Some(usage) = usage {
+        usage.set_http_status(response.status().as_u16());
     }
+    response
 }
 
 /// API Key middleware with workspace/organization context resolution
@@ -280,7 +269,7 @@ pub async fn auth_middleware_with_workspace_context(
     State(state): State<AuthState>,
     request: Request,
     next: Next,
-) -> Result<Response, (StatusCode, axum::Json<crate::models::ErrorResponse>)> {
+) -> Result<Response, AuthRejection> {
     let auth_header = request
         .headers()
         .get("authorization")
@@ -294,37 +283,43 @@ pub async fn auth_middleware_with_workspace_context(
     let auth_result = if let Some(auth_value) = auth_header {
         debug!("Found Authorization header");
         if let Some(token) = auth_value.strip_prefix("Bearer ") {
-            authenticate_api_key_with_context(&state, token).await
+            authenticate_api_key_with_context(&state, token, admit_source(&request)).await
         } else {
             debug!("Authorization header uses unsupported scheme");
-            Err((
+            Err(AuthRejection::new(
                 StatusCode::UNAUTHORIZED,
-                axum::Json(crate::models::ErrorResponse::new(
-                    "Invalid authorization header format".to_string(),
-                    "invalid_auth_header".to_string(),
-                )),
+                "Invalid authorization header format",
+                "invalid_auth_header",
             ))
         }
     } else {
-        Err((
+        Err(AuthRejection::new(
             StatusCode::UNAUTHORIZED,
-            axum::Json(crate::models::ErrorResponse::new(
-                "Missing authorization header".to_string(),
-                "missing_auth_header".to_string(),
-            )),
+            "Missing authorization header",
+            "missing_auth_header",
         ))
     };
 
     match auth_result {
-        Ok(authenticated_api_key) => {
+        Ok((authenticated_api_key, admission)) => {
             debug!("Adding authenticated API key with workspace context to request");
             let caller_token = caller_key(bearer(auth_header));
             let tracing = tracing_context_for(&request, &authenticated_api_key);
             record_tenant_on_span(&authenticated_api_key);
             let policy = authenticated_api_key.policy.clone();
             let mut request = request;
+            if let Some(admission) = admission.clone() {
+                request.extensions_mut().insert(admission);
+            }
             request.extensions_mut().insert(authenticated_api_key);
-            Ok(with_inference_scope(caller_token, policy, tracing, next.run(request)).await)
+            Ok(with_inference_scope(
+                caller_token,
+                policy,
+                tracing,
+                admission.as_deref(),
+                next.run(request),
+            )
+            .await)
         }
         Err(error) => Err(error),
     }
@@ -341,7 +336,7 @@ pub async fn optional_auth_middleware_with_workspace_context(
     State(state): State<AuthState>,
     request: Request,
     next: Next,
-) -> Result<Response, (StatusCode, axum::Json<crate::models::ErrorResponse>)> {
+) -> Result<Response, AuthRejection> {
     if !request.headers().contains_key("authorization") {
         debug!("No Authorization header, serving anonymously");
         return Ok(next.run(request).await);
@@ -376,8 +371,8 @@ pub async fn filtered_catalog_middleware(
     };
     // Authenticating the key counts as using it, like any other call with it:
     // a key-cache miss updates `last_used_at`.
-    match authenticate_api_key_with_context(&state, &token).await {
-        Ok(api_key) if api_key.organization.allowed_models().is_some() => {
+    match authenticate_api_key_with_context(&state, &token, Err("identity")).await {
+        Ok((api_key, _)) if api_key.organization.allowed_models().is_some() => {
             let caller_token = caller_key(Some(&token));
             let policy = api_key.policy.clone();
             let mut request = request;
@@ -396,529 +391,219 @@ pub async fn anthropic_auth_middleware_with_workspace_context(
     next: Next,
 ) -> Result<Response, AnthropicAuthRejection> {
     let token = anthropic_auth_token(request.headers())
-        .map_err(|message| anthropic_auth_rejection(StatusCode::UNAUTHORIZED, message))?;
+        .map_err(|message| anthropic_auth_rejection(StatusCode::UNAUTHORIZED, message))?
+        .to_owned();
+    let token = token.as_str();
 
-    let authenticated = authenticate_api_key_with_context(&state, token)
-        .await
-        .map_err(|(status, axum::Json(error))| {
-            anthropic_auth_rejection(status, error.error.message)
-        })?;
+    let (authenticated, admission) =
+        authenticate_api_key_with_context(&state, token, admit_source(&request))
+            .await
+            .map_err(anthropic_from)?;
 
     let caller_token = caller_key(Some(token));
     let tracing = tracing_context_for(&request, &authenticated);
     record_tenant_on_span(&authenticated);
     let policy = authenticated.policy.clone();
     let mut request = request;
+    if let Some(admission) = admission.clone() {
+        request.extensions_mut().insert(admission);
+    }
     request.extensions_mut().insert(authenticated);
-    Ok(with_inference_scope(caller_token, policy, tracing, next.run(request)).await)
+    Ok(with_inference_scope(
+        caller_token,
+        policy,
+        tracing,
+        admission.as_deref(),
+        next.run(request),
+    )
+    .await)
 }
 
-/// Admin authentication middleware - verifies user is authenticated AND has admin access
-/// Supports both access tokens (with admin email allowlist check) and admin access tokens
-pub async fn admin_middleware(
-    State(state): State<AuthState>,
-    request: Request,
-    next: Next,
-) -> Result<Response, (StatusCode, axum::Json<crate::models::ErrorResponse>)> {
-    // Try to extract authentication from various sources
-    let auth_header = request
-        .headers()
-        .get("authorization")
-        .and_then(|h| h.to_str().ok());
+/// Authenticates the key of `request`. On a metered route (an [`AuthMode::Admit`] state) this
+/// is the request's one admission call, and its admission comes back with the key context; on
+/// any other route it is the key's identity only.
+async fn authenticate_api_key_with_context(
+    state: &AuthState,
+    api_key: &str,
+    source: Result<AdmitSource, &'static str>,
+) -> Result<(AuthenticatedApiKey, Option<Arc<RequestAdmission>>), AuthRejection> {
+    // The platform API alone answers. Nothing is read from the database and no
+    // `last_used_at` is written.
+    if !services::common::is_valid_api_key_format(api_key) {
+        return Err(invalid_key());
+    }
+    if state.mode == AuthMode::Identity {
+        return Ok((state.platform.identify(api_key).await?, None));
+    }
+    // A metered request is admitted or refused: it never goes on without an admission.
+    let source = source.map_err(|reason| {
+        state.platform.count_unadmitted(reason);
+        AuthRejection::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Internal server error",
+            "internal_server_error",
+        )
+    })?;
+    // The permit covers the parse only: it is released before the admit call.
+    let mut input = read_bounded(
+        &state.body_parses,
+        source.family,
+        source.content_type.as_deref(),
+        &source.body,
+    )
+    .await
+    .map_err(|refused| {
+        state.platform.count_unadmitted(refused.reason);
+        AuthRejection::of(refused.status, refused.body)
+    })?;
+    if source.family == RouteFamily::Messages {
+        input.model = messages_model(state.models.as_ref(), &input.model).await?;
+    }
+    let (authenticated, admission) = state
+        .platform
+        .admit(api_key, source.request_id, &input)
+        .await?;
+    Ok((authenticated, Some(admission)))
+}
 
-    let user_agent = request
-        .headers()
-        .get("User-Agent")
-        .and_then(|h| h.to_str().ok())
-        .map(|s| s.to_string());
+/// Reads the admit inputs while holding one of the pre-admission parse permits.
+async fn read_bounded(
+    permits: &tokio::sync::Semaphore,
+    family: RouteFamily,
+    content_type: Option<&str>,
+    body: &bytes::Bytes,
+) -> Result<admit_input::AdmitInput, admit_input::Unreadable> {
+    // The semaphore is never closed.
+    let _permit = permits.acquire().await.ok();
+    admit_input::read(family, content_type, body).await
+}
 
-    tracing::debug!(
-        authorization_present = auth_header.is_some(),
-        "Admin auth middleware"
-    );
-    let audit = AdminAudit::from_extensions(request.extensions());
+/// Whether `name` can be a model name the admit call accepts: non-empty, at most
+/// [`MAX_MODEL_LEN`] bytes, printable ASCII without whitespace. A name outside this is refused
+/// by admission, so it is never looked up.
+fn is_admissible_model_name(name: &str) -> bool {
+    (1..=MAX_MODEL_LEN).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_graphic())
+}
 
-    let auth_result = if let Some(auth_value) = auth_header {
-        debug!("Found Authorization header");
-        if let Some(token) = auth_value.strip_prefix("Bearer ") {
-            debug!("Extracted Bearer token for admin auth");
-
-            // Check if this looks like an admin access token (starts with "adm_")
-            // Admin access tokens should ONLY be validated as admin tokens, no fallback
-            if token.starts_with("adm_") {
-                audit.record_credential(AdminCredentialKind::AdminAccessToken, None);
-                match authenticate_admin_access_token(&state, token, user_agent.as_deref()).await {
-                    Ok(admin_token) => {
-                        debug!(
-                            admin_access_token_id = %admin_token.id,
-                            authenticated = true,
-                            "Authenticated via admin access token"
-                        );
-                        audit.record_credential(
-                            AdminCredentialKind::AdminAccessToken,
-                            Some(admin_token.id),
-                        );
-
-                        // Query the actual admin user from database
-                        match get_admin_user_by_id(&state, admin_token.created_by_user_id).await {
-                            Ok(admin_user) => {
-                                debug!(
-                                    admin_user_id = %admin_user.id,
-                                    admin_access_token_id = %admin_token.id,
-                                    authenticated = true,
-                                    "Retrieved admin user for access token"
-                                );
-                                Ok((
-                                    admin_user,
-                                    AdminAuthContext::AccessToken {
-                                        token_id: admin_token.id,
-                                        permission: admin_token.permission,
-                                    },
-                                ))
-                            }
-                            Err(_) => {
-                                error!("Failed to get admin user for access token");
-                                Err((
-                                    StatusCode::INTERNAL_SERVER_ERROR,
-                                    axum::Json(crate::models::ErrorResponse::new(
-                                        "Failed to get admin user for access token".to_string(),
-                                        "internal_server_error".to_string(),
-                                    )),
-                                ))
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        debug!(
-                            error_kind = "admin_token_validation",
-                            "Admin access token validation failed"
-                        );
-                        // Don't fall back to session token for admin access tokens
-                        // If it looks like an admin token but validation fails, reject it
-                        Err(err)
-                    }
-                }
-            } else if state.admin_tokens_only {
-                debug!("Session token refused: admin access token required");
-                audit.record_credential(AdminCredentialKind::Session, None);
-                Err((
-                    StatusCode::UNAUTHORIZED,
-                    axum::Json(crate::models::ErrorResponse::new(
-                        "Admin access token required".to_string(),
-                        "unauthorized".to_string(),
-                    )),
-                ))
-            } else {
-                // Not an admin access token, try as session token
-                debug!("Token does not appear to be an admin access token, trying session token");
-                audit.record_credential(AdminCredentialKind::Session, None);
-                authenticate_session_access(&state, token.to_string())
-                    .await
-                    .map(|(user, session_id)| {
-                        audit.record_credential(AdminCredentialKind::Session, session_id);
-                        (user, AdminAuthContext::Session)
-                    })
-            }
-        } else {
-            debug!("Authorization header uses unsupported scheme");
-            Err((
-                StatusCode::UNAUTHORIZED,
-                axum::Json(crate::models::ErrorResponse::new(
-                    "Invalid authorization header format".to_string(),
-                    "unauthorized".to_string(),
-                )),
-            ))
-        }
+/// The name `/v1/messages` serves a requested model under: a name without a `/` is tried as
+/// `anthropic/{name}` first, as the handler does, and kept as written when the catalog has no
+/// such model. Resolution only names the model; the platform decides access on the admit call.
+///
+/// The catalog is read as the one cached list the service already holds, never per name: a
+/// name that cannot pass admission is not looked up, and no caller-chosen string is stored or
+/// sent to the platform. A catalog that cannot be read gives the 503 an unavailable platform
+/// gives on admission.
+async fn messages_model(
+    models: &dyn ModelsServiceTrait,
+    requested: &str,
+) -> Result<String, AuthRejection> {
+    if requested.contains('/') {
+        return Ok(requested.to_owned());
+    }
+    let prefixed = format!("anthropic/{requested}");
+    if !is_admissible_model_name(requested) || !is_admissible_model_name(&prefixed) {
+        return Ok(requested.to_owned());
+    }
+    let catalog = models
+        .get_models_with_pricing()
+        .await
+        .map_err(|_| unavailable())?;
+    let known = catalog
+        .iter()
+        .any(|model| model.model_name == prefixed || model.aliases.iter().any(|a| a == &prefixed));
+    Ok(if known {
+        prefixed
     } else {
-        Err((
-            StatusCode::UNAUTHORIZED,
-            axum::Json(crate::models::ErrorResponse::new(
-                "Missing authorization".to_string(),
-                "unauthorized".to_string(),
-            )),
-        ))
-    };
-
-    match auth_result {
-        Ok((user, context)) => {
-            audit.record_authenticated(user.id);
-            // Check if user has admin access against the email allowlist
-            let is_admin = check_admin_access(&state, &user);
-
-            if !is_admin {
-                tracing::warn!("User attempted admin action without admin privileges");
-                audit.record_denied();
-                return Err((
-                    StatusCode::FORBIDDEN,
-                    axum::Json(crate::models::ErrorResponse::new(
-                        "No admin privileges".to_string(),
-                        "forbidden".to_string(),
-                    )),
-                ));
-            }
-
-            if let AdminAuthContext::AccessToken { token_id, .. } = context {
-                require_creator_admin_passkey(&state, user.id, token_id)
-                    .await
-                    .inspect_err(|_| audit.record_denied())?;
-            }
-
-            authorize_admin_operation(context, &request).inspect_err(|_| audit.record_denied())?;
-
-            debug!(admin_user_id = %user.id, authenticated = true, "Admin access granted");
-            audit.record_allowed();
-
-            // Add both AuthenticatedUser and AdminUser extensions
-            let mut request = request;
-            request
-                .extensions_mut()
-                .insert(AuthenticatedUser(user.clone()));
-            request.extensions_mut().insert(AdminUser(user));
-            request.extensions_mut().insert(context);
-            Ok(next.run(request).await)
-        }
-        Err(status) => {
-            audit.record_denied();
-            Err(status)
-        }
-    }
+        requested.to_owned()
+    })
 }
 
-/// Auth provider recorded for users created by the retired VPC login route.
-/// Such users remain in the database and must never be treated as admins.
-pub const VPC_AUTH_PROVIDER: &str = "vpc";
-pub const VPC_PROVIDER_USER_ID_PREFIX: &str = "vpc:";
-
-/// Check if a user has admin access against the explicit email allowlist
-fn check_admin_access(state: &AuthState, user: &DbUser) -> bool {
-    is_admin_user(&state.admin_emails, user)
+/// What a metered request's admission is read from, copied out of the request before any
+/// await: its id, route family, content type and buffered body.
+struct AdmitSource {
+    request_id: uuid::Uuid,
+    family: RouteFamily,
+    content_type: Option<String>,
+    body: bytes::Bytes,
 }
 
-fn is_admin_user(admin_emails: &[String], user: &DbUser) -> bool {
-    if user.auth_provider == VPC_AUTH_PROVIDER
-        || user
-            .provider_user_id
-            .starts_with(VPC_PROVIDER_USER_ID_PREFIX)
-    {
-        tracing::warn!(user_id = %user.id, "VPC-provisioned user attempted admin action");
-        return false;
-    }
-
-    config::email_matches_admin_allowlist(admin_emails, &user.email)
+/// Why a request on a metered route has nothing to admit from: a fixed label
+/// (`no_request_id`, `unmatched_path`, `no_body`), each a wiring fault.
+fn admit_source(request: &Request) -> Result<AdmitSource, &'static str> {
+    let extensions = request.extensions();
+    let request_id = extensions
+        .get::<super::request_correlation::RequestCorrelation>()
+        .ok_or("no_request_id")?
+        .request_id;
+    let path = extensions
+        .get::<axum::extract::OriginalUri>()
+        .map_or_else(|| request.uri().path(), |uri| uri.0.path());
+    let family = RouteFamily::of_path(path).ok_or("unmatched_path")?;
+    let body = extensions
+        .get::<super::body_hash::RequestBodyHash>()
+        .ok_or("no_body")?
+        .body_bytes
+        .clone();
+    let content_type = request
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    Ok(AdmitSource {
+        request_id,
+        family,
+        content_type,
+        body,
+    })
 }
 
-/// When `admin_tokens_only` is set, an admin access token is accepted only while
-/// its creator has at least one admin passkey. Refusals use the same answers as
-/// admin access token validation.
-async fn require_creator_admin_passkey(
-    state: &AuthState,
-    creator_user_id: uuid::Uuid,
-    admin_access_token_id: uuid::Uuid,
-) -> Result<(), (StatusCode, axum::Json<crate::models::ErrorResponse>)> {
-    if !state.admin_tokens_only {
-        return Ok(());
-    }
-
-    match state
-        .admin_access_token_repository
-        .user_has_admin_passkey(creator_user_id)
-        .await
-    {
-        Ok(true) => Ok(()),
-        Ok(false) => {
-            debug!(
-                admin_user_id = %creator_user_id,
-                admin_access_token_id = %admin_access_token_id,
-                error_kind = "creator_without_admin_passkey",
-                "Admin access token refused"
-            );
-            Err((
-                StatusCode::UNAUTHORIZED,
-                axum::Json(crate::models::ErrorResponse::new(
-                    "Invalid admin access token".to_string(),
-                    "unauthorized".to_string(),
-                )),
-            ))
-        }
-        Err(_) => {
-            error!(
-                admin_access_token_id = %admin_access_token_id,
-                error_kind = "admin_passkey_lookup_failed",
-                "Failed to validate admin access token"
-            );
-            Err((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                axum::Json(crate::models::ErrorResponse::new(
-                    "Failed to validate admin access token".to_string(),
-                    "internal_server_error".to_string(),
-                )),
-            ))
-        }
-    }
-}
-
-/// Authenticate admin access token
-async fn authenticate_admin_access_token(
-    state: &AuthState,
-    token: &str,
-    user_agent: Option<&str>,
-) -> Result<
-    database::models::AdminAccessToken,
-    (StatusCode, axum::Json<crate::models::ErrorResponse>),
-> {
-    debug!("Authenticating admin access token");
-
-    match state
-        .admin_access_token_repository
-        .validate(token, user_agent)
-        .await
-    {
-        Ok(Some(admin_token)) => {
-            debug!(
-                admin_access_token_id = %admin_token.id,
-                validated = true,
-                "Admin access token validated successfully"
-            );
-            Ok(admin_token)
-        }
-        Ok(None) => {
-            debug!("Invalid admin access token: not found, expired, or User-Agent mismatches");
-            Err((
-                StatusCode::UNAUTHORIZED,
-                axum::Json(crate::models::ErrorResponse::new(
-                    "Invalid admin access token".to_string(),
-                    "unauthorized".to_string(),
-                )),
-            ))
-        }
-        Err(_) => {
-            error!("Failed to validate admin access token");
-            Err((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                axum::Json(crate::models::ErrorResponse::new(
-                    "Failed to validate admin access token".to_string(),
-                    "internal_server_error".to_string(),
-                )),
-            ))
-        }
-    }
-}
-
-/// The authenticated user and the session (`sid` claim) the token is bound to.
-async fn authenticate_session_access(
-    state: &AuthState,
-    token: String, // jwt
-) -> Result<(DbUser, Option<uuid::Uuid>), (StatusCode, axum::Json<crate::models::ErrorResponse>)> {
-    debug!("Authenticating session access token");
-    // Use auth service
-
-    let auth_service = &state.auth_service;
-    debug!("Validating session via auth service with token");
-    {
-        match auth_service
-            .validate_session_access(token, state.encoding_key.clone())
-            .await
-        {
-            Ok(session) => {
-                debug!(user_id = %session.user.id.0, authenticated = true, "Authenticated user via session");
-                return Ok((
-                    convert_user_to_db_user(session.user),
-                    session.session_id.map(|session_id| session_id.0),
-                ));
-            }
-            Err(AuthError::SessionNotFound) | Err(AuthError::UserNotFound) => {
-                debug!("Session not found in auth service");
-            }
-            Err(_) => {
-                error!("Failed to validate session via auth service");
-                return Err((
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    axum::Json(crate::models::ErrorResponse::new(
-                        "Failed to validate session via auth service".to_string(),
-                        "internal_server_error".to_string(),
-                    )),
-                ));
-            }
-        }
-    }
-
-    // No fallback available, session is invalid
-    debug!("Invalid or expired session access token");
-    Err((
-        StatusCode::UNAUTHORIZED,
-        axum::Json(crate::models::ErrorResponse::new(
-            "Invalid or expired access token".to_string(),
-            "unauthorized".to_string(),
-        )),
-    ))
-}
-
-/// Validate API-key material itself. Callers must still resolve its parent
-/// workspace and organization before accepting it for a request, because the
-/// in-process API-key cache can outlive a workspace or organization deletion.
-async fn validate_api_key_credentials(
-    state: &AuthState,
-    api_key: &str,
-) -> Result<services::workspace::ApiKey, (StatusCode, axum::Json<crate::models::ErrorResponse>)> {
-    let auth_service = &state.auth_service;
-    debug!("Calling auth service to validate API key");
-
-    match auth_service.validate_api_key(api_key.to_string()).await {
-        Ok(api_key) => {
-            debug!(api_key_id = %api_key.id.0, "Authenticated via API key");
-            Ok(api_key)
-        }
-        Err(AuthError::Unauthorized) => {
-            debug!("Invalid or expired API key");
-            Err((
-                StatusCode::UNAUTHORIZED,
-                axum::Json(crate::models::ErrorResponse::new(
-                    "Invalid or expired API key".to_string(),
-                    "invalid_api_key".to_string(),
-                )),
-            ))
-        }
-        Err(AuthError::UserNotFound) => {
-            tracing::warn!("API key references non-existent user");
-            Err((
-                StatusCode::UNAUTHORIZED,
-                axum::Json(crate::models::ErrorResponse::new(
-                    "API key references non-existent user".to_string(),
-                    "invalid_api_key".to_string(),
-                )),
-            ))
-        }
-        Err(_) => {
-            error!("Failed to validate API key");
-            Err((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                axum::Json(crate::models::ErrorResponse::new(
-                    "Failed to validate API key".to_string(),
-                    "internal_server_error".to_string(),
-                )),
-            ))
-        }
-    }
-}
-
-/// Authenticate an API key for a route that needs only the key. The parent
-/// lookup is intentionally still required: a cached key must not remain usable
-/// after its workspace or organization is deactivated.
-async fn authenticate_api_key(
-    state: &AuthState,
-    api_key: &str,
-) -> Result<AuthenticatedApiKey, (StatusCode, axum::Json<crate::models::ErrorResponse>)> {
-    authenticate_api_key_with_context(state, api_key).await
-}
-
-/// Authenticate using API key and resolve workspace/organization context
-pub(crate) async fn authenticate_api_key_with_context(
-    state: &AuthState,
-    api_key: &str,
-) -> Result<AuthenticatedApiKey, (StatusCode, axum::Json<crate::models::ErrorResponse>)> {
-    // With the platform API configured, it alone answers: the key, its workspace and
-    // organization, their status and settings, and the credit decision. Nothing is read
-    // from the database and no `last_used_at` is written.
-    if let Some(platform) = &state.platform {
-        if !services::common::is_valid_api_key_format(api_key) {
-            return Err((
-                StatusCode::UNAUTHORIZED,
-                axum::Json(crate::models::ErrorResponse::new(
-                    "Invalid or expired API key".to_string(),
-                    "invalid_api_key".to_string(),
-                )),
-            ));
-        }
-        return platform.authenticate_scoped(api_key, state.scope).await;
-    }
-    // First validate the API key material. The parent lookup below is required
-    // even after a cache hit so deactivated/deleted parents fail closed immediately.
-    let validated_api_key = validate_api_key_credentials(state, api_key).await?;
-
-    debug!(
-        "Resolving workspace and organization for API key: {:?}",
-        validated_api_key.id
-    );
-
-    // Clone workspace_id to avoid partial move
-    let workspace_id = validated_api_key.workspace_id.clone();
-
-    // Get workspace with organization info
-    match state
-        .workspace_repository
-        .get_workspace_with_organization(workspace_id)
-        .await
-    {
-        Ok(Some((workspace, organization))) => {
-            debug!(
-                "Resolved workspace_id={} organization_id={} workspace_active={} organization_active={} for API key",
-                workspace.id, organization.id, workspace.is_active, organization.is_active
-            );
-            Ok(AuthenticatedApiKey {
-                api_key: validated_api_key,
-                workspace,
-                organization,
-                policy: None,
-            })
-        }
-        Ok(None) => {
-            tracing::warn!("Workspace not found for API key");
-            Err((
-                StatusCode::UNAUTHORIZED,
-                axum::Json(crate::models::ErrorResponse::new(
-                    "Workspace not found for API key".to_string(),
-                    "invalid_api_key".to_string(),
-                )),
-            ))
-        }
-        Err(_) => {
-            error!("Failed to resolve workspace/organization");
-            Err((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                axum::Json(crate::models::ErrorResponse::new(
-                    "Failed to resolve workspace/organization".to_string(),
-                    "internal_server_error".to_string(),
-                )),
-            ))
-        }
-    }
+/// How the key of a request is decided.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthMode {
+    /// A metered route: one admission call decides the key, credit, model and route.
+    Admit,
+    /// A route that is not metered: the key's identity only, never a credit refusal.
+    Identity,
 }
 
 /// State for authentication middleware
 #[derive(Clone)]
 pub struct AuthState {
-    pub auth_service: Arc<dyn AuthServiceTrait>,
-    pub workspace_repository: Arc<dyn services::workspace::WorkspaceRepository>,
-    pub admin_access_token_repository: Arc<database::repositories::AdminAccessTokenRepository>,
-    pub admin_emails: Vec<String>,
-    pub encoding_key: String,
-    /// When true, admin routes accept only admin access tokens, refuse session
-    /// tokens, and require the token's creator to have an admin passkey. See
-    /// `AuthConfig::admin_tokens_only`.
-    pub admin_tokens_only: bool,
-    /// The platform API: when set, API keys are authenticated by it alone.
-    pub platform: Option<Arc<super::authorize::Admission>>,
-    /// What the platform decides for a key on the routes this state guards.
-    pub scope: cp_client::Scope,
+    /// The platform API: API keys are authenticated by it alone.
+    pub platform: Arc<super::authorize::Admission>,
+    /// How the routes this state guards are decided.
+    pub mode: AuthMode,
+    /// The cached catalog, read to name a requested model before admission.
+    pub models: Arc<dyn ModelsServiceTrait>,
+    /// Bounds the request bodies parsed at once before admission.
+    pub body_parses: Arc<tokio::sync::Semaphore>,
+}
+
+/// How many request bodies are parsed at once before admission: half the workers, so parses
+/// never occupy them all.
+fn body_parse_permits(parallelism: usize) -> usize {
+    (parallelism / 2).max(1)
 }
 
 impl AuthState {
     pub fn new(
-        auth_service: Arc<dyn AuthServiceTrait>,
-        workspace_repository: Arc<dyn services::workspace::WorkspaceRepository>,
-        admin_access_token_repository: Arc<database::repositories::AdminAccessTokenRepository>,
-        admin_emails: Vec<String>,
-        encoding_key: String,
+        platform: Arc<super::authorize::Admission>,
+        models: Arc<dyn ModelsServiceTrait>,
+    ) -> Self {
+        let parallelism = std::thread::available_parallelism().map_or(4, usize::from);
+        Self::with_body_parses(platform, models, body_parse_permits(parallelism))
+    }
+
+    pub fn with_body_parses(
+        platform: Arc<super::authorize::Admission>,
+        models: Arc<dyn ModelsServiceTrait>,
+        permits: usize,
     ) -> Self {
         Self {
-            auth_service,
-            workspace_repository,
-            admin_access_token_repository,
-            admin_emails,
-            encoding_key,
-            admin_tokens_only: false,
-            platform: None,
-            scope: cp_client::Scope::Full,
+            platform,
+            mode: AuthMode::Admit,
+            models,
+            body_parses: Arc::new(tokio::sync::Semaphore::new(permits.max(1))),
         }
     }
 
@@ -926,40 +611,9 @@ impl AuthState {
     /// and fields and never refuses for credit or spend.
     pub fn identity_only(&self) -> Self {
         Self {
-            scope: cp_client::Scope::Identity,
+            mode: AuthMode::Identity,
             ..self.clone()
         }
-    }
-
-    pub fn with_platform(mut self, platform: Option<Arc<super::authorize::Admission>>) -> Self {
-        self.platform = platform;
-        self
-    }
-
-    pub fn with_admin_tokens_only(mut self, admin_tokens_only: bool) -> Self {
-        self.admin_tokens_only = admin_tokens_only;
-        self
-    }
-}
-
-/// Convert service domain User to database User for backward compatibility
-fn convert_user_to_db_user(user: services::auth::User) -> DbUser {
-    DbUser {
-        id: user.id.0,
-        email: user.email,
-        username: user.username,
-        display_name: user.display_name,
-        avatar_url: user.avatar_url,
-        created_at: user.created_at,
-        updated_at: user.updated_at,
-        last_login_at: user.last_login,
-        is_active: user.is_active,
-        auth_provider: user.auth_provider,
-        provider_user_id: user.provider_user_id,
-        tokens_revoked_at: user.tokens_revoked_at,
-        contact_email: user.contact_email,
-        contact_email_verified_at: user.contact_email_verified_at,
-        email_opt_in_at: user.email_opt_in_at,
     }
 }
 
@@ -973,7 +627,7 @@ mod tests {
     #[test]
     fn an_anthropic_402_keeps_the_body_the_usage_check_gave() {
         let message = "Insufficient credits";
-        let (status, axum::Json(body)) =
+        let (status, _, axum::Json(body)) =
             anthropic_auth_rejection(StatusCode::PAYMENT_REQUIRED, message);
         assert_eq!(status, StatusCode::PAYMENT_REQUIRED);
         let today = crate::models::AnthropicErrorResponse::new(
@@ -985,94 +639,12 @@ mod tests {
             serde_json::to_value(&today).unwrap()
         );
         assert_eq!(body.error.type_, "invalid_request_error");
-        let (_, axum::Json(unauthorized)) = anthropic_auth_rejection(StatusCode::UNAUTHORIZED, "x");
+        let (_, _, axum::Json(unauthorized)) =
+            anthropic_auth_rejection(StatusCode::UNAUTHORIZED, "x");
         assert_eq!(unauthorized.error.type_, "authentication_error");
-        let (_, axum::Json(outage)) =
+        let (_, _, axum::Json(outage)) =
             anthropic_auth_rejection(StatusCode::SERVICE_UNAVAILABLE, "x");
         assert_eq!(outage.error.type_, "api_error");
-    }
-
-    fn admin_test_user(auth_provider: &str, email: &str) -> DbUser {
-        DbUser {
-            id: uuid::Uuid::nil(),
-            email: email.to_string(),
-            username: "admin-probe".to_string(),
-            display_name: None,
-            avatar_url: None,
-            created_at: jiff::Timestamp::now(),
-            updated_at: jiff::Timestamp::now(),
-            last_login_at: None,
-            is_active: true,
-            auth_provider: auth_provider.to_string(),
-            provider_user_id: "probe".to_string(),
-            tokens_revoked_at: None,
-            contact_email: None,
-            contact_email_verified_at: None,
-            email_opt_in_at: None,
-        }
-    }
-
-    #[test]
-    fn vpc_and_malformed_email_never_grant_admin_access() {
-        let admin_emails = vec!["admin@near.ai".to_string()];
-
-        assert!(is_admin_user(
-            &admin_emails,
-            &admin_test_user("google", "admin@near.ai")
-        ));
-        assert!(!is_admin_user(
-            &admin_emails,
-            &admin_test_user("vpc", "admin@near.ai")
-        ));
-
-        let mut google_vpc_user = admin_test_user("google", "admin@near.ai");
-        google_vpc_user.provider_user_id = "vpc:legacy".to_string();
-
-        assert!(!is_admin_user(&admin_emails, &google_vpc_user));
-
-        for email in [
-            "x@near.ai@vpc.internal.near.ai",
-            "x@evil.com@near.ai",
-            "x@near.ai.",
-        ] {
-            assert!(
-                !is_admin_user(&admin_emails, &admin_test_user("google", email)),
-                "{email:?} must not be admin"
-            );
-        }
-        assert!(!is_admin_user(
-            &[],
-            &admin_test_user("google", "admin@near.ai")
-        ));
-    }
-
-    #[test]
-    fn admin_access_requires_the_stored_account_email() {
-        let admin_emails = vec!["admin@near.ai".to_string()];
-        let mut user = admin_test_user("google", "other@near.ai");
-        user.contact_email = Some("admin@near.ai".to_string());
-        user.contact_email_verified_at = Some(jiff::Timestamp::now());
-
-        assert!(!is_admin_user(&admin_emails, &user));
-
-        user.email = "ADMIN@NEAR.AI".to_string();
-
-        assert!(is_admin_user(&admin_emails, &user));
-    }
-
-    #[test]
-    fn missing_route_metadata_never_grants_read_permission() {
-        let request = Request::builder()
-            .uri("/v1/admin/models")
-            .body(axum::body::Body::empty())
-            .unwrap();
-        let context = AdminAuthContext::AccessToken {
-            token_id: uuid::Uuid::nil(),
-            permission: AdminAccessTokenPermission::ReadOnly,
-        };
-        let (status, axum::Json(error)) = authorize_admin_operation(context, &request).unwrap_err();
-        assert_eq!(status, StatusCode::FORBIDDEN);
-        assert_eq!(error.error.r#type, "insufficient_permissions");
     }
 
     #[test]
@@ -1101,214 +673,8 @@ mod tests {
 
         assert!(anthropic_auth_token(&HeaderMap::new()).is_err());
     }
-
-    mod caller_scope {
-        use super::*;
-        use async_trait::async_trait;
-        use axum::routing::post;
-        use axum::{Extension, Router};
-        use jiff::Timestamp;
-        use services::common::RepositoryError;
-        use services::models::{resolve_model_cached, ModelCaller, ModelsRepository};
-        use services::organization::{Organization, OrganizationId};
-        use services::workspace::{
-            ApiKey, ApiKeyId, ApiKeyRepository, Workspace, WorkspaceId, WorkspaceRepository,
-        };
-        use tower::ServiceExt;
-        use uuid::Uuid;
-        use wiremock::matchers::{header, method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
-        const CALLER: &str = "sk-caller-0123456789abcdef0123456789ab";
-        const UNLISTED: &str = "unlisted/model";
-
-        fn organization_id() -> Uuid {
-            Uuid::from_u128(9)
-        }
-
-        fn workspace_id() -> Uuid {
-            Uuid::from_u128(8)
-        }
-
-        /// Knows one key, `CALLER`.
-        struct OneKey;
-        #[async_trait]
-        impl ApiKeyRepository for OneKey {
-            async fn validate(&self, key: String) -> Result<Option<ApiKey>, RepositoryError> {
-                Ok((key == CALLER).then(|| ApiKey {
-                    id: ApiKeyId("k".to_string()),
-                    key: None,
-                    key_prefix: "sk-calle".to_string(),
-                    name: "k".to_string(),
-                    workspace_id: WorkspaceId(workspace_id()),
-                    created_by_user_id: services::auth::UserId(Uuid::nil()),
-                    created_at: Timestamp::now(),
-                    expires_at: None,
-                    last_used_at: None,
-                    is_active: true,
-                    deleted_at: None,
-                    spend_limit: None,
-                    usage: None,
-                }))
-            }
-            async fn update_last_used(&self, _: ApiKeyId) -> Result<(), RepositoryError> {
-                Ok(())
-            }
-            async fn get_all_active_key_hashes(&self) -> Result<Vec<String>, RepositoryError> {
-                Ok(vec![])
-            }
-            async fn get_active_key_hashes_created_after(
-                &self,
-                _: Timestamp,
-            ) -> Result<Vec<String>, RepositoryError> {
-                Ok(vec![])
-            }
-        }
-
-        /// Every workspace belongs to one active organization.
-        struct OneWorkspace;
-        #[async_trait]
-        impl WorkspaceRepository for OneWorkspace {
-            async fn get_by_id(
-                &self,
-                _: WorkspaceId,
-            ) -> Result<Option<Workspace>, RepositoryError> {
-                unimplemented!()
-            }
-            async fn get_workspace_with_organization(
-                &self,
-                id: WorkspaceId,
-            ) -> Result<Option<(Workspace, Organization)>, RepositoryError> {
-                let owner = services::auth::UserId(Uuid::nil());
-                Ok(Some((
-                    Workspace {
-                        id,
-                        name: "w".to_string(),
-                        description: None,
-                        organization_id: OrganizationId(organization_id()),
-                        created_by_user_id: owner.clone(),
-                        created_at: Timestamp::now(),
-                        updated_at: Timestamp::now(),
-                        is_active: true,
-                        settings: None,
-                    },
-                    Organization {
-                        request_priority: 0,
-                        id: OrganizationId(organization_id()),
-                        name: "o".to_string(),
-                        description: None,
-                        owner_id: owner,
-                        settings: serde_json::json!({}),
-                        is_active: true,
-                        created_at: Timestamp::now(),
-                        updated_at: Timestamp::now(),
-                    },
-                )))
-            }
-        }
-
-        fn auth_state() -> AuthState {
-            AuthState::new(
-                Arc::new(services::auth::MockAuthService {
-                    apikey_repository: Arc::new(OneKey),
-                }),
-                Arc::new(OneWorkspace),
-                Arc::new(database::repositories::AdminAccessTokenRepository::new(
-                    database::DbPool::uninitialized(),
-                )),
-                Vec::new(),
-                String::new(),
-            )
-        }
-
-        fn unlisted_model_json() -> serde_json::Value {
-            serde_json::json!({
-                "id": Uuid::from_u128(7),
-                "model_name": UNLISTED,
-                "model_display_name": UNLISTED,
-                "model_description": "d",
-                "input_cost_per_token": 1,
-                "output_cost_per_token": 2,
-                "cost_per_image": 0,
-                "context_length": 4096,
-                "verifiable": true,
-                "owned_by": "x",
-                "provider_type": "vllm",
-                "attestation_supported": true,
-                "is_listed": false,
-                "created_at": "2026-01-01T00:00:00Z",
-            })
-        }
-
-        /// Resolves the unlisted model for the authenticated organization, the
-        /// way the native messages route does, with a fresh resolve cache.
-        async fn resolve(
-            axum::extract::State(models): axum::extract::State<Arc<dyn ModelsRepository>>,
-            Extension(key): Extension<AuthenticatedApiKey>,
-        ) -> StatusCode {
-            let cache = services::models::new_model_resolve_cache();
-            let caller = ModelCaller::Organization(key.organization.id.0);
-            match resolve_model_cached(&cache, models.as_ref(), UNLISTED, caller).await {
-                Ok(Some(_)) => StatusCode::OK,
-                Ok(None) => StatusCode::NOT_FOUND,
-                Err(_) => StatusCode::BAD_GATEWAY,
-            }
-        }
-
-        #[tokio::test]
-        async fn native_messages_resolves_a_granted_unlisted_model_with_the_callers_key() {
-            cp_client::client::mark_configured();
-            let server = MockServer::start().await;
-            Mock::given(method("GET"))
-                .and(path("/v1/internal/catalog/model-lookup"))
-                .respond_with(ResponseTemplate::new(200).set_body_json(unlisted_model_json()))
-                .mount(&server)
-                .await;
-            // Only the caller's own key may ask: once per credential form below.
-            Mock::given(method("GET"))
-                .and(path("/v1/internal/catalog/model-access"))
-                .and(header("authorization", format!("Bearer {CALLER}").as_str()))
-                .respond_with(
-                    ResponseTemplate::new(200)
-                        .set_body_json(serde_json::json!({"has_access": true})),
-                )
-                .expect(2)
-                .mount(&server)
-                .await;
-            let client = cp_client::CpClient::new(
-                &server.uri(),
-                Some("sk-service".to_string()),
-                &cp_client::CpClientConfig::default(),
-                None,
-            )
-            .unwrap();
-            let models: Arc<dyn ModelsRepository> = Arc::new(cp_client::CatalogModels::new(
-                Arc::new(client),
-                std::time::Duration::from_secs(30),
-                std::time::Duration::from_secs(300),
-                None,
-            ));
-            let router = Router::new()
-                .route("/v1/messages", post(resolve))
-                .with_state(models)
-                .layer(axum::middleware::from_fn_with_state(
-                    auth_state(),
-                    anthropic_auth_middleware_with_workspace_context,
-                ));
-
-            for (name, value) in [
-                ("x-api-key", CALLER.to_string()),
-                ("authorization", format!("Bearer {CALLER}")),
-            ] {
-                let request = Request::builder()
-                    .method("POST")
-                    .uri("/v1/messages")
-                    .header(name, value)
-                    .body(axum::body::Body::empty())
-                    .unwrap();
-                let response = router.clone().oneshot(request).await.unwrap();
-                assert_eq!(response.status(), StatusCode::OK, "{name}");
-            }
-        }
-    }
 }
+
+#[cfg(test)]
+#[path = "auth_model_tests.rs"]
+mod model_tests;

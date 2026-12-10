@@ -26,10 +26,10 @@ real inference backends.
 docker compose up -d postgres
 
 cp env.example .env
-# env.example ships with AUTH_MOCK=false. Flip it for the walkthrough
-# below — the rest of the defaults already match docker-compose.yml:
-#   AUTH_MOCK=true                          ← change this
+# The defaults already match docker-compose.yml:
 #   POSTGRES_PRIMARY_APP_ID=postgres-test   ← already the default
+# CLOUD_PLATFORM_URL and CLOUD_PLATFORM_API_KEY_FILE are required: the
+# server authenticates every API key through cloud-platform.
 
 make dev
 ```
@@ -86,70 +86,12 @@ by the deploy pipeline.
 
 ## 3. Auth flows for manual testing
 
-The API has two mutually-exclusive auth methods:
-
-- **Admin auth** (admin access tokens `adm_…`, or a session access token of an
-  admin user) for `/v1/admin/*`. This service no longer issues either token
-  type; tokens issued earlier are honored until they expire.
-- **API key auth** (`Authorization: Bearer sk-…`) for the data plane:
-  chat completions, responses, and attestation.
+Inference requests authenticate with an API key
+(`Authorization: Bearer sk-…`): chat completions, responses, and attestation.
 
 Account, organization, workspace, API key, usage, billing and sign-in endpoints
-are served by cloud-platform; here they answer `410 Gone`.
-
-### Mock session auth
-
-When `AUTH_MOCK=true`, the API accepts any session token starting with
-`rt_`. The mock service always returns the seeded user
-`admin@test.com`, but it derives the *user ID* from the token: if the
-suffix after `rt_` parses as a UUID, that UUID is used as the effective
-`user_id`; otherwise it falls back to the seeded admin
-(`11111111-1111-1111-1111-111111111111`).
-
-> **Heads-up**: a *random* UUID will pass auth but fail any write that
-> references the user — for example `organization_members.user_id` is a
-> foreign key on `users(id)`, and only the seeded UUID exists in `users`.
-> Use one of the two patterns below.
-
-Two ways to mint a token:
-
-1. **Reuse the seeded admin user** — any `rt_<not-a-uuid>` falls back
-   to the seeded admin:
-
-   ```bash
-   export SESSION="rt_local-dev-admin"
-   ```
-
-   Or use the seeded UUID explicitly:
-
-   ```bash
-   export SESSION="rt_11111111-1111-1111-1111-111111111111"
-   ```
-
-2. **Impersonate a different user** — first INSERT the user into
-   `users`, then embed *that* UUID after `rt_`.
-
-#### Admin endpoints under mock auth
-
-The seeded mock user is `admin@test.com`. Admin access requires a well-formed
-email address explicitly listed in `AUTH_ADMIN_EMAILS` (no default; empty means
-nobody is an admin), and VPC-provisioned users are never admins. Thus
-`admin@test.com` is **not** an admin out of the box.
-To exercise `/v1/admin/*` locally with mock auth, add `admin@test.com`:
-
-```env
-AUTH_ADMIN_EMAILS=admin@test.com
-```
-
-#### Headers used below
-
-```
-Authorization: Bearer $SESSION
-User-Agent: Mock User Agent
-```
-
-Mock auth accepts any `rt_…` Bearer regardless of User-Agent. Setting the
-header everywhere is harmless and makes the curl examples uniform.
+are served by cloud-platform; here they answer `410 Gone`. Nothing under
+`/v1/admin` is served.
 
 ## 4. End-to-end walkthrough
 
@@ -357,15 +299,6 @@ input. The `/v1/files` endpoints are not registered and answer `404`.
 **`make dev` fails with "Seed directory not found"**
 The seeder reads `crates/database/src/seed/` relative to the current
 directory. Run `make dev` from the repo root.
-
-**401 on admin endpoints with mock auth**
-Confirm `AUTH_MOCK=true` in the local env and that the Bearer token
-starts with `rt_`.
-
-**403 on `/v1/admin/*` with mock auth**
-The seeded mock user is `admin@test.com`. `AUTH_ADMIN_EMAILS` has no default
-(empty means nobody is an admin); set it explicitly with `admin@test.com` in the
-list and restart the server.
 
 **401 on API-key endpoints right after creating the key**
 The API key cache refreshes asynchronously. Wait ~10 seconds and retry.

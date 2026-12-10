@@ -1,5 +1,5 @@
 use crate::{
-    cp::key,
+    cp::{key, SERVICE_TOKEN},
     stack::{Stack, StackOptions},
 };
 use futures_util::AsyncWriteExt;
@@ -102,10 +102,7 @@ async fn standard_and_chunked_require_a_successful_claim_before_loopback() {
                 .mount(
                     Mock::given(method("POST"))
                         .and(path(CLAIMS))
-                        .and(header(
-                            "authorization",
-                            format!("Bearer {}", key("service")),
-                        ))
+                        .and(header("authorization", format!("Bearer {SERVICE_TOKEN}")))
                         .and(body_json(&claim))
                         .respond_with(ResponseTemplate::new(status))
                         .up_to_n_times(1),
@@ -115,6 +112,7 @@ async fn standard_and_chunked_require_a_successful_claim_before_loopback() {
         }
     }
     assert_eq!(stack.provider.chat_completion_call_count(), 1);
+    assert_eq!(stack.cp.calls("POST", "/v1/admission/admit").await.len(), 1);
     stack.published_exactly(1).await;
     assert_eq!(stack.cp.calls("POST", CLAIMS).await.len(), 6);
 }

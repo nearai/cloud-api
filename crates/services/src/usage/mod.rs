@@ -23,6 +23,13 @@ use std::sync::Arc;
 pub use text_pricing::*;
 use uuid::Uuid;
 
+/// The database row key of a usage the inference pipeline writes through the usage service,
+/// derived from the provider's request id. Only a process with no usage destination writes
+/// rows (tests); a published usage record is keyed by its request id and attempt instead.
+pub fn database_row_id(provider_request_id: &str) -> Uuid {
+    Uuid::new_v5(&Uuid::NAMESPACE_DNS, provider_request_id.as_bytes())
+}
+
 /// Dedicated UUID v5 namespace for `inference_id`s derived from external `id`s
 /// submitted via `POST /v1/internal/usage`. The internal inference pipeline hashes
 /// provider request ids under `Uuid::NAMESPACE_DNS`; using a different
@@ -33,7 +40,8 @@ use uuid::Uuid;
 ///
 /// Generated once via `uuid5(NAMESPACE_DNS, "external-usage.cloud-api.near.ai")`
 /// and embedded as a constant so the value never drifts.
-const EXTERNAL_USAGE_ID_NAMESPACE: Uuid = Uuid::from_u128(0x1966acaf_9f95_5dab_b8f0_03a51c091314);
+pub(crate) const EXTERNAL_USAGE_ID_NAMESPACE: Uuid =
+    Uuid::from_u128(0x1966acaf_9f95_5dab_b8f0_03a51c091314);
 
 /// Width of `organization_usage_log.provider_request_id` (VARCHAR(255)).
 const PROVIDER_REQUEST_ID_MAX_CHARS: usize = 255;
@@ -358,26 +366,6 @@ impl UsageServiceTrait for UsageServiceImpl {
         false
     }
 
-    async fn mark_budget_unknown(&self, organization_id: Uuid, id: Uuid) -> Result<(), UsageError> {
-        let grace = budget::policy::AdmissionPolicy::default().unknown_outcome_ttl_seconds;
-        tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            self.usage_repository
-                .mark_budget_unknown(organization_id, id, grace),
-        )
-        .await
-        .map_err(|_| UsageError::InternalError("Budget outcome update timed out".into()))?
-        .map_err(|_| UsageError::InternalError("Budget outcome update failed".into()))
-    }
-    async fn release_budget(&self, organization_id: Uuid, id: Uuid) -> Result<(), UsageError> {
-        tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            self.usage_repository.release_budget(organization_id, id),
-        )
-        .await
-        .map_err(|_| UsageError::InternalError("Budget release timed out".into()))?
-        .map_err(|_| UsageError::InternalError("Budget release failed".into()))
-    }
     /// An inference request is admitted without a hold.
     async fn admit(
         &self,
@@ -1070,7 +1058,7 @@ mod tests {
     /// the namespace each side uses today.
     #[test]
     fn test_external_id_hash_cannot_collide_with_internal_pipeline() {
-        use crate::completions::hash_inference_id_to_uuid;
+        use super::database_row_id as hash_inference_id_to_uuid;
         use uuid::Uuid;
 
         // Real provider id formats observed in production responses, plus

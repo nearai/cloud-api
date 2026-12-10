@@ -13,7 +13,7 @@ fn hello() -> Value {
 }
 
 #[tokio::test]
-async fn chat_completion_returns_the_answer_and_one_usage_event_with_the_same_id() {
+async fn chat_completion_returns_the_answer_and_one_usage_event() {
     let stack = Stack::start().await;
     let (key, _) = stack.tenant("chat").await;
 
@@ -24,22 +24,20 @@ async fn chat_completion_returns_the_answer_and_one_usage_event_with_the_same_id
     assert_eq!(body["model"], MODEL);
     assert!(body["usage"]["total_tokens"].as_i64().unwrap() > 0);
 
-    let inference_id = response
-        .header("inference-id")
-        .to_str()
-        .unwrap()
-        .to_string();
-    let usage = stack.published(1).await;
-    assert_eq!(usage.len(), 1, "one event per request");
-    assert_eq!(usage[0]["usage"]["inference_id"], inference_id);
-    assert_eq!(usage[0]["usage"]["inference_type"], "chat_completion");
+    crate::request_id::assert_request_id_headers(&response);
+    let usage = stack.published_exactly(1).await;
+    assert_eq!(usage[0]["payload"]["product"], "chat");
     assert_eq!(
-        usage[0]["usage"]["input_tokens"],
-        body["usage"]["prompt_tokens"]
+        usage[0]["payload"]["request_id"],
+        response.header("inference-id").to_str().unwrap()
     );
     assert_eq!(
-        usage[0]["usage"]["output_tokens"],
-        body["usage"]["completion_tokens"]
+        crate::records::qty(&usage[0], "input_tokens"),
+        body["usage"]["prompt_tokens"].as_u64()
+    );
+    assert_eq!(
+        crate::records::qty(&usage[0], "output_tokens"),
+        body["usage"]["completion_tokens"].as_u64()
     );
 }
 
@@ -57,11 +55,10 @@ async fn a_streamed_completion_ends_with_done_and_records_usage_after_the_stream
     assert!(text.contains("data: [DONE]"), "{text}");
     assert!(text.contains("\"usage\""), "include_usage is honored");
 
-    let usage = stack.published(1).await;
-    assert_eq!(
-        usage[0]["usage"]["inference_type"],
-        "chat_completion_stream"
-    );
+    let usage = stack.published_exactly(1).await;
+    assert_eq!(usage[0]["payload"]["product"], "chat");
+    assert_eq!(usage[0]["payload"]["admission"]["final"], true);
+    assert!(crate::records::qty(&usage[0], "output_tokens").unwrap() > 0);
 }
 
 #[tokio::test]
@@ -76,7 +73,10 @@ async fn a_text_completion_is_metered_like_a_chat_completion() {
         .json(&json!({"model": MODEL, "prompt": "Hello"}))
         .await;
     assert_eq!(response.status_code(), 200, "{}", response.text());
-    assert_eq!(stack.published(1).await[0]["usage"]["model"], MODEL);
+    let usage = stack.published_exactly(1).await;
+    assert_eq!(usage[0]["payload"]["model_id"], MODEL);
+    // Admitted as a text completion.
+    assert_eq!(usage[0]["payload"]["product"], "completion");
 }
 
 #[tokio::test]
@@ -90,7 +90,14 @@ async fn a_model_the_catalog_does_not_list_is_400_on_the_model_param_and_costs_n
     assert_eq!(response.status_code(), 400, "{}", response.text());
     assert_eq!(response.json::<Value>()["error"]["param"], "model");
     assert_eq!(stack.provider.chat_completion_call_count(), 0);
-    assert!(stack.usage.sent().is_empty());
+    // The admitted request ends with nothing billed: one `not_billed` final, no meters.
+    let usage = stack.published_exactly(1).await;
+    assert_eq!(usage[0]["payload"]["status"], "not_billed");
+    assert_eq!(usage[0]["payload"]["meters"], json!([]));
+    assert_eq!(
+        usage[0]["payload"]["admission"]["billed_attempts"],
+        json!([])
+    );
 }
 
 #[tokio::test]
@@ -109,7 +116,7 @@ async fn an_alias_resolves_to_the_canonical_model_and_usage_names_the_canonical_
 
     let response = stack.chat(&key, body).await;
     assert_eq!(response.status_code(), 200, "{}", response.text());
-    assert_eq!(stack.published(1).await[0]["usage"]["model"], MODEL);
+    assert_eq!(stack.published(1).await[0]["payload"]["model_id"], MODEL);
 }
 
 #[tokio::test]

@@ -33,8 +33,8 @@ pub async fn image_generations(
         api_key.api_key.id
     );
     debug!(
-        "Image generation request: model={}, org={}, workspace={}",
-        request.model, api_key.organization.id, api_key.workspace.id.0
+        "Image generation request: org={}, workspace={}",
+        api_key.organization.id, api_key.workspace.id.0
     );
 
     // Extract and validate encryption headers before body validation so E2EE v4
@@ -252,14 +252,12 @@ pub async fn image_generations(
                 }
             };
 
-            let minted_inference_id = services::usage_sink::mint();
-            let inference_id = minted_inference_id.unwrap_or_else(|| {
-                if provider_request_id.trim().is_empty() {
-                    Uuid::new_v4()
-                } else {
-                    hash_inference_id_to_uuid(&provider_request_id)
-                }
-            });
+            let usage_ticket = services::usage_sink::ticket();
+            let inference_id = match &usage_ticket {
+                Some(ticket) => ticket.request_id(),
+                None if provider_request_id.trim().is_empty() => Uuid::new_v4(),
+                None => services::usage::database_row_id(&provider_request_id),
+            };
 
             let mut usage_request = build_image_usage_request(ImageUsageRecord {
                 organization_id,
@@ -284,7 +282,7 @@ pub async fn image_generations(
                 usage_service,
                 usage_request,
                 "Image generation",
-                minted_inference_id,
+                usage_ticket,
                 &model.model_name,
             )
             .await
@@ -294,14 +292,11 @@ pub async fn image_generations(
 
             // Return the exact bytes from the provider for hash verification
             // This ensures clients can hash the response and compare with attestation endpoints
-            with_billing_inference_id(
-                Response::builder()
-                    .status(StatusCode::OK)
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(response_with_bytes.raw_bytes))
-                    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
-                inference_id,
-            )
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(response_with_bytes.raw_bytes))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
         }
         Err(e) => {
             if let inference_providers::ImageGenerationError::E2eeReplay(msg) = &e {
@@ -609,8 +604,8 @@ pub async fn image_edits(
     requested_model.set(&request.model);
 
     debug!(
-        "Image edit request: model={}, org={}, workspace={}",
-        request.model, api_key.organization.id, api_key.workspace.id.0
+        "Image edit request: org={}, workspace={}",
+        api_key.organization.id, api_key.workspace.id.0
     );
 
     // Validate the request
@@ -769,14 +764,12 @@ pub async fn image_edits(
                 }
             };
 
-            let minted_inference_id = services::usage_sink::mint();
-            let inference_id = minted_inference_id.unwrap_or_else(|| {
-                if provider_request_id.trim().is_empty() {
-                    Uuid::new_v4()
-                } else {
-                    hash_inference_id_to_uuid(&provider_request_id)
-                }
-            });
+            let usage_ticket = services::usage_sink::ticket();
+            let inference_id = match &usage_ticket {
+                Some(ticket) => ticket.request_id(),
+                None if provider_request_id.trim().is_empty() => Uuid::new_v4(),
+                None => services::usage::database_row_id(&provider_request_id),
+            };
 
             let mut usage_request = build_image_usage_request(ImageUsageRecord {
                 organization_id,
@@ -799,7 +792,7 @@ pub async fn image_edits(
                 usage_service,
                 usage_request,
                 "Image edit",
-                minted_inference_id,
+                usage_ticket,
                 &model.model_name,
             )
             .await
@@ -809,14 +802,11 @@ pub async fn image_edits(
 
             // Return the exact bytes from the provider for hash verification
             // This ensures clients can hash the response and compare with attestation endpoints
-            with_billing_inference_id(
-                Response::builder()
-                    .status(StatusCode::OK)
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(response_with_bytes.raw_bytes))
-                    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
-                inference_id,
-            )
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(response_with_bytes.raw_bytes))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
         }
         Err(e) => {
             // Map error to appropriate status code and sanitized message
@@ -861,11 +851,10 @@ pub async fn image_edits(
 
 /// Stores the provider's signature of `id`, then records the usage of the image.
 ///
-/// With a usage queue the record is made first and kept, as the non-streaming chat route
-/// does: a client that leaves during the signature write drops this future, and the kept
-/// record is then published in the background, so the usage of a finished inference is
-/// recorded once either way. Without a queue the order and the retry budget of
-/// [`record_usage_before_response`] are unchanged.
+/// Both run on a task of their own that the route awaits: a client that leaves during the
+/// signature write drops only the wait, and the usage of a finished inference is still
+/// recorded once, with the retry budget of [`record_usage_before_response`]. The task carries
+/// the caller's key, the request's id and its tracing context.
 #[allow(clippy::too_many_arguments)]
 async fn sign_and_record_usage(
     attestation_service: Arc<dyn services::attestation::ports::AttestationServiceTrait>,
@@ -874,105 +863,38 @@ async fn sign_and_record_usage(
     operation: &'static str,
     usage_service: Arc<dyn services::usage::UsageServiceTrait + Send + Sync>,
     request: services::usage::RecordUsageServiceRequest,
-    operation_label: &str,
-    minted_inference_id: Option<Uuid>,
+    operation_label: &'static str,
+    usage_ticket: Option<services::usage_sink::UsageTicket>,
     model_name: &str,
 ) -> Result<(), Response> {
-    if services::usage_sink::installed().is_none() {
+    let model_name = model_name.to_string();
+    let work = async move {
         store_provider_signature_before_response(attestation_service, owner, id, operation).await;
-        return record_usage_before_response(
+        record_usage_before_response(
             usage_service,
             request,
             operation_label,
-            minted_inference_id,
-            model_name,
+            usage_ticket,
+            &model_name,
         )
-        .await;
-    }
-
-    let organization_id = request.organization_id;
-    let mut outcome = services::usage::budget::OutcomeGuard::new(
-        usage_service.clone(),
-        organization_id,
-        request.budget_id,
-    );
-    let Some(inference_id) = request.inference_id.filter(|_| request.dedupe_on_conflict) else {
-        tracing::error!(
-            operation = operation_label,
-            %organization_id,
-            "Usage write lacks an idempotent inference identifier"
-        );
-        store_provider_signature_before_response(attestation_service, owner, id, operation).await;
-        return Err(usage_recording_error());
+        .await
     };
-
-    let retry = request.clone();
-    // One publish per attempt: the two attempts here are the whole retry budget.
-    let (kept, deferral) =
-        services::usage_sink::defer_usage(services::usage_sink::record_with_attempts(
-            usage_service.as_ref(),
-            request,
-            minted_inference_id,
-            model_name,
-            Some(1),
-        ))
-        .await;
-
-    store_provider_signature_before_response(attestation_service, owner, id, operation).await;
-
-    let timeout = Duration::from_secs(USAGE_RECORDING_TIMEOUT_SECS);
-    let mut failure_kind = match kept {
-        Ok(()) => {
-            match tokio::time::timeout(timeout, deferral.release(usage_service.as_ref())).await {
-                Ok(Ok(())) => {
-                    outcome.disarm();
-                    return Ok(());
-                }
-                Ok(Err(_)) => "write_error",
-                Err(_) => "timeout",
-            }
-        }
-        Err(_) => "write_error",
-    };
-    tracing::warn!(
-        operation = operation_label,
-        %organization_id,
-        %inference_id,
-        failure_kind,
-        "Retrying usage write before response"
-    );
-    let second = tokio::time::timeout(
-        timeout,
-        services::usage_sink::record_with_attempts(
-            usage_service.as_ref(),
-            retry,
-            minted_inference_id,
-            model_name,
-            Some(1),
-        ),
+    let work = services::caller_credential::with_carried(
+        services::caller_credential::current_caller_credential(),
+        services::request_id::current_request_id(),
+        work,
     )
-    .await;
-    match second {
-        Ok(Ok(())) => {
-            outcome.disarm();
-            Ok(())
-        }
-        other => {
-            failure_kind = if other.is_err() {
-                "timeout"
-            } else {
-                "write_error"
-            };
+    .instrument(tracing::Span::current());
+    services::detached::spawn_tracked(inference_providers::tracing_context::scoped(work))
+        .await
+        .unwrap_or_else(|_| {
             tracing::error!(
                 operation = operation_label,
-                %organization_id,
-                %inference_id,
-                failure_kind,
+                failure_kind = "task_failed",
                 "Usage write failed before response"
             );
             Err(usage_recording_error())
-        }
-    }
+        })
 }
 
 /// Stores the provider's signature of `id` before the response is returned, so a client
@@ -1014,8 +936,9 @@ async fn store_provider_signature_before_response(
         }
     };
     let stored = inference_providers::tracing_context::spawn_with_tracing_context(
-        services::caller_credential::with_optional_caller_credential(
+        services::caller_credential::with_carried(
             services::caller_credential::current_caller_credential(),
+            services::request_id::current_request_id(),
             store,
         ),
     );

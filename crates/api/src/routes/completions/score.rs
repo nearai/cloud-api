@@ -12,7 +12,7 @@ use super::*;
     tag = "Score",
     request_body = crate::models::ScoreRequest,
     responses(
-        (status = 200, description = "Successful score", body = crate::models::ScoreResponse, headers(("Inference-Id" = String, description = "Billing UUID of the request, usable with /v1/billing/costs"))),
+        (status = 200, description = "Successful score", body = crate::models::ScoreResponse, headers(("Inference-Id" = String, description = "Request id of the call, the same value as x-request-id"))),
         (status = 400, description = "Invalid request (empty texts, invalid model, etc.)", body = ErrorResponse),
         (status = 401, description = "Unauthorized (missing or invalid API key)", body = ErrorResponse),
         (status = 404, description = "Model not found", body = ErrorResponse),
@@ -31,8 +31,8 @@ pub async fn score(
 ) -> axum::response::Response {
     requested_model.set(&request.model);
     debug!(
-        "Score request: model={}, org={}, workspace={}",
-        request.model, api_key.organization.id, api_key.workspace.id.0
+        "Score request: org={}, workspace={}",
+        api_key.organization.id, api_key.workspace.id.0
     );
 
     // Extract and validate encryption headers before body validation so E2EE v4
@@ -191,14 +191,12 @@ pub async fn score(
                 Err(response) => return *response,
             };
 
-            let minted_inference_id = services::usage_sink::mint();
-            let inference_id = minted_inference_id.unwrap_or_else(|| {
-                if response.id.trim().is_empty() {
-                    uuid::Uuid::new_v4()
-                } else {
-                    hash_inference_id_to_uuid(&response.id)
-                }
-            });
+            let usage_ticket = services::usage_sink::ticket();
+            let inference_id = match &usage_ticket {
+                Some(ticket) => ticket.request_id(),
+                None if response.id.trim().is_empty() => uuid::Uuid::new_v4(),
+                None => services::usage::database_row_id(&response.id),
+            };
 
             let usage_request = services::usage::ports::RecordUsageServiceRequest {
                 input_tokens: token_count,
@@ -219,14 +217,14 @@ pub async fn score(
                 app_state.usage_service.clone(),
                 usage_request,
                 "Score",
-                minted_inference_id,
+                usage_ticket,
                 &model.model_name,
             )
             .await
             {
                 return response;
             }
-            let http_response = if response.encrypted_response.is_some() {
+            if response.encrypted_response.is_some() {
                 if let Some(raw_bytes) = response.raw_bytes {
                     Response::builder()
                         .status(StatusCode::OK)
@@ -238,8 +236,7 @@ pub async fn score(
                 }
             } else {
                 ResponseJson(response).into_response()
-            };
-            with_billing_inference_id(http_response, inference_id)
+            }
         }
         Err(e) => {
             if let services::completions::ports::CompletionError::E2eeReplay(msg) = e {

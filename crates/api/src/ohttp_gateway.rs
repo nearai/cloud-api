@@ -1,6 +1,6 @@
-use crate::middleware::auth::authenticate_api_key_with_context;
+use crate::middleware::authorize::Admission;
 use crate::middleware::rate_limit::check_rate_limit_for_api_key;
-use crate::middleware::{AuthState, RateLimitState};
+use crate::middleware::RateLimitState;
 use crate::routes::ohttp::OhttpError;
 use axum::response::IntoResponse;
 use cp_client::{CallType, CpClient, Credential};
@@ -28,7 +28,7 @@ pub struct OhttpGateway {
 
 struct ReplayAdmission {
     client: Arc<CpClient>,
-    auth: AuthState,
+    auth: Arc<Admission>,
     limits: RateLimitState,
 }
 
@@ -56,7 +56,7 @@ impl OhttpGateway {
         })
     }
 
-    pub(crate) fn enable_replay_claims(&mut self, client: Arc<CpClient>, auth: AuthState) {
+    pub(crate) fn enable_replay_claims(&mut self, client: Arc<CpClient>, auth: Arc<Admission>) {
         self.replay = Some(ReplayAdmission {
             client,
             auth,
@@ -81,9 +81,9 @@ impl OhttpGateway {
             .filter(|key| services::common::is_valid_api_key_format(key))
         {
             let replay = self.replay.as_ref().ok_or(OhttpError::ClaimUnavailable)?;
-            let caller = match authenticate_api_key_with_context(&replay.auth, key).await {
+            let caller = match replay.auth.identify(key).await {
                 Ok(caller) => caller,
-                Err(rejection) if rejection.0 == StatusCode::UNAUTHORIZED => {
+                Err(rejection) if rejection.status == StatusCode::UNAUTHORIZED => {
                     rejected = Some(rejection);
                     continue;
                 }

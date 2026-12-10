@@ -20,6 +20,7 @@ pub enum OhttpError {
     Replayed,
     Rejected(Box<Response>),
     BadRequest(String),
+    PayloadTooLarge,
     Internal(String),
 }
 
@@ -43,6 +44,11 @@ impl IntoResponse for OhttpError {
                 "not_found_error",
             ),
             OhttpError::BadRequest(m) => (StatusCode::BAD_REQUEST, m, "invalid_request_error"),
+            OhttpError::PayloadTooLarge => (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Request body exceeds the maximum allowed size".to_string(),
+                "invalid_request_error",
+            ),
             OhttpError::Internal(m) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 m,
@@ -102,12 +108,7 @@ pub async fn ohttp_relay(
         .and_then(|v| v.to_str().ok())
         .is_some_and(|ct| ct.contains("ohttp-chunked"));
 
-    let enc_request = request
-        .into_body()
-        .collect()
-        .await
-        .map_err(|e| OhttpError::BadRequest(format!("Failed to read request body: {e}")))?
-        .to_bytes();
+    let enc_request = read_bounded(request.into_body(), crate::OHTTP_MAX_BODY_SIZE).await?;
 
     if enc_request.is_empty() {
         return Err(OhttpError::BadRequest("Empty OHTTP request".to_string()));
@@ -117,6 +118,18 @@ pub async fn ohttp_relay(
         ohttp_relay_chunked(&state, gateway, &enc_request, outer_authorization).await
     } else {
         ohttp_relay_standard(&state, gateway, &enc_request, outer_authorization).await
+    }
+}
+
+/// The outer body, read up to `limit` bytes. The route runs before any authentication, and the
+/// route's `DefaultBodyLimit` only governs extractors, so the read itself stops at the limit.
+async fn read_bounded(body: Body, limit: usize) -> Result<bytes::Bytes, OhttpError> {
+    match http_body_util::Limited::new(body, limit).collect().await {
+        Ok(collected) => Ok(collected.to_bytes()),
+        Err(e) if e.is::<http_body_util::LengthLimitError>() => Err(OhttpError::PayloadTooLarge),
+        Err(_) => Err(OhttpError::BadRequest(
+            "Failed to read request body".to_string(),
+        )),
     }
 }
 
@@ -562,6 +575,24 @@ mod tests {
         let mut buf = FuturesCursor::new(Vec::new());
         bhttp_write_varint(&mut buf, v).await.unwrap();
         buf.into_inner()
+    }
+
+    #[tokio::test]
+    async fn a_body_past_the_limit_is_413_and_is_not_read_past_it() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let pulled = std::sync::Arc::new(AtomicUsize::new(0));
+        let counter = pulled.clone();
+        let chunks = futures_util::stream::iter((0..1000).map(move |_| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Ok::<_, std::convert::Infallible>(bytes::Bytes::from(vec![0u8; 512]))
+        }));
+        let refused = read_bounded(Body::from_stream(chunks), 1024).await;
+        let response = refused.unwrap_err().into_response();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(pulled.load(Ordering::SeqCst) <= 4, "stopped at the limit");
+
+        let within = read_bounded(Body::from(vec![1u8; 1024]), 1024).await;
+        assert_eq!(within.ok().map(|b| b.len()), Some(1024));
     }
 
     #[test]

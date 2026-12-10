@@ -9,9 +9,6 @@ use std::sync::{
 };
 use uuid::Uuid;
 
-/// Default concurrent request limit per organization per model
-pub const DEFAULT_CONCURRENT_LIMIT: u32 = 64;
-
 /// RAII lease for one organization/model concurrency slot.
 ///
 /// Routes that bypass the typed completion request path can hold this guard
@@ -97,8 +94,8 @@ pub struct CompletionRequest {
     /// affinity keys. Never accepted in JSON or logged.
     #[serde(skip)]
     pub session_hint: Option<String>,
-    /// UUIDv4 correlation ID generated (or echoed) by the API layer.
-    /// Propagated downstream as `X-Request-Id` so every hop can join on it.
+    /// The request id the API layer minted at ingress (a client value is never
+    /// accepted). Propagated downstream as `X-Request-Id` so every hop can join on it.
     pub request_id: uuid::Uuid,
     pub model: String,
     pub messages: Vec<CompletionMessage>,
@@ -122,11 +119,11 @@ pub struct CompletionRequest {
     pub body_hash: String,
     /// Response ID when called from Responses API (for usage tracking FK)
     pub response_id: Option<ResponseId>,
-    /// Inference id minted for this request's usage record when that record goes to the
-    /// queue sink; `None` keeps the database write and the id derived from the provider's.
-    /// Never accepted from a client.
+    /// The usage of the admitted request, taken while the request's work started; `None`
+    /// keeps the database write (a process with no usage destination). Never accepted from
+    /// a client.
     #[serde(skip)]
-    pub inference_id: Option<uuid::Uuid>,
+    pub usage: Option<crate::usage_sink::UsageTicket>,
     /// Skip provider-side chat signature fetch/storage because the API route
     /// will store a gateway signature over bytes it rewrites before returning.
     pub skip_provider_chat_signature: bool,
@@ -199,17 +196,6 @@ pub trait OrganizationConcurrentLimitRepository: Send + Sync {
     /// Get the concurrent request limit for an organization
     /// Returns None if no custom limit is set (use default)
     async fn get_concurrent_limit(&self, org_id: Uuid) -> Result<Option<u32>, anyhow::Error>;
-}
-
-/// The organization concurrency limit has no database source when the platform API decides
-/// every request; a request with no decision in scope fails before this is asked.
-pub struct NoLimitSource;
-
-#[async_trait]
-impl OrganizationConcurrentLimitRepository for NoLimitSource {
-    async fn get_concurrent_limit(&self, _org_id: Uuid) -> Result<Option<u32>, anyhow::Error> {
-        anyhow::bail!("the concurrency limit comes from the platform decision")
-    }
 }
 
 #[cfg_attr(test, mockall::automock)]
@@ -363,12 +349,4 @@ pub trait CompletionServiceTrait: Send + Sync {
     fn get_inference_provider_pool(
         &self,
     ) -> std::sync::Arc<crate::inference_provider_pool::InferenceProviderPool>;
-
-    /// Drop the cached concurrent-limit entry for an organization so the next
-    /// request reads the freshly-written value from the repository.
-    ///
-    /// Called by the admin service after a successful PATCH of
-    /// `organizations.concurrent_limit` so admin changes take effect
-    /// immediately instead of waiting for the 5-minute TTL.
-    async fn invalidate_org_concurrent_limit(&self, org_id: Uuid);
 }

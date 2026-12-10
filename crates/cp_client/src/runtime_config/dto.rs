@@ -23,6 +23,7 @@ mod bootstrap {
     pub const ADMIT_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(100);
     pub const ADMIT_ATTEMPTS: u32 = 3;
     pub const ADMIT_TOTAL_BUDGET: Duration = Duration::from_millis(300);
+    pub const ADMIT_REPEAT_TIMEOUT: Duration = Duration::from_millis(3_000);
 }
 
 /// The answer, as sent.
@@ -47,6 +48,8 @@ pub struct ClientSection {
     pub admit_attempt_timeout_ms: Option<u64>,
     pub admit_attempts: Option<u32>,
     pub admit_total_budget_ms: Option<u64>,
+    /// The deadline of the one repeat call made for a request whose admit answer was lost.
+    pub admit_repeat_timeout_ms: Option<u64>,
 }
 
 /// The tunables in force: each value the answer carried, else its bootstrap default.
@@ -60,6 +63,10 @@ pub struct ClientTunables {
     pub admit_attempts: u32,
     /// The deadline of all admission attempts of one request together.
     pub admit_total_budget: Duration,
+    /// The deadline of the repeat call made for a request whose admit answer was lost. The
+    /// repeat runs after the caller has been answered, so it is not part of the request's
+    /// admission budget.
+    pub admit_repeat_timeout: Duration,
 }
 
 impl Default for ClientTunables {
@@ -69,6 +76,7 @@ impl Default for ClientTunables {
             admit_attempt_timeout: bootstrap::ADMIT_ATTEMPT_TIMEOUT,
             admit_attempts: bootstrap::ADMIT_ATTEMPTS,
             admit_total_budget: bootstrap::ADMIT_TOTAL_BUDGET,
+            admit_repeat_timeout: bootstrap::ADMIT_REPEAT_TIMEOUT,
         }
     }
 }
@@ -84,6 +92,7 @@ pub mod bounds {
     pub const ADMIT_ATTEMPT_TIMEOUT_MS: RangeInclusive<u64> = 10..=5_000;
     pub const ADMIT_ATTEMPTS: RangeInclusive<u32> = 1..=10;
     pub const ADMIT_TOTAL_BUDGET_MS: RangeInclusive<u64> = 50..=30_000;
+    pub const ADMIT_REPEAT_TIMEOUT_MS: RangeInclusive<u64> = 100..=15_000;
 }
 
 impl ClientSection {
@@ -125,6 +134,12 @@ impl ClientSection {
         if admit_total_budget < admit_attempt_timeout {
             return Err("client.admit_total_budget_ms");
         }
+        let admit_repeat_timeout = Duration::from_millis(pick(
+            self.admit_repeat_timeout_ms,
+            "client.admit_repeat_timeout_ms",
+            defaults.admit_repeat_timeout.as_millis() as u64,
+            &bounds::ADMIT_REPEAT_TIMEOUT_MS,
+        )?);
         Ok(ClientTunables {
             config_poll,
             admit_attempt_timeout,
@@ -135,6 +150,7 @@ impl ClientSection {
                 &bounds::ADMIT_ATTEMPTS,
             )?,
             admit_total_budget,
+            admit_repeat_timeout,
         })
     }
 }
@@ -196,7 +212,7 @@ mod tests {
     #[test]
     fn a_tunable_outside_its_range_refuses_the_document_by_name() {
         // (field, name, lowest accepted, highest accepted)
-        let fields: [(&str, &str, u64, u64); 4] = [
+        let fields: [(&str, &str, u64, u64); 5] = [
             ("config_poll_secs", "client.config_poll_secs", 1, 300),
             (
                 "admit_attempt_timeout_ms",
@@ -210,6 +226,12 @@ mod tests {
                 "client.admit_total_budget_ms",
                 50,
                 30_000,
+            ),
+            (
+                "admit_repeat_timeout_ms",
+                "client.admit_repeat_timeout_ms",
+                100,
+                15_000,
             ),
         ];
         let with = |field: &str, value: u64| -> RuntimeConfigDoc {

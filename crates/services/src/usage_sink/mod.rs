@@ -34,15 +34,17 @@ use uuid::Uuid;
 use crate::metrics::consts::{get_environment, TAG_ENVIRONMENT};
 use crate::metrics::MetricsServiceTrait;
 
-pub use record::{AdmissionFacts, AttemptUsage, BuildError, Built, Producer};
+pub use record::{
+    not_billed_final_is_buildable, AdmissionFacts, AttemptUsage, BuildError, Built, Producer,
+};
 pub use recorder::{
     defer_usage, execute, plan, record, record_classify_companion, Plan, UsageDeferral,
 };
 pub use reports::{publish_report, ReportError};
 pub use request::{
-    admitted_route, current_request_usage, for_other_model, mark_dispatched, sent_to, ticket,
-    with_request_usage, AdmittedRoute, AttemptOutcome, AttemptSink, CancelKind, NoAttemptSink,
-    RecordError, RequestUsage, UsageTicket,
+    admitted_route, attempt_timeout_ms, current_request_usage, for_other_model, mark_dispatched,
+    note_served_chat, note_served_chat_of, sent_to, ticket, with_request_usage, AdmittedRoute,
+    AttemptOutcome, AttemptSink, CancelKind, NoAttemptSink, RecordError, RequestUsage, UsageTicket,
 };
 pub use signatures::{
     expect_signature, settle_signature, store_signatures_directly, SignatureQueueRepository,

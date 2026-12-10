@@ -23,6 +23,13 @@ pub(super) fn convert_text_request_to_service(
     // Plaintext-only endpoint: strip reserved internal encryption marker keys
     // from JSON `extra` so body fields can never enable E2EE upstream.
     strip_encryption_headers(&mut extra);
+    // A null cap is the same as none; it is not forwarded.
+    if extra
+        .get("max_completion_tokens")
+        .is_some_and(serde_json::Value::is_null)
+    {
+        extra.remove("max_completion_tokens");
+    }
     if let Some(presence_penalty) = request.presence_penalty {
         extra.insert(
             "presence_penalty".to_string(),

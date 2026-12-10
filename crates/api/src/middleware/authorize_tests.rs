@@ -41,7 +41,7 @@ fn setup(server: &MockServer, timeout: Duration) -> (Admission, Arc<CapturingMet
     let admit = AdmitClient::new(
         client.clone(),
         Arc::new(cp_client::ClientTunables::default),
-        "i".into(),
+        AdmitClient::new_incarnation(None),
     );
     (
         Admission::new(
@@ -167,7 +167,7 @@ fn input(family: RouteFamily) -> AdmitInput {
         model: "org/model".into(),
         input_bytes: 10,
         max_tokens: None,
-        input_tokens_est: 3,
+        input_tokens_est: Some(3),
         stream: false,
     }
 }
@@ -449,7 +449,7 @@ fn allowed(candidates: usize) -> AdmitAllowed {
 /// long-context tier to admission.
 #[test]
 fn an_admitted_key_context_comes_from_the_answer_alone() {
-    let one = authenticated_from_admit(&allowed(1));
+    let one = authenticated_from_admit(&allowed(1), true);
     assert_eq!(one.organization.id.0.to_string(), ORG);
     assert_eq!(one.workspace.organization_id.0.to_string(), ORG);
     assert_eq!(one.api_key.id.0, KEY);
@@ -466,15 +466,124 @@ fn an_admitted_key_context_comes_from_the_answer_alone() {
         "admission decides the limit"
     );
 
+    // The long-context tier is dropped for the request only when the answer says so.
+    let restricted = authenticated_from_admit(&allowed(1), false)
+        .policy
+        .expect("a policy");
+    assert!(!restricted.long_context.allows("m"));
+
     // The permission is the answer's flag, not the route's length.
     let mut with_flag = allowed(1);
     with_flag.dispatch.fallback_enabled = true;
-    assert!(authenticated_from_admit(&with_flag)
+    assert!(authenticated_from_admit(&with_flag, true)
         .organization
         .fallback_enabled());
     let mut two_without = allowed(2);
     two_without.dispatch.fallback_enabled = false;
-    assert!(!authenticated_from_admit(&two_without)
+    assert!(!authenticated_from_admit(&two_without, true)
         .organization
         .fallback_enabled());
+}
+
+/// With every repeat permit taken, a request whose admit attempts all faulted makes no repeat
+/// call and counts it as capped; the caller's answer is the same 503.
+#[tokio::test]
+async fn a_repeat_over_the_in_flight_cap_makes_no_call_and_is_counted_capped() {
+    let server = MockServer::start().await;
+    serve(&server, ResponseTemplate::new(503)).await;
+    let (admission, metrics) = setup(&server, Duration::from_secs(1));
+    let admission = admission.with_repeat_cap(0);
+
+    let rejected = admission
+        .admit("sk-a", Uuid::from_u128(9), &input(RouteFamily::Chat))
+        .await;
+    assert!(rejected.is_err(), "no decision without an answer");
+    tokio::time::timeout(Duration::from_secs(10), services::detached::join())
+        .await
+        .expect("the admit task ended");
+
+    let calls = server.received_requests().await.unwrap().len();
+    assert_eq!(
+        calls,
+        cp_client::ClientTunables::default().admit_attempts as usize,
+        "the attempts of the caller's path only"
+    );
+    let lost: Vec<String> = metrics
+        .get_metrics()
+        .into_iter()
+        .filter(|m| m.name == METRIC_ADMIT_LOST_ANSWER)
+        .flat_map(|m| m.tags)
+        .collect();
+    assert_eq!(lost, ["result:capped"]);
+}
+
+/// Answers every admit call with 503; the call of `slow` that comes after the attempts of the
+/// caller's path (its repeat) is held for `hold`.
+struct SlowRepeat {
+    slow: Uuid,
+    hold: Duration,
+    calls: std::sync::Mutex<std::collections::HashMap<String, usize>>,
+}
+
+impl wiremock::Respond for SlowRepeat {
+    fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+        let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+        let id = body["request_id"].as_str().unwrap().to_owned();
+        let mut calls = self.calls.lock().unwrap();
+        let count = calls.entry(id.clone()).or_default();
+        *count += 1;
+        let attempts = cp_client::ClientTunables::default().admit_attempts as usize;
+        if id == self.slow.to_string() && *count > attempts {
+            ResponseTemplate::new(503).set_delay(self.hold)
+        } else {
+            ResponseTemplate::new(503)
+        }
+    }
+}
+
+/// One repeat permit and two lost answers: the repeat of the first holds the permit while it
+/// waits for its own deadline, so the second makes no call and is counted capped, and the first
+/// is not (the permit is held across the repeat call, not released before it).
+#[tokio::test]
+async fn a_repeat_still_in_flight_holds_the_only_permit_against_the_next() {
+    let server = MockServer::start().await;
+    let slow = Uuid::from_u128(9);
+    Mock::given(any())
+        .respond_with(SlowRepeat {
+            slow,
+            hold: Duration::from_secs(2),
+            calls: Default::default(),
+        })
+        .mount(&server)
+        .await;
+    let (admission, metrics) = setup(&server, Duration::from_secs(1));
+    let admission = admission.with_repeat_cap(1);
+    let attempts = cp_client::ClientTunables::default().admit_attempts as usize;
+
+    assert!(admission
+        .admit("sk-a", slow, &input(RouteFamily::Chat))
+        .await
+        .is_err());
+    // The slow repeat is on its way once the server has seen its call.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while server.received_requests().await.unwrap().len() <= attempts {
+        assert!(tokio::time::Instant::now() < deadline, "the repeat call");
+        tokio::task::yield_now().await;
+    }
+
+    assert!(admission
+        .admit("sk-a", Uuid::from_u128(10), &input(RouteFamily::Chat))
+        .await
+        .is_err());
+    tokio::time::timeout(Duration::from_secs(10), services::detached::join())
+        .await
+        .expect("the admit tasks ended");
+
+    let lost: Vec<String> = metrics
+        .get_metrics()
+        .into_iter()
+        .filter(|m| m.name == METRIC_ADMIT_LOST_ANSWER)
+        .flat_map(|m| m.tags)
+        .collect();
+    assert_eq!(lost.iter().filter(|tag| *tag == "result:capped").count(), 1);
 }

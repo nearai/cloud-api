@@ -1,6 +1,7 @@
 use crate::attestation::ita::{ItaTokenQuery, ItaTokenResponse};
 use crate::attestation::models::{
     AttestationError, AttestationReport, ChatSignature, SignatureLookupResult, SignatureOwner,
+    SignatureRequest,
 };
 use crate::models::ModelCaller;
 use async_trait::async_trait;
@@ -156,11 +157,15 @@ pub trait AttestationRepository: Send + Sync {
 
     /// [`Self::add_chat_signatures`] under the short deadline of a write that has a
     /// fallback (the usage message). A backend with no such deadline stores as usual.
+    ///
+    /// `request` names the request and attempt whose usage event bills `chat_id`, when the
+    /// response is metered; a backend that keeps no such link ignores it.
     async fn add_chat_signatures_bounded(
         &self,
         owner: SignatureOwner,
         chat_id: &str,
         signatures: Vec<ChatSignature>,
+        _request: Option<SignatureRequest>,
     ) -> Result<(), AttestationError> {
         self.add_chat_signatures(owner, chat_id, signatures).await
     }

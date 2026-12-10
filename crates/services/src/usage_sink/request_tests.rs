@@ -619,3 +619,100 @@ async fn the_estimate_does_not_trip_the_attempt_mismatch_counter() {
         .into_iter()
         .any(|m| m.name == METRIC_ATTEMPT_MISMATCH));
 }
+
+/// Stores the signatures it is given and keeps the request each bounded write names.
+#[derive(Default)]
+struct NamedWrites(std::sync::Mutex<Vec<(String, Option<crate::attestation::SignatureRequest>)>>);
+
+#[async_trait::async_trait]
+impl crate::attestation::ports::AttestationRepository for NamedWrites {
+    async fn add_chat_signature(
+        &self,
+        _: crate::attestation::SignatureOwner,
+        _: &str,
+        _: crate::attestation::ChatSignature,
+    ) -> Result<(), crate::attestation::AttestationError> {
+        Ok(())
+    }
+    async fn add_chat_signatures_bounded(
+        &self,
+        _: crate::attestation::SignatureOwner,
+        chat_id: &str,
+        _: Vec<crate::attestation::ChatSignature>,
+        request: Option<crate::attestation::SignatureRequest>,
+    ) -> Result<(), crate::attestation::AttestationError> {
+        self.0.lock().unwrap().push((chat_id.to_string(), request));
+        Ok(())
+    }
+    async fn get_chat_signature(
+        &self,
+        _: &str,
+        _: &str,
+    ) -> Result<crate::attestation::ChatSignature, crate::attestation::AttestationError> {
+        Err(crate::attestation::AttestationError::InternalError(
+            "none".into(),
+        ))
+    }
+}
+
+#[tokio::test]
+async fn a_signature_write_names_the_request_and_attempt_of_the_usage_record_of_its_chat() {
+    use crate::attestation::ports::AttestationRepository;
+    use crate::attestation::{ChatSignature, SignatureKind, SignatureOwner, SignatureRequest};
+    use crate::usage_sink::test_support::{ORG, REQUEST};
+    use crate::usage_sink::SignatureQueueRepository;
+
+    let installed = install_sink(1);
+    let inner = Arc::new(NamedWrites::default());
+    let repository = SignatureQueueRepository::new(inner.clone());
+    let signature = ChatSignature {
+        text: format!("{}:{}", "a".repeat(64), "b".repeat(64)),
+        signature: format!("0x{}", "c".repeat(130)),
+        signing_address: format!("0x{}", "d".repeat(40)),
+        signing_algo: "ecdsa".to_string(),
+        signature_kind: Some(SignatureKind::Gateway),
+    };
+    let owner = SignatureOwner {
+        organization_id: ORG,
+        workspace_id: uuid::Uuid::new_v4(),
+    };
+
+    // Admitted at attempt 1; the first provider call failed over, so the answer that is
+    // signed came from attempt 2.
+    let usage = RequestUsage::new(installed.router.clone(), facts(3, 1, Tier::Headroom));
+    usage.attempt_started(1);
+    usage.attempt_started(2);
+    with_request_usage(Some(usage.clone()), async {
+        note_served_chat("chat-answered");
+    })
+    .await;
+    // A chat no metered request answered is written with neither id.
+    for chat_id in ["chat-answered", "chat-unmetered"] {
+        repository
+            .add_chat_signatures(owner, chat_id, vec![signature.clone()])
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        *inner.0.lock().unwrap(),
+        vec![
+            (
+                "chat-answered".to_string(),
+                Some(SignatureRequest {
+                    request_id: REQUEST,
+                    attempt: 2
+                })
+            ),
+            ("chat-unmetered".to_string(), None),
+        ]
+    );
+
+    // The same ids as the usage record of that answer.
+    usage
+        .record(chat_usage(10, 5), Some(candidate_type(1)))
+        .unwrap();
+    usage.request_finished();
+    let record = usage_records(&installed.sink, 1).await.remove(0);
+    assert_eq!(record.payload.request_id.0, REQUEST);
+    assert_eq!(record.payload.attempt, 2);
+}

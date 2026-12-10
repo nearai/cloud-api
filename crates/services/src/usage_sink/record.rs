@@ -268,6 +268,18 @@ fn candidate_of<'a>(
     facts.allowed.route.get(usize::from(k))
 }
 
+/// Whether the `not_billed` final of a request admitted with `allowed` at attempt 0 can be
+/// built: its first route candidate exists and its price index resolves.
+pub fn not_billed_final_is_buildable(allowed: &ev::admit::AdmitAllowed) -> bool {
+    allowed.route.first().is_some_and(|candidate| {
+        allowed
+            .admission
+            .prices
+            .get(candidate.price_idx as usize)
+            .is_some()
+    })
+}
+
 fn count(value: i32) -> u64 {
     u64::try_from(value).unwrap_or(0)
 }

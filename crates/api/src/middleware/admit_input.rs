@@ -11,7 +11,10 @@ use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, FromRequest, Multipart, Request};
 use axum::http::StatusCode;
 use cp_client::admit::Product;
+use serde::de::{self, Deserializer, Error as _, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::Deserialize;
+use services::inference_provider_pool::{CountedField, RequirementCounter};
+use std::fmt;
 use tower::{Layer, ServiceExt};
 
 use crate::models::ErrorResponse;
@@ -118,54 +121,153 @@ pub struct AdmitInput {
     pub input_bytes: u64,
     pub max_tokens: Option<u32>,
     /// The tokens the request needs from the context window, estimated from the body as the
-    /// long-context check estimated it (`body_requirement`).
-    pub input_tokens_est: u64,
+    /// long-context check estimated it (`body_requirement`). `None` for an E2EE v4 envelope.
+    pub input_tokens_est: Option<u64>,
     /// Whether the body asked for a streamed response (`"stream": true`). Read only to say
     /// where a cancelled request was; it changes nothing the request does.
     pub stream: bool,
 }
 
-/// The fields read from a JSON body: the model, the output cap and what the input estimate
-/// counts. Anything else in the body is skipped unread. A repeated field is a data error.
-#[derive(Deserialize)]
+/// The fields read from a JSON body: the model, the output cap, the stream flag and what the
+/// input estimate counts (counted while the body is parsed, so no request content is kept).
+/// Anything else in the body is skipped unread. A repeated field is a data error.
 struct ModelHead {
     model: String,
-    #[serde(default)]
-    max_completion_tokens: Option<serde_json::Value>,
-    #[serde(default)]
-    max_tokens: Option<serde_json::Value>,
-    #[serde(default)]
-    max_output_tokens: Option<serde_json::Value>,
-    #[serde(default)]
-    n: Option<serde_json::Value>,
-    #[serde(default)]
-    stream: Option<serde_json::Value>,
-    // The body fields `body_requirement` counts. They are declared here, not read through a
-    // flattened struct, so serde skips every other key unread instead of buffering the body.
-    messages: Option<serde_json::Value>,
-    input: Option<serde_json::Value>,
-    system: Option<serde_json::Value>,
-    instructions: Option<serde_json::Value>,
-    prompt: Option<serde_json::Value>,
-    query: Option<serde_json::Value>,
-    documents: Option<serde_json::Value>,
-    text_1: Option<serde_json::Value>,
-    text_2: Option<serde_json::Value>,
-    tools: Option<serde_json::Value>,
-    tool_choice: Option<serde_json::Value>,
-    state: Option<serde_json::Value>,
-    questions: Option<serde_json::Value>,
-    assets: Option<serde_json::Value>,
-    encrypted_request: Option<serde_json::Value>,
+    max_completion_tokens: Limit,
+    max_tokens: Limit,
+    max_output_tokens: Limit,
+    n: Limit,
+    stream: bool,
+    /// The estimate of the counted fields (`body_requirement`'s rules); `None` for an E2EE v4
+    /// envelope.
+    tokens: Option<u64>,
+}
+
+/// The keys of the body the head reads.
+enum HeadKey {
+    Model,
+    MaxCompletionTokens,
+    MaxTokens,
+    MaxOutputTokens,
+    N,
+    Stream,
+    Counted(CountedField),
+    Other,
+}
+
+impl<'de> Deserialize<'de> for HeadKey {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct KeyVisitor;
+        impl Visitor<'_> for KeyVisitor {
+            type Value = HeadKey;
+
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a field name")
+            }
+
+            fn visit_str<E>(self, key: &str) -> Result<HeadKey, E> {
+                Ok(match key {
+                    "model" => HeadKey::Model,
+                    "max_completion_tokens" => HeadKey::MaxCompletionTokens,
+                    "max_tokens" => HeadKey::MaxTokens,
+                    "max_output_tokens" => HeadKey::MaxOutputTokens,
+                    "n" => HeadKey::N,
+                    "stream" => HeadKey::Stream,
+                    other => CountedField::of(other).map_or(HeadKey::Other, HeadKey::Counted),
+                })
+            }
+        }
+        deserializer.deserialize_str(KeyVisitor)
+    }
+}
+
+impl<'de> Deserialize<'de> for ModelHead {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct HeadVisitor;
+        impl<'de> Visitor<'de> for HeadVisitor {
+            type Value = ModelHead;
+
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a JSON object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<ModelHead, A::Error> {
+                let mut model = None;
+                let mut max_completion_tokens = None;
+                let mut max_tokens = None;
+                let mut max_output_tokens = None;
+                let mut n = None;
+                let mut stream = None;
+                let mut counter = RequirementCounter::default();
+                while let Some(key) = map.next_key::<HeadKey>()? {
+                    match key {
+                        HeadKey::Model => {
+                            once(&mut model, "model", map.next_value::<String>()?)?;
+                        }
+                        HeadKey::MaxCompletionTokens => once(
+                            &mut max_completion_tokens,
+                            "max_completion_tokens",
+                            map.next_value::<Limit>()?,
+                        )?,
+                        HeadKey::MaxTokens => {
+                            once(&mut max_tokens, "max_tokens", map.next_value::<Limit>()?)?
+                        }
+                        HeadKey::MaxOutputTokens => once(
+                            &mut max_output_tokens,
+                            "max_output_tokens",
+                            map.next_value::<Limit>()?,
+                        )?,
+                        HeadKey::N => once(&mut n, "n", map.next_value::<Limit>()?)?,
+                        HeadKey::Stream => {
+                            once(&mut stream, "stream", map.next_value::<StreamFlag>()?.0)?
+                        }
+                        HeadKey::Counted(field) => {
+                            map.next_value_seed(counter.field_seed(field))?
+                        }
+                        HeadKey::Other => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(ModelHead {
+                    model: model.ok_or_else(|| A::Error::missing_field("model"))?,
+                    max_completion_tokens: max_completion_tokens.unwrap_or(Limit::Absent),
+                    max_tokens: max_tokens.unwrap_or(Limit::Absent),
+                    max_output_tokens: max_output_tokens.unwrap_or(Limit::Absent),
+                    n: n.unwrap_or(Limit::Absent),
+                    stream: stream.unwrap_or(false),
+                    // Accepted gap: the gateway cannot see the plaintext size of an E2EE v4
+                    // request, so it sends no input estimate and admission does not apply
+                    // context-length limits to it.
+                    tokens: if counter.is_encrypted_envelope() {
+                        None
+                    } else {
+                        Some(counter.requirement())
+                    },
+                })
+            }
+        }
+        deserializer.deserialize_map(HeadVisitor)
+    }
+}
+
+/// Stores the value of a field read once; a second occurrence is the data error a repeated
+/// key of a derived struct gives.
+fn once<T, E: de::Error>(slot: &mut Option<T>, name: &'static str, value: T) -> Result<(), E> {
+    if slot.is_some() {
+        return Err(E::duplicate_field(name));
+    }
+    *slot = Some(value);
+    Ok(())
 }
 
 impl ModelHead {
     /// The output the request can ask the engine for, in tokens: the cap the family's handler
     /// forwards, times the number of choices where the route has them. Admission reserves
     /// against this, so it reads what the handler reads and nothing else:
-    /// - chat forwards `max_completion_tokens`, else `max_tokens`;
-    /// - text completions forward `max_tokens`, and a `max_completion_tokens` in the body
-    ///   travels on to the engine unread, so the larger of the two bounds the output;
+    /// - chat and text completions forward the body's `max_tokens` and `max_completion_tokens`
+    ///   (the request carries both on to the engine), so the larger of the two bounds the
+    ///   output;
     /// - responses forward `max_output_tokens`, messages forward `max_tokens`;
     /// - the other routes have no output cap.
     ///
@@ -173,28 +275,14 @@ impl ModelHead {
     /// field that can set it is unusable: the answer is never the next, smaller field.
     fn output_cap(&self, family: RouteFamily) -> Option<u32> {
         let cap = match family {
-            RouteFamily::Chat => {
-                match first_set(&[&self.max_completion_tokens, &self.max_tokens])? {
-                    Limit::Usable(cap) => cap,
-                    _ => return None,
-                }
+            RouteFamily::Chat | RouteFamily::Text => {
+                largest_usable(&[self.max_tokens, self.max_completion_tokens])?
             }
-            RouteFamily::Text => {
-                let mut cap = None;
-                for field in [&self.max_tokens, &self.max_completion_tokens] {
-                    match Limit::of(field) {
-                        Limit::Absent => {}
-                        Limit::Usable(next) => cap = cap.max(Some(next)),
-                        Limit::Unusable => return None,
-                    }
-                }
-                cap?
-            }
-            RouteFamily::Responses => match first_set(&[&self.max_output_tokens])? {
+            RouteFamily::Responses => match first_set(&[self.max_output_tokens])? {
                 Limit::Usable(cap) => cap,
                 _ => return None,
             },
-            RouteFamily::Messages => match first_set(&[&self.max_tokens])? {
+            RouteFamily::Messages => match first_set(&[self.max_tokens])? {
                 Limit::Usable(cap) => cap,
                 _ => return None,
             },
@@ -209,7 +297,7 @@ impl ModelHead {
             | RouteFamily::PrivacyClassify
             | RouteFamily::PrivacyRedact => return None,
         };
-        let choices = match (family, Limit::of(&self.n)) {
+        let choices = match (family, self.n) {
             (RouteFamily::Chat | RouteFamily::Text, Limit::Usable(n)) => n,
             _ => 1,
         };
@@ -218,61 +306,143 @@ impl ModelHead {
 }
 
 /// What one token-count field of a body says.
+#[derive(Clone, Copy)]
 enum Limit {
     /// Not in the body, or null: the handler treats it as unset.
     Absent,
     /// A whole number of at least 1, saturated at `u32::MAX` (the handler forwards it as is).
     Usable(u32),
-    /// Anything else; the handler or the engine refuses it.
+    /// Anything else (a float, a string, a number past `i64::MAX`, ...); the handler or the
+    /// engine refuses it.
     Unusable,
 }
 
-impl Limit {
-    fn of(value: &Option<serde_json::Value>) -> Self {
-        match value {
-            None | Some(serde_json::Value::Null) => Self::Absent,
-            Some(value) => match value.as_i64().filter(|n| *n >= 1) {
-                Some(n) => Self::Usable(u32::try_from(n).unwrap_or(u32::MAX)),
-                None => Self::Unusable,
-            },
+impl<'de> Deserialize<'de> for Limit {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct LimitVisitor;
+        impl<'de> Visitor<'de> for LimitVisitor {
+            type Value = Limit;
+
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("any JSON value")
+            }
+
+            fn visit_unit<E>(self) -> Result<Limit, E> {
+                Ok(Limit::Absent)
+            }
+
+            fn visit_i64<E>(self, value: i64) -> Result<Limit, E> {
+                Ok(if value >= 1 {
+                    Limit::Usable(u32::try_from(value).unwrap_or(u32::MAX))
+                } else {
+                    Limit::Unusable
+                })
+            }
+
+            fn visit_u64<E: de::Error>(self, value: u64) -> Result<Limit, E> {
+                // A number past `i64::MAX` is not a whole number the handler reads.
+                match i64::try_from(value) {
+                    Ok(value) => self.visit_i64(value),
+                    Err(_) => Ok(Limit::Unusable),
+                }
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Limit, E> {
+                Ok(Limit::Unusable)
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Limit, E> {
+                Ok(Limit::Unusable)
+            }
+
+            fn visit_str<E>(self, _: &str) -> Result<Limit, E> {
+                Ok(Limit::Unusable)
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Limit, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(Limit::Unusable)
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Limit, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(Limit::Unusable)
+            }
+        }
+        deserializer.deserialize_any(LimitVisitor)
+    }
+}
+
+/// Whether a `stream` field is JSON `true`; any other value (null included) is not.
+struct StreamFlag(bool);
+
+impl<'de> Deserialize<'de> for StreamFlag {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct FlagVisitor;
+        impl<'de> Visitor<'de> for FlagVisitor {
+            type Value = StreamFlag;
+
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("any JSON value")
+            }
+
+            fn visit_bool<E>(self, value: bool) -> Result<StreamFlag, E> {
+                Ok(StreamFlag(value))
+            }
+
+            fn visit_unit<E>(self) -> Result<StreamFlag, E> {
+                Ok(StreamFlag(false))
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<StreamFlag, E> {
+                Ok(StreamFlag(false))
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<StreamFlag, E> {
+                Ok(StreamFlag(false))
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<StreamFlag, E> {
+                Ok(StreamFlag(false))
+            }
+
+            fn visit_str<E>(self, _: &str) -> Result<StreamFlag, E> {
+                Ok(StreamFlag(false))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<StreamFlag, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(StreamFlag(false))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<StreamFlag, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(StreamFlag(false))
+            }
+        }
+        deserializer.deserialize_any(FlagVisitor)
+    }
+}
+
+/// The larger of the usable fields, or `None` when none is set or any set field is unusable.
+fn largest_usable(fields: &[Limit]) -> Option<u32> {
+    let mut cap = None;
+    for field in fields {
+        match field {
+            Limit::Absent => {}
+            Limit::Usable(next) => cap = cap.max(Some(*next)),
+            Limit::Unusable => return None,
         }
     }
+    cap
 }
 
 /// The first field that is set, as `Option::or` over the handler's fields would pick it.
-fn first_set(fields: &[&Option<serde_json::Value>]) -> Option<Limit> {
+fn first_set(fields: &[Limit]) -> Option<Limit> {
     fields
         .iter()
-        .map(|field| Limit::of(field))
+        .copied()
         .find(|limit| !matches!(limit, Limit::Absent))
-}
-
-impl ModelHead {
-    /// The estimate of the counted fields, as `body_requirement` reads a body.
-    fn tokens(self) -> u64 {
-        let fields = [
-            ("messages", self.messages),
-            ("input", self.input),
-            ("system", self.system),
-            ("instructions", self.instructions),
-            ("prompt", self.prompt),
-            ("query", self.query),
-            ("documents", self.documents),
-            ("text_1", self.text_1),
-            ("text_2", self.text_2),
-            ("tools", self.tools),
-            ("tool_choice", self.tool_choice),
-            ("state", self.state),
-            ("questions", self.questions),
-            ("assets", self.assets),
-            ("encrypted_request", self.encrypted_request),
-        ];
-        let body: serde_json::Map<String, serde_json::Value> = fields
-            .into_iter()
-            .filter_map(|(name, value)| value.map(|value| (name.to_string(), value)))
-            .collect();
-        services::inference_provider_pool::body_requirement(&serde_json::Value::Object(body))
-    }
 }
 
 /// Why a metered request cannot be admitted, and the refusal it gets instead. The reason is a
@@ -321,7 +491,7 @@ pub async fn read(
                     services::inference_provider_pool::body_requirement(&serde_json::Value::Null)
                 }
             };
-            (model, None, est, false)
+            (model, None, Some(est), false)
         }
         None => {
             // The JSON extractor's own wording, in the envelope the routes give it. A
@@ -344,9 +514,7 @@ pub async fn read(
                 Unreadable::new("malformed_body", message)
             })?;
             let max_tokens = head.output_cap(family);
-            let stream = head.stream == Some(serde_json::Value::Bool(true));
-            let model = head.model.clone();
-            (model, max_tokens, head.tokens(), stream)
+            (head.model, max_tokens, head.tokens, head.stream)
         }
     };
     Ok(AdmitInput {
@@ -463,11 +631,11 @@ mod tests {
         let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(
             input.input_tokens_est,
-            services::inference_provider_pool::body_requirement(
+            Some(services::inference_provider_pool::body_requirement(
                 &serde_json::json!({"messages": value["messages"]})
-            )
+            ))
         );
-        assert!(input.input_tokens_est > 0);
+        assert!(input.input_tokens_est.unwrap() > 0);
 
         let responses = bytes::Bytes::from(r#"{"model":"m","max_output_tokens":9}"#);
         let input = read(RouteFamily::Responses, None, &responses)
@@ -504,17 +672,23 @@ mod tests {
     /// The cap admission reserves against is the one the family's handler forwards, times the
     /// choices it asks for. A body that sets a field the handler does not read, or one the
     /// handler refuses, cannot choose the reservation; an unusable cap is never replaced by a
-    /// smaller field.
+    /// smaller field, and when both caps are usable the larger one counts.
     #[tokio::test]
     async fn the_admitted_cap_is_the_cap_the_family_forwards() {
         use RouteFamily::*;
-        let cases: [(RouteFamily, &str, Option<u32>); 22] = [
-            // Chat: `max_completion_tokens`, else `max_tokens`; `max_output_tokens` is no cap.
+        let cases: [(RouteFamily, &str, Option<u32>); 23] = [
+            // Chat: the larger of `max_completion_tokens` and `max_tokens`, as the request carries
+            // both to the engine; `max_output_tokens` is no cap.
             (Chat, r#"{"model":"m","max_tokens":7}"#, Some(7)),
             (
                 Chat,
                 r#"{"model":"m","max_completion_tokens":5,"max_tokens":9}"#,
-                Some(5),
+                Some(9),
+            ),
+            (
+                Chat,
+                r#"{"model":"m","max_tokens":5,"max_completion_tokens":9}"#,
+                Some(9),
             ),
             (
                 Chat,
@@ -640,21 +814,7 @@ mod tests {
             max_output_tokens: _,
             n: _,
             stream: _,
-            messages: _,
-            input: _,
-            system: _,
-            instructions: _,
-            prompt: _,
-            query: _,
-            documents: _,
-            text_1: _,
-            text_2: _,
-            tools: _,
-            tool_choice: _,
-            state: _,
-            questions: _,
-            assets: _,
-            encrypted_request: _,
+            tokens: _,
         } = head;
         let estimate = |body: String| async move {
             read(
@@ -665,6 +825,7 @@ mod tests {
             .await
             .unwrap()
             .input_tokens_est
+            .unwrap()
         };
         assert_eq!(estimate(small.to_string()).await, estimate(big).await);
     }
@@ -731,5 +892,170 @@ mod tests {
                 .unwrap_err();
             assert_eq!(refused.reason, "malformed_form");
         }
+    }
+
+    async fn read_json(family: RouteFamily, body: &str) -> Result<AdmitInput, Unreadable> {
+        read(
+            family,
+            Some("application/json"),
+            &bytes::Bytes::from(body.to_string()),
+        )
+        .await
+    }
+
+    /// Only a whole number of at least 1 that fits `i64` is a usable cap; null and an absent
+    /// field are unset; anything else makes the cap unusable (not sent), and a field that
+    /// would otherwise be the next in line does not take its place.
+    #[tokio::test]
+    async fn a_cap_is_usable_only_as_a_whole_number_of_at_least_one() {
+        let cases: [(&str, Option<u32>); 16] = [
+            ("5", Some(5)),
+            ("1", Some(1)),
+            ("9223372036854775807", Some(u32::MAX)),
+            ("4294967296", Some(u32::MAX)),
+            ("0", None),
+            ("-3", None),
+            ("3.0", None),
+            ("3.5", None),
+            ("1e2", None),
+            ("\"5\"", None),
+            ("true", None),
+            ("[5]", None),
+            ("{\"a\":5}", None),
+            ("9223372036854775808", None),
+            ("18446744073709551615", None),
+            ("null", Some(1)),
+        ];
+        for (value, expected) in cases {
+            // `null` is unset, so `max_tokens` (1) is the cap.
+            let body = format!(r#"{{"model":"m","max_completion_tokens":{value},"max_tokens":1}}"#);
+            let input = read_json(RouteFamily::Chat, &body).await.unwrap();
+            assert_eq!(input.max_tokens, expected, "{value}");
+        }
+        // Absent fields: no cap.
+        let input = read_json(RouteFamily::Chat, r#"{"model":"m"}"#)
+            .await
+            .unwrap();
+        assert_eq!(input.max_tokens, None);
+        // `n` multiplies on the routes that have choices, and only when it is usable.
+        for (n, expected) in [
+            ("3", Some(15)),
+            ("0", Some(5)),
+            ("2.0", Some(5)),
+            ("null", Some(5)),
+        ] {
+            let body = format!(r#"{{"model":"m","max_tokens":5,"n":{n}}}"#);
+            let input = read_json(RouteFamily::Text, &body).await.unwrap();
+            assert_eq!(input.max_tokens, expected, "n={n}");
+        }
+        // The larger of the two completion caps bounds a text completion; an unusable one
+        // sends none.
+        let input = read_json(
+            RouteFamily::Text,
+            r#"{"model":"m","max_tokens":4,"max_completion_tokens":9}"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(input.max_tokens, Some(9));
+        let input = read_json(
+            RouteFamily::Text,
+            r#"{"model":"m","max_tokens":4,"max_completion_tokens":"9"}"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(input.max_tokens, None);
+        let input = read_json(
+            RouteFamily::Responses,
+            r#"{"model":"m","max_output_tokens":2.5}"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(input.max_tokens, None);
+    }
+
+    /// `stream` is true only for the JSON value `true`.
+    #[tokio::test]
+    async fn stream_is_true_only_for_json_true() {
+        for (value, expected) in [
+            ("true", true),
+            ("false", false),
+            ("null", false),
+            ("1", false),
+            ("\"true\"", false),
+            ("[true]", false),
+            ("{\"a\":true}", false),
+        ] {
+            let body = format!(r#"{{"model":"m","stream":{value}}}"#);
+            let input = read_json(RouteFamily::Chat, &body).await.unwrap();
+            assert_eq!(input.stream, expected, "{value}");
+        }
+    }
+
+    /// A field named twice is a data error, whether the head reads it as a value (`model`,
+    /// a cap, `stream`) or as counted content, and a body with no `model` is refused.
+    #[tokio::test]
+    async fn a_repeated_or_missing_field_is_a_malformed_body() {
+        for body in [
+            r#"{"model":"a","model":"b"}"#,
+            r#"{"model":"a","max_tokens":1,"max_tokens":2}"#,
+            r#"{"model":"a","max_completion_tokens":null,"max_completion_tokens":2}"#,
+            r#"{"model":"a","max_output_tokens":1,"max_output_tokens":1}"#,
+            r#"{"model":"a","n":1,"n":1}"#,
+            r#"{"model":"a","stream":true,"stream":false}"#,
+            r#"{"model":"a","messages":[],"messages":[]}"#,
+            r#"{"model":"a","tools":null,"tools":[]}"#,
+            r#"{"max_tokens":1}"#,
+            r#"{"model":5}"#,
+        ] {
+            let refused = read_json(RouteFamily::Chat, body).await.unwrap_err();
+            assert_eq!(refused.reason, "malformed_body", "{body}");
+        }
+        // Repeated keys the head does not read are skipped as before.
+        let input = read_json(RouteFamily::Chat, r#"{"model":"a","extra":1,"extra":2}"#)
+            .await
+            .unwrap();
+        assert_eq!(input.model, "a");
+    }
+
+    /// The estimate of a body read through the head is the one `body_requirement` gives the
+    /// same body parsed.
+    #[tokio::test]
+    async fn the_head_counts_the_body_as_body_requirement_does() {
+        let body = serde_json::json!({
+            "model": "m", "max_tokens": 5, "stream": true,
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "hello"}, {"type": "image_url", "image_url": {"url": "u"}},
+                {"type": "zzz", "v": [1.50, 1e3]}]}],
+            "tools": [{"type": "function", "function": {"name": "f"}}],
+            "tool_choice": "auto", "system": "be brief", "encrypted_request": null,
+        });
+        let input = read_json(RouteFamily::Chat, &body.to_string())
+            .await
+            .unwrap();
+        assert_eq!(
+            input.input_tokens_est,
+            Some(services::inference_provider_pool::body_requirement(&body))
+        );
+        assert!(input.input_tokens_est.unwrap() > 0);
+    }
+
+    /// An E2EE v4 envelope (an `encrypted_request` and no messages) carries no input estimate;
+    /// the body size and the output cap read as they do for any body.
+    #[tokio::test]
+    async fn an_encrypted_v4_envelope_has_no_input_estimate() {
+        let envelope = serde_json::json!({"model": "m", "encrypted_request": "ab".repeat(500)});
+        let raw = envelope.to_string();
+        let input = read_json(RouteFamily::Chat, &raw).await.unwrap();
+        assert_eq!(input.input_tokens_est, None);
+        assert_eq!(input.input_bytes, raw.len() as u64);
+        assert_eq!(input.max_tokens, None);
+
+        let plain = read_json(
+            RouteFamily::Chat,
+            r#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#,
+        )
+        .await
+        .unwrap();
+        assert!(plain.input_tokens_est.is_some());
     }
 }

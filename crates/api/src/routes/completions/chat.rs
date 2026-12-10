@@ -527,7 +527,9 @@ pub(super) async fn chat_completions_inner(
     let non_attested_requires_gateway_signature = model_attestation_supported == Some(false);
     // Any gateway-side request body mutation prevents verbatim byte forwarding
     // to an attested NEAR backend; sign those requests at the Gateway so every
-    // published receipt matches the exact bytes exchanged with the client.
+    // published receipt matches the exact bytes exchanged with the client. Output caps are not
+    // applied by the gateway (the platform refuses, at admit, a request that exceeds the route's
+    // cap), and E2EE v4 is not bounded by output caps.
     let request_body_mutated_by_gateway = alias_canonical.is_some()
         || auto_redact_enabled
         || auto_redact_body_field_present

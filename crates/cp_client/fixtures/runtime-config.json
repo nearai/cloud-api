@@ -17,6 +17,7 @@
     "admit_attempt_timeout_ms": 100,
     "admit_attempts": 3,
     "admit_total_budget_ms": 300,
+    "admit_repeat_timeout_ms": 3000,
     "a_key_this_build_does_not_know": 1
   }
 }

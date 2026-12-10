@@ -81,14 +81,10 @@ struct AdmitExtras {
     /// Whether the platform lets this request be served from a long-context tier of the
     /// model: `false` when the organization's long-context limit rules it out. It decides
     /// the request's policy, so the pool drops the long-context tier before routing. Absent
-    /// means `true` (no restriction): a platform that does not send the field, before a
-    /// rollout or after a rollback, must not shut every organization out of that tier.
-    #[serde(default = "default_true")]
-    long_context_allowed: bool,
-}
-
-fn default_true() -> bool {
-    true
+    /// or `null` means `true` (no restriction): a platform that does not send the field, before
+    /// a rollout or after a rollback, must not shut every organization out of that tier.
+    #[serde(default)]
+    long_context_allowed: Option<bool>,
 }
 
 /// Why no decision is available. Never carries anything from the request or the answer.
@@ -295,7 +291,7 @@ fn classify(response: &CpResponse, request_id: Uuid) -> Attempt {
         };
         return Attempt::Decided(AdmitOutcome::Allowed {
             allowed: Box::new(allowed),
-            long_context_allowed: extras.long_context_allowed,
+            long_context_allowed: extras.long_context_allowed.unwrap_or(true),
         });
     }
     match response.json::<AdmitDenied>() {

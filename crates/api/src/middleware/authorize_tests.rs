@@ -516,3 +516,74 @@ async fn a_repeat_over_the_in_flight_cap_makes_no_call_and_is_counted_capped() {
         .collect();
     assert_eq!(lost, ["result:capped"]);
 }
+
+/// Answers every admit call with 503; the call of `slow` that comes after the attempts of the
+/// caller's path (its repeat) is held for `hold`.
+struct SlowRepeat {
+    slow: Uuid,
+    hold: Duration,
+    calls: std::sync::Mutex<std::collections::HashMap<String, usize>>,
+}
+
+impl wiremock::Respond for SlowRepeat {
+    fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+        let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+        let id = body["request_id"].as_str().unwrap().to_owned();
+        let mut calls = self.calls.lock().unwrap();
+        let count = calls.entry(id.clone()).or_default();
+        *count += 1;
+        let attempts = cp_client::ClientTunables::default().admit_attempts as usize;
+        if id == self.slow.to_string() && *count > attempts {
+            ResponseTemplate::new(503).set_delay(self.hold)
+        } else {
+            ResponseTemplate::new(503)
+        }
+    }
+}
+
+/// One repeat permit and two lost answers: the repeat of the first holds the permit while it
+/// waits for its own deadline, so the second makes no call and is counted capped, and the first
+/// is not (the permit is held across the repeat call, not released before it).
+#[tokio::test]
+async fn a_repeat_still_in_flight_holds_the_only_permit_against_the_next() {
+    let server = MockServer::start().await;
+    let slow = Uuid::from_u128(9);
+    Mock::given(any())
+        .respond_with(SlowRepeat {
+            slow,
+            hold: Duration::from_secs(2),
+            calls: Default::default(),
+        })
+        .mount(&server)
+        .await;
+    let (admission, metrics) = setup(&server, Duration::from_secs(1));
+    let admission = admission.with_repeat_cap(1);
+    let attempts = cp_client::ClientTunables::default().admit_attempts as usize;
+
+    assert!(admission
+        .admit("sk-a", slow, &input(RouteFamily::Chat))
+        .await
+        .is_err());
+    // The slow repeat is on its way once the server has seen its call.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while server.received_requests().await.unwrap().len() <= attempts {
+        assert!(tokio::time::Instant::now() < deadline, "the repeat call");
+        tokio::task::yield_now().await;
+    }
+
+    assert!(admission
+        .admit("sk-a", Uuid::from_u128(10), &input(RouteFamily::Chat))
+        .await
+        .is_err());
+    tokio::time::timeout(Duration::from_secs(10), services::detached::join())
+        .await
+        .expect("the admit tasks ended");
+
+    let lost: Vec<String> = metrics
+        .get_metrics()
+        .into_iter()
+        .filter(|m| m.name == METRIC_ADMIT_LOST_ANSWER)
+        .flat_map(|m| m.tags)
+        .collect();
+    assert_eq!(lost.iter().filter(|tag| *tag == "result:capped").count(), 1);
+}

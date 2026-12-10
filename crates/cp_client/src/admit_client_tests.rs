@@ -413,7 +413,7 @@ async fn the_repeat_call_waits_for_its_own_deadline_not_the_attempt_budget() {
 }
 
 /// The long-context permission is a top-level field of the 200 body, read next to the
-/// allow; a body without it is unrestricted, and a field of the wrong type is unusable.
+/// allow; a body without it, or with `null`, is unrestricted, and a field of the wrong type is unusable.
 #[tokio::test]
 async fn the_long_context_permission_is_read_from_the_body_and_defaults_to_allowed() {
     let with = |field: Option<Value>| {
@@ -426,6 +426,7 @@ async fn the_long_context_permission_is_read_from_the_body_and_defaults_to_allow
     for (field, expected) in [
         (Some(json!(false)), false),
         (Some(json!(true)), true),
+        (Some(Value::Null), true),
         (None, true),
     ] {
         let server = MockServer::start().await;

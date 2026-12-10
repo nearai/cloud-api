@@ -200,6 +200,11 @@ mod tests {
 
         let seen = probe.seen.lock().unwrap().clone();
         assert!(!seen.is_empty(), "the drain waiter was never woken");
+        // The shared count may be held by other tests; the waiter must have seen it settle.
+        assert!(
+            seen.iter().any(|(live, _)| *live == 0),
+            "no wake saw the drain settled"
+        );
         for (live, published) in seen {
             if live == 0 {
                 assert_eq!(published, 1, "drain settled before the final was published");

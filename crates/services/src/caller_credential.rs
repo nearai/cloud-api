@@ -63,6 +63,9 @@ where
     // with the key. Boxed at once: the wrappers below would otherwise each hold a copy of a
     // large future on the caller's stack.
     let fut = Box::pin(fut);
+    // Counted from here, so a shutdown drain waits for the task (and the usage final it
+    // publishes) whatever the caller does.
+    let fut = Box::pin(crate::detached::track(fut));
     let fut = Box::pin(crate::request_id::with_optional_request_id(
         crate::request_id::current_request_id(),
         crate::usage_sink::with_request_usage(crate::usage_sink::current_request_usage(), fut),
@@ -118,6 +121,22 @@ mod tests {
         let none =
             with_optional_caller_credential(None, async { current_caller_credential() }).await;
         assert_eq!(none, None);
+    }
+
+    /// A task spawned this way is counted by the shutdown drain until it ends, even before it
+    /// is first polled.
+    #[tokio::test]
+    async fn a_spawned_task_is_counted_by_the_drain_until_it_ends() {
+        let (release, gate) = tokio::sync::oneshot::channel::<()>();
+        let before = crate::detached::live();
+        let task = spawn_with_caller_credential(async move {
+            let _ = gate.await;
+        });
+        assert!(crate::detached::live() > before);
+        release.send(()).unwrap();
+        task.await.unwrap();
+        crate::detached::join().await;
+        assert!(crate::detached::live() <= before);
     }
 
     #[tokio::test]

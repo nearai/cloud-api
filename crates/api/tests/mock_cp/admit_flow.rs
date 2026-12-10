@@ -728,7 +728,16 @@ async fn the_admitted_cap_is_what_the_handler_forwards() {
         let admits = stack.cp.admit_requests_since(mark).await;
         assert_eq!(admits.len(), 1, "{path}");
         let params = stack.provider.last_chat_params().await.unwrap();
+        // The chat route sends the caller's bytes on, so both of its caps reach the engine
+        // whichever one the parsed params carry.
+        let body_caps = if path == "chat/completions" {
+            ["max_tokens", "max_completion_tokens"].map(|key| body[key].as_i64())
+        } else {
+            [None, None]
+        };
         let forwarded = [
+            body_caps[0],
+            body_caps[1],
             params.max_tokens,
             params.max_completion_tokens,
             params
@@ -747,6 +756,46 @@ async fn the_admitted_cap_is_what_the_handler_forwards() {
             "{path} {body}"
         );
     }
+}
+
+/// A `max_completion_tokens` the text route carries on to the engine must be a whole number of
+/// at least 1, or the request is refused before it is served; null is dropped, not forwarded.
+#[tokio::test]
+async fn a_text_completion_refuses_an_unusable_max_completion_tokens() {
+    let stack = crate::usage_routes::stack().await;
+    let (api_key, _) = stack.tenant("textcap").await;
+    for bad in [json!(0), json!(false), json!("100000"), json!(1.5)] {
+        let body = json!({
+            "model": MODEL, "prompt": "synthetic test",
+            "max_tokens": 8, "max_completion_tokens": bad,
+        });
+        let response = stack.post(&api_key, "/v1/completions", body).await;
+        assert_eq!(response.status_code(), 400, "{bad}: {}", response.text());
+        assert_eq!(
+            response.json::<Value>()["error"]["param"],
+            "max_completion_tokens",
+            "{bad}"
+        );
+    }
+    assert_eq!(stack.provider.chat_completion_call_count(), 0);
+
+    let ok = json!({
+        "model": MODEL, "prompt": "synthetic test",
+        "max_tokens": 8, "max_completion_tokens": 100,
+    });
+    let response = stack.post(&api_key, "/v1/completions", ok).await;
+    assert_eq!(response.status_code(), 200, "{}", response.text());
+    let params = stack.provider.last_chat_params().await.unwrap();
+    assert_eq!(params.extra.get("max_completion_tokens"), Some(&json!(100)));
+
+    let null = json!({
+        "model": MODEL, "prompt": "synthetic test",
+        "max_tokens": 8, "max_completion_tokens": null,
+    });
+    let response = stack.post(&api_key, "/v1/completions", null).await;
+    assert_eq!(response.status_code(), 200, "{}", response.text());
+    let params = stack.provider.last_chat_params().await.unwrap();
+    assert!(!params.extra.contains_key("max_completion_tokens"));
 }
 
 /// The audio upload is admitted with the model of its multipart form, and a file above the

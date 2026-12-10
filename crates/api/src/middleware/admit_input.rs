@@ -257,9 +257,9 @@ impl ModelHead {
     /// The output the request can ask the engine for, in tokens: the cap the family's handler
     /// forwards, times the number of choices where the route has them. Admission reserves
     /// against this, so it reads what the handler reads and nothing else:
-    /// - chat forwards `max_completion_tokens`, else `max_tokens`;
-    /// - text completions forward `max_tokens`, and a `max_completion_tokens` in the body
-    ///   travels on to the engine unread, so the larger of the two bounds the output;
+    /// - chat and text completions forward the body's `max_tokens` and `max_completion_tokens`
+    ///   (the request carries both on to the engine), so the larger of the two bounds the
+    ///   output;
     /// - responses forward `max_output_tokens`, messages forward `max_tokens`;
     /// - the other routes have no output cap.
     ///
@@ -267,20 +267,8 @@ impl ModelHead {
     /// field that can set it is unusable: the answer is never the next, smaller field.
     fn output_cap(&self, family: RouteFamily) -> Option<u32> {
         let cap = match family {
-            RouteFamily::Chat => match first_set(&[self.max_completion_tokens, self.max_tokens])? {
-                Limit::Usable(cap) => cap,
-                _ => return None,
-            },
-            RouteFamily::Text => {
-                let mut cap = None;
-                for field in [self.max_tokens, self.max_completion_tokens] {
-                    match field {
-                        Limit::Absent => {}
-                        Limit::Usable(next) => cap = cap.max(Some(next)),
-                        Limit::Unusable => return None,
-                    }
-                }
-                cap?
+            RouteFamily::Chat | RouteFamily::Text => {
+                largest_usable(&[self.max_tokens, self.max_completion_tokens])?
             }
             RouteFamily::Responses => match first_set(&[self.max_output_tokens])? {
                 Limit::Usable(cap) => cap,
@@ -426,6 +414,19 @@ impl<'de> Deserialize<'de> for StreamFlag {
         }
         deserializer.deserialize_any(FlagVisitor)
     }
+}
+
+/// The larger of the usable fields, or `None` when none is set or any set field is unusable.
+fn largest_usable(fields: &[Limit]) -> Option<u32> {
+    let mut cap = None;
+    for field in fields {
+        match field {
+            Limit::Absent => {}
+            Limit::Usable(next) => cap = cap.max(Some(*next)),
+            Limit::Unusable => return None,
+        }
+    }
+    cap
 }
 
 /// The first field that is set, as `Option::or` over the handler's fields would pick it.
@@ -663,17 +664,23 @@ mod tests {
     /// The cap admission reserves against is the one the family's handler forwards, times the
     /// choices it asks for. A body that sets a field the handler does not read, or one the
     /// handler refuses, cannot choose the reservation; an unusable cap is never replaced by a
-    /// smaller field.
+    /// smaller field, and when both caps are usable the larger one counts.
     #[tokio::test]
     async fn the_admitted_cap_is_the_cap_the_family_forwards() {
         use RouteFamily::*;
-        let cases: [(RouteFamily, &str, Option<u32>); 22] = [
-            // Chat: `max_completion_tokens`, else `max_tokens`; `max_output_tokens` is no cap.
+        let cases: [(RouteFamily, &str, Option<u32>); 23] = [
+            // Chat: the larger of `max_completion_tokens` and `max_tokens`, as the request carries
+            // both to the engine; `max_output_tokens` is no cap.
             (Chat, r#"{"model":"m","max_tokens":7}"#, Some(7)),
             (
                 Chat,
                 r#"{"model":"m","max_completion_tokens":5,"max_tokens":9}"#,
-                Some(5),
+                Some(9),
+            ),
+            (
+                Chat,
+                r#"{"model":"m","max_tokens":5,"max_completion_tokens":9}"#,
+                Some(9),
             ),
             (
                 Chat,
@@ -908,11 +915,11 @@ mod tests {
             ("{\"a\":5}", None),
             ("9223372036854775808", None),
             ("18446744073709551615", None),
-            ("null", Some(7)),
+            ("null", Some(1)),
         ];
         for (value, expected) in cases {
-            // `null` is unset, so the next field in line (`max_tokens`: 7) is the cap.
-            let body = format!(r#"{{"model":"m","max_completion_tokens":{value},"max_tokens":7}}"#);
+            // `null` is unset, so `max_tokens` (1) is the cap.
+            let body = format!(r#"{{"model":"m","max_completion_tokens":{value},"max_tokens":1}}"#);
             let input = read_json(RouteFamily::Chat, &body).await.unwrap();
             assert_eq!(input.max_tokens, expected, "{value}");
         }

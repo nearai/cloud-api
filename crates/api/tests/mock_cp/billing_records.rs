@@ -563,6 +563,7 @@ async fn an_auto_redact_chat_publishes_its_record_and_a_classify_companion() {
     let (key, _) = stack.tenant("autoredact").await;
     for stream in [false, true] {
         let before = stack.published(0).await.len();
+        let began = std::time::Instant::now();
         let response = stack
             .chat(
                 &key,
@@ -585,6 +586,11 @@ async fn an_auto_redact_chat_publishes_its_record_and_a_classify_companion() {
             .expect("the chat's own record");
         assert_eq!(parent["payload"]["model_id"], MODEL);
         assert_eq!(parent["payload"]["admission"]["path"], "admitted");
+        // The request's wall time: present, and no longer than the test has run.
+        let duration = parent["payload"]["duration_ms"]
+            .as_u64()
+            .expect("duration_ms");
+        assert!(duration <= began.elapsed().as_millis() as u64, "{duration}");
         let companion = records
             .iter()
             .find(|r| r["payload"]["request_id"] == classify_companion_id(&request_id).as_str())

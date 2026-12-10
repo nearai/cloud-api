@@ -2341,6 +2341,7 @@ redact-thinking-2026-02-12";
         }))
         .unwrap();
         let usage = services::usage_sink::request_usage(services::usage_sink::AdmissionFacts {
+            started: std::time::Instant::now(),
             request_id,
             first_attempt: 0,
             product: cp_client::admit::Product::Chat,

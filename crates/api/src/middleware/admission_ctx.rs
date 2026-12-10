@@ -51,6 +51,7 @@ impl RequestAdmission {
         reports_dispatch: bool,
     ) -> Self {
         let usage = services::usage_sink::request_usage(services::usage_sink::AdmissionFacts {
+            started: std::time::Instant::now(),
             request_id,
             first_attempt,
             product,

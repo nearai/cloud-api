@@ -130,6 +130,11 @@ impl Producer {
     }
 }
 
+/// Milliseconds since `started`, saturating at `u32::MAX`.
+fn duration_ms(started: std::time::Instant) -> u32 {
+    u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX)
+}
+
 /// The producer clock. A record carries it to the microsecond (the crate truncates).
 pub fn now() -> Ts {
     Ts(jiff::Timestamp::now())
@@ -144,6 +149,8 @@ pub struct AdmissionFacts {
     /// The product the request was admitted as.
     pub product: Product,
     pub allowed: AdmitAllowed,
+    /// When the request was admitted: its records' `duration_ms` is measured from here.
+    pub started: std::time::Instant,
 }
 
 impl std::fmt::Debug for AdmissionFacts {
@@ -696,7 +703,7 @@ pub fn usage_record_floored(
         admission,
         receipt: allowed.receipt.clone(),
         ttft_ms: usage.and_then(|usage| usage.ttft_ms),
-        duration_ms: None,
+        duration_ms: Some(duration_ms(facts.started)),
         itl_ms: usage.and_then(|usage| usage.itl_ms),
     };
     payload.admission.cost_micro = payload.cost_micro().ok_or(BuildError::Overflow)?;

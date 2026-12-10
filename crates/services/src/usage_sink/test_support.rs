@@ -137,6 +137,7 @@ pub(crate) fn facts(
         })
         .collect();
     AdmissionFacts {
+        started: std::time::Instant::now(),
         request_id: REQUEST,
         first_attempt: first,
         product: Product::Chat,

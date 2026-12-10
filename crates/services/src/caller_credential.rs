@@ -62,13 +62,18 @@ where
     // The request id, the request's usage and the platform decision of the request travel
     // with the key. Boxed at once: the wrappers below would otherwise each hold a copy of a
     // large future on the caller's stack.
-    let fut = Box::pin(fut);
-    // Counted from here, so a shutdown drain waits for the task (and the usage final it
-    // publishes) whatever the caller does.
-    let fut = Box::pin(crate::detached::track(fut));
-    let fut = Box::pin(crate::request_id::with_optional_request_id(
-        crate::request_id::current_request_id(),
-        crate::usage_sink::with_request_usage(crate::usage_sink::current_request_usage(), fut),
+    //
+    // Counted from here, outermost: the count then ends only after the usage scope has been
+    // left and the request's final (published when its usage is released) is itself counted,
+    // so a shutdown drain waits for the task and the final whatever the caller does.
+    let fut = Box::pin(crate::detached::track(
+        crate::request_id::with_optional_request_id(
+            crate::request_id::current_request_id(),
+            crate::usage_sink::with_request_usage(
+                crate::usage_sink::current_request_usage(),
+                Box::pin(fut),
+            ),
+        ),
     ));
     match (
         current_caller_credential(),
@@ -145,5 +150,60 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(seen, None);
+    }
+
+    /// The drain count of a spawned task ends only after the request's final has been
+    /// published when the task held the last reference to the request's usage: no wake of a
+    /// drain waiter may see the count at zero before the final is in the sink.
+    #[tokio::test]
+    async fn the_drain_does_not_settle_before_the_last_holder_of_the_usage_publishes() {
+        use crate::usage_sink::test_support::{facts, install_sink};
+        use crate::usage_sink::{request_usage, with_request_usage, Destination};
+        use std::sync::{Arc, Mutex};
+        use std::task::{Context, Wake, Waker};
+
+        struct Probe {
+            sink: Arc<crate::usage_sink::MemorySink>,
+            seen: Mutex<Vec<(usize, usize)>>,
+        }
+        impl Wake for Probe {
+            fn wake(self: Arc<Self>) {
+                let published = self.sink.sent_to(Destination::Usage).len()
+                    + self.sink.sent_to(Destination::UsagePriority).len();
+                self.seen
+                    .lock()
+                    .unwrap()
+                    .push((crate::detached::live(), published));
+            }
+        }
+
+        let installed = install_sink(1);
+        let usage = request_usage(facts(1, 0, cloud_platform_events::registry::Tier::Headroom))
+            .expect("a destination is installed");
+        // The scope's own reference ends with the scope: the spawned task is the last holder.
+        let (task,) = with_request_usage(Some(usage), async {
+            (spawn_with_caller_credential(async {}),)
+        })
+        .await;
+
+        let probe = Arc::new(Probe {
+            sink: installed.sink.clone(),
+            seen: Mutex::new(Vec::new()),
+        });
+        let waker = Waker::from(probe.clone());
+        let mut cx = Context::from_waker(&waker);
+        let mut waiter = Box::pin(crate::detached::join());
+        assert!(std::future::Future::poll(waiter.as_mut(), &mut cx).is_pending());
+
+        task.await.unwrap();
+        crate::detached::join().await;
+
+        let seen = probe.seen.lock().unwrap().clone();
+        assert!(!seen.is_empty(), "the drain waiter was never woken");
+        for (live, published) in seen {
+            if live == 0 {
+                assert_eq!(published, 1, "drain settled before the final was published");
+            }
+        }
     }
 }

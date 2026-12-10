@@ -91,7 +91,9 @@ pub const METRIC_ADMIT_UNADMITTED: &str = "cloud_api.admit.unadmitted";
 /// platform may hold for it, by `result`: `released` (a grant came back and its hold was
 /// ended), `caller_left` (the caller left during the call; the grant was ended), `no_hold` (the
 /// repeat call was denied, so nothing is held), `failed` (the repeat call gave no answer; the
-/// platform's age-based release is the backstop). No ids.
+/// platform's age-based release is the backstop), `unreleasable` (a grant came back whose
+/// route or prices leave no final to build, so nothing was published and the platform's
+/// age-based release is the backstop). No ids.
 pub const METRIC_ADMIT_LOST_ANSWER: &str = "cloud_api.admit.lost_answer";
 /// An admission served as `degraded_allow` (the budget store was down). No labels.
 pub const METRIC_ADMIT_DEGRADED_ALLOW: &str = "cloud_api.admit.degraded_allow";
@@ -371,15 +373,22 @@ impl AdmitTask {
         }
     }
 
-    /// Ends a request admission: a 200 nobody will use is dropped as a request that billed
-    /// nothing, and dropping it sends the `not_billed` final that frees the platform's hold.
-    fn release(&self, allowed: AdmitAllowed) {
+    /// Ends a request admission and counts it as `result`: a 200 nobody will use is dropped as
+    /// a request that billed nothing, and dropping it sends the `not_billed` final that frees
+    /// the platform's hold. A grant whose final cannot be built is not dropped (there is
+    /// nothing to send) and is counted as `unreleasable` instead.
+    fn release(&self, allowed: AdmitAllowed, result: &str) {
+        if !services::usage_sink::not_billed_final_is_buildable(&allowed) {
+            self.count_lost("unreleasable");
+            return;
+        }
         drop(request_admission(
             allowed,
             self.request_id,
             self.family,
             self.stream,
         ));
+        self.count_lost(result);
     }
 
     /// Makes the call and hands its answer to the request. When the answer cannot be used,
@@ -405,14 +414,12 @@ impl AdmitTask {
             Err(AdmitError::Unusable { kind, grant }) => {
                 let _ = answer.send(Err(AdmitError::Unusable { kind, grant: None }));
                 if let Some(grant) = grant {
-                    self.release(*grant);
-                    self.count_lost("released");
+                    self.release(*grant, "released");
                 }
             }
             result => {
                 if let Err(Ok(AdmitOutcome::Allowed(allowed))) = answer.send(result) {
-                    self.release(*allowed);
-                    self.count_lost("caller_left");
+                    self.release(*allowed, "caller_left");
                 }
             }
         }
@@ -420,17 +427,11 @@ impl AdmitTask {
 
     async fn repeat(&self) {
         match self.call(true).await {
-            Ok(AdmitOutcome::Allowed(allowed)) => {
-                self.release(*allowed);
-                self.count_lost("released");
-            }
+            Ok(AdmitOutcome::Allowed(allowed)) => self.release(*allowed, "released"),
             Ok(AdmitOutcome::Denied { .. }) => self.count_lost("no_hold"),
             Err(AdmitError::Unusable {
                 grant: Some(grant), ..
-            }) => {
-                self.release(*grant);
-                self.count_lost("released");
-            }
+            }) => self.release(*grant, "released"),
             Err(_) => self.count_lost("failed"),
         }
     }

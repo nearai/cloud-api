@@ -223,10 +223,21 @@ async fn an_admit_whose_answer_is_lost_is_repeated_once_and_its_hold_released() 
     assert_eq!(stack.provider.chat_completion_call_count(), 0);
 }
 
-/// The repeat's own answer can be a 200 whose route is unusable: its grant is released like
-/// the first call's, not counted as a failure.
+/// How many times the usage sink counted a record it could not build.
+fn record_invalid_count(stack: &Stack) -> usize {
+    stack
+        .metrics
+        .get_metrics()
+        .into_iter()
+        .filter(|m| m.name == "cloud_api.usage_sink.record_invalid")
+        .count()
+}
+
+/// The repeat's own answer can be a 200 with an empty route: the grant has no candidate to
+/// build a final from, so nothing is published or raised, and the loss is counted as
+/// `unreleasable` (the platform's age-based release is the backstop).
 #[tokio::test]
-async fn a_repeat_answered_with_an_unusable_route_still_releases_its_grant() {
+async fn a_repeat_answered_with_an_empty_route_is_counted_unreleasable_and_publishes_nothing() {
     let stack = Stack::start().await;
     let api_key = key("lostunusable");
     let grant = GrantFixture::tenant();
@@ -248,9 +259,31 @@ async fn a_repeat_answered_with_an_unusable_route_still_releases_its_grant() {
     let mark = stack.cp.mark().await;
     let response = stack.chat(&api_key, hello()).await;
     assert_eq!(response.status_code(), 503);
-    stack.settled().await;
+    stack.published_exactly(0).await;
     assert_eq!(stack.cp.admit_requests_since(mark).await.len(), 4);
-    assert_eq!(lost_answer_results(&stack), ["result:released"]);
+    assert_eq!(lost_answer_results(&stack), ["result:unreleasable"]);
+    assert_eq!(record_invalid_count(&stack), 0);
+}
+
+/// The first call's 200 can carry an empty route too: same outcome as for the repeat.
+#[tokio::test]
+async fn a_first_answer_with_an_empty_route_is_counted_unreleasable_and_publishes_nothing() {
+    let stack = Stack::start().await;
+    let api_key = key("emptyroute");
+    let mut unusable = GrantFixture::tenant().admitted();
+    unusable.route.clear();
+    stack
+        .cp
+        .admit_for(&api_key, AdmitAnswer::Allow(Box::new(unusable)))
+        .await;
+    let mark = stack.cp.mark().await;
+    let response = stack.chat(&api_key, hello()).await;
+    assert_eq!(response.status_code(), 503);
+    stack.published_exactly(0).await;
+    assert_eq!(stack.cp.admit_requests_since(mark).await.len(), 1);
+    assert_eq!(lost_answer_results(&stack), ["result:unreleasable"]);
+    assert_eq!(record_invalid_count(&stack), 0);
+    assert_eq!(stack.provider.chat_completion_call_count(), 0);
 }
 
 /// A caller that leaves during the admit call does not cancel it: the answer that arrives is

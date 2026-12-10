@@ -98,7 +98,7 @@ mod long_context_gate_tests;
 mod privacy_classify_tests;
 
 mod provider_attribution;
-mod route_limits;
+pub(crate) mod route_limits;
 use provider_attribution::{served_provider_attribution, ServedProviderResult};
 pub use provider_attribution::{
     AttributedAnthropicRawResponse, AttributedChatCompletion, AttributedChatCompletionStream,
@@ -5153,7 +5153,7 @@ impl InferenceProviderPool {
                 &hints,
                 |provider| {
                     let mut params = params_for_provider.clone();
-                    route_limits::cap_output_tokens(
+                    route_limits::cap_attempt_output(
                         &mut params,
                         crate::usage_sink::attempt_limits(provider.provider_source()).max_tokens,
                     );
@@ -5375,7 +5375,7 @@ impl InferenceProviderPool {
                 &hints,
                 |provider| {
                     let mut params = params_for_provider.clone();
-                    route_limits::cap_output_tokens(
+                    route_limits::cap_attempt_output(
                         &mut params,
                         crate::usage_sink::attempt_limits(provider.provider_source()).max_tokens,
                     );
@@ -5602,6 +5602,12 @@ impl InferenceProviderPool {
                     status_code: 421,
                     message,
                 },
+                CompletionError::Timeout {
+                    timeout_seconds, ..
+                } => ImageGenerationError::HttpError {
+                    status_code: 504,
+                    message: route_limits::timeout_message(timeout_seconds),
+                },
                 other => ImageGenerationError::GenerationError(other.to_string()),
             })?;
         let response = served.value;
@@ -5785,6 +5791,12 @@ impl InferenceProviderPool {
                 } => ImageEditError::HttpError {
                     status_code,
                     message,
+                },
+                CompletionError::Timeout {
+                    timeout_seconds, ..
+                } => ImageEditError::HttpError {
+                    status_code: 504,
+                    message: route_limits::timeout_message(timeout_seconds),
                 },
                 other => ImageEditError::EditError(other.to_string()),
             })?;

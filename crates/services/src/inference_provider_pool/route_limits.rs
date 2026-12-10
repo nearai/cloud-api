@@ -2,35 +2,148 @@
 
 use inference_providers::{ChatCompletionParams, CompletionError};
 use serde_json::Value;
-use std::{future::Future, time::Duration};
+use std::{collections::HashMap, future::Future, time::Duration};
 
-/// Lowers the cap in `value` to `cap` unless it is an integer at or below it. A float, a
-/// string, or an integer past `i64` is not a cap an engine is known to read the same way.
-fn lower_to(value: &mut Value, cap: i64) {
+/// Lowers the cap in `value` to `cap` unless it is an integer at or below it, and says whether
+/// it changed. A float, a string, or an integer past `i64` is not a cap an engine is known to
+/// read the same way.
+fn lower_to(value: &mut Value, cap: i64) -> bool {
     if value.as_i64().is_none_or(|current| current > cap) {
         *value = Value::from(cap);
+        true
+    } else {
+        false
     }
 }
 
-/// Lowers the output cap the request carries to `cap`, or sets it when the request has none.
-/// The routes put the client's cap in `max_tokens`; `max_completion_tokens` is capped too when
-/// something set it, as a typed field or, on routes whose request type does not read it, in
-/// `extra`, which is forwarded to the engine.
-pub(super) fn cap_output_tokens(params: &mut ChatCompletionParams, cap: Option<u32>) {
-    let Some(cap) = cap.map(i64::from) else {
-        return;
+/// Whether a request is one the engine reads as E2EE v4: its body is encrypted to the model key,
+/// so the gateway cannot change it.
+pub(crate) fn is_e2ee_v4(extra: &HashMap<String, Value>) -> bool {
+    extra
+        .get(crate::common::encryption_headers::ENCRYPTION_VERSION)
+        .and_then(Value::as_str)
+        .is_some_and(|version| version.trim() == "4")
+}
+
+/// The output caps a request carries: `max_tokens` and `max_completion_tokens` as typed fields,
+/// and `max_completion_tokens` in `extra` for routes whose request type does not read it (it
+/// is forwarded to the engine as is).
+struct OutputCaps {
+    completion: Option<i64>,
+    legacy: Option<i64>,
+    carried: Option<Value>,
+}
+
+impl OutputCaps {
+    /// Lowers the caps to `cap`, or sets `max_tokens` when the request has none, and says
+    /// whether anything changed. A null `max_completion_tokens` in `extra` is dropped when a cap
+    /// applies, so the body never has it next to the typed field.
+    fn lower_to(&mut self, cap: i64) -> bool {
+        let mut changed = match (self.completion, self.legacy) {
+            (None, None) => {
+                self.legacy = Some(cap);
+                true
+            }
+            (completion, legacy) => {
+                self.completion = completion.map(|value| value.min(cap));
+                self.legacy = legacy.map(|value| value.min(cap));
+                self.completion != completion || self.legacy != legacy
+            }
+        };
+        match &mut self.carried {
+            Some(carried) if carried.is_null() => {
+                self.carried = None;
+                changed = true;
+            }
+            Some(carried) => changed |= lower_to(carried, cap),
+            None => {}
+        }
+        changed
+    }
+}
+
+/// The caps of a route candidate as a number, `None` when it has none.
+fn cap_of(cap: Option<u32>) -> Option<i64> {
+    cap.map(i64::from)
+}
+
+/// Whether a route cap of `cap` would change a request carrying these output caps. Always
+/// `false` for E2EE v4 (see [`cap_attempt_output`]).
+pub(crate) fn output_cap_changes(
+    cap: Option<u32>,
+    max_completion_tokens: Option<i64>,
+    max_tokens: Option<i64>,
+    extra: &HashMap<String, Value>,
+) -> bool {
+    let Some(cap) = cap_of(cap) else {
+        return false;
     };
-    match (params.max_completion_tokens, params.max_tokens) {
-        (None, None) => params.max_tokens = Some(cap),
-        (completion, legacy) => {
-            params.max_completion_tokens = completion.map(|value| value.min(cap));
-            params.max_tokens = legacy.map(|value| value.min(cap));
+    if is_e2ee_v4(extra) {
+        return false;
+    }
+    OutputCaps {
+        completion: max_completion_tokens,
+        legacy: max_tokens,
+        carried: extra.get("max_completion_tokens").cloned(),
+    }
+    .lower_to(cap)
+}
+
+/// Lowers the output cap the request carries to `cap`, or sets it when the request has none,
+/// and says whether the request changed. The routes put the client's cap in `max_tokens`;
+/// `max_completion_tokens` is capped too when something set it, as a typed field or, on routes
+/// whose request type does not read it, in `extra`. The copy of the request a protocol
+/// adapter rebuilds its body from (`original_request`) is capped the same way.
+fn cap_output_tokens(params: &mut ChatCompletionParams, cap: Option<u32>) -> bool {
+    let Some(cap) = cap_of(cap) else {
+        return false;
+    };
+    let mut caps = OutputCaps {
+        completion: params.max_completion_tokens,
+        legacy: params.max_tokens,
+        carried: params.extra.remove("max_completion_tokens"),
+    };
+    let changed = caps.lower_to(cap);
+    params.max_completion_tokens = caps.completion;
+    params.max_tokens = caps.legacy;
+    if let Some(carried) = caps.carried {
+        params
+            .extra
+            .insert("max_completion_tokens".to_string(), carried);
+    }
+    if let Some(original) = params
+        .original_request
+        .as_mut()
+        .and_then(Value::as_object_mut)
+    {
+        let mut present = false;
+        for field in ["max_completion_tokens", "max_tokens"] {
+            if let Some(value) = original.get_mut(field).filter(|value| !value.is_null()) {
+                present = true;
+                lower_to(value, cap);
+            }
+        }
+        if !present {
+            original.insert("max_tokens".to_string(), Value::from(cap));
         }
     }
-    if let Some(carried) = params.extra.get_mut("max_completion_tokens") {
-        if !carried.is_null() {
-            lower_to(carried, cap);
-        }
+    changed
+}
+
+/// Applies the output cap of the route candidate an attempt goes to.
+///
+/// A request the cap changes is sent as the capped parameters, not as the caller's bytes
+/// (`raw_body`); the request is then one the gateway changed, which the route signs itself
+/// (see `AdmittedRoute::changes_output_cap`). A request that is not changed keeps its bytes.
+///
+/// E2EE v4 is exempt: its body is encrypted to the model key and cannot be changed here, so it
+/// is forwarded as the caller sent it, whatever the cap (the route's timeout still applies).
+pub(super) fn cap_attempt_output(params: &mut ChatCompletionParams, cap: Option<u32>) {
+    if is_e2ee_v4(&params.extra) {
+        return;
+    }
+    if cap_output_tokens(params, cap) {
+        params.raw_body = None;
     }
 }
 

@@ -544,7 +544,15 @@ pub(super) async fn chat_completions_inner(
             resolved_model_name,
             &request.extra,
         )
-        || request.service_tier.is_some();
+        || request.service_tier.is_some()
+        // The route's output cap changes the body each attempt sends (E2EE v4 is exempt).
+        || service_request.usage.as_ref().is_some_and(|ticket| {
+            ticket.admitted_route().changes_output_cap(
+                None,
+                service_request.max_tokens,
+                &service_request.extra,
+            )
+        });
     if !request_body_mutated_by_gateway {
         service_request.raw_body = Some(raw_request_body_bytes);
     }

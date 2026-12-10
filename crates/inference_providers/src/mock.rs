@@ -802,6 +802,9 @@ struct MockConfig {
     privacy_classify_override: Option<PrivacyClassifyOverride>,
     /// When set, embeddings and rerank responses report zero usage.
     report_zero_usage: bool,
+    /// When set, every call that is not chat completion waits on this semaphore before it
+    /// answers; a test that releases no permit holds the call for good.
+    operation_gate: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 /// Scripted privacy-classify outcome for [`MockProvider::set_privacy_classify_override`].
@@ -833,6 +836,11 @@ impl MockExpectationBuilder {
     }
 }
 
+type AnthropicRawHandler = Arc<
+    dyn Fn(crate::anthropic_raw::AnthropicRawRequest) -> crate::anthropic_raw::AnthropicRawResponse
+        + Send
+        + Sync,
+>;
 type ResponsesHandler =
     Arc<dyn Fn(serde_json::Value) -> crate::responses_raw::ResponsesRawResponse + Send + Sync>;
 type AttestationReportsHandler = Arc<
@@ -862,6 +870,7 @@ type SystemOneHandler = Arc<
 /// Mock provider that implements InferenceProvider for testing
 pub struct MockProvider {
     responses_handler: Option<ResponsesHandler>,
+    anthropic_raw_handler: Option<AnthropicRawHandler>,
     attestation_reports_handler: Option<AttestationReportsHandler>,
     systemone_handler: Option<SystemOneHandler>,
     privacy_classify_handler: Option<PrivacyClassifyHandler>,
@@ -978,6 +987,37 @@ impl MockProvider {
         self
     }
 
+    /// Install a native Anthropic Messages fixture without affecting chat fixtures.
+    pub fn with_anthropic_raw_handler(
+        mut self,
+        handler: impl Fn(
+                crate::anthropic_raw::AnthropicRawRequest,
+            ) -> crate::anthropic_raw::AnthropicRawResponse
+            + Send
+            + Sync
+            + 'static,
+    ) -> Self {
+        self.anthropic_raw_handler = Some(Arc::new(handler));
+        self
+    }
+
+    /// Hold every call that is not chat completion (embeddings, rerank, score, images,
+    /// privacy classify, native Responses and Anthropic) on `gate` until it has a permit.
+    /// Pass `None` to release them.
+    pub async fn set_operation_gate(&self, gate: Option<Arc<tokio::sync::Semaphore>>) {
+        self.config.lock().await.operation_gate = gate;
+    }
+
+    async fn pass_operation_gate(&self) {
+        let gate = self.config.lock().await.operation_gate.clone();
+        if let Some(gate) = gate {
+            gate.acquire()
+                .await
+                .expect("test gate remains open")
+                .forget();
+        }
+    }
+
     /// Supply a fleet report collection for provider-pool tests.
     pub fn with_attestation_reports_handler(
         self,
@@ -1048,6 +1088,7 @@ impl MockProvider {
                 audio_usage_seconds: None,
                 privacy_classify_override: None,
                 report_zero_usage: false,
+                operation_gate: None,
             })),
             last_chat_params: Arc::new(Mutex::new(None)),
             chat_request_priorities: Arc::new(Mutex::new(Vec::new())),
@@ -1068,6 +1109,7 @@ impl MockProvider {
             tracing_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
             request_bodies: Arc::new(std::sync::Mutex::new(Vec::new())),
             responses_handler: None,
+            anthropic_raw_handler: None,
             attestation_reports_handler: None,
             systemone_handler: None,
             privacy_classify_handler: None,
@@ -1096,6 +1138,7 @@ impl MockProvider {
                 audio_usage_seconds: None,
                 privacy_classify_override: None,
                 report_zero_usage: false,
+                operation_gate: None,
             })),
             last_chat_params: Arc::new(Mutex::new(None)),
             chat_request_priorities: Arc::new(Mutex::new(Vec::new())),
@@ -1116,6 +1159,7 @@ impl MockProvider {
             tracing_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
             request_bodies: Arc::new(std::sync::Mutex::new(Vec::new())),
             responses_handler: None,
+            anthropic_raw_handler: None,
             attestation_reports_handler: None,
             systemone_handler: None,
             privacy_classify_handler: None,
@@ -1142,6 +1186,7 @@ impl MockProvider {
                 audio_usage_seconds: None,
                 privacy_classify_override: None,
                 report_zero_usage: false,
+                operation_gate: None,
             })),
             last_chat_params: Arc::new(Mutex::new(None)),
             chat_request_priorities: Arc::new(Mutex::new(Vec::new())),
@@ -1162,6 +1207,7 @@ impl MockProvider {
             tracing_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
             request_bodies: Arc::new(std::sync::Mutex::new(Vec::new())),
             responses_handler: None,
+            anthropic_raw_handler: None,
             attestation_reports_handler: None,
             systemone_handler: None,
             privacy_classify_handler: None,
@@ -1568,10 +1614,27 @@ impl crate::InferenceProvider for MockProvider {
         self.responses_handler.is_some()
     }
 
+    fn supports_anthropic_raw(&self) -> bool {
+        self.anthropic_raw_handler.is_some()
+    }
+
+    async fn anthropic_raw(
+        &self,
+        request: crate::anthropic_raw::AnthropicRawRequest,
+    ) -> Result<crate::anthropic_raw::AnthropicRawResponse, crate::anthropic_raw::AnthropicRawError>
+    {
+        self.pass_operation_gate().await;
+        self.anthropic_raw_handler
+            .as_ref()
+            .map(|handler| handler(request))
+            .ok_or(crate::anthropic_raw::AnthropicRawError::UnsupportedProvider)
+    }
+
     async fn responses_raw(
         &self,
         body: serde_json::Value,
     ) -> Result<crate::responses_raw::ResponsesRawResponse, CompletionError> {
+        self.pass_operation_gate().await;
         self.responses_handler
             .as_ref()
             .map(|handler| handler(body))
@@ -1915,6 +1978,7 @@ impl crate::InferenceProvider for MockProvider {
         _request_hash: String,
     ) -> Result<ImageGenerationResponseWithBytes, ImageGenerationError> {
         self.record_tracing("image_generation");
+        self.pass_operation_gate().await;
         self.record_body(
             "image_generation",
             serde_json::to_value(&params).unwrap_or_default(),
@@ -1966,6 +2030,7 @@ impl crate::InferenceProvider for MockProvider {
         _request_hash: String,
     ) -> Result<ImageEditResponseWithBytes, ImageEditError> {
         self.record_tracing("image_edit");
+        self.pass_operation_gate().await;
         // Check for invalid model
         if !self.is_valid_model(&params.model) {
             return Err(ImageEditError::EditError(format!(
@@ -2007,6 +2072,7 @@ impl crate::InferenceProvider for MockProvider {
         _request_hash: String,
     ) -> Result<ScoreResponse, ScoreError> {
         self.record_tracing("score");
+        self.pass_operation_gate().await;
         self.record_body("score", serde_json::to_value(&params).unwrap_or_default());
         if let Some(ref error) = self.config.lock().await.score_error_override {
             return Err(error.clone());
@@ -2039,6 +2105,7 @@ impl crate::InferenceProvider for MockProvider {
 
     async fn rerank(&self, params: RerankParams) -> Result<RerankResponse, RerankError> {
         self.record_tracing("rerank");
+        self.pass_operation_gate().await;
         self.record_body("rerank", serde_json::to_value(&params).unwrap_or_default());
         if let Some(ref error) = self.config.lock().await.rerank_error_override {
             return Err(error.clone());
@@ -2099,6 +2166,7 @@ impl crate::InferenceProvider for MockProvider {
         _extra: std::collections::HashMap<String, serde_json::Value>,
     ) -> Result<bytes::Bytes, EmbeddingError> {
         self.record_tracing("embeddings_raw");
+        self.pass_operation_gate().await;
         self.record_body(
             "embeddings_raw",
             serde_json::from_slice(&body).unwrap_or_default(),
@@ -2139,6 +2207,7 @@ impl crate::InferenceProvider for MockProvider {
         _extra: std::collections::HashMap<String, serde_json::Value>,
     ) -> Result<bytes::Bytes, PrivacyClassifyError> {
         self.record_tracing("privacy_classify_raw");
+        self.pass_operation_gate().await;
         self.record_body(
             "privacy_classify_raw",
             serde_json::from_slice(&body).unwrap_or_default(),

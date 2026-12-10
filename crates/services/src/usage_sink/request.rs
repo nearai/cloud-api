@@ -535,6 +535,11 @@ impl UsageTicket {
         self.0.request_id()
     }
 
+    /// The route the request was admitted with.
+    pub fn admitted_route(&self) -> AdmittedRoute {
+        self.0.admitted_route()
+    }
+
     pub(super) fn usage(&self) -> &RequestUsage {
         &self.0
     }
@@ -614,6 +619,26 @@ impl AdmittedRoute {
     /// Whether a candidate of the route has the provider type of `source`.
     pub fn names(&self, source: inference_providers::ProviderSource) -> bool {
         self.limits(source).is_some()
+    }
+
+    /// Whether the output cap of any candidate of the route changes a request carrying these
+    /// output caps, so that its attempt sends the capped parameters instead of the caller's
+    /// bytes. The route signs such a request itself. E2EE v4 is never changed (its body is
+    /// encrypted to the model key); it is exempt from the cap.
+    pub fn changes_output_cap(
+        &self,
+        max_completion_tokens: Option<i64>,
+        max_tokens: Option<i64>,
+        extra: &std::collections::HashMap<String, serde_json::Value>,
+    ) -> bool {
+        self.candidates.iter().any(|(_, limits)| {
+            crate::inference_provider_pool::route_limits::output_cap_changes(
+                limits.max_tokens.filter(|cap| *cap > 0),
+                max_completion_tokens,
+                max_tokens,
+                extra,
+            )
+        })
     }
 
     /// The caps of the first candidate whose provider type is that of `source`.

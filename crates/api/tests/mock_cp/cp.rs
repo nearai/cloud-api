@@ -164,6 +164,8 @@ pub struct CatalogModelFixture {
     pub created_at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_modalities: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_config: Option<Value>,
 }
 
 impl CatalogModelFixture {
@@ -186,7 +188,15 @@ impl CatalogModelFixture {
             is_listed: true,
             created_at: "2026-01-01T00:00:00Z".to_string(),
             output_modalities: None,
+            provider_config: None,
         }
+    }
+
+    /// An external model served by the native Anthropic Messages backend.
+    pub fn anthropic_backend(mut self) -> Self {
+        self.provider_type = "external".to_string();
+        self.provider_config = Some(json!({"backend": "anthropic"}));
+        self
     }
 
     /// The kinds of output the model produces (`text`, `decisions`, ...).

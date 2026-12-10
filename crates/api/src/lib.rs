@@ -591,7 +591,10 @@ fn build_cors_layer() -> CorsLayer {
 /// Build the complete application router with config
 pub fn build_app_with_config(domain_services: DomainServices, config: Arc<ApiConfig>) -> Router {
     // API keys are authenticated by the platform API.
-    let auth_state = AuthState::new(domain_services.admission.clone());
+    let auth_state = AuthState::new(
+        domain_services.admission.clone(),
+        domain_services.models_service.clone(),
+    );
     // Initialize OHTTP gateway (RFC 9458) if OHTTP_ENABLED=true.
     // The gateway key is deterministically derived from the same dstack KMS Ed25519 seed
     // used for chat-completion signing — all instances share the same HPKE public key.

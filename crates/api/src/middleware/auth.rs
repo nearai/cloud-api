@@ -4,6 +4,7 @@ use axum::{
     middleware::Next,
     response::Response,
 };
+use services::models::{ModelCaller, ModelsServiceTrait};
 use std::sync::Arc;
 use tracing::debug;
 
@@ -442,17 +443,55 @@ async fn authenticate_api_key_with_context(
             "internal_server_error",
         )
     })?;
-    let input = admit_input::read(source.family, source.content_type.as_deref(), &source.body)
-        .await
-        .map_err(|refused| {
-            state.platform.count_unadmitted(refused.reason);
-            AuthRejection::of(refused.status, refused.body)
-        })?;
+    // The permit covers the parse only: it is released before the admit call.
+    let mut input = read_bounded(
+        &state.body_parses,
+        source.family,
+        source.content_type.as_deref(),
+        &source.body,
+    )
+    .await
+    .map_err(|refused| {
+        state.platform.count_unadmitted(refused.reason);
+        AuthRejection::of(refused.status, refused.body)
+    })?;
+    if source.family == RouteFamily::Messages {
+        input.model = messages_model(state.models.as_ref(), &input.model).await;
+    }
     let (authenticated, admission) = state
         .platform
         .admit(api_key, source.request_id, &input)
         .await?;
     Ok((authenticated, Some(admission)))
+}
+
+/// Reads the admit inputs while holding one of the pre-admission parse permits.
+async fn read_bounded(
+    permits: &tokio::sync::Semaphore,
+    family: RouteFamily,
+    content_type: Option<&str>,
+    body: &bytes::Bytes,
+) -> Result<admit_input::AdmitInput, admit_input::Unreadable> {
+    // The semaphore is never closed.
+    let _permit = permits.acquire().await.ok();
+    admit_input::read(family, content_type, body).await
+}
+
+/// The name `/v1/messages` serves a requested model under: a name without a `/` is tried as
+/// `anthropic/{name}` first, as the handler does, and kept as written when the catalog has no
+/// such model. Resolution only names the model; the platform decides access on the admit call.
+async fn messages_model(models: &dyn ModelsServiceTrait, requested: &str) -> String {
+    if requested.contains('/') {
+        return requested.to_owned();
+    }
+    let prefixed = format!("anthropic/{requested}");
+    match models
+        .resolve_and_get_model(&prefixed, ModelCaller::Trusted)
+        .await
+    {
+        Ok(_) => prefixed,
+        Err(_) => requested.to_owned(),
+    }
 }
 
 /// What a metered request's admission is read from, copied out of the request before any
@@ -510,13 +549,31 @@ pub struct AuthState {
     pub platform: Arc<super::authorize::Admission>,
     /// How the routes this state guards are decided.
     pub mode: AuthMode,
+    /// The cached catalog, read to name a requested model before admission.
+    pub models: Arc<dyn ModelsServiceTrait>,
+    /// Bounds the request bodies parsed at once before admission.
+    pub body_parses: Arc<tokio::sync::Semaphore>,
 }
 
 impl AuthState {
-    pub fn new(platform: Arc<super::authorize::Admission>) -> Self {
+    pub fn new(
+        platform: Arc<super::authorize::Admission>,
+        models: Arc<dyn ModelsServiceTrait>,
+    ) -> Self {
+        let permits = std::thread::available_parallelism().map_or(4, usize::from) * 2;
+        Self::with_body_parses(platform, models, permits)
+    }
+
+    pub fn with_body_parses(
+        platform: Arc<super::authorize::Admission>,
+        models: Arc<dyn ModelsServiceTrait>,
+        permits: usize,
+    ) -> Self {
         Self {
             platform,
             mode: AuthMode::Admit,
+            models,
+            body_parses: Arc::new(tokio::sync::Semaphore::new(permits.max(1))),
         }
     }
 
@@ -558,6 +615,24 @@ mod tests {
         let (_, _, axum::Json(outage)) =
             anthropic_auth_rejection(StatusCode::SERVICE_UNAVAILABLE, "x");
         assert_eq!(outage.error.type_, "api_error");
+    }
+
+    /// With one permit, a second body is not parsed until the first parse is done.
+    #[tokio::test]
+    async fn body_parses_wait_for_a_permit() {
+        let permits = tokio::sync::Semaphore::new(1);
+        let body = bytes::Bytes::from_static(br#"{"model":"org/m"}"#);
+        let held = permits.acquire().await.unwrap();
+        let waiting = read_bounded(&permits, RouteFamily::Chat, None, &body);
+        tokio::pin!(waiting);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut waiting)
+                .await
+                .is_err()
+        );
+        drop(held);
+        assert_eq!(waiting.await.unwrap().model, "org/m");
+        assert_eq!(permits.available_permits(), 1);
     }
 
     #[test]

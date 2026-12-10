@@ -692,3 +692,34 @@ async fn the_fallback_flag_of_the_admit_answer_decides_whether_a_fallback_may_se
         }
     }
 }
+
+/// `/v1/messages` admits a bare model name under the name its handler serves: `anthropic/`
+/// first, when the catalog has it.
+#[tokio::test]
+async fn a_bare_messages_model_is_admitted_as_the_anthropic_model() {
+    let stack = Stack::start_with(StackOptions {
+        enable_anthropic_messages: true,
+        models: vec![CatalogModelFixture::listed(
+            "anthropic/claude-bare-test",
+            1_000,
+            1_000,
+        )],
+        ..StackOptions::default()
+    })
+    .await;
+    let (api_key, _) = stack.tenant("bare").await;
+    let mark = stack.cp.mark().await;
+    let _ = stack
+        .post(
+            &api_key,
+            "/v1/messages",
+            json!({"model": "claude-bare-test", "max_tokens": 8,
+                "messages": [{"role": "user", "content": "Hello"}]}),
+        )
+        .add_header("x-api-key", &api_key)
+        .add_header("anthropic-version", "2023-06-01")
+        .await;
+    let admits = stack.cp.admit_requests_since(mark).await;
+    assert_eq!(admits.len(), 1);
+    assert_eq!(admits[0].model, "anthropic/claude-bare-test");
+}

@@ -910,6 +910,8 @@ pub struct MockProvider {
     /// order. Lets lifecycle tests assert the signature-fetch routing pin was
     /// released. `std::sync::Mutex` because the trait method is synchronous.
     unpinned_chat_ids: Arc<std::sync::Mutex<Vec<String>>>,
+    /// Chat ids passed to [`InferenceProvider::pin_chat_connection`], in call order.
+    pinned_chat_ids: Arc<std::sync::Mutex<Vec<String>>>,
     chat_id_override: Option<String>,
     /// `signing_algo` of every [`InferenceProvider::get_attestation_report`]
     /// call, in call order, so tests can assert what the gateway forwarded.
@@ -1060,6 +1062,7 @@ impl MockProvider {
             count_poll: crate::CountPoll::Skipped,
             per_request_public_key: None,
             unpinned_chat_ids: Arc::new(std::sync::Mutex::new(Vec::new())),
+            pinned_chat_ids: Arc::new(std::sync::Mutex::new(Vec::new())),
             chat_id_override: None,
             attestation_signing_algos: Arc::new(std::sync::Mutex::new(Vec::new())),
             tracing_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -1107,6 +1110,7 @@ impl MockProvider {
             count_poll: crate::CountPoll::Skipped,
             per_request_public_key: None,
             unpinned_chat_ids: Arc::new(std::sync::Mutex::new(Vec::new())),
+            pinned_chat_ids: Arc::new(std::sync::Mutex::new(Vec::new())),
             chat_id_override: None,
             attestation_signing_algos: Arc::new(std::sync::Mutex::new(Vec::new())),
             tracing_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -1152,6 +1156,7 @@ impl MockProvider {
             count_poll: crate::CountPoll::Skipped,
             per_request_public_key: None,
             unpinned_chat_ids: Arc::new(std::sync::Mutex::new(Vec::new())),
+            pinned_chat_ids: Arc::new(std::sync::Mutex::new(Vec::new())),
             chat_id_override: None,
             attestation_signing_algos: Arc::new(std::sync::Mutex::new(Vec::new())),
             tracing_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -1267,6 +1272,15 @@ impl MockProvider {
     pub fn chat_completion_call_count(&self) -> usize {
         self.chat_completion_call_count
             .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Chat ids passed to [`crate::InferenceProvider::pin_chat_connection`], in call order; an
+    /// empty id is a pin released without a chat.
+    pub fn pinned_chat_ids(&self) -> Vec<String> {
+        self.pinned_chat_ids
+            .lock()
+            .map(|ids| ids.clone())
+            .unwrap_or_default()
     }
 
     /// Chat ids for which [`crate::InferenceProvider::unpin_chat_connection`]
@@ -1595,6 +1609,12 @@ impl crate::InferenceProvider for MockProvider {
 
     fn supports_per_request_pubkey_routing(&self, public_key: &str) -> bool {
         self.per_request_public_key.as_deref() == Some(public_key)
+    }
+
+    fn pin_chat_connection(&self, _request_hash: &str, chat_id: &str) {
+        if let Ok(mut ids) = self.pinned_chat_ids.lock() {
+            ids.push(chat_id.to_string());
+        }
     }
 
     fn unpin_chat_connection(&self, chat_id: &str) {

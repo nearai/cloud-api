@@ -4143,7 +4143,7 @@ impl InferenceProviderPool {
                     crate::usage_sink::mark_dispatched();
                     route_limits::bound_attempt(
                         crate::usage_sink::attempt_limits(provider.provider_source()).timeout_ms,
-                        operation_name,
+                        |seconds| route_limits::completion_timeout(operation_name, seconds),
                         provider_fn(provider.clone()),
                     )
                 };
@@ -5162,6 +5162,13 @@ impl InferenceProviderPool {
                         let stream = provider
                             .chat_completion_stream(params, request_hash.clone())
                             .await?;
+                        // Dropped while the first chunk is awaited (the route's bound, a client
+                        // that leaves), the attempt must not leave the provider's per-request
+                        // entries behind; a retryable error ends the attempt the same way.
+                        let unclaimed = route_limits::UnclaimedStream::new(
+                            provider.clone(),
+                            request_hash.clone(),
+                        );
                         let mut peekable = StreamingResultExt::peekable(stream);
                         let mut leading_control = Vec::new();
                         use futures::StreamExt as _;
@@ -5174,12 +5181,10 @@ impl InferenceProviderPool {
                         }
                         if let Some(Err(error)) = peekable.peek().await {
                             if Self::classify_retry_decision(error).starts_with("retryable_") {
-                                let error = error.clone();
-                                provider.pin_chat_connection(&request_hash, "");
-                                provider.unpin_chat_connection("");
-                                return Err(error);
+                                return Err(error.clone());
                             }
                         }
+                        unclaimed.disarm();
                         let primed: StreamingResult = if leading_control.is_empty() {
                             Box::pin(peekable)
                         } else {
@@ -5843,7 +5848,16 @@ impl InferenceProviderPool {
         let mut last_error: Option<RerankError> = None;
         for provider in providers {
             crate::usage_sink::sent_to(provider.provider_source());
-            match provider.rerank(params.clone()).await {
+            match route_limits::bound_attempt(
+                crate::usage_sink::attempt_limits(provider.provider_source()).timeout_ms,
+                |seconds| RerankError::HttpError {
+                    status_code: 504,
+                    message: route_limits::timeout_message(seconds),
+                },
+                provider.rerank(params.clone()),
+            )
+            .await
+            {
                 Ok(response) => {
                     tracing::info!(
                         model = %model_id,
@@ -6000,7 +6014,16 @@ impl InferenceProviderPool {
         let mut last_error: Option<inference_providers::EmbeddingError> = None;
         for provider in providers {
             crate::usage_sink::sent_to(provider.provider_source());
-            match provider.embeddings_raw(body.clone(), extra.clone()).await {
+            match route_limits::bound_attempt(
+                crate::usage_sink::attempt_limits(provider.provider_source()).timeout_ms,
+                |seconds| inference_providers::EmbeddingError::HttpError {
+                    status_code: 504,
+                    message: route_limits::timeout_message(seconds),
+                },
+                provider.embeddings_raw(body.clone(), extra.clone()),
+            )
+            .await
+            {
                 Ok(response) => {
                     tracing::info!(model = %model, "Embeddings completed successfully");
                     return Ok(response);
@@ -6124,7 +6147,7 @@ impl InferenceProviderPool {
     pub async fn responses_raw(
         &self,
         model: &str,
-        body: serde_json::Value,
+        mut body: serde_json::Value,
         fallback_enabled: bool,
     ) -> Result<
         (
@@ -6160,7 +6183,14 @@ impl InferenceProviderPool {
             .await
             .map_err(crate::usage::budget::completion_error)?;
         crate::usage_sink::sent_to(provider.provider_source());
-        let response = provider.responses_raw(body).await;
+        let limits = crate::usage_sink::attempt_limits(provider.provider_source());
+        route_limits::cap_body_field(&mut body, "max_output_tokens", limits.max_tokens);
+        let response = route_limits::bound_attempt(
+            limits.timeout_ms,
+            |seconds| route_limits::completion_timeout("responses_raw", seconds),
+            provider.responses_raw(body),
+        )
+        .await;
         if response.is_err() {
             inference_providers::retry_admission::attempt_failed().await;
         }
@@ -6173,7 +6203,7 @@ impl InferenceProviderPool {
     pub async fn anthropic_raw(
         &self,
         model: &str,
-        request: AnthropicRawRequest,
+        mut request: AnthropicRawRequest,
     ) -> Result<AttributedAnthropicRawResponse, AnthropicRawError> {
         tracing::debug!(model = %model, endpoint = ?request.endpoint, "Starting native Anthropic request");
 
@@ -6196,7 +6226,16 @@ impl InferenceProviderPool {
             })?;
         }
         crate::usage_sink::sent_to(provider.provider_source());
-        let response = provider.anthropic_raw(request).await;
+        let limits = crate::usage_sink::attempt_limits(provider.provider_source());
+        if request.endpoint == inference_providers::AnthropicRawEndpoint::Messages {
+            route_limits::cap_body_field(&mut request.body, "max_tokens", limits.max_tokens);
+        }
+        let response = route_limits::bound_attempt(
+            limits.timeout_ms,
+            |seconds| AnthropicRawError::Transport(route_limits::timeout_message(seconds)),
+            provider.anthropic_raw(request),
+        )
+        .await;
         if response.is_err() {
             inference_providers::retry_admission::attempt_failed().await;
         }
@@ -6240,9 +6279,15 @@ impl InferenceProviderPool {
         let mut client_error = None;
         for provider in providers {
             crate::usage_sink::sent_to(provider.provider_source());
-            match provider
-                .privacy_classify_raw(body.clone(), extra.clone())
-                .await
+            match route_limits::bound_attempt(
+                crate::usage_sink::attempt_limits(provider.provider_source()).timeout_ms,
+                |seconds| inference_providers::PrivacyClassifyError::HttpError {
+                    status_code: 504,
+                    message: route_limits::timeout_message(seconds),
+                },
+                provider.privacy_classify_raw(body.clone(), extra.clone()),
+            )
+            .await
             {
                 Ok(response) => {
                     tracing::debug!(model = %model, "Privacy classify completed successfully");
@@ -6355,7 +6400,16 @@ impl InferenceProviderPool {
         let mut last_error: Option<inference_providers::ScoreError> = None;
         for provider in providers {
             crate::usage_sink::sent_to(provider.provider_source());
-            match provider.score(params.clone(), request_hash.clone()).await {
+            match route_limits::bound_attempt(
+                crate::usage_sink::attempt_limits(provider.provider_source()).timeout_ms,
+                |seconds| inference_providers::ScoreError::HttpError {
+                    status_code: 504,
+                    message: route_limits::timeout_message(seconds),
+                },
+                provider.score(params.clone(), request_hash.clone()),
+            )
+            .await
+            {
                 Ok(response) => {
                     tracing::info!(
                         model = %model_id,

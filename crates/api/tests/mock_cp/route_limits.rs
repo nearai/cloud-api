@@ -1,6 +1,7 @@
 //! The caps of the route candidate a request is sent to (`RouteCandidate.limits`): the output
-//! cap is the stricter of the candidate's and the request's, and a provider attempt that runs
-//! past the candidate's `timeout_ms` ends as the provider's own timeout error does.
+//! cap is the stricter of the candidate's and the request's (a cap field the body carries in
+//! `extra` as well), and a provider attempt that runs past the candidate's `timeout_ms` ends as
+//! the provider's own timeout error does.
 
 use crate::admit::route;
 use crate::common::E2E_QWEN_MODEL_NAME as MODEL;
@@ -105,51 +106,144 @@ async fn a_candidate_with_no_cap_leaves_the_request_as_it_is() {
     assert_eq!(sent_caps(&stack, "e", None, None).await, [None, None]);
 }
 
+/// `/v1/completions` has no typed `max_completion_tokens`: a client's one is forwarded to the
+/// engine from `extra`, so the route's cap has to lower it too, whatever its JSON type.
 #[tokio::test]
-async fn an_attempt_past_the_candidates_timeout_ends_like_a_provider_timeout() {
+async fn a_cap_field_carried_in_extra_on_completions_is_capped_too() {
     let stack = Stack::start().await;
-
-    // What the provider's own timeout answers, and how many calls it takes.
-    let (plain_key, _) = stack.tenant("provider-timeout").await;
-    stack
-        .provider
-        .set_error_override(Some(CompletionError::Timeout {
-            operation: "chat_completion".to_string(),
-            timeout_seconds: 1,
-        }))
-        .await;
-    let calls = stack.provider.chat_completion_call_count();
-    let expected = stack.chat(&plain_key, body(false, None)).await;
-    let expected_calls = stack.provider.chat_completion_call_count() - calls;
-    assert_ne!(expected.status_code(), 200);
-    stack.provider.set_error_override(None).await;
-
-    // The provider holds every call and nothing releases it; the candidate's timeout ends it.
-    let slow_key = tenant_with_limits(
+    let api_key = tenant_with_limits(
         &stack,
-        "slow",
+        "extra",
         RouteLimits {
-            max_tokens: None,
-            timeout_ms: Some(100),
+            max_tokens: Some(10),
+            timeout_ms: None,
         },
     )
     .await;
-    let gate = Arc::new(Semaphore::new(0));
-    stack
-        .provider
-        .set_default_response(ResponseTemplate::new("never sent").with_completion_gate(gate))
-        .await;
-    let calls = stack.provider.chat_completion_call_count();
-    let response = tokio::time::timeout(
-        Duration::from_secs(10),
-        stack.chat(&slow_key, body(false, None)).into_future(),
+    let cases = [
+        (json!(100_000), json!(10)),
+        (json!(1.5), json!(10)),
+        (json!("100000"), json!(10)),
+        (json!(u64::MAX), json!(10)),
+        (json!(5), json!(5)),
+        (json!(null), json!(null)),
+    ];
+    for stream in [false, true] {
+        for (requested, expected) in &cases {
+            let body = json!({"model": MODEL, "prompt": "synthetic test", "stream": stream,
+                "max_completion_tokens": requested});
+            let response = stack.post(&api_key, "/v1/completions", body).await;
+            assert_eq!(response.status_code(), 200, "{}", response.text());
+            let params = stack.provider.last_chat_params().await.expect("a call");
+            assert_eq!(
+                params.extra.get("max_completion_tokens"),
+                Some(expected),
+                "stream {stream}, asked {requested}"
+            );
+            assert_eq!(params.max_tokens, Some(10), "stream {stream}");
+        }
+    }
+}
+
+/// A route's cap of 0 would fail every attempt: it is no cap.
+#[tokio::test]
+async fn a_route_limit_of_zero_is_no_limit() {
+    let stack = Stack::start().await;
+    let api_key = tenant_with_limits(
+        &stack,
+        "zero",
+        RouteLimits {
+            max_tokens: Some(0),
+            timeout_ms: Some(0),
+        },
     )
-    .await
-    .expect("the candidate's timeout ends the attempt");
-    assert_eq!(response.status_code(), expected.status_code());
-    assert_eq!(response.json::<Value>(), expected.json::<Value>());
-    assert_eq!(
-        stack.provider.chat_completion_call_count() - calls,
-        expected_calls
-    );
+    .await;
+    for stream in [false, true] {
+        let response = stack.chat(&api_key, body(stream, Some(100))).await;
+        assert_eq!(response.status_code(), 200, "{}", response.text());
+        let params = stack.provider.last_chat_params().await.expect("a call");
+        assert_eq!(params.max_tokens, Some(100), "stream {stream}");
+    }
+}
+
+/// An attempt past the candidate's timeout ends as the provider's own timeout does, whole or
+/// streamed (a stream is bound up to its first chunk), and a streamed one the pool abandoned
+/// gives back what the provider kept for it.
+#[tokio::test]
+async fn an_attempt_past_the_candidates_timeout_ends_like_a_provider_timeout() {
+    let stack = Stack::start().await;
+    for stream in [false, true] {
+        // What the provider's own timeout answers, and how many calls it takes.
+        let (plain_key, _) = stack.tenant(&format!("provider-timeout-{stream}")).await;
+        let timeout = CompletionError::Timeout {
+            operation: "chat_completion".to_string(),
+            timeout_seconds: 1,
+        };
+        if stream {
+            stack
+                .provider
+                .set_stream_error_override(Some(timeout))
+                .await;
+        } else {
+            stack.provider.set_error_override(Some(timeout)).await;
+        }
+        let calls = stack.provider.chat_completion_call_count();
+        let expected = stack.chat(&plain_key, body(stream, None)).await;
+        let expected_calls = stack.provider.chat_completion_call_count() - calls;
+        assert_ne!(expected.status_code(), 200);
+        stack.provider.set_error_override(None).await;
+        stack.provider.set_stream_error_override(None).await;
+
+        // The provider holds every call (a stream, before its first chunk) and nothing
+        // releases it; the candidate's timeout ends it.
+        let slow_key = tenant_with_limits(
+            &stack,
+            &format!("slow-{stream}"),
+            RouteLimits {
+                max_tokens: None,
+                timeout_ms: Some(100),
+            },
+        )
+        .await;
+        let gate = Arc::new(Semaphore::new(0));
+        let held = if stream {
+            ResponseTemplate::new("never sent").with_stream_pause_after(0, gate)
+        } else {
+            ResponseTemplate::new("never sent").with_completion_gate(gate)
+        };
+        stack.provider.set_default_response(held).await;
+        let calls = stack.provider.chat_completion_call_count();
+        let pins = stack.provider.pinned_chat_ids().len();
+        let response = tokio::time::timeout(
+            Duration::from_secs(10),
+            stack.chat(&slow_key, body(stream, None)).into_future(),
+        )
+        .await
+        .expect("the candidate's timeout ends the attempt");
+        assert_eq!(
+            response.status_code(),
+            expected.status_code(),
+            "stream {stream}"
+        );
+        assert_eq!(
+            response.json::<Value>(),
+            expected.json::<Value>(),
+            "stream {stream}"
+        );
+        assert_eq!(
+            stack.provider.chat_completion_call_count() - calls,
+            expected_calls,
+            "stream {stream}"
+        );
+        if stream {
+            assert!(
+                stack.provider.pinned_chat_ids().len() > pins,
+                "the abandoned stream's per-request entries were released"
+            );
+        }
+        stack
+            .provider
+            .set_default_response(ResponseTemplate::new("ok"))
+            .await;
+    }
 }

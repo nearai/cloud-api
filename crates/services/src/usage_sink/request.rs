@@ -664,13 +664,18 @@ pub fn sent_to(source: inference_providers::ProviderSource) {
 }
 
 /// The caps of the route candidate the request in scope is sent to when it goes to a provider
-/// of `source`. No caps outside an admitted request, nor under [`for_other_model`].
+/// of `source`. No caps outside an admitted request, nor under [`for_other_model`]. A cap of 0
+/// is no cap: it would fail every attempt.
 pub fn attempt_limits(
     source: inference_providers::ProviderSource,
 ) -> cloud_platform_events::admit::RouteLimits {
-    admitted_route()
+    let limits = admitted_route()
         .and_then(|route| route.limits(source))
-        .unwrap_or_default()
+        .unwrap_or_default();
+    cloud_platform_events::admit::RouteLimits {
+        max_tokens: limits.max_tokens.filter(|cap| *cap > 0),
+        timeout_ms: limits.timeout_ms.filter(|cap| *cap > 0),
+    }
 }
 
 /// The ticket of the request in scope. `None` outside an admitted request, and in a process

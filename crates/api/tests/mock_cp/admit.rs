@@ -52,7 +52,7 @@ pub enum AdmitAnswer {
     Deny(ErrorCode),
     /// A 5xx with a body that carries no contract `code`: a fault, not a denial.
     ServerError(u16),
-    /// 200 with this body, after this delay (within the client's per-attempt deadline).
+    /// 200 with this body, after this delay.
     AllowAfter(Duration, Box<AdmitAllowed>),
     /// A 200 that arrives only after this delay (past the client's per-attempt timeout).
     Timeout(Duration),

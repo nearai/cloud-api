@@ -14,8 +14,9 @@
 //! admit endpoint).
 //!
 //! Call budget: one admit call per request, plus at most one extra call when every attempt
-//! faulted. The extra call is [`AdmitClient::admit_again`]: a single attempt with the
-//! per-attempt deadline, made with the same request id, incarnation and key, so the platform
+//! faulted. The extra call is [`AdmitClient::admit_again`]: a single attempt with its own
+//! deadline (`admit_repeat_timeout`; it runs after the caller has been answered, so the
+//! request's admission budget does not bound it), made with the same request id, incarnation and key, so the platform
 //! answers a reservation it already holds as a duplicate with its grant; the request then
 //! ends without usage, which frees the hold. It is not retried and the breaker does not
 //! count its outcome.
@@ -141,8 +142,8 @@ impl AdmitClient {
         self.admit_within(call, false).await
     }
 
-    /// One more call for a request whose answer was lost: a single attempt with the
-    /// per-attempt deadline, no retry, outside the breaker (its outcome is not counted).
+    /// One more call for a request whose answer was lost: a single attempt with the repeat
+    /// deadline, no retry, outside the breaker (its outcome is not counted).
     pub async fn admit_again(&self, call: &AdmitCall<'_>) -> Result<AdmitOutcome, AdmitError> {
         self.admit_within(call, true).await
     }
@@ -173,20 +174,23 @@ impl AdmitClient {
         let body = serde_json::to_value(&request).map_err(|_| AdmitError::InvalidRequest)?;
 
         let tunables = (self.tunables)();
+        if again {
+            let deadline = tunables.admit_repeat_timeout;
+            return match self.attempt(&body, call.request_id, deadline, true).await {
+                Attempt::Decided(outcome) => Ok(outcome),
+                Attempt::Unusable(kind, grant) => Err(AdmitError::Unusable { kind, grant }),
+                Attempt::Fault(last_fault) => Err(AdmitError::Unavailable { last_fault }),
+            };
+        }
         let budget_end = Instant::now() + tunables.admit_total_budget;
         let mut last_fault = "budget";
-        let attempts = if again {
-            1
-        } else {
-            tunables.admit_attempts.max(1)
-        };
-        for _ in 0..attempts {
+        for _ in 0..tunables.admit_attempts.max(1) {
             let remaining = budget_end.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 break;
             }
             let deadline = tunables.admit_attempt_timeout.min(remaining);
-            match self.attempt(&body, call.request_id, deadline, again).await {
+            match self.attempt(&body, call.request_id, deadline, false).await {
                 Attempt::Decided(outcome) => return Ok(outcome),
                 Attempt::Unusable(kind, grant) => return Err(AdmitError::Unusable { kind, grant }),
                 // An attempt the open breaker refused sent nothing: it must not hide the

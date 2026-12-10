@@ -368,6 +368,50 @@ async fn the_repeat_call_is_one_attempt_outside_the_breaker() {
     assert_eq!(server.received_requests().await.unwrap().len(), before + 1);
 }
 
+/// The repeat has its own deadline: an answer slower than the per-attempt timeout and the
+/// total budget is a fault for the call on the caller's path, but the repeat waits for it.
+#[tokio::test]
+async fn the_repeat_call_waits_for_its_own_deadline_not_the_attempt_budget() {
+    let server = MockServer::start().await;
+    serve(
+        &server,
+        vec![ResponseTemplate::new(200)
+            .set_body_json(allowed_body(REQUEST_ID))
+            .set_delay(Duration::from_millis(250))],
+    )
+    .await;
+    let admit = admit_client(
+        &server,
+        ClientTunables {
+            admit_repeat_timeout: Duration::from_secs(5),
+            ..tunables(1, 50, 100)
+        },
+    );
+    assert_eq!(
+        admit.admit(&call("m")).await.unwrap_err(),
+        AdmitError::Unavailable {
+            last_fault: "timeout"
+        }
+    );
+    let again = admit.admit_again(&call("m")).await.unwrap();
+    assert!(matches!(again, AdmitOutcome::Allowed(_)), "{again:?}");
+
+    // A repeat slower than its own deadline is a fault.
+    let slow = admit_client(
+        &server,
+        ClientTunables {
+            admit_repeat_timeout: Duration::from_millis(100),
+            ..tunables(1, 50, 100)
+        },
+    );
+    assert_eq!(
+        slow.admit_again(&call("m")).await.unwrap_err(),
+        AdmitError::Unavailable {
+            last_fault: "timeout"
+        }
+    );
+}
+
 #[tokio::test]
 async fn the_total_budget_bounds_the_attempts() {
     let server = MockServer::start().await;

@@ -93,7 +93,8 @@ pub const METRIC_ADMIT_UNADMITTED: &str = "cloud_api.admit.unadmitted";
 /// repeat call was denied, so nothing is held), `failed` (the repeat call gave no answer; the
 /// platform's age-based release is the backstop), `unreleasable` (a grant came back whose
 /// route or prices leave no final to build, so nothing was published and the platform's
-/// age-based release is the backstop). No ids.
+/// age-based release is the backstop), `capped` (too many repeat calls were already in flight, so
+/// none was made; the platform's age-based release is the backstop). No ids.
 pub const METRIC_ADMIT_LOST_ANSWER: &str = "cloud_api.admit.lost_answer";
 /// An admission served as `degraded_allow` (the budget store was down). No labels.
 pub const METRIC_ADMIT_DEGRADED_ALLOW: &str = "cloud_api.admit.degraded_allow";
@@ -138,11 +139,17 @@ impl AuthorizeConfig {
     }
 }
 
+/// How many repeat calls for lost admit answers may be in flight at once in this process. A
+/// repeat has its own, longer deadline, so a slow platform could otherwise pile up one call
+/// per faulted request; a request over the cap makes no repeat.
+const MAX_INFLIGHT_ADMIT_REPEATS: usize = 64;
+
 /// The platform's decisions for requests.
 pub struct Admission {
     authorizer: Arc<Authorizer>,
     admit: Arc<AdmitClient>,
     metrics: Arc<dyn MetricsServiceTrait>,
+    repeat_permits: Arc<tokio::sync::Semaphore>,
 }
 
 impl Admission {
@@ -177,7 +184,15 @@ impl Admission {
             authorizer,
             admit: Arc::new(admit),
             metrics,
+            repeat_permits: Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT_ADMIT_REPEATS)),
         }
+    }
+
+    /// The same, with room for `permits` repeat calls in flight instead of the default.
+    #[cfg(test)]
+    fn with_repeat_cap(mut self, permits: usize) -> Self {
+        self.repeat_permits = Arc::new(tokio::sync::Semaphore::new(permits));
+        self
     }
 
     /// Admits one metered request: the key context and the admission, or the refusal the
@@ -196,6 +211,7 @@ impl Admission {
         let task = AdmitTask {
             admit: self.admit.clone(),
             metrics: self.metrics.clone(),
+            repeat_permits: self.repeat_permits.clone(),
             bearer: bearer.to_owned(),
             request_id,
             family: input.family,
@@ -345,6 +361,7 @@ fn request_admission(
 struct AdmitTask {
     admit: Arc<AdmitClient>,
     metrics: Arc<dyn MetricsServiceTrait>,
+    repeat_permits: Arc<tokio::sync::Semaphore>,
     bearer: String,
     request_id: Uuid,
     family: RouteFamily,
@@ -396,7 +413,8 @@ impl AdmitTask {
     /// - the request is gone (the caller left during the call): the 200 is released;
     /// - every attempt faulted: the call is made once more with the same ids (a held
     ///   reservation is answered as a duplicate with its grant), and that grant is released.
-    ///   The repeat is one attempt with its own per-attempt deadline, outside the breaker.
+    ///   The repeat is one attempt with its own deadline, outside the breaker, and at most
+    ///   [`MAX_INFLIGHT_ADMIT_REPEATS`] run at once (a request over the cap makes none).
     ///   If it fails too, it is counted and left to the platform's age-based release;
     /// - a 200 for this request with an unusable route: its grant is released.
     ///
@@ -426,6 +444,11 @@ impl AdmitTask {
     }
 
     async fn repeat(&self) {
+        // Held until the repeat has ended. Never waited for: over the cap the repeat is skipped.
+        let Ok(_permit) = self.repeat_permits.try_acquire() else {
+            self.count_lost("capped");
+            return;
+        };
         match self.call(true).await {
             Ok(AdmitOutcome::Allowed(allowed)) => self.release(*allowed, "released"),
             Ok(AdmitOutcome::Denied { .. }) => self.count_lost("no_hold"),

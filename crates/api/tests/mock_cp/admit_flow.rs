@@ -223,6 +223,46 @@ async fn an_admit_whose_answer_is_lost_is_repeated_once_and_its_hold_released() 
     assert_eq!(stack.provider.chat_completion_call_count(), 0);
 }
 
+/// The repeat call has its own deadline: a duplicate answer that arrives after the attempt
+/// timeout (and the whole admission budget) is still used to end the request, while the caller
+/// has been refused within the budget.
+#[tokio::test]
+async fn a_slow_answer_to_the_repeat_call_still_releases_the_hold() {
+    let stack = Stack::start().await;
+    let api_key = key("slowrepeat");
+    let grant = GrantFixture::tenant();
+    let slow = || AdmitAnswer::Timeout(Duration::from_secs(2));
+    stack
+        .cp
+        .admit_sequence_for(
+            &api_key,
+            vec![
+                slow(),
+                slow(),
+                slow(),
+                AdmitAnswer::AllowAfter(Duration::from_millis(500), Box::new(grant.admitted())),
+            ],
+        )
+        .await;
+    let mark = stack.cp.mark().await;
+    let started = Instant::now();
+    let response = stack.chat(&api_key, hello()).await;
+    assert_eq!(response.status_code(), 503);
+    assert!(
+        started.elapsed() < Duration::from_millis(450),
+        "{:?}",
+        started.elapsed()
+    );
+    let id = request_id(&response);
+
+    let records = stack.published_exactly(1).await;
+    crate::records::assert_not_billed(&records);
+    assert_eq!(records[0]["payload"]["request_id"], id.as_str());
+    assert_eq!(stack.cp.admit_requests_since(mark).await.len(), 4);
+    assert_eq!(lost_answer_results(&stack), ["result:released"]);
+    assert_eq!(stack.provider.chat_completion_call_count(), 0);
+}
+
 /// How many times the usage sink counted a record it could not build.
 fn record_invalid_count(stack: &Stack) -> usize {
     stack

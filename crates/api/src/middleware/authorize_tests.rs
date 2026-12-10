@@ -41,7 +41,7 @@ fn setup(server: &MockServer, timeout: Duration) -> (Admission, Arc<CapturingMet
     let admit = AdmitClient::new(
         client.clone(),
         Arc::new(cp_client::ClientTunables::default),
-        "i".into(),
+        AdmitClient::new_incarnation(None),
     );
     (
         Admission::new(
@@ -477,4 +477,36 @@ fn an_admitted_key_context_comes_from_the_answer_alone() {
     assert!(!authenticated_from_admit(&two_without)
         .organization
         .fallback_enabled());
+}
+
+/// With every repeat permit taken, a request whose admit attempts all faulted makes no repeat
+/// call and counts it as capped; the caller's answer is the same 503.
+#[tokio::test]
+async fn a_repeat_over_the_in_flight_cap_makes_no_call_and_is_counted_capped() {
+    let server = MockServer::start().await;
+    serve(&server, ResponseTemplate::new(503)).await;
+    let (admission, metrics) = setup(&server, Duration::from_secs(1));
+    let admission = admission.with_repeat_cap(0);
+
+    let rejected = admission
+        .admit("sk-a", Uuid::from_u128(9), &input(RouteFamily::Chat))
+        .await;
+    assert!(rejected.is_err(), "no decision without an answer");
+    tokio::time::timeout(Duration::from_secs(10), services::detached::join())
+        .await
+        .expect("the admit task ended");
+
+    let calls = server.received_requests().await.unwrap().len();
+    assert_eq!(
+        calls,
+        cp_client::ClientTunables::default().admit_attempts as usize,
+        "the attempts of the caller's path only"
+    );
+    let lost: Vec<String> = metrics
+        .get_metrics()
+        .into_iter()
+        .filter(|m| m.name == METRIC_ADMIT_LOST_ANSWER)
+        .flat_map(|m| m.tags)
+        .collect();
+    assert_eq!(lost, ["result:capped"]);
 }

@@ -13,6 +13,12 @@
 //! reaches another platform replica is decided by the platform's balancer (cloud-api has one
 //! admit endpoint).
 //!
+//! Call budget: one admit call per request, plus at most one repeat when the answer was lost
+//! (every attempt faulted, or the caller left during the call). The repeat is made by the
+//! caller of this client with the same request id, incarnation and key, so the platform
+//! answers a reservation it already holds as a duplicate with its grant; the request then
+//! ends without usage, which frees the hold. There is no retry loop beyond that one call.
+//!
 //! The body is built from the events crate's [`AdmitRequest`]: ids, the caller's credential,
 //! the product, the model name as written, byte and token counts. Never any request content
 //! beyond the model name. The credential travels only in the body; the call itself carries
@@ -71,9 +77,14 @@ pub enum AdmitError {
     #[error("admission unavailable")]
     Unavailable { last_fault: &'static str },
     /// An answer that is not a fault but cannot be used (an undecodable 200 or denial, an
-    /// echo of another request id, an inconsistent route). Not retried.
+    /// echo of another request id, an inconsistent route). Not retried. `grant` is the 200
+    /// body when it decoded for this request but its route is unusable: the platform may hold
+    /// a reservation for it.
     #[error("admission answer unusable")]
-    Unusable { kind: &'static str },
+    Unusable {
+        kind: &'static str,
+        grant: Option<Box<AdmitAllowed>>,
+    },
 }
 
 impl AdmitError {
@@ -82,7 +93,7 @@ impl AdmitError {
         match self {
             Self::InvalidRequest => "invalid_request",
             Self::Unavailable { last_fault } => last_fault,
-            Self::Unusable { kind } => kind,
+            Self::Unusable { kind, .. } => kind,
         }
     }
 }
@@ -100,7 +111,7 @@ pub struct AdmitClient {
 enum Attempt {
     Decided(AdmitOutcome),
     Fault(&'static str),
-    Unusable(&'static str),
+    Unusable(&'static str, Option<Box<AdmitAllowed>>),
 }
 
 impl AdmitClient {
@@ -156,7 +167,7 @@ impl AdmitClient {
             let deadline = tunables.admit_attempt_timeout.min(remaining);
             match self.attempt(&body, call.request_id, deadline).await {
                 Attempt::Decided(outcome) => return Ok(outcome),
-                Attempt::Unusable(kind) => return Err(AdmitError::Unusable { kind }),
+                Attempt::Unusable(kind, grant) => return Err(AdmitError::Unusable { kind, grant }),
                 Attempt::Fault(kind) => last_fault = kind,
             }
         }
@@ -199,15 +210,15 @@ fn is_fault(response: &CpResponse) -> bool {
 fn classify(response: &CpResponse, request_id: Uuid) -> Attempt {
     if response.status == StatusCode::OK {
         let Ok(allowed) = response.json::<AdmitAllowed>() else {
-            return Attempt::Unusable("decode");
+            return Attempt::Unusable("decode", None);
         };
         if allowed.request_id != Id(request_id) {
-            return Attempt::Unusable("request_id_mismatch");
+            return Attempt::Unusable("request_id_mismatch", None);
         }
         // The body is valid only with a non-empty route whose prices exist and that does not
         // mix attested and non-attested candidates (spec 2.12).
         if !allowed.route_is_consistent() {
-            return Attempt::Unusable("inconsistent_route");
+            return Attempt::Unusable("inconsistent_route", Some(Box::new(allowed)));
         }
         return Attempt::Decided(AdmitOutcome::Allowed(Box::new(allowed)));
     }
@@ -220,7 +231,7 @@ fn classify(response: &CpResponse, request_id: Uuid) -> Attempt {
         Err(_) if response.status.is_server_error() => Attempt::Fault("status"),
         // A 4xx this build cannot read (for example a code it does not know) is never
         // retried: only faults are.
-        Err(_) => Attempt::Unusable("decode"),
+        Err(_) => Attempt::Unusable("decode", None),
     }
 }
 

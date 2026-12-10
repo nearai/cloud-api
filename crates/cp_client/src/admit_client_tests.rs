@@ -404,13 +404,18 @@ async fn an_unusable_answer_is_not_retried() {
     for (answer, kind) in cases {
         let server = MockServer::start().await;
         serve(&server, vec![answer]).await;
-        assert_eq!(
-            admit_client(&server, tunables(3, 200, 1000))
-                .admit(&call("m"))
-                .await
-                .unwrap_err(),
-            AdmitError::Unusable { kind },
+        let error = admit_client(&server, tunables(3, 200, 1000))
+            .admit(&call("m"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, AdmitError::Unusable { kind: got, .. } if *got == kind),
+            "{kind}: {error:?}"
         );
+        // A 200 for this request that decoded keeps its grant, so its hold can be freed.
+        if let AdmitError::Unusable { grant, .. } = &error {
+            assert_eq!(grant.is_some(), kind == "inconsistent_route", "{kind}");
+        }
         assert_eq!(server.received_requests().await.unwrap().len(), 1, "{kind}");
     }
 }

@@ -9,6 +9,11 @@
 //!   (`POST /v1/check_api_key?scope=identity`, [`Admission::identify`]), which never refuses
 //!   for credit or spend.
 //!
+//! Call budget: one admit call per metered request, plus at most one repeat of it when the
+//! answer was lost (every attempt faulted, or the caller left during the call), made with the
+//! same request id so a reservation the platform took is answered as a duplicate and then
+//! freed by the request's `not_billed` final. See [`AdmitTask::run`].
+//!
 //! When the platform cannot answer (faults on every attempt, timeout, open breaker) the request
 //! gets 503. The per-key request limiter is not part of this decision and stays local.
 
@@ -82,6 +87,12 @@ pub const METRIC_ADMIT_OUTCOME: &str = "cloud_api.admit.outcome";
 /// (`no_model`, `duplicate_model`, `malformed_body`, `malformed_form`) or the request lacks
 /// what admission reads (`no_request_id`, `unmatched_path`, `no_body`). No ids.
 pub const METRIC_ADMIT_UNADMITTED: &str = "cloud_api.admit.unadmitted";
+/// An admit answer the request could not use, and what was done about a reservation the
+/// platform may hold for it, by `result`: `released` (a grant came back and its hold was
+/// ended), `caller_left` (the caller left during the call; the grant was ended), `no_hold` (the
+/// repeat call was denied, so nothing is held), `failed` (the repeat call gave no answer; the
+/// platform's age-based release is the backstop). No ids.
+pub const METRIC_ADMIT_LOST_ANSWER: &str = "cloud_api.admit.lost_answer";
 /// An admission served as `degraded_allow` (the budget store was down). No labels.
 pub const METRIC_ADMIT_DEGRADED_ALLOW: &str = "cloud_api.admit.degraded_allow";
 /// Route candidates the admit answer named with a provider type this build does not know.
@@ -128,7 +139,7 @@ impl AuthorizeConfig {
 /// The platform's decisions for requests.
 pub struct Admission {
     authorizer: Arc<Authorizer>,
-    admit: AdmitClient,
+    admit: Arc<AdmitClient>,
     metrics: Arc<dyn MetricsServiceTrait>,
 }
 
@@ -162,29 +173,42 @@ impl Admission {
     ) -> Self {
         Self {
             authorizer,
-            admit,
+            admit: Arc::new(admit),
             metrics,
         }
     }
 
     /// Admits one metered request: the key context and the admission, or the refusal the
     /// local checks gave for the same case, or 503 when the platform cannot answer.
+    ///
+    /// The admit call runs on a detached, tracked task, so a caller that leaves during it does
+    /// not cancel it half-way. When the answer is lost (see [`AdmitTask::run`]) the task frees
+    /// any reservation the platform may have taken; the caller's response is unchanged.
     pub async fn admit(
         &self,
         bearer: &str,
         request_id: Uuid,
         input: &AdmitInput,
     ) -> Result<(AuthenticatedApiKey, Arc<RequestAdmission>), AuthRejection> {
-        let call = AdmitCall {
+        let (answer, answered) = tokio::sync::oneshot::channel();
+        let task = AdmitTask {
+            admit: self.admit.clone(),
+            metrics: self.metrics.clone(),
+            bearer: bearer.to_owned(),
             request_id,
-            key_credential: bearer,
-            product: input.family.product(),
-            model: &input.model,
+            family: input.family,
+            model: input.model.clone(),
             input_bytes: input.input_bytes,
             max_tokens: input.max_tokens,
-            input_tokens_est: Some(input.input_tokens_est),
+            input_tokens_est: input.input_tokens_est,
+            stream: input.stream,
         };
-        match self.admit.admit(&call).await {
+        // A task-local does not follow a spawn: the call carries the request's id as before.
+        services::detached::spawn_tracked(cp_client::with_request_id(request_id, task.run(answer)));
+        let result = answered.await.unwrap_or(Err(AdmitError::Unavailable {
+            last_fault: "task_ended",
+        }));
+        match result {
             Ok(AdmitOutcome::Allowed(allowed)) => {
                 self.count_admit("allowed", None);
                 if allowed.decision == cp_client::admit::Decision::DegradedAllow {
@@ -201,14 +225,12 @@ impl Admission {
                 let authenticated = authenticated_from_admit(&allowed);
                 Ok((
                     authenticated,
-                    Arc::new(RequestAdmission::new(
+                    Arc::new(request_admission(
                         *allowed,
-                        0,
                         request_id,
-                        input.family.product(),
+                        input.family,
                         input.input_tokens_est,
                         input.stream,
-                        matches!(input.family, RouteFamily::Chat | RouteFamily::Text),
                     )),
                 ))
             }
@@ -286,6 +308,116 @@ impl Admission {
         self.metrics
             .record_count(METRIC_AUTHORIZE_CP_ERRORS, 1, &[&kind]);
         tracing::warn!(error_kind = error.kind(), "platform authorize unavailable");
+    }
+}
+
+/// The admission of a request admitted at attempt 0.
+fn request_admission(
+    allowed: AdmitAllowed,
+    request_id: Uuid,
+    family: RouteFamily,
+    input_tokens_est: u64,
+    stream: bool,
+) -> RequestAdmission {
+    RequestAdmission::new(
+        allowed,
+        0,
+        request_id,
+        family.product(),
+        input_tokens_est,
+        stream,
+        matches!(family, RouteFamily::Chat | RouteFamily::Text),
+    )
+}
+
+/// One admit call, owned so it can outlive the request that made it.
+struct AdmitTask {
+    admit: Arc<AdmitClient>,
+    metrics: Arc<dyn MetricsServiceTrait>,
+    bearer: String,
+    request_id: Uuid,
+    family: RouteFamily,
+    model: String,
+    input_bytes: u64,
+    max_tokens: Option<u32>,
+    input_tokens_est: u64,
+    stream: bool,
+}
+
+impl AdmitTask {
+    async fn call(&self) -> Result<AdmitOutcome, AdmitError> {
+        self.admit
+            .admit(&AdmitCall {
+                request_id: self.request_id,
+                key_credential: &self.bearer,
+                product: self.family.product(),
+                model: &self.model,
+                input_bytes: self.input_bytes,
+                max_tokens: self.max_tokens,
+                input_tokens_est: Some(self.input_tokens_est),
+            })
+            .await
+    }
+
+    /// Ends a request admission: a 200 nobody will use is dropped as a request that billed
+    /// nothing, and dropping it sends the `not_billed` final that frees the platform's hold.
+    fn release(&self, allowed: AdmitAllowed) {
+        drop(request_admission(
+            allowed,
+            self.request_id,
+            self.family,
+            self.input_tokens_est,
+            self.stream,
+        ));
+    }
+
+    /// Makes the call and hands its answer to the request. When the answer cannot be used,
+    /// the platform may still hold a reservation, so it is released here:
+    /// - the request is gone (the caller left during the call): the 200 is released;
+    /// - every attempt faulted: the call is made once more with the same ids (a held
+    ///   reservation is answered as a duplicate with its grant), and that grant is released.
+    ///   If this call fails too, it is counted and left to the platform's age-based release;
+    /// - a 200 for this request with an unusable route: its grant is released.
+    ///
+    /// This is the one extra admit call a request can cause; there is no loop.
+    async fn run(self, answer: tokio::sync::oneshot::Sender<Result<AdmitOutcome, AdmitError>>) {
+        let result = self.call().await;
+        match result {
+            Err(error @ AdmitError::Unavailable { .. }) => {
+                let _ = answer.send(Err(error));
+                self.repeat().await;
+            }
+            Err(AdmitError::Unusable { kind, grant }) => {
+                let _ = answer.send(Err(AdmitError::Unusable { kind, grant: None }));
+                if let Some(grant) = grant {
+                    self.release(*grant);
+                    self.count_lost("released");
+                }
+            }
+            result => {
+                if let Err(Ok(AdmitOutcome::Allowed(allowed))) = answer.send(result) {
+                    self.release(*allowed);
+                    self.count_lost("caller_left");
+                }
+            }
+        }
+    }
+
+    async fn repeat(&self) {
+        match self.call().await {
+            Ok(AdmitOutcome::Allowed(allowed)) => {
+                self.release(*allowed);
+                self.count_lost("released");
+            }
+            Ok(AdmitOutcome::Denied { .. }) => self.count_lost("no_hold"),
+            Err(_) => self.count_lost("failed"),
+        }
+    }
+
+    fn count_lost(&self, result: &str) {
+        let result_tag = format!("result:{result}");
+        self.metrics
+            .record_count(METRIC_ADMIT_LOST_ANSWER, 1, &[&result_tag]);
     }
 }
 

@@ -9,7 +9,8 @@
 //! `request_id` in every answer, as the platform does, and records every request so a test pins
 //! the number of admit calls with [`MockCp::admit_requests_since`].
 //!
-//! Every metered request of cloud-api makes one admit call; [`MockCp::admit_for`] answers the
+//! Every metered request of cloud-api makes one admit call (plus one repeat when its answer
+//! was lost); [`MockCp::admit_for`] answers the
 //! calls of one key (the key travels in the body's `key_credential`).
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -51,6 +52,8 @@ pub enum AdmitAnswer {
     Deny(ErrorCode),
     /// A 5xx with a body that carries no contract `code`: a fault, not a denial.
     ServerError(u16),
+    /// 200 with this body, after this delay (within the client's per-attempt deadline).
+    AllowAfter(Duration, Box<AdmitAllowed>),
     /// A 200 that arrives only after this delay (past the client's per-attempt timeout).
     Timeout(Duration),
 }
@@ -184,6 +187,13 @@ impl Respond for AdmitResponder {
                 let mut body = (**body).clone();
                 body.request_id = admitted.request_id;
                 ResponseTemplate::new(200).set_body_json(&body)
+            }
+            AdmitAnswer::AllowAfter(delay, body) => {
+                let mut body = (**body).clone();
+                body.request_id = admitted.request_id;
+                ResponseTemplate::new(200)
+                    .set_body_json(&body)
+                    .set_delay(*delay)
             }
             AdmitAnswer::Deny(code) => deny(*code, admitted.request_id),
             AdmitAnswer::ServerError(status) => {

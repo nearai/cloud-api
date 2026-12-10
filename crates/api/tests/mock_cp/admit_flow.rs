@@ -167,8 +167,108 @@ async fn when_every_attempt_faults_the_caller_gets_503_within_the_budget() {
         "{:?}",
         started.elapsed()
     );
-    assert_eq!(stack.cp.admit_requests_since(mark).await.len(), 3);
+    // Three attempts, then the one repeat call a lost answer gets, which the breaker (opened
+    // by five consecutive faults) stops after two more.
+    stack.settled().await;
+    assert_eq!(stack.cp.admit_requests_since(mark).await.len(), 5);
     assert_eq!(stack.provider.chat_completion_call_count(), 0);
+}
+
+/// The lost-answer metric: its `result` tags so far.
+fn lost_answer_results(stack: &Stack) -> Vec<String> {
+    stack
+        .metrics
+        .get_metrics()
+        .into_iter()
+        .filter(|m| m.name == "cloud_api.admit.lost_answer")
+        .flat_map(|m| m.tags)
+        .collect()
+}
+
+/// An admit call every attempt of which timed out may still have made the platform take a
+/// reservation. The request is refused (503) as before, and the repeat call (same request id,
+/// answered with the grant) ends the request with a `not_billed` final, which frees the hold.
+#[tokio::test]
+async fn an_admit_whose_answer_is_lost_is_repeated_once_and_its_hold_released() {
+    let stack = Stack::start().await;
+    let api_key = key("lostanswer");
+    let grant = GrantFixture::tenant();
+    let slow = || AdmitAnswer::Timeout(Duration::from_secs(2));
+    stack
+        .cp
+        .admit_sequence_for(
+            &api_key,
+            vec![
+                slow(),
+                slow(),
+                slow(),
+                AdmitAnswer::Allow(Box::new(grant.admitted())),
+            ],
+        )
+        .await;
+    let mark = stack.cp.mark().await;
+    let response = stack.chat(&api_key, hello()).await;
+    assert_eq!(response.status_code(), 503);
+    let id = request_id(&response);
+
+    let records = stack.published_exactly(1).await;
+    crate::records::assert_not_billed(&records);
+    assert_eq!(records[0]["payload"]["request_id"], id.as_str());
+    let admits = stack.cp.admit_requests_since(mark).await;
+    assert_eq!(admits.len(), 4, "three attempts and one repeat");
+    assert!(admits.iter().all(|admit| admit == &admits[0]));
+    assert_eq!(admits[0].request_id.0.to_string(), id);
+    assert_eq!(lost_answer_results(&stack), ["result:released"]);
+    assert_eq!(stack.provider.chat_completion_call_count(), 0);
+}
+
+/// A caller that leaves during the admit call does not cancel it: the answer that arrives is
+/// released with a `not_billed` final.
+#[tokio::test]
+async fn a_caller_that_leaves_during_the_admit_call_has_its_hold_released() {
+    let stack = Stack::start().await;
+    let api_key = key("leftduringadmit");
+    let grant = GrantFixture::tenant();
+    stack
+        .cp
+        .admit_for(
+            &api_key,
+            AdmitAnswer::AllowAfter(Duration::from_millis(80), Box::new(grant.admitted())),
+        )
+        .await;
+    let mark = stack.cp.mark().await;
+    let left = tokio::time::timeout(Duration::from_millis(20), stack.chat(&api_key, hello())).await;
+    assert!(left.is_err(), "the caller left before the answer");
+
+    let records = stack.published_exactly(1).await;
+    crate::records::assert_not_billed(&records);
+    assert_eq!(stack.cp.admit_requests_since(mark).await.len(), 1);
+    assert_eq!(lost_answer_results(&stack), ["result:caller_left"]);
+    assert_eq!(stack.provider.chat_completion_call_count(), 0);
+}
+
+/// When the platform holds nothing for the repeat (it denies), the request is still refused
+/// as before, nothing is published and no error is raised.
+#[tokio::test]
+async fn a_lost_admit_answer_with_no_hold_ends_quietly() {
+    let stack = Stack::start().await;
+    let api_key = key("nohold");
+    stack
+        .cp
+        .admit_sequence_for(
+            &api_key,
+            vec![
+                AdmitAnswer::ServerError(500),
+                AdmitAnswer::ServerError(500),
+                AdmitAnswer::ServerError(500),
+                AdmitAnswer::Deny(ErrorCode::Debt),
+            ],
+        )
+        .await;
+    assert_eq!(stack.chat(&api_key, hello()).await.status_code(), 503);
+    stack.settled().await;
+    assert_eq!(lost_answer_results(&stack), ["result:no_hold"]);
+    assert_eq!(stack.usage_offers(), 0);
 }
 
 /// Denials never open the breaker; faults do, and an open breaker refuses without a call.
@@ -375,11 +475,13 @@ async fn the_attempt_budget_follows_the_runtime_config_without_a_restart() {
 
     let mark = stack.cp.mark().await;
     assert_eq!(stack.chat(&down, hello()).await.status_code(), 503);
-    assert_eq!(stack.cp.admit_requests_since(mark).await.len(), 1);
+    // The one repeat call a lost answer gets makes the configured attempts again.
+    stack.settled().await;
+    assert_eq!(stack.cp.admit_requests_since(mark).await.len(), 2);
 
     // Wait for the poll to apply the new document (no request in between: faults count
     // against the breaker), then one request makes the new number of attempts.
-    stack.cp.runtime_config.serve(with_attempts(2, 4));
+    stack.cp.runtime_config.serve(with_attempts(2, 3));
     let applied = || {
         stack
             .metrics
@@ -396,7 +498,10 @@ async fn the_attempt_budget_follows_the_runtime_config_without_a_restart() {
     }
     let mark = stack.cp.mark().await;
     assert_eq!(stack.chat(&down, hello()).await.status_code(), 503);
-    assert_eq!(stack.cp.admit_requests_since(mark).await.len(), 4);
+    stack.settled().await;
+    // Three attempts; the faults of the first request and these open the breaker (five in a
+    // row), so the repeat call that follows is refused without a call.
+    assert_eq!(stack.cp.admit_requests_since(mark).await.len(), 3);
 }
 
 /// Every metered route makes its one admit call with the route's product, the model as

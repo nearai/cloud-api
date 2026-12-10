@@ -197,11 +197,25 @@ pub struct Provider {
     >,
     // Each provider owns one chute and one immutable verifier policy snapshot.
     verified: std::sync::Mutex<VerifiedInstances>,
-    verification_wait_timeout: std::time::Duration,
 }
 
-type Verification = (std::time::Instant, verifier_port::VerifiedInstanceInfo);
-type VerificationSlot = Arc<tokio::sync::Mutex<Option<Verification>>>;
+#[derive(Default)]
+enum Verification {
+    #[default]
+    Empty,
+    Success(std::time::Instant, verifier_port::VerifiedInstanceInfo),
+    // Only reachable by callers already holding a detached slot.
+    RateLimited(CompletionError),
+}
+impl Verification {
+    fn fresh(&self) -> Option<&verifier_port::VerifiedInstanceInfo> {
+        match self {
+            Self::Success(start, info) if start.elapsed() < VERIFICATION_TTL => Some(info),
+            _ => None,
+        }
+    }
+}
+type VerificationSlot = Arc<tokio::sync::Mutex<Verification>>;
 type VerifiedInstances = HashMap<(String, String), VerificationSlot>;
 /// Inference may reuse a successful verdict for 30 seconds from the evidence challenge.
 const VERIFICATION_TTL: std::time::Duration = std::time::Duration::from_secs(30);
@@ -277,7 +291,6 @@ impl Provider {
             allow_streaming,
             chute_id_cache: tokio::sync::OnceCell::new(),
             verified: Default::default(),
-            verification_wait_timeout: std::time::Duration::from_secs(timeout.min(30)),
             instances_cache: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         })
     }
@@ -609,42 +622,16 @@ impl Provider {
                     entries.retain(|_, slot| {
                         // Keep in-flight verifications and waiters attached to the same slot.
                         Arc::strong_count(slot) > 1
-                            || slot.try_lock().is_ok_and(|value| {
-                                value.as_ref().is_some_and(|(started, _)| {
-                                    started.elapsed() < VERIFICATION_TTL
-                                })
-                            })
+                            || slot.try_lock().is_ok_and(|value| value.fresh().is_some())
                     });
-                    entries.entry(key).or_default().clone()
+                    entries.entry(key.clone()).or_default().clone()
                 }
             };
-            let mut verified = match slot.try_lock() {
-                Ok(guard) => guard,
-                Err(_) => {
-                    let started = tokio::time::Instant::now();
-                    let result =
-                        tokio::time::timeout(self.verification_wait_timeout, slot.lock()).await;
-                    let waited_ms = started.elapsed().as_millis() as u64;
-                    match result {
-                        Ok(guard) => {
-                            tracing::debug!(instance_id = %inst.instance_id, waited_ms, "Finished waiting for Chutes verification");
-                            guard
-                        }
-                        Err(_) => {
-                            tracing::warn!(instance_id = %inst.instance_id, waited_ms, "Timed out waiting for Chutes verification");
-                            return Err(CompletionError::Admission {
-                                status_code: 429,
-                                message: "Timed out waiting for Chutes instance verification"
-                                    .into(),
-                            });
-                        }
-                    }
-                }
-            };
-            let info = if let Some((_, info)) = verified
-                .as_ref()
-                .filter(|(started, _)| started.elapsed() < VERIFICATION_TTL)
-            {
+            let mut verified = slot.lock().await;
+            if let Verification::RateLimited(error) = &*verified {
+                return Err(error.clone());
+            }
+            let info = if let Some(info) = verified.fresh() {
                 info.clone()
             } else {
                 let (started, boot_nonce, response) = match &fresh_evidence {
@@ -657,7 +644,24 @@ impl Provider {
                             .client
                             .fetch_evidence(&chute_id, &nonce)
                             .await
-                            .map_err(|e| Self::map_client_error("fetch evidence", e))?;
+                            .map_err(|error| {
+                                let limited =
+                                    matches!(error, ChutesClientError::Status { status: 429, .. });
+                                let error = Self::map_client_error("fetch evidence", error);
+                                if limited {
+                                    // Detach this round before waking waiters. An invalidated
+                                    // slot must never remove a newer round for the same key.
+                                    let mut entries = self.verified.lock().unwrap();
+                                    if entries
+                                        .get(&key)
+                                        .is_some_and(|current| Arc::ptr_eq(current, &slot))
+                                    {
+                                        entries.remove(&key);
+                                    }
+                                    *verified = Verification::RateLimited(error.clone());
+                                }
+                                error
+                            })?;
                         fresh_evidence.insert((started, nonce, response))
                     }
                 };
@@ -672,7 +676,7 @@ impl Provider {
                     .await
                 {
                     Ok(info) => {
-                        *verified = Some((*started, info.clone()));
+                        *verified = Verification::Success(*started, info.clone());
                         info
                     }
                     Err(e) => {

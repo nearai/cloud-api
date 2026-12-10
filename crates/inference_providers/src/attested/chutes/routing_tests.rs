@@ -647,7 +647,11 @@ async fn concurrent_requests_share_verification_until_expiry() {
         .next()
         .unwrap()
         .clone();
-    slot.lock().await.as_mut().unwrap().0 -= std::time::Duration::from_secs(31);
+    if let Verification::Success(start, _) = &mut *slot.lock().await {
+        *start -= VERIFICATION_TTL;
+    } else {
+        panic!("expected a successful verification");
+    }
     provider.verify_and_prepare(&body, None).await.unwrap();
     assert_eq!(verifier.calls.lock().unwrap().len(), 2);
     assert_eq!(
@@ -688,34 +692,47 @@ async fn slow_verification_does_not_block_another_instance() {
 }
 
 #[tokio::test]
-async fn queued_request_returns_429_without_cancelling_verification() {
+async fn evidence_429_is_shared_only_by_the_current_round() {
     let key = b64(&instance_keypair().1);
-    let barrier = Arc::new(tokio::sync::Barrier::new(2));
-    let verifier = Arc::new(RecordingVerifier {
-        pause_first: Some(barrier.clone()),
-        ..Default::default()
-    });
-    let (mut provider, server) = fixture(&[("instance", &key)], verifier.clone()).await;
-    provider.verification_wait_timeout = std::time::Duration::from_millis(25);
+    let (provider, server) = fixture(&[("instance", &key)], Arc::default()).await;
+    Mock::given(method("GET"))
+        .and(path("/chutes/chute/evidence"))
+        .respond_with(ResponseTemplate::new(429))
+        .with_priority(1)
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    // Warm discovery and hold the empty slot so both calls join before the fetch.
+    provider.cached_chute_id().await.unwrap();
+    provider.discover_cached("chute", Some(&key)).await.unwrap();
+    let slot = VerificationSlot::default();
+    provider
+        .verified
+        .lock()
+        .unwrap()
+        .insert(("instance".into(), key.clone()), slot.clone());
+    let gate = slot.lock().await;
     let body = json!({});
-    let (leader, ()) = tokio::join!(provider.verify_and_prepare(&body, Some(&key)), async {
-        barrier.wait().await;
-        let waiter = provider.verify_and_prepare(&body, Some(&key)).await;
-        barrier.wait().await;
+    let (a, b, ()) = tokio::join!(biased;
+        provider.verify_and_prepare(&body, Some(&key)),
+        provider.verify_and_prepare(&body, Some(&key)),
+        async { assert_eq!(Arc::strong_count(&slot),4); drop(gate); }
+    );
+    for result in [a, b] {
         assert!(matches!(
-            waiter,
-            Err(CompletionError::Admission {
+            result,
+            Err(CompletionError::HttpError {
                 status_code: 429,
+                is_external: true,
                 ..
             })
         ));
-    });
-    leader.unwrap();
+    }
     provider
         .verify_and_prepare(&body, Some(&key))
         .await
         .unwrap();
-    assert_eq!(verifier.calls.lock().unwrap().len(), 1);
     assert_eq!(
         server
             .received_requests()
@@ -724,6 +741,6 @@ async fn queued_request_returns_429_without_cancelling_verification() {
             .iter()
             .filter(|r| r.url.path() == "/chutes/chute/evidence")
             .count(),
-        1
+        2
     );
 }

@@ -125,8 +125,9 @@ const INTERNAL_USAGE_MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 ///
 /// Each accepted report is published as one usage record whose `request_id` is derived from
 /// the report's `id`, so a report sent again has the same identity and is booked once. The
-/// report is the only input: no database or platform read. Answers:
+/// only lookup is the model name, through the cached catalog. Answers:
 /// - 200 once the record is published;
+/// - 404 `model_not_found` for a model the catalog does not have, with nothing published;
 /// - 400 (413 past the size limit) for a malformed report, which the sender must not retry;
 /// - 401/503 for the token as for every `/v1/internal/*` route;
 /// - 503 when the record could not be published, which the sender retries.
@@ -186,11 +187,49 @@ pub async fn record_usage_internal(
             "organization_id, workspace_id and api_key_id must be UUIDs",
         );
     };
+    // A report for a model the catalog does not know is refused and nothing is published.
+    // An unreadable or empty name is left to the report's own validation (a 400).
+    #[derive(Deserialize)]
+    struct ReportedModel {
+        model: String,
+    }
+    if let Ok(ReportedModel { model }) = serde_json::from_slice(&body) {
+        if !model.trim().is_empty() {
+            use services::models::{ModelCaller, ModelsError};
+            match app_state
+                .models_service
+                .resolve_and_get_model(&model, ModelCaller::Trusted)
+                .await
+            {
+                Ok(_) => {}
+                Err(ModelsError::NotFound(_)) => {
+                    return (
+                        StatusCode::NOT_FOUND,
+                        ResponseJson(ErrorResponse::new(
+                            "The reported model is not in the catalog".to_string(),
+                            "model_not_found".to_string(),
+                        )),
+                    )
+                        .into_response();
+                }
+                Err(_) => {
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        ResponseJson(ErrorResponse::new(
+                            "Usage recording is unavailable; retry later".to_string(),
+                            "usage_unavailable".to_string(),
+                        )),
+                    )
+                        .into_response();
+                }
+            }
+        }
+    }
     let identity = services::usage::BillingIdentity {
         organization_id,
         workspace_id,
         api_key_id,
-        // A report names its model; nothing is looked up for it.
+        // The ledger prices by the model name the record carries.
         model_id: Uuid::nil(),
     };
     match services::usage_sink::publish_report(

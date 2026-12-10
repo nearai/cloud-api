@@ -126,6 +126,18 @@ async fn a_report_without_a_discount_carries_none_and_a_retry_keeps_its_identity
 }
 
 /// A malformed report is a 4xx the sender drops, and nothing is published for it.
+/// A report naming a model the catalog does not have is a 404 and publishes nothing.
+#[tokio::test]
+async fn a_report_for_an_unknown_model_is_a_404_and_publishes_nothing() {
+    let stack = stack().await;
+    let mut body = chat_report(Uuid::new_v4(), "report-unknown", json!({}));
+    body["model"] = json!("nobody/unknown-model");
+    let response = send(&stack, &body).await;
+    assert_eq!(response.status_code(), 404, "{}", response.text());
+    assert_eq!(response.json::<Value>()["error"]["type"], "model_not_found");
+    assert!(stack.usage.sent().is_empty());
+}
+
 #[tokio::test]
 async fn a_malformed_report_is_a_400_and_publishes_nothing() {
     let stack = stack().await;

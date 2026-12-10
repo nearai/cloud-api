@@ -91,7 +91,10 @@ pub const METRIC_ADMIT_UNADMITTED: &str = "cloud_api.admit.unadmitted";
 /// platform may hold for it, by `result`: `released` (a grant came back and its hold was
 /// ended), `caller_left` (the caller left during the call; the grant was ended), `no_hold` (the
 /// repeat call was denied, so nothing is held), `failed` (the repeat call gave no answer; the
-/// platform's age-based release is the backstop). No ids.
+/// platform's age-based release is the backstop), `unreleasable` (a grant came back whose
+/// route or prices leave no final to build, so nothing was published and the platform's
+/// age-based release is the backstop), `capped` (too many repeat calls were already in flight, so
+/// none was made; the platform's age-based release is the backstop). No ids.
 pub const METRIC_ADMIT_LOST_ANSWER: &str = "cloud_api.admit.lost_answer";
 /// An admission served as `degraded_allow` (the budget store was down). No labels.
 pub const METRIC_ADMIT_DEGRADED_ALLOW: &str = "cloud_api.admit.degraded_allow";
@@ -136,11 +139,17 @@ impl AuthorizeConfig {
     }
 }
 
+/// How many repeat calls for lost admit answers may be in flight at once in this process. A
+/// repeat has its own, longer deadline, so a slow platform could otherwise pile up one call
+/// per faulted request; a request over the cap makes no repeat.
+const MAX_INFLIGHT_ADMIT_REPEATS: usize = 64;
+
 /// The platform's decisions for requests.
 pub struct Admission {
     authorizer: Arc<Authorizer>,
     admit: Arc<AdmitClient>,
     metrics: Arc<dyn MetricsServiceTrait>,
+    repeat_permits: Arc<tokio::sync::Semaphore>,
 }
 
 impl Admission {
@@ -175,7 +184,15 @@ impl Admission {
             authorizer,
             admit: Arc::new(admit),
             metrics,
+            repeat_permits: Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT_ADMIT_REPEATS)),
         }
+    }
+
+    /// The same, with room for `permits` repeat calls in flight instead of the default.
+    #[cfg(test)]
+    fn with_repeat_cap(mut self, permits: usize) -> Self {
+        self.repeat_permits = Arc::new(tokio::sync::Semaphore::new(permits));
+        self
     }
 
     /// Admits one metered request: the key context and the admission, or the refusal the
@@ -194,6 +211,7 @@ impl Admission {
         let task = AdmitTask {
             admit: self.admit.clone(),
             metrics: self.metrics.clone(),
+            repeat_permits: self.repeat_permits.clone(),
             bearer: bearer.to_owned(),
             request_id,
             family: input.family,
@@ -209,7 +227,10 @@ impl Admission {
             last_fault: "task_ended",
         }));
         match result {
-            Ok(AdmitOutcome::Allowed(allowed)) => {
+            Ok(AdmitOutcome::Allowed {
+                allowed,
+                long_context_allowed,
+            }) => {
                 self.count_admit("allowed", None);
                 // A degraded allow holds no concurrency slot: the platform gives it only to
                 // unmetered organizations while its budget store is down, under a
@@ -225,7 +246,7 @@ impl Admission {
                         &[],
                     );
                 }
-                let authenticated = authenticated_from_admit(&allowed);
+                let authenticated = authenticated_from_admit(&allowed, long_context_allowed);
                 Ok((
                     authenticated,
                     Arc::new(request_admission(
@@ -343,13 +364,14 @@ fn request_admission(
 struct AdmitTask {
     admit: Arc<AdmitClient>,
     metrics: Arc<dyn MetricsServiceTrait>,
+    repeat_permits: Arc<tokio::sync::Semaphore>,
     bearer: String,
     request_id: Uuid,
     family: RouteFamily,
     model: String,
     input_bytes: u64,
     max_tokens: Option<u32>,
-    input_tokens_est: u64,
+    input_tokens_est: Option<u64>,
     stream: bool,
 }
 
@@ -362,7 +384,7 @@ impl AdmitTask {
             model: &self.model,
             input_bytes: self.input_bytes,
             max_tokens: self.max_tokens,
-            input_tokens_est: Some(self.input_tokens_est),
+            input_tokens_est: self.input_tokens_est,
         };
         if again {
             self.admit.admit_again(&call).await
@@ -371,15 +393,22 @@ impl AdmitTask {
         }
     }
 
-    /// Ends a request admission: a 200 nobody will use is dropped as a request that billed
-    /// nothing, and dropping it sends the `not_billed` final that frees the platform's hold.
-    fn release(&self, allowed: AdmitAllowed) {
+    /// Ends a request admission and counts it as `result`: a 200 nobody will use is dropped as
+    /// a request that billed nothing, and dropping it sends the `not_billed` final that frees
+    /// the platform's hold. A grant whose final cannot be built is not dropped (there is
+    /// nothing to send) and is counted as `unreleasable` instead.
+    fn release(&self, allowed: AdmitAllowed, result: &str) {
+        if !services::usage_sink::not_billed_final_is_buildable(&allowed) {
+            self.count_lost("unreleasable");
+            return;
+        }
         drop(request_admission(
             allowed,
             self.request_id,
             self.family,
             self.stream,
         ));
+        self.count_lost(result);
     }
 
     /// Makes the call and hands its answer to the request. When the answer cannot be used,
@@ -387,7 +416,8 @@ impl AdmitTask {
     /// - the request is gone (the caller left during the call): the 200 is released;
     /// - every attempt faulted: the call is made once more with the same ids (a held
     ///   reservation is answered as a duplicate with its grant), and that grant is released.
-    ///   The repeat is one attempt with its own per-attempt deadline, outside the breaker.
+    ///   The repeat is one attempt with its own deadline, outside the breaker, and at most
+    ///   [`MAX_INFLIGHT_ADMIT_REPEATS`] run at once (a request over the cap makes none).
     ///   If it fails too, it is counted and left to the platform's age-based release;
     /// - a 200 for this request with an unusable route: its grant is released.
     ///
@@ -405,32 +435,29 @@ impl AdmitTask {
             Err(AdmitError::Unusable { kind, grant }) => {
                 let _ = answer.send(Err(AdmitError::Unusable { kind, grant: None }));
                 if let Some(grant) = grant {
-                    self.release(*grant);
-                    self.count_lost("released");
+                    self.release(*grant, "released");
                 }
             }
             result => {
-                if let Err(Ok(AdmitOutcome::Allowed(allowed))) = answer.send(result) {
-                    self.release(*allowed);
-                    self.count_lost("caller_left");
+                if let Err(Ok(AdmitOutcome::Allowed { allowed, .. })) = answer.send(result) {
+                    self.release(*allowed, "caller_left");
                 }
             }
         }
     }
 
     async fn repeat(&self) {
+        // Held until the repeat has ended. Never waited for: over the cap the repeat is skipped.
+        let Ok(_permit) = self.repeat_permits.try_acquire() else {
+            self.count_lost("capped");
+            return;
+        };
         match self.call(true).await {
-            Ok(AdmitOutcome::Allowed(allowed)) => {
-                self.release(*allowed);
-                self.count_lost("released");
-            }
+            Ok(AdmitOutcome::Allowed { allowed, .. }) => self.release(*allowed, "released"),
             Ok(AdmitOutcome::Denied { .. }) => self.count_lost("no_hold"),
             Err(AdmitError::Unusable {
                 grant: Some(grant), ..
-            }) => {
-                self.release(*grant);
-                self.count_lost("released");
-            }
+            }) => self.release(*grant, "released"),
             Err(_) => self.count_lost("failed"),
         }
     }
@@ -561,10 +588,14 @@ fn code_label(code: ErrorCode) -> &'static str {
 /// The key context of an admitted request, built from the admit answer alone: the
 /// organization, key, workspace and creating user from its identity, the scheduling priority
 /// from its dispatch fields. Model access, concurrency and the long-context limit were
-/// decided by admission, so the policy in scope allows every model and the long-context
-/// tier. A fallback to another provider is allowed only when the answer's dispatch fields say
+/// decided by admission, so the policy in scope allows every model. The long-context tier is
+/// allowed unless the answer says it is not (`long_context_allowed`), which drops the tier for
+/// this request. A fallback to another provider is allowed only when the answer's dispatch fields say
 /// the organization allows it; the route's length is not consulted.
-fn authenticated_from_admit(allowed: &AdmitAllowed) -> AuthenticatedApiKey {
+fn authenticated_from_admit(
+    allowed: &AdmitAllowed,
+    long_context_allowed: bool,
+) -> AuthenticatedApiKey {
     use services::organization::{Organization, OrganizationId};
     use services::request_policy::RequestPolicy;
     use services::workspace::{ApiKey, ApiKeyId, Workspace, WorkspaceId};
@@ -578,7 +609,8 @@ fn authenticated_from_admit(allowed: &AdmitAllowed) -> AuthenticatedApiKey {
         "fallback_enabled".into(),
         serde_json::json!(allowed.dispatch.fallback_enabled),
     );
-    let policy = RequestPolicy::default();
+    let mut policy = RequestPolicy::default();
+    policy.long_context.disabled_all = !long_context_allowed;
     AuthenticatedApiKey {
         api_key: ApiKey {
             id: ApiKeyId(allowed.api_key_id.0.to_string()),

@@ -1642,6 +1642,21 @@ impl CompletionRequest {
         self.validate()
             .map_err(|message| ErrorResponse::new(message, "invalid_request_error".to_string()))?;
         validate_token_limit(self.max_tokens, "max_tokens")?;
+        // Not a typed field: it travels in `extra` to the engine, so it is checked here.
+        // Null is the same as absent.
+        match self.extra.get("max_completion_tokens") {
+            None | Some(serde_json::Value::Null) => {}
+            Some(value) => match value.as_i64() {
+                Some(value) => validate_token_limit(Some(value), "max_completion_tokens")?,
+                None => {
+                    return Err(ErrorResponse::with_param(
+                        "max_completion_tokens must be a whole number of at least 1".to_string(),
+                        "invalid_request_error".to_string(),
+                        "max_completion_tokens".to_string(),
+                    ))
+                }
+            },
+        }
         validate_n(self.n)?;
         Ok(())
     }

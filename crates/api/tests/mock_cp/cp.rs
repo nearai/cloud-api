@@ -164,6 +164,8 @@ pub struct CatalogModelFixture {
     pub created_at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_modalities: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_config: Option<Value>,
 }
 
 impl CatalogModelFixture {
@@ -186,7 +188,15 @@ impl CatalogModelFixture {
             is_listed: true,
             created_at: "2026-01-01T00:00:00Z".to_string(),
             output_modalities: None,
+            provider_config: None,
         }
+    }
+
+    /// An external model served by the native Anthropic Messages backend.
+    pub fn anthropic_backend(mut self) -> Self {
+        self.provider_type = "external".to_string();
+        self.provider_config = Some(json!({"backend": "anthropic"}));
+        self
     }
 
     /// The kinds of output the model produces (`text`, `decisions`, ...).
@@ -480,12 +490,17 @@ impl MockCp {
         grant: &GrantFixture,
         admitted: cp_client::admit::AdmitAllowed,
     ) {
+        self.grant_answered(key, grant, AdmitAnswer::Allow(Box::new(admitted)))
+            .await;
+    }
+
+    /// [`MockCp::grant`] with `answer` as the answer the key's admit calls get.
+    pub async fn grant_answered(&self, key: &str, grant: &GrantFixture, answer: AdmitAnswer) {
         Self::authorized(key)
             .respond_with(ResponseTemplate::new(200).set_body_json(grant.json()))
             .mount(&self.server)
             .await;
-        self.admit_for(key, AdmitAnswer::Allow(Box::new(admitted)))
-            .await;
+        self.admit_for(key, answer).await;
     }
 
     /// `key` is valid, but the platform answers only after `delay`.

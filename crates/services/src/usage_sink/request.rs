@@ -185,6 +185,21 @@ impl RequestUsage {
         self.state().http_status = Some(status);
     }
 
+    /// The attempt usage recorded now belongs to: the one a dispatch loop started last, else
+    /// the admitted first attempt. The only place that decides it.
+    fn attempt_in_progress(state: &State, first_attempt: u16) -> u16 {
+        state.started.unwrap_or(first_attempt)
+    }
+
+    /// The request and attempt a response that has just come back from the provider is
+    /// billed under: the `request_id` and `attempt` of its usage record.
+    pub fn response_request(&self) -> crate::attestation::SignatureRequest {
+        crate::attestation::SignatureRequest {
+            request_id: self.facts.request_id,
+            attempt: Self::attempt_in_progress(&self.state(), self.facts.first_attempt),
+        }
+    }
+
     /// Records the usage of the attempt in progress. Returns the records to publish now: the
     /// request's records when this usage ends it (no dispatch loop reports its attempts),
     /// otherwise none.
@@ -203,7 +218,7 @@ impl RequestUsage {
         if state.closed {
             return Err(RecordError::Closed);
         }
-        let attempt = state.started.unwrap_or(self.facts.first_attempt);
+        let attempt = Self::attempt_in_progress(&state, self.facts.first_attempt);
         if state.usage.contains_key(&attempt) {
             return Err(RecordError::Duplicate);
         }
@@ -413,7 +428,7 @@ impl RequestUsage {
     pub fn admitted_route(&self) -> AdmittedRoute {
         let route = &self.facts.allowed.route;
         AdmittedRoute {
-            types: route.iter().map(|c| c.provider_type).collect(),
+            candidates: route.iter().map(|c| (c.provider_type, c.limits)).collect(),
             fallback: self.facts.allowed.dispatch.fallback_enabled,
         }
     }
@@ -556,6 +571,24 @@ pub fn current_request_usage() -> Option<Arc<RequestUsage>> {
     CURRENT.try_with(Arc::clone).ok()
 }
 
+/// The provider answered the request in scope with `chat_id` (the response id a signature is
+/// stored under): remembers the request and attempt that answer is billed under, for the
+/// signature write. Does nothing outside an admitted request.
+pub fn note_served_chat(chat_id: &str) {
+    if let Some(usage) = current_request_usage() {
+        note_served_chat_of(&usage, chat_id);
+    }
+}
+
+/// [`note_served_chat`] for a route that holds the request's usage itself, outside its scope.
+pub fn note_served_chat_of(usage: &RequestUsage, chat_id: &str) {
+    if let Some(router) = super::installed() {
+        router
+            .signatures
+            .note_served(usage.organization_id(), chat_id, usage.response_request());
+    }
+}
+
 /// The request in scope is about to be sent to its provider: a cancel after this point is
 /// owed to the provider. Does nothing outside an admitted request.
 pub fn mark_dispatched() {
@@ -567,8 +600,11 @@ pub fn mark_dispatched() {
 /// What dispatch reads from the route a request was admitted with.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AdmittedRoute {
-    /// The provider types the route's candidates name.
-    types: Vec<cloud_platform_events::ServedProviderType>,
+    /// The route's candidates in order: the provider type each names and its caps.
+    candidates: Vec<(
+        cloud_platform_events::ServedProviderType,
+        cloud_platform_events::admit::RouteLimits,
+    )>,
     /// The admit answer's dispatch fields allow a fallback to the model's registered
     /// fallback providers (the organization's setting).
     pub fallback: bool,
@@ -577,8 +613,19 @@ pub struct AdmittedRoute {
 impl AdmittedRoute {
     /// Whether a candidate of the route has the provider type of `source`.
     pub fn names(&self, source: inference_providers::ProviderSource) -> bool {
-        self.types
-            .contains(&record::served_provider_type(source.into()))
+        self.limits(source).is_some()
+    }
+
+    /// The caps of the first candidate whose provider type is that of `source`.
+    pub fn limits(
+        &self,
+        source: inference_providers::ProviderSource,
+    ) -> Option<cloud_platform_events::admit::RouteLimits> {
+        let ty = record::served_provider_type(source.into());
+        self.candidates
+            .iter()
+            .find(|(candidate, _)| *candidate == ty)
+            .map(|(_, limits)| *limits)
     }
 }
 
@@ -614,6 +661,18 @@ pub fn sent_to(source: inference_providers::ProviderSource) {
     if let Some(usage) = admitted_dispatch() {
         usage.sent_to(record::served_provider_type(source.into()));
     }
+}
+
+/// The time bound of the route candidate the request in scope is sent to when it goes to a
+/// provider of `source`. No bound outside an admitted request, nor under [`for_other_model`].
+/// A bound of 0 is no bound: it would fail every attempt. The candidate's output cap is not
+/// applied by the gateway: the platform refuses, at admit, a request that exceeds it (E2EE v4
+/// is not bounded by output caps).
+pub fn attempt_timeout_ms(source: inference_providers::ProviderSource) -> Option<u32> {
+    admitted_route()
+        .and_then(|route| route.limits(source))
+        .and_then(|limits| limits.timeout_ms)
+        .filter(|timeout| *timeout > 0)
 }
 
 /// The ticket of the request in scope. `None` outside an admitted request, and in a process

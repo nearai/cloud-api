@@ -686,3 +686,44 @@ async fn slow_verification_does_not_block_another_instance() {
         });
     assert_eq!(first_result.unwrap().instance_id, "first");
 }
+
+#[tokio::test]
+async fn queued_request_returns_429_without_cancelling_verification() {
+    let key = b64(&instance_keypair().1);
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let verifier = Arc::new(RecordingVerifier {
+        pause_first: Some(barrier.clone()),
+        ..Default::default()
+    });
+    let (mut provider, server) = fixture(&[("instance", &key)], verifier.clone()).await;
+    provider.verification_wait_timeout = std::time::Duration::from_millis(25);
+    let body = json!({});
+    let (leader, ()) = tokio::join!(provider.verify_and_prepare(&body, Some(&key)), async {
+        barrier.wait().await;
+        let waiter = provider.verify_and_prepare(&body, Some(&key)).await;
+        barrier.wait().await;
+        assert!(matches!(
+            waiter,
+            Err(CompletionError::Admission {
+                status_code: 429,
+                ..
+            })
+        ));
+    });
+    leader.unwrap();
+    provider
+        .verify_and_prepare(&body, Some(&key))
+        .await
+        .unwrap();
+    assert_eq!(verifier.calls.lock().unwrap().len(), 1);
+    assert_eq!(
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.path() == "/chutes/chute/evidence")
+            .count(),
+        1
+    );
+}

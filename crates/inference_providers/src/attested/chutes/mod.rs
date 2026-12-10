@@ -197,6 +197,7 @@ pub struct Provider {
     >,
     // Each provider owns one chute and one immutable verifier policy snapshot.
     verified: std::sync::Mutex<VerifiedInstances>,
+    verification_wait_timeout: std::time::Duration,
 }
 
 type Verification = (std::time::Instant, verifier_port::VerifiedInstanceInfo);
@@ -276,6 +277,7 @@ impl Provider {
             allow_streaming,
             chute_id_cache: tokio::sync::OnceCell::new(),
             verified: Default::default(),
+            verification_wait_timeout: std::time::Duration::from_secs(timeout.min(30)),
             instances_cache: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         })
     }
@@ -616,7 +618,29 @@ impl Provider {
                     entries.entry(key).or_default().clone()
                 }
             };
-            let mut verified = slot.lock().await;
+            let mut verified = match slot.try_lock() {
+                Ok(guard) => guard,
+                Err(_) => {
+                    let started = tokio::time::Instant::now();
+                    let result =
+                        tokio::time::timeout(self.verification_wait_timeout, slot.lock()).await;
+                    let waited_ms = started.elapsed().as_millis() as u64;
+                    match result {
+                        Ok(guard) => {
+                            tracing::debug!(instance_id = %inst.instance_id, waited_ms, "Finished waiting for Chutes verification");
+                            guard
+                        }
+                        Err(_) => {
+                            tracing::warn!(instance_id = %inst.instance_id, waited_ms, "Timed out waiting for Chutes verification");
+                            return Err(CompletionError::Admission {
+                                status_code: 429,
+                                message: "Timed out waiting for Chutes instance verification"
+                                    .into(),
+                            });
+                        }
+                    }
+                }
+            };
             let info = if let Some((_, info)) = verified
                 .as_ref()
                 .filter(|(started, _)| started.elapsed() < VERIFICATION_TTL)

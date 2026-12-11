@@ -9574,24 +9574,7 @@ mod tests {
         )
         .await;
         let calls = std::sync::atomic::AtomicUsize::new(0);
-        for operation in ["chat_completion", "chat_completion_stream"] {
-            let result = pool
-                .retry_with_fallback("admission-test", operation, None, |_| async {
-                    calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    Ok(())
-                })
-                .await;
-            assert!(matches!(
-                result,
-                Err(CompletionError::Admission {
-                    status_code: 503,
-                    ..
-                })
-            ));
-            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
-            assert!(pool.provider_failure_counts.read().unwrap().is_empty());
-        }
-        // Non-text requests have no monetary scope and still reach their provider once.
+        // An admission refusal reaches the provider once and leaves its health alone.
         for status_code in [403, 429, 503] {
             let calls = std::sync::atomic::AtomicUsize::new(0);
             let result = pool

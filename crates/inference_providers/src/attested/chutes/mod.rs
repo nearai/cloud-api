@@ -3,11 +3,11 @@
 //! Chutes (chutes.ai) serves models from Intel TDX + NVIDIA confidential-compute
 //! TEEs. Unlike NEAR's external providers, its verified data path is **not** plain
 //! TLS to `llm.chutes.ai` (that gateway terminates TLS at a CA cert, not the
-//! attested key). Instead every inference request runs the full attested flow:
+//! attested key). Inference uses the following attested flow:
 //!
 //! 1. resolve model → `chute_id`; discover live instances + their ML-KEM-768
 //!    `e2e_pubkey` and single-use nonce tokens ([`client`]);
-//! 2. fetch `/evidence` for a fresh boot nonce and **verify the chosen instance**
+//! 2. on a verification cache miss, fetch `/evidence` for a fresh boot nonce and **verify the chosen instance**
 //!    end-to-end via the injected [`verifier_port::ChutesInstanceVerifier`] (TDX
 //!    quote + `report_data` bindings + register-pin measurement + GPU). A failure
 //!    is **fatal** — we never fall back to an unverified channel;
@@ -189,15 +189,36 @@ pub struct Provider {
     /// per-chute cell (never held across an `await`). Each chute's
     /// `Arc<tokio::sync::Mutex<CachedInstances>>` serializes refresh + nonce
     /// consumption for THAT chute only (single-flight per chute; other chutes are
-    /// unaffected). ATTESTATION IS UNCHANGED — only `/e2e/instances` discovery is
-    /// cached; every request still mints a fresh boot nonce, fetches `/evidence`,
-    /// and verifies the chosen instance.
+    /// unaffected).
     instances_cache: Arc<
         std::sync::Mutex<
             std::collections::HashMap<String, Arc<tokio::sync::Mutex<CachedInstances>>>,
         >,
     >,
+    // Each provider owns one chute and one immutable verifier policy snapshot.
+    verified: std::sync::Mutex<VerifiedInstances>,
 }
+
+#[derive(Default)]
+enum Verification {
+    #[default]
+    Empty,
+    Success(std::time::Instant, verifier_port::VerifiedInstanceInfo),
+    // Only reachable by callers already holding a detached slot.
+    RateLimited(CompletionError),
+}
+impl Verification {
+    fn fresh(&self) -> Option<&verifier_port::VerifiedInstanceInfo> {
+        match self {
+            Self::Success(start, info) if start.elapsed() < VERIFICATION_TTL => Some(info),
+            _ => None,
+        }
+    }
+}
+type VerificationSlot = Arc<tokio::sync::Mutex<Verification>>;
+type VerifiedInstances = HashMap<(String, String), VerificationSlot>;
+/// Inference may reuse a successful verdict for 30 seconds from the evidence challenge.
+const VERIFICATION_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// A cached `/e2e/instances` discovery snapshot for one chute. `instances` is the
 /// owned discovery result; nonce tokens are POPPED from it as they're consumed
@@ -269,6 +290,7 @@ impl Provider {
             canonical_id: config.canonical_id,
             allow_streaming,
             chute_id_cache: tokio::sync::OnceCell::new(),
+            verified: Default::default(),
             instances_cache: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         })
     }
@@ -442,6 +464,13 @@ impl Provider {
                 if invalidated {
                     guard.expires_at = now;
                 }
+                drop(guard);
+                if invalidated {
+                    self.verified
+                        .lock()
+                        .unwrap()
+                        .retain(|(id, _), _| id != instance_id);
+                }
                 tracing::warn!(
                     chute_id,
                     instance_id,
@@ -563,15 +592,7 @@ impl Provider {
             ));
         }
 
-        // One chute-wide /evidence fetch bound to a fresh boot nonce; every
-        // instance's report_data binds this same nonce + its own e2e_pubkey.
-        let boot_nonce = Self::random_boot_nonce().map_err(CompletionError::CompletionError)?;
-        let evidence_resp = self
-            .client
-            .fetch_evidence(&chute_id, &boot_nonce)
-            .await
-            .map_err(|e| Self::map_client_error("fetch evidence", e))?;
-
+        let mut fresh_evidence = None;
         // Try each candidate until one verifies, so a single bad/unverifiable
         // instance doesn't take down all requests. Verification failure is never
         // a fallback to an unverified channel — we just move to the next attested
@@ -591,30 +612,81 @@ impl Provider {
         let mut last_err_retryable = false;
         for off in 0..n {
             let inst = candidates[(start + off) % n];
-            let evidence = match evidence_resp.instance(&inst.instance_id) {
-                Some(e) => e,
-                None => {
+            let e2e_pubkey = inst.e2e_pubkey.trim();
+            let key = (inst.instance_id.clone(), e2e_pubkey.to_owned());
+            let slot = {
+                let mut entries = self.verified.lock().unwrap();
+                if let Some(slot) = entries.get(&key) {
+                    slot.clone()
+                } else {
+                    entries.retain(|_, slot| {
+                        // Keep in-flight verifications and waiters attached to the same slot.
+                        Arc::strong_count(slot) > 1
+                            || slot.try_lock().is_ok_and(|value| value.fresh().is_some())
+                    });
+                    entries.entry(key.clone()).or_default().clone()
+                }
+            };
+            let mut verified = slot.lock().await;
+            if let Verification::RateLimited(error) = &*verified {
+                return Err(error.clone());
+            }
+            let info = if let Some(info) = verified.fresh() {
+                info.clone()
+            } else {
+                let (started, boot_nonce, response) = match &fresh_evidence {
+                    Some(batch) => batch,
+                    None => {
+                        let started = std::time::Instant::now();
+                        let nonce =
+                            Self::random_boot_nonce().map_err(CompletionError::CompletionError)?;
+                        let response = self
+                            .client
+                            .fetch_evidence(&chute_id, &nonce)
+                            .await
+                            .map_err(|error| {
+                                let limited =
+                                    matches!(error, ChutesClientError::Status { status: 429, .. });
+                                let error = Self::map_client_error("fetch evidence", error);
+                                if limited {
+                                    // Detach this round before waking waiters. An invalidated
+                                    // slot must never remove a newer round for the same key.
+                                    let mut entries = self.verified.lock().unwrap();
+                                    if entries
+                                        .get(&key)
+                                        .is_some_and(|current| Arc::ptr_eq(current, &slot))
+                                    {
+                                        entries.remove(&key);
+                                    }
+                                    *verified = Verification::RateLimited(error.clone());
+                                }
+                                error
+                            })?;
+                        fresh_evidence.insert((started, nonce, response))
+                    }
+                };
+                let Some(evidence) = response.instance(&inst.instance_id) else {
                     last_err = format!("instance {} not present in /evidence", inst.instance_id);
                     last_err_retryable = true;
                     continue;
+                };
+                match self
+                    .verifier
+                    .attest_instance(evidence, boot_nonce, e2e_pubkey)
+                    .await
+                {
+                    Ok(info) => {
+                        *verified = Verification::Success(*started, info.clone());
+                        info
+                    }
+                    Err(e) => {
+                        last_err = format!("instance {} attestation failed: {e}", inst.instance_id);
+                        last_err_retryable = false;
+                        continue;
+                    }
                 }
             };
-            // Canonicalize the e2e_pubkey once (trim), and use the SAME string for
-            // both the attestation binding (hashed) and the E2EE encapsulation
-            // (base64-decoded), so the two can't diverge.
-            let e2e_pubkey = inst.e2e_pubkey.trim();
-            let info = match self
-                .verifier
-                .attest_instance(evidence, &boot_nonce, e2e_pubkey)
-                .await
-            {
-                Ok(info) => info,
-                Err(e) => {
-                    last_err = format!("instance {} attestation failed: {e}", inst.instance_id);
-                    last_err_retryable = false;
-                    continue;
-                }
-            };
+            drop(verified);
             let e2e_pk = match base64::engine::general_purpose::STANDARD.decode(e2e_pubkey) {
                 Ok(pk) => pk,
                 Err(e) => {

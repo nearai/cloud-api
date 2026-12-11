@@ -621,3 +621,126 @@ async fn late_nonce_rejection_does_not_invalidate_a_refreshed_batch() {
         .unwrap();
     assert!(nonce.generation > prepared.nonce.generation);
 }
+
+#[tokio::test]
+async fn concurrent_requests_share_verification_until_expiry() {
+    let (_, pk) = instance_keypair();
+    let key = b64(&pk);
+    let verifier = Arc::new(RecordingVerifier::default());
+    let (provider, server) = fixture(&[("instance", &key)], verifier.clone()).await;
+    Mock::given(method("GET")).and(path("/e2e/instances/chute"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "nonce_expires_in":120, "instances":[{"instance_id":"instance","e2e_pubkey":key,"nonces":["a","b","c"]}]
+        }))).with_priority(1).mount(&server).await;
+    let body = json!({});
+    let (first, second) = tokio::join!(
+        provider.verify_and_prepare(&body, None),
+        provider.verify_and_prepare(&body, None)
+    );
+    assert_ne!(first.unwrap().nonce.token, second.unwrap().nonce.token);
+    assert_eq!(verifier.calls.lock().unwrap().len(), 1);
+    let slot = provider
+        .verified
+        .lock()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap()
+        .clone();
+    if let Verification::Success(start, _) = &mut *slot.lock().await {
+        *start -= VERIFICATION_TTL;
+    } else {
+        panic!("expected a successful verification");
+    }
+    provider.verify_and_prepare(&body, None).await.unwrap();
+    assert_eq!(verifier.calls.lock().unwrap().len(), 2);
+    assert_eq!(
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.path() == "/chutes/chute/evidence")
+            .count(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn slow_verification_does_not_block_another_instance() {
+    let first = b64(&instance_keypair().1);
+    let second = b64(&instance_keypair().1);
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let verifier = Arc::new(RecordingVerifier {
+        pause_first: Some(barrier.clone()),
+        ..Default::default()
+    });
+    let (provider, _server) = fixture(&[("first", &first), ("second", &second)], verifier).await;
+    let body = json!({});
+    let (first_result, ()) =
+        tokio::join!(provider.verify_and_prepare(&body, Some(&first)), async {
+            barrier.wait().await;
+            let independent = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                provider.verify_and_prepare(&body, Some(&second)),
+            )
+            .await;
+            barrier.wait().await;
+            assert_eq!(independent.unwrap().unwrap().instance_id, "second");
+        });
+    assert_eq!(first_result.unwrap().instance_id, "first");
+}
+
+#[tokio::test]
+async fn evidence_429_is_shared_only_by_the_current_round() {
+    let key = b64(&instance_keypair().1);
+    let (provider, server) = fixture(&[("instance", &key)], Arc::default()).await;
+    Mock::given(method("GET"))
+        .and(path("/chutes/chute/evidence"))
+        .respond_with(ResponseTemplate::new(429))
+        .with_priority(1)
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    // Warm discovery and hold the empty slot so both calls join before the fetch.
+    provider.cached_chute_id().await.unwrap();
+    provider.discover_cached("chute", Some(&key)).await.unwrap();
+    let slot = VerificationSlot::default();
+    provider
+        .verified
+        .lock()
+        .unwrap()
+        .insert(("instance".into(), key.clone()), slot.clone());
+    let gate = slot.lock().await;
+    let body = json!({});
+    let (a, b, ()) = tokio::join!(biased;
+        provider.verify_and_prepare(&body, Some(&key)),
+        provider.verify_and_prepare(&body, Some(&key)),
+        async { assert_eq!(Arc::strong_count(&slot),4); drop(gate); }
+    );
+    for result in [a, b] {
+        assert!(matches!(
+            result,
+            Err(CompletionError::HttpError {
+                status_code: 429,
+                is_external: true,
+                ..
+            })
+        ));
+    }
+    provider
+        .verify_and_prepare(&body, Some(&key))
+        .await
+        .unwrap();
+    assert_eq!(
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.path() == "/chutes/chute/evidence")
+            .count(),
+        2
+    );
+}

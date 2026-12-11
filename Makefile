@@ -1,4 +1,4 @@
-.PHONY: help seed api dev build test test-unit test-integration lint fmt check-clippy check-fmt preflight clean
+.PHONY: help api dev build test test-unit test-integration lint fmt check-clippy check-fmt preflight clean
 
 help:
 	@echo "NEAR AI Cloud API - Development Commands"
@@ -7,7 +7,6 @@ help:
 	@echo "  make dev           Seed database and run API server (recommended)"
 	@echo ""
 	@echo "Setup & Database:"
-	@echo "  make seed          Seed data only (apply the schema first: make dev or scripts/apply-schema.sh)"
 	@echo ""
 	@echo "Running Services:"
 	@echo "  make api           Run the API server (port 3000)"
@@ -26,14 +25,6 @@ help:
 	@echo "Cleanup:"
 	@echo "  make clean         Remove build artifacts"
 
-## Database & Seeding
-
-# Seeds the database the API connects to. Seeding does not apply the schema: run `make dev`
-# (compose schema service) or scripts/apply-schema.sh first.
-seed:
-	@echo "Seeding..."
-	cargo run --bin seed -p database
-
 ## Services
 
 api:
@@ -50,9 +41,8 @@ dev:
 	@echo ""
 	docker compose up -d postgres
 	docker compose run --rm schema
-	$(MAKE) seed && \
 	echo "" && \
-	echo "Seed complete! Starting API server on http://localhost:3000" && \
+	echo "Starting API server on http://localhost:3000" && \
 	echo "  Documentation: http://localhost:3000/docs" && \
 	echo "  OpenAPI spec: http://localhost:3000/api-docs/openapi.json" && \
 	echo "" && \

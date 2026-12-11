@@ -99,6 +99,19 @@ struct State {
     tinfoil: Option<Setup<TinfoilRuntime>>,
 }
 
+impl State {
+    /// The skipped rows not yet warned about with this reason; forgets rows
+    /// that are no longer skipped.
+    fn newly_warned(&mut self, skipped: &HashMap<String, Skip>) -> Vec<(String, Skip)> {
+        self.warned.retain(|name, _| skipped.contains_key(name));
+        skipped
+            .iter()
+            .filter(|(name, skip)| self.warned.insert((*name).clone(), **skip) != Some(**skip))
+            .map(|(name, skip)| (name.clone(), *skip))
+            .collect()
+    }
+}
+
 /// Builds Chutes and Tinfoil providers from catalog rows and keeps the pool in
 /// step with them.
 pub(crate) struct Attested3pProviders {
@@ -269,6 +282,10 @@ impl Attested3pProviders {
             if state.live.contains_key(name) {
                 continue;
             }
+            // The row names who serves this model. Drop whatever else is
+            // registered under the name (a plain NEAR/external provider from
+            // before a retype) so exactly one provider serves it.
+            pool.unregister_provider(name).await;
             match self.build(&mut state, pool, name, served).await {
                 Ok(()) => {
                     state.live.insert(name.clone(), served.clone());
@@ -281,11 +298,8 @@ impl Attested3pProviders {
         }
 
         // One warning per (model, reason) until the state changes.
-        state.warned.retain(|name, _| skipped.contains_key(name));
-        for (name, skip) in &skipped {
-            if state.warned.insert(name.clone(), *skip) != Some(*skip) {
-                tracing::warn!(model = %name, "{}", skip.message());
-            }
+        for (name, skip) in state.newly_warned(&skipped) {
+            tracing::warn!(model = %name, "{}", skip.message());
         }
 
         if let Some(Setup::Ready(rt)) = &state.tinfoil {
@@ -405,6 +419,127 @@ mod tests {
         assert!(!pool.has_provider("m-ch").await);
     }
 
+    #[tokio::test]
+    async fn retyping_a_live_name_to_a_third_party_leaves_exactly_one_provider() {
+        use inference_providers::mock::MockProvider;
+        let (pool, p) = providers();
+        // The name is served by a plain (NEAR / external) provider.
+        pool.register_provider("m-ch".to_string(), Arc::new(MockProvider::new_accept_all()))
+            .await;
+        assert_eq!(pool.provider_count("m-ch").await, 1);
+        assert!(!pool.is_pinned("m-ch"));
+
+        // Its row is retyped to chutes: only the third-party provider serves.
+        p.reconcile_rows(&pool, vec![row("m-ch", "chutes", Some("org/a"), 1000)])
+            .await;
+        assert_eq!(pool.provider_count("m-ch").await, 1);
+        assert!(pool.is_pinned("m-ch"));
+        assert_eq!(p.served().await["m-ch"].source, ProviderSource::Chutes);
+
+        // Retyped back (row no longer returned as a third-party row): the
+        // third-party provider is gone and the pin cleared, so the regular
+        // discovery path can register the name again.
+        p.reconcile_rows(&pool, vec![]).await;
+        assert_eq!(pool.provider_count("m-ch").await, 0);
+        assert!(!pool.is_pinned("m-ch"));
+    }
+
+    #[tokio::test]
+    async fn a_tinfoil_row_is_served_through_reconcile_only_with_a_key() {
+        let rows = || vec![row("m-tin", "tinfoil", Some("org/m"), 8192)];
+        // No key: not served.
+        let (pool, p) = providers();
+        p.reconcile_rows(&pool, rows()).await;
+        assert!(!pool.has_provider("m-tin").await);
+        assert!(p.served().await.is_empty());
+
+        // With a key: served as Tinfoil with the row's declared context.
+        let cfg = ExternalProvidersConfig {
+            tinfoil_api_key: Some("tin_test".to_string()),
+            timeout_seconds: 5,
+            ..Default::default()
+        };
+        let pool = Arc::new(InferenceProviderPool::new(None, cfg.clone()));
+        let p = Attested3pProviders::new(
+            cfg,
+            crate::new_tinfoil_trust_handle(),
+            Arc::new(services::metrics::MockMetricsService),
+        );
+        p.reconcile_rows(&pool, rows()).await;
+        assert!(pool.has_provider("m-tin").await);
+        let served = p.served().await;
+        assert_eq!(served["m-tin"].source, ProviderSource::Tinfoil);
+        assert_eq!(served["m-tin"].ctx, 8192);
+        // Row gone: removed.
+        p.reconcile_rows(&pool, vec![]).await;
+        assert!(!pool.has_provider("m-tin").await);
+    }
+
+    #[tokio::test]
+    async fn a_skipped_row_is_warned_about_once_until_its_reason_changes() {
+        let mut state = State::default();
+        let skipped = |s| HashMap::from([("m".to_string(), s)]);
+        assert_eq!(
+            state.newly_warned(&skipped(Skip::NoUpstreamModel)),
+            vec![("m".to_string(), Skip::NoUpstreamModel)]
+        );
+        // Same reason on the next refresh: silent.
+        assert!(state
+            .newly_warned(&skipped(Skip::NoUpstreamModel))
+            .is_empty());
+        // A different reason warns again.
+        assert_eq!(
+            state.newly_warned(&skipped(Skip::BadContext)),
+            vec![("m".to_string(), Skip::BadContext)]
+        );
+        // Once fixed and later broken again, it warns again.
+        assert!(state.newly_warned(&HashMap::new()).is_empty());
+        assert_eq!(state.newly_warned(&skipped(Skip::BadContext)).len(), 1);
+    }
+
+    struct FlakySource {
+        rows: Vec<Attested3pRow>,
+        fail: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl services::inference_provider_pool::ExternalModelsSource for FlakySource {
+        async fn fetch_external_models(&self) -> Result<Vec<(String, serde_json::Value)>, String> {
+            Ok(vec![])
+        }
+        async fn fetch_inference_url_models(
+            &self,
+        ) -> Result<Vec<(String, String, Option<u32>)>, String> {
+            Ok(vec![])
+        }
+        async fn fetch_attested_3p_models(&self) -> Result<Vec<Attested3pRow>, String> {
+            if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                Err("catalog unavailable".to_string())
+            } else {
+                Ok(self.rows.clone())
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_catalog_read_keeps_the_live_providers() {
+        let (pool, p) = providers();
+        let p = Arc::new(p);
+        pool.set_attested_3p_reconciler(p.clone());
+        let source = FlakySource {
+            rows: vec![row("m-ch", "chutes", Some("org/a"), 1000)],
+            fail: false.into(),
+        };
+        pool.sync_attested_3p_providers(&source).await;
+        assert!(pool.has_provider("m-ch").await);
+
+        // The read fails: nothing is removed.
+        source.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        pool.sync_attested_3p_providers(&source).await;
+        assert!(pool.has_provider("m-ch").await);
+        assert_eq!(p.served().await.len(), 1);
+    }
+
     // --- settings load before consumers register ---
 
     use crate::cloud_platform::CloudPlatform;
@@ -470,7 +605,7 @@ mod tests {
 
     /// Runs the production startup helper against a cloud-platform serving `settings`, then
     /// verifies the recorded router (no compiled router pin) through a verifier that shares
-    /// the handle, as `register_tinfoil_with` wires it.
+    /// the handle, as `init_tinfoil_with` wires it.
     async fn first_verify_with(
         settings: serde_json::Value,
     ) -> Result<PinSource, TinfoilVerifyError> {

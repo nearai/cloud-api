@@ -33,7 +33,6 @@ fn chat_token_limits_are_normalized_before_dispatch() {
             Uuid::nil().to_string(),
             Uuid::nil(),
             Uuid::nil(),
-            false,
             0,
             "original-request-hash".to_string(),
             Some(body.clone()),
@@ -1549,7 +1548,6 @@ fn convert_forwards_penalties_into_extra() {
         "key".to_string(),
         Uuid::nil(),
         Uuid::nil(),
-        true,
         0,
         body_hash,
         Uuid::nil(),
@@ -1751,7 +1749,6 @@ fn text_completions_conversion_strips_internal_encryption_markers() {
         Uuid::new_v4().to_string(),
         Uuid::new_v4(),
         Uuid::new_v4(),
-        true,
         0,
         RequestBodyHash {
             hash: "0".repeat(64),

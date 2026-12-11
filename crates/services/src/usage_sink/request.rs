@@ -429,7 +429,6 @@ impl RequestUsage {
         let route = &self.facts.allowed.route;
         AdmittedRoute {
             candidates: route.iter().map(|c| (c.provider_type, c.limits)).collect(),
-            fallback: self.facts.allowed.dispatch.fallback_enabled,
         }
     }
 
@@ -605,9 +604,6 @@ pub struct AdmittedRoute {
         cloud_platform_events::ServedProviderType,
         cloud_platform_events::admit::RouteLimits,
     )>,
-    /// The admit answer's dispatch fields allow a fallback to the model's registered
-    /// fallback providers (the organization's setting).
-    pub fallback: bool,
 }
 
 impl AdmittedRoute {

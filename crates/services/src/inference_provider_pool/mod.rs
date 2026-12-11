@@ -370,9 +370,6 @@ pub struct ChatRoutingHints {
     /// `refine_context_requirement`). Providers whose max_context_tokens <
     /// this value are sorted after capable providers.
     pub estimated_tokens: Option<u32>,
-    /// Exclude providers explicitly registered as secondary fallbacks.
-    /// This does not affect load balancing or retries within the primary fleet.
-    pub fallback_disabled: bool,
     /// The requesting organization's scheduler priority
     /// (`organizations.request_priority`; negative = deprioritized). Defaults
     /// to `0`, today's behavior. Below `0`, the provider-attempt retry loop
@@ -397,7 +394,6 @@ impl Default for ChatRoutingHints {
         Self {
             prefix_hash: None,
             estimated_tokens: None,
-            fallback_disabled: false,
             request_priority: 0,
             long_context_allowed: true,
         }
@@ -514,9 +510,10 @@ pub trait ExternalModelsSource: Send + Sync {
 
     /// Fetch active rows whose `provider_type` is an attested third party
     /// (`chutes` / `tinfoil`). The row says who serves the model.
-    async fn fetch_attested_3p_models(&self) -> Result<Vec<Attested3pRow>, String> {
-        Ok(Vec::new())
-    }
+    ///
+    /// Required: a read failure must be an `Err` (the pool then keeps the live
+    /// providers); `Ok(vec![])` means "no active rows" and unregisters them all.
+    async fn fetch_attested_3p_models(&self) -> Result<Vec<Attested3pRow>, String>;
 }
 
 /// An active catalog row served by an attested third party.
@@ -1750,7 +1747,16 @@ impl InferenceProviderPool {
         }
     }
 
-    /// Check if a model has a registered provider
+    /// Number of providers registered for `model_name`.
+    pub async fn provider_count(&self, model_name: &str) -> usize {
+        let mappings = self.provider_mappings.read().await;
+        mappings
+            .model_to_providers
+            .get(model_name)
+            .map_or(0, Vec::len)
+    }
+
+    /// Whether any provider is registered for `model_name`.
     pub async fn has_provider(&self, model_name: &str) -> bool {
         let mappings = self.provider_mappings.read().await;
         mappings.model_to_providers.contains_key(model_name)
@@ -5259,12 +5265,10 @@ impl InferenceProviderPool {
         request: inference_providers::SystemOneRequest,
         request_hash: String,
         model_pub_key: Option<&str>,
-        fallback_disabled: bool,
         long_context_allowed: bool,
     ) -> Result<AttributedSystemOne, CompletionError> {
         self.reject_systemone_above_long_context_limit(&request, long_context_allowed)?;
         let hints = ChatRoutingHints {
-            fallback_disabled,
             long_context_allowed,
             ..Default::default()
         };
@@ -5995,7 +5999,6 @@ impl InferenceProviderPool {
         &self,
         model: &str,
         body: serde_json::Value,
-        fallback_enabled: bool,
     ) -> Result<
         (
             inference_providers::responses_raw::ResponsesRawResponse,
@@ -6004,14 +6007,7 @@ impl InferenceProviderPool {
         CompletionError,
     > {
         let providers = self
-            .get_providers_with_fallback(
-                model,
-                None,
-                &ChatRoutingHints {
-                    fallback_disabled: !fallback_enabled,
-                    ..Default::default()
-                },
-            )
+            .get_providers_with_fallback(model, None, &ChatRoutingHints::default())
             .await
             .ok_or_else(|| {
                 CompletionError::CompletionError("No native Responses provider".into())
@@ -14945,94 +14941,6 @@ mod tests {
             !served.provider_attribution.served_via_fallback,
             "a true Chutes-only model should not be labeled as NEAR fallback"
         );
-    }
-
-    #[tokio::test]
-    async fn disabled_policy_keeps_primary_peer_retry_and_single_provider_models() {
-        use inference_providers::mock::{MockProvider, RequestMatcher, ResponseTemplate};
-        use inference_providers::{CompletionError, ProviderTier};
-
-        let pool = InferenceProviderPool::new(None, ExternalProvidersConfig::default());
-        let model_id = "policy/primary-peers".to_string();
-        let first = Arc::new(MockProvider::new_accept_all().with_tier(ProviderTier::Near));
-        first
-            .set_error_override(Some(CompletionError::HttpError {
-                status_code: 503,
-                message: "first primary unavailable".to_string(),
-                is_external: true,
-            }))
-            .await;
-        let second = Arc::new(MockProvider::new_accept_all().with_tier(ProviderTier::Near));
-        second
-            .when(RequestMatcher::Any)
-            .respond_with(ResponseTemplate::new("served-by-primary-peer"))
-            .await;
-        let fallback = Arc::new(MockProvider::new_accept_all().with_tier(ProviderTier::Attested3p));
-        {
-            let mut mappings = pool.provider_mappings.write().await;
-            mappings.model_to_providers.insert(
-                model_id.clone(),
-                vec![
-                    first.clone() as Arc<InferenceProviderTrait>,
-                    second.clone() as Arc<InferenceProviderTrait>,
-                ],
-            );
-        }
-        pool.register_pinned_provider(
-            model_id.clone(),
-            fallback.clone() as Arc<InferenceProviderTrait>,
-            None,
-        )
-        .await;
-
-        let served = pool
-            .chat_completion_with_attribution_and_hints(
-                fallback_params(&model_id),
-                "primary-retry".to_string(),
-                ChatRoutingHints {
-                    fallback_disabled: true,
-                    ..Default::default()
-                },
-            )
-            .await
-            .expect("a primary peer should serve after another primary fails");
-        assert!(first.last_chat_params().await.is_some());
-        assert!(second.last_chat_params().await.is_some());
-        assert!(fallback.last_chat_params().await.is_none());
-        assert_eq!(
-            served.provider_attribution.served_provider_tier,
-            Some(crate::usage::ServedProviderTier::Near)
-        );
-
-        let single_pool = InferenceProviderPool::new(None, ExternalProvidersConfig::default());
-        let single_model = "policy/single-provider".to_string();
-        let only_provider =
-            Arc::new(MockProvider::new_accept_all().with_tier(ProviderTier::Attested3p));
-        only_provider
-            .when(RequestMatcher::Any)
-            .respond_with(ResponseTemplate::new("served-by-only-provider"))
-            .await;
-        single_pool
-            .register_pinned_provider(
-                single_model.clone(),
-                only_provider.clone() as Arc<InferenceProviderTrait>,
-                None,
-            )
-            .await;
-
-        let single = single_pool
-            .chat_completion_with_attribution_and_hints(
-                fallback_params(&single_model),
-                "single".to_string(),
-                ChatRoutingHints {
-                    fallback_disabled: true,
-                    ..Default::default()
-                },
-            )
-            .await
-            .expect("a model that has never had a primary peer remains directly usable");
-        assert!(only_provider.last_chat_params().await.is_some());
-        assert!(!single.provider_attribution.served_via_fallback);
     }
 
     #[tokio::test]

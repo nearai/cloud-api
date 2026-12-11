@@ -59,7 +59,6 @@ pub struct NativeResponsesContext {
     pub organization_id: Uuid,
     pub workspace_id: Uuid,
     pub api_key_id: Uuid,
-    pub fallback_enabled: bool,
 }
 
 #[derive(Debug)]
@@ -171,7 +170,7 @@ impl NativeResponsesService {
         let stream = body["stream"] == true;
         let (upstream, attribution) = self
             .inference_provider_pool
-            .responses_raw(&model.model_name, body, context.fallback_enabled)
+            .responses_raw(&model.model_name, body)
             .await
             .map_err(|error| match error {
                 CompletionError::Admission { status_code, .. } => {

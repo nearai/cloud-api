@@ -76,7 +76,7 @@ async fn a_native_attempt_past_the_candidates_timeout_ends() {
 
     let responses = with_request_usage(
         Some(usage.clone()),
-        pool.responses_raw("native/held", json!({"store": false}), true),
+        pool.responses_raw("native/held", json!({"store": false})),
     )
     .await;
     assert!(

@@ -11,10 +11,9 @@ use super::registry::SettingKey;
 /// switched off.
 ///
 /// A change served by cloud-platform takes effect on every instance at its
-/// next runtime-config poll (there is no cross-instance push). Per-org
-/// `fallback_disabled` is NOT a substitute: it only excludes registered
-/// fallback providers for that organization, not standalone primaries or
-/// attestation reports.
+/// next runtime-config poll (there is no cross-instance push). A per-org
+/// fallback setting is NOT a substitute: it does not gate third-party providers
+/// or attestation reports.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Attested3pSettings {
     pub disabled_sources: DisabledSources,

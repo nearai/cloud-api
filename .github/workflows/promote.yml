@@ -4,10 +4,6 @@ permissions:
   contents: write
 
 on:
-  schedule:
-    # 00:00 UTC Tue-Sat = 16:00 Pacific standard time Mon-Fri (17:00 during
-    # daylight time) — promote frozen :staging → :prod
-    - cron: "0 0 * * 2-6"
   workflow_dispatch:
     inputs:
       target:
@@ -37,9 +33,7 @@ env:
 jobs:
   tag-prod:
     name: Promote → :prod
-    if: >-
-      github.event_name == 'schedule' ||
-      (github.event_name == 'workflow_dispatch' && inputs.target == 'prod')
+    if: github.event_name == 'workflow_dispatch' && inputs.target == 'prod'
     runs-on: ubuntu-latest
     environment: production
     steps:

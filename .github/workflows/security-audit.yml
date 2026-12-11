@@ -49,7 +49,7 @@ jobs:
       # Install the prebuilt cargo-deny binary from GitHub releases instead of
       # EmbarkStudios/cargo-deny-action, which builds a container from an
       # unauthenticated Docker Hub pull and fails on Docker Hub's rate limit.
-      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
           tool: cargo-deny@0.20.2
       - name: Run cargo deny advisories

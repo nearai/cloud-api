@@ -135,27 +135,6 @@ pub async fn image_generations(
         request.response_format.clone()
     };
 
-    // For E2EE v4 the inner `n` (1..=10) is encrypted, so reserve the maximum
-    // allowed count conservatively and settle against actual `usage.images`.
-    let reservation_n = if encryption_headers.is_e2ee_v4() {
-        Some(10)
-    } else {
-        request.n
-    };
-    let features = services::usage::budget::UsageFeatures::measure_json(
-        services::usage::InferenceType::ImageGeneration,
-        &serde_json::json!({"n": reservation_n}),
-    );
-    let budget = match crate::routes::common::usage_execution(
-        &app_state,
-        &api_key,
-        model.id,
-        features.with_model(&model),
-    ) {
-        Ok(budget) => budget,
-        Err(response) => return response.into_response(),
-    };
-
     // Convert API request to provider params
     let mut extra = std::collections::HashMap::new();
     insert_encryption_headers(&encryption_headers, &mut extra);
@@ -175,12 +154,9 @@ pub async fn image_generations(
     };
 
     // Call the inference provider pool
-    match budget
-        .run(
-            app_state
-                .inference_provider_pool
-                .image_generation_with_attribution(params, body_hash.hash.clone()),
-        )
+    match app_state
+        .inference_provider_pool
+        .image_generation_with_attribution(params, body_hash.hash.clone())
         .await
     {
         Ok(attributed_response) => {
@@ -191,12 +167,6 @@ pub async fn image_generations(
                 if let Err(err) = crate::routes::common::require_v4_encrypted_response_bytes(
                     &response_with_bytes.raw_bytes,
                 ) {
-                    services::usage::budget::unknown_outcome(
-                        app_state.usage_service.as_ref(),
-                        api_key.organization.id.0,
-                        budget.id().await.ok().flatten(),
-                    )
-                    .await;
                     return err.into_response();
                 }
             }
@@ -232,12 +202,6 @@ pub async fn image_generations(
                 }
             };
             if let Err(response) = billing::require_positive_units(image_count) {
-                services::usage::budget::unknown_outcome(
-                    app_state.usage_service.as_ref(),
-                    organization_id,
-                    budget.id().await.ok().flatten(),
-                )
-                .await;
                 return response;
             }
             let provider_request_id = response_with_bytes.response.id.clone();
@@ -270,7 +234,6 @@ pub async fn image_generations(
                 inference_type: services::usage::InferenceType::ImageGeneration,
             });
             usage_request.inference_id = Some(inference_id);
-            usage_request.budget_id = budget.id().await.ok().flatten();
             // Store attestation signature for image generation (same pattern as chat
             // completions), with the usage record kept first so a client that leaves
             // during the write does not lose it.
@@ -678,20 +641,6 @@ pub async fn image_edits(
         request.response_format.clone()
     };
 
-    let features = services::usage::budget::UsageFeatures::measure_json(
-        services::usage::InferenceType::ImageEdit,
-        &serde_json::json!({}),
-    );
-    let budget = match crate::routes::common::usage_execution(
-        &app_state,
-        &api_key,
-        model.id,
-        features.with_model(&model),
-    ) {
-        Ok(budget) => budget,
-        Err(response) => return response.into_response(),
-    };
-
     // Convert API request to provider params
     let params = inference_providers::ImageEditParams {
         model: request.model.clone(),
@@ -702,12 +651,9 @@ pub async fn image_edits(
     };
 
     // Call the inference provider pool
-    match budget
-        .run(
-            app_state
-                .inference_provider_pool
-                .image_edit_with_attribution(params, body_hash.hash.clone()),
-        )
+    match app_state
+        .inference_provider_pool
+        .image_edit_with_attribution(params, body_hash.hash.clone())
         .await
     {
         Ok(attributed_response) => {
@@ -744,12 +690,6 @@ pub async fn image_edits(
                 }
             };
             if let Err(response) = billing::require_positive_units(image_count) {
-                services::usage::budget::unknown_outcome(
-                    app_state.usage_service.as_ref(),
-                    organization_id,
-                    budget.id().await.ok().flatten(),
-                )
-                .await;
                 return response;
             }
             let provider_request_id = response_with_bytes.response.id.clone();
@@ -782,7 +722,6 @@ pub async fn image_edits(
                 inference_type: services::usage::InferenceType::ImageEdit,
             });
             usage_request.inference_id = Some(inference_id);
-            usage_request.budget_id = budget.id().await.ok().flatten();
             // Store attestation signature for image edit (same pattern as image generation)
             if let Err(response) = sign_and_record_usage(
                 app_state.attestation_service.clone(),

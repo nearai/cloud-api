@@ -1,27 +1,12 @@
-use super::{overflow, InferenceType, UsageError, UsageEstimate};
+//! Content-free request counts, and the public error type of a refused request.
+use super::{InferenceType, UsageError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-enum OutputLimit {
-    #[default]
-    Unknown,
-    Requested,
-    Verified,
-}
-
-/// Counts computed locally where the request is already visible. No content crosses admission.
+/// Counts computed locally where the request is already visible. They carry no content.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UsageFeatures {
-    // Local extraction failures are interpreted only after resolving the admission policy.
-    #[serde(skip)]
-    measurement_failed: bool,
-    /// Local chat metadata only. Remote admission callers cannot assert a provider cap.
-    #[serde(skip)]
-    output_limit: OutputLimit,
-    #[serde(skip)]
-    pub(in crate::usage) pricing: Option<super::ModelPricing>,
     pub inference_type: InferenceType,
     pub text_bytes: u64,
     pub token_ids: u64,
@@ -44,40 +29,6 @@ pub struct UsageFeatures {
 }
 
 impl UsageFeatures {
-    /// Reuse the authenticated model lookup; prices supplied over the wire are never trusted.
-    pub fn with_model(mut self, model: &crate::models::ModelWithPricing) -> Self {
-        self.pricing = Some(super::ModelPricing {
-            id: model.id,
-            model_name: model.model_name.clone(),
-            input_cost_per_token: model.input_cost_per_token,
-            output_cost_per_token: model.output_cost_per_token,
-            cost_per_image: model.cost_per_image,
-            cache_read_cost_per_token: model.cache_read_cost_per_token,
-            text_pricing: model.text_pricing.clone(),
-        });
-        if !matches!(model.output_modalities.as_deref(), Some([modality]) if modality == "text") {
-            self.output_limit = OutputLimit::Unknown;
-        }
-        self.with_model_output(model.max_output_length)
-    }
-
-    pub fn measure_chat(params: &inference_providers::ChatCompletionParams) -> Self {
-        Self::measured(InferenceType::ChatCompletion, Self::from_chat(params))
-    }
-
-    pub fn measure_json(kind: InferenceType, body: &Value) -> Self {
-        Self::measured(kind, Self::from_json(kind, body))
-    }
-
-    fn measured(kind: InferenceType, result: Result<Self, UsageError>) -> Self {
-        result.unwrap_or_else(|_| {
-            let mut features = Self::from_json(kind, &Value::Null)
-                .expect("empty metadata has valid default counts");
-            features.measurement_failed = true;
-            features
-        })
-    }
-
     /// Walk borrowed chat content so estimation does not duplicate inline media payloads.
     pub fn from_chat(
         params: &inference_providers::ChatCompletionParams,
@@ -155,30 +106,6 @@ impl UsageFeatures {
             Some(Value::Object(items)) => items.len().max(1) as u64,
             _ => 1,
         };
-        // Start with plain text and a single generation. Unknown request extensions may
-        // affect the upstream generation limit, modality, or encryption semantics.
-        if params
-            .max_completion_tokens
-            .or(params.max_tokens)
-            .is_some_and(|limit| limit > 0)
-            && params.n.unwrap_or(1) == 1
-            && params.tools.is_none()
-            && params.tool_choice.is_none()
-            && params.modalities.is_none()
-            && params.messages.iter().all(|msg| {
-                msg.content.as_ref().is_some_and(Value::is_string) && msg.tool_calls.is_none()
-            })
-            && params.extra.iter().all(|(key, value)| match key.as_str() {
-                "chat_template_kwargs" => value.as_object().is_some_and(|kwargs| {
-                    kwargs.iter().all(|(key, value)| {
-                        matches!(key.as_str(), "thinking" | "enable_thinking") && value.is_boolean()
-                    })
-                }),
-                _ => false,
-            })
-        {
-            features.output_limit = OutputLimit::Requested;
-        }
         if let Some(tools) = &params.tools {
             features.count_schema(tools)?;
         }
@@ -196,26 +123,6 @@ impl UsageFeatures {
             features.count_schema(value)?;
         }
         Ok(features)
-    }
-
-    pub(super) fn select_provider(&mut self, source: Option<inference_providers::ProviderSource>) {
-        // A catalog maximum may cap the estimate without being sent to the engine.
-        let quoted_full_limit = self
-            .model_output_tokens
-            .zip(self.requested_output_tokens)
-            .is_none_or(|(catalog, requested)| requested <= catalog);
-        if self.output_limit == OutputLimit::Requested
-            && source == Some(inference_providers::ProviderSource::Vllm)
-            && quoted_full_limit
-        {
-            self.output_limit = OutputLimit::Verified;
-        } else {
-            self.output_limit = OutputLimit::Unknown;
-        }
-    }
-
-    pub(super) fn has_verified_output_limit(&self) -> bool {
-        self.output_limit == OutputLimit::Verified
     }
 
     fn count_schema(&mut self, value: &impl Serialize) -> Result<(), UsageError> {
@@ -251,9 +158,6 @@ impl UsageFeatures {
                 .transpose()
         };
         let mut features = Self {
-            measurement_failed: false,
-            output_limit: OutputLimit::Unknown,
-            pricing: None,
             inference_type: kind,
             text_bytes: 0,
             token_ids: 0,
@@ -396,86 +300,22 @@ impl UsageFeatures {
         }
         Ok(())
     }
+}
 
-    pub fn estimate(&self) -> Result<UsageEstimate, UsageError> {
-        if self.measurement_failed {
-            return Err(UsageError::ValidationError(
-                "Cannot estimate request metadata".into(),
-            ));
+fn overflow() -> UsageError {
+    UsageError::CostCalculationOverflow("usage count overflow".into())
+}
+
+pub fn admission_error_type(status: u16, message: &str) -> &'static str {
+    match status {
+        400 => "invalid_request_error",
+        402 if message.starts_with("Limit exceeded: API key spend limit exceeded.") => {
+            "api_key_limit_exceeded"
         }
-        if self.executions == 0
-            || self.batch_items == 0
-            || self.choices == 0
-            || self.requested_images == 0
-        {
-            return Err(UsageError::ValidationError(
-                "zero execution multiplier".into(),
-            ));
-        }
-        let policy = super::policy::ESTIMATE_POLICY;
-        let mul = |a: u64, b: u64| a.checked_mul(b).ok_or_else(overflow);
-        let generations = mul(mul(self.batch_items, self.choices)?, self.executions)?;
-        let mut input = self.text_bytes.div_ceil(u64::from(policy.bytes_per_token));
-        for units in [
-            self.token_ids,
-            mul(self.images, policy.image_input_tokens as u64)?,
-            mul(self.audio, policy.audio_input_tokens as u64)?,
-            mul(self.video, policy.video_input_tokens as u64)?,
-            mul(self.unknown_media, policy.unknown_input_tokens as u64)?,
-            32,
-        ] {
-            input = input.checked_add(units).ok_or_else(overflow)?;
-        }
-        input = mul(input, mul(self.choices, self.executions)?)?;
-        let fallback_output = self
-            .model_output_tokens
-            .unwrap_or(policy.default_output_tokens as u64);
-        // This caps only the quote. The provider still receives the original request.
-        let requested_output = self.requested_output_tokens.unwrap_or(fallback_output);
-        let mut output = mul(
-            requested_output.min(self.model_output_tokens.unwrap_or(requested_output)),
-            generations,
-        )?;
-        let mut images = 0;
-        match self.inference_type {
-            InferenceType::ImageGeneration | InferenceType::ImageEdit => {
-                input = 0;
-                output = 0;
-                images = mul(self.requested_images, self.executions)?;
-            }
-            InferenceType::AudioTranscription => {
-                input = mul(
-                    self.audio_duration_seconds
-                        .filter(|seconds| *seconds > 0)
-                        .unwrap_or(policy.default_audio_seconds as u64)
-                        .max(
-                            self.media_bytes
-                                .div_ceil(u64::from(policy.audio_bytes_per_second)),
-                        ),
-                    self.executions,
-                )?;
-                output = 0;
-            }
-            InferenceType::Decisions => {
-                output = mul(
-                    mul(self.questions.max(1), policy.decision_output_tokens as u64)?,
-                    self.executions,
-                )?;
-            }
-            InferenceType::ChatCompletion | InferenceType::ChatCompletionStream => {}
-            _ => {
-                return Err(UsageError::ValidationError(
-                    "admission is unavailable for this inference type".into(),
-                ))
-            }
-        }
-        Ok(UsageEstimate {
-            features: self.clone(),
-            input_units: i32::try_from(input).map_err(|_| overflow())?,
-            output_tokens: i32::try_from(output).map_err(|_| overflow())?,
-            images: i32::try_from(images).map_err(|_| overflow())?,
-            policy,
-        })
+        402 => "insufficient_credits",
+        403 => "permission_error",
+        429 => "rate_limit_exceeded",
+        _ => "service_overloaded",
     }
 }
 
@@ -513,48 +353,6 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn estimates_do_not_modify_requests_or_fetch_media() {
-        for body in [
-            json!({"messages":[{"role":"user","content":"hi"}]}),
-            json!({"messages":[{"content":[{"type":"image_url","image_url":{"url":"https://example.invalid/image"}}]}],"max_tokens":42}),
-            json!({"prompt":[[1,2],[3,4]],"best_of":3,"max_tokens":8}),
-        ] {
-            let before = body.clone();
-            let features = UsageFeatures::from_json(InferenceType::ChatCompletion, &body).unwrap();
-            let estimate = features.estimate().unwrap();
-            assert!(estimate.input_units > 0 && estimate.output_tokens > 0);
-            assert_eq!(body, before);
-            if body.get("max_tokens").is_none() {
-                assert_eq!(estimate.output_tokens, 4096);
-            }
-        }
-    }
-
-    #[test]
-    fn media_and_decisions_use_their_existing_billing_units() {
-        for (kind, body, bytes, expected) in [
-            (InferenceType::ImageGeneration, json!({"n":3}), 0, (0, 0, 3)),
-            (
-                InferenceType::AudioTranscription,
-                json!({}),
-                1024 * 90,
-                (90, 0, 0),
-            ),
-            (
-                InferenceType::Decisions,
-                json!({"state":"abc","questions":[{},{}]}),
-                0,
-                (33, 256, 0),
-            ),
-        ] {
-            let mut features = UsageFeatures::from_json(kind, &body).unwrap();
-            features.media_bytes = bytes;
-            let e = features.estimate().unwrap();
-            assert_eq!((e.input_units, e.output_tokens, e.images), expected);
-        }
-    }
-
-    #[test]
     fn schema_keys_and_media_named_properties_count_as_model_input() {
         use serde_json::json;
         // Large keys and "data"/"id" properties used to be omitted by the media walker.
@@ -576,64 +374,5 @@ mod tests {
             assert_eq!((features.images, features.unknown_media), (0, 0));
             assert_eq!(body, original, "estimation must not alter inference");
         }
-    }
-
-    #[test]
-    fn measured_audio_duration_prevents_compressed_uploads_from_under_reserving() {
-        let mut features =
-            UsageFeatures::from_json(InferenceType::AudioTranscription, &json!({})).unwrap();
-        features.media_bytes = 1024;
-        for (duration, expected) in [(None, 60), (Some(2), 2), (Some(3600), 3600)] {
-            features.audio_duration_seconds = duration;
-            assert_eq!(features.estimate().unwrap().input_units, expected);
-        }
-        let mut legacy = serde_json::to_value(&features).unwrap();
-        legacy
-            .as_object_mut()
-            .unwrap()
-            .remove("audio_duration_seconds");
-        assert!(serde_json::from_value::<UsageFeatures>(legacy)
-            .unwrap()
-            .audio_duration_seconds
-            .is_none());
-    }
-
-    #[test]
-    fn overflow_fails_closed() {
-        let mut features =
-            UsageFeatures::from_json(InferenceType::ChatCompletion, &json!({})).unwrap();
-        features.executions = u64::MAX;
-        assert!(features.estimate().is_err());
-    }
-
-    #[test]
-    fn output_quote_respects_catalog_cap_without_changing_request_or_zero_limit() {
-        for (request, cap, expected) in [
-            (None, Some(128000), 128000),
-            (Some(u64::MAX), Some(8192), 8192),
-            (Some(0), Some(8192), 0),
-            (None, Some(1000), 1000),
-        ] {
-            let body = json!({"max_tokens":request});
-            let features = UsageFeatures::from_json(InferenceType::ChatCompletion, &body)
-                .unwrap()
-                .with_model_output(cap);
-            assert_eq!(features.estimate().unwrap().output_tokens, expected);
-            assert_eq!(features.requested_output_tokens, request);
-            assert_eq!(body["max_tokens"], json!(request));
-        }
-    }
-
-    #[test]
-    fn transcription_measurement_never_reduces_the_byte_floor() {
-        let mut features =
-            UsageFeatures::from_json(InferenceType::AudioTranscription, &json!({})).unwrap();
-        features.media_bytes = 120 * 1024 + 1;
-        for duration in [None, Some(0), Some(2), Some(120)] {
-            features.audio_duration_seconds = duration;
-            assert_eq!(features.estimate().unwrap().input_units, 121);
-        }
-        features.audio_duration_seconds = Some(3600);
-        assert_eq!(features.estimate().unwrap().input_units, 3600);
     }
 }

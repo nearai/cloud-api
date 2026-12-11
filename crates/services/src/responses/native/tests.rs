@@ -369,10 +369,6 @@ impl ScriptedUsage {
 
 #[async_trait::async_trait]
 impl UsageServiceTrait for ScriptedUsage {
-    async fn mark_budget_unknown(&self, _org: Uuid, _id: Uuid) -> Result<(), UsageError> {
-        self.unknown_notices.fetch_add(1, Ordering::SeqCst);
-        Ok(())
-    }
     async fn record_usage(
         &self,
         request: RecordUsageServiceRequest,
@@ -404,7 +400,6 @@ impl UsageServiceTrait for ScriptedUsage {
         _api_key_id: Uuid,
         _request: RecordUsageApiRequest,
         _discount: Option<UsageDiscount>,
-        _admission_id: Option<Uuid>,
     ) -> Result<UsageLogEntry, UsageError> {
         unreachable!("native Responses records usage directly")
     }
@@ -422,7 +417,6 @@ impl UsageServiceTrait for ScriptedUsage {
 
 fn billing(usage: &Arc<ScriptedUsage>, inference_type: InferenceType) -> Billing {
     Billing {
-        budget_id: Some(Uuid::new_v4()),
         usage_service: usage.clone(),
         attestation_service: Arc::new(crate::test_utils::MockAttestationService),
         inference_id: Uuid::new_v4(),
@@ -1018,7 +1012,6 @@ async fn interrupted_stream_bills_observed_usage_against_its_reservation() {
         StopReason::ClientDisconnect,
     ] {
         let usage = Arc::new(CapturingUsageService::new());
-        let budget_id = Uuid::new_v4();
         let response = json!({"type":"response.in_progress","response":{
             "id":"resp_partial","status":"in_progress",
             "usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15,
@@ -1031,7 +1024,6 @@ async fn interrupted_stream_bills_observed_usage_against_its_reservation() {
             )));
         }
         let billing = Billing {
-            budget_id: Some(budget_id),
             usage_service: usage.clone(),
             attestation_service: Arc::new(MockAttestationService),
             inference_id: Uuid::new_v4(),
@@ -1071,7 +1063,6 @@ async fn interrupted_stream_bills_observed_usage_against_its_reservation() {
         let records = usage.get_requests();
         assert_eq!(records.len(), 1);
         let recorded = &records[0];
-        assert_eq!(recorded.budget_id, Some(budget_id));
         assert_eq!(recorded.input_tokens, 10);
         assert_eq!(recorded.output_tokens, 5);
         assert_eq!(recorded.cache_read_tokens, 2);
@@ -1085,7 +1076,6 @@ async fn a_queue_sink_response_publishes_under_the_billing_id_it_returns() {
     let installed = crate::usage_sink::test_support::install_sink(3);
     let usage = ScriptedUsage::new(WriteOutcome::Succeed);
     let mut billing = billing(&usage, InferenceType::ChatCompletion);
-    billing.budget_id = None;
     let ticket = crate::usage_sink::test_support::test_ticket(&installed);
     billing.organization_id = crate::usage_sink::test_support::ORG;
     billing.inference_id = ticket.request_id();
@@ -1115,7 +1105,6 @@ async fn a_queue_sink_response_fails_when_the_publish_is_exhausted() {
         .store(10, std::sync::atomic::Ordering::SeqCst);
     let usage = ScriptedUsage::new(WriteOutcome::Succeed);
     let mut billing = billing(&usage, InferenceType::ChatCompletion);
-    billing.budget_id = None;
     installed
         .sink
         .spill_down

@@ -221,40 +221,6 @@ impl std::fmt::Display for StopReason {
 
 #[async_trait::async_trait]
 pub trait UsageServiceTrait: Send + Sync {
-    fn measure_admission(&self, _organization_id: Uuid) -> bool {
-        true
-    }
-
-    /// Stop counting an abandoned attempt as running while temporarily retaining its funding.
-    async fn mark_budget_unknown(
-        &self,
-        _organization_id: Uuid,
-        _id: Uuid,
-    ) -> Result<(), UsageError> {
-        Err(UsageError::InternalError(
-            "unknown budget outcome is unavailable".into(),
-        ))
-    }
-
-    /// Release only an attempt known not to have reached upstream execution.
-    async fn release_budget(&self, _organization_id: Uuid, _id: Uuid) -> Result<(), UsageError> {
-        Err(UsageError::InternalError(
-            "budget release is unavailable".into(),
-        ))
-    }
-
-    /// Reserve an immutable local estimate and claim this execution exactly once.
-    async fn admit(
-        &self,
-        _identity: BillingIdentity,
-        _features: super::budget::UsageFeatures,
-    ) -> Result<Option<Uuid>, UsageError> {
-        Err(UsageError::InternalError(
-            "monetary admission is unavailable".into(),
-        ))
-    }
-
-    /// Record usage after an API call completes
     async fn record_usage(
         &self,
         request: RecordUsageServiceRequest,
@@ -270,7 +236,6 @@ pub trait UsageServiceTrait: Send + Sync {
         api_key_id: Uuid,
         request: RecordUsageApiRequest,
         discount: Option<UsageDiscount>,
-        admission_id: Option<Uuid>,
     ) -> Result<UsageLogEntry, UsageError>;
 
     /// Check if organization can make an API call (pre-flight check)
@@ -438,8 +403,6 @@ pub struct CacheWriteBilling {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct RecordUsageServiceRequest {
-    /// Monetary reservation, distinct from the public provider-derived inference id.
-    pub budget_id: Option<Uuid>,
     pub organization_id: Uuid,
     pub workspace_id: Uuid,
     pub api_key_id: Uuid,
@@ -517,7 +480,6 @@ impl RecordUsageServiceRequest {
             model_id,
         } = identity;
         Self {
-            budget_id: None,
             organization_id,
             workspace_id,
             api_key_id,

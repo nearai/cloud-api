@@ -1,9 +1,7 @@
-pub mod budget;
+mod features;
 pub mod ports;
 mod pricing;
 pub mod provider_attribution;
-#[cfg(test)]
-mod record_usage_tests;
 pub mod reporting;
 pub mod text_pricing;
 
@@ -16,6 +14,7 @@ use crate::metrics::{
     },
     MetricsServiceTrait,
 };
+pub use features::{admission_error_type, UsageFeatures};
 pub use ports::*;
 pub use provider_attribution::*;
 pub use reporting::*;
@@ -223,9 +222,6 @@ impl UsageServiceImpl {
         &self,
         request: RecordUsageServiceRequest,
     ) -> Result<UsageLogEntry, UsageError> {
-        if request.budget_id.is_some() {
-            budget::validate_actual(&request)?;
-        }
         let model = self
             .model_repository
             .get_model_by_id(request.model_id)
@@ -243,14 +239,6 @@ impl UsageServiceImpl {
             service_tier,
             context_band,
         } = pricing::price_usage(&request, &model, self.metrics_service.as_ref())?;
-
-        let billing_details = if let Some(id) = request.budget_id {
-            let mut details = billing_details.unwrap_or_else(|| serde_json::json!({}));
-            details["budget_reservation_id"] = serde_json::json!(id);
-            Some(details)
-        } else {
-            billing_details
-        };
 
         // Create database request with model UUID and name (denormalized).
         // Note: `cache_read_tokens` is persisted for observability across all inference types,
@@ -289,7 +277,6 @@ impl UsageServiceImpl {
             dedupe_on_conflict: request.dedupe_on_conflict,
         };
 
-        // Actual usage and release of its hold commit in the same ledger transaction.
         let log = self
             .usage_repository
             .record_usage(db_request)
@@ -361,31 +348,11 @@ impl UsageServiceImpl {
 
 #[async_trait::async_trait]
 impl UsageServiceTrait for UsageServiceImpl {
-    /// Nothing is measured for a hold that is never placed.
-    fn measure_admission(&self, _organization_id: Uuid) -> bool {
-        false
-    }
-
-    /// An inference request is admitted without a hold.
-    async fn admit(
-        &self,
-        _identity: BillingIdentity,
-        _bounds: budget::UsageFeatures,
-    ) -> Result<Option<Uuid>, UsageError> {
-        Ok(None)
-    }
-
     async fn record_usage(
         &self,
         request: RecordUsageServiceRequest,
     ) -> Result<UsageLogEntry, UsageError> {
-        let organization_id = request.organization_id;
-        let budget_id = request.budget_id;
-        let result = self.record_usage_inner(request).await;
-        if result.is_err() {
-            budget::unknown_outcome(self, organization_id, budget_id).await;
-        }
-        result
+        self.record_usage_inner(request).await
     }
 
     /// Record usage from the public API endpoint.
@@ -397,7 +364,6 @@ impl UsageServiceTrait for UsageServiceImpl {
         api_key_id: Uuid,
         request: RecordUsageApiRequest,
         discount: Option<UsageDiscount>,
-        admission_id: Option<Uuid>,
     ) -> Result<UsageLogEntry, UsageError> {
         let (
             model_name,
@@ -596,7 +562,6 @@ impl UsageServiceTrait for UsageServiceImpl {
         // Internal metrics (ttft_ms, avg_itl_ms, stop_reason) are not exposed
         // via the public API — they are populated only by the inference pipeline.
         let service_request = RecordUsageServiceRequest {
-            budget_id: admission_id,
             input_tokens,
             output_tokens,
             cache_read_tokens,

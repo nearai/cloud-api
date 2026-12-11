@@ -228,7 +228,7 @@ impl From<CompletionError> for crate::models::ErrorResponse {
                 status_code,
                 message,
             } => {
-                let kind = services::usage::budget::admission_error_type(status_code, &message);
+                let kind = services::usage::admission_error_type(status_code, &message);
                 ErrorResponse::new(message, kind.into())
             }
             CompletionError::ProviderError {

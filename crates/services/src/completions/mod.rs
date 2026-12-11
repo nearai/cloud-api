@@ -121,7 +121,6 @@ where
     metrics_service: Arc<dyn MetricsServiceTrait>,
     // IDs for usage tracking (database) and tracing
     request_id: Uuid,
-    budget_id: Option<Uuid>,
     organization_id: Uuid,
     workspace_id: Uuid,
     api_key_id: Uuid,
@@ -354,11 +353,6 @@ where
                     );
                 }
             }
-            crate::usage::budget::spawn_unknown_outcome(
-                self.usage_service.clone(),
-                organization_id,
-                self.budget_id,
-            );
         };
 
         let (
@@ -448,7 +442,6 @@ where
                 .map(crate::usage::database_row_id)
                 .unwrap_or_else(Uuid::new_v4),
         };
-        let budget_id = self.budget_id;
 
         // Create span with full context for async task
         let span = tracing::info_span!(
@@ -465,11 +458,6 @@ where
         let last_error = self.last_error.clone();
         let response_id = self.response_id.clone();
         let usage_service = self.usage_service.clone();
-        let mut outcome = crate::usage::budget::OutcomeGuard::new(
-            usage_service.clone(),
-            organization_id,
-            budget_id,
-        );
         let metrics_service = self.metrics_service.clone();
         let ttft_ms = self.ttft_ms;
 
@@ -562,7 +550,6 @@ where
                         )
                     });
                     let usage_request = RecordUsageServiceRequest {
-                        budget_id,
                         input_tokens,
                         output_tokens,
                         cache_read_tokens,
@@ -577,7 +564,7 @@ where
                         stop_reason,
                         response_id,
                         provider_attribution,
-                        // The durable reservation, not a reused provider id, deduplicates settlement.
+                        // Written once per served request: a provider id seen before is not a retry.
                         dedupe_on_conflict: false,
                         ..RecordUsageServiceRequest::base(
                             crate::usage::BillingIdentity {
@@ -599,7 +586,6 @@ where
                                 &model_name,
                             )
                             .await?;
-                            outcome.disarm();
                             Ok(())
                         }
                         .instrument(write_span),
@@ -2036,7 +2022,6 @@ impl CompletionServiceImpl {
         &self,
         llm_stream: StreamingResult,
         request_id: Uuid,
-        budget_id: Option<Uuid>,
         organization_id: Uuid,
         workspace_id: Uuid,
         api_key_id: Uuid,
@@ -2074,7 +2059,6 @@ impl CompletionServiceImpl {
             usage_service: self.usage_service.clone(),
             metrics_service: self.metrics_service.clone(),
             request_id,
-            budget_id,
             organization_id,
             workspace_id,
             api_key_id,
@@ -2305,19 +2289,6 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
             self.legacy_session_affinity_secret,
         );
 
-        let features =
-            crate::usage::budget::UsageFeatures::measure_chat(&chat_params).with_model(&model);
-        let budget = crate::usage::budget::BudgetExecution::new(
-            self.usage_service.clone(),
-            crate::usage::BillingIdentity {
-                organization_id,
-                workspace_id: request.workspace_id,
-                api_key_id,
-                model_id: model.id,
-            },
-            features,
-        );
-
         let provider_start_time = Instant::now();
 
         // Compute routing hints from the request messages for adaptive load balancing.
@@ -2333,14 +2304,12 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
         };
 
         // Get the LLM stream
-        let attributed_stream = match budget
-            .run(
-                self.inference_provider_pool
-                    .chat_completion_stream_with_attribution(
-                        chat_params,
-                        request.body_hash.clone(),
-                        routing_hints,
-                    ),
+        let attributed_stream = match self
+            .inference_provider_pool
+            .chat_completion_stream_with_attribution(
+                chat_params,
+                request.body_hash.clone(),
+                routing_hints,
             )
             .await
         {
@@ -2379,10 +2348,6 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
             .handle_stream_with_context(
                 llm_stream,
                 request_id,
-                budget
-                    .id()
-                    .await
-                    .map_err(crate::usage::budget::service_error)?,
                 organization_id,
                 workspace_id,
                 api_key_id,
@@ -2567,35 +2532,20 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
             self.legacy_session_affinity_secret,
         );
 
-        let features =
-            crate::usage::budget::UsageFeatures::measure_chat(&chat_params).with_model(&model);
-        let budget = crate::usage::budget::BudgetExecution::new(
-            self.usage_service.clone(),
-            crate::usage::BillingIdentity {
-                organization_id,
-                workspace_id: request.workspace_id,
-                api_key_id,
-                model_id: model.id,
-            },
-            features,
-        );
-
         let provider_start_time = Instant::now();
         // Read before `chat_params` moves into the call below.
         let request_priority = chat_params.request_priority;
-        let result = budget
-            .run(
-                self.inference_provider_pool
-                    .chat_completion_with_attribution_and_hints(
-                        chat_params,
-                        request.body_hash.clone(),
-                        super::inference_provider_pool::ChatRoutingHints {
-                            fallback_disabled: !request.fallback_enabled,
-                            request_priority,
-                            long_context_allowed,
-                            ..Default::default()
-                        },
-                    ),
+        let result = self
+            .inference_provider_pool
+            .chat_completion_with_attribution_and_hints(
+                chat_params,
+                request.body_hash.clone(),
+                super::inference_provider_pool::ChatRoutingHints {
+                    fallback_disabled: !request.fallback_enabled,
+                    request_priority,
+                    long_context_allowed,
+                    ..Default::default()
+                },
             )
             .await;
 
@@ -2612,14 +2562,6 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
                 return Err(err);
             }
         };
-        let mut outcome = crate::usage::budget::OutcomeGuard::new(
-            self.usage_service.clone(),
-            organization_id,
-            budget
-                .id()
-                .await
-                .map_err(crate::usage::budget::service_error)?,
-        );
         let response_with_bytes = attributed_response.response;
         let provider_attribution = attributed_response.provider_attribution;
 
@@ -2683,10 +2625,6 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
             None if provider_request_id.trim().is_empty() => Uuid::new_v4(),
             None => crate::usage::database_row_id(&provider_request_id),
         };
-        let budget_id = budget
-            .id()
-            .await
-            .map_err(crate::usage::budget::service_error)?;
         let response_id = request.response_id;
 
         // For validated E2EE v4 responses, choices are encrypted inside
@@ -2718,7 +2656,6 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
         let (recorded, deferral) = crate::usage_sink::defer_usage(crate::usage_sink::record(
             usage_service.as_ref(),
             RecordUsageServiceRequest {
-                budget_id,
                 input_tokens,
                 output_tokens,
                 cache_read_tokens,
@@ -2837,7 +2774,6 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
             "Usage published"
         );
 
-        outcome.disarm();
         Ok(response_with_bytes)
     }
 
@@ -3228,7 +3164,6 @@ mod tests {
             usage_service: Arc::new(MockUsageService),
             metrics_service: Arc::new(CapturingMetricsService::new()),
             request_id: Uuid::new_v4(),
-            budget_id: Some(Uuid::new_v4()),
             organization_id: Uuid::new_v4(),
             workspace_id: Uuid::new_v4(),
             api_key_id: Uuid::new_v4(),
@@ -3336,39 +3271,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn chat_stream_settlement_marks_unknown_only_after_the_write_hard_cap() {
-        let service = Arc::new(crate::test_utils::CapturingUsageService::new());
-        service
-            .stall_recording
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        let mut stream = terminal_test_stream(vec![Ok(usage_test_chunk(
-            Some("hello"),
-            Some("chat"),
-            Some(TokenUsage::new(4, 1)),
-            None,
-        ))]);
-        stream.usage_service = service.clone();
-        let budget_id = stream.budget_id.unwrap();
-        assert!(stream.next().await.unwrap().is_ok());
-        drop(stream);
-        assert_eq!(recorded_usage(&service).await[0].budget_id, Some(budget_id));
-
-        tokio::time::pause();
-        tokio::time::advance(Duration::from_secs(3)).await;
-        assert!(service.unknown_outcomes.lock().unwrap().is_empty());
-        tokio::time::advance(Duration::from_secs(30)).await;
-        tokio::time::resume();
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while service.unknown_outcomes.lock().unwrap().is_empty() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("the write hard cap should mark the reservation unknown");
-        assert_eq!(*service.unknown_outcomes.lock().unwrap(), [budget_id]);
-    }
-
-    #[tokio::test]
     async fn streamed_usage_without_provider_id_is_recorded_once() {
         use crate::test_utils::CapturingUsageService;
 
@@ -3416,7 +3318,6 @@ mod tests {
             None,
         ))]);
         stream.usage_service = service;
-        stream.budget_id = None;
         assert!(stream.next().await.unwrap().is_ok());
         drop(stream);
         // Counted synchronously by the drop itself, so a shutdown drain cannot miss it
@@ -3439,7 +3340,6 @@ mod tests {
             None,
         ))]);
         stream.usage_service = service.clone();
-        stream.budget_id = None;
         stream.organization_id = crate::usage_sink::test_support::ORG;
         stream.usage_ticket = Some(ticket);
         assert!(stream.next().await.unwrap().is_ok());
@@ -3476,7 +3376,6 @@ mod tests {
         let installed = crate::usage_sink::test_support::install_sink(3);
         let ticket = crate::usage_sink::test_support::test_ticket(&installed);
         let mut stream = terminal_test_stream(vec![]);
-        stream.budget_id = None;
         stream.organization_id = crate::usage_sink::test_support::ORG;
         stream.usage_ticket = Some(ticket);
         stream.estimated_input_tokens = crate::usage_sink::test_support::ESTIMATE as u32;
@@ -3518,7 +3417,6 @@ mod tests {
         let ticket = crate::usage_sink::test_support::test_ticket(&installed);
         let mut stream =
             terminal_test_stream(vec![Ok(usage_test_chunk(Some("hello"), None, None, None))]);
-        stream.budget_id = None;
         stream.organization_id = crate::usage_sink::test_support::ORG;
         stream.usage_ticket = Some(ticket);
         stream.estimated_input_tokens = crate::usage_sink::test_support::ESTIMATE as u32;
@@ -3563,7 +3461,6 @@ mod tests {
         let ticket = crate::usage_sink::test_support::test_ticket(&installed);
         let chunks = events.len();
         let mut stream = terminal_test_stream(events);
-        stream.budget_id = None;
         stream.organization_id = crate::usage_sink::test_support::ORG;
         stream.usage_ticket = Some(ticket);
         stream.estimated_input_tokens = stream_estimate;
@@ -3650,7 +3547,6 @@ mod tests {
             None,
         ))]);
         stream.usage_service = service.clone();
-        stream.budget_id = None;
         assert!(stream.next().await.unwrap().is_ok());
         drop(stream);
         let requests = recorded_usage(&service).await;
@@ -3722,7 +3618,6 @@ mod tests {
         ]);
         stream.usage_service = usage_service.clone();
         stream.metrics_service = metrics_service.clone();
-        let budget_id = stream.budget_id.expect("stream has a reservation");
         let organization_id = stream.organization_id;
         let workspace_id = stream.workspace_id;
         let api_key_id = stream.api_key_id;
@@ -3734,8 +3629,6 @@ mod tests {
 
         let requests = usage_service.get_requests();
         assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].budget_id, Some(budget_id));
-        assert!(usage_service.unknown_outcomes.lock().unwrap().is_empty());
         assert_eq!(requests[0].input_tokens, 7);
         assert_eq!(requests[0].output_tokens, 3);
         assert_eq!(requests[0].cache_read_tokens, 0);
@@ -4407,7 +4300,6 @@ mod tests {
             }
             let mut stream = terminal_test_stream(events);
             stream.usage_service = usage.clone();
-            let budget_id = stream.budget_id;
             assert!(stream.next().await.unwrap().is_ok());
             if reason != StopReason::ClientDisconnect {
                 while stream.next().await.is_some() {}
@@ -4424,7 +4316,6 @@ mod tests {
             let records = usage.get_requests();
             assert_eq!(records.len(), 1);
             let recorded = &records[0];
-            assert_eq!(recorded.budget_id, budget_id);
             assert_eq!(recorded.input_tokens, 10);
             assert_eq!(recorded.output_tokens, 5);
             assert_eq!(recorded.cache_read_tokens, 2);
@@ -4612,7 +4503,6 @@ mod tests {
             usage_service,
             metrics_service: metrics_service.clone(),
             request_id: Uuid::new_v4(),
-            budget_id: Some(Uuid::new_v4()),
             organization_id,
             workspace_id,
             api_key_id,
@@ -4800,7 +4690,6 @@ mod tests {
             usage_service: usage_service.clone(),
             metrics_service: metrics_service.clone(),
             request_id: Uuid::new_v4(),
-            budget_id: Some(Uuid::new_v4()),
             organization_id: Uuid::new_v4(),
             workspace_id: Uuid::new_v4(),
             api_key_id: Uuid::new_v4(),
@@ -4971,7 +4860,6 @@ mod tests {
             usage_service: usage_service.clone(),
             metrics_service: metrics_service.clone(),
             request_id: Uuid::new_v4(),
-            budget_id: Some(Uuid::new_v4()),
             organization_id,
             workspace_id,
             api_key_id,
@@ -5114,7 +5002,6 @@ mod tests {
             usage_service: usage_service.clone(),
             metrics_service: metrics_service.clone(),
             request_id: Uuid::new_v4(),
-            budget_id: Some(Uuid::new_v4()),
             organization_id,
             workspace_id,
             api_key_id,
@@ -5195,7 +5082,6 @@ mod tests {
                 usage_service,
                 metrics_service,
                 request_id: Uuid::new_v4(),
-                budget_id: Some(Uuid::new_v4()),
                 organization_id: Uuid::new_v4(),
                 workspace_id: Uuid::new_v4(),
                 api_key_id: Uuid::new_v4(),

@@ -31,9 +31,6 @@ rand_core = { version = "0.6", features = ["getrandom"] }
 utoipa = { version = "6.0", features = ["jiff_0_2", "uuid"] }
 # Keep Linux builds independent of system OpenSSL (previously enabled by near-api).
 reqwest = { version = "0.12", features = ["json", "stream", "native-tls-vendored"] }
-# Not used in code. dcap-qvl fetches TDX collateral with reqwest 0.13 and sets
-# no default features; this keeps http2, system-proxy and charset on that client.
-reqwest013 = { package = "reqwest", version = "0.13", features = ["json"] }
 url = "2.5"
 urlencoding = "2.1"
 bytes = "1.11"
@@ -77,9 +74,6 @@ moka = { version = "0.12.15", features = ["future"] }
 mockall = { version = "0.15", optional = true }
 base64 = "0.23"
 flate2 = "1"
-
-[package.metadata.cargo-machete]
-ignored = ["reqwest013"]
 
 [features]
 default = []

@@ -24,7 +24,11 @@ pub fn load_vpc_info() -> Option<VpcInfo> {
 
 pub fn load_tls_cert_fingerprint() -> Option<String> {
     let path = std::env::var("TLS_CERT_PATH").ok()?;
-    match compute_spki_hash(&path) {
+    load_tls_cert_fingerprint_from_path(&path)
+}
+
+pub(in crate::attestation) fn load_tls_cert_fingerprint_from_path(path: &str) -> Option<String> {
+    match compute_spki_hash(path) {
         Ok(hash) => {
             tracing::info!(
                 tls_cert_path = %path,

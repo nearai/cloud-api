@@ -10,13 +10,13 @@ use config::{ExternalProvidersConfig, ItaAttestationConfig, ItaBaseUrl, ItaPolic
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
-use super::super::{client::client_test_support::FakeIta, ItaClient};
+use crate::attestation::ita::{client::client_test_support::FakeIta, ItaClient};
 use crate::{
     attestation::{
         models::{ChatSignature, DstackCpuQuote, SignatureOwner},
         ports::AttestationRepository,
         AttestationError, AttestationService, GatewayQuoteCollector, GatewayQuoteInput,
-        ModelAttestationCollector, ModelAttestationInput,
+        ModelAttestationCollector, ModelAttestationInput, TlsCertTracker,
     },
     inference_provider_pool::InferenceProviderPool,
     metrics::MetricsServiceTrait,
@@ -62,7 +62,7 @@ pub(super) fn service_with_ita_client(
     )
 }
 
-fn service_with_collectors(
+pub(super) fn service_with_collectors(
     ita_config: ItaAttestationConfig,
     ita_client: Option<ItaClient>,
     gateway_collector: RecordingGatewayQuoteCollector,
@@ -80,7 +80,7 @@ fn service_with_collectors(
         model_resolve_cache: crate::models::new_model_resolve_cache(),
         metrics_service: Arc::new(NoopMetricsService),
         vpc_info: None,
-        tls_cert_fingerprint: None,
+        tls_cert_fingerprint: TlsCertTracker::new(None),
         ed25519_signing_key: Arc::new(ed25519_signing_key),
         ed25519_verifying_key: Arc::new(ed25519_verifying_key),
         ecdsa_signing_key: Arc::new(ecdsa_signing_key),

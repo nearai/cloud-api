@@ -303,7 +303,13 @@ fn enforce_dstack_v5_policy(
         ));
     }
 
-    // 3. TCB floor across reported, committed, and launch TCBs (not current_tcb).
+    // 3. TCB floor across reported, committed, and launch TCBs (matching dstack's
+    // sev-snp-qvl). `current_tcb` is intentionally omitted because AMD SEV-SNP
+    // firmware enforces `current_tcb >= reported_tcb` and `current_tcb >= committed_tcb`
+    // (where `reported_tcb` is the VCEK-certified TCB and `committed_tcb` is the
+    // anti-rollback floor), so checking `reported_tcb`, `committed_tcb`, and
+    // `launch_tcb` already bounds `current_tcb` while ensuring the guest neither
+    // launched nor attested under an outdated or rollback-eligible TCB.
     for (label, tcb) in [
         ("reported_tcb", verified.reported_tcb),
         ("committed_tcb", verified.committed_tcb),

@@ -323,16 +323,11 @@ async fn a_record_without_an_admitted_request_or_for_another_org_fails() {
     assert!(record(
         &usage,
         chat_request(Uuid::new_v4()),
-        Some(ticket.clone()),
+        Some(ticket),
         "org/model"
     )
     .await
     .is_err());
-    let mut held = chat_request(ORG);
-    held.budget_id = Some(Uuid::new_v4());
-    assert!(record(&usage, held, Some(ticket), "org/model")
-        .await
-        .is_err());
     assert!(installed.sink.sent_to(Destination::Usage).is_empty());
     assert!(usage.get_requests().is_empty());
 }

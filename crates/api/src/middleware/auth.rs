@@ -91,11 +91,8 @@ impl AuthenticatedApiKey {
     }
 }
 /// The caller's API key to carry into cloud-platform reads. Copied only for a
-/// successful key, and only when some cloud-platform area is on.
+/// successful key.
 fn caller_key(token: Option<&str>) -> Option<String> {
-    if !cp_client::client::configured() {
-        return None;
-    }
     token.map(str::to_owned)
 }
 

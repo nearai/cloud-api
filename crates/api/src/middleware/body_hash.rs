@@ -21,11 +21,6 @@ pub struct RequestBodyHash {
 }
 
 impl RequestBodyHash {
-    /// Get the hash as a hex string
-    pub fn as_hex(&self) -> &str {
-        &self.hash
-    }
-
     /// Get the hash as bytes
     pub fn as_bytes(&self) -> Vec<u8> {
         hex::decode(&self.hash).unwrap_or_default()

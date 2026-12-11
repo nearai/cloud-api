@@ -168,27 +168,10 @@ impl NativeResponsesService {
                 .unwrap_or(i64::from(limit));
             body["max_output_tokens"] = json!(requested.min(i64::from(limit)));
         }
-        let budget = crate::usage::budget::BudgetExecution::new(
-            self.usage_service.clone(),
-            crate::usage::BillingIdentity {
-                organization_id: context.organization_id,
-                workspace_id: context.workspace_id,
-                api_key_id: context.api_key_id,
-                model_id: model.id,
-            },
-            crate::usage::budget::UsageFeatures::measure_json(
-                crate::usage::InferenceType::ChatCompletion,
-                &body,
-            )
-            .with_model(&model),
-        );
         let stream = body["stream"] == true;
-        let (upstream, attribution) = budget
-            .run(self.inference_provider_pool.responses_raw(
-                &model.model_name,
-                body,
-                context.fallback_enabled,
-            ))
+        let (upstream, attribution) = self
+            .inference_provider_pool
+            .responses_raw(&model.model_name, body, context.fallback_enabled)
             .await
             .map_err(|error| match error {
                 CompletionError::Admission { status_code, .. } => {
@@ -198,10 +181,6 @@ impl NativeResponsesService {
             })?;
         let ticket = crate::usage_sink::ticket();
         let billing = Billing {
-            budget_id: budget
-                .id()
-                .await
-                .map_err(|_| NativeResponsesError::Internal("Missing budget reservation"))?,
             usage_service: self.usage_service.clone(),
             attestation_service: self.attestation_service.clone(),
             inference_id: ticket
@@ -267,7 +246,6 @@ fn normalize_max_tool_calls(body: &mut Value) -> Result<(), &'static str> {
 }
 
 struct Billing {
-    budget_id: Option<Uuid>,
     usage_service: Arc<dyn UsageServiceTrait + Send + Sync>,
     attestation_service: Arc<dyn AttestationServiceTrait>,
     /// The request id (a fresh id for a process with no usage destination).
@@ -486,11 +464,6 @@ impl Billing {
         reason: StopReason,
         digest: Option<String>,
     ) -> BillingTask {
-        let mut reservation_outcome = crate::usage::budget::OutcomeGuard::new(
-            self.usage_service.clone(),
-            self.organization_id,
-            self.budget_id,
-        );
         let (verdict, recorded) = oneshot::channel();
         // The spawned task leaves the request's scope; its signature write needs the key.
         let caller = self.caller.clone();
@@ -511,9 +484,6 @@ impl Billing {
             crate::caller_credential::with_carried(caller, request_id, store).await;
             let outcome = self.record(&usage, reason).await;
             let _ = verdict.send(outcome);
-            if outcome == BillingVerdict::Recorded {
-                reservation_outcome.disarm();
-            }
         }));
         BillingTask { recorded, done }
     }
@@ -522,12 +492,6 @@ impl Billing {
     /// layer); `Recorded` when there is nothing to bill.
     async fn record(&self, usage: &Usage, reason: StopReason) -> BillingVerdict {
         let Some(tokens) = usage.tokens.as_ref() else {
-            crate::usage::budget::unknown_outcome(
-                self.usage_service.as_ref(),
-                self.organization_id,
-                self.budget_id,
-            )
-            .await;
             return BillingVerdict::Recorded;
         };
         let request = RecordUsageServiceRequest {
@@ -541,7 +505,6 @@ impl Billing {
             // repeated insert returns the stored row) keeps repository
             // retries exact.
             inference_id: Some(self.inference_id),
-            budget_id: self.budget_id,
             provider_request_id: usage.id.clone(),
             stop_reason: Some(reason),
             provider_attribution: self.attribution,
@@ -620,11 +583,6 @@ async fn account(
 ) -> Result<NativeResponse, NativeResponsesError> {
     billing.caller = crate::caller_credential::current_caller_credential();
     billing.request_id = crate::request_id::current_request_id();
-    let mut outcome = crate::usage::budget::OutcomeGuard::new(
-        billing.usage_service.clone(),
-        billing.organization_id,
-        billing.budget_id,
-    );
     let inference_id = billing.inference_id;
     if !upstream.status.is_success() {
         return Ok(NativeResponse {
@@ -635,7 +593,6 @@ async fn account(
     let runtime = tokio::runtime::Handle::current();
     if stream {
         upstream.body = Box::pin(UsageStream::new(upstream.body, billing, guard, runtime));
-        outcome.disarm();
         return Ok(NativeResponse {
             upstream,
             inference_id,
@@ -664,7 +621,6 @@ async fn account(
     let digest = hex::encode(Sha256::digest(&bytes));
     // The task outlives this handler, so a disconnect cannot cancel the write.
     let task = billing.spawn(&runtime, usage, reason, Some(digest));
-    outcome.disarm();
     let verdict = match tokio::time::timeout(BILLING_VERDICT_WAIT, task.recorded).await {
         Ok(verdict) => verdict.unwrap_or(BillingVerdict::Unknown),
         Err(_) => {

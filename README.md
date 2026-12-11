@@ -34,7 +34,6 @@ A Rust-based cloud API for AI model inference and organization administration. P
 
    This automatically:
    - Applies the cloud-platform schema through the compose `schema` service (needs Docker and the pinned image)
-   - Seeds the database with development data
    - Starts the API server on http://localhost:3000
 
 For an end-to-end walkthrough — seeding an API key and

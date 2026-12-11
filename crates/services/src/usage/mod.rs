@@ -1,9 +1,7 @@
-pub mod budget;
+mod features;
 pub mod ports;
 mod pricing;
 pub mod provider_attribution;
-#[cfg(test)]
-mod record_usage_tests;
 pub mod reporting;
 pub mod text_pricing;
 
@@ -16,6 +14,7 @@ use crate::metrics::{
     },
     MetricsServiceTrait,
 };
+pub use features::admission_error_type;
 pub use ports::*;
 pub use provider_attribution::*;
 pub use reporting::*;
@@ -180,23 +179,6 @@ pub fn compute_token_cost_with_cache_write(
     })
 }
 
-/// Validate the shared fields of the input-token-billed, output-less usage
-/// kinds (`embedding`, `rerank`, `score`, `privacy_classify`): a non-empty
-/// idempotency id and a positive input-token count.
-fn validate_input_only_usage(id: &str, input_tokens: i32) -> Result<(), UsageError> {
-    if id.trim().is_empty() {
-        return Err(UsageError::ValidationError(
-            "id must be a non-empty string".into(),
-        ));
-    }
-    if input_tokens <= 0 {
-        return Err(UsageError::ValidationError(
-            "input_tokens must be positive".into(),
-        ));
-    }
-    Ok(())
-}
-
 pub struct UsageServiceImpl {
     usage_repository: Arc<dyn UsageRepository>,
     model_repository: Arc<dyn ModelRepository>,
@@ -223,9 +205,6 @@ impl UsageServiceImpl {
         &self,
         request: RecordUsageServiceRequest,
     ) -> Result<UsageLogEntry, UsageError> {
-        if request.budget_id.is_some() {
-            budget::validate_actual(&request)?;
-        }
         let model = self
             .model_repository
             .get_model_by_id(request.model_id)
@@ -243,14 +222,6 @@ impl UsageServiceImpl {
             service_tier,
             context_band,
         } = pricing::price_usage(&request, &model, self.metrics_service.as_ref())?;
-
-        let billing_details = if let Some(id) = request.budget_id {
-            let mut details = billing_details.unwrap_or_else(|| serde_json::json!({}));
-            details["budget_reservation_id"] = serde_json::json!(id);
-            Some(details)
-        } else {
-            billing_details
-        };
 
         // Create database request with model UUID and name (denormalized).
         // Note: `cache_read_tokens` is persisted for observability across all inference types,
@@ -289,7 +260,6 @@ impl UsageServiceImpl {
             dedupe_on_conflict: request.dedupe_on_conflict,
         };
 
-        // Actual usage and release of its hold commit in the same ledger transaction.
         let log = self
             .usage_repository
             .record_usage(db_request)
@@ -361,262 +331,11 @@ impl UsageServiceImpl {
 
 #[async_trait::async_trait]
 impl UsageServiceTrait for UsageServiceImpl {
-    /// Nothing is measured for a hold that is never placed.
-    fn measure_admission(&self, _organization_id: Uuid) -> bool {
-        false
-    }
-
-    /// An inference request is admitted without a hold.
-    async fn admit(
-        &self,
-        _identity: BillingIdentity,
-        _bounds: budget::UsageFeatures,
-    ) -> Result<Option<Uuid>, UsageError> {
-        Ok(None)
-    }
-
     async fn record_usage(
         &self,
         request: RecordUsageServiceRequest,
     ) -> Result<UsageLogEntry, UsageError> {
-        let organization_id = request.organization_id;
-        let budget_id = request.budget_id;
-        let result = self.record_usage_inner(request).await;
-        if result.is_err() {
-            budget::unknown_outcome(self, organization_id, budget_id).await;
-        }
-        result
-    }
-
-    /// Record usage from the public API endpoint.
-    /// Resolves model by name, validates per-variant fields, and delegates to `record_usage`.
-    async fn record_usage_from_api(
-        &self,
-        organization_id: Uuid,
-        workspace_id: Uuid,
-        api_key_id: Uuid,
-        request: RecordUsageApiRequest,
-        discount: Option<UsageDiscount>,
-        admission_id: Option<Uuid>,
-    ) -> Result<UsageLogEntry, UsageError> {
-        let (
-            model_name,
-            input_tokens,
-            output_tokens,
-            cache_read_tokens,
-            image_count,
-            inference_type,
-            external_id,
-            provider_attribution,
-        ) = match &request {
-            RecordUsageApiRequest::ChatCompletion {
-                model,
-                input_tokens,
-                output_tokens,
-                cache_read_tokens,
-                id,
-                provider_attribution,
-            } => {
-                if id.trim().is_empty() {
-                    return Err(UsageError::ValidationError(
-                        "id must be a non-empty string".into(),
-                    ));
-                }
-                let input = input_tokens.unwrap_or(0);
-                let output = output_tokens.unwrap_or(0);
-                let cache_read = cache_read_tokens.unwrap_or(0);
-                if input < 0 || output < 0 || cache_read < 0 {
-                    return Err(UsageError::ValidationError(
-                        "token counts must be non-negative".into(),
-                    ));
-                }
-                if input == 0 && output == 0 {
-                    return Err(UsageError::ValidationError(
-                        "at least one of input_tokens or output_tokens must be positive".into(),
-                    ));
-                }
-                if cache_read > input {
-                    return Err(UsageError::ValidationError(
-                        "cache_read_tokens must be less than or equal to input_tokens".into(),
-                    ));
-                }
-                (
-                    model.clone(),
-                    input,
-                    output,
-                    cache_read,
-                    None,
-                    InferenceType::ChatCompletion,
-                    id.clone(),
-                    *provider_attribution,
-                )
-            }
-            RecordUsageApiRequest::ImageGeneration {
-                model,
-                image_count,
-                id,
-                provider_attribution,
-            } => {
-                if id.trim().is_empty() {
-                    return Err(UsageError::ValidationError(
-                        "id must be a non-empty string".into(),
-                    ));
-                }
-                if *image_count <= 0 {
-                    return Err(UsageError::ValidationError(
-                        "image_count must be positive".into(),
-                    ));
-                }
-                (
-                    model.clone(),
-                    0,
-                    0,
-                    0,
-                    Some(*image_count),
-                    InferenceType::ImageGeneration,
-                    id.clone(),
-                    *provider_attribution,
-                )
-            }
-            RecordUsageApiRequest::AudioTranscription {
-                model,
-                duration_seconds,
-                id,
-                provider_attribution,
-            } => {
-                if id.trim().is_empty() {
-                    return Err(UsageError::ValidationError(
-                        "id must be a non-empty string".into(),
-                    ));
-                }
-                if *duration_seconds <= 0 {
-                    return Err(UsageError::ValidationError(
-                        "duration_seconds must be positive".into(),
-                    ));
-                }
-                (
-                    model.clone(),
-                    *duration_seconds,
-                    0,
-                    0,
-                    None,
-                    InferenceType::AudioTranscription,
-                    id.clone(),
-                    *provider_attribution,
-                )
-            }
-            RecordUsageApiRequest::Embedding {
-                model,
-                input_tokens,
-                id,
-                provider_attribution,
-            } => {
-                validate_input_only_usage(id, *input_tokens)?;
-                (
-                    model.clone(),
-                    *input_tokens,
-                    0,
-                    0,
-                    None,
-                    InferenceType::Embedding,
-                    id.clone(),
-                    *provider_attribution,
-                )
-            }
-            RecordUsageApiRequest::Rerank {
-                model,
-                input_tokens,
-                id,
-                provider_attribution,
-            } => {
-                validate_input_only_usage(id, *input_tokens)?;
-                (
-                    model.clone(),
-                    *input_tokens,
-                    0,
-                    0,
-                    None,
-                    InferenceType::Rerank,
-                    id.clone(),
-                    *provider_attribution,
-                )
-            }
-            RecordUsageApiRequest::Score {
-                model,
-                input_tokens,
-                id,
-                provider_attribution,
-            } => {
-                validate_input_only_usage(id, *input_tokens)?;
-                (
-                    model.clone(),
-                    *input_tokens,
-                    0,
-                    0,
-                    None,
-                    InferenceType::Score,
-                    id.clone(),
-                    *provider_attribution,
-                )
-            }
-            RecordUsageApiRequest::PrivacyClassify {
-                model,
-                input_tokens,
-                id,
-                provider_attribution,
-            } => {
-                validate_input_only_usage(id, *input_tokens)?;
-                (
-                    model.clone(),
-                    *input_tokens,
-                    0,
-                    0,
-                    None,
-                    InferenceType::PrivacyClassify,
-                    id.clone(),
-                    *provider_attribution,
-                )
-            }
-        };
-
-        let provider_request_id = Some(external_id.clone());
-        let external_inference_id =
-            Uuid::new_v5(&EXTERNAL_USAGE_ID_NAMESPACE, external_id.as_bytes());
-        let inference_id = Some(external_inference_id);
-        let model = self
-            .model_repository
-            .get_model_by_name(&model_name)
-            .await
-            .map_err(|e| UsageError::InternalError(format!("Failed to look up model: {e}")))?
-            .ok_or_else(|| {
-                UsageError::ModelNotFound(format!("Model '{}' not found", model_name))
-            })?;
-
-        // Build internal request and delegate.
-        // Internal metrics (ttft_ms, avg_itl_ms, stop_reason) are not exposed
-        // via the public API — they are populated only by the inference pipeline.
-        let service_request = RecordUsageServiceRequest {
-            budget_id: admission_id,
-            input_tokens,
-            output_tokens,
-            cache_read_tokens,
-            inference_id,
-            provider_request_id,
-            image_count,
-            provider_attribution,
-            discount,
-            ..RecordUsageServiceRequest::base(
-                crate::usage::BillingIdentity {
-                    organization_id,
-                    workspace_id,
-                    api_key_id,
-                    model_id: model.id,
-                },
-                inference_type,
-            )
-        };
-
-        self.record_usage(service_request).await
+        self.record_usage_inner(request).await
     }
 
     /// Check if organization can make an API call (pre-flight check)

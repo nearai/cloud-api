@@ -270,39 +270,9 @@ async fn failed_providers_do_not_record_served_attribution() {
 }
 
 #[tokio::test]
-async fn cancellation_during_nonstreaming_usage_recording_marks_outcome_unknown() {
-    let model = "test/cancel-settlement";
-    let (service, usage) = completion_service_with_mock_providers(model, false, false).await;
-    usage
-        .stall_recording
-        .store(true, std::sync::atomic::Ordering::SeqCst);
-    let task = tokio::spawn(async move {
-        service
-            .create_chat_completion(completion_request(model))
-            .await
-    });
-    let recorded = wait_for_usage_requests(&usage, 1).await;
-    let id = recorded[0].budget_id.unwrap();
-    task.abort();
-    assert!(task.await.unwrap_err().is_cancelled());
-    tokio::time::timeout(Duration::from_secs(1), async {
-        while usage.unknown_outcomes.lock().unwrap().is_empty() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    assert_eq!(*usage.unknown_outcomes.lock().unwrap(), vec![id]);
-    assert!(usage.releases.lock().unwrap().is_empty());
-}
-
-#[tokio::test]
-async fn nonstreaming_chat_without_reservation_preserves_each_usage_record() {
+async fn nonstreaming_chat_preserves_each_usage_record() {
     let model = "test/independent-completions";
     let (service, usage) = completion_service_with_mock_providers(model, false, false).await;
-    usage
-        .skip_admission
-        .store(true, std::sync::atomic::Ordering::SeqCst);
     for _ in 0..2 {
         service
             .create_chat_completion(completion_request(model))
@@ -315,9 +285,7 @@ async fn nonstreaming_chat_without_reservation_preserves_each_usage_record() {
         recorded[0].provider_request_id,
         recorded[1].provider_request_id
     );
-    assert!(recorded
-        .iter()
-        .all(|request| request.budget_id.is_none() && !request.dedupe_on_conflict));
+    assert!(recorded.iter().all(|request| !request.dedupe_on_conflict));
 }
 
 async fn estimate_service(

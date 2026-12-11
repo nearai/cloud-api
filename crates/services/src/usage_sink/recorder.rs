@@ -56,11 +56,10 @@ pub async fn plan(
             "Usage record has no admitted request".to_string(),
         ));
     };
-    // A hold, a reporter discount or a stored response is never set on these paths, and the
+    // A reporter discount or a stored response is never set on these paths, and the
     // usage bills the organization its request was admitted for; otherwise the record fails
     // rather than being written somewhere else.
-    if request.budget_id.is_some()
-        || request.discount.is_some()
+    if request.discount.is_some()
         || request.response_id.is_some()
         || request.organization_id != ticket.usage().organization_id()
     {

@@ -7,8 +7,7 @@ use crate::{
         AttestationError,
     },
     usage::{
-        InferenceType, ProviderAttribution, RecordUsageApiRequest, RecordUsageServiceRequest,
-        UsageCheckResult, UsageDiscount, UsageError, UsageLogEntry, UsageServiceTrait,
+        RecordUsageServiceRequest, UsageCheckResult, UsageError, UsageLogEntry, UsageServiceTrait,
     },
 };
 use async_trait::async_trait;
@@ -120,14 +119,6 @@ pub struct MockUsageService;
 
 #[async_trait]
 impl UsageServiceTrait for MockUsageService {
-    async fn admit(
-        &self,
-        _: crate::usage::BillingIdentity,
-        _: crate::usage::budget::UsageFeatures,
-    ) -> Result<Option<Uuid>, UsageError> {
-        Ok(Some(Uuid::new_v4()))
-    }
-
     async fn record_usage(
         &self,
         _request: RecordUsageServiceRequest,
@@ -168,138 +159,6 @@ impl UsageServiceTrait for MockUsageService {
         })
     }
 
-    async fn record_usage_from_api(
-        &self,
-        organization_id: Uuid,
-        workspace_id: Uuid,
-        api_key_id: Uuid,
-        request: RecordUsageApiRequest,
-        _discount: Option<UsageDiscount>,
-        _admission_id: Option<Uuid>,
-    ) -> Result<UsageLogEntry, UsageError> {
-        let (model, input_tokens, output_tokens, cache_read_tokens, image_count, inference_type) =
-            match &request {
-                RecordUsageApiRequest::ChatCompletion {
-                    model,
-                    input_tokens,
-                    output_tokens,
-                    cache_read_tokens,
-                    ..
-                } => (
-                    model.clone(),
-                    input_tokens.unwrap_or(0),
-                    output_tokens.unwrap_or(0),
-                    cache_read_tokens.unwrap_or(0),
-                    None,
-                    InferenceType::ChatCompletion,
-                ),
-                RecordUsageApiRequest::ImageGeneration {
-                    model, image_count, ..
-                } => (
-                    model.clone(),
-                    0,
-                    0,
-                    0,
-                    Some(*image_count),
-                    InferenceType::ImageGeneration,
-                ),
-                RecordUsageApiRequest::AudioTranscription {
-                    model,
-                    duration_seconds,
-                    ..
-                } => (
-                    model.clone(),
-                    *duration_seconds,
-                    0,
-                    0,
-                    None,
-                    InferenceType::AudioTranscription,
-                ),
-                RecordUsageApiRequest::Embedding {
-                    model,
-                    input_tokens,
-                    ..
-                } => (
-                    model.clone(),
-                    *input_tokens,
-                    0,
-                    0,
-                    None,
-                    InferenceType::Embedding,
-                ),
-                RecordUsageApiRequest::Rerank {
-                    model,
-                    input_tokens,
-                    ..
-                } => (
-                    model.clone(),
-                    *input_tokens,
-                    0,
-                    0,
-                    None,
-                    InferenceType::Rerank,
-                ),
-                RecordUsageApiRequest::Score {
-                    model,
-                    input_tokens,
-                    ..
-                } => (
-                    model.clone(),
-                    *input_tokens,
-                    0,
-                    0,
-                    None,
-                    InferenceType::Score,
-                ),
-                RecordUsageApiRequest::PrivacyClassify {
-                    model,
-                    input_tokens,
-                    ..
-                } => (
-                    model.clone(),
-                    *input_tokens,
-                    0,
-                    0,
-                    None,
-                    InferenceType::PrivacyClassify,
-                ),
-            };
-        Ok(UsageLogEntry {
-            id: Uuid::new_v4(),
-            organization_id,
-            workspace_id,
-            api_key_id,
-            model_id: Uuid::nil(),
-            model,
-            input_tokens,
-            output_tokens,
-            cache_read_tokens,
-            cache_write_tokens: 0,
-            billing_details: None,
-            service_tier: None,
-            context_band: None,
-            total_tokens: input_tokens + output_tokens,
-            input_cost: 0,
-            output_cost: 0,
-            total_cost: 0,
-            inference_type,
-            created_at: jiff::Timestamp::now(),
-            ttft_ms: None,
-            avg_itl_ms: None,
-            inference_id: None,
-            provider_request_id: None,
-            stop_reason: None,
-            response_id: None,
-            image_count,
-            was_inserted: true,
-            credit_allocations: Some(Vec::new()),
-            funded_amount: Some(0),
-            unfunded_amount: Some(0),
-            allocation_policy_version: Some("test".to_string()),
-            provider_attribution: ProviderAttribution::default(),
-        })
-    }
-
     async fn check_can_use(&self, _organization_id: Uuid) -> Result<UsageCheckResult, UsageError> {
         Ok(UsageCheckResult::Allowed { remaining: 1000 })
     }
@@ -316,13 +175,6 @@ impl UsageServiceTrait for MockUsageService {
 /// A usage service that captures requests for testing
 pub struct CapturingUsageService {
     pub stall_recording: std::sync::atomic::AtomicBool,
-    pub skip_admission: std::sync::atomic::AtomicBool,
-    pub admissions: std::sync::Mutex<Vec<Uuid>>,
-    pub releases: std::sync::Mutex<Vec<Uuid>>,
-    pub unknown_outcomes: std::sync::Mutex<Vec<Uuid>>,
-    pub admission_limit: Option<usize>,
-    pub admission_reply: Option<tokio::sync::Semaphore>,
-    pub fail_release: bool,
     requests: std::sync::Mutex<Vec<RecordUsageServiceRequest>>,
 }
 
@@ -330,13 +182,6 @@ impl CapturingUsageService {
     pub fn new() -> Self {
         Self {
             stall_recording: std::sync::atomic::AtomicBool::new(false),
-            skip_admission: std::sync::atomic::AtomicBool::new(false),
-            admissions: std::sync::Mutex::new(Vec::new()),
-            releases: std::sync::Mutex::new(Vec::new()),
-            unknown_outcomes: std::sync::Mutex::new(Vec::new()),
-            admission_limit: None,
-            admission_reply: None,
-            fail_release: false,
             requests: std::sync::Mutex::new(Vec::new()),
         }
     }
@@ -348,47 +193,6 @@ impl CapturingUsageService {
 
 #[async_trait]
 impl UsageServiceTrait for CapturingUsageService {
-    async fn mark_budget_unknown(&self, _: Uuid, id: Uuid) -> Result<(), UsageError> {
-        self.unknown_outcomes.lock().unwrap().push(id);
-        Ok(())
-    }
-    async fn release_budget(&self, _: Uuid, id: Uuid) -> Result<(), UsageError> {
-        self.releases.lock().unwrap().push(id);
-        if self.fail_release {
-            return Err(UsageError::InternalError("release timed out".into()));
-        }
-        Ok(())
-    }
-    async fn admit(
-        &self,
-        _: crate::usage::BillingIdentity,
-        _: crate::usage::budget::UsageFeatures,
-    ) -> Result<Option<Uuid>, UsageError> {
-        if self
-            .skip_admission
-            .load(std::sync::atomic::Ordering::SeqCst)
-        {
-            return Ok(None);
-        }
-        let id = Uuid::new_v4();
-        {
-            let mut admissions = self.admissions.lock().unwrap();
-            if self
-                .admission_limit
-                .is_some_and(|limit| admissions.len() >= limit)
-            {
-                return Err(UsageError::LimitExceeded(
-                    "synthetic budget exhausted".into(),
-                ));
-            }
-            admissions.push(id);
-        }
-        if let Some(reply) = &self.admission_reply {
-            reply.acquire().await.unwrap().forget();
-        }
-        Ok(Some(id))
-    }
-
     async fn record_usage(
         &self,
         request: RecordUsageServiceRequest,
@@ -437,138 +241,6 @@ impl UsageServiceTrait for CapturingUsageService {
         Ok(entry)
     }
 
-    async fn record_usage_from_api(
-        &self,
-        organization_id: Uuid,
-        workspace_id: Uuid,
-        api_key_id: Uuid,
-        request: RecordUsageApiRequest,
-        _discount: Option<UsageDiscount>,
-        _admission_id: Option<Uuid>,
-    ) -> Result<UsageLogEntry, UsageError> {
-        let (model, input_tokens, output_tokens, cache_read_tokens, image_count, inference_type) =
-            match &request {
-                RecordUsageApiRequest::ChatCompletion {
-                    model,
-                    input_tokens,
-                    output_tokens,
-                    cache_read_tokens,
-                    ..
-                } => (
-                    model.clone(),
-                    input_tokens.unwrap_or(0),
-                    output_tokens.unwrap_or(0),
-                    cache_read_tokens.unwrap_or(0),
-                    None,
-                    InferenceType::ChatCompletion,
-                ),
-                RecordUsageApiRequest::ImageGeneration {
-                    model, image_count, ..
-                } => (
-                    model.clone(),
-                    0,
-                    0,
-                    0,
-                    Some(*image_count),
-                    InferenceType::ImageGeneration,
-                ),
-                RecordUsageApiRequest::AudioTranscription {
-                    model,
-                    duration_seconds,
-                    ..
-                } => (
-                    model.clone(),
-                    *duration_seconds,
-                    0,
-                    0,
-                    None,
-                    InferenceType::AudioTranscription,
-                ),
-                RecordUsageApiRequest::Embedding {
-                    model,
-                    input_tokens,
-                    ..
-                } => (
-                    model.clone(),
-                    *input_tokens,
-                    0,
-                    0,
-                    None,
-                    InferenceType::Embedding,
-                ),
-                RecordUsageApiRequest::Rerank {
-                    model,
-                    input_tokens,
-                    ..
-                } => (
-                    model.clone(),
-                    *input_tokens,
-                    0,
-                    0,
-                    None,
-                    InferenceType::Rerank,
-                ),
-                RecordUsageApiRequest::Score {
-                    model,
-                    input_tokens,
-                    ..
-                } => (
-                    model.clone(),
-                    *input_tokens,
-                    0,
-                    0,
-                    None,
-                    InferenceType::Score,
-                ),
-                RecordUsageApiRequest::PrivacyClassify {
-                    model,
-                    input_tokens,
-                    ..
-                } => (
-                    model.clone(),
-                    *input_tokens,
-                    0,
-                    0,
-                    None,
-                    InferenceType::PrivacyClassify,
-                ),
-            };
-        Ok(UsageLogEntry {
-            id: Uuid::new_v4(),
-            organization_id,
-            workspace_id,
-            api_key_id,
-            model_id: Uuid::nil(),
-            model,
-            input_tokens,
-            output_tokens,
-            cache_read_tokens,
-            cache_write_tokens: 0,
-            billing_details: None,
-            service_tier: None,
-            context_band: None,
-            total_tokens: input_tokens + output_tokens,
-            input_cost: 0,
-            output_cost: 0,
-            total_cost: 0,
-            inference_type,
-            created_at: jiff::Timestamp::now(),
-            ttft_ms: None,
-            avg_itl_ms: None,
-            inference_id: None,
-            provider_request_id: None,
-            stop_reason: None,
-            response_id: None,
-            image_count,
-            was_inserted: true,
-            credit_allocations: Some(Vec::new()),
-            funded_amount: Some(0),
-            unfunded_amount: Some(0),
-            allocation_policy_version: Some("test".to_string()),
-            provider_attribution: ProviderAttribution::default(),
-        })
-    }
-
     async fn check_can_use(&self, _organization_id: Uuid) -> Result<UsageCheckResult, UsageError> {
         Ok(UsageCheckResult::Allowed { remaining: 1000 })
     }
@@ -580,24 +252,4 @@ impl UsageServiceTrait for CapturingUsageService {
     ) -> Result<Vec<crate::usage::InferenceCost>, UsageError> {
         Ok(vec![])
     }
-}
-
-/// Transport tests explicitly admit synthetic calls without accessing a ledger.
-pub async fn with_test_budget<F: std::future::Future>(future: F) -> F::Output {
-    crate::usage::budget::BudgetExecution::new(
-        std::sync::Arc::new(MockUsageService),
-        crate::usage::BillingIdentity {
-            organization_id: Uuid::new_v4(),
-            workspace_id: Uuid::new_v4(),
-            api_key_id: Uuid::new_v4(),
-            model_id: Uuid::new_v4(),
-        },
-        crate::usage::budget::UsageFeatures::from_json(
-            crate::usage::InferenceType::ChatCompletion,
-            &serde_json::json!({"max_tokens": 10000}),
-        )
-        .unwrap(),
-    )
-    .run(future)
-    .await
 }

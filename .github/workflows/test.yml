@@ -60,7 +60,6 @@ jobs:
       full: ${{ steps.select.outputs.full }}
       packages: ${{ steps.select.outputs.packages }}
       api: ${{ steps.select.outputs.api }}
-      database: ${{ steps.select.outputs.database }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -228,20 +227,13 @@ jobs:
       env:
         DEV: "true"
 
-  # Database tests: the typed-query, credit and binding regressions and the Patroni
-  # failover regression, against a PostgreSQL service. The schema comes from the
-  # pinned cloud-platform schema image.
+  # Database tests: the Patroni failover regression, against a PostgreSQL service.
   e2e-test:
     name: Database tests
     timeout-minutes: 60
     needs: changes
     if: ${{ needs.changes.outputs.rust == 'true' && needs.changes.outputs.api == 'true' }}
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      # Pulls the cloud-platform schema image (scripts/cloud-platform-schema.env).
-      packages: read
-
     services:
       postgres:
         image: postgres:15
@@ -270,31 +262,6 @@ jobs:
       with:
         cache-key: database
 
-    # The schema comes from the pinned cloud-platform schema image, which the database
-    # helpers pull through scripts/apply-schema.sh. The login goes into
-    # a job-private DOCKER_CONFIG, so no credential is left in the shared runner's docker
-    # config; the cleanup step at the end of the job removes it.
-    - name: Log in to GHCR for the cloud-platform schema image (job-private config)
-      run: |
-        docker_config="$RUNNER_TEMP/docker-config-e2e"
-        mkdir -p "$docker_config"
-        chmod 700 "$docker_config"
-        echo "DOCKER_CONFIG=$docker_config" >> "$GITHUB_ENV"
-        DOCKER_CONFIG="$docker_config" bash -c 'echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin'
-      env:
-        GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-    - name: Run typed-query, credit, and binding regressions
-      if: ${{ needs.changes.outputs.database == 'true' }}
-      run: |
-        cargo test --locked -p database --test hot_path_typed_queries --test billing_typed_queries --test credit_allocation -- --test-threads=4
-      env:
-        PGHOST: localhost
-        PGPORT: ${{ job.services.postgres.ports['5432'] }}
-        PGDATABASE: platform_api
-        PGUSER: postgres
-        PGPASSWORD: postgres
-
     - name: Run the Patroni failover regression
       run: cargo test --locked -p database --features test-support --test patroni_failover
       # No secrets: the test proxies to the CI PostgreSQL service.
@@ -305,10 +272,6 @@ jobs:
         DATABASE_USERNAME: postgres
         DATABASE_PASSWORD: postgres
         DEV: "true"
-
-    - name: Remove the job-private GHCR login
-      if: always()
-      run: rm -rf "$RUNNER_TEMP/docker-config-e2e"
 
   script-test:
     name: Script tests

@@ -333,27 +333,3 @@ async fn a_mid_stream_disconnect_is_billed_once() {
         vec![("mid_stream".to_string(), "provider".to_string())]
     );
 }
-
-/// Switching the output estimate off does not make a disconnect free: the input the provider
-/// took is still billed, so a loop of cancels cannot draw provider work for nothing.
-#[tokio::test]
-async fn a_mid_stream_disconnect_with_output_estimates_off_still_bills_the_input() {
-    let stack = Stack::start_with(StackOptions {
-        estimate_incomplete_streams: Some(false),
-        ..StackOptions::default()
-    })
-    .await;
-    let (key, _) = stack.tenant("cancel-mid-off").await;
-    leave_mid_stream(&stack, &key).await;
-
-    let records = stack.published_exactly(1).await;
-    let record = &records[0];
-    assert_eq!(record["payload"]["status"], "client_cancelled", "{record}");
-    assert!(qty(record, "input_tokens").unwrap() > 0, "{record}");
-    assert!(record["payload"]["gross_nano"].as_i64().unwrap() > 0);
-    assert_one_final(record);
-    assert_eq!(
-        cancelled_counts(&stack, 1).await,
-        vec![("mid_stream".to_string(), "provider".to_string())]
-    );
-}

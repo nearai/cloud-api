@@ -26,4 +26,3 @@ pub use model_deprecation::{model_deprecation_middleware, ModelDeprecationState,
 pub use rate_limit::{api_key_rate_limit_middleware, RateLimitState};
 pub use request_correlation::{request_correlation_middleware, RequestCorrelation};
 pub use retry_after::retry_after_middleware;
-pub use usage::usage_check_middleware;

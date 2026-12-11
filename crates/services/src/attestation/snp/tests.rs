@@ -184,7 +184,7 @@ fn rejects_unsupported_report_version() {
             &lax()
         )
         .unwrap_err(),
-        SnpError::Malformed
+        SnpError::UnsupportedReportVersion(1)
     );
 }
 #[test]
@@ -208,7 +208,10 @@ fn reported_tcb_is_read_from_0x180_not_0x38() {
     r[0x38..0x40].copy_from_slice(&[1, 2, 0, 0, 0, 0, 3, 4]);
     r[0x180..0x188].copy_from_slice(&[10, 20, 0, 0, 0, 0, 30, 40]);
     assert_eq!(
-        reported_tcb(&r).unwrap(),
+        Tcb::from(FullTcb::parse(
+            le_u64(&r, OFF_REPORTED_TCB).unwrap(),
+            Product::Genoa
+        )),
         Tcb {
             bootloader: 10,
             tee: 20,
@@ -216,15 +219,6 @@ fn reported_tcb_is_read_from_0x180_not_0x38() {
             microcode: 40
         }
     );
-}
-#[test]
-fn turin_product_is_rejected() {
-    assert_eq!(
-        check_product_supported(Product::Turin).unwrap_err(),
-        SnpError::Product
-    );
-    assert!(check_product_supported(Product::Milan).is_ok());
-    assert!(check_product_supported(Product::Genoa).is_ok());
 }
 #[test]
 fn rejects_cert_not_chaining_to_any_embedded_ask() {
@@ -640,7 +634,7 @@ fn der_u8_decodes_tcb_components() {
 fn short_buffers_are_malformed_not_panics() {
     assert_eq!(le_u32(&[0; 2], 0), Err(SnpError::Malformed));
     assert_eq!(le_u64(&[0; 8], 1), Err(SnpError::Malformed));
-    assert_eq!(reported_tcb(&[0; 16]), Err(SnpError::Malformed));
+    assert_eq!(le_u64(&[0; 16], OFF_REPORTED_TCB), Err(SnpError::Malformed));
 }
 
 #[test]
@@ -668,24 +662,16 @@ fn tcb_meets_is_component_wise() {
     .meets(&min));
 }
 
-// ---- dstack AMD SEV-SNP v5 synthetic tests ----
+// ---- shared verify_evidence / Turin HWID / cert hardening tests ----
 
-#[allow(clippy::too_many_arguments)]
-fn synth_dstack_turin_v5(
+fn synth_turin_evidence(
     chain: &SynthChain,
     chip_id: [u8; 64],
     vcek_hwid: &[u8],
-    reported: DstackTcb,
-    committed: DstackTcb,
-    launch: DstackTcb,
-    vmpl: u32,
-    key_info: u32,
-    policy: u64,
-    plat_info: u64,
-) -> (Vec<u8>, Vec<u8>, String, [u8; 64]) {
-    use sha2::{Digest, Sha256};
-
-    let encode_turin_tcb = |t: DstackTcb| -> u64 {
+    tcb: FullTcb,
+    duplicate_hwid_ext: bool,
+) -> (Vec<u8>, Vec<u8>) {
+    let encode_turin_tcb = |t: FullTcb| -> u64 {
         u64::from_le_bytes([
             t.fmc.unwrap_or(0),
             t.bootloader,
@@ -697,7 +683,6 @@ fn synth_dstack_turin_v5(
             t.microcode,
         ])
     };
-
     let vcek_key = p384_key();
     let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
     let mut dn = DistinguishedName::new();
@@ -706,11 +691,11 @@ fn synth_dstack_turin_v5(
     params.not_before = rcgen::date_time_ymd(2025, 1, 1);
     params.not_after = rcgen::date_time_ymd(2040, 1, 1);
     for (oid, v) in [
-        (OID_FMC, reported.fmc.unwrap()),
-        (OID_BOOTLOADER, reported.bootloader),
-        (OID_TEE, reported.tee),
-        (OID_SNP, reported.snp),
-        (OID_UCODE, reported.microcode),
+        (OID_FMC, tcb.fmc.unwrap()),
+        (OID_BOOTLOADER, tcb.bootloader),
+        (OID_TEE, tcb.tee),
+        (OID_SNP, tcb.snp),
+        (OID_UCODE, tcb.microcode),
     ] {
         params
             .custom_extensions
@@ -725,34 +710,22 @@ fn synth_dstack_turin_v5(
             &oid_arcs(OID_HWID),
             vcek_hwid.to_vec(),
         ));
+    if duplicate_hwid_ext {
+        params
+            .custom_extensions
+            .push(CustomExtension::from_oid_content(
+                &oid_arcs(OID_HWID),
+                vcek_hwid.to_vec(),
+            ));
+    }
     let vcek = params.signed_by(&vcek_key, &chain.ask_issuer).unwrap();
-
-    let mr_config = r#"{"version":3,"compose_hash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#.to_string();
-    let host_data: [u8; 32] = Sha256::new()
-        .chain_update(MR_CONFIG_V3_HOST_DATA_DOMAIN)
-        .chain_update(mr_config.as_bytes())
-        .finalize()
-        .into();
-    let report_data = [0x5A; 64];
 
     let mut r = vec![0u8; REPORT_LEN];
     r[OFF_VERSION..OFF_VERSION + 4].copy_from_slice(&5u32.to_le_bytes());
-    r[OFF_POLICY..OFF_POLICY + 8].copy_from_slice(&policy.to_le_bytes());
-    r[OFF_VMPL..OFF_VMPL + 4].copy_from_slice(&vmpl.to_le_bytes());
+    r[OFF_POLICY..OFF_POLICY + 8].copy_from_slice(&0x30000u64.to_le_bytes());
     r[OFF_SIG_ALGO..OFF_SIG_ALGO + 4].copy_from_slice(&SIG_ALGO_ECDSA_P384_SHA384.to_le_bytes());
-    r[OFF_PLAT_INFO..OFF_PLAT_INFO + 8].copy_from_slice(&plat_info.to_le_bytes());
-    r[OFF_KEY_INFO..OFF_KEY_INFO + 4].copy_from_slice(&key_info.to_le_bytes());
-    r[OFF_REPORT_DATA..OFF_REPORT_DATA + 64].copy_from_slice(&report_data);
-    r[OFF_MEASUREMENT..OFF_MEASUREMENT + 48].fill(0x33);
-    r[OFF_HOST_DATA..OFF_HOST_DATA + 32].copy_from_slice(&host_data);
-    r[OFF_REPORTED_TCB..OFF_REPORTED_TCB + 8]
-        .copy_from_slice(&encode_turin_tcb(reported).to_le_bytes());
-    r[OFF_CPUID] = 0x1A; // Turin family
-    r[OFF_CPUID + 1] = 0x02; // Turin model
+    r[OFF_REPORTED_TCB..OFF_REPORTED_TCB + 8].copy_from_slice(&encode_turin_tcb(tcb).to_le_bytes());
     r[OFF_CHIP_ID..OFF_CHIP_ID + 64].copy_from_slice(&chip_id);
-    r[OFF_COMMITTED_TCB..OFF_COMMITTED_TCB + 8]
-        .copy_from_slice(&encode_turin_tcb(committed).to_le_bytes());
-    r[OFF_LAUNCH_TCB..OFF_LAUNCH_TCB + 8].copy_from_slice(&encode_turin_tcb(launch).to_le_bytes());
 
     let signer = EcdsaKeyPair::from_pkcs8(
         &ECDSA_P384_SHA384_FIXED_SIGNING,
@@ -766,256 +739,114 @@ fn synth_dstack_turin_v5(
         r[SIGNED_LEN + i] = sig_bytes[47 - i];
         r[SIGNED_LEN + 72 + i] = sig_bytes[48 + 47 - i];
     }
-
-    (r, vcek.der().to_vec(), mr_config, report_data)
+    (r, vcek.der().to_vec())
 }
 
 #[test]
-fn dstack_turin_8byte_hwid_rejects_nonzero_trailing_chip_id() {
+fn turin_8byte_hwid_checks_trailing_zeros_raw_0406_der_wrapper_and_duplicate_ext() {
     let chain = synth_chain(Product::Turin, (2045, 1, 1));
-    let tcb = DstackTcb {
+    let tcb = FullTcb {
         fmc: Some(1),
         bootloader: 3,
         tee: 3,
         snp: 8,
         microcode: 118,
     };
+
+    // Valid 8-byte Turin HWID with zeroed chip_id[8..]
     let mut chip_ok = [0u8; 64];
     chip_ok[..8].copy_from_slice(&[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]);
-    let (r_ok, v_ok, mr, rd) = synth_dstack_turin_v5(
-        &chain,
-        chip_ok,
-        &chip_ok[..8],
-        tcb,
-        tcb,
-        tcb,
-        0,
-        0,
-        POLICY_SMT_BIT,
-        PLAT_SMT_EN_BIT,
-    );
-    assert!(verify_dstack_snp_with_roots(
-        &r_ok,
-        None,
-        &v_ok,
-        &mr,
-        &rd,
-        &tcb,
+    let (r, v) = synth_turin_evidence(&chain, chip_ok, &chip_ok[..8], tcb, false);
+    assert!(verify_evidence(
+        &SnpEvidence {
+            report: &r,
+            vcek_der: &v
+        },
         &chain.anchors,
         fixed_now(),
+        &[Product::Turin],
     )
     .is_ok());
 
-    // Non-zero byte in chip_id[8..] must be rejected for Turin 8-byte HWID.
+    // Non-zero trailing byte in chip_id[8..] rejected
     let mut chip_bad = chip_ok;
     chip_bad[8] = 0x01;
-    let (r_bad, v_bad, mr, rd) = synth_dstack_turin_v5(
-        &chain,
-        chip_bad,
-        &chip_ok[..8],
-        tcb,
-        tcb,
-        tcb,
-        0,
-        0,
-        POLICY_SMT_BIT,
-        PLAT_SMT_EN_BIT,
-    );
+    let (r, v) = synth_turin_evidence(&chain, chip_bad, &chip_ok[..8], tcb, false);
     assert_eq!(
-        verify_dstack_snp_with_roots(
-            &r_bad,
-            None,
-            &v_bad,
-            &mr,
-            &rd,
-            &tcb,
+        verify_evidence(
+            &SnpEvidence {
+                report: &r,
+                vcek_der: &v
+            },
             &chain.anchors,
             fixed_now(),
+            &[Product::Turin],
         )
         .unwrap_err(),
         SnpError::Chain
     );
 
-    // Raw 8-byte Turin HWID beginning with `04 06` must not be unwrapped as DER OCTET STRING.
+    // Raw 8-byte HWID starting with `04 06` must not be unwrapped as DER OCTET STRING
     let mut chip_0406 = [0u8; 64];
     chip_0406[..8].copy_from_slice(&[0x04, 0x06, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF]);
-    let (r_raw, v_raw, mr, rd) = synth_dstack_turin_v5(
-        &chain,
-        chip_0406,
-        &chip_0406[..8],
-        tcb,
-        tcb,
-        tcb,
-        0,
-        0,
-        POLICY_SMT_BIT,
-        PLAT_SMT_EN_BIT,
-    );
-    assert!(verify_dstack_snp_with_roots(
-        &r_raw,
-        None,
-        &v_raw,
-        &mr,
-        &rd,
-        &tcb,
+    let (r, v) = synth_turin_evidence(&chain, chip_0406, &chip_0406[..8], tcb, false);
+    assert!(verify_evidence(
+        &SnpEvidence {
+            report: &r,
+            vcek_der: &v
+        },
         &chain.anchors,
         fixed_now(),
+        &[Product::Turin],
     )
     .is_ok());
 
-    // DER-wrapped 8-byte Turin HWID (`04 08 <8 bytes>`) is also accepted.
-    let mut wrapped_hwid = vec![0x04, 0x08];
-    wrapped_hwid.extend_from_slice(&chip_0406[..8]);
-    let (r_wrap, v_wrap, mr, rd) = synth_dstack_turin_v5(
-        &chain,
-        chip_0406,
-        &wrapped_hwid,
-        tcb,
-        tcb,
-        tcb,
-        0,
-        0,
-        POLICY_SMT_BIT,
-        PLAT_SMT_EN_BIT,
-    );
-    assert!(verify_dstack_snp_with_roots(
-        &r_wrap,
-        None,
-        &v_wrap,
-        &mr,
-        &rd,
-        &tcb,
+    // DER-wrapped 8-byte HWID (`04 08 <8 bytes>`) accepted
+    let mut wrapped = vec![0x04, 0x08];
+    wrapped.extend_from_slice(&chip_0406[..8]);
+    let (r, v) = synth_turin_evidence(&chain, chip_0406, &wrapped, tcb, false);
+    assert!(verify_evidence(
+        &SnpEvidence {
+            report: &r,
+            vcek_der: &v
+        },
         &chain.anchors,
         fixed_now(),
+        &[Product::Turin],
     )
     .is_ok());
+
+    // Duplicate VCEK extension rejected
+    let (r, v) = synth_turin_evidence(&chain, chip_ok, &chip_ok[..8], tcb, true);
+    assert_eq!(
+        verify_evidence(
+            &SnpEvidence {
+                report: &r,
+                vcek_der: &v
+            },
+            &chain.anchors,
+            fixed_now(),
+            &[Product::Turin],
+        )
+        .unwrap_err(),
+        SnpError::Chain
+    );
 }
 
 #[test]
-fn dstack_v5_enforces_vmpl_signing_key_tcb_triad_and_plat_info() {
-    let chain = synth_chain(Product::Turin, (2045, 1, 1));
-    let tcb = DstackTcb {
-        fmc: Some(1),
-        bootloader: 3,
-        tee: 3,
-        snp: 8,
-        microcode: 118,
-    };
-    let lower = DstackTcb { snp: 7, ..tcb };
-    let mut chip = [0u8; 64];
-    chip[..8].copy_from_slice(&[0xAA; 8]);
+fn anchor_rejects_non_ca_ask() {
+    let ark_key = p384_key();
+    let ark_params = ca_params("SYNTH-ARK");
+    let ark = ark_params.self_signed(&ark_key).unwrap();
+    let ark_issuer = Issuer::new(ark_params, ark_key);
 
-    // Non-zero VMPL rejected
-    let (r, v, mr, rd) = synth_dstack_turin_v5(
-        &chain,
-        chip,
-        &chip[..8],
-        tcb,
-        tcb,
-        tcb,
-        1,
-        0,
-        POLICY_SMT_BIT,
-        0,
-    );
-    assert_eq!(
-        verify_dstack_snp_with_roots(&r, None, &v, &mr, &rd, &tcb, &chain.anchors, fixed_now())
-            .unwrap_err(),
-        SnpError::Chain
-    );
+    let leaf_key = p384_key();
+    let mut leaf_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    leaf_params.is_ca = IsCa::NoCa;
+    let leaf = leaf_params.signed_by(&leaf_key, &ark_issuer).unwrap();
 
-    // Non-VCEK signing_key (VLEK = 1 -> bit 2) rejected
-    let (r, v, mr, rd) = synth_dstack_turin_v5(
-        &chain,
-        chip,
-        &chip[..8],
-        tcb,
-        tcb,
-        tcb,
-        0,
-        1 << 2,
-        POLICY_SMT_BIT,
-        0,
-    );
     assert_eq!(
-        verify_dstack_snp_with_roots(&r, None, &v, &mr, &rd, &tcb, &chain.anchors, fixed_now())
-            .unwrap_err(),
-        SnpError::Chain
-    );
-
-    // Masked chip key (bit 1) rejected
-    let (r, v, mr, rd) = synth_dstack_turin_v5(
-        &chain,
-        chip,
-        &chip[..8],
-        tcb,
-        tcb,
-        tcb,
-        0,
-        1 << 1,
-        POLICY_SMT_BIT,
-        0,
-    );
-    assert_eq!(
-        verify_dstack_snp_with_roots(&r, None, &v, &mr, &rd, &tcb, &chain.anchors, fixed_now())
-            .unwrap_err(),
-        SnpError::Chain
-    );
-
-    // committed_tcb below floor rejected even when reported_tcb passes
-    let (r, v, mr, rd) = synth_dstack_turin_v5(
-        &chain,
-        chip,
-        &chip[..8],
-        tcb,
-        lower,
-        tcb,
-        0,
-        0,
-        POLICY_SMT_BIT,
-        0,
-    );
-    assert_eq!(
-        verify_dstack_snp_with_roots(&r, None, &v, &mr, &rd, &tcb, &chain.anchors, fixed_now())
-            .unwrap_err(),
-        SnpError::Tcb
-    );
-
-    // launch_tcb below floor rejected even when reported_tcb passes
-    let (r, v, mr, rd) = synth_dstack_turin_v5(
-        &chain,
-        chip,
-        &chip[..8],
-        tcb,
-        tcb,
-        lower,
-        0,
-        0,
-        POLICY_SMT_BIT,
-        0,
-    );
-    assert_eq!(
-        verify_dstack_snp_with_roots(&r, None, &v, &mr, &rd, &tcb, &chain.anchors, fixed_now())
-            .unwrap_err(),
-        SnpError::Tcb
-    );
-
-    // SMT enabled in platform_info when disallowed by guest policy rejected
-    let (r, v, mr, rd) = synth_dstack_turin_v5(
-        &chain,
-        chip,
-        &chip[..8],
-        tcb,
-        tcb,
-        tcb,
-        0,
-        0,
-        0,
-        PLAT_SMT_EN_BIT,
-    );
-    assert_eq!(
-        verify_dstack_snp_with_roots(&r, None, &v, &mr, &rd, &tcb, &chain.anchors, fixed_now())
-            .unwrap_err(),
-        SnpError::Malformed
+        Anchor::new(Product::Turin, leaf.der().to_vec(), ark.der().to_vec()).err(),
+        Some(SnpError::Chain)
     );
 }

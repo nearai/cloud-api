@@ -3532,6 +3532,7 @@ impl InferenceProviderPool {
             E::ImageHashMismatch(_) => "image_hash_mismatch",
             E::GpuVerificationFailed(_) => "gpu_verification_failed",
             E::SnpVerificationFailed(_) => "snp_verification_failed",
+            E::SnpKdsUnavailable(_) => "snp_kds_unavailable",
         }
     }
 

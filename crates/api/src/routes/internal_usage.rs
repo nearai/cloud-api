@@ -50,7 +50,7 @@ type UsageError = (StatusCode, ResponseJson<ErrorResponse>);
 pub struct RecordUsageInternalRequest {
     pub admission_id: Option<Uuid>,
     /// UUID of the organization to bill. **Trusted as provided** —
-    /// `record_usage_from_api` does not cross-validate that this org
+    /// this endpoint does not cross-validate that this org
     /// owns the supplied `workspace_id` or `api_key_id`, matching the
     /// stated threat model (any holder of `CLOUD_API_USAGE_TOKEN` is
     /// allowed to write rows on behalf of any tenant). Reporters must

@@ -93,5 +93,3 @@ pub struct AttestationService {
     report_cache:
         Option<moka::future::Cache<report::ReportCacheKey, Arc<models::AttestationReport>>>,
 }
-
-impl AttestationService {}

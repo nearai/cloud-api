@@ -1,4 +1,3 @@
-use crate::retry_admission::RequestAdmissionExt;
 mod attestation;
 pub mod ephemeral;
 mod fleet;
@@ -1252,7 +1251,6 @@ impl Fleet {
         pinned_pub_key: Option<&str>,
         routing_seed: &str,
         timeout: Duration,
-        use_admission: bool,
     ) -> Result<(reqwest::Response, Option<usize>), CompletionError> {
         if ephemeral::requested(headers) {
             return self
@@ -1265,18 +1263,12 @@ impl Fleet {
         }
 
         let send_once = |client: &reqwest::Client, url: &str| {
-            let req = client
+            client
                 .post(url)
                 .headers(headers.clone())
                 .body(body.clone())
-                .timeout(timeout);
-            async move {
-                if use_admission {
-                    req.send_with_admission().await
-                } else {
-                    req.send().await
-                }
-            }
+                .timeout(timeout)
+                .send()
         };
 
         // Non-pinned or single-endpoint (non-rotation) path.
@@ -1322,14 +1314,11 @@ impl Fleet {
         drop(primary_lease);
 
         let mut last_error: Option<CompletionError> = None;
-        for (pos, index) in candidates.into_iter().enumerate() {
+        for index in candidates {
             let _lease = self.reserve_index(route_key, index);
             let url = self
                 .rotation_url(index as u64, path)
                 .unwrap_or_else(|| format!("{}{}", self.config.base_url, path));
-            if pos > 0 {
-                crate::retry_admission::before_retry().await?;
-            }
             let verified = match self.get_or_verify_index_client(index).await {
                 Ok(v) => v,
                 Err(e) => {
@@ -1353,28 +1342,24 @@ impl Fleet {
                     let orig_err = CompletionError::CompletionError(format_error_chain(&e));
                     self.clear_index(index);
                     match self.get_or_verify_index_client(index).await {
-                        Ok(fresh) => {
-                            crate::retry_admission::before_retry().await?;
-                            match send_once(&fresh.client, &url).await {
-                                Ok(resp) => Ok(resp),
-                                Err(e2) if is_reqwest_pre_execution_connect_error(&e2) => {
-                                    last_error = Some(CompletionError::CompletionError(
-                                        format_error_chain(&e2),
-                                    ));
-                                    continue;
-                                }
-                                Err(e2) => {
-                                    return Err(if e2.is_timeout() && !e2.is_connect() {
-                                        CompletionError::Timeout {
-                                            operation: path.to_string(),
-                                            timeout_seconds: timeout.as_secs(),
-                                        }
-                                    } else {
-                                        CompletionError::CompletionError(format_error_chain(&e2))
-                                    });
-                                }
+                        Ok(fresh) => match send_once(&fresh.client, &url).await {
+                            Ok(resp) => Ok(resp),
+                            Err(e2) if is_reqwest_pre_execution_connect_error(&e2) => {
+                                last_error =
+                                    Some(CompletionError::CompletionError(format_error_chain(&e2)));
+                                continue;
                             }
-                        }
+                            Err(e2) => {
+                                return Err(if e2.is_timeout() && !e2.is_connect() {
+                                    CompletionError::Timeout {
+                                        operation: path.to_string(),
+                                        timeout_seconds: timeout.as_secs(),
+                                    }
+                                } else {
+                                    CompletionError::CompletionError(format_error_chain(&e2))
+                                });
+                            }
+                        },
                         Err(verify_err) => {
                             tracing::debug!(
                                 index,
@@ -1608,8 +1593,7 @@ impl Fleet {
         let ttfb_timeout_secs = self.config.control_timeout_seconds.max(0) as u64;
         let response = tokio::time::timeout(
             self.config.control_timeout(),
-            body.apply(client.post(url).headers(headers))
-                .send_with_admission(),
+            body.apply(client.post(url).headers(headers)).send(),
         )
         .await
         .map_err(|_| CompletionError::Timeout {
@@ -1641,11 +1625,7 @@ impl Fleet {
         let ttfb_timeout_secs = self.config.control_timeout_seconds.max(0) as u64;
         let response = tokio::time::timeout(
             self.config.control_timeout(),
-            client
-                .post(url)
-                .headers(headers)
-                .json(params)
-                .send_with_admission(),
+            client.post(url).headers(headers).json(params).send(),
         )
         .await
         // TTFB stalls indicate the same backend is stuck — surface as
@@ -1743,7 +1723,6 @@ impl Fleet {
                     continue;
                 }
             };
-            crate::retry_admission::before_retry().await?;
             let supports_verbatim = self
                 .resolve_verbatim_for_attempt(
                     Some(index),
@@ -1756,7 +1735,7 @@ impl Fleet {
             let send_res = attempt_body
                 .apply(verified.client.post(&url).headers(attempt_headers))
                 .timeout(timeout)
-                .send_with_admission()
+                .send()
                 .await;
             let response = match send_res {
                 Ok(r) => {
@@ -1875,7 +1854,6 @@ impl Fleet {
                     continue;
                 }
             };
-            crate::retry_admission::before_retry().await?;
             // Capture the send instant for the per-backend TTFT measurement.
             let started = std::time::Instant::now();
             let supports_verbatim = self
@@ -2163,10 +2141,7 @@ impl InferenceProvider for Fleet {
         };
         let timeout_seconds = self.config.completion_timeout_seconds.max(1) as u64;
         let mut last_error = None;
-        for (attempt_index, index) in indices.into_iter().enumerate() {
-            if attempt_index > 0 {
-                crate::retry_admission::before_retry().await?;
-            }
+        for index in indices {
             let _lease = lease.take().or_else(|| {
                 index
                     .zip(route_key)
@@ -2189,7 +2164,7 @@ impl InferenceProvider for Fleet {
                     .headers(headers.clone())
                     .json(&request)
                     .timeout(Duration::from_secs(timeout_seconds))
-                    .send_with_admission()
+                    .send()
                     .await
                     .map_err(|e| crate::systemone::transport_error(e, timeout_seconds))?;
                 let response = crate::systemone::read_response(response, &request, false).await?;
@@ -2827,7 +2802,6 @@ impl InferenceProvider for Fleet {
                 // clear the index client and re-verify with a fresh attestation.
                 self.clear_index(index);
                 let fresh = self.get_or_verify_index_client(index).await?;
-                crate::retry_admission::before_retry().await?;
                 let retry_verbatim = self
                     .resolve_verbatim_for_attempt(
                         Some(index),
@@ -3069,7 +3043,7 @@ impl InferenceProvider for Fleet {
                 let response = attempt_body
                     .apply(self.fallback_client.post(&url).headers(attempt_headers))
                     .timeout(timeout)
-                    .send_with_admission()
+                    .send()
                     .await
                     .map_err(map_send_err)?;
                 self.observe_fallback_inference_response(&response);
@@ -3123,7 +3097,7 @@ impl InferenceProvider for Fleet {
             Ok::<_, CompletionError>(
                 body.apply(target.client.post(&url).headers(hdrs))
                     .timeout(timeout)
-                    .send_with_admission(),
+                    .send(),
             )
         };
 
@@ -3151,7 +3125,6 @@ impl InferenceProvider for Fleet {
                 reconnect_orig_err = Some(map_send_err(e));
                 self.clear_index(index);
                 let fresh = self.get_or_verify_index_client(index).await?;
-                crate::retry_admission::before_retry().await?;
                 let retry_verbatim = self
                     .resolve_verbatim_for_attempt(
                         Some(index),
@@ -3286,7 +3259,6 @@ impl InferenceProvider for Fleet {
                 pinned_pub_key.as_deref(),
                 &request_hash,
                 Duration::from_secs(180),
-                true,
             )
             .await
             .map_err(|err| {
@@ -3388,7 +3360,7 @@ impl InferenceProvider for Fleet {
             .headers(headers)
             .multipart(form)
             .timeout(self.config.completion_timeout())
-            .send_with_admission()
+            .send()
             .await
             .map_err(|e| {
                 tracing::debug!(
@@ -3506,7 +3478,7 @@ impl InferenceProvider for Fleet {
             .headers(headers)
             .multipart(form)
             .timeout(Duration::from_secs(180))
-            .send_with_admission()
+            .send()
             .await
             .map_err(|e| ImageEditError::EditError(format!("Request failed: {e}")))?;
 
@@ -3567,7 +3539,6 @@ impl InferenceProvider for Fleet {
                 pinned_pub_key.as_deref(),
                 &request_hash,
                 self.config.completion_timeout(),
-                false,
             )
             .await
             .map_err(|err| {
@@ -3614,7 +3585,6 @@ impl InferenceProvider for Fleet {
                 pinned_pub_key.as_deref(),
                 &routing_seed,
                 self.config.completion_timeout(),
-                false,
             )
             .await
             .map_err(|err| {
@@ -3657,7 +3627,6 @@ impl InferenceProvider for Fleet {
                 pinned_pub_key.as_deref(),
                 &routing_seed,
                 self.config.completion_timeout(),
-                false,
             )
             .await
             .map_err(|err| {
@@ -9862,7 +9831,6 @@ mod tests {
                     None,
                     "seed",
                     Duration::from_secs(5),
-                    false,
                 )
                 .await;
             match (expected_http_status, res) {

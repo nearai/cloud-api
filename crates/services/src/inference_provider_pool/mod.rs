@@ -4136,9 +4136,6 @@ impl InferenceProviderPool {
                     )
                 };
                 let result = dispatch().await;
-                if result.is_err() {
-                    inference_providers::retry_admission::attempt_failed().await;
-                }
                 match result {
                     Ok(result) => {
                         // Reset failure counter on success
@@ -6172,9 +6169,6 @@ impl InferenceProviderPool {
             provider.responses_raw(body),
         )
         .await;
-        if response.is_err() {
-            inference_providers::retry_admission::attempt_failed().await;
-        }
         let response = response?;
         Ok((response, attribution))
     }
@@ -6205,9 +6199,6 @@ impl InferenceProviderPool {
             provider.anthropic_raw(request),
         )
         .await;
-        if response.is_err() {
-            inference_providers::retry_admission::attempt_failed().await;
-        }
         let response = response?;
 
         Ok(AttributedAnthropicRawResponse {

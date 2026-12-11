@@ -4,7 +4,7 @@ help:
 	@echo "NEAR AI Cloud API - Development Commands"
 	@echo ""
 	@echo "Quick Start:"
-	@echo "  make dev           Seed database and run API server (recommended)"
+	@echo "  make dev           Apply the schema and run the API server (recommended)"
 	@echo ""
 	@echo "Setup & Database:"
 	@echo ""

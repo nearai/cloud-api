@@ -685,12 +685,6 @@ async fn handle_request(
         .anthropic_raw(&model.model_name, request);
     let served = match call.await {
         Ok(response) => response,
-        Err(AnthropicRawError::Budget {
-            status_code,
-            message,
-        }) => {
-            return admission_error(status_code, message).into_response();
-        }
         Err(AnthropicRawError::UnsupportedProvider) => {
             return anthropic_error(
                 StatusCode::BAD_REQUEST,

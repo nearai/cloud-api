@@ -14,7 +14,7 @@ use crate::metrics::{
     },
     MetricsServiceTrait,
 };
-pub use features::{admission_error_type, UsageFeatures};
+pub use features::admission_error_type;
 pub use ports::*;
 pub use provider_attribution::*;
 pub use reporting::*;

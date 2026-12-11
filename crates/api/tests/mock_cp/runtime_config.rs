@@ -343,12 +343,11 @@ async fn a_served_switch_changes_a_routing_decision_without_a_restart() {
         .pool
         .register_pinned_provider(model.clone(), chutes.clone(), Some(1_000_000))
         .await;
-    // The platform routes the model to its own fleet (a `vllm` candidate) and allows
-    // fallback; the attested third party is that fleet's registered fallback.
+    // The platform routes the model to the attested third party (a `chutes` candidate).
     let api_key = crate::cp::key("flip");
     let grant = crate::cp::GrantFixture::tenant();
     let mut admitted = grant.admitted();
-    admitted.route[0].provider_type = cp_client::admit::ServedProviderType::Vllm;
+    admitted.route[0].provider_type = cp_client::admit::ServedProviderType::Chutes;
     stack.cp.grant_admitted(&api_key, &grant, admitted).await;
     let ask = |max_tokens: i64| {
         stack.chat(
@@ -372,7 +371,7 @@ async fn a_served_switch_changes_a_routing_decision_without_a_restart() {
     })
     .await;
     let response = ask(17).await;
-    assert_eq!(response.status_code(), 429, "{}", response.text());
+    assert_eq!(response.status_code(), 502, "{}", response.text());
     assert_eq!(
         chutes.last_chat_params().await.unwrap().max_tokens,
         Some(16),

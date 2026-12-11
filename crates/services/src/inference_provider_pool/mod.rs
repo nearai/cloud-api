@@ -14090,7 +14090,7 @@ mod tests {
     }
 
     /// `register_pinned_provider` records the declared context
-    /// window (CHUTES_MODELS `@<n>` suffix) so capacity ordering sees it.
+    /// window (the catalog row's context_length) so capacity ordering sees it.
     #[tokio::test]
     async fn pinned_secondary_provider_records_declared_capacity() {
         use inference_providers::mock::MockProvider;

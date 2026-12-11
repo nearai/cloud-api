@@ -32,6 +32,7 @@ pub mod tinfoil_observer;
 pub mod tinfoil_pins;
 pub mod tinfoil_pins_view;
 pub mod tinfoil_trust;
+mod tls_cert_tracker;
 pub mod verification;
 
 use std::sync::Arc;
@@ -51,6 +52,7 @@ pub use models::{
 };
 pub(in crate::attestation) use report::{decode_nonce_hex, generate_nonce_hex};
 pub use report_data::{ReportDataVerifier, StrictBoundReportDataVerifier};
+pub use tls_cert_tracker::TlsCertTracker;
 pub use verification::{
     AttestationVerificationError, AttestationVerifier, BackendAttestationVerifier,
     ReplicaReportKey, VerifiedAttestation,
@@ -73,7 +75,7 @@ pub struct AttestationService {
     pub model_resolve_cache: ModelResolveCache,
     pub metrics_service: Arc<dyn MetricsServiceTrait>,
     pub vpc_info: Option<VpcInfo>,
-    pub tls_cert_fingerprint: Option<String>,
+    pub tls_cert_fingerprint: TlsCertTracker,
     ed25519_signing_key: Arc<SigningKey>,
     ed25519_verifying_key: Arc<VerifyingKey>,
     ecdsa_signing_key: Arc<EcdsaSigningKey>,

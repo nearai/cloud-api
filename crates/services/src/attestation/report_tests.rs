@@ -406,7 +406,7 @@ async fn no_nonce_cache_does_not_serve_a_source_disabled_after_caching() {
             .with_tier(ProviderTier::Attested3p)
             .with_provider_source(ProviderSource::Chutes),
     );
-    pool.register_pinned_secondary_provider(MODEL.to_string(), chutes, None)
+    pool.register_pinned_provider(MODEL.to_string(), chutes, None)
         .await;
     let disabled = pool.attested_3p_disabled();
 
@@ -586,13 +586,8 @@ async fn long_context_restricted_report_excludes_the_long_tier_and_is_cached_apa
                             .clone()])
                     }),
             );
-            pool.register_pinned_provider(
-                MODEL.to_string(),
-                provider,
-                Some(capacity),
-                crate::inference_provider_pool::ProviderPoolRole::Primary,
-            )
-            .await;
+            pool.register_pinned_provider(MODEL.to_string(), provider, Some(capacity))
+                .await;
         }
         // The catalog row's configured tiers, as an inference-URL load records.
         pool.record_long_context_boundaries(&[
@@ -688,13 +683,8 @@ async fn long_context_report_partition_follows_the_policy_across_a_refresh() {
         )
     };
     // Single tier: only the base fleet, no boundary.
-    pool.register_pinned_provider(
-        MODEL.to_string(),
-        fleet("base"),
-        Some(1_000),
-        crate::inference_provider_pool::ProviderPoolRole::Primary,
-    )
-    .await;
+    pool.register_pinned_provider(MODEL.to_string(), fleet("base"), Some(1_000))
+        .await;
     let access = Arc::new(crate::long_context_access::LongContextAccess::new(
         Arc::new(BlockedOrganization { blocked }),
     ));
@@ -739,13 +729,8 @@ async fn long_context_report_partition_follows_the_policy_across_a_refresh() {
     // The refresh adds the long tier and its boundary. Entries cached so far
     // never mixed the two callers; a new entry for each caller follows the
     // policy (the unrestricted one cached first, then the restricted one).
-    pool.register_pinned_provider(
-        MODEL.to_string(),
-        fleet("long"),
-        Some(10_000),
-        crate::inference_provider_pool::ProviderPoolRole::Primary,
-    )
-    .await;
+    pool.register_pinned_provider(MODEL.to_string(), fleet("long"), Some(10_000))
+        .await;
     pool.record_long_context_boundaries(&[
         (
             MODEL.to_string(),

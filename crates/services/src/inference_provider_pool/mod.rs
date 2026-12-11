@@ -523,6 +523,36 @@ pub trait ExternalModelsSource: Send + Sync {
     async fn fetch_inference_url_models(
         &self,
     ) -> Result<Vec<(String, String, Option<u32>)>, String>;
+
+    /// Fetch active rows whose `provider_type` is an attested third party
+    /// (`chutes` / `tinfoil`). The row says who serves the model.
+    async fn fetch_attested_3p_models(&self) -> Result<Vec<Attested3pRow>, String> {
+        Ok(Vec::new())
+    }
+}
+
+/// An active catalog row served by an attested third party.
+#[derive(Debug, Clone)]
+pub struct Attested3pRow {
+    pub model_name: String,
+    pub provider_type: String,
+    /// Non-secret provider configuration; `upstream_model` names the model id
+    /// the third party knows.
+    pub provider_config: Option<serde_json::Value>,
+    pub context_length: i32,
+}
+
+/// Builds and replaces attested third-party providers from catalog rows.
+/// Implemented by the API layer, which owns provider keys and verifiers; the
+/// pool calls it at startup and on every periodic refresh with the complete
+/// set of active rows, so rows added, removed or changed take effect without
+/// a restart.
+pub trait Attested3pReconciler: Send + Sync {
+    fn reconcile<'a>(
+        &'a self,
+        pool: &'a InferenceProviderPool,
+        rows: Vec<Attested3pRow>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>>;
 }
 
 /// Result of an attestation-discovery pass against a model URL.
@@ -1072,6 +1102,8 @@ pub struct InferenceProviderPool {
     chat_id_mapping: Arc<RwLock<HashMap<String, Arc<InferenceProviderTrait>>>>,
     /// Background task handle for periodic provider refresh from database
     refresh_task_handle: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    /// Builds attested third-party providers from catalog rows (set once at startup).
+    attested_3p_reconciler: Arc<std::sync::OnceLock<Arc<dyn Attested3pReconciler>>>,
     /// Serializes external-provider reloads and versions admin-triggered loads.
     /// A periodic refresh snapshots this value before reading the database and
     /// may apply its result only if no newer admin load has completed first.
@@ -1134,43 +1166,12 @@ pub struct InferenceProviderPool {
     /// `attested_3p`). Chat routing and attestation reports skip them. Empty here; the
     /// runtime settings seed it closed until the first served value is applied.
     attested_3p_disabled: Arc<arc_swap::ArcSwap<inference_providers::DisabledSources>>,
-    /// Providers explicitly registered as fallbacks, keyed by model id. This
-    /// role is configuration metadata rather than an inference from whichever
-    /// providers happen to be live, so it survives primary discovery failures
-    /// and temporary primary-fleet disappearance.
-    fallback_providers: Arc<std::sync::RwLock<HashMap<String, Vec<Arc<InferenceProviderTrait>>>>>,
     /// Configured long-context tier boundary (base capacity) per model, from
     /// the catalog's `long_context` expansion (see `long_context_gate`).
     /// Written only while holding the `provider_mappings` write lock, together
     /// with the providers it describes, so a reader holding the read lock sees
     /// a boundary and providers from the same load.
     long_context_boundaries: Arc<std::sync::RwLock<HashMap<String, u32>>>,
-}
-
-/// Stable routing role assigned when an out-of-band provider is registered.
-/// A primary remains usable on its own; a fallback can be excluded by an
-/// organization's request policy even before any primary is live.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProviderPoolRole {
-    Primary,
-    Fallback,
-}
-
-impl ProviderPoolRole {
-    /// Derive an out-of-band provider's stable role from catalog ownership.
-    /// A separate inference URL is always a primary fleet; otherwise the
-    /// provider owning the catalog row is directly usable as the primary.
-    pub fn from_catalog(
-        provider_source: inference_providers::ProviderSource,
-        catalog_provider_type: &str,
-        has_inference_url: bool,
-    ) -> Self {
-        if has_inference_url || provider_source.as_str() != catalog_provider_type {
-            Self::Fallback
-        } else {
-            Self::Primary
-        }
-    }
 }
 
 /// Backend verifier that creates verified reqwest clients by connecting to a backend,
@@ -1529,6 +1530,7 @@ impl InferenceProviderPool {
             load_balancer_index: Arc::new(std::sync::RwLock::new(HashMap::new())),
             chat_id_mapping: Arc::new(RwLock::new(HashMap::new())),
             refresh_task_handle: Arc::new(Mutex::new(None)),
+            attested_3p_reconciler: Arc::new(std::sync::OnceLock::new()),
             external_provider_reload_generation: Arc::new(Mutex::new(0)),
             provider_failure_counts: Arc::new(std::sync::RwLock::new(HashMap::new())),
             provider_load_state: Arc::new(std::sync::RwLock::new(HashMap::new())),
@@ -1546,7 +1548,6 @@ impl InferenceProviderPool {
             attested_3p_disabled: Arc::new(arc_swap::ArcSwap::from_pointee(
                 inference_providers::DisabledSources::default(),
             )),
-            fallback_providers: Arc::new(std::sync::RwLock::new(HashMap::new())),
             long_context_boundaries: Arc::new(std::sync::RwLock::new(HashMap::new())),
         }
     }
@@ -1680,46 +1681,18 @@ impl InferenceProviderPool {
         *generation = generation.wrapping_add(1);
     }
 
-    fn is_registered_fallback_provider(
-        &self,
-        model_id: &str,
-        provider: &Arc<InferenceProviderTrait>,
-    ) -> bool {
-        self.fallback_providers
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(model_id)
-            .is_some_and(|fallbacks| {
-                fallbacks
-                    .iter()
-                    .any(|candidate| Arc::ptr_eq(candidate, provider))
-            })
-    }
-
-    /// Preserve the existing telemetry definition of "fallback" independently
-    /// from request policy. Policy only excludes explicitly registered secondary
-    /// providers, while these metrics also describe retries and tier failover.
+    /// Telemetry definition of "fallback": a retry after a failed attempt, or a
+    /// non-NEAR provider serving while a NEAR primary exists for the model.
     fn served_via_fallback(
         &self,
-        model_id: &str,
         attempt: usize,
         provider: &Arc<InferenceProviderTrait>,
         has_near_primary: bool,
     ) -> bool {
-        let registered_fallback = self.is_registered_fallback_provider(model_id, provider);
-        if registered_fallback || attempt > 0 {
+        if attempt > 0 {
             return true;
         }
-        let tier = provider.tier();
-        if has_near_primary {
-            return tier != inference_providers::ProviderTier::Near;
-        }
-        tier != inference_providers::ProviderTier::Near
-            && self
-                .fallback_providers
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .contains_key(model_id)
+        has_near_primary && provider.tier() != inference_providers::ProviderTier::Near
     }
 
     /// Load external providers (OpenAI, Anthropic, Gemini, etc.) into provider_mappings.
@@ -1896,30 +1869,10 @@ impl InferenceProviderPool {
         }
     }
 
-    /// Reserve `model_ids` as pinned (verifiable) **before** any external/discovery
-    /// load, WITHOUT attaching a provider. Fail-closed guard for configured Chutes
-    /// canonical ids: marking them pinned makes [`Self::load_external_providers`]
-    /// (and every periodic refresh) skip them, so a plaintext external/OpenRouter
-    /// row sharing a canonical id can never register — even if the Chutes provider
-    /// later fails to build (missing key / construction error). A reserved id with
-    /// no attested provider then fails closed (404); it never silently serves
-    /// plaintext for a model an operator configured as verifiable.
-    pub fn reserve_pinned_models(&self, model_ids: &[String]) {
-        let mut pinned = self
-            .pinned_models
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        for id in model_ids {
-            pinned.insert(id.clone());
-        }
-    }
-
-    /// Registers an out-of-band provider with an explicit, provider-neutral
-    /// routing role. The provider is recorded in [`Self::pinned_providers`] so
+    /// Registers an out-of-band provider. The provider is recorded in [`Self::pinned_providers`] so
     /// each discovery refresh re-attaches it after rebuilding discovered
     /// backends, and its name is added to [`Self::pinned_models`] so refresh
-    /// guards never evict it. The configured role remains stable even while a
-    /// primary provider is absent.
+    /// guards never evict it.
     ///
     /// Unlike [`Self::register_provider`], this does NOT run signing-key attestation
     /// discovery (Chutes has no signing-address pubkey and verifies its backend
@@ -1931,7 +1884,6 @@ impl InferenceProviderPool {
         model_id: String,
         provider: Arc<InferenceProviderTrait>,
         max_context_tokens: Option<u32>,
-        role: ProviderPoolRole,
     ) {
         let ptr = Arc::as_ptr(&provider) as *const () as usize;
         // Declared context window (e.g. a configured model suffix) so
@@ -1964,30 +1916,6 @@ impl InferenceProviderPool {
                 entry.push(provider.clone());
             }
         }
-        if role == ProviderPoolRole::Fallback {
-            let mut fallback_providers = self
-                .fallback_providers
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
-            let entry = fallback_providers.entry(model_id.clone()).or_default();
-            if !entry
-                .iter()
-                .any(|p| Arc::as_ptr(p) as *const () as usize == ptr)
-            {
-                entry.push(provider.clone());
-            }
-        } else {
-            let mut fallback_providers = self
-                .fallback_providers
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some(entry) = fallback_providers.get_mut(&model_id) {
-                entry.retain(|candidate| !Arc::ptr_eq(candidate, &provider));
-                if entry.is_empty() {
-                    fallback_providers.remove(&model_id);
-                }
-            }
-        }
         let mut mappings = self.provider_mappings.write().await;
         let entry = mappings
             .model_to_providers
@@ -2002,67 +1930,24 @@ impl InferenceProviderPool {
         }
     }
 
-    /// Reclassify every pinned provider for a model from the current catalog
-    /// routing configuration. An inference URL represents a separate primary
-    /// fleet; without one, a pinned provider is primary only when its concrete
-    /// provider source owns the catalog row.
-    ///
-    /// This is called after live admin catalog updates so request policy does
-    /// not retain the role that happened to be assigned at process startup.
-    pub fn refresh_pinned_provider_roles_from_catalog(
-        &self,
-        model_id: &str,
-        catalog_provider_type: &str,
-        has_inference_url: bool,
-    ) {
-        let pinned = self
-            .pinned_providers
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(model_id)
-            .cloned()
-            .unwrap_or_default();
-        if pinned.is_empty() {
-            return;
-        }
-
-        let mut fallback_providers = self
-            .fallback_providers
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        let fallbacks = pinned
-            .into_iter()
-            .filter(|provider| {
-                ProviderPoolRole::from_catalog(
-                    provider.provider_source(),
-                    catalog_provider_type,
-                    has_inference_url,
-                ) == ProviderPoolRole::Fallback
-            })
-            .collect::<Vec<_>>();
-        if fallbacks.is_empty() {
-            fallback_providers.remove(model_id);
-        } else {
-            fallback_providers.insert(model_id.to_string(), fallbacks);
-        }
+    /// Install the attested third-party reconciler (first call wins).
+    pub fn set_attested_3p_reconciler(&self, reconciler: Arc<dyn Attested3pReconciler>) {
+        let _ = self.attested_3p_reconciler.set(reconciler);
     }
 
-    /// Backward-compatible convenience for callers that explicitly register a
-    /// pinned fallback. Standalone providers should use
-    /// [`Self::register_pinned_provider`] with [`ProviderPoolRole::Primary`].
-    pub async fn register_pinned_secondary_provider(
-        &self,
-        model_id: String,
-        provider: Arc<InferenceProviderTrait>,
-        max_context_tokens: Option<u32>,
-    ) {
-        self.register_pinned_provider(
-            model_id,
-            provider,
-            max_context_tokens,
-            ProviderPoolRole::Fallback,
-        )
-        .await;
+    /// Reconcile attested third-party providers with the active catalog rows.
+    /// A failed read keeps whatever is live.
+    pub async fn sync_attested_3p_providers(&self, source: &dyn ExternalModelsSource) {
+        let Some(reconciler) = self.attested_3p_reconciler.get() else {
+            return;
+        };
+        match source.fetch_attested_3p_models().await {
+            Ok(rows) => reconciler.reconcile(self, rows).await,
+            Err(e) => warn!(
+                error_message_len = e.len(),
+                "Failed to refresh attested 3P models"
+            ),
+        }
     }
 
     /// Whether `model_name` is currently registered as a **pinned** (out-of-band)
@@ -2107,7 +1992,7 @@ impl InferenceProviderPool {
                 .clone();
             let mut mappings = self.provider_mappings.write().await;
             for (model_id, providers) in model_providers {
-                // Don't clobber a pinned (attested) provider (see register_pinned_secondary_provider).
+                // Don't clobber a pinned (attested) provider (see register_pinned_provider).
                 if pinned.contains(&model_id) {
                     warn!(model = %model_id, "Skipping register_providers for a pinned model");
                     continue;
@@ -2996,29 +2881,13 @@ impl InferenceProviderPool {
             providers
         };
 
-        // An admitted request is served only by what its route allows: a provider whose type
-        // a route candidate names, or a provider registered as a fallback for the model when
-        // the route allows fallback (an attested third party behind the platform's own fleet
-        // is such a fallback; the route lists catalog rows, not it). The route's fallback
-        // permission holds on every path, not only where the caller passes it as a hint.
+        // An admitted request is served only by a provider whose type a route
+        // candidate names.
         let route = crate::usage_sink::admitted_route();
-        let fallback_disabled =
-            hints.fallback_disabled || route.as_ref().is_some_and(|route| !route.fallback);
-        let providers = if fallback_disabled {
-            providers
-                .into_iter()
-                .filter(|candidate| !self.is_registered_fallback_provider(model_id, candidate))
-                .collect()
-        } else {
-            providers
-        };
         let providers = match &route {
             Some(route) => providers
                 .into_iter()
-                .filter(|candidate| {
-                    route.names(candidate.provider_source())
-                        || self.is_registered_fallback_provider(model_id, candidate)
-                })
+                .filter(|candidate| route.names(candidate.provider_source()))
                 .collect(),
             None => providers,
         };
@@ -4175,12 +4044,7 @@ impl InferenceProviderPool {
                         // demoted NEAR behind a healthy fallback provider.
                         let tier = provider.tier();
                         let is_fallback = !ephemeral
-                            && self.served_via_fallback(
-                                model_id,
-                                attempt,
-                                provider,
-                                has_near_primary,
-                            );
+                            && self.served_via_fallback(attempt, provider, has_near_primary);
                         let provider_source = provider.provider_source();
                         tracing::info!(
                             model_id = %model_id,
@@ -4277,7 +4141,7 @@ impl InferenceProviderPool {
                         let tier = provider.tier();
                         let provider_source = provider.provider_source();
                         let is_fallback =
-                            self.served_via_fallback(model_id, attempt, provider, has_near_primary);
+                            self.served_via_fallback(attempt, provider, has_near_primary);
 
                         // For HTTP client errors (4xx), don't retry with other providers.
                         // The request itself is invalid (e.g., too many tokens), so retrying won't help.
@@ -6179,10 +6043,7 @@ impl InferenceProviderPool {
             .ok_or_else(|| {
                 CompletionError::CompletionError("No native Responses provider".into())
             })?;
-        let attribution = served_provider_attribution(
-            provider.as_ref(),
-            self.is_registered_fallback_provider(model, &provider),
-        );
+        let attribution = served_provider_attribution(provider.as_ref(), false);
         crate::usage::budget::before_attempt()
             .await
             .map_err(crate::usage::budget::completion_error)?;
@@ -7863,6 +7724,8 @@ impl InferenceProviderPool {
                             "Failed to sync external providers"
                         );
                     }
+
+                    pool.sync_attested_3p_providers(source.as_ref()).await;
                 }
             }
         });
@@ -8094,7 +7957,7 @@ mod tests {
             ])),
         )
         .await;
-        pool.register_pinned_secondary_provider(
+        pool.register_pinned_provider(
             model_id.clone(),
             Arc::new(inference_providers::mock::MockProvider::with_models(vec![
                 provider_model(&model_id, Some(65_536), Some(4_096)),
@@ -8142,12 +8005,8 @@ mod tests {
             ])),
         )
         .await;
-        pool.register_pinned_secondary_provider(
-            model_id.clone(),
-            Arc::new(FailingModelsProvider),
-            None,
-        )
-        .await;
+        pool.register_pinned_provider(model_id.clone(), Arc::new(FailingModelsProvider), None)
+            .await;
 
         let metadata = pool.max_model_metadata_by_model().await;
 
@@ -10110,7 +9969,7 @@ mod tests {
         // A DB-discovered provider + a config-pinned (e.g. Chutes) provider.
         pool.register_provider("db-model".to_string(), Arc::new(MockProvider::new()))
             .await;
-        pool.register_pinned_secondary_provider(
+        pool.register_pinned_provider(
             "chutes-model".to_string(),
             Arc::new(MockProvider::new()),
             None,
@@ -10146,7 +10005,7 @@ mod tests {
         let pool = InferenceProviderPool::new(None, ExternalProvidersConfig::default());
 
         let pinned: Arc<InferenceProviderTrait> = Arc::new(MockProvider::new());
-        pool.register_pinned_secondary_provider("chutes-model".to_string(), pinned.clone(), None)
+        pool.register_pinned_provider("chutes-model".to_string(), pinned.clone(), None)
             .await;
 
         // A DB-discovered external model with the SAME id must NOT replace the
@@ -10178,7 +10037,7 @@ mod tests {
         use inference_providers::mock::MockProvider;
         let pool = InferenceProviderPool::new(None, ExternalProvidersConfig::default());
 
-        pool.register_pinned_secondary_provider(
+        pool.register_pinned_provider(
             "chutes-model".to_string(),
             Arc::new(MockProvider::new()),
             None,
@@ -10225,19 +10084,19 @@ mod tests {
         let model = "zai-org/GLM-5.1-FP8".to_string();
 
         // Insert in deliberately-wrong order to prove tier sorting + the filter.
-        pool.register_pinned_secondary_provider(
+        pool.register_pinned_provider(
             model.clone(),
             Arc::new(MockProvider::new().with_tier(ProviderTier::NonAttested)),
             None,
         )
         .await;
-        pool.register_pinned_secondary_provider(
+        pool.register_pinned_provider(
             model.clone(),
             Arc::new(MockProvider::new().with_tier(ProviderTier::Attested3p)),
             None,
         )
         .await;
-        pool.register_pinned_secondary_provider(
+        pool.register_pinned_provider(
             model.clone(),
             Arc::new(MockProvider::new().with_tier(ProviderTier::Near)),
             None,
@@ -10270,9 +10129,9 @@ mod tests {
                 .with_tier(ProviderTier::Attested3p)
                 .with_provider_source(ProviderSource::Chutes),
         );
-        pool.register_pinned_secondary_provider(model.clone(), near.clone(), None)
+        pool.register_pinned_provider(model.clone(), near.clone(), None)
             .await;
-        pool.register_pinned_secondary_provider(model.clone(), chutes.clone(), None)
+        pool.register_pinned_provider(model.clone(), chutes.clone(), None)
             .await;
 
         let before = pool
@@ -10330,7 +10189,7 @@ mod tests {
                 .with_tier(ProviderTier::Attested3p)
                 .with_provider_source(ProviderSource::Chutes),
         );
-        pool.register_pinned_secondary_provider(model.clone(), chutes, None)
+        pool.register_pinned_provider(model.clone(), chutes, None)
             .await;
         let mut d = DisabledSources::default();
         d.insert(ProviderSource::Chutes);
@@ -10367,7 +10226,7 @@ mod tests {
             })
             .collect();
         for (p, (_, ctx)) in providers.iter().zip(specs) {
-            pool.register_pinned_secondary_provider(model.to_string(), p.clone(), None)
+            pool.register_pinned_provider(model.to_string(), p.clone(), None)
                 .await;
             if let Some(ctx) = ctx {
                 pool.set_declared_ctx(p, *ctx);
@@ -10452,9 +10311,9 @@ mod tests {
         };
         let chutes = mk(ProviderSource::Chutes);
         let tinfoil = mk(ProviderSource::Tinfoil);
-        pool.register_pinned_secondary_provider(model.clone(), chutes.clone(), None)
+        pool.register_pinned_provider(model.clone(), chutes.clone(), None)
             .await;
-        pool.register_pinned_secondary_provider(model.clone(), tinfoil.clone(), None)
+        pool.register_pinned_provider(model.clone(), tinfoil.clone(), None)
             .await;
         let mut d = DisabledSources::default();
         d.insert(ProviderSource::Tinfoil);
@@ -10477,7 +10336,7 @@ mod tests {
 
         let pool = InferenceProviderPool::new(None, ExternalProvidersConfig::default());
         let model = "moonshotai/kimi-k2.6".to_string();
-        pool.register_pinned_secondary_provider(
+        pool.register_pinned_provider(
             model.clone(),
             Arc::new(MockProvider::new().with_tier(ProviderTier::Attested3p)),
             None,
@@ -10515,7 +10374,7 @@ mod tests {
         assert_eq!(providers[0].tier(), ProviderTier::NonAttested);
     }
 
-    /// `register_pinned_secondary_provider` PUSHES (coexists) rather than
+    /// `register_pinned_provider` PUSHES (coexists) rather than
     /// overwriting: a DB-discovered NEAR provider and the pinned Chutes fallback
     /// live under one canonical id, NEAR ordered first.
     #[tokio::test]
@@ -10533,7 +10392,7 @@ mod tests {
         )
         .await;
         // ...then Chutes pinned as a secondary (push, not overwrite).
-        pool.register_pinned_secondary_provider(
+        pool.register_pinned_provider(
             model.clone(),
             Arc::new(MockProvider::new().with_tier(ProviderTier::Attested3p)),
             None,
@@ -11049,7 +10908,7 @@ mod tests {
             Arc::new(MockProvider::new().with_tier(ProviderTier::Near)),
         )
         .await;
-        pool.register_pinned_secondary_provider(
+        pool.register_pinned_provider(
             model.clone(),
             Arc::new(MockProvider::new().with_tier(ProviderTier::Attested3p)),
             None,
@@ -11130,22 +10989,18 @@ mod tests {
         assert_eq!(out.len(), 1);
     }
 
-    /// Reserved-only cleanup (review round 3 important): a fail-closed RESERVATION
-    /// (in `pinned_models` but with no actual pinned provider — Chutes failed to
-    /// build) must NOT be exempt from stale removal. If NEAR also drops it, it's
-    /// removed entirely (fail-closed 404). A real pinned provider still survives.
+    /// A model with no pinned provider is removed when stale; a real pinned
+    /// provider survives.
     #[tokio::test]
-    async fn reserved_only_pinned_id_is_removed_when_stale_but_real_pinned_survives() {
+    async fn unpinned_id_is_removed_when_stale_but_real_pinned_survives() {
         use inference_providers::mock::MockProvider;
         use inference_providers::ProviderTier;
         use std::collections::HashSet;
 
         let pool = InferenceProviderPool::new(None, ExternalProvidersConfig::default());
 
-        // Reserved-only: reserved (fail-closed) + a NEAR provider, but Chutes never
-        // built, so it is NOT in pinned_providers.
+        // A NEAR provider with no pinned provider.
         let reserved_only = "reserved/only".to_string();
-        pool.reserve_pinned_models(std::slice::from_ref(&reserved_only));
         pool.register_provider(
             reserved_only.clone(),
             Arc::new(MockProvider::new().with_tier(ProviderTier::Near)),
@@ -11154,7 +11009,7 @@ mod tests {
 
         // Real pinned: has an actual Chutes provider.
         let real_pinned = "real/pinned".to_string();
-        pool.register_pinned_secondary_provider(
+        pool.register_pinned_provider(
             real_pinned.clone(),
             Arc::new(MockProvider::new().with_tier(ProviderTier::Attested3p)),
             None,
@@ -11166,46 +11021,11 @@ mod tests {
 
         assert!(
             !pool.has_provider(&reserved_only).await,
-            "reserved-only id (no pinned provider) must be removed when stale — fail-closed"
+            "an id with no pinned provider must be removed when stale"
         );
         assert!(
             pool.has_provider(&real_pinned).await,
             "a real pinned (Chutes) provider must survive stale removal"
-        );
-    }
-
-    /// Fail-closed reservation (review #1): a configured Chutes canonical id is
-    /// reserved BEFORE external load, so a colliding plaintext external/OpenRouter
-    /// row can never register for it — even if the Chutes provider fails to build.
-    /// The model serves only attested providers or fails closed (no plaintext).
-    #[tokio::test]
-    async fn reserved_canonical_id_blocks_plaintext_external_collision() {
-        let pool = InferenceProviderPool::new(
-            None,
-            ExternalProvidersConfig {
-                openai_api_key: Some("sk-test-key".to_string()),
-                timeout_seconds: 60,
-                refresh_interval_secs: 0,
-                ..Default::default()
-            },
-        );
-        let model = "zai-org/GLM-5.1-FP8".to_string();
-
-        // Fail-closed: reserve the canonical id up front (Chutes build may fail, so
-        // no attested provider is ever registered for it).
-        pool.reserve_pinned_models(std::slice::from_ref(&model));
-
-        // A plaintext external row collides on the same canonical id.
-        let _ = pool
-            .load_external_providers(vec![(
-                model.clone(),
-                serde_json::json!({"backend": "openai_compatible", "base_url": "https://api.openai.com/v1"}),
-            )])
-            .await;
-
-        assert!(
-            !pool.has_provider(&model).await,
-            "a reserved (verifiable) canonical id must NOT get a plaintext external provider"
         );
     }
 
@@ -13944,7 +13764,7 @@ mod tests {
         let backup_dyn = as_trait(&backup);
         pool.register_provider(model_id.clone(), near_dyn.clone())
             .await;
-        pool.register_pinned_secondary_provider(model_id.clone(), backup_dyn.clone(), None)
+        pool.register_pinned_provider(model_id.clone(), backup_dyn.clone(), None)
             .await;
         pool.seed_ttft(&near_dyn, 3000.0);
         pool.seed_ttft(&backup_dyn, 100.0);
@@ -14269,7 +14089,7 @@ mod tests {
         );
     }
 
-    /// `register_pinned_secondary_provider` records the declared context
+    /// `register_pinned_provider` records the declared context
     /// window (CHUTES_MODELS `@<n>` suffix) so capacity ordering sees it.
     #[tokio::test]
     async fn pinned_secondary_provider_records_declared_capacity() {
@@ -14279,12 +14099,8 @@ mod tests {
         let pool = InferenceProviderPool::new(None, ExternalProvidersConfig::default());
         let chutes: Arc<InferenceProviderTrait> =
             Arc::new(MockProvider::new().with_tier(ProviderTier::Attested3p));
-        pool.register_pinned_secondary_provider(
-            "z-ai/glm-5.2".to_string(),
-            chutes.clone(),
-            Some(1_048_576),
-        )
-        .await;
+        pool.register_pinned_provider("z-ai/glm-5.2".to_string(), chutes.clone(), Some(1_048_576))
+            .await;
 
         let states = pool
             .provider_load_state
@@ -14590,9 +14406,8 @@ mod tests {
     }
 
     /// An admitted request reaches only the providers its route allows: a provider whose type
-    /// a candidate names, and a registered fallback only when the route allows fallback, on
-    /// every path. A pinned (ephemeral) request whose route names no NEAR type is refused
-    /// before any key discovery.
+    /// a candidate names. A pinned (ephemeral) request whose route names no NEAR type is
+    /// refused before any key discovery.
     #[tokio::test]
     async fn an_admitted_request_is_dispatched_only_to_providers_its_route_allows() {
         use crate::usage_sink::test_support::{facts, install_sink};
@@ -14614,21 +14429,20 @@ mod tests {
                 .with_tier(inference_providers::ProviderTier::Attested3p)
                 .with_provider_source(ProviderSource::Chutes),
         );
-        pool.register_pinned_secondary_provider(model.to_string(), chutes, None)
+        pool.register_pinned_provider(model.to_string(), chutes, None)
             .await;
-        let admitted = |types: &[Ty], fallback: bool| {
+        let admitted = |types: &[Ty]| {
             let mut facts = facts(types.len() as u32, 0, Tier::Headroom);
-            facts.allowed.dispatch.fallback_enabled = fallback;
             for (candidate, ty) in facts.allowed.route.iter_mut().zip(types) {
                 candidate.provider_type = *ty;
             }
             crate::usage_sink::request_usage(facts)
         };
-        let sources = |types: &'static [Ty], fallback: bool| {
+        let sources = |types: &'static [Ty]| {
             let pool = &pool;
             async move {
                 crate::usage_sink::with_request_usage(
-                    admitted(types, fallback),
+                    admitted(types),
                     pool.get_providers_with_fallback(model, None, &ChatRoutingHints::default()),
                 )
                 .await
@@ -14639,23 +14453,20 @@ mod tests {
             }
         };
 
-        // No fallback flag: the registered fallback is left out, whatever the route's length.
-        assert_eq!(
-            sources(&[Ty::Vllm], false).await,
-            vec![ProviderSource::Vllm]
-        );
-        let mut two = sources(&[Ty::Vllm, Ty::External], false).await;
+        // A route naming only the NEAR type leaves the third party out.
+        assert_eq!(sources(&[Ty::Vllm]).await, vec![ProviderSource::Vllm]);
+        let mut two = sources(&[Ty::Vllm, Ty::External]).await;
         two.sort_by_key(|s| s.as_str());
         assert_eq!(two, vec![ProviderSource::Vllm]);
-        // Fallback allowed: the registered fallback joins the fleet the route names.
-        let mut both = sources(&[Ty::Vllm], true).await;
+        // A route that names both types reaches both.
+        let mut both = sources(&[Ty::Vllm, Ty::Chutes]).await;
         both.sort_by_key(|s| s.as_str());
         assert_eq!(both, vec![ProviderSource::Chutes, ProviderSource::Vllm]);
         // A route that names no candidate of the fleet's type: nothing is dispatched.
-        assert!(sources(&[Ty::External], false).await.is_empty());
+        assert!(sources(&[Ty::External]).await.is_empty());
 
         let pinned = crate::usage_sink::with_request_usage(
-            admitted(&[Ty::External], true),
+            admitted(&[Ty::External]),
             pool.resolve_ephemeral_provider(
                 model,
                 Some(&"ab".repeat(32)),
@@ -15155,60 +14966,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pinned_only_chutes_preserves_fallback_attribution_after_near_disappears() {
-        use inference_providers::mock::{MockProvider, RequestMatcher, ResponseTemplate};
-        use inference_providers::{ProviderSource, ProviderTier};
-        use std::collections::HashSet;
-
-        let pool = InferenceProviderPool::new(None, ExternalProvidersConfig::default());
-        let model_id = "z-ai/glm-5.1".to_string();
-
-        let near = Arc::new(
-            MockProvider::new_accept_all()
-                .with_tier(ProviderTier::Near)
-                .with_provider_source(ProviderSource::Vllm),
-        );
-        let chutes = Arc::new(
-            MockProvider::new_accept_all()
-                .with_tier(ProviderTier::Attested3p)
-                .with_provider_source(ProviderSource::Chutes),
-        );
-        chutes
-            .when(RequestMatcher::Any)
-            .respond_with(ResponseTemplate::new("served-by-pinned-chutes"))
-            .await;
-
-        pool.register_provider(model_id.clone(), near).await;
-        pool.register_pinned_secondary_provider(model_id.clone(), chutes, None)
-            .await;
-        pool.prune_stale_pinned(&HashSet::new()).await;
-
-        let served = with_test_budget(
-            pool.chat_completion_with_attribution(fallback_params(&model_id), "h".to_string()),
-        )
-        .await
-        .expect("pinned Chutes should serve after NEAR disappears");
-
-        let body = String::from_utf8_lossy(&served.response.raw_bytes);
-        assert!(
-            body.contains("served-by-pinned-chutes"),
-            "pinned Chutes should serve, got: {body}"
-        );
-        assert_eq!(
-            served.provider_attribution.served_provider_tier,
-            Some(crate::usage::ServedProviderTier::Attested3p)
-        );
-        assert_eq!(
-            served.provider_attribution.served_provider_type,
-            Some(crate::usage::ServedProviderType::Chutes)
-        );
-        assert!(
-            served.provider_attribution.served_via_fallback,
-            "a Chutes provider pinned for a former NEAR model must remain attributed as fallback after pruning"
-        );
-    }
-
-    #[tokio::test]
     async fn chutes_only_pinned_model_remains_primary_attribution() {
         use inference_providers::mock::{MockProvider, RequestMatcher, ResponseTemplate};
         use inference_providers::{ProviderSource, ProviderTier};
@@ -15226,7 +14983,7 @@ mod tests {
             .respond_with(ResponseTemplate::new("served-by-primary-chutes"))
             .await;
 
-        pool.register_pinned_provider(model_id.clone(), chutes, None, ProviderPoolRole::Primary)
+        pool.register_pinned_provider(model_id.clone(), chutes, None)
             .await;
 
         let served = with_test_budget(
@@ -15252,331 +15009,6 @@ mod tests {
             !served.provider_attribution.served_via_fallback,
             "a true Chutes-only model should not be labeled as NEAR fallback"
         );
-    }
-
-    #[tokio::test]
-    async fn live_catalog_changes_refresh_pinned_provider_policy_role() {
-        use inference_providers::mock::MockProvider;
-        use inference_providers::{ProviderSource, ProviderTier};
-
-        let pool = InferenceProviderPool::new(None, ExternalProvidersConfig::default());
-        let model_id = "policy/live-catalog-role".to_string();
-        let pinned = Arc::new(
-            MockProvider::new_accept_all()
-                .with_tier(ProviderTier::Attested3p)
-                .with_provider_source(ProviderSource::Chutes),
-        );
-        let pinned_provider = pinned as Arc<InferenceProviderTrait>;
-
-        pool.register_pinned_provider(
-            model_id.clone(),
-            pinned_provider.clone(),
-            None,
-            ProviderPoolRole::Primary,
-        )
-        .await;
-
-        let disabled = ChatRoutingHints {
-            fallback_disabled: true,
-            ..Default::default()
-        };
-        let standalone = pool
-            .get_providers_with_fallback(&model_id, None, &disabled)
-            .await
-            .expect("registered model");
-        assert_eq!(standalone.len(), 1);
-        assert!(Arc::ptr_eq(&standalone[0], &pinned_provider));
-
-        pool.refresh_pinned_provider_roles_from_catalog(&model_id, "chutes", true);
-        let paired = pool
-            .get_providers_with_fallback(&model_id, None, &disabled)
-            .await
-            .expect("registered model");
-        assert!(
-            paired.is_empty(),
-            "an inference URL makes the pin a fallback"
-        );
-
-        pool.refresh_pinned_provider_roles_from_catalog(&model_id, "vllm", false);
-        let provider_owned_elsewhere = pool
-            .get_providers_with_fallback(&model_id, None, &disabled)
-            .await
-            .expect("registered model");
-        assert!(
-            provider_owned_elsewhere.is_empty(),
-            "a different catalog provider type keeps the pin classified as fallback"
-        );
-
-        pool.refresh_pinned_provider_roles_from_catalog(&model_id, "chutes", false);
-        let standalone_again = pool
-            .get_providers_with_fallback(&model_id, None, &disabled)
-            .await
-            .expect("registered model");
-        assert_eq!(standalone_again.len(), 1);
-        assert!(Arc::ptr_eq(&standalone_again[0], &pinned_provider));
-    }
-
-    #[tokio::test]
-    async fn native_responses_honors_fallback_policy_and_attribution() {
-        use inference_providers::{
-            mock::MockProvider, responses_raw::ResponsesRawResponse, ProviderTier,
-        };
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let pool = InferenceProviderPool::new(None, ExternalProvidersConfig::default());
-        let calls = Arc::new(AtomicUsize::new(0));
-        let captured = calls.clone();
-        let primary = Arc::new(MockProvider::new_accept_all().with_tier(ProviderTier::NonAttested));
-        let fallback = Arc::new(
-            MockProvider::new_accept_all()
-                .with_tier(ProviderTier::NonAttested)
-                .with_responses_handler(move |_| {
-                    captured.fetch_add(1, Ordering::SeqCst);
-                    ResponsesRawResponse {
-                        status: reqwest::StatusCode::OK,
-                        headers: Default::default(),
-                        body: Box::pin(futures::stream::empty()),
-                    }
-                }),
-        );
-        let model = "native/policy";
-        pool.register_provider(model.into(), primary).await;
-        pool.register_pinned_secondary_provider(model.into(), fallback.clone(), None)
-            .await;
-        assert!(with_test_budget(pool.responses_raw(
-            model,
-            serde_json::json!({"store":false}),
-            false
-        ))
-        .await
-        .is_err());
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
-        let (_, attribution) =
-            with_test_budget(pool.responses_raw(model, serde_json::json!({"store":false}), true))
-                .await
-                .unwrap();
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert!(attribution.served_via_fallback);
-        pool.register_provider("native/primary".into(), fallback)
-            .await;
-        let (_, attribution) = with_test_budget(pool.responses_raw(
-            "native/primary",
-            serde_json::json!({"store":false}),
-            false,
-        ))
-        .await
-        .unwrap();
-        assert!(!attribution.served_via_fallback);
-    }
-
-    #[tokio::test]
-    async fn request_policy_controls_registered_fallback_for_non_streaming_requests() {
-        use inference_providers::mock::{MockProvider, RequestMatcher, ResponseTemplate};
-        use inference_providers::{CompletionError, ProviderTier};
-
-        let pool = InferenceProviderPool::new(None, ExternalProvidersConfig::default());
-        let model_id = "policy/non-streaming".to_string();
-        let primary = Arc::new(MockProvider::new_accept_all().with_tier(ProviderTier::Near));
-        primary
-            .set_error_override(Some(CompletionError::HttpError {
-                status_code: 503,
-                message: "primary unavailable".to_string(),
-                is_external: true,
-            }))
-            .await;
-        let fallback = Arc::new(MockProvider::new_accept_all().with_tier(ProviderTier::Attested3p));
-        fallback
-            .when(RequestMatcher::Any)
-            .respond_with(ResponseTemplate::new("served-by-registered-fallback"))
-            .await;
-
-        pool.register_provider(
-            model_id.clone(),
-            primary.clone() as Arc<InferenceProviderTrait>,
-        )
-        .await;
-        pool.register_pinned_secondary_provider(
-            model_id.clone(),
-            fallback.clone() as Arc<InferenceProviderTrait>,
-            None,
-        )
-        .await;
-
-        let disabled = with_test_budget(pool.chat_completion_with_attribution_and_hints(
-            fallback_params(&model_id),
-            "disabled".to_string(),
-            ChatRoutingHints {
-                fallback_disabled: true,
-                ..Default::default()
-            },
-        ))
-        .await;
-        assert!(disabled.is_err(), "the primary error must surface");
-        assert!(primary.last_chat_params().await.is_some());
-        assert!(
-            fallback.last_chat_params().await.is_none(),
-            "disabled policy must not invoke the registered fallback"
-        );
-
-        let enabled =
-            with_test_budget(pool.chat_completion_with_attribution(
-                fallback_params(&model_id),
-                "enabled".to_string(),
-            ))
-            .await
-            .expect("default policy should allow the registered fallback");
-        assert!(fallback.last_chat_params().await.is_some());
-        assert!(enabled.provider_attribution.served_via_fallback);
-    }
-
-    #[tokio::test]
-    async fn disabled_policy_excludes_configured_fallback_before_primary_discovery() {
-        use inference_providers::mock::MockProvider;
-        use inference_providers::ProviderTier;
-
-        let pool = InferenceProviderPool::new(None, ExternalProvidersConfig::default());
-        let model_id = "policy/primary-not-discovered".to_string();
-        let fallback = Arc::new(MockProvider::new_accept_all().with_tier(ProviderTier::Attested3p));
-
-        // Registration order must not define the role. Startup can register a
-        // configured fallback before its primary is successfully discovered.
-        pool.register_pinned_provider(
-            model_id.clone(),
-            fallback.clone() as Arc<InferenceProviderTrait>,
-            None,
-            ProviderPoolRole::Fallback,
-        )
-        .await;
-
-        let disabled = pool
-            .get_providers_with_fallback(
-                &model_id,
-                None,
-                &ChatRoutingHints {
-                    fallback_disabled: true,
-                    ..Default::default()
-                },
-            )
-            .await
-            .expect("configured model remains known");
-        assert!(disabled.is_empty());
-
-        let enabled = pool
-            .get_providers_with_fallback(&model_id, None, &ChatRoutingHints::default())
-            .await
-            .expect("configured fallback remains available when permitted");
-        assert_eq!(enabled.len(), 1);
-        assert!(Arc::ptr_eq(
-            &enabled[0],
-            &(fallback as Arc<InferenceProviderTrait>)
-        ));
-    }
-
-    #[tokio::test]
-    async fn request_policy_controls_registered_fallback_for_streaming_requests() {
-        use inference_providers::mock::MockProvider;
-        use inference_providers::{CompletionError, ProviderTier};
-
-        let pool = InferenceProviderPool::new(None, ExternalProvidersConfig::default());
-        let model_id = "policy/streaming".to_string();
-        let primary = Arc::new(MockProvider::new_accept_all().with_tier(ProviderTier::Near));
-        primary
-            .set_stream_error_override(Some(CompletionError::HttpError {
-                status_code: 503,
-                message: "primary unavailable".to_string(),
-                is_external: true,
-            }))
-            .await;
-        let fallback = Arc::new(MockProvider::new_accept_all().with_tier(ProviderTier::Attested3p));
-
-        pool.register_provider(
-            model_id.clone(),
-            primary.clone() as Arc<InferenceProviderTrait>,
-        )
-        .await;
-        pool.register_pinned_secondary_provider(
-            model_id.clone(),
-            fallback.clone() as Arc<InferenceProviderTrait>,
-            None,
-        )
-        .await;
-
-        let disabled = with_test_budget(pool.chat_completion_stream_with_attribution(
-            fallback_params(&model_id),
-            "disabled".to_string(),
-            ChatRoutingHints {
-                fallback_disabled: true,
-                ..Default::default()
-            },
-        ))
-        .await;
-        assert!(disabled.is_err(), "the primary stream error must surface");
-        assert!(
-            fallback.last_chat_params().await.is_none(),
-            "disabled policy must not invoke the registered fallback stream"
-        );
-
-        let enabled = with_test_budget(pool.chat_completion_stream_with_attribution(
-            fallback_params(&model_id),
-            "enabled".to_string(),
-            ChatRoutingHints::default(),
-        ))
-        .await
-        .expect("default policy should allow the registered fallback stream");
-        assert!(fallback.last_chat_params().await.is_some());
-        assert!(enabled.provider_attribution.served_via_fallback);
-    }
-
-    #[tokio::test]
-    async fn disabled_policy_survives_primary_demotion_and_disappearance() {
-        use inference_providers::mock::MockProvider;
-        use inference_providers::ProviderTier;
-        use std::collections::HashSet;
-
-        let pool = InferenceProviderPool::new(None, ExternalProvidersConfig::default());
-        let model_id = "policy/disappearing-primary".to_string();
-        let primary = Arc::new(MockProvider::new_accept_all().with_tier(ProviderTier::Near));
-        let fallback = Arc::new(MockProvider::new_accept_all().with_tier(ProviderTier::Attested3p));
-        let primary_provider = primary.clone() as Arc<InferenceProviderTrait>;
-
-        pool.register_provider(model_id.clone(), primary_provider.clone())
-            .await;
-        pool.register_pinned_secondary_provider(
-            model_id.clone(),
-            fallback.clone() as Arc<InferenceProviderTrait>,
-            None,
-        )
-        .await;
-
-        pool.provider_failure_counts
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(Arc::as_ptr(&primary_provider) as *const () as usize, 10);
-        let disabled_hints = ChatRoutingHints {
-            fallback_disabled: true,
-            ..Default::default()
-        };
-        let demoted = pool
-            .get_providers_with_fallback(&model_id, None, &disabled_hints)
-            .await
-            .expect("known model");
-        assert_eq!(demoted.len(), 1);
-        assert!(Arc::ptr_eq(&demoted[0], &primary_provider));
-
-        pool.prune_stale_pinned(&HashSet::new()).await;
-        let disappeared = pool
-            .get_providers_with_fallback(&model_id, None, &disabled_hints)
-            .await
-            .expect("known model with all candidates excluded by policy");
-        assert!(disappeared.is_empty());
-        let result = pool
-            .chat_completion_with_attribution_and_hints(
-                fallback_params(&model_id),
-                "no-primary".to_string(),
-                disabled_hints,
-            )
-            .await;
-        assert!(result.is_err());
-        assert!(fallback.last_chat_params().await.is_none());
     }
 
     #[tokio::test]
@@ -15610,7 +15042,7 @@ mod tests {
                 ],
             );
         }
-        pool.register_pinned_secondary_provider(
+        pool.register_pinned_provider(
             model_id.clone(),
             fallback.clone() as Arc<InferenceProviderTrait>,
             None,
@@ -15648,7 +15080,6 @@ mod tests {
                 single_model.clone(),
                 only_provider.clone() as Arc<InferenceProviderTrait>,
                 None,
-                ProviderPoolRole::Primary,
             )
             .await;
 

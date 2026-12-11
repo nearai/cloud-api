@@ -468,10 +468,6 @@ pub async fn init_inference_providers(
     let models_source =
         models_repo.clone() as Arc<dyn services::inference_provider_pool::ExternalModelsSource>;
 
-    // Fail-closed reservation (MUST run before external/discovery loads below);
-    // see `attested_3p_startup::reserve_attested_3p`.
-    attested_3p_startup::reserve_attested_3p(&pool, &config.external_providers);
-
     // Load inference_url models (our own vLLM/SGLang backends)
     match models_source.fetch_inference_url_models().await {
         Ok(models) if !models.is_empty() => {
@@ -503,18 +499,18 @@ pub async fn init_inference_providers(
     // Start periodic refresh task
     let refresh_interval = config.external_providers.refresh_interval_secs;
     pool.clone()
-        .start_refresh_task(models_source, refresh_interval)
+        .start_refresh_task(models_source.clone(), refresh_interval)
         .await;
 
-    // Attested third-party providers (Chutes, then Tinfoil).
-    attested_3p_startup::register_attested_3p(
-        &pool,
-        &models_repo,
-        &config.external_providers,
+    // Attested third-party providers (Chutes, Tinfoil) come from catalog rows:
+    // built now, then kept in step by the refresh task.
+    pool.set_attested_3p_reconciler(Arc::new(attested_3p_startup::Attested3pProviders::new(
+        config.external_providers.clone(),
         tinfoil_trust,
         metrics_service,
-    )
-    .await;
+    )));
+    pool.sync_attested_3p_providers(models_source.as_ref())
+        .await;
 
     (pool, runtime)
 }
@@ -1271,7 +1267,6 @@ async fn swagger_ui_handler() -> Html<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::attested_3p_startup::{CHUTES_SUPPORTED_FEATURES, CHUTES_SUPPORTED_SAMPLING_PARAMS};
     use crate::openapi::ApiDoc;
 
     async fn status_and_body(
@@ -1437,23 +1432,6 @@ mod tests {
     /// NON-EMPTY `supported_features` / `supported_sampling_parameters` so
     /// OpenRouter-style routers don't silently treat the model as supporting
     /// nothing (which disables tool routing).
-    #[test]
-    fn chutes_seed_advertises_nonempty_capabilities() {
-        assert!(
-            !CHUTES_SUPPORTED_SAMPLING_PARAMS.is_empty(),
-            "Chutes seed must advertise at least one sampling parameter"
-        );
-        assert!(
-            !CHUTES_SUPPORTED_FEATURES.is_empty(),
-            "Chutes seed must advertise at least one feature"
-        );
-        // tool/function-calling is the capability routers gate on; it must be present.
-        assert!(
-            CHUTES_SUPPORTED_FEATURES.contains(&"tools"),
-            "Chutes seed must advertise tool/function-calling support"
-        );
-    }
-
     #[test]
     fn test_openapi_spec_generation() {
         // Test that we can generate the OpenAPI spec without errors

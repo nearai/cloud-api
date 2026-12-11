@@ -911,7 +911,7 @@ async fn the_fallback_flag_of_the_admit_answer_decides_whether_a_fallback_may_se
     );
     stack
         .pool
-        .register_pinned_secondary_provider(model.clone(), fallback.clone(), Some(1_000_000))
+        .register_pinned_provider(model.clone(), fallback.clone(), Some(1_000_000))
         .await;
 
     // The route length does not carry the permission: one candidate with the flag set, two
@@ -1007,12 +1007,7 @@ async fn the_long_context_flag_of_the_admit_answer_decides_whether_the_long_tier
     for (provider, window) in [(&base, 262_144), (&long, 1_000_000)] {
         stack
             .pool
-            .register_pinned_provider(
-                model.clone(),
-                provider.clone(),
-                Some(window),
-                services::inference_provider_pool::ProviderPoolRole::Primary,
-            )
+            .register_pinned_provider(model.clone(), provider.clone(), Some(window))
             .await;
     }
 
@@ -1121,12 +1116,7 @@ async fn an_e2ee_v4_request_may_use_the_long_tier_when_the_admit_answer_restrict
     for (provider, window) in [(&base, 262_144), (&long, 1_000_000)] {
         stack
             .pool
-            .register_pinned_provider(
-                model.clone(),
-                provider.clone(),
-                Some(window),
-                services::inference_provider_pool::ProviderPoolRole::Primary,
-            )
+            .register_pinned_provider(model.clone(), provider.clone(), Some(window))
             .await;
     }
     let restricted = |label: &str| {

@@ -341,7 +341,7 @@ async fn a_served_switch_changes_a_routing_decision_without_a_restart() {
     );
     stack
         .pool
-        .register_pinned_secondary_provider(model.clone(), chutes.clone(), Some(1_000_000))
+        .register_pinned_provider(model.clone(), chutes.clone(), Some(1_000_000))
         .await;
     // The platform routes the model to its own fleet (a `vllm` candidate) and allows
     // fallback; the attested third party is that fleet's registered fallback.

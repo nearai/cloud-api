@@ -1,425 +1,302 @@
-//! Startup wiring for attested third-party providers (Chutes today, Tinfoil
-//! next). Two-phase by design: `reserve_attested_3p` runs BEFORE any
-//! external/discovery load (fail-closed id reservation), and
-//! `register_attested_3p` runs AFTER the refresh task is started.
+//! Attested third-party providers (Chutes, Tinfoil), built from catalog rows.
+//!
+//! The catalog row says who serves a model: every active row whose
+//! `provider_type` is `chutes` or `tinfoil` gets a provider of that kind,
+//! built from the row's `provider_config.upstream_model` (the model id the
+//! third party knows) and its `context_length`. The pool calls
+//! [`Attested3pProviders::reconcile`] at startup and on every periodic
+//! refresh, so rows added, changed or deactivated take effect without a
+//! restart. API keys and the enable/streaming switches stay in the
+//! environment.
 
 mod tinfoil;
 
 use config::ExternalProvidersConfig;
-use database::repositories::ModelRepository;
+use inference_providers::attested::chutes::verifier_port::ChutesInstanceVerifier;
 use inference_providers::ProviderSource;
-use services::inference_provider_pool::{InferenceProviderPool, ProviderPoolRole};
-use services::metrics::MetricsServiceTrait;
-use std::sync::Arc;
-use tinfoil::register_tinfoil;
-
-pub use tinfoil::{register_tinfoil_models, register_tinfoil_with};
-
-/// Standard OpenAI sampling knobs Chutes (sglang) honors, expressed in
-/// OpenRouter's fixed `supported_sampling_parameters` vocabulary. Seeded onto
-/// every auto-created Chutes catalog row so `GET /v1/models` advertises real
-/// capabilities instead of an empty list (which silently disables routing for
-/// OpenRouter-style consumers). `n` is intentionally omitted: it is not part of
-/// OpenRouter's vocabulary. Must remain a subset of `routes::admin::VALID_SAMPLING_PARAMS`.
-pub(crate) const CHUTES_SUPPORTED_SAMPLING_PARAMS: &[&str] = &[
-    "temperature",
-    "top_p",
-    "frequency_penalty",
-    "presence_penalty",
-    "stop",
-    "seed",
-    "max_tokens",
-];
-
-/// Feature capabilities Chutes (sglang) exposes, in OpenRouter's fixed
-/// `supported_features` vocabulary: `tools` => tool/function-calling, `json_mode`
-/// => JSON `response_format`. Streaming is always supported but is not a member
-/// of OpenRouter's feature vocabulary, so it is not advertised here. Must remain
-/// a subset of `routes::admin::VALID_FEATURES`.
-///
-/// `tools` is a *default* assumption, not a universal guarantee: tool-calling in
-/// sglang is model-family specific (needs a compatible chat template + tool-call
-/// parser), so a family without it would be over-advertised here — the inverse of
-/// the empty-array bug. That risk is bounded because the seed lands INACTIVE: an
-/// operator must PATCH the row (and is warned to verify tool support, clearing
-/// `supported_features` if absent) before any traffic is served.
-pub(crate) const CHUTES_SUPPORTED_FEATURES: &[&str] = &["tools", "json_mode"];
-
-/// Catalog-row seed for an attested provider's auto-created model row.
-pub struct CatalogSeed {
-    pub description: &'static str,
-    pub supported_features: &'static [&'static str],
-    pub supported_sampling_parameters: &'static [&'static str],
-}
-
-pub(crate) const CHUTES_SEED: CatalogSeed = CatalogSeed {
-    description: "Attested model served via Chutes TEE (verified end-to-end by NEAR AI).",
-    supported_features: CHUTES_SUPPORTED_FEATURES,
-    supported_sampling_parameters: CHUTES_SUPPORTED_SAMPLING_PARAMS,
+use services::attestation::tinfoil_trust::TinfoilTrustHandle;
+use services::inference_provider_pool::{
+    Attested3pReconciler, Attested3pRow, InferenceProviderPool,
 };
+use services::metrics::MetricsServiceTrait;
+use std::collections::HashMap;
+use std::sync::Arc;
+use tinfoil::TinfoilRuntime;
 
-fn source_label(source: ProviderSource) -> &'static str {
-    match source {
-        ProviderSource::Chutes => "Chutes",
-        ProviderSource::Tinfoil => "Tinfoil",
-        ProviderSource::Vllm => "NEAR vLLM",
-        ProviderSource::External => "external",
-    }
+/// What a catalog row asks the provider to serve.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Served {
+    pub source: ProviderSource,
+    /// The model id the third party knows (`provider_config.upstream_model`).
+    pub upstream: String,
+    /// Declared context window (`context_length`).
+    pub ctx: u32,
 }
 
-/// Phase 1 (MUST run before external/discovery loads): fail-closed reservation.
-///
-/// Reserves EVERY configured canonical id as a pinned (verifiable) model up
-/// front — even before we try to build the providers. This guarantees a
-/// plaintext external/OpenRouter row sharing a canonical id can never register
-/// for it, even if the provider fails to build (missing key / construction
-/// error). A reserved id then serves only its attested provider(s) or fails
-/// closed (404). Chutes ids are reserved under `enable_chutes`; Tinfoil ids
-/// whenever `tinfoil_models` is non-empty (key or no key).
-pub(crate) fn reserve_attested_3p(
-    pool: &Arc<InferenceProviderPool>,
-    cfg: &ExternalProvidersConfig,
-) {
-    if cfg.enable_chutes {
-        reserve_source(pool, ProviderSource::Chutes, &cfg.chutes_models);
-    }
-    reserve_source(pool, ProviderSource::Tinfoil, &cfg.tinfoil_models);
+/// Why a row is not served. Logged by model name only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Skip {
+    UnknownType,
+    NoUpstreamModel,
+    BadContext,
+    Disabled,
+    BuildFailed,
 }
 
-/// Reserve one source's canonical ids as pinned (verifiable) models. The
-/// single place the fail-closed reservation is done, so sources can't drift.
-fn reserve_source(
-    pool: &Arc<InferenceProviderPool>,
-    source: ProviderSource,
-    entries: &[config::AttestedThirdPartyModelEntry],
-) {
-    let canonical_ids: Vec<String> = entries.iter().map(|e| e.canonical_id.clone()).collect();
-    if !canonical_ids.is_empty() {
-        pool.reserve_pinned_models(&canonical_ids);
-        tracing::info!(
-            count = canonical_ids.len(),
-            "Reserved {} canonical ids as verifiable (fail-closed) before external load",
-            source_label(source)
-        );
-    }
-}
-
-/// Phase 2 (after `start_refresh_task`): build and register providers.
-/// Chutes first, then Tinfoil (fixes backup tie order).
-pub(crate) async fn register_attested_3p(
-    pool: &Arc<InferenceProviderPool>,
-    models_repo: &ModelRepository,
-    cfg: &ExternalProvidersConfig,
-    tinfoil_trust: services::attestation::tinfoil_trust::TinfoilTrustHandle,
-    metrics: Arc<dyn MetricsServiceTrait>,
-) {
-    let chutes_registered = register_chutes(pool, models_repo, cfg).await;
-    register_tinfoil(pool, models_repo, cfg, tinfoil_trust, metrics).await;
-    tracing::debug!(chutes_registered, "Attested 3P registration finished");
-}
-
-/// Chutes attested provider — hard-off by default (`ENABLE_CHUTES`). Each model
-/// is served over a verified ML-KEM E2EE channel: every request attests the
-/// chosen instance (TDX quote + report_data bindings + register-pinned
-/// measurement + GPU) before encapsulating, so an unverified backend can never
-/// serve a Chutes response. Registration is gated on the flag + an API key +
-/// at least one model id.
-async fn register_chutes(
-    pool: &Arc<InferenceProviderPool>,
-    models_repo: &ModelRepository,
-    cfg: &ExternalProvidersConfig,
-) -> usize {
-    let mut registered = 0usize;
-    if cfg.enable_chutes {
-        match &cfg.chutes_api_key {
-            Some(api_key) if !cfg.chutes_models.is_empty() => {
-                // The pins are compiled in and CI checks they parse; if a bad
-                // build ever slips through, Chutes stays off and the rest of the
-                // API still starts.
-                match services::attestation::chutes::vetted_golden_measurements() {
-                    Err(e) => tracing::error!(
-                        error = %e,
-                        "Chutes golden measurements failed to parse; not registering any Chutes provider"
-                    ),
-                    Ok(policy) => {
-                        let pccs_url = cfg.pccs_url.clone();
-                        let allow_streaming = cfg.chutes_enable_streaming;
-                        let verifier: Arc<
-                            dyn inference_providers::attested::chutes::verifier_port::ChutesInstanceVerifier,
-                        > = Arc::new(services::attestation::chutes::ChutesBackendVerifier::new(
-                            policy,
-                            pccs_url,
-                        ));
-                        for entry in &cfg.chutes_models {
-                            if entry.max_context_tokens.is_none() {
-                                tracing::warn!(
-                                    canonical = %entry.canonical_id,
-                                    "CHUTES_MODELS entry has no @ctx; it sorts last among fitting backups"
-                                );
-                            }
-                            // The provider talks to Chutes with the chute SLUG (request_body
-                            // pins it + cached_chute_id resolves it); we expose/route under
-                            // the CANONICAL id (the NEAR-served id when NEAR also serves the
-                            // model, else the OpenRouter id) — never the raw `-TEE` slug.
-                            let pcfg = inference_providers::attested::chutes::Config::new(
-                                api_key.clone(),
-                                entry.upstream_id.clone(),
-                                cfg.timeout_seconds,
-                            )
-                            .with_canonical_id(entry.canonical_id.clone())
-                            .with_streaming(allow_streaming);
-                            match inference_providers::attested::chutes::Provider::new(
-                                pcfg,
-                                verifier.clone(),
-                            ) {
-                                Ok(provider) => {
-                                    // Ensure a catalog row exists under the canonical id so the
-                                    // data plane resolves the model (and usage bills against a
-                                    // real id). If NEAR already serves this id, its row is left
-                                    // untouched and we just add Chutes as a fallback provider.
-                                    let Some(role) = ensure_attested_3p_catalog_row(
-                                        models_repo,
-                                        ProviderSource::Chutes,
-                                        &entry.canonical_id,
-                                        Some(&CHUTES_SEED),
-                                    )
-                                    .await
-                                    else {
-                                        // `None` = out of scope (no catalog row and no
-                                        // seed): skip registration entirely. Unreachable
-                                        // for Chutes, which always passes a seed.
-                                        continue;
-                                    };
-                                    // Register the stable role from catalog configuration,
-                                    // independently of whether discovery happened to find a live
-                                    // primary during this startup.
-                                    pool.register_pinned_provider(
-                                        entry.canonical_id.clone(),
-                                        Arc::new(provider),
-                                        entry.max_context_tokens,
-                                        role,
-                                    )
-                                    .await;
-                                    registered += 1;
-                                    tracing::info!(
-                                        canonical = %entry.canonical_id,
-                                        chute_slug = %entry.upstream_id,
-                                        role = ?role,
-                                        "Registered Chutes attested provider"
-                                    );
-                                }
-                                Err(e) => {
-                                    tracing::warn!(
-                                        canonical = %entry.canonical_id,
-                                        chute_slug = %entry.upstream_id,
-                                        error = %e,
-                                        "Failed to build Chutes provider"
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            _ => {
-                tracing::warn!(
-                    "ENABLE_CHUTES is set but CHUTES_API_KEY or CHUTES_MODELS is missing; \
-                     not registering any Chutes provider"
-                );
-            }
+impl Skip {
+    fn message(self) -> &'static str {
+        match self {
+            Skip::UnknownType => "Catalog row has an unsupported third-party provider type; not served",
+            Skip::NoUpstreamModel => "Third-party catalog row has no provider_config.upstream_model; not served",
+            Skip::BadContext => "Third-party catalog row has a non-positive or out-of-range context_length; not served",
+            Skip::Disabled => "Third-party catalog row exists but its provider is disabled or has no API key; not served",
+            Skip::BuildFailed => "Failed to build the third-party provider for a catalog row; not served",
         }
-    } else if !cfg.chutes_models.is_empty() {
-        // Flag off but models still listed: any *active* catalog row left over
-        // from a previous run would resolve to a model with no registered provider
-        // (per-request provider errors, not a clean 404). Warn so an operator
-        // notices and deactivates those rows (PATCH is_active=false).
-        tracing::warn!(
-            models = ?cfg.chutes_models,
-            "ENABLE_CHUTES is off but CHUTES_MODELS is set; if any of these have an active \
-             catalog row, requests will surface provider errors — deactivate them in \
-             the model catalog or re-enable ENABLE_CHUTES"
-        );
     }
-    registered
 }
 
-/// Ensure an attested model has a catalog row in the `models` table.
-///
-/// The data plane rejects any model without an active `models` row *before*
-/// reaching the provider pool (`resolve_and_get_model` in completions), so a
-/// pinned provider registered purely in-memory would 404 every request. Worse,
-/// usage rows carry a `FOREIGN KEY (model_id) REFERENCES models(id)` — a
-/// synthesized id can't be billed — so the row must genuinely exist.
-///
-/// Idempotent and non-clobbering: if a row already exists (operator pre-seeded
-/// it with real pricing/metadata in the model catalog) we leave it untouched. We
-/// only INSERT when missing (and a `seed` is given), INACTIVE with **zero
-/// pricing** — the operator must set real per-token rates in
-/// the model catalog before serving paid traffic, which we warn about.
-///
-/// With `seed: None` and no existing row, nothing is seeded and `None` is
-/// returned (3P-only models are out of scope).
-pub async fn ensure_attested_3p_catalog_row(
-    models_repo: &ModelRepository,
-    source: ProviderSource,
-    model_name: &str,
-    seed: Option<&CatalogSeed>,
-) -> Option<ProviderPoolRole> {
-    let label = source_label(source);
-
-    let role_for_existing = |model: &database::models::Model| {
-        // A catalog row owned by another provider configuration means this
-        // out-of-band provider is a fallback even if the configured primary is
-        // temporarily undiscoverable. Rows created for this provider itself are
-        // genuine standalone primaries.
-        ProviderPoolRole::from_catalog(source, &model.provider_type, model.inference_url.is_some())
+/// Pure planning step: what one row asks for, or why it cannot be served.
+fn plan_row(row: &Attested3pRow) -> Result<Served, Skip> {
+    let source = match row.provider_type.as_str() {
+        "chutes" => ProviderSource::Chutes,
+        "tinfoil" => ProviderSource::Tinfoil,
+        _ => return Err(Skip::UnknownType),
     };
+    let upstream = row
+        .provider_config
+        .as_ref()
+        .and_then(|c| c.get("upstream_model"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .ok_or(Skip::NoUpstreamModel)?
+        .to_string();
+    let ctx = u32::try_from(row.context_length)
+        .ok()
+        .filter(|c| *c > 0)
+        .ok_or(Skip::BadContext)?;
+    Ok(Served {
+        source,
+        upstream,
+        ctx,
+    })
+}
 
-    // Use the *unfiltered* lookup (not get_active_model_by_name): a deliberately
-    // disabled row (is_active=false) must be respected, not silently re-activated
-    // and clobbered by the seed path below.
-    match models_repo.get_by_internal_name(model_name).await {
-        Ok(Some(existing)) => {
-            let role = role_for_existing(&existing);
-            // Already in the catalog — respect operator configuration verbatim.
-            // Surface a warning if the metadata contradicts attested serving so
-            // a misconfigured row (e.g. attestation_supported=false) is visible.
-            if !existing.is_active {
-                tracing::warn!(
-                    model = %model_name,
-                    "{label} model has a DISABLED catalog row (is_active=false); requests will \
-                     404 by design — re-enable it in the model catalog if that's unintended"
-                );
-            } else if !existing.attestation_supported {
-                tracing::warn!(
-                    model = %model_name,
-                    "{label} model has an existing catalog row with attestation_supported=false; \
-                     E2EE/signature handling may misbehave — fix it in the model catalog"
-                );
-            } else if existing.supported_sampling_parameters.is_empty()
-                && existing.supported_features.is_empty()
-            {
-                // This is the exact #781 (M1) bug state on a pre-existing row: both
-                // capability arrays are still the empty V0051 default, so
-                // `GET /v1/models` advertises the model as supporting *nothing* and
-                // OpenRouter-style routers won't route tool calls to it. New rows are
-                // seeded non-empty below; existing rows are backfilled by migration
-                // V0060. Warn in case a row predates the migration or was cleared.
-                tracing::warn!(
-                    model = %model_name,
-                    "{label} model has an existing catalog row with EMPTY supported_features \
-                     and supported_sampling_parameters — OpenRouter-style routers will refuse \
-                     to route tool calls to it; backfilled by migration V0060, or set it in \
-                     the model catalog"
-                );
-            } else {
-                tracing::info!(model = %model_name, "{label} model already in catalog");
-            }
-            Some(role)
+/// One-time setup of a shared piece (verifier, router session).
+enum Setup<T> {
+    Untried,
+    Ready(T),
+    Failed,
+}
+
+#[derive(Default)]
+struct State {
+    /// Providers registered in the pool, by model name.
+    live: HashMap<String, Served>,
+    /// Rows already warned about, so a refresh does not repeat the warning.
+    warned: HashMap<String, Skip>,
+    chutes: Option<Setup<Arc<dyn ChutesInstanceVerifier>>>,
+    tinfoil: Option<Setup<TinfoilRuntime>>,
+}
+
+/// Builds Chutes and Tinfoil providers from catalog rows and keeps the pool in
+/// step with them.
+pub(crate) struct Attested3pProviders {
+    cfg: ExternalProvidersConfig,
+    trust: TinfoilTrustHandle,
+    metrics: Arc<dyn MetricsServiceTrait>,
+    state: tokio::sync::Mutex<State>,
+}
+
+impl Attested3pProviders {
+    pub(crate) fn new(
+        cfg: ExternalProvidersConfig,
+        trust: TinfoilTrustHandle,
+        metrics: Arc<dyn MetricsServiceTrait>,
+    ) -> Self {
+        Self {
+            cfg,
+            trust,
+            metrics,
+            state: tokio::sync::Mutex::new(State::default()),
         }
-        Ok(None) => {
-            let Some(seed) = seed else {
-                tracing::warn!(
-                    model = %model_name,
-                    "No catalog row for attested fallback; not registering (out of scope: 3P-only models)"
-                );
-                return None;
-            };
-            // Friendly display name = last path segment; owner = leading segment.
-            let display_name = model_name.rsplit('/').next().unwrap_or(model_name);
-            let owned_by = model_name.split('/').next().unwrap_or(source.as_str());
-            let req = database::models::UpdateModelPricingRequest {
-                model_display_name: Some(display_name.to_string()),
-                model_description: Some(seed.description.to_string()),
-                // Generous default; operator should set the model's real context
-                // window in the model catalog. Not enforced as a hard reject here.
-                context_length: Some(128_000),
-                verifiable: Some(true),
-                attestation_supported: Some(true),
-                // Seed INACTIVE. `is_active=false` is the only field that actually
-                // gates serving (`resolve_and_get_model` filters `WHERE is_active`;
-                // `is_ready` is pure display metadata and does NOT gate). Seeding
-                // inactive makes it *impossible* to serve — and therefore bill at
-                // the zero default pricing — until an operator explicitly sets real
-                // per-token rates AND flips is_active=true in the model catalog. This
-                // closes the unpriced-serving window rather than merely warning.
-                is_active: Some(false),
-                is_ready: Some(Some(false)),
-                provider_type: Some(source.as_str().to_string()),
-                owned_by: Some(owned_by.to_string()),
-                input_modalities: Some(vec!["text".to_string()]),
-                output_modalities: Some(vec!["text".to_string()]),
-                // OpenRouter-style routers gate tool/function-calling on these two
-                // arrays; leaving them empty (the SQL default) silently advertises a
-                // model as supporting *nothing*, so routers refuse to route tool
-                // calls to it. Operators can still override them in the
-                // model catalog. Both lists are restricted to OpenRouter's fixed
-                // vocabulary (asserted by a unit test) so the seeded row would pass
-                // the same admin write-path validation.
-                supported_sampling_parameters: Some(
-                    seed.supported_sampling_parameters
-                        .iter()
-                        .copied()
-                        .map(String::from)
-                        .collect(),
-                ),
-                supported_features: Some(
-                    seed.supported_features
-                        .iter()
-                        .copied()
-                        .map(String::from)
-                        .collect(),
-                ),
-                // Pricing left None -> defaults to 0 on INSERT. The inactive seed
-                // above prevents this zero price from ever being charged.
-                ..Default::default()
-            };
-            // INSERT ... ON CONFLICT DO NOTHING: if an operator created/activated
-            // the row concurrently with startup, their row wins and is left
-            // untouched (no clobbering is_active/pricing back to the seed defaults).
-            match models_repo.seed_model_if_absent(model_name, &req).await {
-                Ok(Some(_)) => {
-                    tracing::warn!(
-                        model = %model_name,
-                        "Seeded {label} catalog row as INACTIVE with zero pricing — set real \
-                         per-token rates AND is_active=true in the model catalog to serve \
-                         (kept inactive so paid traffic can't be billed at $0). The seed \
-                         advertises `tools`/`json_mode`: verify this model family actually \
-                         supports tool-calling (per-family parser + compatible chat \
-                         template) before activating, and clear `supported_features` in \
-                         the model catalog if it doesn't"
-                    );
-                    Some(ProviderPoolRole::Primary)
-                }
-                Ok(None) => {
-                    tracing::info!(
-                        model = %model_name,
-                        "{label} catalog row already present (created concurrently); left untouched"
-                    );
-                    match models_repo.get_by_internal_name(model_name).await {
-                        Ok(Some(existing)) => Some(role_for_existing(&existing)),
-                        _ => Some(ProviderPoolRole::Fallback),
-                    }
-                }
+    }
+
+    /// Providers currently registered, by model name.
+    #[cfg(test)]
+    async fn served(&self) -> HashMap<String, Served> {
+        self.state.lock().await.live.clone()
+    }
+
+    /// The Chutes verifier, built once. The golden measurements are compiled in
+    /// and CI checks they parse; if a bad build slips through, Chutes stays off
+    /// and the rest of the API still starts.
+    fn chutes_verifier(&self, state: &mut State) -> Option<Arc<dyn ChutesInstanceVerifier>> {
+        if !self.cfg.enable_chutes || self.cfg.chutes_api_key.is_none() {
+            return None;
+        }
+        let setup = state.chutes.get_or_insert(Setup::Untried);
+        if matches!(setup, Setup::Untried) {
+            *setup = match services::attestation::chutes::vetted_golden_measurements() {
+                Ok(policy) => Setup::Ready(Arc::new(
+                    services::attestation::chutes::ChutesBackendVerifier::new(
+                        policy,
+                        self.cfg.pccs_url.clone(),
+                    ),
+                )),
                 Err(e) => {
                     tracing::error!(
-                        model = %model_name, error = %e,
-                        "Failed to seed {label} catalog row; requests for this model will 404 \
-                         until a row exists (create it in the model catalog)"
+                        error = %e,
+                        "Chutes golden measurements failed to parse; not serving any Chutes row"
                     );
-                    Some(ProviderPoolRole::Fallback)
+                    Setup::Failed
+                }
+            };
+        }
+        match setup {
+            Setup::Ready(v) => Some(v.clone()),
+            _ => None,
+        }
+    }
+
+    /// Register one row's provider. `Err` means the row is not served.
+    async fn build(
+        &self,
+        state: &mut State,
+        pool: &InferenceProviderPool,
+        name: &str,
+        served: &Served,
+    ) -> Result<(), Skip> {
+        match served.source {
+            ProviderSource::Chutes => {
+                let (Some(verifier), Some(api_key)) =
+                    (self.chutes_verifier(state), self.cfg.chutes_api_key.clone())
+                else {
+                    return Err(Skip::Disabled);
+                };
+                // The provider talks to Chutes with the chute slug; the model is
+                // exposed and routed under the catalog row's name.
+                let pcfg = inference_providers::attested::chutes::Config::new(
+                    api_key,
+                    served.upstream.clone(),
+                    self.cfg.timeout_seconds,
+                )
+                .with_canonical_id(name.to_string())
+                .with_streaming(self.cfg.chutes_enable_streaming);
+                let provider = inference_providers::attested::chutes::Provider::new(pcfg, verifier)
+                    .map_err(|_| Skip::BuildFailed)?;
+                pool.register_pinned_provider(
+                    name.to_string(),
+                    Arc::new(provider),
+                    Some(served.ctx),
+                )
+                .await;
+            }
+            ProviderSource::Tinfoil => {
+                let setup = state.tinfoil.get_or_insert(Setup::Untried);
+                if matches!(setup, Setup::Untried) {
+                    *setup = match tinfoil::init_tinfoil(
+                        &self.cfg,
+                        self.trust.clone(),
+                        self.metrics.clone(),
+                    ) {
+                        Some(rt) => Setup::Ready(rt),
+                        None => Setup::Failed,
+                    };
+                }
+                let Setup::Ready(rt) = setup else {
+                    return Err(Skip::Disabled);
+                };
+                let provider = rt.provider(name, &served.upstream, served.ctx);
+                pool.register_pinned_provider(
+                    name.to_string(),
+                    Arc::new(provider),
+                    Some(served.ctx),
+                )
+                .await;
+            }
+            _ => return Err(Skip::UnknownType),
+        }
+        tracing::info!(model = %name, source = served.source.as_str(), "Registered attested third-party provider");
+        Ok(())
+    }
+}
+
+impl Attested3pReconciler for Attested3pProviders {
+    fn reconcile<'a>(
+        &'a self,
+        pool: &'a InferenceProviderPool,
+        rows: Vec<Attested3pRow>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        Box::pin(self.reconcile_rows(pool, rows))
+    }
+}
+
+impl Attested3pProviders {
+    async fn reconcile_rows(&self, pool: &InferenceProviderPool, rows: Vec<Attested3pRow>) {
+        let mut state = self.state.lock().await;
+
+        // What each row asks for; warn once per (model, reason) for the rest.
+        let mut desired: HashMap<String, Served> = HashMap::new();
+        let mut skipped: HashMap<String, Skip> = HashMap::new();
+        for row in &rows {
+            match plan_row(row) {
+                Ok(served) => {
+                    desired.insert(row.model_name.clone(), served);
+                }
+                Err(skip) => {
+                    skipped.insert(row.model_name.clone(), skip);
                 }
             }
         }
-        Err(e) => {
-            tracing::warn!(
-                model = %model_name, error = %e,
-                "Could not check catalog for {label} model; skipping auto-seed"
+
+        // Drop providers whose row is gone, inactive, skipped or changed. In-flight
+        // requests hold their own provider handle and finish.
+        let stale: Vec<String> = state
+            .live
+            .iter()
+            .filter(|(name, live)| desired.get(*name) != Some(live))
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in stale {
+            pool.unregister_provider(&name).await;
+            state.live.remove(&name);
+            tracing::info!(model = %name, "Removed attested third-party provider");
+        }
+
+        // Build providers for new or changed rows.
+        for (name, served) in &desired {
+            if state.live.contains_key(name) {
+                continue;
+            }
+            match self.build(&mut state, pool, name, served).await {
+                Ok(()) => {
+                    state.live.insert(name.clone(), served.clone());
+                    skipped.remove(name);
+                }
+                Err(skip) => {
+                    skipped.insert(name.clone(), skip);
+                }
+            }
+        }
+
+        // One warning per (model, reason) until the state changes.
+        state.warned.retain(|name, _| skipped.contains_key(name));
+        for (name, skip) in &skipped {
+            if state.warned.insert(name.clone(), *skip) != Some(*skip) {
+                tracing::warn!(model = %name, "{}", skip.message());
+            }
+        }
+
+        if let Some(Setup::Ready(rt)) = &state.tinfoil {
+            rt.set_models(
+                state
+                    .live
+                    .iter()
+                    .filter(|(_, s)| s.source == ProviderSource::Tinfoil)
+                    .map(|(name, s)| (name.clone(), s.upstream.clone()))
+                    .collect(),
             );
-            // Unknown catalog state is fail-closed for organizations that
-            // disable fallback. A later restart/registration can establish a
-            // standalone primary role once the catalog is readable again.
-            Some(ProviderPoolRole::Fallback)
         }
     }
 }
@@ -427,55 +304,105 @@ pub async fn ensure_attested_3p_catalog_row(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use config::parse_attested_3p_models;
+    use services::inference_provider_pool::InferenceProviderPool;
 
-    #[tokio::test]
-    async fn tinfoil_ids_reserved_without_key() {
+    fn row(name: &str, ty: &str, upstream: Option<&str>, ctx: i32) -> Attested3pRow {
+        Attested3pRow {
+            model_name: name.to_string(),
+            provider_type: ty.to_string(),
+            provider_config: upstream.map(|u| serde_json::json!({ "upstream_model": u })),
+            context_length: ctx,
+        }
+    }
+
+    fn providers() -> (Arc<InferenceProviderPool>, Attested3pProviders) {
         let cfg = ExternalProvidersConfig {
-            openai_api_key: Some("sk-test-key".to_string()),
-            timeout_seconds: 60,
-            refresh_interval_secs: 0,
-            tinfoil_models: parse_attested_3p_models("TINFOIL_MODELS", "m-tf=glm-5-3@1048576"),
+            enable_chutes: true,
+            chutes_api_key: Some("cpk_test".to_string()),
+            timeout_seconds: 5,
             ..Default::default()
         };
         let pool = Arc::new(InferenceProviderPool::new(None, cfg.clone()));
-        reserve_attested_3p(&pool, &cfg);
-        // A plaintext external DB row for the same id must be skipped.
-        let _ = pool
-            .load_external_providers(vec![(
-                "m-tf".to_string(),
-                serde_json::json!({"backend": "openai_compatible", "base_url": "https://example.invalid",
-                    "api_key": "sk-test-key"}),
-            )])
-            .await;
-        assert!(!pool.has_provider("m-tf").await);
+        let providers = Attested3pProviders::new(
+            cfg,
+            crate::new_tinfoil_trust_handle(),
+            Arc::new(services::metrics::MockMetricsService),
+        );
+        (pool, providers)
     }
 
     #[tokio::test]
-    async fn chutes_ids_not_reserved_when_disabled() {
-        let cfg = ExternalProvidersConfig {
-            openai_api_key: Some("sk-test-key".to_string()),
-            timeout_seconds: 60,
-            refresh_interval_secs: 0,
-            enable_chutes: false,
-            chutes_models: parse_attested_3p_models("CHUTES_MODELS", "m-ch=slug"),
-            ..Default::default()
-        };
-        let pool = Arc::new(InferenceProviderPool::new(None, cfg.clone()));
-        reserve_attested_3p(&pool, &cfg);
-        let _ = pool
-            .load_external_providers(vec![(
-                "m-ch".to_string(),
-                serde_json::json!({"backend": "openai_compatible", "base_url": "https://example.invalid",
-                    "api_key": "sk-test-key"}),
-            )])
+    async fn a_row_with_an_upstream_model_is_served_with_its_declared_context() {
+        let (pool, p) = providers();
+        p.reconcile_rows(
+            &pool,
+            vec![row("m-ch", "chutes", Some("org/m-TEE"), 262_144)],
+        )
+        .await;
+        assert!(pool.has_provider("m-ch").await);
+        let served = p.served().await;
+        assert_eq!(
+            served["m-ch"],
+            Served {
+                source: ProviderSource::Chutes,
+                upstream: "org/m-TEE".to_string(),
+                ctx: 262_144,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn rows_without_a_usable_upstream_model_or_context_are_not_served() {
+        let (pool, p) = providers();
+        p.reconcile(
+            &pool,
+            vec![
+                row("no-upstream", "chutes", None, 1000),
+                row("blank-upstream", "chutes", Some("  "), 1000),
+                row("zero-ctx", "chutes", Some("org/m"), 0),
+                row("external-type", "external", Some("org/m"), 1000),
+            ],
+        )
+        .await;
+        assert!(p.served().await.is_empty());
+        for name in ["no-upstream", "blank-upstream", "zero-ctx", "external-type"] {
+            assert!(!pool.has_provider(name).await, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_row_that_disappears_or_changes_is_replaced_on_the_next_refresh() {
+        let (pool, p) = providers();
+        p.reconcile_rows(&pool, vec![row("m-ch", "chutes", Some("org/a"), 1000)])
+            .await;
+        // Changed upstream: replaced, still served.
+        p.reconcile_rows(&pool, vec![row("m-ch", "chutes", Some("org/b"), 1000)])
             .await;
         assert!(pool.has_provider("m-ch").await);
+        assert_eq!(p.served().await["m-ch"].upstream, "org/b");
+        // Row deactivated (no longer returned): provider removed.
+        p.reconcile_rows(&pool, vec![]).await;
+        assert!(!pool.has_provider("m-ch").await);
+        assert!(p.served().await.is_empty());
+        assert!(!pool.is_pinned("m-ch"));
     }
-    #[test]
-    fn chutes_seed_advertises_nonempty_capabilities() {
-        assert!(!CHUTES_SEED.supported_sampling_parameters.is_empty());
-        assert!(CHUTES_SEED.supported_features.contains(&"tools"));
+
+    #[tokio::test]
+    async fn a_chutes_row_is_not_served_while_chutes_is_disabled() {
+        let cfg = ExternalProvidersConfig {
+            enable_chutes: false,
+            chutes_api_key: Some("cpk_test".to_string()),
+            ..Default::default()
+        };
+        let pool = Arc::new(InferenceProviderPool::new(None, cfg.clone()));
+        let p = Attested3pProviders::new(
+            cfg,
+            crate::new_tinfoil_trust_handle(),
+            Arc::new(services::metrics::MockMetricsService),
+        );
+        p.reconcile_rows(&pool, vec![row("m-ch", "chutes", Some("org/a"), 1000)])
+            .await;
+        assert!(!pool.has_provider("m-ch").await);
     }
 
     // --- settings load before consumers register ---
@@ -614,9 +541,9 @@ mod tests {
         );
     }
 
-    /// Drives `register_tinfoil_with` after the settings loaded and returns the verifier it
+    /// Drives `init_tinfoil_with` after the settings loaded and returns the verifier it
     /// built (the session constructor refuses, so nothing is registered and nothing touches
-    /// the network or the database).
+    /// the network).
     async fn verifier_from_register(settings: serde_json::Value) -> Arc<TinfoilPolicyVerifier> {
         let server = MockServer::start().await;
         serve(&server, served(settings)).await;
@@ -635,16 +562,11 @@ mod tests {
         .await;
         let cfg = ExternalProvidersConfig {
             tinfoil_api_key: Some("k".to_string()),
-            tinfoil_models: parse_attested_3p_models("TINFOIL_MODELS", "m-tf=glm-5-3@1048576"),
             timeout_seconds: 5,
             ..Default::default()
         };
-        let models_repo =
-            database::repositories::ModelRepository::new(database::pool::DbPool::uninitialized());
         let captured = std::sync::Mutex::new(None);
-        register_tinfoil_with(
-            &pool,
-            &models_repo,
+        let runtime = tinfoil::init_tinfoil_with(
             &cfg,
             Ok(TinfoilPins::default()),
             trust,
@@ -653,14 +575,14 @@ mod tests {
                 Err("no session in unit tests".to_string())
             },
             Arc::new(services::metrics::MockMetricsService),
-        )
-        .await;
+        );
+        assert!(runtime.is_none());
         let verifier = captured.lock().unwrap().take();
         verifier.expect("build_session was called")
     }
 
     #[tokio::test]
-    async fn register_tinfoil_with_uses_preloaded_trust_handle() {
+    async fn init_tinfoil_uses_preloaded_trust_handle() {
         let verifier = verifier_from_register(
             serde_json::json!({"tinfoil_trust": {"router_sigstore": false}}),
         )

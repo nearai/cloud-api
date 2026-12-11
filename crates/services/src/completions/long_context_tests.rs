@@ -10,7 +10,6 @@ use inference_providers::{CompletionError as ProviderError, ProviderTier};
 
 use super::provider_attribution_tests::{completion_request, test_model, StaticModelsRepository};
 use super::*;
-use crate::inference_provider_pool::ProviderPoolRole;
 use crate::long_context_access::{LongContextAccess, LongContextAccessRepository};
 use crate::metrics::capturing::CapturingMetricsService;
 use crate::test_utils::{with_test_budget, CapturingUsageService, MockAttestationService};
@@ -74,13 +73,8 @@ async fn fixture(tiered: bool) -> Fixture {
         ]);
     }
     for (provider, capacity) in fleets {
-        pool.register_pinned_provider(
-            MODEL.to_string(),
-            provider,
-            Some(capacity),
-            ProviderPoolRole::Primary,
-        )
-        .await;
+        pool.register_pinned_provider(MODEL.to_string(), provider, Some(capacity))
+            .await;
     }
 
     let blocked = Uuid::new_v4();
@@ -217,13 +211,8 @@ async fn a_restriction_decided_before_a_tier_appears_still_applies() {
 
     // The refresh: a base tier and the configured boundary appear.
     let pool = &f.service.inference_provider_pool;
-    pool.register_pinned_provider(
-        MODEL.to_string(),
-        f.base.clone(),
-        Some(1_000),
-        ProviderPoolRole::Primary,
-    )
-    .await;
+    pool.register_pinned_provider(MODEL.to_string(), f.base.clone(), Some(1_000))
+        .await;
     pool.record_long_context_boundaries(&[
         (
             MODEL.to_string(),

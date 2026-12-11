@@ -6,12 +6,16 @@
 //!
 //! `anthropic-beta` is transport, not policy: tokens are syntax-checked and
 //! relayed verbatim, leaving Anthropic (which rejects names it does not know)
-//! as the authority on validity. Body-gated billing and product restrictions
-//! remain enforced by [`reject_unsupported_features`]. An accepted beta can still
-//! introduce header-only pricing or change the response shape: incompatible
-//! non-streaming usage yields a 502 after upstream may already have billed the
-//! work. `ANTHROPIC_DENIED_BETAS` is the global operator kill-switch for these
-//! cases; model-specific pricing restrictions need separate policy.
+//! as the authority on validity. Other `anthropic-*` request headers that are
+//! not part of [`AnthropicRawHeaders`] (for example `anthropic-client-platform`)
+//! are ignored at the gateway rather than rejected, so stock clients are not
+//! blocked when Anthropic adds new header names. Body-gated billing and product
+//! restrictions remain enforced by [`reject_unsupported_features`]. An accepted
+//! beta can still introduce header-only pricing or change the response shape:
+//! incompatible non-streaming usage yields a 502 after upstream may already
+//! have billed the work. `ANTHROPIC_DENIED_BETAS` is the global operator
+//! kill-switch for these cases; model-specific pricing restrictions need
+//! separate policy.
 
 mod chat_compat;
 mod signatures;
@@ -825,7 +829,6 @@ fn prepare_request(
     endpoint: AnthropicRawEndpoint,
     denied_betas: &[String],
 ) -> RouteResult<PreparedRequest> {
-    reject_unsupported_anthropic_headers(headers)?;
     reject_e2ee(headers)?;
 
     let body: serde_json::Value = serde_json::from_slice(body).map_err(|_| {
@@ -1000,23 +1003,6 @@ fn reject_e2ee(headers: &HeaderMap) -> RouteResult<()> {
     ];
     if E2EE_HEADERS.iter().any(|name| headers.contains_key(*name)) {
         return Err(unsupported_feature("E2EE and attestation headers"));
-    }
-    Ok(())
-}
-
-fn reject_unsupported_anthropic_headers(headers: &HeaderMap) -> RouteResult<()> {
-    for name in headers.keys() {
-        let name = name.as_str();
-        if name.starts_with("anthropic-")
-            && !matches!(
-                name,
-                "anthropic-beta"
-                    | "anthropic-dangerous-direct-browser-access"
-                    | "anthropic-version"
-            )
-        {
-            return Err(unsupported_feature(name));
-        }
     }
     Ok(())
 }
@@ -1590,6 +1576,27 @@ mod tests {
             assert_eq!(body["error"]["type"], kind);
             assert_eq!(body["error"]["message"], "admission message");
         }
+    }
+
+    #[test]
+    fn preparation_accepts_unknown_anthropic_request_headers() {
+        let mut headers = request_headers();
+        headers.insert(
+            "anthropic-client-platform",
+            HeaderValue::from_static("desktop"),
+        );
+        headers.insert("anthropic-made-up", HeaderValue::from_static("1"));
+        let prepared = prepare_request(
+            &headers,
+            None,
+            &base_body(),
+            AnthropicRawEndpoint::Messages,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(prepared.requested_model, "claude-sonnet-4-6");
+        assert_eq!(prepared.headers.version.as_deref(), Some("2023-06-01"));
+        assert_eq!(prepared.headers.beta, None);
     }
 
     #[test]

@@ -35,16 +35,32 @@ const REPORT_LEN: usize = 0x4A0;
 const SIGNED_LEN: usize = 0x2A0;
 const OFF_VERSION: usize = 0x000;
 const OFF_POLICY: usize = 0x008;
+const OFF_VMPL: usize = 0x030;
+const OFF_SIG_ALGO: usize = 0x034;
 // 0x038 is CURRENT_TCB (unused); the VCEK is bound to REPORTED_TCB at 0x180.
-const OFF_REPORTED_TCB: usize = 0x180;
+const OFF_PLAT_INFO: usize = 0x040;
+const OFF_KEY_INFO: usize = 0x048;
 const OFF_REPORT_DATA: usize = 0x050;
 const OFF_MEASUREMENT: usize = 0x090;
+const OFF_HOST_DATA: usize = 0x0C0;
+const OFF_REPORTED_TCB: usize = 0x180;
+const OFF_CPUID: usize = 0x188;
 const OFF_CHIP_ID: usize = 0x1A0;
-const OFF_SIG_ALGO: usize = 0x034;
+const OFF_COMMITTED_TCB: usize = 0x1E0;
+const OFF_LAUNCH_TCB: usize = 0x1F0;
 const SIG_ALGO_ECDSA_P384_SHA384: u32 = 1;
 
+const POLICY_SMT_BIT: u64 = 1 << 16;
 const POLICY_MIGRATE_MA_BIT: u64 = 1 << 18;
 const POLICY_DEBUG_BIT: u64 = 1 << 19;
+const POLICY_RAPL_DIS_BIT: u64 = 1 << 23;
+const POLICY_CTH_EN_BIT: u64 = 1 << 24;
+
+const PLAT_SMT_EN_BIT: u64 = 1 << 0;
+const PLAT_RAPL_DIS_BIT: u64 = 1 << 3;
+const PLAT_CTH_EN_BIT: u64 = 1 << 4;
+
+const MR_CONFIG_V3_HOST_DATA_DOMAIN: &[u8] = b"dstack-mr-config-v3:\x00";
 
 // VCEK X.509 extension OIDs (AMD KDS interface spec 57230).
 const OID_BOOTLOADER: &str = "1.3.6.1.4.1.3704.1.3.1";
@@ -52,16 +68,98 @@ const OID_TEE: &str = "1.3.6.1.4.1.3704.1.3.2";
 const OID_SNP: &str = "1.3.6.1.4.1.3704.1.3.3";
 const OID_HWID: &str = "1.3.6.1.4.1.3704.1.4";
 const OID_UCODE: &str = "1.3.6.1.4.1.3704.1.3.8";
+const OID_FMC: &str = "1.3.6.1.4.1.3704.1.3.9";
 
 const MILAN_CHAIN: &[u8] = include_bytes!("amd_roots/milan_cert_chain.pem");
 const GENOA_CHAIN: &[u8] = include_bytes!("amd_roots/genoa_cert_chain.pem");
 const TURIN_CHAIN: &[u8] = include_bytes!("amd_roots/turin_cert_chain.pem");
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Product {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Product {
     Milan,
     Genoa,
     Turin,
+}
+
+impl Product {
+    pub(crate) fn kds_name(self) -> &'static str {
+        match self {
+            Self::Milan => "Milan",
+            Self::Genoa => "Genoa",
+            Self::Turin => "Turin",
+        }
+    }
+
+    pub(crate) fn from_cpuid(family: u8, model: u8) -> Result<Self, SnpError> {
+        match (family, model) {
+            (0x19, 0x00..=0x0F) => Ok(Self::Milan),
+            (0x19, 0x10..=0x1F | 0xA0..=0xAF) => Ok(Self::Genoa),
+            (0x1A, 0x00..=0x11) => Ok(Self::Turin),
+            _ => Err(SnpError::Product),
+        }
+    }
+}
+
+/// Product-aware AMD SEV-SNP TCB version (adds `fmc` for Turin).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DstackTcb {
+    pub(crate) fmc: Option<u8>,
+    pub(crate) bootloader: u8,
+    pub(crate) tee: u8,
+    pub(crate) snp: u8,
+    pub(crate) microcode: u8,
+}
+
+impl DstackTcb {
+    pub(crate) fn parse(raw: u64, product: Product) -> Self {
+        let b = raw.to_le_bytes();
+        match product {
+            Product::Turin => Self {
+                fmc: Some(b[0]),
+                bootloader: b[1],
+                tee: b[2],
+                snp: b[3],
+                microcode: b[7],
+            },
+            Product::Milan | Product::Genoa => Self {
+                fmc: None,
+                bootloader: b[0],
+                tee: b[1],
+                snp: b[6],
+                microcode: b[7],
+            },
+        }
+    }
+
+    pub(crate) fn meets(&self, min: &Self) -> bool {
+        let fmc_ok = match min.fmc {
+            Some(min_fmc) => self.fmc.is_some_and(|v| v >= min_fmc),
+            None => true,
+        };
+        fmc_ok
+            && self.bootloader >= min.bootloader
+            && self.tee >= min.tee
+            && self.snp >= min.snp
+            && self.microcode >= min.microcode
+    }
+}
+
+/// Parsed fields needed to locate/cache a VCEK on KDS before full verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DstackSnpReportHeader {
+    pub(crate) product: Product,
+    pub(crate) chip_id: [u8; 64],
+    pub(crate) reported_tcb_raw: u64,
+    pub(crate) reported_tcb: DstackTcb,
+}
+
+/// Verified dstack AMD SEV-SNP v5 attestation report.
+#[derive(Debug, Clone)]
+pub(crate) struct VerifiedDstackSnpReport {
+    pub(crate) product: Product,
+    pub(crate) report_data: [u8; 64],
+    pub(crate) reported_tcb: DstackTcb,
+    pub(crate) compose_hash: String,
 }
 
 pub struct SnpEvidence<'a> {
@@ -232,10 +330,10 @@ fn ext_hwid(cert: &X509Certificate<'_>) -> Result<[u8; 64], SnpError> {
 
 /// A verified ARK/ASK pair for one product. The pair is checked for internal
 /// consistency (ARK self-signed, ASK signed by ARK) when constructed.
-struct Anchor {
-    product: Product,
-    ask_der: Vec<u8>,
-    ark_der: Vec<u8>,
+pub(crate) struct Anchor {
+    pub(crate) product: Product,
+    pub(crate) ask_der: Vec<u8>,
+    pub(crate) ark_der: Vec<u8>,
 }
 
 impl Anchor {
@@ -276,7 +374,7 @@ static EMBEDDED_ANCHORS: LazyLock<Result<Vec<Anchor>, SnpError>> = LazyLock::new
     .collect()
 });
 
-fn embedded_anchors() -> Result<&'static [Anchor], SnpError> {
+pub(crate) fn embedded_anchors() -> Result<&'static [Anchor], SnpError> {
     EMBEDDED_ANCHORS
         .as_ref()
         .map(|v| v.as_slice())
@@ -403,6 +501,241 @@ fn verify_with_roots(
         report_data,
         reported_tcb,
         chip_id,
+    })
+}
+
+/// Extracts basic identifying fields from a dstack SEV-SNP v5 report after
+/// checking length, version == 5, signature algorithm, non-zero chip_id, and
+/// CPUID product so KDS VCEK lookups only happen for structurally valid reports.
+pub(crate) fn parse_dstack_report_header(report: &[u8]) -> Result<DstackSnpReportHeader, SnpError> {
+    if report.len() != REPORT_LEN {
+        return Err(SnpError::Malformed);
+    }
+    if le_u32(report, OFF_VERSION)? != 5 {
+        return Err(SnpError::Malformed);
+    }
+    if le_u32(report, OFF_SIG_ALGO)? != SIG_ALGO_ECDSA_P384_SHA384 {
+        return Err(SnpError::Malformed);
+    }
+    let product = Product::from_cpuid(report[OFF_CPUID], report[OFF_CPUID + 1])?;
+    let mut chip_id = [0u8; 64];
+    chip_id.copy_from_slice(&report[OFF_CHIP_ID..OFF_CHIP_ID + 64]);
+    if chip_id == [0u8; 64] {
+        return Err(SnpError::Chain);
+    }
+    let reported_tcb_raw = le_u64(report, OFF_REPORTED_TCB)?;
+    let reported_tcb = DstackTcb::parse(reported_tcb_raw, product);
+    Ok(DstackSnpReportHeader {
+        product,
+        chip_id,
+        reported_tcb_raw,
+        reported_tcb,
+    })
+}
+
+/// Checks whether the VCEK's HWID extension matches `chip_id` for `product`.
+/// Accepts raw bytes or a single inner DER OCTET STRING wrapper; for Turin's
+/// 8-byte HWID, requires the remaining 56 bytes of `chip_id` to be zero.
+fn check_vcek_hwid(
+    vcek: &X509Certificate<'_>,
+    product: Product,
+    chip_id: &[u8; 64],
+) -> Result<(), SnpError> {
+    if *chip_id == [0u8; 64] {
+        return Err(SnpError::Chain);
+    }
+    let raw = ext_value(vcek, OID_HWID)?;
+    let hwid = if raw.len() >= 2 && raw[0] == 0x04 && usize::from(raw[1]) == raw.len() - 2 {
+        &raw[2..]
+    } else {
+        raw
+    };
+    let matches = match product {
+        Product::Turin if hwid.len() == 8 => {
+            chip_id[..8] == *hwid && chip_id[8..].iter().all(|&b| b == 0)
+        }
+        Product::Turin | Product::Milan | Product::Genoa if hwid.len() == 64 => {
+            chip_id[..] == *hwid
+        }
+        _ => false,
+    };
+    if matches {
+        Ok(())
+    } else {
+        Err(SnpError::Chain)
+    }
+}
+
+fn check_is_ca(cert: &X509Certificate<'_>) -> Result<(), SnpError> {
+    let is_ca = cert
+        .basic_constraints()
+        .map_err(|_| SnpError::Chain)?
+        .is_some_and(|bc| bc.value.ca);
+    if is_ca {
+        Ok(())
+    } else {
+        Err(SnpError::Chain)
+    }
+}
+
+/// Verifies a dstack AMD SEV-SNP v5 attestation report end to end against
+/// the supplied AMD root anchors at `now`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_dstack_snp_with_roots(
+    r: &[u8],
+    ask_der: Option<&[u8]>,
+    vcek_der: &[u8],
+    mr_config: &str,
+    stack_report_data: &[u8; 64],
+    min_tcb: &DstackTcb,
+    anchors: &[Anchor],
+    now: SystemTime,
+) -> Result<VerifiedDstackSnpReport, SnpError> {
+    use sha2::{Digest, Sha256};
+
+    // 1. Structure, version == 5, sig_algo, CPUID product, non-zero chip_id.
+    let header = parse_dstack_report_header(r)?;
+    let product = header.product;
+
+    // 2. Trust chain: VCEK -> ASK -> pinned ARK (supports ASK rotation if signed by pinned ARK).
+    let pinned = anchors
+        .iter()
+        .find(|a| a.product == product)
+        .ok_or(SnpError::Product)?;
+    let secs = now
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| SnpError::Chain)?
+        .as_secs();
+    let now_asn1 = i64::try_from(secs)
+        .ok()
+        .and_then(|s| ASN1Time::from_timestamp(s).ok())
+        .ok_or(SnpError::Chain)?;
+
+    let ark = parse_cert(&pinned.ark_der)?;
+    let ask_bytes = ask_der.unwrap_or(&pinned.ask_der);
+    let ask = parse_cert(ask_bytes)?;
+    if ask_bytes != pinned.ask_der.as_slice() {
+        check_is_ca(&ask)?;
+        if ask.tbs_certificate.issuer.as_raw() != ark.tbs_certificate.subject.as_raw() {
+            return Err(SnpError::Chain);
+        }
+        verify_cert_sig(&ask, Some(&ark))?;
+    }
+
+    let vcek = parse_cert(vcek_der)?;
+    if vcek.tbs_certificate.issuer.as_raw() != ask.tbs_certificate.subject.as_raw() {
+        return Err(SnpError::Chain);
+    }
+    verify_cert_sig(&vcek, Some(&ask))?;
+    check_valid_at(&vcek, now_asn1)?;
+    check_valid_at(&ask, now_asn1)?;
+    check_valid_at(&ark, now_asn1)?;
+
+    // 3. Report signature: ECDSA P-384 / SHA-384 over [0, 0x2A0), R and S little-endian.
+    let point = vcek.tbs_certificate.subject_pki.subject_public_key.as_ref();
+    if point.len() != 97 || point[0] != 0x04 {
+        return Err(SnpError::Chain);
+    }
+    let sig = &r[SIGNED_LEN..SIGNED_LEN + 144];
+    if sig[48..72].iter().any(|b| *b != 0) || sig[72 + 48..144].iter().any(|b| *b != 0) {
+        return Err(SnpError::Signature);
+    }
+    let mut rs = [0u8; 96];
+    for i in 0..48 {
+        rs[i] = sig[47 - i];
+        rs[48 + i] = sig[72 + 47 - i];
+    }
+    UnparsedPublicKey::new(&ECDSA_P384_SHA384_FIXED, point)
+        .verify(&r[..SIGNED_LEN], &rs)
+        .map_err(|_| SnpError::Signature)?;
+
+    // 4. Bind VCEK to this chip and reported TCB (including FMC on Turin).
+    check_vcek_hwid(&vcek, product, &header.chip_id)?;
+    let cert_tcb = DstackTcb {
+        fmc: match product {
+            Product::Turin => Some(ext_u8(&vcek, OID_FMC)?),
+            Product::Milan | Product::Genoa => None,
+        },
+        bootloader: ext_u8(&vcek, OID_BOOTLOADER)?,
+        tee: ext_u8(&vcek, OID_TEE)?,
+        snp: ext_u8(&vcek, OID_SNP)?,
+        microcode: ext_u8(&vcek, OID_UCODE)?,
+    };
+    if cert_tcb != header.reported_tcb {
+        return Err(SnpError::Chain);
+    }
+
+    // 5. Guest policy, VMPL 0, unmasked VCEK signing key, and platform policy flags.
+    let policy = le_u64(r, OFF_POLICY)?;
+    check_policy(policy)?;
+    let vmpl = le_u32(r, OFF_VMPL)?;
+    let key_info = le_u32(r, OFF_KEY_INFO)?;
+    let signing_key = (key_info >> 2) & 0x7;
+    let chip_key_masked = (key_info >> 1) & 1 != 0;
+    if vmpl != 0 || signing_key != 0 || chip_key_masked {
+        return Err(SnpError::Chain);
+    }
+    let plat_info = le_u64(r, OFF_PLAT_INFO)?;
+    let smt_allowed = policy & POLICY_SMT_BIT != 0;
+    let rapl_required = policy & POLICY_RAPL_DIS_BIT != 0;
+    let cth_required = policy & POLICY_CTH_EN_BIT != 0;
+    let smt_enabled = plat_info & PLAT_SMT_EN_BIT != 0;
+    let rapl_disabled = plat_info & PLAT_RAPL_DIS_BIT != 0;
+    let cth_enabled = plat_info & PLAT_CTH_EN_BIT != 0;
+    if (smt_enabled && !smt_allowed)
+        || (rapl_required && !rapl_disabled)
+        || (cth_required && !cth_enabled)
+    {
+        return Err(SnpError::Malformed);
+    }
+
+    // 6. TCB floor across reported, committed, and launch TCBs (not current_tcb).
+    for off in [OFF_REPORTED_TCB, OFF_COMMITTED_TCB, OFF_LAUNCH_TCB] {
+        let tcb = DstackTcb::parse(le_u64(r, off)?, product);
+        if !tcb.meets(min_tcb) {
+            return Err(SnpError::Tcb);
+        }
+    }
+
+    // 7. HOST_DATA binds the exact dstack mr_config v3 document and compose_hash.
+    let expected_host_data: [u8; 32] = Sha256::new()
+        .chain_update(MR_CONFIG_V3_HOST_DATA_DOMAIN)
+        .chain_update(mr_config.as_bytes())
+        .finalize()
+        .into();
+    if r[OFF_HOST_DATA..OFF_HOST_DATA + 32] != expected_host_data {
+        return Err(SnpError::Malformed);
+    }
+    let doc: serde_json::Value =
+        serde_json::from_str(mr_config).map_err(|_| SnpError::Malformed)?;
+    if doc.get("version").and_then(serde_json::Value::as_u64) != Some(3) {
+        return Err(SnpError::Malformed);
+    }
+    let compose_hash_str = doc
+        .get("compose_hash")
+        .and_then(serde_json::Value::as_str)
+        .ok_or(SnpError::Malformed)?;
+    let compose_hash_bytes = hex::decode(compose_hash_str).map_err(|_| SnpError::Malformed)?;
+    if compose_hash_bytes.len() != 32 {
+        return Err(SnpError::Malformed);
+    }
+
+    // 8. Stack report_data must match hardware report_data.
+    let mut report_data = [0u8; 64];
+    report_data.copy_from_slice(&r[OFF_REPORT_DATA..OFF_REPORT_DATA + 64]);
+    if &report_data != stack_report_data {
+        return Err(SnpError::Malformed);
+    }
+
+    let measurement = &r[OFF_MEASUREMENT..OFF_MEASUREMENT + 48];
+    if measurement.iter().all(|&b| b == 0) {
+        return Err(SnpError::Malformed);
+    }
+    Ok(VerifiedDstackSnpReport {
+        product,
+        report_data,
+        reported_tcb: header.reported_tcb,
+        compose_hash: hex::encode(compose_hash_bytes),
     })
 }
 

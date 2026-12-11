@@ -667,3 +667,300 @@ fn tcb_meets_is_component_wise() {
     }
     .meets(&min));
 }
+
+// ---- dstack AMD SEV-SNP v5 synthetic tests ----
+
+fn synth_dstack_turin_v5(
+    chain: &SynthChain,
+    chip_id: [u8; 64],
+    vcek_hwid: &[u8],
+    reported: DstackTcb,
+    committed: DstackTcb,
+    launch: DstackTcb,
+    vmpl: u32,
+    key_info: u32,
+    policy: u64,
+    plat_info: u64,
+) -> (Vec<u8>, Vec<u8>, String, [u8; 64]) {
+    use sha2::{Digest, Sha256};
+
+    let encode_turin_tcb = |t: DstackTcb| -> u64 {
+        u64::from_le_bytes([
+            t.fmc.unwrap_or(0),
+            t.bootloader,
+            t.tee,
+            t.snp,
+            0,
+            0,
+            0,
+            t.microcode,
+        ])
+    };
+
+    let vcek_key = p384_key();
+    let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    let mut dn = DistinguishedName::new();
+    dn.push(DnType::CommonName, "SYNTH-TURIN-VCEK");
+    params.distinguished_name = dn;
+    params.not_before = rcgen::date_time_ymd(2025, 1, 1);
+    params.not_after = rcgen::date_time_ymd(2040, 1, 1);
+    for (oid, v) in [
+        (OID_FMC, reported.fmc.unwrap()),
+        (OID_BOOTLOADER, reported.bootloader),
+        (OID_TEE, reported.tee),
+        (OID_SNP, reported.snp),
+        (OID_UCODE, reported.microcode),
+    ] {
+        params
+            .custom_extensions
+            .push(CustomExtension::from_oid_content(
+                &oid_arcs(oid),
+                int_ext(v),
+            ));
+    }
+    params
+        .custom_extensions
+        .push(CustomExtension::from_oid_content(
+            &oid_arcs(OID_HWID),
+            vcek_hwid.to_vec(),
+        ));
+    let vcek = params.signed_by(&vcek_key, &chain.ask_issuer).unwrap();
+
+    let mr_config = r#"{"version":3,"compose_hash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#.to_string();
+    let host_data: [u8; 32] = Sha256::new()
+        .chain_update(MR_CONFIG_V3_HOST_DATA_DOMAIN)
+        .chain_update(mr_config.as_bytes())
+        .finalize()
+        .into();
+    let report_data = [0x5A; 64];
+
+    let mut r = vec![0u8; REPORT_LEN];
+    r[OFF_VERSION..OFF_VERSION + 4].copy_from_slice(&5u32.to_le_bytes());
+    r[OFF_POLICY..OFF_POLICY + 8].copy_from_slice(&policy.to_le_bytes());
+    r[OFF_VMPL..OFF_VMPL + 4].copy_from_slice(&vmpl.to_le_bytes());
+    r[OFF_SIG_ALGO..OFF_SIG_ALGO + 4].copy_from_slice(&SIG_ALGO_ECDSA_P384_SHA384.to_le_bytes());
+    r[OFF_PLAT_INFO..OFF_PLAT_INFO + 8].copy_from_slice(&plat_info.to_le_bytes());
+    r[OFF_KEY_INFO..OFF_KEY_INFO + 4].copy_from_slice(&key_info.to_le_bytes());
+    r[OFF_REPORT_DATA..OFF_REPORT_DATA + 64].copy_from_slice(&report_data);
+    r[OFF_MEASUREMENT..OFF_MEASUREMENT + 48].fill(0x33);
+    r[OFF_HOST_DATA..OFF_HOST_DATA + 32].copy_from_slice(&host_data);
+    r[OFF_REPORTED_TCB..OFF_REPORTED_TCB + 8]
+        .copy_from_slice(&encode_turin_tcb(reported).to_le_bytes());
+    r[OFF_CPUID] = 0x1A; // Turin family
+    r[OFF_CPUID + 1] = 0x02; // Turin model
+    r[OFF_CHIP_ID..OFF_CHIP_ID + 64].copy_from_slice(&chip_id);
+    r[OFF_COMMITTED_TCB..OFF_COMMITTED_TCB + 8]
+        .copy_from_slice(&encode_turin_tcb(committed).to_le_bytes());
+    r[OFF_LAUNCH_TCB..OFF_LAUNCH_TCB + 8].copy_from_slice(&encode_turin_tcb(launch).to_le_bytes());
+
+    let signer = EcdsaKeyPair::from_pkcs8(
+        &ECDSA_P384_SHA384_FIXED_SIGNING,
+        &vcek_key.serialize_der(),
+        &SystemRandom::new(),
+    )
+    .unwrap();
+    let sig = signer.sign(&SystemRandom::new(), &r[..SIGNED_LEN]).unwrap();
+    let sig_bytes = sig.as_ref();
+    for i in 0..48 {
+        r[SIGNED_LEN + i] = sig_bytes[47 - i];
+        r[SIGNED_LEN + 72 + i] = sig_bytes[48 + 47 - i];
+    }
+
+    (r, vcek.der().to_vec(), mr_config, report_data)
+}
+
+#[test]
+fn dstack_turin_8byte_hwid_rejects_nonzero_trailing_chip_id() {
+    let chain = synth_chain(Product::Turin, (2045, 1, 1));
+    let tcb = DstackTcb {
+        fmc: Some(1),
+        bootloader: 3,
+        tee: 3,
+        snp: 8,
+        microcode: 118,
+    };
+    let mut chip_ok = [0u8; 64];
+    chip_ok[..8].copy_from_slice(&[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]);
+    let (r_ok, v_ok, mr, rd) = synth_dstack_turin_v5(
+        &chain,
+        chip_ok,
+        &chip_ok[..8],
+        tcb,
+        tcb,
+        tcb,
+        0,
+        0,
+        POLICY_SMT_BIT,
+        PLAT_SMT_EN_BIT,
+    );
+    assert!(verify_dstack_snp_with_roots(
+        &r_ok,
+        None,
+        &v_ok,
+        &mr,
+        &rd,
+        &tcb,
+        &chain.anchors,
+        fixed_now(),
+    )
+    .is_ok());
+
+    // Non-zero byte in chip_id[8..] must be rejected for Turin 8-byte HWID.
+    let mut chip_bad = chip_ok;
+    chip_bad[8] = 0x01;
+    let (r_bad, v_bad, mr, rd) = synth_dstack_turin_v5(
+        &chain,
+        chip_bad,
+        &chip_ok[..8],
+        tcb,
+        tcb,
+        tcb,
+        0,
+        0,
+        POLICY_SMT_BIT,
+        PLAT_SMT_EN_BIT,
+    );
+    assert_eq!(
+        verify_dstack_snp_with_roots(
+            &r_bad,
+            None,
+            &v_bad,
+            &mr,
+            &rd,
+            &tcb,
+            &chain.anchors,
+            fixed_now(),
+        )
+        .unwrap_err(),
+        SnpError::Chain
+    );
+}
+
+#[test]
+fn dstack_v5_enforces_vmpl_signing_key_tcb_triad_and_plat_info() {
+    let chain = synth_chain(Product::Turin, (2045, 1, 1));
+    let tcb = DstackTcb {
+        fmc: Some(1),
+        bootloader: 3,
+        tee: 3,
+        snp: 8,
+        microcode: 118,
+    };
+    let lower = DstackTcb { snp: 7, ..tcb };
+    let mut chip = [0u8; 64];
+    chip[..8].copy_from_slice(&[0xAA; 8]);
+
+    // Non-zero VMPL rejected
+    let (r, v, mr, rd) = synth_dstack_turin_v5(
+        &chain,
+        chip,
+        &chip[..8],
+        tcb,
+        tcb,
+        tcb,
+        1,
+        0,
+        POLICY_SMT_BIT,
+        0,
+    );
+    assert_eq!(
+        verify_dstack_snp_with_roots(&r, None, &v, &mr, &rd, &tcb, &chain.anchors, fixed_now())
+            .unwrap_err(),
+        SnpError::Chain
+    );
+
+    // Non-VCEK signing_key (VLEK = 1 -> bit 2) rejected
+    let (r, v, mr, rd) = synth_dstack_turin_v5(
+        &chain,
+        chip,
+        &chip[..8],
+        tcb,
+        tcb,
+        tcb,
+        0,
+        1 << 2,
+        POLICY_SMT_BIT,
+        0,
+    );
+    assert_eq!(
+        verify_dstack_snp_with_roots(&r, None, &v, &mr, &rd, &tcb, &chain.anchors, fixed_now())
+            .unwrap_err(),
+        SnpError::Chain
+    );
+
+    // Masked chip key (bit 1) rejected
+    let (r, v, mr, rd) = synth_dstack_turin_v5(
+        &chain,
+        chip,
+        &chip[..8],
+        tcb,
+        tcb,
+        tcb,
+        0,
+        1 << 1,
+        POLICY_SMT_BIT,
+        0,
+    );
+    assert_eq!(
+        verify_dstack_snp_with_roots(&r, None, &v, &mr, &rd, &tcb, &chain.anchors, fixed_now())
+            .unwrap_err(),
+        SnpError::Chain
+    );
+
+    // committed_tcb below floor rejected even when reported_tcb passes
+    let (r, v, mr, rd) = synth_dstack_turin_v5(
+        &chain,
+        chip,
+        &chip[..8],
+        tcb,
+        lower,
+        tcb,
+        0,
+        0,
+        POLICY_SMT_BIT,
+        0,
+    );
+    assert_eq!(
+        verify_dstack_snp_with_roots(&r, None, &v, &mr, &rd, &tcb, &chain.anchors, fixed_now())
+            .unwrap_err(),
+        SnpError::Tcb
+    );
+
+    // launch_tcb below floor rejected even when reported_tcb passes
+    let (r, v, mr, rd) = synth_dstack_turin_v5(
+        &chain,
+        chip,
+        &chip[..8],
+        tcb,
+        tcb,
+        lower,
+        0,
+        0,
+        POLICY_SMT_BIT,
+        0,
+    );
+    assert_eq!(
+        verify_dstack_snp_with_roots(&r, None, &v, &mr, &rd, &tcb, &chain.anchors, fixed_now())
+            .unwrap_err(),
+        SnpError::Tcb
+    );
+
+    // SMT enabled in platform_info when disallowed by guest policy rejected
+    let (r, v, mr, rd) = synth_dstack_turin_v5(
+        &chain,
+        chip,
+        &chip[..8],
+        tcb,
+        tcb,
+        tcb,
+        0,
+        0,
+        0,
+        PLAT_SMT_EN_BIT,
+    );
+    assert_eq!(
+        verify_dstack_snp_with_roots(&r, None, &v, &mr, &rd, &tcb, &chain.anchors, fixed_now())
+            .unwrap_err(),
+        SnpError::Malformed
+    );
+}

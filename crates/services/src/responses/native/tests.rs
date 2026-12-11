@@ -311,9 +311,7 @@ fn usage_observer_does_not_treat_truncation_as_completion() {
 // ---------------------------------------------------------------------------
 
 use crate::responses::models::{ResponseStatus, ResponseStreamEvent};
-use crate::usage::{
-    RecordUsageApiRequest, UsageCheckResult, UsageDiscount, UsageError, UsageLogEntry,
-};
+use crate::usage::{UsageCheckResult, UsageError, UsageLogEntry};
 use std::sync::{
     atomic::{AtomicU32, Ordering},
     Mutex,
@@ -392,16 +390,6 @@ impl UsageServiceTrait for ScriptedUsage {
         crate::test_utils::MockUsageService
             .record_usage(request)
             .await
-    }
-    async fn record_usage_from_api(
-        &self,
-        _organization_id: Uuid,
-        _workspace_id: Uuid,
-        _api_key_id: Uuid,
-        _request: RecordUsageApiRequest,
-        _discount: Option<UsageDiscount>,
-    ) -> Result<UsageLogEntry, UsageError> {
-        unreachable!("native Responses records usage directly")
     }
     async fn check_can_use(&self, _organization_id: Uuid) -> Result<UsageCheckResult, UsageError> {
         unreachable!()

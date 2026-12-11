@@ -226,18 +226,6 @@ pub trait UsageServiceTrait: Send + Sync {
         request: RecordUsageServiceRequest,
     ) -> Result<UsageLogEntry, UsageError>;
 
-    /// Record usage from the public API endpoint.
-    /// Resolves model by name, validates per-variant fields, and delegates to `record_usage`.
-    /// `discount` is applied after catalog pricing (see [`UsageDiscount`]).
-    async fn record_usage_from_api(
-        &self,
-        organization_id: Uuid,
-        workspace_id: Uuid,
-        api_key_id: Uuid,
-        request: RecordUsageApiRequest,
-        discount: Option<UsageDiscount>,
-    ) -> Result<UsageLogEntry, UsageError>;
-
     /// Check if organization can make an API call (pre-flight check)
     async fn check_can_use(&self, organization_id: Uuid) -> Result<UsageCheckResult, UsageError>;
 

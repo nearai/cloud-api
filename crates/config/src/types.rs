@@ -134,58 +134,6 @@ impl Default for CreditAllocationConfig {
     }
 }
 
-impl CreditAllocationConfig {
-    pub fn from_env() -> Result<Self, String> {
-        let defaults = Self::default();
-        // A pinned historical label must not silently acquire a new default
-        // allocation order when the binary is upgraded.
-        if env::var("CREDIT_USAGE_ORDER").is_err()
-            && env::var("CREDIT_ALLOCATION_POLICY_VERSION")
-                .is_ok_and(|version| version.trim() != defaults.policy_version)
-        {
-            return Err(
-                "Set CREDIT_USAGE_ORDER explicitly when pinning a nondefault CREDIT_ALLOCATION_POLICY_VERSION"
-                    .into(),
-            );
-        }
-        let priority = env::var("CREDIT_USAGE_ORDER")
-            .unwrap_or_else(|_| defaults.priority.join(","))
-            .split(',')
-            .map(|value| value.trim().to_ascii_lowercase())
-            .filter(|value| !value.is_empty())
-            .collect::<Vec<_>>();
-
-        if priority.len() != SUPPORTED_CREDIT_TYPES.len()
-            || priority
-                .iter()
-                .any(|value| !SUPPORTED_CREDIT_TYPES.contains(&value.as_str()))
-            || SUPPORTED_CREDIT_TYPES
-                .iter()
-                .any(|supported| priority.iter().filter(|value| value == supported).count() != 1)
-        {
-            return Err(format!(
-                "CREDIT_USAGE_ORDER must contain each supported credit type exactly once: {}",
-                SUPPORTED_CREDIT_TYPES.join(",")
-            ));
-        }
-
-        let policy_version = env::var("CREDIT_ALLOCATION_POLICY_VERSION")
-            .unwrap_or(defaults.policy_version)
-            .trim()
-            .to_string();
-        if policy_version.is_empty() || policy_version.len() > 50 {
-            return Err(
-                "CREDIT_ALLOCATION_POLICY_VERSION must be between 1 and 50 characters".into(),
-            );
-        }
-
-        Ok(Self {
-            priority,
-            policy_version,
-        })
-    }
-}
-
 /// The shortest `CLOUD_API_USAGE_TOKEN` accepted. The token is a shared secret checked in
 /// constant time, so a short one is the only way to guess it.
 pub const MIN_INTERNAL_USAGE_TOKEN_LEN: usize = 32;

@@ -14,7 +14,7 @@ use super::{
 use crate::{
     attestation::{
         decode_nonce_hex, generate_nonce_hex, AttestationError, AttestationService,
-        GatewayQuoteInput,
+        GatewayQuoteInput, TlsCertSnapshot,
     },
     inference_provider_pool::InferenceProviderPool,
     models::{resolve_model_cached, ModelCaller},
@@ -79,7 +79,7 @@ impl AttestationService {
         &self,
         query: ItaTokenQuery,
     ) -> Result<ItaTokenResponse, AttestationError> {
-        self.refresh_tls_cert_fingerprint();
+        self.tls_cert_fingerprint.refresh_if_changed();
         if !self.ita_config.enabled {
             return Err(AttestationError::ItaUnavailable {
                 reason: "ITA attestation is disabled".to_string(),
@@ -97,6 +97,11 @@ impl AttestationService {
         let signing_algo = ita_gateway_signing_algo(query.signing_algo).to_string();
         let include_tls_fingerprint = query.include_tls_fingerprint.unwrap_or(false);
         let effective_policy = self.ita_config.effective_policy(&query.policy_override());
+        let tls_snapshot = if include_tls_fingerprint {
+            self.tls_cert_fingerprint.snapshot()
+        } else {
+            None
+        };
 
         let nonce_response = client
             .get_nonce(&Uuid::new_v4().to_string())
@@ -110,6 +115,7 @@ impl AttestationService {
                 &signing_algo,
                 &caller_nonce,
                 include_tls_fingerprint,
+                tls_snapshot,
             )
             .await?;
         let gateway_request = build_gateway_attest_request(ItaGatewayEvidenceInput {
@@ -171,10 +177,11 @@ impl AttestationService {
         signing_algo: &str,
         caller_nonce: &str,
         include_tls_fingerprint: bool,
+        tls_snapshot: Option<Arc<TlsCertSnapshot>>,
     ) -> Result<super::super::models::DstackCpuQuote, AttestationError> {
         let signing_address = self.get_signing_address_hex(signing_algo)?;
         let tls_fingerprint = if include_tls_fingerprint {
-            Some(self.tls_cert_fingerprint.current().ok_or_else(|| {
+            Some(tls_snapshot.map(|s| s.fingerprint.clone()).ok_or_else(|| {
                 AttestationError::InternalError(
                     "include_tls_fingerprint=true but TLS_CERT_PATH is not set or fingerprint could not be computed".to_string(),
                 )

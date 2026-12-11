@@ -42,7 +42,7 @@ use ed25519_dalek::{SigningKey, VerifyingKey};
 use k256::ecdsa::{SigningKey as EcdsaSigningKey, VerifyingKey as EcdsaVerifyingKey};
 
 pub(crate) use chat_signatures::STREAM_SIGNATURE_STORE_TIMEOUT;
-pub use environment::{compute_spki_hash, load_tls_cert_fingerprint, load_vpc_info};
+pub use environment::{compute_spki_hash, load_vpc_info};
 pub use gateway_quote::{DstackGatewayQuoteCollector, GatewayQuoteCollector, GatewayQuoteInput};
 pub use ita::{ModelAttestationCollector, ModelAttestationInput};
 pub use measurement::MeasurementPolicy;
@@ -52,7 +52,7 @@ pub use models::{
 };
 pub(in crate::attestation) use report::{decode_nonce_hex, generate_nonce_hex};
 pub use report_data::{ReportDataVerifier, StrictBoundReportDataVerifier};
-pub use tls_cert_tracker::TlsCertTracker;
+pub use tls_cert_tracker::{TlsCertSnapshot, TlsCertTracker};
 pub use verification::{
     AttestationVerificationError, AttestationVerifier, BackendAttestationVerifier,
     ReplicaReportKey, VerifiedAttestation,

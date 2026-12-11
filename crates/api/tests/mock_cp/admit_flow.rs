@@ -860,6 +860,102 @@ async fn the_admit_call_the_record_and_the_response_share_one_minted_request_id(
     assert_eq!(records[0]["payload"]["request_id"], inference_id.as_str());
 }
 
+/// The route is the only gate on a third-party provider: the admit answer's
+/// `dispatch.fallback_enabled` does not change who may serve. A route naming `chutes`
+/// is served by the Chutes provider with the flag on or off; a route naming only `vllm`
+/// never reaches it, even when the vllm provider is down.
+#[tokio::test]
+async fn the_route_not_the_fallback_flag_decides_whether_a_third_party_may_serve() {
+    let model = format!("nearai/route-gate-{}", uuid::Uuid::new_v4());
+    let cp = MockCp::start().await;
+    cp.catalog(&[CatalogModelFixture::listed(
+        &model,
+        QWEN_INPUT_COST,
+        QWEN_OUTPUT_COST,
+    )])
+    .await;
+    cp.accept_signature_writes().await;
+    let stack = Stack::build(
+        cp,
+        StackOptions {
+            models: vec![CatalogModelFixture::listed(
+                &model,
+                QWEN_INPUT_COST,
+                QWEN_OUTPUT_COST,
+            )],
+            ..StackOptions::default()
+        },
+    )
+    .await;
+
+    let near = Arc::new(
+        MockProvider::new_accept_all()
+            .with_tier(ProviderTier::Near)
+            .with_provider_source(ProviderSource::Vllm),
+    );
+    near.set_error_override(Some(CompletionError::HttpError {
+        status_code: 503,
+        message: "unavailable".to_string(),
+        is_external: true,
+    }))
+    .await;
+    stack
+        .pool
+        .register_provider(model.clone(), near.clone())
+        .await;
+    let chutes = Arc::new(
+        MockProvider::new_accept_all()
+            .with_tier(ProviderTier::Attested3p)
+            .with_provider_source(ProviderSource::Chutes)
+            .with_client_e2ee_support(false)
+            .with_chat_signature_support(false),
+    );
+    stack
+        .pool
+        .register_pinned_provider(model.clone(), chutes.clone(), Some(1_000_000))
+        .await;
+
+    let ask = |name: &str, provider_type, flag| {
+        let api_key = key(name);
+        let stack = &stack;
+        let model = model.clone();
+        async move {
+            let grant = GrantFixture::tenant();
+            let mut admitted = grant.admitted();
+            admitted.route[0].provider_type = provider_type;
+            admitted.dispatch.fallback_enabled = flag;
+            stack.cp.grant_admitted(&api_key, &grant, admitted).await;
+            stack
+                .chat(
+                    &api_key,
+                    json!({
+                        "model": model,
+                        "messages": [{"role": "user", "content": "Hello"}],
+                        "max_tokens": 16,
+                    }),
+                )
+                .await
+        }
+    };
+
+    for (name, flag) in [("chutes-flag-on", true), ("chutes-flag-off", false)] {
+        let response = ask(name, cp_client::admit::ServedProviderType::Chutes, flag).await;
+        assert_eq!(response.status_code(), 200, "{}", response.text());
+        assert_eq!(response.header("x-serving-provider"), "chutes");
+    }
+    assert_eq!(chutes.chat_completion_call_count(), 2);
+
+    for (name, flag) in [("vllm-flag-on", true), ("vllm-flag-off", false)] {
+        let response = ask(name, cp_client::admit::ServedProviderType::Vllm, flag).await;
+        assert_ne!(response.status_code(), 200, "{}", response.text());
+    }
+    assert_eq!(
+        chutes.chat_completion_call_count(),
+        2,
+        "a vllm-only route never reaches the third party"
+    );
+}
+
 /// The long-context permission is the admit answer's `long_context_allowed`: a base-fleet
 /// context-length 400 falls through to the long-context sibling only when it is true or absent.
 /// When it is false the long tier is not a candidate, so the 400 is the final answer and the

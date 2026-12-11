@@ -316,7 +316,8 @@ async fn a_served_switch_changes_a_routing_decision_without_a_restart() {
     )
     .await;
 
-    // NEAR is down; the attested third party behind it serves.
+    // A NEAR provider is registered under the same name but the route names only the
+    // attested third party, so the route filter keeps it out of every attempt.
     let near = Arc::new(
         MockProvider::new_accept_all()
             .with_tier(ProviderTier::Near)
@@ -371,7 +372,14 @@ async fn a_served_switch_changes_a_routing_decision_without_a_restart() {
     })
     .await;
     let response = ask(17).await;
+    // 502, not the 429 of the old fallback chain: the route names only the switched-off
+    // source, nothing is left to try, and that is the generic "model unavailable"
+    // answer. The NEAR provider is not tried in its place.
     assert_eq!(response.status_code(), 502, "{}", response.text());
+    assert!(
+        near.last_chat_params().await.is_none(),
+        "the route excludes NEAR"
+    );
     assert_eq!(
         chutes.last_chat_params().await.unwrap().max_tokens,
         Some(16),

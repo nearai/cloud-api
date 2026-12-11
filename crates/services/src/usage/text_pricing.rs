@@ -279,16 +279,6 @@ impl TextPricingProfile {
         }
     }
 
-    /// Standard-short projection for the legacy nano-USD-per-token columns.
-    pub fn legacy_projection(&self) -> Result<(i64, i64, i64), UsageError> {
-        self.validate()?;
-        Ok((
-            rate_per_token_half_up(&self.tiers.default.short.uncached_input)?,
-            rate_per_token_half_up(&self.tiers.default.short.cached_input)?,
-            rate_per_token_half_up(&self.tiers.default.short.output)?,
-        ))
-    }
-
     fn tier(&self, tier: TextServiceTier) -> Option<&TextTierPricing> {
         match tier {
             TextServiceTier::Default => Some(&self.tiers.default),
@@ -598,10 +588,6 @@ fn parse_rate(value: &str) -> Result<i128, UsageError> {
             })?;
     }
     Ok(nanos)
-}
-
-fn rate_per_token_half_up(value: &str) -> Result<i64, UsageError> {
-    round_half_up(parse_rate(value)?, TOKENS_PER_PRICING_UNIT)
 }
 
 fn round_half_up(numerator: i128, denominator: i128) -> Result<i64, UsageError> {
@@ -1014,15 +1000,5 @@ mod tests {
             ),
             Err(UsageError::CostCalculationOverflow(_))
         ));
-    }
-
-    #[test]
-    fn projection_rounds_to_legacy_nano_usd_per_token() {
-        let mut profile = profile();
-        profile.tiers.default.short.uncached_input = "0.0005".to_string();
-        let (input, cached, output) = profile.legacy_projection().unwrap();
-        assert_eq!(input, 1);
-        assert_eq!(cached, 500);
-        assert_eq!(output, 30_000);
     }
 }

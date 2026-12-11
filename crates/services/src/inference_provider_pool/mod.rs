@@ -10693,6 +10693,10 @@ mod tests {
             }
             Ok(self.models.clone())
         }
+
+        async fn fetch_attested_3p_models(&self) -> Result<Vec<Attested3pRow>, String> {
+            Ok(Vec::new())
+        }
     }
 
     /// A count change re-runs discovery for just its model, from the

@@ -88,6 +88,7 @@ pub struct DomainServices {
     /// The runtime configuration served by cloud-platform: the process is not ready
     /// until it has loaded.
     pub runtime_config: cp_client::RuntimeConfig,
+    pub ohttp_claim_client: Arc<cp_client::CpClient>,
     /// The gateway key-check verdicts.
     pub cloud_platform_check_api_key: Arc<cp_client::ApiKeyVerdicts>,
     /// The platform key and credit decision.
@@ -355,6 +356,7 @@ pub async fn init_domain_services_with_cloud_platform(
     let response_service = Arc::new(services::ResponseService::new(completion_service.clone()));
 
     DomainServices {
+        ohttp_claim_client: cloud_platform.client,
         cloud_platform_check_api_key,
         admission,
         response_service,
@@ -601,7 +603,11 @@ pub fn build_app_with_config(domain_services: DomainServices, config: Arc<ApiCon
     let (ohttp_gateway, ohttp_attestation) = if config.server.ohttp_enabled {
         let seed = domain_services.attestation_service.ed25519_secret_bytes();
         match OhttpGateway::new(&seed) {
-            Ok(gw) => {
+            Ok(mut gw) => {
+                gw.enable_replay_claims(
+                    domain_services.ohttp_claim_client,
+                    domain_services.admission.clone(),
+                );
                 tracing::info!(
                     ohttp_key_config = %hex::encode(gw.config_bytes()),
                     "OHTTP gateway enabled"

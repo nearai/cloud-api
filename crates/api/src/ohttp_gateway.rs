@@ -1,5 +1,14 @@
+use crate::middleware::authorize::Admission;
+use crate::middleware::rate_limit::check_rate_limit_for_api_key;
+use crate::middleware::RateLimitState;
+use crate::routes::ohttp::OhttpError;
+use axum::response::IntoResponse;
+use cp_client::{CallType, CpClient, Credential};
 use ohttp::hpke::{Aead, Kdf, Kem};
 use ohttp::{KeyConfig, Server, ServerResponse, SymmetricSuite};
+use reqwest::{Method, StatusCode};
+use sha2::{Digest, Sha256};
+use std::sync::Arc;
 
 /// Arbitrary key ID for this deployment's OHTTP key configuration.
 const OHTTP_KEY_ID: u8 = 1;
@@ -12,8 +21,15 @@ const OHTTP_KEY_ID: u8 = 1;
 /// encrypt to any instance.
 pub struct OhttpGateway {
     server: Server,
+    replay: Option<ReplayAdmission>,
     /// Pre-encoded key configuration bytes for the well-known endpoint.
     config_bytes: Vec<u8>,
+}
+
+struct ReplayAdmission {
+    client: Arc<CpClient>,
+    auth: Arc<Admission>,
+    limits: RateLimitState,
 }
 
 impl OhttpGateway {
@@ -35,8 +51,55 @@ impl OhttpGateway {
         let server = Server::new(config)?;
         Ok(Self {
             server,
+            replay: None,
             config_bytes,
         })
+    }
+
+    pub(crate) fn enable_replay_claims(&mut self, client: Arc<CpClient>, auth: Arc<Admission>) {
+        self.replay = Some(ReplayAdmission {
+            client,
+            auth,
+            limits: RateLimitState::default(),
+        });
+    }
+
+    pub(crate) async fn admit(
+        &self,
+        headers: &reqwest::header::HeaderMap,
+        encapsulated: &[u8],
+    ) -> Result<(), OhttpError> {
+        let bearer = headers
+            .get(reqwest::header::AUTHORIZATION)
+            .and_then(|h| h.to_str().ok())
+            .and_then(|h| h.strip_prefix("Bearer "));
+        let sdk_key = headers.get("x-api-key").and_then(|h| h.to_str().ok());
+        let mut rejected = None;
+        for key in [bearer, sdk_key]
+            .into_iter()
+            .flatten()
+            .filter(|key| services::common::is_valid_api_key_format(key))
+        {
+            let replay = self.replay.as_ref().ok_or(OhttpError::ClaimUnavailable)?;
+            let caller = match replay.auth.identify(key).await {
+                Ok(caller) => caller,
+                Err(rejection) if rejection.status == StatusCode::UNAUTHORIZED => {
+                    rejected = Some(rejection);
+                    continue;
+                }
+                Err(rejection) => {
+                    return Err(OhttpError::Rejected(Box::new(rejection.into_response())))
+                }
+            };
+            check_rate_limit_for_api_key(&replay.limits, &caller)
+                .await
+                .map_err(|rejection| OhttpError::Rejected(Box::new(rejection.into_response())))?;
+            return replay.claim(&self.config_bytes, encapsulated).await;
+        }
+        match rejected {
+            Some(rejection) => Err(OhttpError::Rejected(Box::new(rejection.into_response()))),
+            None => Ok(()),
+        }
     }
 
     /// Encoded key configuration bytes (served at `/.well-known/ohttp-gateway`).
@@ -55,6 +118,36 @@ impl OhttpGateway {
     /// Clone the inner `Server` for use with streaming APIs.
     pub fn clone_server(&self) -> Server {
         self.server.clone()
+    }
+}
+
+impl ReplayAdmission {
+    async fn claim(&self, config: &[u8], encapsulated: &[u8]) -> Result<(), OhttpError> {
+        // The X25519 encapsulated key follows the seven-byte OHTTP header in both wire formats.
+        let prefix = encapsulated
+            .get(..39)
+            .ok_or_else(|| OhttpError::BadRequest("Invalid encapsulation".into()))?;
+        let claim = serde_json::json!({
+            "key_config_hash": Sha256::digest(config).as_slice(),
+            "encapsulation_hash": Sha256::digest(prefix).as_slice(),
+        });
+        let response = self
+            .client
+            .send(
+                CallType::OhttpClaim,
+                Method::POST,
+                &["v1", "internal", "ohttp", "claims"],
+                &[],
+                Credential::Service,
+                Some(&claim),
+            )
+            .await
+            .map_err(|_| OhttpError::ClaimUnavailable)?;
+        match response.status {
+            StatusCode::CREATED => Ok(()),
+            StatusCode::CONFLICT => Err(OhttpError::Replayed),
+            _ => Err(OhttpError::ClaimUnavailable),
+        }
     }
 }
 

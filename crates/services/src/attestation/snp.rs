@@ -534,8 +534,9 @@ pub(crate) fn parse_dstack_report_header(report: &[u8]) -> Result<DstackSnpRepor
 }
 
 /// Checks whether the VCEK's HWID extension matches `chip_id` for `product`.
-/// Accepts raw bytes or a single inner DER OCTET STRING wrapper; for Turin's
-/// 8-byte HWID, requires the remaining 56 bytes of `chip_id` to be zero.
+/// Accepts raw bytes or a single inner DER OCTET STRING wrapper whose length
+/// matches a supported HWID size (8 bytes on Turin, 64 bytes on any product).
+/// For Turin's 8-byte HWID, requires the remaining 56 bytes of `chip_id` to be zero.
 fn check_vcek_hwid(
     vcek: &X509Certificate<'_>,
     product: Product,
@@ -545,18 +546,16 @@ fn check_vcek_hwid(
         return Err(SnpError::Chain);
     }
     let raw = ext_value(vcek, OID_HWID)?;
-    let hwid = if raw.len() >= 2 && raw[0] == 0x04 && usize::from(raw[1]) == raw.len() - 2 {
-        &raw[2..]
-    } else {
-        raw
+    let hwid = match (product, raw) {
+        (Product::Turin, r) if r.len() == 8 => r,
+        (_, r) if r.len() == 64 => r,
+        (Product::Turin, [0x04, 0x08, rest @ ..]) if rest.len() == 8 => rest,
+        (_, [0x04, 0x40, rest @ ..]) if rest.len() == 64 => rest,
+        _ => return Err(SnpError::Chain),
     };
-    let matches = match product {
-        Product::Turin if hwid.len() == 8 => {
-            chip_id[..8] == *hwid && chip_id[8..].iter().all(|&b| b == 0)
-        }
-        Product::Turin | Product::Milan | Product::Genoa if hwid.len() == 64 => {
-            chip_id[..] == *hwid
-        }
+    let matches = match (product, hwid.len()) {
+        (Product::Turin, 8) => chip_id[..8] == *hwid && chip_id[8..].iter().all(|&b| b == 0),
+        (_, 64) => chip_id[..] == *hwid,
         _ => false,
     };
     if matches {

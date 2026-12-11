@@ -835,6 +835,60 @@ fn dstack_turin_8byte_hwid_rejects_nonzero_trailing_chip_id() {
         .unwrap_err(),
         SnpError::Chain
     );
+
+    // Raw 8-byte Turin HWID beginning with `04 06` must not be unwrapped as DER OCTET STRING.
+    let mut chip_0406 = [0u8; 64];
+    chip_0406[..8].copy_from_slice(&[0x04, 0x06, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF]);
+    let (r_raw, v_raw, mr, rd) = synth_dstack_turin_v5(
+        &chain,
+        chip_0406,
+        &chip_0406[..8],
+        tcb,
+        tcb,
+        tcb,
+        0,
+        0,
+        POLICY_SMT_BIT,
+        PLAT_SMT_EN_BIT,
+    );
+    assert!(verify_dstack_snp_with_roots(
+        &r_raw,
+        None,
+        &v_raw,
+        &mr,
+        &rd,
+        &tcb,
+        &chain.anchors,
+        fixed_now(),
+    )
+    .is_ok());
+
+    // DER-wrapped 8-byte Turin HWID (`04 08 <8 bytes>`) is also accepted.
+    let mut wrapped_hwid = vec![0x04, 0x08];
+    wrapped_hwid.extend_from_slice(&chip_0406[..8]);
+    let (r_wrap, v_wrap, mr, rd) = synth_dstack_turin_v5(
+        &chain,
+        chip_0406,
+        &wrapped_hwid,
+        tcb,
+        tcb,
+        tcb,
+        0,
+        0,
+        POLICY_SMT_BIT,
+        PLAT_SMT_EN_BIT,
+    );
+    assert!(verify_dstack_snp_with_roots(
+        &r_wrap,
+        None,
+        &v_wrap,
+        &mr,
+        &rd,
+        &tcb,
+        &chain.anchors,
+        fixed_now(),
+    )
+    .is_ok());
 }
 
 #[test]

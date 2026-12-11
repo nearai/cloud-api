@@ -431,8 +431,8 @@ fn parse_certificate_table(table: &[u8]) -> Result<GuestCertPair, AttestationVer
         offset += 24;
     };
 
-    let mut ask: Option<Vec<u8>> = None;
-    let mut vcek: Option<Vec<u8>> = None;
+    let mut ask: Option<&[u8]> = None;
+    let mut vcek: Option<&[u8]> = None;
     for (guid, start, size) in entries {
         let end = start.checked_add(size).ok_or_else(|| {
             AttestationVerificationError::SnpVerificationFailed(
@@ -444,21 +444,20 @@ fn parse_certificate_table(table: &[u8]) -> Result<GuestCertPair, AttestationVer
                 "invalid SNP certificate table range".into(),
             ));
         }
-        let data = table[start..end].to_vec();
         if guid == GUID_ASK {
             if ask.is_some() {
                 return Err(AttestationVerificationError::SnpVerificationFailed(
                     "duplicate SNP ASK in certificate table".into(),
                 ));
             }
-            ask = Some(data);
+            ask = Some(&table[start..end]);
         } else if guid == GUID_VCEK {
             if vcek.is_some() {
                 return Err(AttestationVerificationError::SnpVerificationFailed(
                     "duplicate SNP VCEK in certificate table".into(),
                 ));
             }
-            vcek = Some(data);
+            vcek = Some(&table[start..end]);
         } else if guid == GUID_VLEK {
             return Err(AttestationVerificationError::SnpVerificationFailed(
                 "VLEK-signed SNP reports are not supported".into(),
@@ -471,7 +470,7 @@ fn parse_certificate_table(table: &[u8]) -> Result<GuestCertPair, AttestationVer
             "SNP certificate table lacks ASK or VCEK".into(),
         ));
     };
-    Ok((cert_bytes_to_der(&ask_raw)?, cert_bytes_to_der(&vcek_raw)?))
+    Ok((cert_bytes_to_der(ask_raw)?, cert_bytes_to_der(vcek_raw)?))
 }
 
 // ----------------------------------------------------------------- wire decode
@@ -1272,6 +1271,40 @@ mod tests {
         table.extend_from_slice(&[0u8; 24]);
         table.extend_from_slice(&[1, 2, 3, 4]);
         assert!(parse_certificate_table(&table).is_err());
+    }
+
+    #[test]
+    fn cert_table_skips_unknown_guids_without_copying_payload() {
+        let unknown_guid = [0xEEu8; 16];
+        let unknown_count = 10_000usize;
+        let payload_len = 256 * 1024usize;
+        let header_len = (unknown_count + 3) * 24;
+        let ask_off = header_len as u32;
+        let vcek_off = ask_off + TURIN_ASK_PEM.len() as u32;
+        let blob_off = vcek_off + TURIN_VCEK_PEM.len() as u32;
+
+        let mut table = Vec::with_capacity(
+            header_len + TURIN_ASK_PEM.len() + TURIN_VCEK_PEM.len() + payload_len,
+        );
+        for _ in 0..unknown_count {
+            table.extend_from_slice(&unknown_guid);
+            table.extend_from_slice(&blob_off.to_le_bytes());
+            table.extend_from_slice(&(payload_len as u32).to_le_bytes());
+        }
+        table.extend_from_slice(&GUID_ASK);
+        table.extend_from_slice(&ask_off.to_le_bytes());
+        table.extend_from_slice(&(TURIN_ASK_PEM.len() as u32).to_le_bytes());
+        table.extend_from_slice(&GUID_VCEK);
+        table.extend_from_slice(&vcek_off.to_le_bytes());
+        table.extend_from_slice(&(TURIN_VCEK_PEM.len() as u32).to_le_bytes());
+        table.extend_from_slice(&[0u8; 24]);
+        table.extend_from_slice(TURIN_ASK_PEM);
+        table.extend_from_slice(TURIN_VCEK_PEM);
+        table.resize(table.len() + payload_len, 0xAA);
+
+        let (ask_der, vcek_der) = parse_certificate_table(&table).unwrap();
+        assert_eq!(ask_der, cert_bytes_to_der(TURIN_ASK_PEM).unwrap());
+        assert_eq!(vcek_der, cert_bytes_to_der(TURIN_VCEK_PEM).unwrap());
     }
 
     #[test]

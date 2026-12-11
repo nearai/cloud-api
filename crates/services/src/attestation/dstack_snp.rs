@@ -390,11 +390,13 @@ fn cert_bytes_to_der(raw: &[u8]) -> Result<Vec<u8>, AttestationVerificationError
     }
 }
 
+pub(crate) type GuestCertPair = (Vec<u8>, Vec<u8>);
+
 /// Extracts `(ask_der, vcek_der)` from guest-supplied `cert_chain` entries.
 /// Returns `Ok(None)` when empty (caller falls back to KDS VCEK + embedded ASK).
 pub(crate) fn extract_guest_certs(
     cert_chain: &[Vec<u8>],
-) -> Result<Option<(Vec<u8>, Vec<u8>)>, AttestationVerificationError> {
+) -> Result<Option<GuestCertPair>, AttestationVerificationError> {
     match cert_chain.len() {
         0 => Ok(None),
         1 => parse_certificate_table(&cert_chain[0]).map(Some),
@@ -408,9 +410,7 @@ pub(crate) fn extract_guest_certs(
     }
 }
 
-fn parse_certificate_table(
-    table: &[u8],
-) -> Result<(Vec<u8>, Vec<u8>), AttestationVerificationError> {
+fn parse_certificate_table(table: &[u8]) -> Result<GuestCertPair, AttestationVerificationError> {
     let mut entries: Vec<([u8; 16], usize, usize)> = Vec::new();
     let mut offset = 0usize;
     let header_end = loop {

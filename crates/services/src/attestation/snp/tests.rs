@@ -670,6 +670,7 @@ fn tcb_meets_is_component_wise() {
 
 // ---- dstack AMD SEV-SNP v5 synthetic tests ----
 
+#[allow(clippy::too_many_arguments)]
 fn synth_dstack_turin_v5(
     chain: &SynthChain,
     chip_id: [u8; 64],

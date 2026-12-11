@@ -24,8 +24,6 @@ pub use registry::{AdminSettingsBuilder, SettingKey, Versioned};
 
 use registry::ErasedKey;
 
-pub const KEY_ATTESTED_3P: &str = Attested3pKey::NAME;
-
 pub struct AdminSettingsService {
     /// Registered keys, in registration order.
     keys: Vec<Box<dyn ErasedKey>>,

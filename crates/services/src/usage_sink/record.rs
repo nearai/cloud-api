@@ -430,11 +430,6 @@ impl AttemptUsage {
             candidate: None,
         }
     }
-
-    /// Whether the usage is the admission's estimate rather than something measured.
-    pub fn is_estimate(&self) -> bool {
-        self.billing_basis == BillingBasis::InputOnly
-    }
 }
 
 /// Why a record was not built. Never carries record content.

@@ -215,38 +215,6 @@ impl ResponseInputItem {
             ResponseInputItem::FunctionCallOutput { .. } => None,
         }
     }
-
-    pub fn is_mcp_approval(&self) -> bool {
-        matches!(self, ResponseInputItem::McpApprovalResponse { .. })
-    }
-
-    pub fn as_mcp_approval(&self) -> Option<(&str, bool)> {
-        match self {
-            ResponseInputItem::McpApprovalResponse {
-                approval_request_id,
-                approve,
-                ..
-            } => Some((approval_request_id, *approve)),
-            ResponseInputItem::Message { .. } => None,
-            ResponseInputItem::Reasoning { .. } => None,
-            ResponseInputItem::McpListTools { .. } => None,
-            ResponseInputItem::FunctionCall { .. } => None,
-            ResponseInputItem::FunctionCallOutput { .. } => None,
-        }
-    }
-
-    pub fn is_function_call_output(&self) -> bool {
-        matches!(self, ResponseInputItem::FunctionCallOutput { .. })
-    }
-
-    pub fn as_function_call_output(&self) -> Option<(&str, &str)> {
-        match self {
-            ResponseInputItem::FunctionCallOutput {
-                call_id, output, ..
-            } => Some((call_id, output)),
-            _ => None,
-        }
-    }
 }
 
 /// Type marker for a client-replayed function call input item.
@@ -963,41 +931,6 @@ pub enum ResponseToolChoiceOutput {
     },
 }
 
-// ============================================
-// ResponseContentItem Implementations
-// ============================================
-
-impl ResponseContentItem {
-    /// Check if this content item is an input (from user)
-    pub fn is_input(&self) -> bool {
-        matches!(
-            self,
-            ResponseContentItem::InputText { .. }
-                | ResponseContentItem::InputImage { .. }
-                | ResponseContentItem::InputFile { .. }
-        )
-    }
-
-    /// Check if this content item is an output (from assistant)
-    pub fn is_output(&self) -> bool {
-        matches!(
-            self,
-            ResponseContentItem::OutputText { .. }
-                | ResponseContentItem::ToolCalls { .. }
-                | ResponseContentItem::OutputImage { .. }
-        )
-    }
-
-    /// Get text content if available
-    pub fn as_text(&self) -> Option<&str> {
-        match self {
-            ResponseContentItem::InputText { text } => Some(text),
-            ResponseContentItem::OutputText { text, .. } => Some(text),
-            _ => None,
-        }
-    }
-}
-
 /// Output content from assistant (output-only variants).
 ///
 /// This type is used for type-safe operations on assistant outputs only.
@@ -1093,103 +1026,6 @@ pub struct ResponseInputItemList {
 // ============================================
 // Conversation Domain Models
 // ============================================
-
-/// Request to create a conversation
-#[derive(Debug, Clone, Deserialize, ToSchema)]
-pub struct CreateConversationRequest {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub metadata: Option<serde_json::Value>,
-}
-
-/// Request to update a conversation
-#[derive(Debug, Clone, Deserialize, ToSchema)]
-pub struct UpdateConversationRequest {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub metadata: Option<serde_json::Value>,
-}
-
-/// Conversation object
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct ConversationObject {
-    pub id: String,
-    pub object: String, // "conversation"
-    pub created_at: i64,
-    pub metadata: serde_json::Value,
-}
-
-/// Deleted conversation result
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct ConversationDeleteResult {
-    pub id: String,
-    pub object: String, // "conversation.deleted"
-    pub deleted: bool,
-}
-
-/// Input item for conversations
-#[derive(Debug, Clone, Deserialize, ToSchema)]
-#[serde(tag = "type")]
-pub enum ConversationInputItem {
-    #[serde(rename = "message")]
-    Message {
-        role: String,
-        content: ConversationContent,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        metadata: Option<serde_json::Value>,
-    },
-}
-
-/// Content for conversation items
-#[derive(Debug, Clone, Deserialize, ToSchema)]
-#[serde(untagged)]
-pub enum ConversationContent {
-    Text(String),
-    Parts(Vec<ConversationContentPart>),
-}
-
-/// Content part for conversations
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-#[serde(tag = "type")]
-pub enum ConversationContentPart {
-    #[serde(rename = "input_text")]
-    InputText { text: String },
-    #[serde(rename = "input_image")]
-    InputImage {
-        image_url: ResponseImageUrl,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        detail: Option<String>,
-    },
-    #[serde(rename = "output_text")]
-    OutputText {
-        text: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        annotations: Option<Vec<TextAnnotation>>,
-    },
-}
-
-/// Conversation item (for responses)
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-#[serde(tag = "type")]
-pub enum ConversationItem {
-    #[serde(rename = "message")]
-    Message {
-        id: String,
-        status: ResponseItemStatus,
-        role: String,
-        content: Vec<ConversationContentPart>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        metadata: Option<serde_json::Value>,
-    },
-}
-
-/// List of conversation items
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct ConversationItemList {
-    pub object: String, // "list"
-    pub data: Vec<ConversationItem>,
-    pub first_id: String,
-    pub last_id: String,
-    pub has_more: bool,
-}
 
 // ============================================
 // Usage Models
@@ -1445,13 +1281,6 @@ impl CreateResponseRequest {
     }
 }
 
-impl CreateConversationRequest {
-    pub fn validate(&self) -> Result<(), String> {
-        // Basic validation - can be extended if needed
-        Ok(())
-    }
-}
-
 impl Usage {
     pub fn new(input_tokens: i32, output_tokens: i32) -> Self {
         Self {
@@ -1463,14 +1292,6 @@ impl Usage {
             }),
             total_tokens: input_tokens + output_tokens,
         }
-    }
-
-    pub fn new_with_reasoning(
-        input_tokens: i32,
-        output_tokens: i32,
-        reasoning_tokens: i32,
-    ) -> Self {
-        Self::new_with_reasoning_and_cache(input_tokens, output_tokens, reasoning_tokens, 0)
     }
 
     pub fn new_with_reasoning_and_cache(

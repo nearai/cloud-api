@@ -21,7 +21,7 @@ use super::{
     ita::ProviderPoolModelAttestationCollector,
     models::{ChatSignature, SignatureKind, SignatureLookupResult, SignatureOwner},
     ports::{AttestationRepository, AttestationServiceTrait},
-    AttestationError, AttestationService, DstackGatewayQuoteCollector,
+    AttestationError, AttestationService, DstackGatewayQuoteCollector, TlsCertTracker,
 };
 use crate::{
     inference_provider_pool::InferenceProviderPool,
@@ -253,7 +253,7 @@ pub(super) fn lifecycle_service(
         model_resolve_cache: crate::models::new_model_resolve_cache(),
         metrics_service: Arc::new(NoopMetricsService),
         vpc_info: None,
-        tls_cert_fingerprint: None,
+        tls_cert_fingerprint: TlsCertTracker::new(None),
         ed25519_signing_key: Arc::new(ed25519_signing_key),
         ed25519_verifying_key: Arc::new(ed25519_verifying_key),
         ecdsa_signing_key: Arc::new(ecdsa_signing_key),

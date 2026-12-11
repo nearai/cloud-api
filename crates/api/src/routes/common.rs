@@ -776,7 +776,7 @@ pub fn redact_provider_config(config: Option<serde_json::Value>) -> Option<serde
             if obj.get("api_key").is_some_and(|key| !key.is_null()) {
                 obj.insert(
                     "api_key".to_string(),
-                    serde_json::Value::String(services::admin::REDACTED_API_KEY.to_string()),
+                    serde_json::Value::String(services::common::REDACTED_API_KEY.to_string()),
                 );
             }
         }

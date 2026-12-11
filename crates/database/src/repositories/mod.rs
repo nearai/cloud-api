@@ -7,40 +7,17 @@
 // Elsewhere keep plain `query*` and do not spread this style without a measured
 // round-trip cost. Each parameter type must match the column type in the migrations.
 
-pub mod admin_composite;
-pub mod aml;
-pub mod api_key;
-pub mod attestation;
 pub mod credit_allocation;
-pub mod lifecycle;
-pub mod long_context_access;
 pub mod model;
-pub mod model_alias;
 pub mod model_repository_impl;
-pub mod organization;
 pub mod organization_limits;
 pub mod organization_limits_repository_impl;
-pub mod organization_service_usage;
-pub mod organization_staking_farm_sources;
 pub mod organization_usage;
 pub mod retry;
 pub mod usage_repository_impl;
 pub mod utils;
-pub mod workspace;
 
-pub use admin_composite::AdminCompositeRepository;
-pub use aml::PostgresAmlRepository;
-pub use api_key::ApiKeyRepository;
-pub use attestation::PgAttestationRepository;
 pub use credit_allocation::CreditAllocationPolicy;
-pub use long_context_access::PgLongContextAccessRepository;
 pub use model::ModelRepository;
-pub use model_alias::ModelAliasRepository;
-pub use organization::PgOrganizationRepository;
 pub use organization_limits::OrganizationLimitsRepository;
-pub use organization_service_usage::{
-    OrganizationServiceUsageRepository, RecordServiceUsageRequest,
-};
-pub use organization_staking_farm_sources::OrganizationStakingFarmSourcesRepository;
 pub use organization_usage::OrganizationUsageRepository;
-pub use workspace::WorkspaceRepository;

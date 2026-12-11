@@ -966,9 +966,6 @@ pub struct CompletionServiceImpl {
     affinity_secret: Option<[u8; 32]>,
     /// Separate key for encrypted chat session affinity on the fallback path.
     legacy_session_affinity_secret: Option<[u8; 32]>,
-    /// Per-organization access to long-context tiers. `None` until
-    /// `with_long_context_access`: every organization may use them.
-    long_context_access: Option<Arc<crate::long_context_access::LongContextAccess>>,
 }
 
 /// Compute a prefix hash from the first PREFIX_HASH_MESSAGES messages for cache-hit routing.
@@ -1056,18 +1053,7 @@ impl CompletionServiceImpl {
             model_resolve_cache: crate::models::new_model_resolve_cache(),
             affinity_secret: None,
             legacy_session_affinity_secret: None,
-            long_context_access: None,
         }
-    }
-
-    /// Apply each organization's access to long-context tiers (see
-    /// [`crate::long_context_access`]). Production wiring must call it.
-    pub fn with_long_context_access(
-        mut self,
-        access: Arc<crate::long_context_access::LongContextAccess>,
-    ) -> Self {
-        self.long_context_access = Some(access);
-        self
     }
 
     /// Whether `organization_id` may use the long-context tier of
@@ -1086,7 +1072,7 @@ impl CompletionServiceImpl {
     /// decides every request and none is in scope.
     async fn try_resolve_long_context_allowed(
         &self,
-        organization_id: Uuid,
+        _organization_id: Uuid,
         model_name: &str,
     ) -> Result<bool, ports::CompletionError> {
         // The platform's answer for this request, when it carries the policy.
@@ -1098,10 +1084,7 @@ impl CompletionServiceImpl {
                 "No platform decision for this request".to_string(),
             ));
         }
-        Ok(match &self.long_context_access {
-            Some(access) => access.is_allowed(organization_id, model_name).await,
-            None => true,
-        })
+        Ok(true)
     }
 
     /// The routing flag for a chat request, or the typed error when the
@@ -3180,9 +3163,6 @@ pub use ports::*;
 
 #[cfg(test)]
 mod provider_attribution_tests;
-
-#[cfg(test)]
-mod long_context_tests;
 
 #[cfg(test)]
 mod tests {

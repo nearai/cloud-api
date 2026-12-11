@@ -6561,7 +6561,7 @@ impl InferenceProviderPool {
         // Admin reads return the key as "***". A row that stored that
         // placeholder has no real key, so fail closed rather than send it
         // upstream or fall back to a server key.
-        if per_model_api_key.as_deref() == Some(crate::admin::REDACTED_API_KEY) {
+        if per_model_api_key.as_deref() == Some(crate::common::REDACTED_API_KEY) {
             tracing::error!(
                 model = %model_name,
                 "providerConfig.api_key is the redaction placeholder; provider not registered"

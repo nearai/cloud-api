@@ -6,7 +6,6 @@ use utoipa::ToSchema;
 
 // Re-export ResponseImageUrl from services to avoid duplication
 pub use services::responses::models::ResponseImageUrl;
-pub use services::service_usage::ports::ServiceUnit;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Delta {

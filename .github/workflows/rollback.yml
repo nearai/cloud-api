@@ -17,7 +17,7 @@ on:
         type: string
 
 # Serialize all :prod image mutations (rollback and promote) so two concurrent
-# runs — or a rollback racing a scheduled promotion — cannot split-brain the
+# runs — or a rollback racing a promotion — cannot split-brain the
 # :prod tag and the audit tags. cancel-in-progress: false queues rather than
 # cancels so neither operation is silently lost.
 concurrency:

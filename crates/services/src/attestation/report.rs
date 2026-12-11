@@ -54,6 +54,10 @@ pub(in crate::attestation) struct ReportCacheKey {
     /// inference-proxy), so the two requests get different reports.
     signing_algo: Option<String>,
     include_tls_fingerprint: bool,
+    /// The TLS fingerprint the report is bound to (set only with
+    /// `include_tls_fingerprint`), so a rotation can never be served a report
+    /// built for the previous certificate.
+    tls_fingerprint: Option<String>,
     provider_filter: Option<ProviderFilter>,
     signing_address: Option<String>,
     /// The live `attested_3p` kill-switch policy: a cache hit skips the build
@@ -78,6 +82,7 @@ fn report_cache_key(
         model: model.map(str::to_string),
         signing_algo: signing_algo.map(str::to_string),
         include_tls_fingerprint,
+        tls_fingerprint: None,
         provider_filter,
         signing_address: signing_address.map(str::to_string),
         disabled_sources: Vec::new(),
@@ -121,7 +126,14 @@ impl AttestationService {
         caller: ModelCaller,
         ephemeral: bool,
     ) -> Result<AttestationReport, AttestationError> {
-        self.refresh_tls_cert_fingerprint();
+        self.tls_cert_fingerprint.refresh_if_changed();
+        // One snapshot per request: the cache key, the report's fingerprint and
+        // its PEM all come from this single read.
+        let tls_snapshot = if include_tls_fingerprint {
+            self.tls_cert_fingerprint.snapshot()
+        } else {
+            None
+        };
         let env_tag = format!("{TAG_ENVIRONMENT}:{}", get_environment());
         let signing_algo = normalize_signing_algo(signing_algo.as_deref())?;
         if ephemeral && nonce.is_none() {
@@ -181,6 +193,7 @@ impl AttestationService {
                 .iter()
                 .collect(),
             long_context_restricted: !long_context_allowed,
+            tls_fingerprint: tls_snapshot.as_ref().map(|s| s.fingerprint.clone()),
             ..report_cache_key(
                 model.as_deref(),
                 signing_algo.as_deref(),
@@ -225,23 +238,18 @@ impl AttestationService {
                 signing_address_bytes
             };
 
-            let tls_fingerprint = if include_tls_fingerprint {
-                Some(self.tls_cert_fingerprint.current().ok_or_else(|| {
+            let (tls_fingerprint, tls_certificate) = if include_tls_fingerprint {
+                let snapshot = tls_snapshot.ok_or_else(|| {
                 AttestationError::InternalError(
                     "include_tls_fingerprint=true but TLS_CERT_PATH is not set or fingerprint could not be computed".to_string(),
                 )
-            })?)
+            })?;
+                (
+                    Some(snapshot.fingerprint.clone()),
+                    Some(snapshot.pem.clone()),
+                )
             } else {
-                None
-            };
-            let tls_certificate = if include_tls_fingerprint {
-                if let Ok(path) = std::env::var("TLS_CERT_PATH") {
-                    tokio::fs::read_to_string(&path).await.ok()
-                } else {
-                    None
-                }
-            } else {
-                None
+                (None, None)
             };
 
             let mut report_data = vec![0u8; 64];
@@ -379,6 +387,18 @@ mod cache_key_tests {
     use super::{normalize_signing_algo, report_cache_key, ReportCacheKey};
     use crate::attestation::AttestationError;
     use inference_providers::{ProviderFilter, ProviderSource};
+
+    #[test]
+    fn report_cache_key_distinguishes_tls_fingerprint() {
+        let base = report_cache_key(Some("m"), None, true, None, None);
+        let with = |fp: &str| ReportCacheKey {
+            tls_fingerprint: Some(fp.to_string()),
+            ..base.clone()
+        };
+        assert_ne!(with("aa"), with("bb"));
+        assert_ne!(with("aa"), base);
+        assert_eq!(with("aa"), with("aa"));
+    }
 
     #[test]
     fn report_cache_key_distinguishes_3p_sources() {

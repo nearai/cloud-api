@@ -700,21 +700,6 @@ impl Drop for ProbeGuard<'_> {
     }
 }
 
-/// Whether cloud-platform is configured (both connection settings present).
-/// While false, request paths skip every cloud-platform scope and credential
-/// copy. It only ever turns on: startup marks it when the client is built, and
-/// nothing turns it off, so servers sharing a process (tests) cannot clear it
-/// under each other. With the client unbuilt the scopes it enables are unread.
-static CONFIGURED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-pub fn mark_configured() {
-    CONFIGURED.store(true, std::sync::atomic::Ordering::Relaxed);
-}
-
-pub fn configured() -> bool {
-    CONFIGURED.load(std::sync::atomic::Ordering::Relaxed)
-}
-
 // The reqwest error is not logged or returned: its text carries the URL.
 fn classify(error: reqwest::Error) -> CpError {
     if error.is_timeout() {

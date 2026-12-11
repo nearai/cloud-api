@@ -236,7 +236,6 @@ pub async fn init_domain_services_with_cloud_platform(
         database.pool().clone(),
     ));
 
-    cp_client::client::mark_configured();
     let catalog_models = Arc::new(cp_client::CatalogModels::new(
         cloud_platform.client.clone(),
         cloud_platform.catalog_ttl,
@@ -289,13 +288,13 @@ pub async fn init_domain_services_with_cloud_platform(
     let usage_repository = Arc::new(
         database::repositories::OrganizationUsageRepository::with_accounting_config(
             database.pool().clone(),
-            &config.credit_allocation,
+            &config::CreditAllocationConfig::default(),
         ),
     ) as Arc<dyn services::usage::UsageRepository>;
     let limits_repository_for_usage = Arc::new(
         database::repositories::OrganizationLimitsRepository::with_accounting_config(
             database.pool().clone(),
-            &config.credit_allocation,
+            &config::CreditAllocationConfig::default(),
         ),
     );
 
@@ -344,7 +343,6 @@ pub async fn init_domain_services_with_cloud_platform(
         catalog_models.clone(),
     )
     .with_model_resolve_cache(models_service.model_resolve_cache())
-    .with_usage_estimate_incomplete_streams(config.usage_estimate_incomplete_streams)
     .with_legacy_session_affinity(config.auth.legacy_session_affinity_key.as_bytes());
     // Affinity keys only matter to a pool that places requests.
     if let Some(affinity_secret) = inference_provider_pool.affinity_secret() {
@@ -800,7 +798,6 @@ pub fn build_completion_routes(
                 model_deprecation_state.clone(),
                 middleware::model_deprecation_middleware,
             ))
-            .layer(from_fn(middleware::usage::anthropic_usage_check_middleware))
             .layer(from_fn_with_state(
                 rate_limit_state.clone(),
                 middleware::rate_limit::anthropic_api_key_rate_limit_middleware,
@@ -855,7 +852,6 @@ pub fn build_completion_routes(
                 model_deprecation_state.clone(),
                 middleware::model_deprecation_middleware,
             ))
-            .layer(from_fn(middleware::usage_check_middleware))
             .layer(from_fn_with_state(
                 rate_limit_state.clone(),
                 middleware::api_key_rate_limit_middleware,
@@ -969,7 +965,6 @@ pub fn build_response_routes(
             model_deprecation_state,
             middleware::model_deprecation_middleware,
         ))
-        .layer(from_fn(middleware::usage_check_middleware))
         .layer(from_fn_with_state(
             rate_limit_state.clone(),
             middleware::api_key_rate_limit_middleware,

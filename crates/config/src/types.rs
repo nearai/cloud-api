@@ -34,12 +34,6 @@ pub struct ApiConfig {
     pub database: DatabaseConfig,
     pub otlp: OtlpConfig,
     pub external_providers: ExternalProvidersConfig,
-    pub staking_farm: StakingFarmConfig,
-    pub aml: AmlConfig,
-    pub usage_estimate_incomplete_streams: bool,
-    /// Posting-time credit allocation policy. The order is persisted with
-    /// every attributed usage charge, so changing it never rewrites history.
-    pub credit_allocation: CreditAllocationConfig,
     pub ita: ItaAttestationConfig,
     pub placement: PlacementConfig,
 }
@@ -60,10 +54,6 @@ impl std::fmt::Debug for ApiConfig {
             database,
             otlp,
             external_providers,
-            staking_farm,
-            aml,
-            usage_estimate_incomplete_streams,
-            credit_allocation,
             ita,
             placement,
         } = self;
@@ -79,13 +69,6 @@ impl std::fmt::Debug for ApiConfig {
             .field("database", database)
             .field("otlp", otlp)
             .field("external_providers", external_providers)
-            .field("staking_farm", staking_farm)
-            .field("aml", aml)
-            .field(
-                "usage_estimate_incomplete_streams",
-                usage_estimate_incomplete_streams,
-            )
-            .field("credit_allocation", credit_allocation)
             .field("ita", ita)
             .field("placement", placement)
             .finish()
@@ -116,18 +99,11 @@ impl ApiConfig {
             )?,
             logging: LoggingConfig::from_env()?,
             dstack_client: DstackClientConfig::from_env()?,
-            staking_farm: StakingFarmConfig::from_env(&auth.near),
             auth,
             database: DatabaseConfig::from_env()?,
             otlp: OtlpConfig::from_env()?,
             external_providers: ExternalProvidersConfig::from_env(),
-            aml: AmlConfig::from_env()?,
             ita: ItaAttestationConfig::from_env()?,
-            usage_estimate_incomplete_streams: parse_bool_env(
-                "USAGE_ESTIMATE_INCOMPLETE_STREAMS",
-                true,
-            )?,
-            credit_allocation: CreditAllocationConfig::from_env()?,
             placement: PlacementConfig::from_env()?,
         })
     }
@@ -207,286 +183,6 @@ impl CreditAllocationConfig {
             priority,
             policy_version,
         })
-    }
-}
-
-/// Server-side AML/KYT policy for NEAR wallet-gated House-of-Stake flows.
-#[derive(Clone, PartialEq, Eq)]
-pub struct AmlConfig {
-    pub enabled: bool,
-    pub lukka_base_url: String,
-    pub lukka_bearer_token: Option<String>,
-    pub refresh_window_days: i64,
-    pub memory_cache_ttl_seconds: u64,
-    pub unknown_cache_ttl_seconds: u64,
-    pub request_timeout_seconds: u64,
-    pub blocked_risk_levels: Vec<String>,
-    pub score_block_threshold: Option<i32>,
-    pub high_risk_slack_webhook_url: Option<String>,
-    pub high_risk_slack_timeout_ms: u64,
-    pub high_risk_slack_dedupe_seconds: u64,
-}
-
-impl std::fmt::Debug for AmlConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AmlConfig")
-            .field("enabled", &self.enabled)
-            .field("lukka_base_url", &self.lukka_base_url)
-            .field(
-                "lukka_bearer_token",
-                &self.lukka_bearer_token.as_ref().map(|_| "<redacted>"),
-            )
-            .field("refresh_window_days", &self.refresh_window_days)
-            .field("memory_cache_ttl_seconds", &self.memory_cache_ttl_seconds)
-            .field("unknown_cache_ttl_seconds", &self.unknown_cache_ttl_seconds)
-            .field("request_timeout_seconds", &self.request_timeout_seconds)
-            .field("blocked_risk_levels", &self.blocked_risk_levels)
-            .field("score_block_threshold", &self.score_block_threshold)
-            .field(
-                "high_risk_slack_webhook_url",
-                &self
-                    .high_risk_slack_webhook_url
-                    .as_ref()
-                    .map(|_| "<redacted>"),
-            )
-            .field(
-                "high_risk_slack_timeout_ms",
-                &self.high_risk_slack_timeout_ms,
-            )
-            .field(
-                "high_risk_slack_dedupe_seconds",
-                &self.high_risk_slack_dedupe_seconds,
-            )
-            .finish()
-    }
-}
-
-impl Default for AmlConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            lukka_base_url: "https://api.blockchain-analytics.lukka.tech".to_string(),
-            lukka_bearer_token: None,
-            refresh_window_days: 30,
-            memory_cache_ttl_seconds: 300,
-            unknown_cache_ttl_seconds: 60,
-            request_timeout_seconds: 10,
-            blocked_risk_levels: vec!["HIGH".to_string()],
-            score_block_threshold: Some(75),
-            high_risk_slack_webhook_url: None,
-            high_risk_slack_timeout_ms: 3_000,
-            high_risk_slack_dedupe_seconds: 300,
-        }
-    }
-}
-
-impl AmlConfig {
-    pub fn from_env() -> Result<Self, String> {
-        let defaults = Self::default();
-        let token = env::var("LUKKA_AML_BEARER_TOKEN")
-            .ok()
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty());
-        let requested_enabled = parse_bool_env("LUKKA_AML_ENABLED", defaults.enabled)?;
-        if requested_enabled && token.is_none() {
-            return Err(
-                "LUKKA_AML_BEARER_TOKEN must be set when LUKKA_AML_ENABLED=true".to_string(),
-            );
-        }
-        let config = Self {
-            enabled: requested_enabled,
-            lukka_base_url: env::var("LUKKA_AML_BASE_URL")
-                .ok()
-                .filter(|value| !value.is_empty())
-                .unwrap_or(defaults.lukka_base_url),
-            lukka_bearer_token: token,
-            refresh_window_days: parse_i64_env(
-                "LUKKA_AML_REPORT_REFRESH_DAYS",
-                defaults.refresh_window_days,
-            )?,
-            memory_cache_ttl_seconds: parse_u64_env(
-                "LUKKA_AML_MEMORY_CACHE_TTL_SECONDS",
-                defaults.memory_cache_ttl_seconds,
-            )?,
-            unknown_cache_ttl_seconds: parse_u64_env(
-                "LUKKA_AML_UNKNOWN_CACHE_TTL_SECONDS",
-                defaults.unknown_cache_ttl_seconds,
-            )?,
-            request_timeout_seconds: parse_u64_env(
-                "LUKKA_AML_REQUEST_TIMEOUT_SECONDS",
-                defaults.request_timeout_seconds,
-            )?,
-            blocked_risk_levels: parse_aml_blocked_risk_levels(
-                "LUKKA_AML_BLOCKED_RISK_LEVELS",
-                &defaults.blocked_risk_levels,
-            )?,
-            score_block_threshold: parse_optional_i32_env(
-                "LUKKA_AML_SCORE_BLOCK_THRESHOLD",
-                defaults.score_block_threshold,
-            )?,
-            high_risk_slack_webhook_url: env::var("LUKKA_AML_HIGH_RISK_SLACK_WEBHOOK_URL")
-                .ok()
-                .map(|value| value.trim().to_string())
-                .filter(|value| !value.is_empty()),
-            high_risk_slack_timeout_ms: parse_u64_env(
-                "LUKKA_AML_HIGH_RISK_SLACK_TIMEOUT_MS",
-                defaults.high_risk_slack_timeout_ms,
-            )?,
-            high_risk_slack_dedupe_seconds: parse_u64_env(
-                "LUKKA_AML_HIGH_RISK_SLACK_DEDUPE_SECONDS",
-                defaults.high_risk_slack_dedupe_seconds,
-            )?,
-        };
-
-        if config.refresh_window_days <= 0 || config.refresh_window_days > 365 {
-            return Err("LUKKA_AML_REPORT_REFRESH_DAYS must be between 1 and 365".to_string());
-        }
-        if config.memory_cache_ttl_seconds == 0 {
-            return Err("LUKKA_AML_MEMORY_CACHE_TTL_SECONDS must be greater than zero".to_string());
-        }
-        if config.unknown_cache_ttl_seconds == 0 || config.unknown_cache_ttl_seconds > 86_400 {
-            return Err(
-                "LUKKA_AML_UNKNOWN_CACHE_TTL_SECONDS must be between 1 and 86400".to_string(),
-            );
-        }
-        if config.request_timeout_seconds == 0 || config.request_timeout_seconds > 300 {
-            return Err("LUKKA_AML_REQUEST_TIMEOUT_SECONDS must be between 1 and 300".to_string());
-        }
-        if requested_enabled
-            && config.blocked_risk_levels.is_empty()
-            && config.score_block_threshold.is_none()
-        {
-            return Err(
-                "At least one AML risk policy must be configured via LUKKA_AML_BLOCKED_RISK_LEVELS or LUKKA_AML_SCORE_BLOCK_THRESHOLD"
-                    .to_string(),
-            );
-        }
-        if config
-            .score_block_threshold
-            .is_some_and(|threshold| !(1..=100).contains(&threshold))
-        {
-            return Err(
-                "LUKKA_AML_SCORE_BLOCK_THRESHOLD must be between 1 and 100, or disabled"
-                    .to_string(),
-            );
-        }
-        if config.high_risk_slack_timeout_ms == 0 || config.high_risk_slack_timeout_ms > 30_000 {
-            return Err(
-                "LUKKA_AML_HIGH_RISK_SLACK_TIMEOUT_MS must be between 1 and 30000".to_string(),
-            );
-        }
-        if config.high_risk_slack_dedupe_seconds == 0
-            || config.high_risk_slack_dedupe_seconds > 86_400
-        {
-            return Err(
-                "LUKKA_AML_HIGH_RISK_SLACK_DEDUPE_SECONDS must be between 1 and 86400".to_string(),
-            );
-        }
-
-        Ok(config)
-    }
-}
-
-fn parse_aml_blocked_risk_levels(key: &str, default: &[String]) -> Result<Vec<String>, String> {
-    let raw = match env::var(key) {
-        Ok(raw) => raw,
-        Err(_) => return Ok(default.to_vec()),
-    };
-
-    let mut levels = Vec::new();
-    for value in raw
-        .split(',')
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        let level = value.to_ascii_uppercase();
-        match level.as_str() {
-            "LOW" | "MEDIUM" | "HIGH" => {
-                if !levels.contains(&level) {
-                    levels.push(level);
-                }
-            }
-            _ => return Err(format!("{key} contains unsupported risk level '{value}'")),
-        }
-    }
-    Ok(levels)
-}
-
-fn parse_optional_i32_env(key: &str, default: Option<i32>) -> Result<Option<i32>, String> {
-    match env::var(key) {
-        Ok(raw) => {
-            let value = raw.trim();
-            if value.is_empty()
-                || value.eq_ignore_ascii_case("none")
-                || value.eq_ignore_ascii_case("disabled")
-            {
-                return Ok(None);
-            }
-            value
-                .parse::<i32>()
-                .map(Some)
-                .map_err(|_| format!("{key} must be an integer, 'none', or 'disabled'"))
-        }
-        Err(_) => Ok(default),
-    }
-}
-
-/// Global House of Stake farm configuration used to convert reward units into
-/// NEAR AI Cloud credits. The feature is disabled until contract/product IDs are
-/// supplied by the deployment environment.
-#[derive(Debug, Clone)]
-pub struct StakingFarmConfig {
-    pub enabled: bool,
-    pub network_id: String,
-    pub contract_id: String,
-    pub farm_product_id: String,
-    pub farm_price_id: Option<String>,
-    pub credit_nano_usd_per_reward_unit: i64,
-    pub sync_staleness_seconds: i64,
-}
-
-impl Default for StakingFarmConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            network_id: NEAR_DEFAULT_NETWORK_ID.to_string(),
-            contract_id: String::new(),
-            farm_product_id: String::new(),
-            farm_price_id: None,
-            credit_nano_usd_per_reward_unit: 1_000_000_000,
-            sync_staleness_seconds: 300,
-        }
-    }
-}
-
-impl StakingFarmConfig {
-    pub fn from_env(near: &NearConfig) -> Self {
-        let mut config = Self {
-            enabled: env::var("STAKING_FARM_ENABLED")
-                .ok()
-                .and_then(|value| value.parse::<bool>().ok())
-                .unwrap_or(false),
-            network_id: near.network_id.clone(),
-            contract_id: env::var("NEAR_STAKING_CONTRACT_ID").unwrap_or_default(),
-            farm_product_id: env::var("STAKING_FARM_PRODUCT_ID").unwrap_or_default(),
-            farm_price_id: env::var("STAKING_FARM_PRICE_ID")
-                .ok()
-                .filter(|value| !value.is_empty()),
-            credit_nano_usd_per_reward_unit: env::var(
-                "STAKING_FARM_CREDIT_NANO_USD_PER_REWARD_UNIT",
-            )
-            .ok()
-            .and_then(|value| value.parse::<i64>().ok())
-            .unwrap_or(1_000_000_000),
-            sync_staleness_seconds: env::var("STAKING_FARM_SYNC_STALENESS_SECONDS")
-                .ok()
-                .and_then(|value| value.parse::<i64>().ok())
-                .unwrap_or(300),
-        };
-
-        config.enabled =
-            config.enabled && !config.contract_id.is_empty() && !config.farm_product_id.is_empty();
-        config
     }
 }
 
@@ -574,16 +270,6 @@ pub(crate) fn parse_u64_env(key: &str, default: u64) -> Result<u64, String> {
             .trim()
             .parse::<u64>()
             .map_err(|_| format!("{key} must be an unsigned integer")),
-        Err(_) => Ok(default),
-    }
-}
-
-pub(crate) fn parse_i64_env(key: &str, default: i64) -> Result<i64, String> {
-    match env::var(key) {
-        Ok(raw) => raw
-            .trim()
-            .parse::<i64>()
-            .map_err(|_| format!("{key} must be an integer")),
         Err(_) => Ok(default),
     }
 }
@@ -859,7 +545,6 @@ pub struct DomainConfig {
 // Authentication configuration
 #[derive(Clone, Default)]
 pub struct AuthConfig {
-    pub near: NearConfig,
     /// The previous gateway's session signing key. Used only to derive the legacy
     /// session-affinity secret so sessions routed before the move keep their replica.
     pub legacy_session_affinity_key: String,
@@ -868,7 +553,6 @@ pub struct AuthConfig {
 impl std::fmt::Debug for AuthConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AuthConfig")
-            .field("near", &self.near)
             .field("legacy_session_affinity_key", &"<redacted>")
             .finish()
     }
@@ -914,43 +598,8 @@ impl AuthConfig {
                 )
             })?;
         Ok(Self {
-            near: NearConfig::from_env(),
             legacy_session_affinity_key,
         })
-    }
-}
-
-/// NEAR wallet authentication configuration
-#[derive(Debug, Clone)]
-pub struct NearConfig {
-    pub rpc_url: String,
-    pub network_id: String,
-    pub expected_recipient: String,
-}
-
-const NEAR_DEFAULT_NETWORK_ID: &str = "mainnet";
-const NEAR_DEFAULT_RECIPIENT: &str = "cloud.near.ai";
-const NEAR_DEFAULT_RPC_URL: &str = "https://free.rpc.fastnear.com";
-
-impl Default for NearConfig {
-    fn default() -> Self {
-        Self {
-            rpc_url: NEAR_DEFAULT_RPC_URL.to_string(),
-            network_id: NEAR_DEFAULT_NETWORK_ID.to_string(),
-            expected_recipient: NEAR_DEFAULT_RECIPIENT.to_string(),
-        }
-    }
-}
-
-impl NearConfig {
-    pub fn from_env() -> Self {
-        Self {
-            rpc_url: env::var("NEAR_RPC_URL").unwrap_or_else(|_| NEAR_DEFAULT_RPC_URL.to_string()),
-            network_id: env::var("NEAR_NETWORK_ID")
-                .unwrap_or_else(|_| NEAR_DEFAULT_NETWORK_ID.to_string()),
-            expected_recipient: env::var("NEAR_EXPECTED_RECIPIENT")
-                .unwrap_or_else(|_| NEAR_DEFAULT_RECIPIENT.to_string()),
-        }
     }
 }
 
@@ -1158,6 +807,55 @@ mod tests {
     use std::ffi::OsString;
 
     #[test]
+    fn api_config_debug_redacts_all_secrets() {
+        let config = ApiConfig {
+            server: ServerConfig {
+                host: "127.0.0.1".to_string(),
+                port: 3000,
+                ohttp_enabled: false,
+            },
+            inference_api_key: Some("sentinel-inference-api-key".to_string()),
+            internal_usage_token: Some("sentinel-internal-usage-token".to_string()),
+            internal_usage_max_discount: DEFAULT_INTERNAL_USAGE_MAX_DISCOUNT,
+            min_e2ee_version: DEFAULT_MIN_E2EE_VERSION,
+            logging: LoggingConfig::default(),
+            dstack_client: DstackClientConfig {
+                url: "http://localhost:8000".to_string(),
+            },
+            auth: AuthConfig::default(),
+            database: sample_database_config(),
+            otlp: OtlpConfig {
+                endpoint: "http://localhost:4317".to_string(),
+                protocol: "grpc".to_string(),
+                instance_id: None,
+                traces_enabled: false,
+                traces_sample_ratio: 0.01,
+            },
+            external_providers: ExternalProvidersConfig {
+                openai_api_key: Some("sentinel-openai-key".to_string()),
+                ..ExternalProvidersConfig::default()
+            },
+            ita: ItaAttestationConfig::default(),
+            placement: PlacementConfig {
+                redis_password: Some("sentinel-redis-password".to_string()),
+                ..PlacementConfig::default()
+            },
+        };
+
+        let debug = format!("{config:?}");
+        for secret in [
+            "sentinel-inference-api-key",
+            "sentinel-internal-usage-token",
+            "sentinel-db-password",
+            "sentinel-openai-key",
+            "sentinel-redis-password",
+        ] {
+            assert!(!debug.contains(secret), "Debug output leaked {secret}");
+        }
+        assert!(debug.contains("cloud_user"));
+    }
+
+    #[test]
     fn database_connection_mode_requires_exact_values() {
         for value in ["DIRECT", "direct ", " patroni", ""] {
             let error = value.parse::<DatabaseConnectionMode>().unwrap_err();
@@ -1286,34 +984,6 @@ mod tests {
     }
 
     impl Drop for TelemetryEnvGuard {
-        fn drop(&mut self) {
-            for (key, value) in &mut self.values {
-                match value.take() {
-                    Some(value) => std::env::set_var(*key, value),
-                    None => std::env::remove_var(*key),
-                }
-            }
-        }
-    }
-
-    struct CreditAllocationEnvGuard {
-        values: [(&'static str, Option<OsString>); 2],
-    }
-
-    impl CreditAllocationEnvGuard {
-        fn new() -> Self {
-            const KEYS: [&str; 2] = ["CREDIT_USAGE_ORDER", "CREDIT_ALLOCATION_POLICY_VERSION"];
-            let guard = Self {
-                values: KEYS.map(|key| (key, std::env::var_os(key))),
-            };
-            for key in KEYS {
-                std::env::remove_var(key);
-            }
-            guard
-        }
-    }
-
-    impl Drop for CreditAllocationEnvGuard {
         fn drop(&mut self) {
             for (key, value) in &mut self.values {
                 match value.take() {
@@ -1490,124 +1160,6 @@ mod tests {
         assert!(OtlpConfig::from_env().unwrap().traces_enabled);
     }
 
-    #[test]
-    #[serial]
-    fn usage_estimate_incomplete_streams_defaults_on_and_accepts_false() {
-        let key = "USAGE_ESTIMATE_INCOMPLETE_STREAMS";
-        let original = std::env::var_os(key);
-        std::env::remove_var(key);
-        assert!(parse_bool_env(key, true).unwrap());
-        std::env::set_var(key, "false");
-        assert!(!parse_bool_env(key, true).unwrap());
-        std::env::set_var(key, "0");
-        assert!(!parse_bool_env(key, true).unwrap());
-        std::env::set_var(key, "garbage");
-        assert_eq!(
-            parse_bool_env(key, true),
-            Err(format!("{key} must be true or false"))
-        );
-        match original {
-            Some(value) => std::env::set_var(key, value),
-            None => std::env::remove_var(key),
-        }
-    }
-
-    #[test]
-    #[serial]
-    fn credit_allocation_defaults_and_policy_version_boundaries() {
-        let _env = CreditAllocationEnvGuard::new();
-        let defaults = CreditAllocationConfig::from_env().unwrap();
-        assert_eq!(
-            defaults.priority,
-            ["grant", "staking_farm", "transfer", "payment", "postpay"]
-        );
-        assert_eq!(defaults.policy_version, "v2");
-
-        std::env::set_var("CREDIT_ALLOCATION_POLICY_VERSION", "");
-        assert!(CreditAllocationConfig::from_env().is_err());
-        std::env::set_var("CREDIT_ALLOCATION_POLICY_VERSION", "v1");
-        assert!(CreditAllocationConfig::from_env().is_err());
-
-        std::env::set_var("CREDIT_USAGE_ORDER", defaults.priority.join(","));
-        std::env::set_var("CREDIT_ALLOCATION_POLICY_VERSION", "v".repeat(50));
-        assert_eq!(
-            CreditAllocationConfig::from_env()
-                .unwrap()
-                .policy_version
-                .len(),
-            50
-        );
-        std::env::set_var("CREDIT_ALLOCATION_POLICY_VERSION", "v".repeat(51));
-        assert!(CreditAllocationConfig::from_env().is_err());
-    }
-
-    #[test]
-    #[serial]
-    fn credit_allocation_uses_requested_priority_and_version() {
-        let _env = CreditAllocationEnvGuard::new();
-        std::env::set_var(
-            "CREDIT_USAGE_ORDER",
-            "payment, staking_farm, transfer, postpay, grant",
-        );
-        std::env::set_var("CREDIT_ALLOCATION_POLICY_VERSION", "emergency-v2");
-
-        let config = CreditAllocationConfig::from_env().unwrap();
-
-        assert_eq!(
-            config.priority,
-            ["payment", "staking_farm", "transfer", "postpay", "grant"]
-        );
-        assert_eq!(config.policy_version, "emergency-v2");
-    }
-
-    #[test]
-    #[serial]
-    fn credit_allocation_rejects_missing_duplicate_and_unknown_types() {
-        let _env = CreditAllocationEnvGuard::new();
-        for invalid in [
-            "grant,postpay,staking_farm",
-            "grant,postpay,staking_farm,grant",
-            "grant,postpay,staking_farm,cash",
-        ] {
-            std::env::set_var("CREDIT_USAGE_ORDER", invalid);
-            assert!(CreditAllocationConfig::from_env().is_err(), "{invalid}");
-        }
-    }
-
-    fn clear_staking_farm_env() {
-        for key in [
-            "STAKING_FARM_ENABLED",
-            "NEAR_STAKING_CONTRACT_ID",
-            "STAKING_FARM_PRODUCT_ID",
-            "STAKING_FARM_PRICE_ID",
-            "STAKING_FARM_CREDIT_NANO_USD_PER_REWARD_UNIT",
-            "STAKING_FARM_SYNC_STALENESS_SECONDS",
-            "NEAR_NETWORK_ID",
-            "NEAR_RPC_URL",
-        ] {
-            std::env::remove_var(key);
-        }
-    }
-
-    fn clear_aml_env() {
-        for key in [
-            "LUKKA_AML_ENABLED",
-            "LUKKA_AML_BEARER_TOKEN",
-            "LUKKA_AML_BASE_URL",
-            "LUKKA_AML_REPORT_REFRESH_DAYS",
-            "LUKKA_AML_MEMORY_CACHE_TTL_SECONDS",
-            "LUKKA_AML_UNKNOWN_CACHE_TTL_SECONDS",
-            "LUKKA_AML_REQUEST_TIMEOUT_SECONDS",
-            "LUKKA_AML_BLOCKED_RISK_LEVELS",
-            "LUKKA_AML_SCORE_BLOCK_THRESHOLD",
-            "LUKKA_AML_HIGH_RISK_SLACK_WEBHOOK_URL",
-            "LUKKA_AML_HIGH_RISK_SLACK_TIMEOUT_MS",
-            "LUKKA_AML_HIGH_RISK_SLACK_DEDUPE_SECONDS",
-        ] {
-            std::env::remove_var(key);
-        }
-    }
-
     fn sample_database_config() -> DatabaseConfig {
         DatabaseConfig {
             connection_mode: DatabaseConnectionMode::Direct,
@@ -1633,63 +1185,6 @@ mod tests {
         assert!(debug.contains("password: \"<redacted>\""));
         assert!(debug.contains("cloud_user"));
         assert!(debug.contains("db.internal"));
-    }
-
-    #[test]
-    fn api_config_debug_redacts_all_secrets() {
-        let config = ApiConfig {
-            server: ServerConfig {
-                host: "127.0.0.1".to_string(),
-                port: 3000,
-                ohttp_enabled: false,
-            },
-            inference_api_key: Some("sentinel-inference-api-key".to_string()),
-            internal_usage_token: Some("sentinel-internal-usage-token".to_string()),
-            internal_usage_max_discount: DEFAULT_INTERNAL_USAGE_MAX_DISCOUNT,
-            min_e2ee_version: DEFAULT_MIN_E2EE_VERSION,
-            logging: LoggingConfig::default(),
-            dstack_client: DstackClientConfig {
-                url: "http://localhost:8000".to_string(),
-            },
-            auth: AuthConfig::default(),
-            database: sample_database_config(),
-            otlp: OtlpConfig {
-                endpoint: "http://localhost:4317".to_string(),
-                protocol: "grpc".to_string(),
-                instance_id: None,
-                traces_enabled: false,
-                traces_sample_ratio: 0.01,
-            },
-            external_providers: ExternalProvidersConfig {
-                openai_api_key: Some("sentinel-openai-key".to_string()),
-                ..ExternalProvidersConfig::default()
-            },
-            staking_farm: StakingFarmConfig::default(),
-            aml: AmlConfig {
-                lukka_bearer_token: Some("sentinel-lukka-token".to_string()),
-                ..AmlConfig::default()
-            },
-            usage_estimate_incomplete_streams: true,
-            credit_allocation: CreditAllocationConfig::default(),
-            ita: ItaAttestationConfig::default(),
-            placement: PlacementConfig {
-                redis_password: Some("sentinel-redis-password".to_string()),
-                ..PlacementConfig::default()
-            },
-        };
-
-        let debug = format!("{config:?}");
-        for secret in [
-            "sentinel-inference-api-key",
-            "sentinel-internal-usage-token",
-            "sentinel-db-password",
-            "sentinel-openai-key",
-            "sentinel-lukka-token",
-            "sentinel-redis-password",
-        ] {
-            assert!(!debug.contains(secret), "Debug output leaked {secret}");
-        }
-        assert!(debug.contains("cloud_user"));
     }
 
     #[test]
@@ -1896,137 +1391,6 @@ mod tests {
 
     #[test]
     #[serial]
-    fn aml_refresh_window_rejects_out_of_range_values() {
-        clear_aml_env();
-        std::env::set_var("LUKKA_AML_REPORT_REFRESH_DAYS", "366");
-        let error = AmlConfig::from_env().unwrap_err();
-        assert!(error.contains("between 1 and 365"));
-
-        std::env::set_var("LUKKA_AML_REPORT_REFRESH_DAYS", "0");
-        let error = AmlConfig::from_env().unwrap_err();
-        assert!(error.contains("between 1 and 365"));
-        clear_aml_env();
-    }
-
-    #[test]
-    fn aml_config_debug_redacts_lukka_bearer_token() {
-        let config = AmlConfig {
-            enabled: true,
-            lukka_bearer_token: Some("lukka-secret-token".to_string()),
-            high_risk_slack_webhook_url: Some("https://hooks.slack.test/secret".to_string()),
-            ..AmlConfig::default()
-        };
-
-        let debug = format!("{config:?}");
-        assert!(debug.contains("<redacted>"));
-        assert!(!debug.contains("lukka-secret-token"));
-        assert!(!debug.contains("hooks.slack.test/secret"));
-    }
-
-    #[test]
-    #[serial]
-    fn aml_enabled_requires_non_empty_lukka_bearer_token() {
-        clear_aml_env();
-        std::env::set_var("LUKKA_AML_ENABLED", "true");
-        let error = AmlConfig::from_env().unwrap_err();
-        assert!(error.contains("LUKKA_AML_BEARER_TOKEN"));
-
-        std::env::set_var("LUKKA_AML_BEARER_TOKEN", "   ");
-        let error = AmlConfig::from_env().unwrap_err();
-        assert!(error.contains("LUKKA_AML_BEARER_TOKEN"));
-        clear_aml_env();
-    }
-
-    #[test]
-    #[serial]
-    fn aml_disabled_allows_missing_lukka_bearer_token() {
-        clear_aml_env();
-        let config = AmlConfig::from_env().unwrap();
-        assert!(!config.enabled);
-        assert!(config.lukka_bearer_token.is_none());
-    }
-
-    #[test]
-    #[serial]
-    fn aml_risk_policy_env_overrides_defaults() {
-        clear_aml_env();
-        std::env::set_var("LUKKA_AML_BLOCKED_RISK_LEVELS", "medium, high, medium");
-        std::env::set_var("LUKKA_AML_SCORE_BLOCK_THRESHOLD", "82");
-        std::env::set_var(
-            "LUKKA_AML_HIGH_RISK_SLACK_WEBHOOK_URL",
-            " https://hooks.slack.test/token ",
-        );
-        std::env::set_var("LUKKA_AML_HIGH_RISK_SLACK_TIMEOUT_MS", "2500");
-        std::env::set_var("LUKKA_AML_HIGH_RISK_SLACK_DEDUPE_SECONDS", "120");
-        std::env::set_var("LUKKA_AML_UNKNOWN_CACHE_TTL_SECONDS", "45");
-
-        let config = AmlConfig::from_env().unwrap();
-
-        assert_eq!(
-            config.blocked_risk_levels,
-            vec!["MEDIUM".to_string(), "HIGH".to_string()]
-        );
-        assert_eq!(config.score_block_threshold, Some(82));
-        assert_eq!(
-            config.high_risk_slack_webhook_url.as_deref(),
-            Some("https://hooks.slack.test/token")
-        );
-        assert_eq!(config.high_risk_slack_timeout_ms, 2500);
-        assert_eq!(config.high_risk_slack_dedupe_seconds, 120);
-        assert_eq!(config.unknown_cache_ttl_seconds, 45);
-        clear_aml_env();
-    }
-
-    #[test]
-    #[serial]
-    fn aml_risk_policy_rejects_invalid_values() {
-        clear_aml_env();
-        std::env::set_var("LUKKA_AML_BLOCKED_RISK_LEVELS", "SEVERE");
-        let error = AmlConfig::from_env().unwrap_err();
-        assert!(error.contains("LUKKA_AML_BLOCKED_RISK_LEVELS"));
-
-        clear_aml_env();
-        std::env::set_var("LUKKA_AML_BLOCKED_RISK_LEVELS", "UNKNOWN");
-        let error = AmlConfig::from_env().unwrap_err();
-        assert!(error.contains("LUKKA_AML_BLOCKED_RISK_LEVELS"));
-
-        clear_aml_env();
-        std::env::set_var("LUKKA_AML_SCORE_BLOCK_THRESHOLD", "101");
-        let error = AmlConfig::from_env().unwrap_err();
-        assert!(error.contains("LUKKA_AML_SCORE_BLOCK_THRESHOLD"));
-
-        clear_aml_env();
-        std::env::set_var("LUKKA_AML_SCORE_BLOCK_THRESHOLD", "0");
-        let error = AmlConfig::from_env().unwrap_err();
-        assert!(error.contains("LUKKA_AML_SCORE_BLOCK_THRESHOLD"));
-
-        clear_aml_env();
-        std::env::set_var("LUKKA_AML_BLOCKED_RISK_LEVELS", "");
-        std::env::set_var("LUKKA_AML_SCORE_BLOCK_THRESHOLD", "disabled");
-        std::env::set_var("LUKKA_AML_ENABLED", "true");
-        std::env::set_var("LUKKA_AML_BEARER_TOKEN", "token");
-        let error = AmlConfig::from_env().unwrap_err();
-        assert!(error.contains("At least one AML risk policy"));
-
-        clear_aml_env();
-        std::env::set_var("LUKKA_AML_UNKNOWN_CACHE_TTL_SECONDS", "86401");
-        let error = AmlConfig::from_env().unwrap_err();
-        assert!(error.contains("LUKKA_AML_UNKNOWN_CACHE_TTL_SECONDS"));
-
-        clear_aml_env();
-        std::env::set_var("LUKKA_AML_HIGH_RISK_SLACK_TIMEOUT_MS", "30001");
-        let error = AmlConfig::from_env().unwrap_err();
-        assert!(error.contains("LUKKA_AML_HIGH_RISK_SLACK_TIMEOUT_MS"));
-
-        clear_aml_env();
-        std::env::set_var("LUKKA_AML_HIGH_RISK_SLACK_DEDUPE_SECONDS", "86401");
-        let error = AmlConfig::from_env().unwrap_err();
-        assert!(error.contains("LUKKA_AML_HIGH_RISK_SLACK_DEDUPE_SECONDS"));
-        clear_aml_env();
-    }
-
-    #[test]
-    #[serial]
     fn legacy_session_affinity_key_is_required_and_read_from_file_or_env() {
         let file_key = AuthConfig::LEGACY_SESSION_AFFINITY_KEY_FILE;
         let env_key = AuthConfig::LEGACY_SESSION_AFFINITY_KEY;
@@ -2079,28 +1443,6 @@ mod tests {
 
         std::env::remove_var(file_key);
         std::env::remove_var(env_key);
-    }
-
-    #[test]
-    #[serial]
-    fn staking_farm_config_uses_shared_near_network() {
-        clear_staking_farm_env();
-        std::env::set_var("STAKING_FARM_ENABLED", "true");
-        std::env::set_var("NEAR_STAKING_CONTRACT_ID", "stake.testnet");
-        std::env::set_var("STAKING_FARM_PRODUCT_ID", "cloud-credits");
-        std::env::set_var("NEAR_NETWORK_ID", "testnet");
-        std::env::set_var("NEAR_RPC_URL", "https://rpc.testnet.near.org");
-
-        let near = NearConfig::from_env();
-        let config = StakingFarmConfig::from_env(&near);
-
-        assert!(config.enabled);
-        assert_eq!(config.network_id, "testnet");
-        assert_eq!(near.rpc_url, "https://rpc.testnet.near.org");
-        assert_eq!(config.contract_id, "stake.testnet");
-        assert_eq!(config.farm_product_id, "cloud-credits");
-
-        clear_staking_farm_env();
     }
 
     #[test]

@@ -953,7 +953,6 @@ pub struct CompletionServiceImpl {
     pub usage_service: Arc<dyn UsageServiceTrait + Send + Sync>,
     pub metrics_service: Arc<dyn MetricsServiceTrait>,
     pub models_repository: Arc<dyn ModelsRepository>,
-    usage_estimate_incomplete_streams: bool,
     /// Cache of model resolution and of access decisions on unlisted models
     /// (30 s TTL), shared with `ModelsServiceImpl` so admin invalidation
     /// clears it.
@@ -1046,7 +1045,6 @@ impl CompletionServiceImpl {
             usage_service,
             metrics_service,
             models_repository,
-            usage_estimate_incomplete_streams: true,
             // Private until `with_model_resolve_cache` shares the one owned by
             // `ModelsServiceImpl`; a private cache is NOT cleared by
             // `invalidate_models_cache`, so production wiring must call it.
@@ -1218,11 +1216,6 @@ impl CompletionServiceImpl {
     /// `invalidate_models_cache` also clears this service's cached models.
     pub fn with_model_resolve_cache(mut self, cache: crate::models::ModelResolveCache) -> Self {
         self.model_resolve_cache = cache;
-        self
-    }
-
-    pub fn with_usage_estimate_incomplete_streams(mut self, enabled: bool) -> Self {
-        self.usage_estimate_incomplete_streams = enabled;
         self
     }
 
@@ -2103,8 +2096,7 @@ impl CompletionServiceImpl {
             streamed_output_bytes: 0,
             output_bytes_at_last_usage: 0,
             // No input estimate means no estimate of any kind for this stream.
-            usage_estimate_incomplete_streams: self.usage_estimate_incomplete_streams
-                && estimated_input_tokens.is_some(),
+            usage_estimate_incomplete_streams: estimated_input_tokens.is_some(),
             last_chat_id: None,
             stream_completed: false,
             saw_upstream_done_marker: false,

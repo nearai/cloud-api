@@ -148,9 +148,8 @@ impl NativeUsage {
         );
     }
 
-    fn supplement_output(&mut self, enabled: bool, stop_reason: &StopReason) {
-        if enabled
-            && *stop_reason != StopReason::ProviderError
+    fn supplement_output(&mut self, stop_reason: &StopReason) {
+        if *stop_reason != StopReason::ProviderError
             && self.output_bytes > self.output_bytes_at_last_usage
         {
             let estimate = (self.output_bytes / 4).max(1).min(i64::MAX as usize) as i64;
@@ -203,7 +202,6 @@ struct NativeBillingContext {
     inference_type: InferenceType,
     provider_attribution: ProviderAttribution,
     cache_write_cost_per_token: i64,
-    estimate_incomplete_streams: bool,
     /// The admitted request's usage, when it goes to the usage destination.
     usage_ticket: Option<services::usage_sink::UsageTicket>,
     /// Canonical name of the model that served the request.
@@ -402,7 +400,7 @@ impl NativeUsageStream {
         };
         let mut usage = self.parser.finish();
         let stop_reason = usage.stop_reason.take().unwrap_or(default_reason);
-        usage.supplement_output(context.estimate_incomplete_streams, &stop_reason);
+        usage.supplement_output(&stop_reason);
         spawn_native_usage_recording(self.runtime_handle.clone(), context, usage, stop_reason);
     }
 }
@@ -770,7 +768,6 @@ async fn handle_request(
         },
         provider_attribution: served.provider_attribution,
         cache_write_cost_per_token: seed.cache_write_cost_per_token,
-        estimate_incomplete_streams: app_state.config.usage_estimate_incomplete_streams,
         usage_ticket: services::usage_sink::ticket(),
         model_name: model.model_name.clone(),
     });
@@ -2161,12 +2158,9 @@ redact-thinking-2026-02-12";
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn disconnected_native_output_uses_estimate_and_preserves_cache_usage() {
-        for (enabled, final_usage, expected) in
-            [(true, false, 12), (false, false, 1), (true, true, 7)]
-        {
+        for (final_usage, expected) in [(false, 12), (true, 7)] {
             let service = Arc::new(RecordingUsageService::default());
-            let mut context = billing_context(service.clone());
-            context.estimate_incomplete_streams = enabled;
+            let context = billing_context(service.clone());
             let mut stream = usage_stream_over(vec![], Some(context));
             let start = serde_json::json!({"type":"message_start", "message": {"id":"msg_estimate", "usage":{"input_tokens":4,"output_tokens":1,"cache_read_input_tokens":20,"cache_creation_input_tokens":3}}});
             stream.parser.apply_event(&start);
@@ -2205,7 +2199,6 @@ redact-thinking-2026-02-12";
             inference_type: InferenceType::ChatCompletionStream,
             provider_attribution: ProviderAttribution::default(),
             cache_write_cost_per_token: 0,
-            estimate_incomplete_streams: true,
             usage_ticket: None,
             model_name: "claude-test".to_string(),
         }

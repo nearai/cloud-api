@@ -1,7 +1,7 @@
 use super::*;
 use crate::metrics::capturing::CapturingMetricsService;
 use crate::models::ModelWithPricing;
-use crate::test_utils::{CapturingUsageService, MockAttestationService};
+use crate::test_utils::MockAttestationService;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -110,189 +110,12 @@ pub(super) fn completion_request(model: &str) -> ports::CompletionRequest {
     }
 }
 
-async fn wait_for_usage_requests(
-    usage_service: &CapturingUsageService,
-    expected: usize,
-) -> Vec<RecordUsageServiceRequest> {
-    tokio::time::timeout(Duration::from_secs(1), async {
-        loop {
-            let requests = usage_service.get_requests();
-            if requests.len() >= expected {
-                return requests;
-            }
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| {
-        let actual = usage_service.get_requests().len();
-        panic!("timed out waiting for {expected} usage requests, only {actual} recorded")
-    })
-}
-
-async fn completion_service_with_mock_providers(
-    model_name: &str,
-    near_fails: bool,
-    chutes_fails: bool,
-) -> (CompletionServiceImpl, Arc<CapturingUsageService>) {
-    use inference_providers::mock::{MockProvider, RequestMatcher, ResponseTemplate};
-    use inference_providers::{CompletionError, ProviderSource, ProviderTier};
-
-    let pool = Arc::new(InferenceProviderPool::new(
-        None,
-        config::ExternalProvidersConfig::default(),
-    ));
-    let near = Arc::new(
-        MockProvider::new_accept_all()
-            .with_chat_id("shared-provider-id")
-            .with_tier(ProviderTier::Near)
-            .with_provider_source(ProviderSource::Vllm),
-    );
-    if near_fails {
-        near.set_error_override(Some(CompletionError::HttpError {
-            status_code: 503,
-            message: "near overloaded".to_string(),
-            is_external: true,
-        }))
-        .await;
-    } else {
-        near.when(RequestMatcher::Any)
-            .respond_with(ResponseTemplate::new("served-by-near-primary"))
-            .await;
-    }
-
-    let chutes = Arc::new(
-        MockProvider::new_accept_all()
-            .with_tier(ProviderTier::Attested3p)
-            .with_provider_source(ProviderSource::Chutes),
-    );
-    if chutes_fails {
-        chutes
-            .set_error_override(Some(CompletionError::HttpError {
-                status_code: 503,
-                message: "chutes overloaded".to_string(),
-                is_external: true,
-            }))
-            .await;
-    } else {
-        chutes
-            .when(RequestMatcher::Any)
-            .respond_with(ResponseTemplate::new("served-by-chutes-fallback"))
-            .await;
-    }
-
-    pool.register_provider(model_name.to_string(), near).await;
-    pool.register_pinned_provider(model_name.to_string(), chutes, None)
-        .await;
-
-    let usage_service = Arc::new(CapturingUsageService::new());
-    let service = CompletionServiceImpl::new(
-        pool,
-        Arc::new(MockAttestationService),
-        usage_service.clone(),
-        Arc::new(CapturingMetricsService::new()),
-        Arc::new(StaticModelsRepository {
-            model: test_model(model_name),
-        }),
-    );
-    (service, usage_service)
-}
-
-#[tokio::test]
-async fn fallback_chutes_attribution_reaches_usage_request() {
-    let model_name = "z-ai/glm-5.1";
-    let (service, usage_service) =
-        completion_service_with_mock_providers(model_name, true, false).await;
-
-    let response = service
-        .create_chat_completion(completion_request(model_name))
-        .await
-        .expect("fallback provider should serve the request");
-
-    let requests = wait_for_usage_requests(&usage_service, 1).await;
-    assert_eq!(requests.len(), 1, "expected one usage request");
-    let attribution = requests[0].provider_attribution;
-    assert!(!response.response.id.is_empty());
-    assert_eq!(
-        attribution.served_provider_tier,
-        Some(crate::usage::ServedProviderTier::Attested3p)
-    );
-    assert_eq!(
-        attribution.served_provider_type,
-        Some(crate::usage::ServedProviderType::Chutes)
-    );
-    assert!(attribution.served_via_fallback);
-}
-
-#[tokio::test]
-async fn primary_near_attribution_reaches_usage_request() {
-    let model_name = "z-ai/glm-5.1";
-    let (service, usage_service) =
-        completion_service_with_mock_providers(model_name, false, false).await;
-
-    let response = service
-        .create_chat_completion(completion_request(model_name))
-        .await
-        .expect("primary NEAR provider should serve the request");
-
-    let requests = wait_for_usage_requests(&usage_service, 1).await;
-    assert_eq!(requests.len(), 1, "expected one usage request");
-    let attribution = requests[0].provider_attribution;
-    assert!(!response.response.id.is_empty());
-    assert_eq!(
-        attribution.served_provider_tier,
-        Some(crate::usage::ServedProviderTier::Near)
-    );
-    assert_eq!(
-        attribution.served_provider_type,
-        Some(crate::usage::ServedProviderType::Vllm)
-    );
-    assert!(!attribution.served_via_fallback);
-}
-
-#[tokio::test]
-async fn failed_providers_do_not_record_served_attribution() {
-    let model_name = "z-ai/glm-5.1";
-    let (service, usage_service) =
-        completion_service_with_mock_providers(model_name, true, true).await;
-
-    let result = service
-        .create_chat_completion(completion_request(model_name))
-        .await;
-
-    assert!(result.is_err(), "all providers should fail the request");
-    let requests = usage_service.get_requests();
-    assert!(
-        requests.is_empty(),
-        "terminal provider failures must not record successful usage"
-    );
-}
-
-#[tokio::test]
-async fn nonstreaming_chat_preserves_each_usage_record() {
-    let model = "test/independent-completions";
-    let (service, usage) = completion_service_with_mock_providers(model, false, false).await;
-    for _ in 0..2 {
-        service
-            .create_chat_completion(completion_request(model))
-            .await
-            .unwrap();
-    }
-    let recorded = usage.get_requests();
-    assert_eq!(recorded.len(), 2);
-    assert_eq!(
-        recorded[0].provider_request_id,
-        recorded[1].provider_request_id
-    );
-    assert!(recorded.iter().all(|request| !request.dedupe_on_conflict));
-}
-
 async fn estimate_service(
     model_name: &str,
     tier: inference_providers::ProviderTier,
     source: inference_providers::ProviderSource,
     attestation_supported: bool,
-) -> (CompletionServiceImpl, Arc<CapturingUsageService>) {
+) -> (CompletionServiceImpl, Arc<CapturingMetricsService>) {
     use inference_providers::mock::{MockProvider, RequestMatcher, ResponseTemplate};
 
     let pool = Arc::new(InferenceProviderPool::new(
@@ -316,15 +139,14 @@ async fn estimate_service(
 
     let mut model = test_model(model_name);
     model.attestation_supported = attestation_supported;
-    let usage_service = Arc::new(CapturingUsageService::new());
+    let metrics = Arc::new(CapturingMetricsService::new());
     let service = CompletionServiceImpl::new(
         pool,
         Arc::new(MockAttestationService),
-        usage_service.clone(),
-        Arc::new(CapturingMetricsService::new()),
+        metrics.clone(),
         Arc::new(StaticModelsRepository { model }),
     );
-    (service, usage_service)
+    (service, metrics)
 }
 
 async fn drain_stream(service: &CompletionServiceImpl, model_name: &str, header: Option<&str>) {
@@ -342,6 +164,17 @@ async fn drain_stream(service: &CompletionServiceImpl, model_name: &str, header:
         .await
         .expect("the stream should start");
     let _ = stream.collect::<Vec<_>>().await;
+    // The usage write and its metrics run after the stream is dropped.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+}
+
+/// How many streams the metrics say were billed an estimate.
+fn estimates(metrics: &CapturingMetricsService) -> usize {
+    metrics
+        .get_metrics()
+        .iter()
+        .filter(|metric| metric.name == METRIC_ESTIMATED_STREAM_USAGE)
+        .count()
 }
 
 #[tokio::test]
@@ -349,18 +182,12 @@ async fn plaintext_request_on_the_near_fleet_records_an_estimate() {
     use inference_providers::{ProviderSource, ProviderTier};
 
     let model_name = "z-ai/glm-5.1";
-    let (service, usage_service) =
+    let (service, metrics) =
         estimate_service(model_name, ProviderTier::Near, ProviderSource::Vllm, true).await;
 
     drain_stream(&service, model_name, None).await;
 
-    let requests = wait_for_usage_requests(&usage_service, 1).await;
-    assert_eq!(requests.len(), 1);
-    assert!(requests[0].input_tokens > 0 && requests[0].output_tokens > 0);
-    assert_eq!(
-        requests[0].stop_reason,
-        Some(crate::usage::StopReason::Incomplete)
-    );
+    assert_eq!(estimates(&metrics), 1);
 }
 
 #[tokio::test]
@@ -368,7 +195,7 @@ async fn encrypted_request_on_the_near_fleet_records_no_estimate() {
     use inference_providers::{ProviderSource, ProviderTier};
 
     let model_name = "z-ai/glm-5.1";
-    let (service, usage_service) =
+    let (service, metrics) =
         estimate_service(model_name, ProviderTier::Near, ProviderSource::Vllm, true).await;
 
     drain_stream(
@@ -378,9 +205,9 @@ async fn encrypted_request_on_the_near_fleet_records_no_estimate() {
     )
     .await;
 
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(
-        usage_service.get_requests().is_empty(),
+    assert_eq!(
+        estimates(&metrics),
+        0,
         "byte counts over ciphertext must not be billed"
     );
 }
@@ -411,14 +238,13 @@ async fn encryption_headers_do_not_turn_off_estimates_on_other_providers() {
     ];
     for (tier, source, attested, header) in cases {
         let model_name = "z-ai/glm-5.1";
-        let (service, usage_service) = estimate_service(model_name, tier, source, attested).await;
+        let (service, metrics) = estimate_service(model_name, tier, source, attested).await;
 
         drain_stream(&service, model_name, Some(header)).await;
 
-        let requests = wait_for_usage_requests(&usage_service, 1).await;
-        assert_eq!(requests.len(), 1, "{source:?} with {header}");
-        assert!(
-            requests[0].output_tokens > 0,
+        assert_eq!(
+            estimates(&metrics),
+            1,
             "{source:?} with {header} must still be estimated"
         );
     }

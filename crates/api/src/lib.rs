@@ -230,11 +230,6 @@ pub async fn init_domain_services_with_cloud_platform(
     // knows which trust tier served each request.
     inference_provider_pool.set_metrics_service(metrics_service.clone());
 
-    // The pool and the usage pricing read the local models repository.
-    let models_repo = Arc::new(database::repositories::ModelRepository::new(
-        database.pool().clone(),
-    ));
-
     let catalog_models = Arc::new(cp_client::CatalogModels::new(
         cloud_platform.client.clone(),
         cloud_platform.catalog_ttl,
@@ -283,20 +278,6 @@ pub async fn init_domain_services_with_cloud_platform(
         .unwrap(),
     );
 
-    // Prepare repositories for usage service
-    let usage_repository = Arc::new(
-        database::repositories::OrganizationUsageRepository::with_accounting_config(
-            database.pool().clone(),
-            &config::CreditAllocationConfig::default(),
-        ),
-    ) as Arc<dyn services::usage::UsageRepository>;
-    let limits_repository_for_usage = Arc::new(
-        database::repositories::OrganizationLimitsRepository::with_accounting_config(
-            database.pool().clone(),
-            &config::CreditAllocationConfig::default(),
-        ),
-    );
-
     // Runtime settings: the production path registers and loads them in
     // `init_inference_providers`, before their consumers read.
     let RuntimeSettings {
@@ -324,20 +305,15 @@ pub async fn init_domain_services_with_cloud_platform(
     );
 
     // Create the usage service
-    let usage_service = Arc::new(services::usage::UsageServiceImpl::new(
-        usage_repository,
-        models_repo.clone() as Arc<dyn services::usage::ModelRepository>,
-        limits_repository_for_usage.clone()
-            as Arc<dyn services::usage::OrganizationLimitsRepository>,
-        metrics_service.clone(),
-    )) as Arc<dyn services::usage::UsageServiceTrait + Send + Sync>;
+    let usage_service = Arc::new(services::usage::UsageServiceImpl::new(Arc::new(
+        database::repositories::InferenceCostsRepository::new(database.pool().clone()),
+    ))) as Arc<dyn services::usage::UsageServiceTrait + Send + Sync>;
 
-    // Create completion service with usage tracking (needs usage_service). The platform's
+    // Create completion service with usage tracking The platform's
     // answer carries the organization's concurrency limit: no database source.
     let mut completion_service = services::CompletionServiceImpl::new(
         inference_provider_pool.clone(),
         attestation_service.clone(),
-        usage_service.clone(),
         metrics_service.clone(),
         catalog_models.clone(),
     )

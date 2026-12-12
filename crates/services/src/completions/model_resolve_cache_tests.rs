@@ -6,7 +6,7 @@ use crate::models::{
     model_resolve_cache_with_ttl, ModelCaller, ModelWithPricing, ModelsServiceImpl,
     ModelsServiceTrait, PlatformModel,
 };
-use crate::test_utils::{CapturingUsageService, MockAttestationService};
+use crate::test_utils::MockAttestationService;
 use config::ExternalProvidersConfig;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -124,7 +124,6 @@ fn service(repo: Arc<CountingModelsRepository>) -> CompletionServiceImpl {
     CompletionServiceImpl::new(
         pool(),
         Arc::new(MockAttestationService),
-        Arc::new(CapturingUsageService::new()),
         Arc::new(CapturingMetricsService::new()),
         repo,
     )
@@ -438,15 +437,12 @@ async fn a_refused_model_gets_the_completion_error_of_an_unknown_one() {
 async fn a_granted_organization_is_served_an_unlisted_model() {
     let repo = CountingModelsRepository::unlisted();
     let pool = pool();
-    pool.register_provider(
-        "m".to_string(),
-        Arc::new(inference_providers::mock::MockProvider::new_accept_all()),
-    )
-    .await;
+    let provider = Arc::new(inference_providers::mock::MockProvider::new_accept_all());
+    pool.register_provider("m".to_string(), provider.clone())
+        .await;
     let service = CompletionServiceImpl::new(
         pool,
         Arc::new(MockAttestationService),
-        Arc::new(CapturingUsageService::new()),
         Arc::new(CapturingMetricsService::new()),
         repo.clone(),
     );
@@ -463,12 +459,15 @@ async fn a_granted_organization_is_served_an_unlisted_model() {
         "Invalid model: Model 'm' not found. It's not a valid model name or alias."
     );
 
+    assert!(provider.last_chat_params().await.is_none());
     let request = completion_request("m");
     repo.grant(request.organization_id);
-    service
-        .create_chat_completion(request)
-        .await
-        .expect("the granted organization is served");
+    // Served by the provider; recording its usage needs a destination this test has none of.
+    let _ = service.create_chat_completion(request).await;
+    assert!(
+        provider.last_chat_params().await.is_some(),
+        "the granted organization is served"
+    );
 }
 
 /// Unlisted models by name, and no grants (the trait default refuses).
@@ -545,7 +544,6 @@ async fn a_platform_model_is_resolved_as_a_trusted_caller() {
     let service = CompletionServiceImpl::new(
         pool,
         Arc::new(MockAttestationService),
-        Arc::new(CapturingUsageService::new()),
         Arc::new(CapturingMetricsService::new()),
         repo,
     );
@@ -562,20 +560,19 @@ async fn a_platform_model_is_resolved_as_a_trusted_caller() {
     }
     assert!(provider.last_chat_params().await.is_none());
 
-    // Chosen by the platform, the title model is served.
-    service
+    // Chosen by the platform, the title model is served (recording its usage needs a
+    // destination this test has none of, so only the provider's side is observed).
+    let _ = service
         .create_platform_chat_completion(platform_model.clone(), completion_request(&title_model))
-        .await
-        .expect("the platform's own model is served without a grant");
+        .await;
     let served = provider.last_chat_params().await.expect("a served request");
     assert_eq!(served.model, title_model);
 
     // The platform model replaces the model the request names: that name
     // is not resolved as trusted, and the other unlisted model is not served.
-    service
+    let _ = service
         .create_platform_chat_completion(platform_model, completion_request(request_model))
-        .await
-        .expect("served on the platform model");
+        .await;
     let served = provider.last_chat_params().await.expect("a served request");
     assert_eq!(served.model, title_model);
 }

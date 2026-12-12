@@ -62,7 +62,7 @@ jobs:
           persist-credentials: false
 
       - name: Log in to Docker registry
-        uses: docker/login-action@d0b8297dd55199249f38268efae35fcb03f75aab
+        uses: docker/login-action@d07b870523fba3075ee6323a6332c990e4ec6017
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ vars.DOCKER_REGISTRY_USER }}
@@ -237,7 +237,7 @@ jobs:
         id: notify-token
         if: ${{ !cancelled() && steps.notify-config.outputs.enabled == 'true' }}
         continue-on-error: true
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ secrets.PROMOTION_NOTIFY_CLIENT_ID }}
           private-key: ${{ secrets.PROMOTION_NOTIFY_APP_KEY }}
@@ -305,7 +305,7 @@ jobs:
 
       - name: Mint a dispatch token for the deploy repository
         id: dispatch-token
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ secrets.DEPLOY_DISPATCH_CLIENT_ID }}
           private-key: ${{ secrets.DEPLOY_DISPATCH_APP_KEY }}

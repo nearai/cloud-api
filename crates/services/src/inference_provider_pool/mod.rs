@@ -9809,6 +9809,40 @@ mod tests {
         assert!(!pool.has_provider("official").await);
     }
 
+    /// The periodic refresh path (not only `load_external_providers`) drops the
+    /// route of an external row whose `api_key_ref` is no longer in the key map,
+    /// even though the model name is still in the valid set.
+    #[tokio::test]
+    async fn periodic_refresh_drops_route_when_api_key_ref_is_unresolvable() {
+        let pool = InferenceProviderPool::new(
+            None,
+            ExternalProvidersConfig {
+                provider_keys: [("agg-1".to_string(), "sk-from-ref".to_string())].into(),
+                timeout_seconds: 5,
+                ..Default::default()
+            },
+        );
+        let row = |key_ref: &str| {
+            serde_json::json!({"backend": "openai_compatible",
+                "base_url": "https://agg.example.com/v1", "api_key_ref": key_ref})
+        };
+        pool.load_external_providers(vec![("m".to_string(), row("agg-1"))])
+            .await
+            .unwrap();
+        assert!(pool.has_provider("m").await);
+
+        let valid_names = HashSet::from(["m".to_string()]);
+        let generation = pool.external_provider_reload_generation().await;
+        pool.apply_periodic_provider_refresh(
+            Some(vec![("m".to_string(), row("gone"))]),
+            &valid_names,
+            generation,
+        )
+        .await
+        .unwrap_err();
+        assert!(!pool.has_provider("m").await);
+    }
+
     #[tokio::test]
     async fn test_placeholder_api_key_fails_closed() {
         let pool = InferenceProviderPool::new(

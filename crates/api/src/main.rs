@@ -208,7 +208,7 @@ async fn shutdown_signal() {
 /// credentials. When the default level is more verbose than `info`, they are
 /// capped at `info`, so a debug-level deployment does not write those values
 /// to logs.
-const CAPPED_DEPENDENCY_TARGETS: &[&str] = &["tokio_postgres", "aws_smithy_runtime", "aws_sigv4"];
+const CAPPED_DEPENDENCY_TARGETS: &[&str] = &["aws_smithy_runtime", "aws_sigv4"];
 
 /// Build the `EnvFilter` directive string from the logging configuration.
 ///
@@ -246,7 +246,7 @@ fn default_level(filter: &str) -> Option<LevelFilter> {
 
 /// Crate targets whose spans are exported. Dependency crates are never
 /// exported, whatever their level.
-const EXPORTED_SPAN_TARGETS: &[&str] = &["api", "services", "inference_providers", "database"];
+const EXPORTED_SPAN_TARGETS: &[&str] = &["api", "services", "inference_providers"];
 
 /// Whether `metadata` describes an INFO-or-more-severe span from one of our
 /// own crates. Events never qualify, so log messages cannot become span
@@ -348,7 +348,7 @@ mod tests {
             drop(_kept);
             tracing::info_span!(target: "services", "kept_exact").in_scope(|| {});
             tracing::debug_span!(target: "api::routes", "too_verbose").in_scope(|| {});
-            tracing::info_span!(target: "tokio_postgres::query", "dependency").in_scope(|| {});
+            tracing::info_span!(target: "aws_sigv4::http_request", "dependency").in_scope(|| {});
             tracing::info_span!(target: "apiary::other", "similar_prefix").in_scope(|| {});
         });
         let spans = exporter.get_finished_spans().unwrap();
@@ -396,13 +396,12 @@ mod tests {
             .with_writer(move || writer.clone())
             .finish();
         tracing::subscriber::with_default(subscriber, || {
-            tracing::debug!(target: "tokio_postgres::query", "dependency-postgres-debug");
             tracing::debug!(
                 target: "aws_smithy_runtime::client::orchestrator::endpoints",
                 "dependency-aws-runtime-debug"
             );
             tracing::debug!(target: "aws_sigv4::http_request", "dependency-aws-sigv4-debug");
-            tracing::info!(target: "tokio_postgres::query", "dependency-postgres-info");
+            tracing::info!(target: "aws_sigv4::http_request", "dependency-aws-sigv4-info");
             tracing::debug!(target: "api::routes", "application-debug");
         });
         let bytes = captured
@@ -413,7 +412,7 @@ mod tests {
         String::from_utf8(bytes).expect("logs should be UTF-8")
     }
 
-    const CAPS: &str = "tokio_postgres=info,aws_smithy_runtime=info,aws_sigv4=info";
+    const CAPS: &str = "aws_smithy_runtime=info,aws_sigv4=info";
 
     #[test]
     fn debug_default_gets_caps_before_configured_directives() {
@@ -447,7 +446,7 @@ mod tests {
         let filter = build_log_filter(&logging("debug", &[("api", "debug")]));
         let output = emitted_under(&filter);
         assert!(output.contains("application-debug"), "{output}");
-        assert!(output.contains("dependency-postgres-info"), "{output}");
+        assert!(output.contains("dependency-aws-sigv4-info"), "{output}");
         assert!(!output.contains("dependency-postgres-debug"), "{output}");
         assert!(!output.contains("dependency-aws-runtime-debug"), "{output}");
         assert!(!output.contains("dependency-aws-sigv4-debug"), "{output}");
@@ -456,7 +455,7 @@ mod tests {
     #[test]
     fn stricter_default_still_silences_dependency_info() {
         let output = emitted_under(&build_log_filter(&logging("warn", &[])));
-        assert!(!output.contains("dependency-postgres-info"), "{output}");
+        assert!(!output.contains("dependency-aws-sigv4-info"), "{output}");
         let output = emitted_under(&build_log_filter(&logging("off", &[])));
         assert!(output.is_empty(), "{output}");
     }
@@ -464,10 +463,10 @@ mod tests {
     #[test]
     fn explicit_directive_for_a_dependency_is_respected() {
         for level in [
-            "debug,tokio_postgres=debug",
-            "debug,tokio_postgres::query=debug",
+            "debug,aws_sigv4=debug",
+            "debug,aws_sigv4::http_request=debug",
             // A bare target enables every level for it.
-            "debug,tokio_postgres",
+            "debug,aws_sigv4",
         ] {
             let output = emitted_under(&build_log_filter(&logging(level, &[])));
             assert!(
@@ -484,10 +483,10 @@ mod tests {
     #[test]
     fn scoped_or_invalid_dependency_directive_keeps_the_cap() {
         for level in [
-            // Covers another submodule, not the query logger.
-            "debug,tokio_postgres::connection=debug",
+            // Covers another submodule, not the request logger.
+            "debug,aws_sigv4::sign=debug",
             // EnvFilter drops a directive with an unknown level.
-            "debug,tokio_postgres=verbose",
+            "debug,aws_sigv4=verbose",
         ] {
             let output = emitted_under(&build_log_filter(&logging(level, &[])));
             assert!(

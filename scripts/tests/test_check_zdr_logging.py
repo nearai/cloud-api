@@ -102,7 +102,7 @@ class MoreSinks(unittest.TestCase):
         ]:
             self.assertTrue(flagged(code, HANDLER), code)
             self.assertTrue(flagged(code, "crates/inference_providers/src/vllm/mod.rs"), code)
-            self.assertFalse(flagged(code, "crates/database/src/pool.rs"), code)
+            self.assertFalse(flagged(code, "crates/services/src/inference_provider_pool/mod.rs"), code)
 
     def test_allows_error_kinds_and_statuses_in_handler_paths(self):
         for code in [

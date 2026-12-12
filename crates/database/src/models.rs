@@ -1,6 +1,5 @@
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-use services::responses::models::ResponseId;
 use uuid::Uuid;
 
 /// Organization model - top level entity
@@ -488,116 +487,6 @@ pub struct UpdateOrganizationLimitsDbRequest {
 
 // Re-export StopReason from services for convenience
 pub use services::usage::{ServedProviderTier, ServedProviderType, StopReason};
-
-/// Organization usage log entry - records individual API calls with costs
-/// All costs use fixed scale of 9 (nano-dollars) and USD currency
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct OrganizationUsageLog {
-    pub id: Uuid,
-    pub organization_id: Uuid,
-    pub workspace_id: Uuid,
-    pub api_key_id: Uuid,
-    pub model_id: Uuid,
-    pub model: String, // Canonical model name from models table
-    pub input_tokens: i32,
-    pub output_tokens: i32,
-    pub total_tokens: i32,
-    pub input_cost: i64,
-    pub output_cost: i64,
-    pub total_cost: i64,
-    pub inference_type: String,
-    pub created_at: Timestamp,
-    /// Time to first token in milliseconds
-    pub ttft_ms: Option<i32>,
-    /// Average inter-token latency in milliseconds
-    pub avg_itl_ms: Option<f64>,
-    /// Inference UUID (hashed from provider_request_id)
-    pub inference_id: Option<Uuid>,
-    /// Raw request ID from the inference provider (e.g., vLLM chat_id)
-    pub provider_request_id: Option<String>,
-    /// Why the inference stream ended
-    pub stop_reason: Option<StopReason>,
-    /// Response ID for Response API calls (FK to responses table)
-    pub response_id: Option<ResponseId>,
-    /// Number of images generated (for image generation requests)
-    pub image_count: Option<i32>,
-    /// Cached prompt tokens (subset of input_tokens) when provider reports cache hits
-    pub cache_read_tokens: i32,
-    /// Prompt tokens written to provider cache (subset of input_tokens)
-    pub cache_write_tokens: i32,
-    /// Privacy-safe exact pricing decision captured at billing time.
-    pub billing_details: Option<serde_json::Value>,
-    pub service_tier: Option<String>,
-    pub context_band: Option<String>,
-    pub served_provider_tier: Option<ServedProviderTier>,
-    pub served_provider_type: Option<ServedProviderType>,
-    pub served_via_fallback: bool,
-    pub was_inserted: bool,
-    pub credit_allocations: Option<Vec<services::usage::CreditAllocation>>,
-    pub funded_amount: Option<i64>,
-    pub unfunded_amount: Option<i64>,
-    pub allocation_policy_version: Option<String>,
-}
-
-/// Organization balance summary - cached aggregate spending
-/// All amounts use fixed scale of 9 (nano-dollars) and USD currency
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct OrganizationBalance {
-    pub organization_id: Uuid,
-    /// Historical consumption not yet assigned to a credit type, in nano-USD.
-    pub legacy_unattributed_amount: i64,
-    pub total_spent: i64,
-    pub last_usage_at: Option<Timestamp>,
-    pub total_requests: i64,
-    pub total_tokens: i64,
-    pub updated_at: Timestamp,
-}
-
-/// Request to record usage
-/// All costs use fixed scale of 9 (nano-dollars) and USD currency
-#[derive(Debug, Clone)]
-pub struct RecordUsageRequest {
-    pub organization_id: Uuid,
-    pub workspace_id: Uuid,
-    pub api_key_id: Uuid,
-    pub model_id: Uuid,
-    pub model_name: String, // Denormalized for performance
-    pub input_tokens: i32,
-    pub output_tokens: i32,
-    pub input_cost: i64,
-    pub output_cost: i64,
-    pub total_cost: i64,
-    pub inference_type: String,
-    /// Time to first token in milliseconds
-    pub ttft_ms: Option<i32>,
-    /// Average inter-token latency in milliseconds
-    pub avg_itl_ms: Option<f64>,
-    /// Inference UUID (hashed from provider_request_id)
-    pub inference_id: Option<Uuid>,
-    /// Raw request ID from the inference provider (e.g., vLLM chat_id)
-    pub provider_request_id: Option<String>,
-    /// Why the inference stream ended
-    pub stop_reason: Option<StopReason>,
-    /// Response ID for Response API calls (FK to responses table)
-    pub response_id: Option<ResponseId>,
-    /// Number of images generated (for image generation requests)
-    pub image_count: Option<i32>,
-    /// Cached prompt tokens (subset of input_tokens) when provider reports cache hits
-    pub cache_read_tokens: i32,
-    /// Prompt tokens written to provider cache (subset of input_tokens)
-    pub cache_write_tokens: i32,
-    pub billing_details: Option<serde_json::Value>,
-    pub service_tier: Option<String>,
-    pub context_band: Option<String>,
-    pub served_provider_tier: Option<ServedProviderTier>,
-    pub served_provider_type: Option<ServedProviderType>,
-    pub served_via_fallback: bool,
-    /// How a write whose `(organization_id, inference_id)` already exists is
-    /// handled. `true` (the default, for reporters that retry) returns the
-    /// stored row. `false` (the inference pipeline, which writes once per request
-    /// it served) records it under a new `inference_id`.
-    pub dedupe_on_conflict: bool,
-}
 
 // ============================================
 // Services & Service Usage (platform-level forwarding billing)

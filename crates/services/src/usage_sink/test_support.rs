@@ -14,6 +14,51 @@ pub struct Installed {
     _guard: std::sync::MutexGuard<'static, ()>,
 }
 
+impl Installed {
+    /// The usage records published so far.
+    pub(crate) fn usage_records(&self) -> Vec<cloud_platform_events::v3::UsageRecord> {
+        self.sink
+            .sent_to(Destination::Usage)
+            .iter()
+            .map(|body| usage_of(body))
+            .collect()
+    }
+
+    /// The usage records published, once at least one has been (bounded wait).
+    pub(crate) async fn published(&self) -> Vec<cloud_platform_events::v3::UsageRecord> {
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while self.sink.sent_to(Destination::Usage).is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("a usage record is published");
+        crate::detached::join().await;
+        self.usage_records()
+    }
+}
+
+/// The quantity `record` bills for `meter`; zero when it has no such line.
+pub(crate) fn qty(
+    record: &cloud_platform_events::v3::UsageRecord,
+    meter: cloud_platform_events::registry::Meter,
+) -> u64 {
+    record
+        .payload
+        .meters
+        .iter()
+        .find(|line| line.meter == meter)
+        .map_or(0, |line| line.qty)
+}
+
+/// The input tokens `record` bills in all: plain, cached and cache-written lines together.
+pub(crate) fn total_input(record: &cloud_platform_events::v3::UsageRecord) -> u64 {
+    use cloud_platform_events::registry::Meter;
+    qty(record, Meter::InputTokens)
+        + qty(record, Meter::CachedInputTokens)
+        + qty(record, Meter::CacheWriteTokens)
+}
+
 impl Drop for Installed {
     fn drop(&mut self) {
         uninstall();

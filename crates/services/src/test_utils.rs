@@ -1,18 +1,12 @@
 // Test utilities for services crate
-use crate::{
-    attestation::{
-        ita::{ItaTokenQuery, ItaTokenResponse},
-        models::{AttestationReport, SignatureLookupResult, SignatureOwner},
-        ports::AttestationServiceTrait,
-        AttestationError,
-    },
-    usage::{
-        RecordUsageServiceRequest, UsageCheckResult, UsageError, UsageLogEntry, UsageServiceTrait,
-    },
+use crate::attestation::{
+    ita::{ItaTokenQuery, ItaTokenResponse},
+    models::{AttestationReport, SignatureLookupResult, SignatureOwner},
+    ports::AttestationServiceTrait,
+    AttestationError,
 };
 use async_trait::async_trait;
 use inference_providers::ProviderFilter;
-use uuid::Uuid;
 
 #[derive(Clone, Default)]
 pub struct CapturedLogs(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
@@ -112,144 +106,5 @@ impl AttestationServiceTrait for MockAttestationService {
         Err(AttestationError::InternalError(
             "Not implemented".to_string(),
         ))
-    }
-}
-
-pub struct MockUsageService;
-
-#[async_trait]
-impl UsageServiceTrait for MockUsageService {
-    async fn record_usage(
-        &self,
-        _request: RecordUsageServiceRequest,
-    ) -> Result<UsageLogEntry, UsageError> {
-        Ok(UsageLogEntry {
-            id: Uuid::new_v4(),
-            organization_id: _request.organization_id,
-            workspace_id: _request.workspace_id,
-            api_key_id: _request.api_key_id,
-            model_id: _request.model_id,
-            model: String::new(),
-            input_tokens: _request.input_tokens,
-            output_tokens: _request.output_tokens,
-            cache_read_tokens: _request.cache_read_tokens,
-            cache_write_tokens: _request.cache_write.map(|write| write.tokens).unwrap_or(0),
-            billing_details: None,
-            service_tier: None,
-            context_band: None,
-            total_tokens: _request.input_tokens + _request.output_tokens,
-            input_cost: 0,
-            output_cost: 0,
-            total_cost: 0,
-            inference_type: _request.inference_type,
-            created_at: jiff::Timestamp::now(),
-            ttft_ms: _request.ttft_ms,
-            avg_itl_ms: _request.avg_itl_ms,
-            inference_id: _request.inference_id,
-            provider_request_id: _request.provider_request_id,
-            stop_reason: _request.stop_reason,
-            response_id: _request.response_id,
-            image_count: _request.image_count,
-            was_inserted: true,
-            credit_allocations: Some(Vec::new()),
-            funded_amount: Some(0),
-            unfunded_amount: Some(0),
-            allocation_policy_version: Some("test".to_string()),
-            provider_attribution: _request.provider_attribution,
-        })
-    }
-
-    async fn check_can_use(&self, _organization_id: Uuid) -> Result<UsageCheckResult, UsageError> {
-        Ok(UsageCheckResult::Allowed { remaining: 1000 })
-    }
-
-    async fn get_costs_by_inference_ids(
-        &self,
-        _organization_id: Uuid,
-        _inference_ids: Vec<Uuid>,
-    ) -> Result<Vec<crate::usage::InferenceCost>, UsageError> {
-        Ok(vec![])
-    }
-}
-
-/// A usage service that captures requests for testing
-pub struct CapturingUsageService {
-    pub stall_recording: std::sync::atomic::AtomicBool,
-    requests: std::sync::Mutex<Vec<RecordUsageServiceRequest>>,
-}
-
-impl CapturingUsageService {
-    pub fn new() -> Self {
-        Self {
-            stall_recording: std::sync::atomic::AtomicBool::new(false),
-            requests: std::sync::Mutex::new(Vec::new()),
-        }
-    }
-
-    pub fn get_requests(&self) -> Vec<RecordUsageServiceRequest> {
-        self.requests.lock().unwrap().clone()
-    }
-}
-
-#[async_trait]
-impl UsageServiceTrait for CapturingUsageService {
-    async fn record_usage(
-        &self,
-        request: RecordUsageServiceRequest,
-    ) -> Result<UsageLogEntry, UsageError> {
-        let entry = UsageLogEntry {
-            id: Uuid::new_v4(),
-            organization_id: request.organization_id,
-            workspace_id: request.workspace_id,
-            api_key_id: request.api_key_id,
-            model_id: request.model_id,
-            model: String::new(),
-            input_tokens: request.input_tokens,
-            output_tokens: request.output_tokens,
-            cache_read_tokens: request.cache_read_tokens,
-            cache_write_tokens: request.cache_write.map(|write| write.tokens).unwrap_or(0),
-            billing_details: None,
-            service_tier: None,
-            context_band: None,
-            total_tokens: request.input_tokens + request.output_tokens,
-            input_cost: 0,
-            output_cost: 0,
-            total_cost: 0,
-            inference_type: request.inference_type,
-            created_at: jiff::Timestamp::now(),
-            ttft_ms: request.ttft_ms,
-            avg_itl_ms: request.avg_itl_ms,
-            inference_id: request.inference_id,
-            provider_request_id: request.provider_request_id.clone(),
-            stop_reason: request.stop_reason.clone(),
-            response_id: request.response_id.clone(),
-            image_count: request.image_count,
-            was_inserted: true,
-            credit_allocations: Some(Vec::new()),
-            funded_amount: Some(0),
-            unfunded_amount: Some(0),
-            allocation_policy_version: Some("test".to_string()),
-            provider_attribution: request.provider_attribution,
-        };
-        self.requests.lock().unwrap().push(request);
-        if self
-            .stall_recording
-            .load(std::sync::atomic::Ordering::SeqCst)
-        {
-            std::future::pending::<()>().await;
-        }
-        Ok(entry)
-    }
-
-    async fn check_can_use(&self, _organization_id: Uuid) -> Result<UsageCheckResult, UsageError> {
-        Ok(UsageCheckResult::Allowed { remaining: 1000 })
-    }
-
-    async fn get_costs_by_inference_ids(
-        &self,
-        _organization_id: Uuid,
-        _inference_ids: Vec<Uuid>,
-    ) -> Result<Vec<crate::usage::InferenceCost>, UsageError> {
-        Ok(vec![])
     }
 }

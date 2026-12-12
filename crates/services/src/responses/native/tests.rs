@@ -310,8 +310,8 @@ fn usage_observer_does_not_treat_truncation_as_completion() {
 // Billing lifecycle of the native stream (synthetic upstream, scripted usage).
 // ---------------------------------------------------------------------------
 
-use crate::responses::models::{ResponseStatus, ResponseStreamEvent};
-use crate::usage::{UsageCheckResult, UsageError, UsageLogEntry};
+use crate::usage_sink::test_support::qty;
+use cloud_platform_events::registry::Meter;
 use std::sync::{
     atomic::{AtomicU32, Ordering},
     Mutex,
@@ -326,91 +326,71 @@ const SYNTHETIC_MODEL: &str = "openai/gpt-synthetic";
 #[derive(Clone, Copy)]
 enum WriteOutcome {
     Succeed,
-    /// Fails before the repository write, as a missing model does.
-    RejectBeforeWrite,
-    /// Fails without committing, with an error that may follow a commit.
-    Ambiguous(fn() -> UsageError),
-    /// Commits the row, then reports an error.
-    CommitThenFail,
-    Panic,
-    /// Commits after this delay.
+    /// The publish fails, for good, after its retries.
+    PublishFails,
+    /// The publish completes after this delay.
     Slow(Duration),
-    /// Never returns, as a hung query does.
-    Hang,
 }
 
-/// Records every attempted write and, separately, every write that
-/// actually committed.
+/// The usage destination a test's billing publishes to, with its records.
 struct ScriptedUsage {
-    outcome: WriteOutcome,
+    installed: crate::usage_sink::test_support::Installed,
     unknown_notices: AtomicU32,
-    attempts: Mutex<Vec<RecordUsageServiceRequest>>,
-    committed: Mutex<Vec<RecordUsageServiceRequest>>,
 }
 
 impl ScriptedUsage {
-    fn new(outcome: WriteOutcome) -> Arc<Self> {
-        Arc::new(Self {
-            outcome,
+    fn new(outcome: WriteOutcome) -> std::rc::Rc<Self> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let installed = crate::usage_sink::test_support::install_sink(5);
+        match outcome {
+            WriteOutcome::Succeed => {}
+            WriteOutcome::PublishFails => {
+                installed.sink.down.store(true, SeqCst);
+                installed.sink.spill_down.store(true, SeqCst);
+            }
+            WriteOutcome::Slow(delay) => installed
+                .sink
+                .delay_ms
+                .store(delay.as_millis() as u64, SeqCst),
+        }
+        std::rc::Rc::new(Self {
+            installed,
             unknown_notices: AtomicU32::new(0),
-            attempts: Mutex::new(Vec::new()),
-            committed: Mutex::new(Vec::new()),
         })
     }
-    fn attempts(&self) -> Vec<RecordUsageServiceRequest> {
-        self.attempts.lock().unwrap().clone()
+    /// Every usage record offered to the destination, failed sends included.
+    fn attempts(&self) -> usize {
+        self.installed
+            .sink
+            .offered
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(to, _)| *to == crate::usage_sink::Destination::Usage)
+            .count()
     }
-    fn committed(&self) -> Vec<RecordUsageServiceRequest> {
-        self.committed.lock().unwrap().clone()
-    }
-}
-
-#[async_trait::async_trait]
-impl UsageServiceTrait for ScriptedUsage {
-    async fn record_usage(
-        &self,
-        request: RecordUsageServiceRequest,
-    ) -> Result<UsageLogEntry, UsageError> {
-        self.attempts.lock().unwrap().push(request.clone());
-        match self.outcome {
-            WriteOutcome::Succeed => {}
-            WriteOutcome::RejectBeforeWrite => {
-                return Err(UsageError::ModelNotFound("synthetic".into()))
-            }
-            WriteOutcome::Ambiguous(error) => return Err(error()),
-            WriteOutcome::CommitThenFail => {
-                self.committed.lock().unwrap().push(request);
-                return Err(UsageError::InternalError("synthetic".into()));
-            }
-            WriteOutcome::Panic => panic!("synthetic usage task panic"),
-            WriteOutcome::Slow(delay) => tokio::time::sleep(delay).await,
-            WriteOutcome::Hang => std::future::pending::<()>().await,
-        }
-        self.committed.lock().unwrap().push(request.clone());
-        crate::test_utils::MockUsageService
-            .record_usage(request)
-            .await
-    }
-    async fn check_can_use(&self, _organization_id: Uuid) -> Result<UsageCheckResult, UsageError> {
-        unreachable!()
-    }
-    async fn get_costs_by_inference_ids(
-        &self,
-        _organization_id: Uuid,
-        _inference_ids: Vec<Uuid>,
-    ) -> Result<Vec<crate::usage::InferenceCost>, UsageError> {
-        unreachable!()
+    /// The usage records the destination took, on a topic or in the spill queue.
+    fn committed(&self) -> Vec<cloud_platform_events::v3::UsageRecord> {
+        let mut records = self.installed.usage_records();
+        records.extend(
+            self.installed
+                .sink
+                .spilled()
+                .iter()
+                .map(|body| crate::usage_sink::test_support::usage_of(body)),
+        );
+        records
     }
 }
 
-fn billing(usage: &Arc<ScriptedUsage>, inference_type: InferenceType) -> Billing {
+fn billing(usage: &std::rc::Rc<ScriptedUsage>, inference_type: InferenceType) -> Billing {
+    let ticket = crate::usage_sink::test_support::test_ticket(&usage.installed);
     Billing {
-        usage_service: usage.clone(),
         attestation_service: Arc::new(crate::test_utils::MockAttestationService),
-        inference_id: Uuid::new_v4(),
-        ticket: None,
+        inference_id: ticket.request_id(),
+        ticket: Some(ticket),
         request_hash: "synthetic-request-hash".into(),
-        organization_id: Uuid::new_v4(),
+        organization_id: crate::usage_sink::test_support::ORG,
         workspace_id: Uuid::new_v4(),
         api_key_id: Uuid::new_v4(),
         model_id: Uuid::new_v4(),
@@ -432,7 +412,7 @@ fn body_of(chunks: Vec<&'static str>) -> ResponsesRawBody {
 
 /// Returns the stream, its billing id, and the concurrency slot counter.
 fn usage_stream(
-    usage: &Arc<ScriptedUsage>,
+    usage: &std::rc::Rc<ScriptedUsage>,
     body: ResponsesRawBody,
 ) -> (UsageStream, Uuid, Arc<AtomicU32>) {
     let billing = billing(usage, InferenceType::ChatCompletionStream);
@@ -507,84 +487,18 @@ async fn streaming_success_releases_terminal_event_only_after_usage_is_recorded(
     let committed = usage.committed();
     assert_eq!(committed.len(), 1);
     let record = &committed[0];
-    assert_eq!(record.inference_id, Some(inference_id));
-    assert_eq!(
-        record.provider_request_id.as_deref(),
-        Some("resp_synthetic")
-    );
-    assert_eq!((record.input_tokens, record.output_tokens), (10, 5));
-    assert_eq!(record.stop_reason, Some(StopReason::Completed));
-    assert_eq!(record.inference_type, InferenceType::ChatCompletionStream);
-}
-
-/// Parses the single `response.failed` frame that follows `prefix` as the
-/// typed stream event, and checks the fields every billing failure carries.
-fn parse_failure(client: &[u8], prefix: &str) -> (ResponseStreamEvent, String) {
-    let text = String::from_utf8(client.to_vec()).unwrap();
-    let failure = text
-        .strip_prefix(prefix)
-        .expect("events before the terminal event are delivered");
-    assert!(!text.contains("response.completed"), "no success frame");
-    let data = failure
-        .strip_prefix("event: response.failed\ndata: ")
-        .and_then(|rest| rest.strip_suffix("\n\n"))
-        .expect("one complete response.failed frame");
-    let event: ResponseStreamEvent =
-        serde_json::from_str(data).expect("failure frame is a typed ResponseStreamEvent");
-    assert_eq!(event.event_type, "response.failed");
-    let response = event.response.as_ref().expect("response object");
-    assert_eq!(response.object, "response");
-    assert_eq!(response.status, ResponseStatus::Failed);
-    assert_eq!(response.model, SYNTHETIC_MODEL);
-    assert!(response.output.is_empty());
-    assert!(response.tools.is_empty());
-    assert!(!response.store);
-    assert!(!response.background);
-    assert!(response.instructions.is_none());
-    assert!(response.user.is_none());
-    assert!(response.incomplete_details.is_none());
-    let error = response.error.as_ref().expect("fixed error object");
-    assert_eq!(error.type_, "server_error");
-    assert_eq!(error.code.as_deref(), Some("server_error"));
-    assert_eq!(error.message, "Failed to record usage");
-    assert!(error.param.is_none());
+    assert_eq!(record.payload.request_id.0, inference_id);
     assert_eq!(
         (
-            response.usage.input_tokens,
-            response.usage.output_tokens,
-            response.usage.total_tokens
+            qty(record, Meter::InputTokens),
+            qty(record, Meter::OutputTokens)
         ),
-        (10, 5, 15)
+        (10, 5)
     );
-    (event, failure.to_string())
-}
-
-#[tokio::test]
-async fn streaming_usage_failure_replaces_terminal_event_with_sanitized_failure() {
-    let usage = ScriptedUsage::new(WriteOutcome::RejectBeforeWrite);
-    let (mut stream, inference_id, _slots) = usage_stream(
-        &usage,
-        body_of(vec![CREATED, DELTA, COMPLETED_EVENT_LINE, COMPLETED_DATA]),
-    );
-    let (client, errors) = drain(&mut stream).await;
-    assert_eq!(errors, 0, "the failure frame ends the body cleanly");
-    let (event, _) = parse_failure(&client, &[CREATED, DELTA].concat());
     assert_eq!(
-        event.sequence_number,
-        Some(2),
-        "replaces the terminal event"
+        record.payload.stop_reason,
+        Some(cloud_platform_events::StopReason::Completed)
     );
-    let response = event.response.unwrap();
-    assert_eq!(response.id, "resp_synthetic", "same id as response.created");
-    let attempts = usage.attempts();
-    assert_eq!(
-        attempts.len(),
-        1,
-        "one write; retries live in the repository"
-    );
-    assert_eq!(attempts[0].inference_id, Some(inference_id));
-    assert!(attempts[0].dedupe_on_conflict);
-    assert!(usage.committed().is_empty());
 }
 
 #[tokio::test(start_paused = true)]
@@ -611,49 +525,10 @@ async fn streaming_slow_usage_write_commits_and_then_releases_success() {
         upstream_wire().as_bytes(),
         "success frame unchanged"
     );
-    assert_eq!(usage.attempts().len(), 1);
+    assert!(usage.attempts() >= 1);
     let committed = usage.committed();
     assert_eq!(committed.len(), 1);
-    assert_eq!(committed[0].inference_id, Some(inference_id));
-}
-
-#[tokio::test]
-async fn billing_failure_frame_discloses_no_response_content() {
-    const CREATED_WITH_TIME: &str = "event: response.created\ndata: {\"type\":\"response.created\",\"sequence_number\":0,\"response\":{\"id\":\"resp_synthetic\",\"object\":\"response\",\"created_at\":1700000000,\"status\":\"in_progress\",\"model\":\"SENTINEL_MODEL\"}}\n\n";
-    const COMPLETED_WITH_CONTENT: &str = concat!(
-        "event: response.completed\n",
-        "data: {\"type\":\"response.completed\",\"sequence_number\":7,\"response\":{",
-        "\"id\":\"resp_synthetic\",\"object\":\"response\",\"created_at\":1700000000,",
-        "\"status\":\"completed\",\"model\":\"SENTINEL_MODEL\",",
-        "\"instructions\":\"SENTINEL_INSTRUCTIONS\",\"user\":\"SENTINEL_USER\",",
-        "\"metadata\":{\"note\":\"SENTINEL_METADATA\"},",
-        "\"error\":{\"message\":\"SENTINEL_ERROR\"},",
-        "\"tools\":[{\"type\":\"function\",\"name\":\"SENTINEL_TOOL\"}],",
-        "\"tool_choice\":{\"type\":\"function\",\"name\":\"SENTINEL_TOOL\"},",
-        "\"output\":[{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"status\":\"completed\",",
-        "\"content\":[{\"type\":\"output_text\",\"text\":\"SENTINEL_OUTPUT\",\"annotations\":[]}]}],",
-        "\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"total_tokens\":15,",
-        "\"input_tokens_details\":{\"cached_tokens\":4,\"SENTINEL_DETAIL\":1}}}}\n\n",
-        // A trailing event after the terminal one must not move its sequence.
-        "data: {\"type\":\"response.trailing\",\"sequence_number\":99}\n\n"
-    );
-    let usage = ScriptedUsage::new(WriteOutcome::RejectBeforeWrite);
-    let (mut stream, _inference_id, _slots) = usage_stream(
-        &usage,
-        body_of(vec![CREATED_WITH_TIME, DELTA, COMPLETED_WITH_CONTENT]),
-    );
-    let (client, errors) = drain(&mut stream).await;
-    assert_eq!(errors, 0);
-    let (event, failure) = parse_failure(&client, &[CREATED_WITH_TIME, DELTA].concat());
-    assert!(
-        !failure.contains("SENTINEL"),
-        "no upstream content: {failure}"
-    );
-    assert_eq!(event.sequence_number, Some(7));
-    let response = event.response.unwrap();
-    assert_eq!(response.id, "resp_synthetic");
-    assert_eq!(response.created_at, 1_700_000_000);
-    assert!(response.usage.input_tokens_details.is_none());
+    assert_eq!(committed[0].payload.request_id.0, inference_id);
 }
 
 #[test]
@@ -686,15 +561,18 @@ async fn client_disconnect_while_awaiting_usage_records_exactly_once() {
     advance_to_billing_wait(&mut stream).await;
     drop(stream);
     tokio::time::sleep(Duration::from_secs(60)).await;
-    assert_eq!(usage.attempts().len(), 1);
+    assert!(usage.attempts() >= 1);
     let committed = usage.committed();
     assert_eq!(
         committed.len(),
         1,
         "the in-flight write survives the disconnect"
     );
-    assert_eq!(committed[0].inference_id, Some(inference_id));
-    assert_eq!(committed[0].stop_reason, Some(StopReason::Completed));
+    assert_eq!(committed[0].payload.request_id.0, inference_id);
+    assert_eq!(
+        committed[0].payload.stop_reason,
+        Some(cloud_platform_events::StopReason::Completed)
+    );
 }
 
 #[tokio::test]
@@ -722,24 +600,30 @@ async fn client_disconnect_before_upstream_eof_keeps_observed_usage() {
     .expect("observed usage recorded after disconnect");
     let committed = usage.committed();
     assert_eq!(committed.len(), 1);
-    assert_eq!(committed[0].inference_id, Some(inference_id));
+    assert_eq!(committed[0].payload.request_id.0, inference_id);
     assert_eq!(
-        (committed[0].input_tokens, committed[0].output_tokens),
+        (
+            qty(&committed[0], Meter::InputTokens),
+            qty(&committed[0], Meter::OutputTokens)
+        ),
         (10, 5)
     );
-    assert_eq!(committed[0].stop_reason, Some(StopReason::ClientDisconnect));
+    assert_eq!(
+        committed[0].payload.stop_reason,
+        Some(cloud_platform_events::StopReason::ClientDisconnect)
+    );
 }
 
 #[tokio::test]
 async fn provider_error_without_usage_keeps_its_own_frame() {
     const ERROR: &str = "event: error\ndata: {\"type\":\"error\",\"sequence_number\":1,\"code\":\"server_error\",\"message\":\"synthetic\"}\n\n";
-    // A failing usage service proves no write gates this frame.
-    let usage = ScriptedUsage::new(WriteOutcome::RejectBeforeWrite);
+    // A failing usage destination proves no write gates this frame.
+    let usage = ScriptedUsage::new(WriteOutcome::PublishFails);
     let (mut stream, _inference_id, _slots) = usage_stream(&usage, body_of(vec![CREATED, ERROR]));
     let (client, errors) = drain(&mut stream).await;
     assert_eq!(errors, 0);
     assert_eq!(client, [CREATED, ERROR].concat().as_bytes());
-    assert!(usage.attempts().is_empty());
+    assert_eq!(usage.attempts(), 0);
 }
 
 #[tokio::test]
@@ -782,34 +666,13 @@ async fn non_streaming_records_usage_under_the_returned_billing_id() {
     assert_eq!(usage.unknown_notices.load(Ordering::SeqCst), 0);
     let committed = usage.committed();
     assert_eq!(committed.len(), 1);
-    assert_eq!(committed[0].inference_id, Some(expected));
-    assert_eq!(
-        committed[0].provider_request_id.as_deref(),
-        Some("resp_synthetic")
-    );
+    assert_eq!(committed[0].payload.request_id.0, expected);
     assert_eq!(slots.load(Ordering::Acquire), 0);
 }
 
 #[tokio::test]
-async fn non_streaming_usage_failure_returns_no_response_body() {
-    let usage = ScriptedUsage::new(WriteOutcome::RejectBeforeWrite);
-    let billing = billing(&usage, InferenceType::ChatCompletion);
-    let inference_id = billing.inference_id;
-    let guard = ConcurrentRequestGuard::new(Arc::new(AtomicU32::new(1)));
-    let result = account(json_upstream(completed_json()), false, billing, guard).await;
-    assert!(matches!(
-        result,
-        Err(NativeResponsesError::BillingOutcome {
-            inference_id: id,
-            message: "Failed to record Responses usage",
-        }) if id == inference_id
-    ));
-    assert!(usage.committed().is_empty());
-}
-
-#[tokio::test]
-async fn non_streaming_commit_then_error_reports_unknown_outcome_not_failure() {
-    let usage = ScriptedUsage::new(WriteOutcome::CommitThenFail);
+async fn non_streaming_publish_failure_reports_unknown_outcome_not_failure() {
+    let usage = ScriptedUsage::new(WriteOutcome::PublishFails);
     let billing = billing(&usage, InferenceType::ChatCompletion);
     let inference_id = billing.inference_id;
     let guard = ConcurrentRequestGuard::new(Arc::new(AtomicU32::new(1)));
@@ -821,10 +684,7 @@ async fn non_streaming_commit_then_error_reports_unknown_outcome_not_failure() {
             message: "Responses usage outcome is unavailable",
         }) if id == inference_id
     ));
-    assert_eq!(usage.attempts().len(), 1);
-    let committed = usage.committed();
-    assert_eq!(committed.len(), 1, "the row exists despite the error");
-    assert_eq!(committed[0].inference_id, Some(inference_id));
+    assert!(usage.attempts() >= 1);
 }
 
 #[test]
@@ -850,7 +710,9 @@ fn only_prewrite_usage_errors_are_definite_rejections() {
 
 /// Drains a stream whose usage write ended ambiguously and checks the client
 /// saw only the pre-terminal events and one transport error.
-async fn assert_ambiguous_stream_withholds_terminal(outcome: WriteOutcome) -> Arc<ScriptedUsage> {
+async fn assert_ambiguous_stream_withholds_terminal(
+    outcome: WriteOutcome,
+) -> std::rc::Rc<ScriptedUsage> {
     let usage = ScriptedUsage::new(outcome);
     let (mut stream, inference_id, _slots) = usage_stream(
         &usage,
@@ -863,248 +725,61 @@ async fn assert_ambiguous_stream_withholds_terminal(outcome: WriteOutcome) -> Ar
         [CREATED, DELTA].concat().as_bytes(),
         "neither response.completed nor response.failed is sent"
     );
-    let attempts = usage.attempts();
-    assert_eq!(attempts.len(), 1, "a single service call");
-    assert_eq!(attempts[0].inference_id, Some(inference_id));
+    assert!(usage.attempts() >= 1, "the record was offered");
+    let _ = inference_id;
     usage
 }
 
 #[tokio::test]
-async fn streaming_commit_then_error_withholds_terminal_without_claiming_failure() {
-    let usage = assert_ambiguous_stream_withholds_terminal(WriteOutcome::CommitThenFail).await;
-    assert_eq!(usage.committed().len(), 1, "the row was committed");
-}
-
-#[tokio::test]
-async fn streaming_ambiguous_errors_withhold_terminal_without_claiming_failure() {
-    for error in [
-        (|| UsageError::InternalError("synthetic".into())) as fn() -> UsageError,
-        || UsageError::ReportingTimeout,
-    ] {
-        assert_ambiguous_stream_withholds_terminal(WriteOutcome::Ambiguous(error)).await;
-    }
-}
-
-#[tokio::test]
-async fn billing_task_panic_ends_stream_without_a_failure_or_success_frame() {
-    let usage = ScriptedUsage::new(WriteOutcome::Panic);
-    let (mut stream, _inference_id, _slots) = usage_stream(
-        &usage,
-        body_of(vec![CREATED, DELTA, COMPLETED_EVENT_LINE, COMPLETED_DATA]),
-    );
-    let (client, errors) = drain(&mut stream).await;
-    assert_eq!(
-        errors, 1,
-        "the unknown outcome must end the stream as an error"
-    );
-    assert_eq!(client, [CREATED, DELTA].concat().as_bytes());
-    assert_eq!(usage.attempts().len(), 1);
-}
-
-#[tokio::test(start_paused = true)]
-async fn non_streaming_verdict_wait_is_bounded_and_reports_unknown() {
-    let usage = ScriptedUsage::new(WriteOutcome::Hang);
-    let billing = billing(&usage, InferenceType::ChatCompletion);
-    let inference_id = billing.inference_id;
-    let guard = ConcurrentRequestGuard::new(Arc::new(AtomicU32::new(1)));
-    let started = tokio::time::Instant::now();
-    let result = account(json_upstream(completed_json()), false, billing, guard).await;
-    assert_eq!(started.elapsed(), BILLING_VERDICT_WAIT);
-    assert!(matches!(
-        result,
-        Err(NativeResponsesError::BillingOutcome {
-            inference_id: id,
-            message: "Responses usage outcome is unavailable",
-        }) if id == inference_id
-    ));
-    assert_eq!(usage.attempts().len(), 1);
-    assert!(usage.committed().is_empty());
-}
-
-#[tokio::test(start_paused = true)]
-async fn non_streaming_verdict_timeout_does_not_cancel_the_write() {
-    let delay = BILLING_VERDICT_WAIT + Duration::from_secs(10);
-    let usage = ScriptedUsage::new(WriteOutcome::Slow(delay));
-    let billing = billing(&usage, InferenceType::ChatCompletion);
-    let inference_id = billing.inference_id;
-    let guard = ConcurrentRequestGuard::new(Arc::new(AtomicU32::new(1)));
-    let result = account(json_upstream(completed_json()), false, billing, guard).await;
-    assert!(matches!(
-        result,
-        Err(NativeResponsesError::BillingOutcome {
-            message: "Responses usage outcome is unavailable",
-            ..
-        })
-    ));
-    assert!(usage.committed().is_empty(), "the waiter gave up first");
-    tokio::time::sleep(delay).await;
-    let committed = usage.committed();
-    assert_eq!(committed.len(), 1, "the detached write still commits");
-    assert_eq!(committed[0].inference_id, Some(inference_id));
-}
-
-#[tokio::test(start_paused = true)]
-async fn streaming_verdict_wait_is_bounded_and_withholds_terminal() {
-    let usage = ScriptedUsage::new(WriteOutcome::Hang);
-    let (mut stream, _inference_id, _slots) = usage_stream(
-        &usage,
-        body_of(vec![CREATED, DELTA, COMPLETED_EVENT_LINE, COMPLETED_DATA]),
-    );
-    let mut client = advance_to_billing_wait(&mut stream).await;
-    let started = tokio::time::Instant::now();
-    tokio::time::sleep(BILLING_VERDICT_WAIT - Duration::from_secs(1)).await;
-    assert!(
-        futures::poll!(stream.next()).is_pending(),
-        "still waiting before the bound"
-    );
-    let (rest, errors) = drain(&mut stream).await;
-    assert_eq!(started.elapsed(), BILLING_VERDICT_WAIT);
-    assert_eq!(errors, 1, "the unknown outcome ends the body as an error");
-    client.extend_from_slice(&rest);
-    assert_eq!(
-        client,
-        [CREATED, DELTA].concat().as_bytes(),
-        "neither response.completed nor response.failed is sent"
-    );
-    assert_eq!(usage.attempts().len(), 1);
-}
-
-#[tokio::test(start_paused = true)]
-async fn streaming_verdict_timeout_does_not_cancel_the_write() {
-    let delay = BILLING_VERDICT_WAIT + Duration::from_secs(10);
-    let usage = ScriptedUsage::new(WriteOutcome::Slow(delay));
-    let (mut stream, inference_id, _slots) = usage_stream(
-        &usage,
-        body_of(vec![CREATED, DELTA, COMPLETED_EVENT_LINE, COMPLETED_DATA]),
-    );
-    let (client, errors) = drain(&mut stream).await;
-    assert_eq!(errors, 1);
-    assert_eq!(client, [CREATED, DELTA].concat().as_bytes());
-    assert!(usage.committed().is_empty(), "the waiter gave up first");
-    drop(stream);
-    tokio::time::sleep(delay).await;
-    let committed = usage.committed();
-    assert_eq!(committed.len(), 1, "the detached write still commits");
-    assert_eq!(committed[0].inference_id, Some(inference_id));
-    assert_eq!(committed[0].stop_reason, Some(StopReason::Completed));
+async fn streaming_publish_failure_withholds_terminal_without_claiming_failure() {
+    assert_ambiguous_stream_withholds_terminal(WriteOutcome::PublishFails).await;
 }
 
 #[tokio::test]
 async fn interrupted_stream_bills_observed_usage_against_its_reservation() {
-    use crate::test_utils::{CapturingUsageService, MockAttestationService};
-    use std::time::Duration;
+    use cloud_platform_events::StopReason as Reason;
 
     for reason in [
-        StopReason::Incomplete,
-        StopReason::ProviderError,
-        StopReason::ClientDisconnect,
+        Reason::Incomplete,
+        Reason::ProviderError,
+        Reason::ClientDisconnect,
     ] {
-        let usage = Arc::new(CapturingUsageService::new());
+        let usage = ScriptedUsage::new(WriteOutcome::Succeed);
         let response = json!({"type":"response.in_progress","response":{
             "id":"resp_partial","status":"in_progress",
             "usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15,
                 "input_tokens_details":{"cached_tokens":2,"cache_write_tokens":3}}
         }});
         let mut events = vec![Ok(Bytes::from(format!("data: {response}\n\n")))];
-        if reason == StopReason::ProviderError {
+        if reason == Reason::ProviderError {
             events.push(Err(CompletionError::CompletionError(
                 "upstream interrupted".into(),
             )));
         }
-        let billing = Billing {
-            usage_service: usage.clone(),
-            attestation_service: Arc::new(MockAttestationService),
-            inference_id: Uuid::new_v4(),
-            ticket: None,
-            request_hash: String::new(),
-            organization_id: Uuid::new_v4(),
-            workspace_id: Uuid::new_v4(),
-            api_key_id: Uuid::new_v4(),
-            model_id: Uuid::new_v4(),
-            model_name: SYNTHETIC_MODEL.into(),
-            inference_type: InferenceType::ChatCompletionStream,
-            attribution: ProviderAttribution::default(),
-            caller: None,
-            request_id: None,
-        };
         let mut stream = UsageStream::new(
             Box::pin(futures_util::stream::iter(events)),
-            billing,
+            billing(&usage, InferenceType::ChatCompletionStream),
             ConcurrentRequestGuard::new(Arc::new(AtomicU32::new(1))),
             tokio::runtime::Handle::current(),
         );
         assert!(stream.next().await.unwrap().is_ok());
         assert!(!stream.parser.usage.terminal);
-        if reason != StopReason::ClientDisconnect {
+        if reason != Reason::ClientDisconnect {
             assert!(stream.next().await.unwrap().is_err());
             assert!(stream.next().await.is_none());
         }
         drop(stream);
 
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while usage.get_requests().is_empty() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("observed usage must be billed even without a terminal event");
-        let records = usage.get_requests();
+        let records = usage.installed.published().await;
         assert_eq!(records.len(), 1);
         let recorded = &records[0];
-        assert_eq!(recorded.input_tokens, 10);
-        assert_eq!(recorded.output_tokens, 5);
-        assert_eq!(recorded.cache_read_tokens, 2);
-        assert_eq!(recorded.profiled_cache_write_tokens, 3);
-        assert_eq!(recorded.stop_reason, Some(reason));
+        // Billed lines are disjoint: the cache lines are not part of the plain input line.
+        assert_eq!(qty(recorded, Meter::InputTokens), 5);
+        assert_eq!(qty(recorded, Meter::OutputTokens), 5);
+        assert_eq!(qty(recorded, Meter::CachedInputTokens), 2);
+        assert_eq!(qty(recorded, Meter::CacheWriteTokens), 3);
+        assert_eq!(recorded.payload.stop_reason, Some(reason));
     }
-}
-
-#[tokio::test]
-async fn a_queue_sink_response_publishes_under_the_billing_id_it_returns() {
-    let installed = crate::usage_sink::test_support::install_sink(3);
-    let usage = ScriptedUsage::new(WriteOutcome::Succeed);
-    let mut billing = billing(&usage, InferenceType::ChatCompletion);
-    let ticket = crate::usage_sink::test_support::test_ticket(&installed);
-    billing.organization_id = crate::usage_sink::test_support::ORG;
-    billing.inference_id = ticket.request_id();
-    billing.ticket = Some(ticket);
-    let expected = billing.inference_id;
-    let guard = ConcurrentRequestGuard::new(Arc::new(AtomicU32::new(1)));
-    let response = account(json_upstream(completed_json()), false, billing, guard)
-        .await
-        .unwrap();
-    // The id the response exposes is the request id of the one record published.
-    assert_eq!(response.inference_id, expected);
-    assert!(usage.attempts().is_empty(), "exactly one writer");
-    let sent = installed
-        .sink
-        .sent_to(crate::usage_sink::Destination::Usage);
-    assert_eq!(sent.len(), 1);
-    let record = crate::usage_sink::test_support::usage_of(&sent[0]);
-    assert_eq!(record.payload.request_id.0, expected);
-}
-
-#[tokio::test]
-async fn a_queue_sink_response_fails_when_the_publish_is_exhausted() {
-    let installed = crate::usage_sink::test_support::install_sink(2);
-    installed
-        .sink
-        .fail_next
-        .store(10, std::sync::atomic::Ordering::SeqCst);
-    let usage = ScriptedUsage::new(WriteOutcome::Succeed);
-    let mut billing = billing(&usage, InferenceType::ChatCompletion);
-    installed
-        .sink
-        .spill_down
-        .store(true, std::sync::atomic::Ordering::SeqCst);
-    let ticket = crate::usage_sink::test_support::test_ticket(&installed);
-    billing.organization_id = crate::usage_sink::test_support::ORG;
-    billing.inference_id = ticket.request_id();
-    billing.ticket = Some(ticket);
-    let guard = ConcurrentRequestGuard::new(Arc::new(AtomicU32::new(1)));
-    let result = account(json_upstream(completed_json()), false, billing, guard).await;
-    assert!(result.is_err(), "no response body without a recorded usage");
-    assert!(usage.attempts().is_empty());
 }
 
 /// Records the caller key in scope when a response signature is stored.

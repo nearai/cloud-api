@@ -181,7 +181,6 @@ impl NativeResponsesService {
             })?;
         let ticket = crate::usage_sink::ticket();
         let billing = Billing {
-            usage_service: self.usage_service.clone(),
             attestation_service: self.attestation_service.clone(),
             inference_id: ticket
                 .as_ref()
@@ -246,7 +245,6 @@ fn normalize_max_tool_calls(body: &mut Value) -> Result<(), &'static str> {
 }
 
 struct Billing {
-    usage_service: Arc<dyn UsageServiceTrait + Send + Sync>,
     attestation_service: Arc<dyn AttestationServiceTrait>,
     /// The request id (a fresh id for a process with no usage destination).
     inference_id: Uuid,
@@ -518,14 +516,7 @@ impl Billing {
                 self.inference_type,
             )
         };
-        match crate::usage_sink::record(
-            self.usage_service.as_ref(),
-            request,
-            self.ticket.clone(),
-            &self.model_name,
-        )
-        .await
-        {
+        match crate::usage_sink::record(request, self.ticket.clone(), &self.model_name).await {
             Ok(()) => BillingVerdict::Recorded,
             Err(e) => {
                 let verdict = BillingVerdict::of_error(&e);

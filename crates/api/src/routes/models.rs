@@ -144,9 +144,7 @@ pub async fn list_models(
                 owned_by: model.owned_by,
                 aliases: model.aliases,
                 provider_type: model.provider_type,
-                provider_config: crate::routes::common::redact_provider_config(
-                    model.provider_config,
-                ),
+                provider_config: None,
                 attestation_supported: model.attestation_supported,
                 architecture: ModelArchitecture::from_options(
                     model.input_modalities,
@@ -277,7 +275,7 @@ pub async fn get_model_by_name(
             owned_by: model.owned_by,
             aliases: model.aliases,
             provider_type: model.provider_type,
-            provider_config: crate::routes::common::redact_provider_config(model.provider_config),
+            provider_config: None,
             attestation_supported: model.attestation_supported,
             architecture: ModelArchitecture::from_options(
                 model.input_modalities,
@@ -338,8 +336,10 @@ mod tests {
             verifiable: false,
             aliases: vec!["public-alias".to_string()],
             owned_by: "test".to_string(),
-            provider_type: "vllm".to_string(),
-            provider_config: None,
+            provider_type: "external".to_string(),
+            provider_config: Some(serde_json::json!({
+                "backend": "openai_compatible",
+            })),
             attestation_supported: false,
             input_modalities: Some(vec!["text".to_string()]),
             output_modalities: Some(vec!["text".to_string()]),
@@ -368,7 +368,7 @@ mod tests {
         async fn get_models_with_pricing(
             &self,
         ) -> Result<Vec<services::models::ModelWithPricing>, ModelsError> {
-            Ok(Vec::new())
+            Ok(vec![service_model("public/enriched-detail", Some(4_096))])
         }
 
         async fn get_model_by_name(
@@ -412,6 +412,32 @@ mod tests {
         }
 
         async fn invalidate_models_cache(&self) {}
+    }
+
+    #[tokio::test]
+    async fn public_model_responses_omit_provider_config() {
+        let service = Arc::new(PublicResolverService::default());
+        let server = axum_test::TestServer::new(crate::build_model_routes(service));
+
+        let list_response = server.get("/model/list").await;
+        let detail_response = server.get("/model/public-alias").await;
+
+        list_response.assert_status_ok();
+        detail_response.assert_status_ok();
+
+        let list: serde_json::Value = list_response.json();
+        let detail: serde_json::Value = detail_response.json();
+
+        assert_eq!(list["models"].as_array().unwrap().len(), 1);
+
+        for model in [&list["models"][0], &detail] {
+            let metadata = model["metadata"].as_object().unwrap();
+
+            assert!(!metadata.contains_key("providerConfig"));
+            assert_eq!(metadata["providerType"], "external");
+            assert_eq!(metadata["attestationSupported"], false);
+            assert_eq!(metadata["maxOutputLength"], 4_096);
+        }
     }
 
     #[tokio::test]

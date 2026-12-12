@@ -7,11 +7,11 @@ paths:
 
 ## Layers (ports and adapters)
 
-`crates/api/src/routes/` (HTTP adapters) call service traits; services in `crates/services/src/<domain>/` hold domain logic and depend only on traits declared in that domain's `ports.rs`; `crates/database/src/repositories/` implements those traits. This keeps services testable with fakes (SQL, cache, or mock implementations of the same trait) and free of Axum and SQL types.
+`crates/api/src/routes/` (HTTP adapters) call service traits; services in `crates/services/src/<domain>/` hold domain logic and depend only on traits declared in that domain's `ports.rs`; adapters over the cloud-platform routes (`crates/cp_client`) implement those traits. This keeps services testable with fakes and free of Axum types.
 
-- Services take `Arc<dyn SomeRepository>`, never a concrete database type. `crates/services/` does not import the `database` crate.
+- Services take `Arc<dyn SomeTrait>`, never a concrete adapter type.
 - New routes call a service trait, not a repository.
-- New persistence goes behind a trait in the owning domain's `ports.rs`, implemented in `crates/database/src/repositories/`.
+- New external state goes behind a trait in the owning domain's `ports.rs`.
 - New service: `crates/services/src/<name>/` with `ports.rs` plus `mod.rs`/`service.rs`, exported from `crates/services/src/lib.rs`.
 - New endpoint: handler in `crates/api/src/routes/`, wired into the matching `build_*_routes` function in `crates/api/src/lib.rs`, with `utoipa` annotations so it appears in the OpenAPI spec.
 
@@ -24,7 +24,7 @@ Most changes fit something the repo already does. Extend it rather than adding a
 | New inference backend | implement `InferenceProvider` (`crates/inference_providers/src/lib.rs`), validated and built by `create_external_provider` in `crates/services/src/inference_provider_pool/mod.rs`; `ProviderSource` is the closed list of backends |
 | New per-chunk streaming side effect (metrics, billing) | the `InterceptStream` wrapper in `crates/services/src/completions/mod.rs` |
 | New routing or placement policy | its own module beside `crates/services/src/inference_provider_pool/context_routing.rs`, not a flag inside the pool's `mod.rs` |
-| New state with a closed set of values | a Rust enum with a strict parser; see `.claude/rules/database.md` |
+| New state with a closed set of values | a Rust enum with a strict parser |
 | Many related parameters | a context struct, as `ProcessStreamContext` does in `crates/services/src/responses/service.rs` |
 
 A new mode flag, a `match` arm on a provider name inside shared code, or a second function that does what an existing one does usually means the change belongs in the existing seam. The pattern vocabulary (Adapter, Decorator, Strategy, Parameter Object) and code-smell names follow https://refactoring.guru/design-patterns and https://refactoring.guru/refactoring/smells.

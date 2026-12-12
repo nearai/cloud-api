@@ -8,7 +8,6 @@ A Rust-based cloud API for AI model inference and organization administration. P
 
 - **Rust** (latest stable version)
 - **Docker & Docker Compose** (for local development)
-- **PostgreSQL** (for production or local testing without Docker)
 
 ### Development Setup
 
@@ -32,31 +31,17 @@ A Rust-based cloud API for AI model inference and organization administration. P
    make dev
    ```
 
-   This automatically:
-   - Applies the cloud-platform schema through the compose `schema` service (needs Docker and the pinned image)
-   - Starts the API server on http://localhost:3000
+   This starts the API server on http://localhost:3000.
 
 For an end-to-end walkthrough — seeding an API key and
 exercising chat completions with `curl` — see
 [`docs/local-development.md`](docs/local-development.md).
 
-## Database schema
-
-The schema is owned by [nearai/cloud-platform](https://github.com/nearai/cloud-platform).
-cloud-api has no migrations and never migrates at startup. A schema change lands in
-cloud-platform first; this repo then bumps the image pin in
-`scripts/cloud-platform-schema.env`. `scripts/apply-schema.sh` applies the pinned schema to a
-local or test database; `make dev` applies it through the compose `schema` service. Deploys run
-`cloud-platform migrate` before cloud-api starts.
-
 ## Testing
 
 ### Prerequisites for Testing
 
-- PostgreSQL database running
-- The PostgreSQL user must be able to create the dedicated test database
 - [`cargo-nextest`](https://nexte.st/docs/installation/pre-built-binaries/) 0.9.98 or newer (`cargo install cargo-nextest --locked`)
-- Database must be accessible with the credentials specified in test configuration
 
 ### Run Tests
 
@@ -64,68 +49,12 @@ local or test database; `make dev` applies it through the compose `schema` servi
 # Run unit tests only
 make test-unit
 
-# Run integration/e2e tests only (requires database)
+# Run integration/e2e tests only
 make test-integration
 
 # Run both unit and integration tests
 make test
 ```
-
-### Test Database Setup
-
-Tests use the same environment variables as the main application (from `env.example`).
-If environment variables are not set, tests use sensible defaults for local testing.
-The nextest setup script creates `TEST_DATABASE_NAME` and applies the schema once before the
-E2E processes start.
-
-#### Option 1: Using Docker (Recommended)
-```bash
-# Start test database
-docker run --name test-postgres \
-  -e POSTGRES_PASSWORD=postgres \
-  -e POSTGRES_DB=platform_api \
-  -p 5432:5432 \
-  -d postgres:latest
-
-# Run tests with default values (or override with env vars)
-make test-integration
-
-# Or with custom database settings
-DATABASE_HOST=localhost \
-DATABASE_PORT=5432 \
-DATABASE_NAME=platform_api \
-TEST_DATABASE_NAME=platform_api_e2e \
-DATABASE_USERNAME=postgres \
-DATABASE_PASSWORD=postgres \
-make test-integration
-```
-
-#### Option 2: Using existing PostgreSQL
-Set these environment variables before running tests:
-```bash
-export DATABASE_HOST=localhost
-export DATABASE_PORT=5432
-export DATABASE_NAME=platform_api  # Database-crate integration tests
-export TEST_DATABASE_NAME=platform_api_e2e  # Use a dedicated test database
-export DATABASE_USERNAME=your_username
-export DATABASE_PASSWORD=your_password
-export DATABASE_TLS_ENABLED=false
-```
-
-`make test-integration` maps these connection values to the `PG*` variables
-used by database-crate integration tests. Explicit `PGHOST`, `PGPORT`,
-`PGDATABASE`, `PGUSER`, and `PGPASSWORD` values take precedence.
-
-#### Option 3: Using .env file
-Copy `env.example` to `.env` and configure your test database:
-```bash
-cp env.example .env
-# Edit .env with your database credentials
-make test-integration
-```
-
-The E2E helpers load `.env`; for non-default database-crate credentials, also
-export the variables shown in Option 2 before running the Make target.
 
 ### vLLM Integration Tests
 
@@ -197,7 +126,7 @@ For Jev and self-hosted decision models, see [System One integration](docs/jev-s
 
 Account, organization, workspace, API key, usage, credit transfer, billing, sign-in and
 access-token endpoints are served by cloud-platform at the same paths. This service answers
-them with `410 Gone` and a static body, without authentication or database access. The
+them with `410 Gone` and a static body, without authentication. The
 `/v1/files` endpoints are not registered and answer `404`.
 
 ### Stateless Responses

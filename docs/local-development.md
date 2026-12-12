@@ -21,21 +21,14 @@ real inference backends.
 ## 2. Bring up the stack
 
 ```bash
-# Postgres only — runs the API on the host so you get fast rebuilds.
-# Postgres only. `make dev` below also starts it and applies the schema.
-docker compose up -d postgres
-
 cp env.example .env
-# The defaults already match docker-compose.yml:
-#   POSTGRES_PRIMARY_APP_ID=postgres-test   ← already the default
 # CLOUD_PLATFORM_URL and CLOUD_PLATFORM_API_KEY_FILE are required: the
 # server authenticates every API key through cloud-platform.
 
 make dev
 ```
 
-`make dev` starts the compose Postgres, applies the cloud-platform schema through the compose
-`schema` service, and starts the API on `http://localhost:3000`. Useful endpoints once it's up:
+`make dev` runs the API on the host (fast rebuilds) on `http://localhost:3000`. Useful endpoints once it's up:
 
 | Path                          | Purpose                              |
 | ----------------------------- | ------------------------------------ |

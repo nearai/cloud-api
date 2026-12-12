@@ -20,7 +20,7 @@ When a security or kill-switch decision depends on data that failed to load (set
 
 - No blocking I/O or CPU-heavy work directly on the async runtime; use `spawn_blocking`.
 - Do not hold a `std::sync::Mutex` guard, or any lock, across `.await`.
-- Every outbound call (HTTP, database, inference provider) has a timeout.
+- Every outbound call (HTTP, inference provider) has a timeout.
 - Startup must not block on slow remote verification without a bound.
 - Caches need an invalidation story and protection against stampedes when many requests miss at once.
 
@@ -32,6 +32,6 @@ When a security or kill-switch decision depends on data that failed to load (set
 
 ## Rolling deploys
 
-Several releases run at once during a deploy, against the same database and clients. Anything the previous release reads must stay readable by it: wire formats, persisted JSON, enum serialization, API response shapes, and database schema (schema mechanics are in `.claude/rules/database.md`).
+Several releases run at once during a deploy, against the same clients. Anything the previous release reads must stay readable by it: wire formats, persisted JSON, enum serialization, and API response shapes.
 
 Before pushing, run the format, clippy, and dependency-guard commands listed under Commands in `CLAUDE.md`; CI runs the same ones.

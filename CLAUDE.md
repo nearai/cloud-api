@@ -12,40 +12,29 @@ This service runs in a Trusted Execution Environment, and customer trust depends
 
 Also: API keys and session tokens are SHA-256 hashed before storage, customer data is encrypted at rest and in transit, authentication flows use HTTPS/TLS, and secrets never go into the repository.
 
-## Database freeze
-
-**IMPORTANT: cloud-api has no migrations. Schema changes land in `nearai/cloud-platform` first, and this repo only bumps the pin in `scripts/cloud-platform-schema.env`. Do not change SQL, queries, or behavior of the code that moved to `nearai/cloud-platform` without the matching cloud-platform PR or an owner exception.** cloud-platform owns the schema; a change here alone silently diverges the two services until phase 2. The full rules and the frozen file list are in `.claude/rules/database.md`.
-
 ## Project overview
 
 NEAR AI Cloud API is a Rust multi-tenant AI inference platform running in a TEE:
 - **Data plane** (API key auth): OpenAI-compatible inference with streaming.
 
-Nothing under `/v1/admin` is served: it answers the generic `404`. Account, organization, workspace, API key, usage balance and history, credit transfer, billing cost, sign-in and access-token endpoints are served by cloud-platform at the same paths. Here they answer a static `410 Gone` (`routes::unsupported::removed_read_routes` and `removed_write_routes`) without authentication or database access. The Files endpoints (`/v1/files*`) are not registered and answer the generic `404`.
+Nothing under `/v1/admin` is served: it answers the generic `404`. Account, organization, workspace, API key, usage balance and history, credit transfer, billing cost, sign-in and access-token endpoints are served by cloud-platform at the same paths. Here they answer a static `410 Gone` (`routes::unsupported::removed_read_routes` and `removed_write_routes`) without authentication. The Files endpoints (`/v1/files*`) are not registered and answer the generic `404`.
 
 ## Commands
 
 ```bash
 cargo build
 cargo run --bin api                     # run the API server locally
-docker-compose up -d                    # local stack including PostgreSQL
+docker-compose up -d                    # local stack
 cargo fmt                               # format
 cargo fmt --all -- --check              # CI format check
 cargo clippy --all-targets --all-features -- -D warnings   # CI lint
 bash scripts/check_dep_guards.sh        # CI dependency guards
 cargo nextest run --lib --bins          # unit tests
-cargo test -p database --test patroni_failover   # failover regression (needs PostgreSQL)
 cargo nextest run --test integration_tests   # vLLM integration (needs a vLLM server)
-cargo nextest run -p api --test e2e_mock_cp  # mock cloud-platform e2e, no PostgreSQL (must be nextest: process-wide state)
+cargo nextest run -p api --test e2e_mock_cp  # mock cloud-platform e2e (must be nextest: process-wide state)
 python3 scripts/check_zdr_logging.py         # logging tripwire (CI lint)
 python3 -B -m unittest discover -s scripts/tests   # tests for the CI scripts
 python3 scripts/affected_crates.py --paths-file <file>   # crates a change reaches (CI test selection)
-```
-
-Local PostgreSQL for tests:
-
-```bash
-docker run --name test-postgres -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=platform_api -p 5432:5432 -d postgres:latest
 ```
 
 ## Architecture
@@ -56,7 +45,6 @@ Cargo workspace:
 crates/
 ├── api/                  # HTTP routes and server (Axum)
 ├── services/             # domain logic; each domain declares its traits in ports.rs
-├── database/             # repositories implementing those traits
 ├── cp_client/            # cloud-platform HTTP client and the adapters over its routes
 ├── config/               # environment-based configuration
 └── inference_providers/  # inference backend abstraction (vLLM and attested providers)
@@ -120,10 +108,6 @@ A client that goes away after the provider was sent its request is billed for wh
 
 A discovery server is polled (every 5 minutes by default). `GET /models` returns models and their endpoints, and the provider pool updates dynamically, so there are no hardcoded models: capacity scales as servers are added or removed and failed providers drop out. New requests are balanced round-robin; conversations use sticky routing.
 
-### Database
-
-PostgreSQL 16 with deadpool pooling and Patroni (automatic leader discovery, read-replica balancing). The schema is owned by `nearai/cloud-platform`: cloud-api never migrates at startup. `scripts/apply-schema.sh` applies the pinned schema to local and test databases. See `.claude/rules/database.md`.
-
 ### Configuration
 
 Static config: environment variables or a `.env` file (see `env.example`), structs in `crates/config/src/types.rs`, YAML templates in `config/`. Runtime-changeable config is served by cloud-platform in its runtime configuration and applied to registered setting keys: `.claude/rules/architecture.md`.
@@ -134,7 +118,7 @@ Structured logging with `tracing`; production runs at `info` with per-module lev
 
 ### External billing service
 
-Cloud API has no direct Stripe integration. Billing, credits and spend limits live in cloud-platform: Cloud API gets each request's credit decision from the platform's admission call and publishes usage records; it reads no limits from a database.
+Cloud API has no direct Stripe integration. Billing, credits and spend limits live in cloud-platform: Cloud API gets each request's credit decision from the platform's admission call and publishes usage records.
 
 ## Rules index
 
@@ -145,8 +129,7 @@ Each rule has one home; other files point to it rather than restating it.
 | `.claude/rules/privacy-logging.md` | `crates/**/*.rs` | what may and may not be logged; zero retention of request content on every outbound channel |
 | `.claude/rules/architecture.md` | `crates/**/*.rs` | layers, extending existing seams, errors, runtime config, file size |
 | `.claude/rules/rust-correctness.md` | `crates/**/*.rs` | panics, untrusted input, fail-closed, async, races, rolling deploys |
-| `.claude/rules/database.md` | `crates/database/**`, `ports.rs`, moved services and routes | database freeze, typed parsing vs migrations, migration mechanics, queries |
-| `.claude/rules/testing.md` | tests, `.config/nextest.toml` | tests that can fail, e2e isolation on a shared database |
+| `.claude/rules/testing.md` | tests, `.config/nextest.toml` | tests that can fail, e2e isolation |
 | `.claude/rules/ci-workflows.md` | `.github/**`, `scripts/**` | workflow trust boundaries, concurrency, required checks |
 | `REVIEW.md` | pull requests | severity, what to report and skip |
 
@@ -158,7 +141,6 @@ The list in `crates/api/src/openapi_deprecation.rs` marks operations as `depreca
 
 ## Troubleshooting
 
-- **Tests fail to connect to the database**: make sure PostgreSQL is on port 5432 with the `env.example` credentials (see the docker command above).
 - **vLLM integration tests fail**: set `VLLM_BASE_URL` (and `VLLM_API_KEY` if needed) and check the model is served.
-- **Server won't start**: check required variables in `env.example`, database connectivity, then the startup logs for the specific error.
+- **Server won't start**: check required variables in `env.example`, then the startup logs for the specific error.
 - **Model discovery not working**: check `MODEL_DISCOVERY_SERVER_URL` is reachable, `MODEL_DISCOVERY_API_KEY` is correct, and the response matches the expected schema.

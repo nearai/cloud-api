@@ -74,7 +74,7 @@ jobs:
           fi
 
       - name: Log in to Docker registry
-        uses: docker/login-action@d0b8297dd55199249f38268efae35fcb03f75aab
+        uses: docker/login-action@d07b870523fba3075ee6323a6332c990e4ec6017
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ vars.DOCKER_REGISTRY_USER }}

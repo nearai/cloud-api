@@ -263,7 +263,6 @@ async fn settle_privacy_usage(
     };
 
     record_usage_before_response(
-        app_state.usage_service.clone(),
         usage_request,
         endpoint.label(),
         identity.usage.clone(),

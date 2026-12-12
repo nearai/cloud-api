@@ -269,7 +269,6 @@ fn build_image_usage_request(
     reason = "Shared route helper returns a complete HTTP error response"
 )]
 pub(super) async fn record_usage_before_response(
-    usage_service: Arc<dyn services::usage::UsageServiceTrait + Send + Sync>,
     request: services::usage::RecordUsageServiceRequest,
     operation_label: &str,
     usage_ticket: Option<services::usage_sink::UsageTicket>,
@@ -312,7 +311,7 @@ pub(super) async fn record_usage_before_response(
             // The publish runs on its own task with its whole budget (topic retries, then the
             // spill queue, about 55 s); this limit bounds only how long the route waits. A
             // publish that fails outright inside the limit gets one more try.
-            services::usage_sink::execute(usage_service.as_ref(), &plan),
+            services::usage_sink::execute(&plan),
         )
         .await
         {
@@ -323,11 +322,10 @@ pub(super) async fn record_usage_before_response(
             // A published record keeps going on its own task past this limit (topic retries,
             // then the spill queue), so the response is delivered and its charge lands when
             // that publish ends; sending the same bytes again would only add a copy.
-            Err(_) if plan.is_publish() => {
+            Err(_) => {
                 services::usage_sink::count_still_publishing();
                 return Ok(());
             }
-            Err(_) => "timeout",
         };
         if attempt == 1 {
             tracing::warn!(

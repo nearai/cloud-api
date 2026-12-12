@@ -283,26 +283,20 @@ fn ticket_of(installed: &super::test_support::Installed) -> UsageTicket {
 }
 
 #[tokio::test]
-async fn with_no_destination_a_record_is_written_through_the_usage_service() {
+async fn with_no_destination_a_record_fails() {
     // No other test may install a destination meanwhile.
     let _guard = super::test_support::no_destination();
-    let usage = crate::test_utils::CapturingUsageService::new();
-    record(&usage, chat_request(ORG), None, "org/model")
-        .await
-        .unwrap();
-    assert_eq!(usage.get_requests().len(), 1);
+    assert!(record(chat_request(ORG), None, "org/model").await.is_err());
 }
 
 #[tokio::test]
-async fn a_record_is_published_as_its_requests_final_and_never_written() {
+async fn a_record_is_published_as_its_requests_final() {
     let installed = install_sink(1);
-    let usage = crate::test_utils::CapturingUsageService::new();
     let ticket = ticket_of(&installed);
     let mut watch = installed.router.watch(ticket.request_id());
-    record(&usage, chat_request(ORG), Some(ticket), "org/model")
+    record(chat_request(ORG), Some(ticket), "org/model")
         .await
         .unwrap();
-    assert!(usage.get_requests().is_empty());
     let sent = installed.sink.sent_to(Destination::Usage);
     assert_eq!(sent.len(), 1);
     let record = usage_of(&sent[0]);
@@ -315,34 +309,26 @@ async fn a_record_is_published_as_its_requests_final_and_never_written() {
 #[tokio::test]
 async fn a_record_without_an_admitted_request_or_for_another_org_fails() {
     let installed = install_sink(1);
-    let usage = crate::test_utils::CapturingUsageService::new();
-    assert!(record(&usage, chat_request(ORG), None, "org/model")
-        .await
-        .is_err());
+    assert!(record(chat_request(ORG), None, "org/model").await.is_err());
     let ticket = ticket_of(&installed);
-    assert!(record(
-        &usage,
-        chat_request(Uuid::new_v4()),
-        Some(ticket),
-        "org/model"
-    )
-    .await
-    .is_err());
+    assert!(
+        record(chat_request(Uuid::new_v4()), Some(ticket), "org/model")
+            .await
+            .is_err()
+    );
     assert!(installed.sink.sent_to(Destination::Usage).is_empty());
-    assert!(usage.get_requests().is_empty());
 }
 
 #[tokio::test]
 async fn a_plan_executed_twice_sends_identical_bytes() {
     let installed = install_sink(1);
-    let usage = crate::test_utils::CapturingUsageService::new();
     let planned = plan(chat_request(ORG), Some(ticket_of(&installed)), "org/model")
         .await
         .unwrap();
     installed.sink.fail_next_usage.store(1, Ordering::SeqCst);
     installed.sink.spill_down.store(true, Ordering::SeqCst);
-    assert!(execute(&usage, &planned).await.is_err());
-    assert!(execute(&usage, &planned).await.is_ok());
+    assert!(execute(&planned).await.is_err());
+    assert!(execute(&planned).await.is_ok());
     let offered: Vec<_> = installed
         .sink
         .offered
@@ -359,11 +345,9 @@ async fn a_plan_executed_twice_sends_identical_bytes() {
 #[tokio::test]
 async fn a_deferral_dropped_unsent_still_publishes_the_usage() {
     let installed = install_sink(1);
-    let usage = crate::test_utils::CapturingUsageService::new();
     let ticket = ticket_of(&installed);
     let (result, deferral) =
-        defer_usage(async { record(&usage, chat_request(ORG), Some(ticket), "org/model").await })
-            .await;
+        defer_usage(async { record(chat_request(ORG), Some(ticket), "org/model").await }).await;
     result.unwrap();
     assert!(installed.sink.sent().is_empty(), "held by the deferral");
     drop(deferral);
@@ -376,11 +360,10 @@ async fn a_deferral_dropped_unsent_still_publishes_the_usage() {
 #[tokio::test]
 async fn a_deferral_whose_caller_is_dropped_before_it_returns_still_publishes_the_usage() {
     let installed = install_sink(1);
-    let usage = crate::test_utils::CapturingUsageService::new();
     let ticket = ticket_of(&installed);
     {
         let caller = defer_usage(async {
-            let recorded = record(&usage, chat_request(ORG), Some(ticket), "org/model").await;
+            let recorded = record(chat_request(ORG), Some(ticket), "org/model").await;
             std::future::pending::<()>().await;
             recorded
         });
@@ -805,10 +788,9 @@ async fn a_signature_is_written_and_no_usage_record_carries_one() {
         .unwrap();
     assert_eq!(inner.0.lock().unwrap().len(), 1);
     assert_eq!(write_outcomes(&installed), vec![vec!["outcome:ok"]]);
-    let usage = crate::test_utils::CapturingUsageService::new();
     let mut request = chat_request(ORG);
     request.provider_request_id = Some("chat-p".into());
-    record(&usage, request, Some(ticket_of(&installed)), "org/model")
+    record(request, Some(ticket_of(&installed)), "org/model")
         .await
         .unwrap();
     let sent = installed.sink.sent_to(Destination::Usage);
@@ -868,12 +850,11 @@ async fn a_direct_write_is_counted_and_its_failure_is_returned() {
 async fn a_deferred_record_leaves_in_the_background_while_its_route_is_still_signing() {
     let installed = install_sink(1);
     let ticket = expect_signature(ORG, "chat-s").expect("a destination is installed");
-    let usage = crate::test_utils::CapturingUsageService::new();
     let mut request = chat_request(ORG);
     request.provider_request_id = Some("chat-s".into());
     let usage_ticket = ticket_of(&installed);
     let (result, deferral) =
-        defer_usage(async { record(&usage, request, Some(usage_ticket), "org/model").await }).await;
+        defer_usage(async { record(request, Some(usage_ticket), "org/model").await }).await;
     result.unwrap();
     installed.sink.delay_ms.store(200, Ordering::SeqCst);
     let started = std::time::Instant::now();
@@ -905,15 +886,9 @@ async fn a_route_limit_stops_the_wait_not_the_publish() {
     let installed = install_sink(5);
     // Every topic send outlives its bound, so the topic phase takes the whole retry budget.
     installed.sink.delay_ms.store(60_000, Ordering::SeqCst);
-    let usage = crate::test_utils::CapturingUsageService::new();
     let waited = tokio::time::timeout(
         std::time::Duration::from_secs(30),
-        record(
-            &usage,
-            chat_request(ORG),
-            Some(ticket_of(&installed)),
-            "org/model",
-        ),
+        record(chat_request(ORG), Some(ticket_of(&installed)), "org/model"),
     )
     .await;
     assert!(waited.is_err(), "the route stopped waiting");
@@ -934,14 +909,8 @@ async fn a_route_limit_stops_the_wait_not_the_publish() {
 async fn a_dropped_handler_still_publishes_its_final() {
     let installed = install_sink(1);
     installed.sink.delay_ms.store(100, Ordering::SeqCst);
-    let usage = crate::test_utils::CapturingUsageService::new();
     {
-        let handler = record(
-            &usage,
-            chat_request(ORG),
-            Some(ticket_of(&installed)),
-            "org/model",
-        );
+        let handler = record(chat_request(ORG), Some(ticket_of(&installed)), "org/model");
         // Polled until the record is taken and its publish started, then dropped.
         let _ = tokio::time::timeout(std::time::Duration::from_millis(10), handler).await;
     }
@@ -959,12 +928,10 @@ async fn a_pre_response_wait_never_shortens_the_publish_budget() {
     let installed = install_sink(5);
     installed.sink.delay_ms.store(11_000, Ordering::SeqCst);
     installed.sink.spill_fail_next.store(1, Ordering::SeqCst);
-    let usage = crate::test_utils::CapturingUsageService::new();
     let planned = plan(chat_request(ORG), Some(ticket_of(&installed)), "org/model")
         .await
         .unwrap();
-    let waited =
-        tokio::time::timeout(std::time::Duration::from_secs(5), execute(&usage, &planned)).await;
+    let waited = tokio::time::timeout(std::time::Duration::from_secs(5), execute(&planned)).await;
     assert!(waited.is_err(), "the route stopped waiting at its limit");
     crate::detached::join().await;
     let finals: Vec<_> = installed
@@ -999,19 +966,13 @@ async fn the_publishes_in_flight_are_recorded_without_labels() {
 #[tokio::test]
 async fn a_caller_dropped_during_the_release_publish_still_has_its_record_published_once() {
     let installed = install_sink(5);
-    let usage = crate::test_utils::CapturingUsageService::new();
     let ticket = ticket_of(&installed);
     let (result, deferral) =
-        defer_usage(async { record(&usage, chat_request(ORG), Some(ticket), "org/model").await })
-            .await;
+        defer_usage(async { record(chat_request(ORG), Some(ticket), "org/model").await }).await;
     result.unwrap();
     // The publish is still in flight when the caller leaves.
     installed.sink.delay_ms.store(200, Ordering::SeqCst);
-    let left = tokio::time::timeout(
-        std::time::Duration::from_millis(50),
-        deferral.release(&usage),
-    )
-    .await;
+    let left = tokio::time::timeout(std::time::Duration::from_millis(50), deferral.release()).await;
     assert!(left.is_err(), "the caller left during the publish");
     crate::detached::join().await;
     assert_eq!(
@@ -1024,19 +985,16 @@ async fn a_caller_dropped_during_the_release_publish_still_has_its_record_publis
 #[tokio::test]
 async fn a_nested_deferral_released_into_an_outer_one_is_sent_once() {
     let installed = install_sink(5);
-    let usage = crate::test_utils::CapturingUsageService::new();
     let ticket = ticket_of(&installed);
     let ((), outer) = defer_usage(async {
-        let (result, inner) = defer_usage(async {
-            record(&usage, chat_request(ORG), Some(ticket), "org/model").await
-        })
-        .await;
+        let (result, inner) =
+            defer_usage(async { record(chat_request(ORG), Some(ticket), "org/model").await }).await;
         result.unwrap();
         assert!(
             installed.sink.sent().is_empty(),
             "kept by the inner deferral"
         );
-        inner.release(&usage).await.unwrap();
+        inner.release().await.unwrap();
         assert!(
             installed.sink.sent().is_empty(),
             "kept by the outer deferral"
@@ -1051,15 +1009,12 @@ async fn a_nested_deferral_released_into_an_outer_one_is_sent_once() {
 #[tokio::test]
 async fn a_task_that_panics_before_release_with_a_ticket_held_publishes_once() {
     let installed = install_sink(5);
-    let usage = Arc::new(crate::test_utils::CapturingUsageService::new());
     let ticket = ticket_of(&installed);
     let signing = expect_signature(ORG, "chat-panic").expect("a queue is installed");
     let task = tokio::spawn(async move {
         let _signing = signing;
-        let (result, _deferral) = defer_usage(async {
-            record(usage.as_ref(), chat_request(ORG), Some(ticket), "org/model").await
-        })
-        .await;
+        let (result, _deferral) =
+            defer_usage(async { record(chat_request(ORG), Some(ticket), "org/model").await }).await;
         result.unwrap();
         panic!("the route failed before releasing the record");
     });

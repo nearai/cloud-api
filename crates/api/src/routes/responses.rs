@@ -1928,20 +1928,6 @@ mod tests {
 
     #[async_trait]
     impl UsageServiceTrait for CostLookupUsageService {
-        async fn record_usage(
-            &self,
-            _request: services::usage::RecordUsageServiceRequest,
-        ) -> Result<services::usage::UsageLogEntry, services::usage::UsageError> {
-            unimplemented!()
-        }
-
-        async fn check_can_use(
-            &self,
-            _organization_id: Uuid,
-        ) -> Result<services::usage::UsageCheckResult, services::usage::UsageError> {
-            unimplemented!()
-        }
-
         async fn get_costs_by_inference_ids(
             &self,
             organization_id: Uuid,

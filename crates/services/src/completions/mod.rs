@@ -10,7 +10,6 @@ use crate::models::ModelsRepository;
 use crate::responses::models::ResponseId;
 use crate::usage::{
     five_minute_cache_write_rate, CacheWriteBilling, RecordUsageServiceRequest, TextServiceTier,
-    UsageServiceTrait,
 };
 use inference_providers::{ChatMessage, MessageRole, SSEEvent, StreamChunk, StreamingResult};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -117,7 +116,6 @@ where
 {
     inner: S,
     attestation_service: Arc<dyn AttestationServiceTrait>,
-    usage_service: Arc<dyn UsageServiceTrait + Send + Sync>,
     metrics_service: Arc<dyn MetricsServiceTrait>,
     // IDs for usage tracking (database) and tracing
     request_id: Uuid,
@@ -457,7 +455,6 @@ where
         let last_finish_reason = self.last_finish_reason.clone();
         let last_error = self.last_error.clone();
         let response_id = self.response_id.clone();
-        let usage_service = self.usage_service.clone();
         let metrics_service = self.metrics_service.clone();
         let ttft_ms = self.ttft_ms;
 
@@ -580,7 +577,6 @@ where
                         &write_handle,
                         async move {
                             crate::usage_sink::record(
-                                usage_service.as_ref(),
                                 usage_request,
                                 usage_ticket,
                                 &model_name,
@@ -936,7 +932,6 @@ impl Drop for ConcurrentSlotGuard {
 pub struct CompletionServiceImpl {
     pub inference_provider_pool: Arc<InferenceProviderPool>,
     pub attestation_service: Arc<dyn AttestationServiceTrait>,
-    pub usage_service: Arc<dyn UsageServiceTrait + Send + Sync>,
     pub metrics_service: Arc<dyn MetricsServiceTrait>,
     pub models_repository: Arc<dyn ModelsRepository>,
     /// Cache of model resolution and of access decisions on unlisted models
@@ -1021,14 +1016,12 @@ impl CompletionServiceImpl {
     pub fn new(
         inference_provider_pool: Arc<InferenceProviderPool>,
         attestation_service: Arc<dyn AttestationServiceTrait>,
-        usage_service: Arc<dyn UsageServiceTrait + Send + Sync>,
         metrics_service: Arc<dyn MetricsServiceTrait>,
         models_repository: Arc<dyn ModelsRepository>,
     ) -> Self {
         Self {
             inference_provider_pool,
             attestation_service,
-            usage_service,
             metrics_service,
             models_repository,
             // Private until `with_model_resolve_cache` shares the one owned by
@@ -2056,7 +2049,6 @@ impl CompletionServiceImpl {
         let intercepted_stream = InterceptStream {
             inner: llm_stream,
             attestation_service: self.attestation_service.clone(),
-            usage_service: self.usage_service.clone(),
             metrics_service: self.metrics_service.clone(),
             request_id,
             organization_id,
@@ -2607,7 +2599,6 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
 
         // Record usage with model UUID
         // Note: TTFT doesn't apply to non-streaming (you get all tokens at once)
-        let usage_service = self.usage_service.clone();
         let workspace_id = request.workspace_id;
         let model_id = model.id;
         let input_tokens = response_with_bytes.response.usage.prompt_tokens;
@@ -2654,7 +2645,6 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
         // usage of a finished inference is recorded once either way. After the wait the
         // record goes where it would have gone without it.
         let (recorded, deferral) = crate::usage_sink::defer_usage(crate::usage_sink::record(
-            usage_service.as_ref(),
             RecordUsageServiceRequest {
                 input_tokens,
                 output_tokens,
@@ -2757,7 +2747,7 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
         }
 
         let recorded = match recorded {
-            Ok(()) => deferral.release(usage_service.as_ref()).await,
+            Ok(()) => deferral.release().await,
             Err(e) => Err(e),
         };
         recorded.map_err(|e| {
@@ -3096,8 +3086,10 @@ mod provider_attribution_tests;
 mod tests {
     use super::*;
     use crate::metrics::capturing::{CapturingMetricsService, MetricValue};
-    use crate::test_utils::{MockAttestationService, MockUsageService};
+    use crate::test_utils::MockAttestationService;
+    use crate::usage_sink::test_support::{install_sink, qty, total_input, Installed};
     use bytes::Bytes;
+    use cloud_platform_events::registry::Meter;
     use futures::{stream, StreamExt};
     use inference_providers::models::{
         ChatChoice, ChatCompletionChunk, ChatDelta, FinishReason, TokenUsage,
@@ -3161,7 +3153,6 @@ mod tests {
         InterceptStream {
             inner: stream::iter(events),
             attestation_service: Arc::new(MockAttestationService),
-            usage_service: Arc::new(MockUsageService),
             metrics_service: Arc::new(CapturingMetricsService::new()),
             request_id: Uuid::new_v4(),
             organization_id: Uuid::new_v4(),
@@ -3254,70 +3245,59 @@ mod tests {
         }
     }
 
-    async fn recorded_usage(
-        service: &crate::test_utils::CapturingUsageService,
-    ) -> Vec<crate::usage::RecordUsageServiceRequest> {
-        tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                let requests = service.get_requests();
-                if !requests.is_empty() {
-                    return requests;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("usage should be recorded")
+    /// Points `stream` at the destination `installed`, as a request of the test organization
+    /// admitted with one route candidate.
+    fn attach<S>(stream: &mut InterceptStream<S>, installed: &Installed)
+    where
+        S: Stream<Item = Result<SSEEvent, inference_providers::CompletionError>> + Unpin,
+    {
+        stream.organization_id = crate::usage_sink::test_support::ORG;
+        stream.usage_ticket = Some(crate::usage_sink::test_support::test_ticket(installed));
     }
 
     #[tokio::test]
     async fn streamed_usage_without_provider_id_is_recorded_once() {
-        use crate::test_utils::CapturingUsageService;
-
         for usage in [None, Some(TokenUsage::new(42, 11))] {
-            let service = Arc::new(CapturingUsageService::new());
+            let installed = install_sink(3);
             let mut event = usage_test_chunk(Some("hello world"), None, usage.clone(), None);
             if let Some(StreamChunk::Chat(chunk)) = event.chunk.as_mut() {
                 chunk.id.clear();
             }
             let mut stream = terminal_test_stream(vec![Ok(event)]);
-            stream.usage_service = service.clone();
+            attach(&mut stream, &installed);
             assert!(stream.next().await.unwrap().is_ok());
             drop(stream);
-            let requests = recorded_usage(&service).await;
+            let requests = installed.published().await;
             assert_eq!(requests.len(), 1);
             assert_eq!(
-                requests[0].input_tokens,
+                total_input(&requests[0]),
                 if usage.is_some() { 42 } else { 7 }
             );
             assert_eq!(
-                requests[0].output_tokens,
+                qty(&requests[0], Meter::OutputTokens),
                 if usage.is_some() { 11 } else { 2 }
             );
-            assert!(requests[0].provider_request_id.is_none());
-            assert!(requests[0].inference_id.is_some());
             assert_eq!(
-                requests[0].stop_reason,
-                Some(crate::usage::StopReason::ClientDisconnect)
+                requests[0].payload.stop_reason,
+                Some(cloud_platform_events::StopReason::ClientDisconnect)
             );
         }
     }
 
     #[tokio::test]
     async fn a_dropped_stream_counts_as_in_flight_before_its_write_runs() {
-        use crate::test_utils::CapturingUsageService;
-
-        let service = Arc::new(CapturingUsageService::new());
-        service
-            .stall_recording
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let installed = install_sink(3);
+        installed
+            .sink
+            .delay_ms
+            .store(60_000, std::sync::atomic::Ordering::SeqCst);
         let mut stream = terminal_test_stream(vec![Ok(usage_test_chunk(
             Some("hello"),
             None,
             Some(TokenUsage::new(42, 11)),
             None,
         ))]);
-        stream.usage_service = service;
+        attach(&mut stream, &installed);
         assert!(stream.next().await.unwrap().is_ok());
         drop(stream);
         // Counted synchronously by the drop itself, so a shutdown drain cannot miss it
@@ -3327,19 +3307,15 @@ mod tests {
 
     #[tokio::test]
     async fn a_stream_record_is_published_as_its_requests_final() {
-        use crate::test_utils::CapturingUsageService;
-
         let installed = crate::usage_sink::test_support::install_sink(3);
         let ticket = crate::usage_sink::test_support::test_ticket(&installed);
         let request_id = ticket.request_id();
-        let service = Arc::new(CapturingUsageService::new());
         let mut stream = terminal_test_stream(vec![Ok(usage_test_chunk(
             Some("hello"),
             None,
             Some(TokenUsage::new(42, 11)),
             None,
         ))]);
-        stream.usage_service = service.clone();
         stream.organization_id = crate::usage_sink::test_support::ORG;
         stream.usage_ticket = Some(ticket);
         assert!(stream.next().await.unwrap().is_ok());
@@ -3364,7 +3340,6 @@ mod tests {
         assert!(record.payload.admission.is_final);
         assert_eq!(record.payload.meters[0].qty, 42);
         assert_eq!(record.payload.meters[1].qty, 11);
-        assert!(service.get_requests().is_empty(), "exactly one writer");
     }
 
     /// A client that drops a stream before the provider sent anything is billed what its
@@ -3535,32 +3510,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_stream_record_keys_its_database_row_by_the_provider_id_when_no_destination_is_installed(
-    ) {
-        use crate::test_utils::CapturingUsageService;
-
-        let service = Arc::new(CapturingUsageService::new());
-        let mut stream = terminal_test_stream(vec![Ok(usage_test_chunk(
-            Some("hello"),
-            None,
-            Some(TokenUsage::new(42, 11)),
-            None,
-        ))]);
-        stream.usage_service = service.clone();
-        assert!(stream.next().await.unwrap().is_ok());
-        drop(stream);
-        let requests = recorded_usage(&service).await;
-        assert_eq!(
-            requests[0].inference_id,
-            Some(crate::usage::database_row_id("chat-usage-test"))
-        );
-    }
-
-    #[tokio::test]
     async fn partial_nonzero_usage_is_supplemented_after_more_output() {
-        use crate::test_utils::CapturingUsageService;
-
-        let service = Arc::new(CapturingUsageService::new());
+        let installed = install_sink(3);
         let mut stream = terminal_test_stream(vec![
             Ok(usage_test_chunk(
                 Some("abcd"),
@@ -3570,23 +3521,21 @@ mod tests {
             )),
             Ok(usage_test_chunk(Some("efghijklmnop"), None, None, None)),
         ]);
-        stream.usage_service = service.clone();
+        attach(&mut stream, &installed);
         assert!(stream.next().await.unwrap().is_ok());
         assert!(stream.next().await.unwrap().is_ok());
         drop(stream);
-        let requests = recorded_usage(&service).await;
+        let requests = installed.published().await;
         assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].input_tokens, 42);
-        assert_eq!(requests[0].output_tokens, 4);
-        assert_eq!(requests[0].cache_read_tokens, 30);
-        assert!(requests[0].avg_itl_ms.is_none());
+        assert_eq!(total_input(&requests[0]), 42);
+        assert_eq!(qty(&requests[0], Meter::OutputTokens), 4);
+        assert_eq!(qty(&requests[0], Meter::CachedInputTokens), 30);
+        assert!(requests[0].payload.itl_ms.is_none());
     }
 
     #[tokio::test]
     async fn final_usage_survives_disconnect_before_done_without_estimation() {
-        use crate::test_utils::CapturingUsageService;
-
-        let service = Arc::new(CapturingUsageService::new());
+        let installed = install_sink(3);
         let mut stream = terminal_test_stream(vec![
             Ok(usage_test_chunk(Some("abcdefghijklmnop"), None, None, None)),
             Ok(usage_test_chunk(
@@ -3597,58 +3546,38 @@ mod tests {
             )),
             Ok(terminal_control_event(b"data: [DONE]\n\n")),
         ]);
-        stream.usage_service = service.clone();
+        attach(&mut stream, &installed);
         assert!(stream.next().await.unwrap().is_ok());
         assert!(stream.next().await.unwrap().is_ok());
         drop(stream);
-        let requests = recorded_usage(&service).await;
+        let requests = installed.published().await;
         assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].output_tokens, 1);
+        assert_eq!(qty(&requests[0], Meter::OutputTokens), 1);
     }
 
     #[tokio::test]
     async fn incomplete_stream_records_estimated_usage() {
-        use crate::test_utils::CapturingUsageService;
-
-        let usage_service = Arc::new(CapturingUsageService::new());
+        let installed = install_sink(3);
         let metrics_service = Arc::new(CapturingMetricsService::new());
         let mut stream = terminal_test_stream(vec![
             Ok(usage_test_chunk(Some("hello"), None, None, None)),
             Ok(usage_test_chunk(Some("world"), Some("abc"), None, None)),
         ]);
-        stream.usage_service = usage_service.clone();
+        attach(&mut stream, &installed);
         stream.metrics_service = metrics_service.clone();
-        let organization_id = stream.organization_id;
-        let workspace_id = stream.workspace_id;
-        let api_key_id = stream.api_key_id;
-        let model_id = stream.model_id;
         assert!(stream.next().await.is_some());
         assert!(stream.next().await.is_some());
         drop(stream);
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let requests = usage_service.get_requests();
+        let requests = installed.usage_records();
         assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].input_tokens, 7);
-        assert_eq!(requests[0].output_tokens, 3);
-        assert_eq!(requests[0].cache_read_tokens, 0);
-        assert!(requests[0].cache_write.is_none());
-        assert_eq!(requests[0].profiled_cache_write_tokens, 0);
-        assert_eq!(requests[0].organization_id, organization_id);
-        assert_eq!(requests[0].workspace_id, workspace_id);
-        assert_eq!(requests[0].api_key_id, api_key_id);
-        assert_eq!(requests[0].model_id, model_id);
+        assert_eq!(total_input(&requests[0]), 7);
+        assert_eq!(qty(&requests[0], Meter::OutputTokens), 3);
+        assert_eq!(qty(&requests[0], Meter::CachedInputTokens), 0);
         assert_eq!(
-            requests[0].provider_request_id.as_deref(),
-            Some("chat-usage-test")
-        );
-        assert_eq!(
-            requests[0].inference_id,
-            Some(crate::usage::database_row_id("chat-usage-test"))
-        );
-        assert_eq!(
-            requests[0].stop_reason,
-            Some(crate::usage::StopReason::ClientDisconnect)
+            requests[0].payload.stop_reason,
+            Some(cloud_platform_events::StopReason::ClientDisconnect)
         );
         let metrics = metrics_service.get_metrics();
         let estimate_metrics: Vec<_> = metrics
@@ -3688,14 +3617,12 @@ mod tests {
         assert!(!metrics
             .iter()
             .any(|metric| metric.name == METRIC_LATENCY_DECODING_TIME));
-        assert!(requests[0].avg_itl_ms.is_none());
+        assert!(requests[0].payload.itl_ms.is_none());
     }
 
     #[tokio::test]
     async fn stream_with_provider_usage_records_exact_usage() {
-        use crate::test_utils::CapturingUsageService;
-
-        let usage_service = Arc::new(CapturingUsageService::new());
+        let installed = install_sink(3);
         let metrics_service = Arc::new(CapturingMetricsService::new());
         let mut stream = terminal_test_stream(vec![
             Ok(usage_test_chunk(Some("hello"), None, None, None)),
@@ -3706,20 +3633,20 @@ mod tests {
                 Some(FinishReason::Stop),
             )),
         ]);
-        stream.usage_service = usage_service.clone();
+        attach(&mut stream, &installed);
         stream.metrics_service = metrics_service.clone();
         let _ = stream.by_ref().collect::<Vec<_>>().await;
         assert_eq!(stream.observed_chunk_count, 2);
         drop(stream);
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let requests = usage_service.get_requests();
+        let requests = installed.usage_records();
         assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].input_tokens, 37);
-        assert_eq!(requests[0].output_tokens, 11);
+        assert_eq!(total_input(&requests[0]), 37);
+        assert_eq!(qty(&requests[0], Meter::OutputTokens), 11);
         assert_eq!(
-            requests[0].stop_reason,
-            Some(crate::usage::StopReason::Stop)
+            requests[0].payload.stop_reason,
+            Some(cloud_platform_events::StopReason::Stop)
         );
         assert!(metrics_service.get_metrics().iter().any(|metric| {
             metric.name == METRIC_TOKENS_INPUT && matches!(metric.value, MetricValue::Count(37))
@@ -3739,9 +3666,7 @@ mod tests {
 
     #[tokio::test]
     async fn stream_usage_after_terminal_choice_records_exact_usage() {
-        use crate::test_utils::CapturingUsageService;
-
-        let usage_service = Arc::new(CapturingUsageService::new());
+        let installed = install_sink(3);
         let mut stream = terminal_test_stream(vec![
             Ok(usage_test_chunk(
                 Some("done"),
@@ -3756,137 +3681,127 @@ mod tests {
                 None,
             )),
         ]);
-        stream.usage_service = usage_service.clone();
+        attach(&mut stream, &installed);
         let _ = stream.collect::<Vec<_>>().await;
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let requests = usage_service.get_requests();
+        let requests = installed.usage_records();
         assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].input_tokens, 37);
-        assert_eq!(requests[0].output_tokens, 11);
+        assert_eq!(total_input(&requests[0]), 37);
+        assert_eq!(qty(&requests[0], Meter::OutputTokens), 11);
         assert_eq!(
-            requests[0].stop_reason,
-            Some(crate::usage::StopReason::Stop)
+            requests[0].payload.stop_reason,
+            Some(cloud_platform_events::StopReason::Stop)
         );
     }
 
     #[tokio::test]
     async fn incomplete_stream_multibyte_output_uses_utf8_bytes() {
-        use crate::test_utils::CapturingUsageService;
-
-        let usage_service = Arc::new(CapturingUsageService::new());
+        let installed = install_sink(3);
         let content = "你好世界";
         let mut stream =
             terminal_test_stream(vec![Ok(usage_test_chunk(Some(content), None, None, None))]);
-        stream.usage_service = usage_service.clone();
+        attach(&mut stream, &installed);
         assert!(stream.next().await.is_some());
         drop(stream);
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let requests = usage_service.get_requests();
+        let requests = installed.usage_records();
         assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].input_tokens, 7);
+        assert_eq!(total_input(&requests[0]), 7);
         assert_eq!(
-            requests[0].output_tokens,
-            estimate_tokens_from_bytes(content.len()) as i32
+            qty(&requests[0], Meter::OutputTokens),
+            estimate_tokens_from_bytes(content.len()) as u64
         );
         assert_eq!(
-            requests[0].stop_reason,
-            Some(crate::usage::StopReason::ClientDisconnect)
+            requests[0].payload.stop_reason,
+            Some(cloud_platform_events::StopReason::ClientDisconnect)
         );
     }
 
     #[tokio::test]
     async fn stream_provider_error_after_content_bills_the_input_estimate() {
-        use crate::test_utils::CapturingUsageService;
-
-        let usage_service = Arc::new(CapturingUsageService::new());
+        let installed = install_sink(3);
         let mut stream = terminal_test_stream(vec![
             Ok(usage_test_chunk(Some("partial output"), None, None, None)),
             Err(inference_providers::CompletionError::CompletionError(
                 "provider failed".to_string(),
             )),
         ]);
-        stream.usage_service = usage_service.clone();
+        attach(&mut stream, &installed);
         assert!(stream.next().await.is_some());
         assert!(stream.next().await.unwrap().is_err());
         drop(stream);
         tokio::time::sleep(Duration::from_millis(100)).await;
 
         // The provider had answered: the input estimate is billed whatever cut the stream.
-        let requests = usage_service.get_requests();
+        let requests = installed.usage_records();
         assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].input_tokens, 7);
+        assert_eq!(total_input(&requests[0]), 7);
         assert_eq!(
-            requests[0].stop_reason,
-            Some(crate::usage::StopReason::ProviderError)
+            requests[0].payload.stop_reason,
+            Some(cloud_platform_events::StopReason::ProviderError)
         );
     }
 
     #[tokio::test]
     async fn incomplete_stream_estimate_kill_switch_keeps_the_input_estimate() {
-        use crate::test_utils::CapturingUsageService;
-
-        let usage_service = Arc::new(CapturingUsageService::new());
+        let installed = install_sink(3);
         let mut stream =
             terminal_test_stream(vec![Ok(usage_test_chunk(Some("hello"), None, None, None))]);
-        stream.usage_service = usage_service.clone();
+        attach(&mut stream, &installed);
         stream.usage_estimate_incomplete_streams = false;
         assert!(stream.next().await.is_some());
         drop(stream);
         tokio::time::sleep(Duration::from_millis(100)).await;
         // Only the output estimate is switched off: the input the provider took is billed.
-        let requests = usage_service.get_requests();
+        let requests = installed.usage_records();
         assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].input_tokens, 7);
-        assert_eq!(requests[0].output_tokens, 0);
+        assert_eq!(total_input(&requests[0]), 7);
+        assert_eq!(qty(&requests[0], Meter::OutputTokens), 0);
     }
 
     #[tokio::test]
     async fn stream_provider_error_after_role_only_chunk_bills_the_input_estimate() {
-        use crate::test_utils::CapturingUsageService;
-
-        let usage_service = Arc::new(CapturingUsageService::new());
+        let installed = install_sink(3);
         let mut stream = terminal_test_stream(vec![
             Ok(usage_test_chunk(None, None, None, None)),
             Err(inference_providers::CompletionError::CompletionError(
                 "provider failed".to_string(),
             )),
         ]);
-        stream.usage_service = usage_service.clone();
+        attach(&mut stream, &installed);
         assert!(stream.next().await.is_some());
         assert!(stream.next().await.unwrap().is_err());
         drop(stream);
         tokio::time::sleep(Duration::from_millis(100)).await;
 
         // The provider had answered: the input estimate is billed whatever cut the stream.
-        let requests = usage_service.get_requests();
+        let requests = installed.usage_records();
         assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].input_tokens, 7);
+        assert_eq!(total_input(&requests[0]), 7);
         assert_eq!(
-            requests[0].stop_reason,
-            Some(crate::usage::StopReason::ProviderError)
+            requests[0].payload.stop_reason,
+            Some(cloud_platform_events::StopReason::ProviderError)
         );
     }
 
     #[tokio::test]
     async fn incomplete_stream_role_only_chunk_records_zero_output() {
-        use crate::test_utils::CapturingUsageService;
-
-        let usage_service = Arc::new(CapturingUsageService::new());
+        let installed = install_sink(3);
         let mut stream = terminal_test_stream(vec![Ok(usage_test_chunk(None, None, None, None))]);
-        stream.usage_service = usage_service.clone();
+        attach(&mut stream, &installed);
         assert!(stream.next().await.is_some());
         drop(stream);
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let requests = usage_service.get_requests();
+        let requests = installed.usage_records();
         assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].input_tokens, 7);
-        assert_eq!(requests[0].output_tokens, 0);
+        assert_eq!(total_input(&requests[0]), 7);
+        assert_eq!(qty(&requests[0], Meter::OutputTokens), 0);
         assert_eq!(
-            requests[0].stop_reason,
-            Some(crate::usage::StopReason::ClientDisconnect)
+            requests[0].payload.stop_reason,
+            Some(cloud_platform_events::StopReason::ClientDisconnect)
         );
     }
 
@@ -3929,9 +3844,7 @@ mod tests {
 
     #[tokio::test]
     async fn completed_stream_with_partial_start_usage_records_incomplete() {
-        use crate::test_utils::CapturingUsageService;
-
-        let usage_service = Arc::new(CapturingUsageService::new());
+        let installed = install_sink(3);
         let metrics_service = Arc::new(CapturingMetricsService::new());
         let mut stream = terminal_test_stream(vec![
             Ok(usage_test_chunk(
@@ -3942,18 +3855,18 @@ mod tests {
             )),
             Ok(usage_test_chunk(Some("hello world"), None, None, None)),
         ]);
-        stream.usage_service = usage_service.clone();
+        attach(&mut stream, &installed);
         stream.metrics_service = metrics_service.clone();
         let _ = stream.collect::<Vec<_>>().await;
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let requests = usage_service.get_requests();
+        let requests = installed.usage_records();
         assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].input_tokens, 42);
-        assert_eq!(requests[0].output_tokens, 2);
+        assert_eq!(total_input(&requests[0]), 42);
+        assert_eq!(qty(&requests[0], Meter::OutputTokens), 2);
         assert_eq!(
-            requests[0].stop_reason,
-            Some(crate::usage::StopReason::Incomplete)
+            requests[0].payload.stop_reason,
+            Some(cloud_platform_events::StopReason::Incomplete)
         );
         assert_eq!(
             metrics_service
@@ -3967,30 +3880,26 @@ mod tests {
 
     #[tokio::test]
     async fn incomplete_stream_completed_without_usage_records_incomplete() {
-        use crate::test_utils::CapturingUsageService;
-
-        let usage_service = Arc::new(CapturingUsageService::new());
+        let installed = install_sink(3);
         let mut stream =
             terminal_test_stream(vec![Ok(usage_test_chunk(Some("hello"), None, None, None))]);
-        stream.usage_service = usage_service.clone();
+        attach(&mut stream, &installed);
         let _ = stream.collect::<Vec<_>>().await;
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let requests = usage_service.get_requests();
+        let requests = installed.usage_records();
         assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].input_tokens, 7);
-        assert_eq!(requests[0].output_tokens, 1);
+        assert_eq!(total_input(&requests[0]), 7);
+        assert_eq!(qty(&requests[0], Meter::OutputTokens), 1);
         assert_eq!(
-            requests[0].stop_reason,
-            Some(crate::usage::StopReason::Incomplete)
+            requests[0].payload.stop_reason,
+            Some(cloud_platform_events::StopReason::Incomplete)
         );
     }
 
     #[tokio::test]
     async fn stream_tool_call_only_chunk_counts_output() {
-        use crate::test_utils::CapturingUsageService;
-
-        let usage_service = Arc::new(CapturingUsageService::new());
+        let installed = install_sink(3);
         let mut event = usage_test_chunk(None, None, None, None);
         if let Some(StreamChunk::Chat(chunk)) = &mut event.chunk {
             chunk.choices[0].delta.as_mut().unwrap().tool_calls =
@@ -4006,18 +3915,18 @@ mod tests {
                 }]);
         }
         let mut stream = terminal_test_stream(vec![Ok(event)]);
-        stream.usage_service = usage_service.clone();
+        attach(&mut stream, &installed);
         assert!(stream.next().await.is_some());
         drop(stream);
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let requests = usage_service.get_requests();
+        let requests = installed.usage_records();
         assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].input_tokens, 7);
-        assert_eq!(requests[0].output_tokens, 5);
+        assert_eq!(total_input(&requests[0]), 7);
+        assert_eq!(qty(&requests[0], Meter::OutputTokens), 5);
         assert_eq!(
-            requests[0].stop_reason,
-            Some(crate::usage::StopReason::ClientDisconnect)
+            requests[0].payload.stop_reason,
+            Some(cloud_platform_events::StopReason::ClientDisconnect)
         );
     }
 
@@ -4138,14 +4047,17 @@ mod tests {
 
     #[tokio::test]
     async fn stream_without_chat_chunks_records_no_usage() {
-        use crate::test_utils::CapturingUsageService;
-
-        let usage_service = Arc::new(CapturingUsageService::new());
+        let installed = install_sink(3);
         let mut stream = terminal_test_stream(vec![]);
-        stream.usage_service = usage_service.clone();
+        attach(&mut stream, &installed);
         let _ = stream.collect::<Vec<_>>().await;
         tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(usage_service.get_requests().is_empty());
+        // Nothing was billed: the request closes without a charge.
+        assert!(installed
+            .usage_records()
+            .iter()
+            .all(|record| record.payload.status
+                == cloud_platform_events::registry::UsageStatus::NotBilled));
     }
 
     #[test]
@@ -4162,9 +4074,7 @@ mod tests {
 
     #[tokio::test]
     async fn stream_with_partial_start_usage_estimates_output() {
-        use crate::test_utils::CapturingUsageService;
-
-        let usage_service = Arc::new(CapturingUsageService::new());
+        let installed = install_sink(3);
         let metrics_service = Arc::new(CapturingMetricsService::new());
         let mut stream = terminal_test_stream(vec![
             Ok(usage_test_chunk(
@@ -4175,23 +4085,23 @@ mod tests {
             )),
             Ok(usage_test_chunk(Some("hello world"), None, None, None)),
         ]);
-        stream.usage_service = usage_service.clone();
+        attach(&mut stream, &installed);
         stream.metrics_service = metrics_service.clone();
         assert!(stream.next().await.is_some());
         assert!(stream.next().await.is_some());
         drop(stream);
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let requests = usage_service.get_requests();
+        let requests = installed.usage_records();
         assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].input_tokens, 42);
-        assert_eq!(requests[0].output_tokens, 2);
-        assert_eq!(requests[0].cache_read_tokens, 30);
+        assert_eq!(total_input(&requests[0]), 42);
+        assert_eq!(qty(&requests[0], Meter::OutputTokens), 2);
+        assert_eq!(qty(&requests[0], Meter::CachedInputTokens), 30);
         assert_eq!(
-            requests[0].stop_reason,
-            Some(crate::usage::StopReason::ClientDisconnect)
+            requests[0].payload.stop_reason,
+            Some(cloud_platform_events::StopReason::ClientDisconnect)
         );
-        assert!(requests[0].avg_itl_ms.is_none());
+        assert!(requests[0].payload.itl_ms.is_none());
         assert_eq!(
             metrics_service
                 .get_metrics()
@@ -4204,9 +4114,7 @@ mod tests {
 
     #[tokio::test]
     async fn stream_with_partial_start_usage_and_final_usage_records_exact_usage() {
-        use crate::test_utils::CapturingUsageService;
-
-        let usage_service = Arc::new(CapturingUsageService::new());
+        let installed = install_sink(3);
         let metrics_service = Arc::new(CapturingMetricsService::new());
         let mut stream = terminal_test_stream(vec![
             Ok(usage_test_chunk(
@@ -4223,19 +4131,19 @@ mod tests {
                 Some(FinishReason::Stop),
             )),
         ]);
-        stream.usage_service = usage_service.clone();
+        attach(&mut stream, &installed);
         stream.metrics_service = metrics_service.clone();
         let _ = stream.by_ref().collect::<Vec<_>>().await;
         drop(stream);
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let requests = usage_service.get_requests();
+        let requests = installed.usage_records();
         assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].input_tokens, 42);
-        assert_eq!(requests[0].output_tokens, 11);
+        assert_eq!(total_input(&requests[0]), 42);
+        assert_eq!(qty(&requests[0], Meter::OutputTokens), 11);
         assert_eq!(
-            requests[0].stop_reason,
-            Some(crate::usage::StopReason::Stop)
+            requests[0].payload.stop_reason,
+            Some(cloud_platform_events::StopReason::Stop)
         );
         assert!(!metrics_service
             .get_metrics()
@@ -4245,9 +4153,7 @@ mod tests {
 
     #[tokio::test]
     async fn stream_with_partial_start_usage_kill_switch_keeps_provider_usage() {
-        use crate::test_utils::CapturingUsageService;
-
-        let usage_service = Arc::new(CapturingUsageService::new());
+        let installed = install_sink(3);
         let mut stream = terminal_test_stream(vec![
             Ok(usage_test_chunk(
                 None,
@@ -4257,22 +4163,21 @@ mod tests {
             )),
             Ok(usage_test_chunk(Some("hello world"), None, None, None)),
         ]);
-        stream.usage_service = usage_service.clone();
+        attach(&mut stream, &installed);
         stream.usage_estimate_incomplete_streams = false;
         assert!(stream.next().await.is_some());
         assert!(stream.next().await.is_some());
         drop(stream);
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let requests = usage_service.get_requests();
+        let requests = installed.usage_records();
         assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].input_tokens, 42);
-        assert_eq!(requests[0].output_tokens, 0);
+        assert_eq!(total_input(&requests[0]), 42);
+        assert_eq!(qty(&requests[0], Meter::OutputTokens), 0);
     }
 
     #[tokio::test]
     async fn interrupted_stream_bills_observed_usage_against_its_reservation() {
-        use crate::test_utils::CapturingUsageService;
         use crate::usage::StopReason;
 
         for reason in [
@@ -4280,7 +4185,7 @@ mod tests {
             StopReason::ProviderError,
             StopReason::ClientDisconnect,
         ] {
-            let usage = Arc::new(CapturingUsageService::new());
+            let installed = install_sink(3);
             let chunk = serde_json::from_value(serde_json::json!({
                 "id":"chat_partial", "object":"chat.completion.chunk", "created":0,
                 "model":"test-model", "choices":[],
@@ -4299,7 +4204,7 @@ mod tests {
                 )));
             }
             let mut stream = terminal_test_stream(events);
-            stream.usage_service = usage.clone();
+            attach(&mut stream, &installed);
             assert!(stream.next().await.unwrap().is_ok());
             if reason != StopReason::ClientDisconnect {
                 while stream.next().await.is_some() {}
@@ -4307,20 +4212,24 @@ mod tests {
             drop(stream);
 
             tokio::time::timeout(Duration::from_secs(2), async {
-                while usage.get_requests().is_empty() {
+                while installed.usage_records().is_empty() {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             })
             .await
             .expect("observed usage must be billed even without a terminal event");
-            let records = usage.get_requests();
+            let records = installed.usage_records();
             assert_eq!(records.len(), 1);
             let recorded = &records[0];
-            assert_eq!(recorded.input_tokens, 10);
-            assert_eq!(recorded.output_tokens, 5);
-            assert_eq!(recorded.cache_read_tokens, 2);
-            assert_eq!(recorded.profiled_cache_write_tokens, 3);
-            assert_eq!(recorded.stop_reason, Some(reason));
+            assert_eq!(total_input(recorded), 10);
+            assert_eq!(qty(recorded, Meter::OutputTokens), 5);
+            assert_eq!(qty(recorded, Meter::CachedInputTokens), 2);
+            let expected = match reason {
+                StopReason::Incomplete => cloud_platform_events::StopReason::Incomplete,
+                StopReason::ProviderError => cloud_platform_events::StopReason::ProviderError,
+                _ => cloud_platform_events::StopReason::ClientDisconnect,
+            };
+            assert_eq!(recorded.payload.stop_reason, Some(expected));
         }
     }
 
@@ -4430,7 +4339,6 @@ mod tests {
     async fn test_intercept_stream_metrics() {
         let metrics_service = Arc::new(CapturingMetricsService::new());
         let attestation_service = Arc::new(MockAttestationService);
-        let usage_service = Arc::new(MockUsageService);
 
         let organization_id = Uuid::new_v4();
         let workspace_id = Uuid::new_v4();
@@ -4500,7 +4408,6 @@ mod tests {
         let mut intercept_stream = InterceptStream {
             inner: stream,
             attestation_service,
-            usage_service,
             metrics_service: metrics_service.clone(),
             request_id: Uuid::new_v4(),
             organization_id,
@@ -4643,10 +4550,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_intercept_stream_emits_cache_hit_metrics() {
-        use crate::test_utils::CapturingUsageService;
-
         let metrics_service = Arc::new(CapturingMetricsService::new());
-        let usage_service = Arc::new(CapturingUsageService::new());
+        let installed = install_sink(3);
         let now = Instant::now();
         // prompt=10, of which 7 were prefix-cache hits -> 70% hit rate.
         let usage_chunk = SSEEvent {
@@ -4687,10 +4592,9 @@ mod tests {
         let intercept_stream = InterceptStream {
             inner: stream,
             attestation_service: Arc::new(MockAttestationService),
-            usage_service: usage_service.clone(),
             metrics_service: metrics_service.clone(),
             request_id: Uuid::new_v4(),
-            organization_id: Uuid::new_v4(),
+            organization_id: crate::usage_sink::test_support::ORG,
             workspace_id: Uuid::new_v4(),
             api_key_id: Uuid::new_v4(),
             model_id: Uuid::new_v4(),
@@ -4718,7 +4622,7 @@ mod tests {
             v4_saw_end: false,
             v4_saw_abort: false,
             response_id: None,
-            usage_ticket: None,
+            usage_ticket: Some(crate::usage_sink::test_support::test_ticket(&installed)),
             model_name: "test-model".to_string(),
             last_finish_reason: None,
             last_error: None,
@@ -4752,24 +4656,17 @@ mod tests {
             MetricValue::Histogram(v) => assert!((v - 70.0).abs() < 1e-9, "hit rate = {v}"),
             _ => panic!("cache.hit_rate should be a histogram"),
         }
-        let requests = usage_service.get_requests();
+        let requests = installed.usage_records();
         assert_eq!(requests.len(), 1);
-        let cache_write = requests[0]
-            .cache_write
-            .expect("cache write should be billed");
-        assert_eq!(cache_write.tokens, 2);
-        assert_eq!(cache_write.cost_per_token, 125);
+        assert_eq!(qty(&requests[0], Meter::CacheWriteTokens), 2);
     }
 
     #[tokio::test]
     async fn test_intercept_stream_captures_ttft_and_itl() {
-        use crate::test_utils::CapturingUsageService;
-
         let metrics_service = Arc::new(CapturingMetricsService::new());
         let attestation_service = Arc::new(MockAttestationService);
-        let usage_service = Arc::new(CapturingUsageService::new());
+        let installed = install_sink(3);
 
-        let organization_id = Uuid::new_v4();
         let workspace_id = Uuid::new_v4();
         let api_key_id = Uuid::new_v4();
         let model_id = Uuid::new_v4();
@@ -4857,10 +4754,9 @@ mod tests {
         let intercept_stream = InterceptStream {
             inner: stream,
             attestation_service,
-            usage_service: usage_service.clone(),
             metrics_service: metrics_service.clone(),
             request_id: Uuid::new_v4(),
-            organization_id,
+            organization_id: crate::usage_sink::test_support::ORG,
             workspace_id,
             api_key_id,
             model_id,
@@ -4888,7 +4784,7 @@ mod tests {
             v4_saw_end: false,
             v4_saw_abort: false,
             response_id: None,
-            usage_ticket: None,
+            usage_ticket: Some(crate::usage_sink::test_support::test_ticket(&installed)),
             model_name: "test-model".to_string(),
             last_finish_reason: None,
             last_error: None,
@@ -4911,27 +4807,27 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
 
         // Verify usage was recorded with latency metrics
-        let requests = usage_service.get_requests();
+        let requests = installed.usage_records();
         assert_eq!(requests.len(), 1, "Expected exactly one usage request");
 
         let req = &requests[0];
-        assert_eq!(req.input_tokens, 10);
-        assert_eq!(req.output_tokens, 20);
+        assert_eq!(total_input(req), 10);
+        assert_eq!(qty(req, Meter::OutputTokens), 20);
 
         // TTFT should be captured (>= 50ms since we set start_time 50ms in the past)
         assert!(
-            req.ttft_ms.is_some(),
+            req.payload.ttft_ms.is_some(),
             "TTFT should be captured for streaming"
         );
         assert!(
-            req.ttft_ms.unwrap() >= 50,
+            req.payload.ttft_ms.unwrap() >= 50,
             "TTFT should be at least 50ms, got {:?}",
-            req.ttft_ms
+            req.payload.ttft_ms
         );
 
         // ITL should be captured (we had 2 chunks after first token)
         assert!(
-            req.avg_itl_ms.is_some(),
+            req.payload.itl_ms.is_some(),
             "avg_itl_ms should be captured for streaming with multiple chunks"
         );
     }
@@ -4948,13 +4844,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_intercept_stream_single_chunk_no_itl() {
-        use crate::test_utils::CapturingUsageService;
-
         let metrics_service = Arc::new(CapturingMetricsService::new());
         let attestation_service = Arc::new(MockAttestationService);
-        let usage_service = Arc::new(CapturingUsageService::new());
+        let installed = install_sink(3);
 
-        let organization_id = Uuid::new_v4();
         let workspace_id = Uuid::new_v4();
         let api_key_id = Uuid::new_v4();
         let model_id = Uuid::new_v4();
@@ -4999,10 +4892,9 @@ mod tests {
         let intercept_stream = InterceptStream {
             inner: stream,
             attestation_service,
-            usage_service: usage_service.clone(),
             metrics_service: metrics_service.clone(),
             request_id: Uuid::new_v4(),
-            organization_id,
+            organization_id: crate::usage_sink::test_support::ORG,
             workspace_id,
             api_key_id,
             model_id,
@@ -5030,7 +4922,7 @@ mod tests {
             v4_saw_end: false,
             v4_saw_abort: false,
             response_id: None,
-            usage_ticket: None,
+            usage_ticket: Some(crate::usage_sink::test_support::test_ticket(&installed)),
             model_name: "test-model".to_string(),
             last_finish_reason: None,
             last_error: None,
@@ -5049,17 +4941,17 @@ mod tests {
         let _ = intercept_stream.collect::<Vec<_>>().await;
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let requests = usage_service.get_requests();
+        let requests = installed.usage_records();
         assert_eq!(requests.len(), 1);
 
         let req = &requests[0];
         // TTFT should still be captured
-        assert!(req.ttft_ms.is_some(), "TTFT should be captured");
+        assert!(req.payload.ttft_ms.is_some(), "TTFT should be captured");
         // ITL should be None since there's only one chunk (no inter-token gaps)
         assert!(
-            req.avg_itl_ms.is_none(),
+            req.payload.itl_ms.is_none(),
             "avg_itl_ms should be None for single chunk, got {:?}",
-            req.avg_itl_ms
+            req.payload.itl_ms
         );
     }
 
@@ -5071,7 +4963,6 @@ mod tests {
         {
             let metrics_service = Arc::new(CapturingMetricsService::new());
             let attestation_service = Arc::new(MockAttestationService);
-            let usage_service = Arc::new(MockUsageService);
 
             let stream =
                 stream::iter::<Vec<Result<SSEEvent, inference_providers::CompletionError>>>(vec![]);
@@ -5079,7 +4970,6 @@ mod tests {
             let _intercept_stream = InterceptStream {
                 inner: stream,
                 attestation_service,
-                usage_service,
                 metrics_service,
                 request_id: Uuid::new_v4(),
                 organization_id: Uuid::new_v4(),
@@ -6632,7 +6522,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_intercept_stream_v4_end_stores_signature_and_records_stop() {
-        let usage_service = Arc::new(crate::test_utils::CapturingUsageService::new());
+        let installed = install_sink(3);
         let attestation = Arc::new(SpyAttestationService::new());
         let mut stream = terminal_test_stream(vec![
             Ok(v4_sse_chunk(
@@ -6648,7 +6538,7 @@ mod tests {
             Ok(terminal_control_event(b"data: [DONE]\n")),
             Ok(terminal_control_event(b"\n")),
         ]);
-        stream.usage_service = usage_service.clone();
+        attach(&mut stream, &installed);
         stream.attestation_service = attestation.clone();
         stream.attestation_supported = true;
         stream.is_e2ee_v4 = true;
@@ -6656,10 +6546,10 @@ mod tests {
         let items: Vec<_> = stream.collect().await;
         assert!(items.iter().all(Result::is_ok));
 
-        let recorded = recorded_usage(&usage_service).await;
+        let recorded = installed.published().await;
         assert_eq!(
-            recorded[0].stop_reason,
-            Some(crate::usage::StopReason::Stop)
+            recorded[0].payload.stop_reason,
+            Some(cloud_platform_events::StopReason::Stop)
         );
         assert_eq!(
             attestation.stored_stream_ids.lock().unwrap().as_slice(),
@@ -6670,7 +6560,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_intercept_stream_v4_abort_skips_signature_and_records_provider_error() {
-        let usage_service = Arc::new(crate::test_utils::CapturingUsageService::new());
+        let installed = install_sink(3);
         let attestation = Arc::new(SpyAttestationService::new());
         let mut stream = terminal_test_stream(vec![
             Ok(v4_sse_chunk(
@@ -6686,7 +6576,7 @@ mod tests {
             Ok(terminal_control_event(b"data: [DONE]\n")),
             Ok(terminal_control_event(b"\n")),
         ]);
-        stream.usage_service = usage_service.clone();
+        attach(&mut stream, &installed);
         stream.attestation_service = attestation.clone();
         stream.attestation_supported = true;
         stream.is_e2ee_v4 = true;
@@ -6694,10 +6584,10 @@ mod tests {
         let items: Vec<_> = stream.collect().await;
         assert!(items.iter().all(Result::is_ok));
 
-        let recorded = recorded_usage(&usage_service).await;
+        let recorded = installed.published().await;
         assert_eq!(
-            recorded[0].stop_reason,
-            Some(crate::usage::StopReason::ProviderError)
+            recorded[0].payload.stop_reason,
+            Some(cloud_platform_events::StopReason::ProviderError)
         );
         assert!(
             attestation.stored_stream_ids.lock().unwrap().is_empty(),
@@ -6712,7 +6602,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_intercept_stream_v4_done_without_encrypted_end_releases_pin_and_keeps_usage() {
-        let usage_service = Arc::new(crate::test_utils::CapturingUsageService::new());
+        let installed = install_sink(3);
         let attestation = Arc::new(SpyAttestationService::new());
         let mut stream = terminal_test_stream(vec![
             Ok(v4_sse_chunk(
@@ -6723,7 +6613,7 @@ mod tests {
             Ok(terminal_control_event(b"data: [DONE]\n")),
             Ok(terminal_control_event(b"\n")),
         ]);
-        stream.usage_service = usage_service.clone();
+        attach(&mut stream, &installed);
         stream.attestation_service = attestation.clone();
         stream.attestation_supported = true;
         stream.is_e2ee_v4 = true;
@@ -6731,13 +6621,13 @@ mod tests {
         let items: Vec<_> = stream.collect().await;
         assert!(items.iter().all(Result::is_ok));
 
-        let recorded = recorded_usage(&usage_service).await;
+        let recorded = installed.published().await;
         assert_eq!(recorded.len(), 1);
-        assert_eq!(recorded[0].input_tokens, 11);
-        assert_eq!(recorded[0].output_tokens, 4);
+        assert_eq!(total_input(&recorded[0]), 11);
+        assert_eq!(qty(&recorded[0], Meter::OutputTokens), 4);
         assert_eq!(
-            recorded[0].stop_reason,
-            Some(crate::usage::StopReason::Incomplete)
+            recorded[0].payload.stop_reason,
+            Some(cloud_platform_events::StopReason::Incomplete)
         );
         assert!(
             attestation.stored_stream_ids.lock().unwrap().is_empty(),

@@ -314,6 +314,8 @@ pub struct MemorySink {
     pub spill_down: std::sync::atomic::AtomicBool,
     /// The spill queue refuses the next this many records.
     pub spill_fail_next: std::sync::atomic::AtomicU64,
+    /// When set, a spill waits for this many milliseconds before it answers.
+    pub spill_delay_ms: std::sync::atomic::AtomicU64,
 }
 
 impl MemorySink {
@@ -404,6 +406,10 @@ impl UsageSink for MemorySink {
 impl SpillSink for MemorySink {
     async fn spill(&self, body: &str) -> Result<(), SinkError> {
         use std::sync::atomic::Ordering;
+        let delay = self.spill_delay_ms.load(Ordering::SeqCst);
+        if delay > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+        }
         if self.spill_down.load(Ordering::SeqCst)
             || self
                 .spill_fail_next

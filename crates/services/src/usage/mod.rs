@@ -1,19 +1,9 @@
 mod features;
 pub mod ports;
-mod pricing;
 pub mod provider_attribution;
 pub mod reporting;
 pub mod text_pricing;
 
-use crate::metrics::{
-    consts::{
-        get_environment, METRIC_BILLED_CACHE_READ_TOKENS, METRIC_BILLED_CACHE_WRITE_TOKENS,
-        METRIC_BILLED_INPUT_COST_USD, METRIC_BILLED_INPUT_TOKENS, METRIC_BILLED_OUTPUT_COST_USD,
-        METRIC_BILLED_OUTPUT_TOKENS, METRIC_BILLED_REQUESTS, METRIC_COST_USD, TAG_ENVIRONMENT,
-        TAG_INFERENCE_TYPE, TAG_MODEL,
-    },
-    MetricsServiceTrait,
-};
 pub use features::admission_error_type;
 pub use ports::*;
 pub use provider_attribution::*;
@@ -22,9 +12,7 @@ use std::sync::Arc;
 pub use text_pricing::*;
 use uuid::Uuid;
 
-/// The database row key of a usage the inference pipeline writes through the usage service,
-/// derived from the provider's request id. Only a process with no usage destination writes
-/// rows (tests); a published usage record is keyed by its request id and attempt instead.
+/// The inference id of a usage, derived from the provider's request id.
 pub fn database_row_id(provider_request_id: &str) -> Uuid {
     Uuid::new_v5(&Uuid::NAMESPACE_DNS, provider_request_id.as_bytes())
 }
@@ -42,56 +30,6 @@ pub fn database_row_id(provider_request_id: &str) -> Uuid {
 pub(crate) const EXTERNAL_USAGE_ID_NAMESPACE: Uuid =
     Uuid::from_u128(0x1966acaf_9f95_5dab_b8f0_03a51c091314);
 
-/// Width of `organization_usage_log.provider_request_id` (VARCHAR(255)).
-const PROVIDER_REQUEST_ID_MAX_CHARS: usize = 255;
-
-/// Cut a request id to the stored column width on a char boundary, keeping the
-/// leading part.
-fn truncate_provider_request_id(id: &str) -> String {
-    match id.char_indices().nth(PROVIDER_REQUEST_ID_MAX_CHARS) {
-        Some((byte_idx, _)) => id[..byte_idx].to_string(),
-        None => id.to_string(),
-    }
-}
-
-/// Compute token-based cost with cache-aware input pricing for token-based chat-style models.
-///
-/// Important: This helper is intended for chat/LLM-style models where cache-read pricing
-/// applies. Non-token billing types (image, audio duration, rerank, etc.) use dedicated
-/// branches in `pricing::price_usage` and deliberately ignore `cache_read_tokens` and
-/// `cache_read_cost_per_token` even if configured on the model.
-///
-/// Formula (with cache enabled):
-/// - `cache_read = min(cache_read_tokens, input_tokens)`
-/// - `input_cost = (input_tokens - cache_read) * input_rate + cache_read * cache_read_rate`
-/// - `output_cost = output_tokens * output_rate`
-/// - `total = input_cost + output_cost`
-///
-/// **Important semantic**:
-/// - When `pricing.cache_read_cost_per_token` is `None`, cache pricing is **disabled** and
-///   all input tokens (including cached ones) are billed at `input_cost_per_token`.
-///   This preserves legacy behavior for existing models even if providers start reporting
-///   `cached_tokens > 0`. Admins must explicitly set a `cache_read_cost_per_token`
-///   on a model to enable cache billing.
-/// - `Some(0)` means cached tokens are genuinely **free**; `Some(x)` bills them at the
-///   (typically discounted) rate `x`.
-///
-/// All costs are in nano-dollars (scale 9). Uses checked arithmetic for overflow safety.
-pub fn compute_token_cost(
-    input_tokens: i32,
-    output_tokens: i32,
-    cache_read_tokens: i32,
-    pricing: &ModelPricing,
-) -> Result<CostBreakdown, UsageError> {
-    compute_token_cost_with_cache_write(
-        input_tokens,
-        output_tokens,
-        cache_read_tokens,
-        None,
-        pricing,
-    )
-}
-
 /// Anthropic's five-minute prompt-cache write rate is 1.25x the ordinary
 /// input rate. Prices use integer nano-dollars, so round half-up when the
 /// multiplier lands between representable values.
@@ -105,298 +43,18 @@ pub fn five_minute_cache_write_rate(input_cost_per_token: i64) -> Option<i64> {
         .checked_div(4)
 }
 
-/// Compute token cost with an optional separately-priced cache-write subset.
-/// Cache reads and writes are both included in `input_tokens` and are normalized
-/// to non-overlapping subsets before applying their rates.
-pub fn compute_token_cost_with_cache_write(
-    input_tokens: i32,
-    output_tokens: i32,
-    cache_read_tokens: i32,
-    cache_write: Option<CacheWriteBilling>,
-    pricing: &ModelPricing,
-) -> Result<CostBreakdown, UsageError> {
-    // Basic validation: token counts must be non-negative. This protects both direct callers
-    // (e.g., e2e cost oracles) and internal usage from accidentally computing negative costs.
-    if input_tokens < 0
-        || output_tokens < 0
-        || cache_read_tokens < 0
-        || cache_write.is_some_and(|write| write.tokens < 0 || write.cost_per_token < 0)
-    {
-        return Err(UsageError::ValidationError(
-            "token counts and cache-write price must be non-negative".into(),
-        ));
-    }
-
-    let cache_read = cache_read_tokens.min(input_tokens).max(0) as i64;
-    let cache_write_tokens = cache_write
-        .map(|write| write.tokens)
-        .unwrap_or(0)
-        .min(input_tokens.saturating_sub(cache_read as i32))
-        .max(0) as i64;
-    let non_cached_input = (input_tokens as i64) - cache_read - cache_write_tokens;
-    // If cache_read_cost_per_token is None, cache pricing is disabled: bill cached tokens
-    // at the normal input rate. Some(0) is a genuinely free cache-read price.
-    let effective_cache_rate = pricing
-        .cache_read_cost_per_token
-        .unwrap_or(pricing.input_cost_per_token);
-    let cache_write_rate = cache_write.map_or(0, |write| write.cost_per_token);
-    let input_cost = non_cached_input
-        .checked_mul(pricing.input_cost_per_token)
-        .and_then(|c| {
-            cache_read
-                .checked_mul(effective_cache_rate)
-                .and_then(|cr| c.checked_add(cr))
-        })
-        .and_then(|c| {
-            cache_write_tokens
-                .checked_mul(cache_write_rate)
-                .and_then(|cw| c.checked_add(cw))
-        })
-        .ok_or_else(|| {
-            UsageError::CostCalculationOverflow(format!(
-                "Input cost calculation overflow: input_tokens={} cache_read_tokens={} cache_write_tokens={}",
-                input_tokens, cache_read_tokens, cache_write_tokens
-            ))
-        })?;
-    let output_cost = (output_tokens as i64)
-        .checked_mul(pricing.output_cost_per_token)
-        .ok_or_else(|| {
-            UsageError::CostCalculationOverflow(format!(
-                "Output cost calculation overflow: {} tokens * {} cost_per_token",
-                output_tokens, pricing.output_cost_per_token
-            ))
-        })?;
-    let total_cost = input_cost.checked_add(output_cost).ok_or_else(|| {
-        UsageError::CostCalculationOverflow(format!(
-            "Total cost calculation overflow: {} + {}",
-            input_cost, output_cost
-        ))
-    })?;
-    Ok(CostBreakdown {
-        input_cost,
-        output_cost,
-        total_cost,
-    })
-}
-
 pub struct UsageServiceImpl {
-    usage_repository: Arc<dyn UsageRepository>,
-    model_repository: Arc<dyn ModelRepository>,
-    limits_repository: Arc<dyn OrganizationLimitsRepository>,
-    metrics_service: Arc<dyn MetricsServiceTrait>,
+    cost_repository: Arc<dyn InferenceCostRepository>,
 }
 
 impl UsageServiceImpl {
-    pub fn new(
-        usage_repository: Arc<dyn UsageRepository>,
-        model_repository: Arc<dyn ModelRepository>,
-        limits_repository: Arc<dyn OrganizationLimitsRepository>,
-        metrics_service: Arc<dyn MetricsServiceTrait>,
-    ) -> Self {
-        Self {
-            usage_repository,
-            model_repository,
-            limits_repository,
-            metrics_service,
-        }
-    }
-    /// Record usage after an API call completes
-    async fn record_usage_inner(
-        &self,
-        request: RecordUsageServiceRequest,
-    ) -> Result<UsageLogEntry, UsageError> {
-        let model = self
-            .model_repository
-            .get_model_by_id(request.model_id)
-            .await
-            .map_err(|e| UsageError::InternalError(e.to_string()))?
-            .ok_or_else(|| UsageError::ModelNotFound(request.model_id.to_string()))?;
-
-        let pricing::PricedUsage {
-            cache_read_tokens,
-            cache_write_tokens,
-            input_cost,
-            output_cost,
-            total_cost,
-            billing_details,
-            service_tier,
-            context_band,
-        } = pricing::price_usage(&request, &model, self.metrics_service.as_ref())?;
-
-        // Create database request with model UUID and name (denormalized).
-        // Note: `cache_read_tokens` is persisted for observability across all inference types,
-        // but it currently only affects billing for token-based chat-style models. For other
-        // types (rerank, audio, image) it is informational and does not change cost.
-        let db_request = RecordUsageDbRequest {
-            organization_id: request.organization_id,
-            workspace_id: request.workspace_id,
-            api_key_id: request.api_key_id,
-            model_id: request.model_id,
-            model_name: model.model_name.clone(),
-            input_tokens: request.input_tokens,
-            output_tokens: request.output_tokens,
-            cache_read_tokens,
-            cache_write_tokens,
-            billing_details,
-            service_tier: service_tier.clone(),
-            context_band: context_band.clone(),
-            input_cost,
-            output_cost,
-            total_cost,
-            inference_type: request.inference_type,
-            ttft_ms: request.ttft_ms,
-            avg_itl_ms: request.avg_itl_ms,
-            inference_id: request.inference_id,
-            // A longer id would fail the insert. It is only kept for
-            // correlation, and `inference_id` is hashed from the full id
-            // before this.
-            provider_request_id: request
-                .provider_request_id
-                .map(|id| truncate_provider_request_id(&id)),
-            stop_reason: request.stop_reason,
-            response_id: request.response_id,
-            image_count: request.image_count,
-            provider_attribution: request.provider_attribution,
-            dedupe_on_conflict: request.dedupe_on_conflict,
-        };
-
-        let log = self
-            .usage_repository
-            .record_usage(db_request)
-            .await
-            .map_err(|e| UsageError::InternalError(format!("Failed to record usage: {e}")))?;
-
-        // Record billed-usage metrics ONLY for new inserts (not duplicates).
-        // This prevents metric inflation when idempotent requests are retried.
-        // Recorded at this single, authoritative billing point so every inference
-        // type (chat, image, audio, rerank, embedding, ...) is captured uniformly,
-        // dimensioned by model + inference_type.
-        if log.was_inserted {
-            let environment = get_environment();
-            let mut tags = vec![
-                format!("{}:{}", TAG_MODEL, model.model_name),
-                format!("{}:{}", TAG_INFERENCE_TYPE, request.inference_type.as_str()),
-                format!("{TAG_ENVIRONMENT}:{environment}"),
-            ];
-            if let Some(tier) = &service_tier {
-                tags.push(format!("service_tier:{tier}"));
-            }
-            if let Some(band) = &context_band {
-                tags.push(format!("context_band:{band}"));
-            }
-            let tags_str: Vec<&str> = tags.iter().map(|s| s.as_str()).collect();
-
-            let metrics = &self.metrics_service;
-            metrics.record_count(METRIC_BILLED_REQUESTS, 1, &tags_str);
-            metrics.record_count(
-                METRIC_BILLED_INPUT_TOKENS,
-                request.input_tokens as i64,
-                &tags_str,
-            );
-            metrics.record_count(
-                METRIC_BILLED_OUTPUT_TOKENS,
-                request.output_tokens as i64,
-                &tags_str,
-            );
-            metrics.record_count(
-                METRIC_BILLED_CACHE_READ_TOKENS,
-                cache_read_tokens as i64,
-                &tags_str,
-            );
-            metrics.record_count(
-                METRIC_BILLED_CACHE_WRITE_TOKENS,
-                cache_write_tokens as i64,
-                &tags_str,
-            );
-            metrics.record_count(METRIC_BILLED_INPUT_COST_USD, log.input_cost, &tags_str);
-            metrics.record_count(METRIC_BILLED_OUTPUT_COST_USD, log.output_cost, &tags_str);
-
-            // Existing total-cost metric, kept for backward compatibility with
-            // dashboards; now also dimensioned by inference_type.
-            if log.total_cost > 0 {
-                metrics.record_count(METRIC_COST_USD, log.total_cost, &tags_str);
-            }
-        } else {
-            // Log when we skip metrics for a duplicate (aids debugging)
-            tracing::debug!(
-                organization_id = %log.organization_id,
-                inference_id = ?log.inference_id,
-                "Skipping metrics recording for duplicate usage record"
-            );
-        }
-
-        Ok(log)
+    pub fn new(cost_repository: Arc<dyn InferenceCostRepository>) -> Self {
+        Self { cost_repository }
     }
 }
 
 #[async_trait::async_trait]
 impl UsageServiceTrait for UsageServiceImpl {
-    async fn record_usage(
-        &self,
-        request: RecordUsageServiceRequest,
-    ) -> Result<UsageLogEntry, UsageError> {
-        self.record_usage_inner(request).await
-    }
-
-    /// Check if organization can make an API call (pre-flight check)
-    ///
-    /// Organizations must have credits (positive balance) to make API calls.
-    /// All organizations start with $0, and requests are denied until credits are added.
-    async fn check_can_use(&self, organization_id: Uuid) -> Result<UsageCheckResult, UsageError> {
-        // Get current balance
-        let balance = self
-            .usage_repository
-            .get_balance(organization_id)
-            .await
-            .map_err(|e| UsageError::InternalError(format!("Failed to get balance: {e}")))?;
-
-        // Get current limits
-        let limit = self
-            .limits_repository
-            .get_current_limits(organization_id)
-            .await
-            .map_err(|e| UsageError::InternalError(format!("Failed to get limits: {e}")))?;
-
-        match (balance, limit) {
-            (Some(balance), Some(limit)) => {
-                // An already-recorded overage is an accounting debt, not
-                // ordinary spend that a later top-up may silently absorb.
-                if limit.unfunded > 0 || limit.available == 0 {
-                    Ok(UsageCheckResult::LimitExceeded {
-                        spent: balance.total_spent,
-                        limit: limit.spend_limit,
-                    })
-                } else {
-                    Ok(UsageCheckResult::Allowed {
-                        remaining: limit.available,
-                    })
-                }
-            }
-            (Some(_balance), None) => {
-                // Has spent money but no limit set - DENY
-                // Organizations must have limits set to use the API
-                Ok(UsageCheckResult::NoLimitSet)
-            }
-            (None, Some(limit)) => {
-                // No usage yet, but limit exists
-                // Check if limit is > 0 (has credits)
-                if limit.unfunded == 0 && limit.available > 0 {
-                    Ok(UsageCheckResult::Allowed {
-                        remaining: limit.available,
-                    })
-                } else {
-                    // Limit is set to 0 - no credits
-                    Ok(UsageCheckResult::NoCredits)
-                }
-            }
-            (None, None) => {
-                // No balance and no limit - DENY (no credits)
-                // Organizations must purchase credits before using the API
-                Ok(UsageCheckResult::NoCredits)
-            }
-        }
-    }
-
     /// Get costs by inference IDs (for HuggingFace billing integration).
     /// Returns entries for the found inference IDs only.
     async fn get_costs_by_inference_ids(
@@ -406,7 +64,7 @@ impl UsageServiceTrait for UsageServiceImpl {
     ) -> Result<Vec<InferenceCost>, UsageError> {
         let requested = inference_ids.clone();
         let results = self
-            .usage_repository
+            .cost_repository
             .get_costs_by_inference_ids(organization_id, inference_ids)
             .await
             .map_err(|e| {
@@ -434,31 +92,7 @@ impl UsageServiceTrait for UsageServiceImpl {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        compute_token_cost, compute_token_cost_with_cache_write, five_minute_cache_write_rate,
-        CacheWriteBilling, CostBreakdown, ModelPricing, UsageError,
-    };
-    use uuid::Uuid;
-
-    fn make_pricing(
-        input_cost_per_token: i64,
-        output_cost_per_token: i64,
-        cache_read_cost_per_token: Option<i64>,
-    ) -> ModelPricing {
-        ModelPricing {
-            id: Uuid::nil(),
-            model_name: "test-model".to_string(),
-            input_cost_per_token,
-            output_cost_per_token,
-            cost_per_image: 0,
-            cache_read_cost_per_token,
-            text_pricing: None,
-        }
-    }
-
-    fn unwrap_cost(result: Result<CostBreakdown, UsageError>) -> CostBreakdown {
-        result.expect("cost calculation should not overflow in this test")
-    }
+    use super::{five_minute_cache_write_rate, UsageError};
 
     fn discount(fraction: f64) -> super::UsageDiscount {
         super::UsageDiscount::from_fraction(fraction)
@@ -575,200 +209,6 @@ mod tests {
         assert_eq!(five_minute_cache_write_rate(i64::MAX), None);
     }
 
-    #[test]
-    fn test_compute_token_cost_no_cache() {
-        let pricing = make_pricing(10, 20, Some(5));
-        let cost = unwrap_cost(compute_token_cost(100, 50, 0, &pricing));
-
-        assert_eq!(cost.input_cost, 100 * 10);
-        assert_eq!(cost.output_cost, 50 * 20);
-        assert_eq!(cost.total_cost, cost.input_cost + cost.output_cost);
-    }
-
-    #[test]
-    fn test_compute_token_cost_partial_cache() {
-        // Some(x): cached tokens are billed at the configured rate x.
-        let pricing = make_pricing(10, 20, Some(5));
-        let cost = unwrap_cost(compute_token_cost(100, 50, 40, &pricing));
-
-        // 60 non-cached * 10 + 40 cached * 5 = 600 + 200
-        assert_eq!(cost.input_cost, 60 * 10 + 40 * 5);
-        assert_eq!(cost.output_cost, 50 * 20);
-        assert_eq!(cost.total_cost, cost.input_cost + cost.output_cost);
-    }
-
-    #[test]
-    fn test_compute_token_cost_with_cache_read_and_write() {
-        let pricing = make_pricing(10, 20, Some(2));
-        let cost = unwrap_cost(compute_token_cost_with_cache_write(
-            100,
-            5,
-            30,
-            Some(CacheWriteBilling {
-                tokens: 20,
-                cost_per_token: 15,
-            }),
-            &pricing,
-        ));
-
-        // 50 uncached * 10 + 30 reads * 2 + 20 writes * 15.
-        assert_eq!(cost.input_cost, 500 + 60 + 300);
-        assert_eq!(cost.output_cost, 100);
-        assert_eq!(cost.total_cost, 960);
-    }
-
-    #[test]
-    fn test_compute_token_cost_caps_cache_write_after_cache_read() {
-        let pricing = make_pricing(10, 20, Some(2));
-        let cost = unwrap_cost(compute_token_cost_with_cache_write(
-            100,
-            0,
-            80,
-            Some(CacheWriteBilling {
-                tokens: 50,
-                cost_per_token: 15,
-            }),
-            &pricing,
-        ));
-
-        // Reads consume 80 of the 100 input tokens, so writes are capped at 20.
-        assert_eq!(cost.input_cost, 80 * 2 + 20 * 15);
-    }
-
-    #[test]
-    fn test_compute_token_cost_cache_capped_to_input() {
-        let pricing = make_pricing(10, 20, Some(5));
-        // cache_read_tokens > input_tokens, should be capped to input_tokens (30)
-        let cost = unwrap_cost(compute_token_cost(30, 0, 100, &pricing));
-
-        // All 30 input tokens are treated as cache-read
-        assert_eq!(cost.input_cost, 30 * 5);
-        assert_eq!(cost.output_cost, 0);
-        assert_eq!(cost.total_cost, cost.input_cost);
-    }
-
-    #[test]
-    fn test_compute_token_cost_cache_disabled_when_none() {
-        // cache_read_cost_per_token == None means "cache pricing disabled": all input
-        // tokens (including cached) are billed at input_cost_per_token. No free cached
-        // tokens.
-        let pricing = make_pricing(10, 20, None);
-        let cost = unwrap_cost(compute_token_cost(100, 50, 40, &pricing));
-
-        // All 100 input tokens at input rate (cached 40 are not discounted)
-        assert_eq!(cost.input_cost, 100 * 10);
-        assert_eq!(cost.output_cost, 50 * 20);
-        assert_eq!(cost.total_cost, cost.input_cost + cost.output_cost);
-    }
-
-    #[test]
-    fn test_compute_token_cost_cache_genuinely_free_when_some_zero() {
-        // Some(0) is a real price: cached tokens cost exactly 0 (unlike None,
-        // which bills them at the full input rate).
-        let pricing = make_pricing(10, 20, Some(0));
-        let cost = unwrap_cost(compute_token_cost(100, 50, 40, &pricing));
-
-        // 60 non-cached * 10 + 40 cached * 0 = 600
-        assert_eq!(cost.input_cost, 60 * 10);
-        assert_eq!(cost.output_cost, 50 * 20);
-        assert_eq!(cost.total_cost, cost.input_cost + cost.output_cost);
-    }
-
-    #[test]
-    fn test_cost_calculation_overflow_detection() {
-        // This test verifies that i64::checked_mul properly detects overflow conditions
-        // These values are used to ensure overflow detection works in billing calculations
-
-        // Maximum i64 value: 9,223,372,036,854,775,807
-        let max_i64 = i64::MAX;
-
-        // Test case 1: Very large token count * large cost_per_token should overflow
-        // Note: 1B tokens * 10B nano-dollars = 10^18 which exceeds i64::MAX (~9.2 * 10^18)
-        let huge_tokens: i64 = 1_000_000_000; // 1B tokens
-        let huge_cost: i64 = 10_000_000_000; // 10B nano-dollars per token
-        let result = huge_tokens.checked_mul(huge_cost);
-        assert!(
-            result.is_none(),
-            "Expected overflow for {} * {}",
-            huge_tokens,
-            huge_cost
-        );
-
-        // Test case 2: Max i64 * 2 should definitely overflow
-        let result = max_i64.checked_mul(2);
-        assert!(result.is_none(), "Expected overflow for i64::MAX * 2");
-
-        // Test case 3: Normal reasonable values should NOT overflow
-        let normal_tokens: i64 = 100_000; // 100k tokens
-        let normal_cost: i64 = 50_000; // 50k nano-dollars per token (reasonable for expensive model)
-        let result = normal_tokens.checked_mul(normal_cost);
-        assert_eq!(
-            result,
-            Some(5_000_000_000_i64),
-            "Normal calculation should work: {} * {} = 5B",
-            normal_tokens,
-            normal_cost
-        );
-
-        // Test case 4: Verify addition overflow detection
-        let val1 = i64::MAX;
-        let val2 = 1_i64;
-        let result = val1.checked_add(val2);
-        assert!(result.is_none(), "Expected overflow for i64::MAX + 1");
-
-        // Test case 5: Normal addition should work
-        let result = 1000_i64.checked_add(2000);
-        assert_eq!(result, Some(3000));
-    }
-
-    #[test]
-    fn test_image_cost_overflow_detection() {
-        // Test image cost calculation with extreme values
-        // Each image can cost up to several billion nano-dollars
-
-        let normal_images: i64 = 10; // 10 images
-        let normal_cost_per_image: i64 = 100_000_000; // 100M nano-dollars per image
-        let result = normal_images.checked_mul(normal_cost_per_image);
-        assert_eq!(
-            result,
-            Some(1_000_000_000_i64),
-            "Normal image cost should work: 10 * 100M = 1B"
-        );
-
-        // Extremely expensive image cost that overflows
-        // i64::MAX ~= 9.2 * 10^18, so 1B images * 10B cost = 10^18 which still fits
-        // But 10B images * 1T cost = 10^21 which overflows
-        let many_images: i64 = 10_000_000_000; // 10B images (unrealistic but tests overflow)
-        let expensive_cost: i64 = 1_000_000_000_000; // 1T nano-dollars per image
-        let result = many_images.checked_mul(expensive_cost);
-        assert!(
-            result.is_none(),
-            "Expected overflow for 10B images * 1T cost"
-        );
-    }
-
-    #[test]
-    fn test_rerank_cost_overflow_detection() {
-        // Rerank billing uses input tokens as the unit
-        // Test with realistic and unrealistic token counts
-
-        let normal_tokens: i64 = 1_000_000; // 1M tokens (capped max)
-        let normal_cost: i64 = 100_000; // 100k nano-dollars per token
-        let result = normal_tokens.checked_mul(normal_cost);
-        assert_eq!(
-            result,
-            Some(100_000_000_000_i64),
-            "1M tokens * 100k should work"
-        );
-
-        // Extremely expensive cost that would overflow
-        // 1B tokens * 10B cost/token = 10^18 which fits, but use bigger numbers
-        let huge_tokens: i64 = 1_000_000_000_000; // 1T tokens (unrealistic)
-        let huge_cost: i64 = 10_000_000_000; // 10B nano-dollars per token
-        let result = huge_tokens.checked_mul(huge_cost);
-        assert!(result.is_none(), "1T tokens * 10B cost should overflow");
-    }
-
     /// `POST /v1/internal/usage` and the internal inference pipeline both derive
     /// `inference_id` (the DB's per-org idempotency key) by feeding
     /// caller-visible ids into UUID v5. To keep the two sources from
@@ -831,24 +271,5 @@ mod tests {
             b"chatcmpl-9e51f8ac5b4f4a01",
         );
         assert_eq!(dup_a, dup_b);
-    }
-
-    #[test]
-    fn provider_request_id_is_cut_to_the_column_width() {
-        use super::{truncate_provider_request_id, PROVIDER_REQUEST_ID_MAX_CHARS};
-
-        // A short id is untouched.
-        assert_eq!(truncate_provider_request_id("chatcmpl-abc"), "chatcmpl-abc");
-
-        // A longer id is cut to the column width.
-        let long = "x".repeat(PROVIDER_REQUEST_ID_MAX_CHARS + 50);
-        let clamped = truncate_provider_request_id(&long);
-        assert_eq!(clamped.chars().count(), PROVIDER_REQUEST_ID_MAX_CHARS);
-
-        // Cut on a char boundary, never inside a code point.
-        let multibyte = "é".repeat(PROVIDER_REQUEST_ID_MAX_CHARS + 10);
-        let clamped = truncate_provider_request_id(&multibyte);
-        assert_eq!(clamped.chars().count(), PROVIDER_REQUEST_ID_MAX_CHARS);
-        assert!(clamped.chars().all(|c| c == 'é'));
     }
 }

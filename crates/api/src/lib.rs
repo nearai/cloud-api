@@ -145,13 +145,8 @@ pub async fn init_domain_services(
     metrics_service: Arc<dyn services::metrics::MetricsServiceTrait>,
 ) -> DomainServices {
     let (cloud_platform, authorize_config) = cloud_platform_from_env(metrics_service.clone());
-    let (inference_provider_pool, runtime) = init_inference_providers(
-        database.clone(),
-        config,
-        metrics_service.clone(),
-        &cloud_platform,
-    )
-    .await;
+    let (inference_provider_pool, runtime) =
+        init_inference_providers(config, metrics_service.clone(), &cloud_platform).await;
     init_domain_services_with_cloud_platform(
         database,
         config,
@@ -420,14 +415,13 @@ pub fn install_placement(
 
 /// Initialize inference provider pool
 ///
-/// Loads inference_url models and external providers from the database,
+/// Loads inference_url models and external providers from the catalog,
 /// then starts a periodic refresh task to keep them in sync. The metrics
 /// sink and smart placement are attached before the first load, so
 /// providers created at startup get them exactly like those created by
 /// later discovery refreshes, and counters emitted by the initial
 /// attestation discovery are recorded.
 pub async fn init_inference_providers(
-    database: Arc<Database>,
     config: &ApiConfig,
     metrics_service: Arc<dyn services::metrics::MetricsServiceTrait>,
     cloud_platform: &cloud_platform::CloudPlatform,
@@ -459,11 +453,13 @@ pub async fn init_inference_providers(
     )
     .await;
 
-    let models_repo = Arc::new(database::repositories::ModelRepository::new(
-        database.pool().clone(),
-    ));
-    let models_source =
-        models_repo.clone() as Arc<dyn services::inference_provider_pool::ExternalModelsSource>;
+    // The pool's rows come from the cloud-platform catalog (every active row).
+    let models_source = Arc::new(cp_client::CatalogModels::new(
+        cloud_platform.client.clone(),
+        cloud_platform.catalog_ttl,
+        cloud_platform.catalog_max_stale,
+        Some(metrics_service.clone()),
+    )) as Arc<dyn services::inference_provider_pool::ExternalModelsSource>;
 
     // Load inference_url models (our own vLLM/SGLang backends)
     match models_source.fetch_inference_url_models().await {
@@ -472,7 +468,7 @@ pub async fn init_inference_providers(
             pool.load_inference_url_models(models, false).await;
         }
         Ok(_) => {
-            tracing::info!("No inference_url models found in database");
+            tracing::info!("No inference_url models in the catalog");
         }
         Err(e) => {
             tracing::warn!(error = %e, "Failed to fetch inference_url models");

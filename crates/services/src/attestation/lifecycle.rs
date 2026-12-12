@@ -3,10 +3,11 @@ use std::sync::Arc;
 use config::ItaAttestationConfig;
 
 use super::{
-    environment::{load_tls_cert_fingerprint, load_vpc_info},
+    environment::load_vpc_info,
     ita::{ita_client_error_class, ItaClient, ProviderPoolModelAttestationCollector},
     AttestationError, AttestationRepository, AttestationService, DstackGatewayQuoteCollector,
     InferenceProviderPool, MetricsServiceTrait, ModelResolveCache, ModelsRepository,
+    TlsCertTracker,
 };
 
 /// Default TTL (seconds) for the no-nonce attestation-report cache. Reports for
@@ -34,7 +35,7 @@ impl AttestationService {
         }
 
         let vpc_info = load_vpc_info();
-        let tls_cert_fingerprint = load_tls_cert_fingerprint();
+        let tls_cert_fingerprint = TlsCertTracker::new(std::env::var("TLS_CERT_PATH").ok());
 
         let (ed25519_signing_key, ed25519_verifying_key, ecdsa_signing_key, ecdsa_verifying_key) =
             match Self::derive_signing_keys_from_dstack().await {

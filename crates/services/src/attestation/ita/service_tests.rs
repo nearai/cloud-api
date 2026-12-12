@@ -8,9 +8,7 @@ use super::{
 };
 use crate::attestation::{ports::AttestationServiceTrait, AttestationError};
 
-#[path = "service_test_support.rs"]
-mod service_test_support;
-use service_test_support::{
+use super::service_test_support::{
     ita_config, service_for_fake_ita, service_for_fake_ita_with_timeout, service_with_ita_client,
     RecordingGatewayQuoteCollector, RecordingModelCollector,
 };
@@ -291,7 +289,7 @@ async fn model_flow_keeps_single_provider_evidence_with_mixed_arch_fleets() -> T
                     .find(|(key, _)| key == "nonce")
                     .map(|(_, value)| value.into_owned())
                     .unwrap_or_default();
-                let mut report = service_test_support::model_evidence(&nonce, arch);
+                let mut report = super::service_test_support::model_evidence(&nonce, arch);
                 report.insert("signing_public_key".into(), Value::String("11".repeat(32)));
                 report.insert("all_attestations".into(), serde_json::json!([{}]));
                 ResponseTemplate::new(200).set_body_json(report)

@@ -21,5 +21,9 @@ pub(in crate::attestation) use service::ProviderPoolModelAttestationCollector;
 pub use service::{ModelAttestationCollector, ModelAttestationInput};
 
 #[cfg(test)]
+#[path = "service_test_support.rs"]
+mod service_test_support;
+
+#[cfg(test)]
 #[path = "service_tests.rs"]
 mod service_tests;

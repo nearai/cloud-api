@@ -116,6 +116,7 @@ impl AttestationService {
         caller: ModelCaller,
         ephemeral: bool,
     ) -> Result<AttestationReport, AttestationError> {
+        self.refresh_tls_cert_fingerprint();
         let env_tag = format!("{TAG_ENVIRONMENT}:{}", get_environment());
         let signing_algo = normalize_signing_algo(signing_algo.as_deref())?;
         if ephemeral && nonce.is_none() {
@@ -206,7 +207,7 @@ impl AttestationService {
             };
 
             let tls_fingerprint = if include_tls_fingerprint {
-                Some(self.tls_cert_fingerprint.clone().ok_or_else(|| {
+                Some(self.tls_cert_fingerprint.current().ok_or_else(|| {
                 AttestationError::InternalError(
                     "include_tls_fingerprint=true but TLS_CERT_PATH is not set or fingerprint could not be computed".to_string(),
                 )

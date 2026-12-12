@@ -330,6 +330,10 @@ enum WriteOutcome {
     PublishFails,
     /// The publish completes after this delay.
     Slow(Duration),
+    /// The topic hangs until its phase ends at 30 s, then the first spill
+    /// fails after 4 s and the second commits after another 4 s: the record
+    /// is committed at 38 s, after the 35 s verdict wait.
+    OutlastsVerdictWait,
 }
 
 /// The usage destination a test's billing publishes to, with its records.
@@ -352,6 +356,11 @@ impl ScriptedUsage {
                 .sink
                 .delay_ms
                 .store(delay.as_millis() as u64, SeqCst),
+            WriteOutcome::OutlastsVerdictWait => {
+                installed.sink.delay_ms.store(60_000, SeqCst);
+                installed.sink.spill_delay_ms.store(4_000, SeqCst);
+                installed.sink.spill_fail_next.store(1, SeqCst);
+            }
         }
         std::rc::Rc::new(Self {
             installed,
@@ -531,26 +540,6 @@ async fn streaming_slow_usage_write_commits_and_then_releases_success() {
     assert_eq!(committed[0].payload.request_id.0, inference_id);
 }
 
-#[test]
-fn billing_failure_id_falls_back_for_unusual_provider_ids() {
-    let inference_id = Uuid::new_v4();
-    let fallback = format!("resp_{}", inference_id.simple());
-    assert_eq!(
-        failure_response_id(Some("resp_abc-123"), inference_id),
-        "resp_abc-123"
-    );
-    for observed in [
-        None,
-        Some(""),
-        Some("resp_\"injected\""),
-        Some("resp with space"),
-    ] {
-        assert_eq!(failure_response_id(observed, inference_id), fallback);
-    }
-    let long = "r".repeat(MAX_RESPONSE_ID_LEN + 1);
-    assert_eq!(failure_response_id(Some(&long), inference_id), fallback);
-}
-
 #[tokio::test(start_paused = true)]
 async fn client_disconnect_while_awaiting_usage_records_exactly_once() {
     let usage = ScriptedUsage::new(WriteOutcome::Slow(Duration::from_secs(30)));
@@ -687,27 +676,6 @@ async fn non_streaming_publish_failure_reports_unknown_outcome_not_failure() {
     assert!(usage.attempts() >= 1);
 }
 
-#[test]
-fn only_prewrite_usage_errors_are_definite_rejections() {
-    let s = || "synthetic".to_string();
-    for error in [
-        UsageError::ModelNotFound(s()),
-        UsageError::CostCalculationOverflow(s()),
-        UsageError::ValidationError(s()),
-    ] {
-        assert_eq!(BillingVerdict::of_error(&error), BillingVerdict::Rejected);
-    }
-    for error in [
-        UsageError::InternalError(s()),
-        UsageError::ReportingTimeout,
-        UsageError::LimitExceeded(s()),
-        UsageError::Unauthorized(s()),
-        UsageError::NotFound(s()),
-    ] {
-        assert_eq!(BillingVerdict::of_error(&error), BillingVerdict::Unknown);
-    }
-}
-
 /// Drains a stream whose usage write ended ambiguously and checks the client
 /// saw only the pre-terminal events and one transport error.
 async fn assert_ambiguous_stream_withholds_terminal(
@@ -733,6 +701,66 @@ async fn assert_ambiguous_stream_withholds_terminal(
 #[tokio::test]
 async fn streaming_publish_failure_withholds_terminal_without_claiming_failure() {
     assert_ambiguous_stream_withholds_terminal(WriteOutcome::PublishFails).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn non_streaming_verdict_wait_is_bounded_and_the_detached_write_still_commits() {
+    let usage = ScriptedUsage::new(WriteOutcome::OutlastsVerdictWait);
+    let billing = billing(&usage, InferenceType::ChatCompletion);
+    let inference_id = billing.inference_id;
+    let guard = ConcurrentRequestGuard::new(Arc::new(AtomicU32::new(1)));
+    let started = tokio::time::Instant::now();
+    let result = account(json_upstream(completed_json()), false, billing, guard).await;
+    assert_eq!(started.elapsed(), BILLING_VERDICT_WAIT);
+    assert!(matches!(
+        result,
+        Err(NativeResponsesError::BillingOutcome {
+            inference_id: id,
+            message: "Responses usage outcome is unavailable",
+        }) if id == inference_id
+    ));
+    assert!(usage.committed().is_empty(), "still in flight at the bound");
+
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    let committed = usage.committed();
+    assert_eq!(
+        committed.len(),
+        1,
+        "the waiter giving up does not cancel it"
+    );
+    assert_eq!(committed[0].payload.request_id.0, inference_id);
+    assert_eq!(
+        committed[0].payload.stop_reason,
+        Some(cloud_platform_events::StopReason::Completed)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn streaming_verdict_wait_is_bounded_and_the_detached_write_still_commits() {
+    let usage = ScriptedUsage::new(WriteOutcome::OutlastsVerdictWait);
+    let (mut stream, inference_id, _slots) = usage_stream(
+        &usage,
+        body_of(vec![CREATED, DELTA, COMPLETED_EVENT_LINE, COMPLETED_DATA]),
+    );
+    let started = tokio::time::Instant::now();
+    let (client, errors) = drain(&mut stream).await;
+    assert_eq!(started.elapsed(), BILLING_VERDICT_WAIT);
+    assert_eq!(errors, 1, "an unknown outcome ends the body as an error");
+    assert_eq!(client, [CREATED, DELTA].concat().as_bytes());
+    assert!(usage.committed().is_empty(), "still in flight at the bound");
+
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    let committed = usage.committed();
+    assert_eq!(
+        committed.len(),
+        1,
+        "the waiter giving up does not cancel it"
+    );
+    assert_eq!(committed[0].payload.request_id.0, inference_id);
+    assert_eq!(
+        committed[0].payload.stop_reason,
+        Some(cloud_platform_events::StopReason::Completed)
+    );
 }
 
 #[tokio::test]

@@ -8,11 +8,9 @@ description.workspace = true
 
 [dependencies]
 axum = { version = "0.8", features = ["macros", "multipart"] }
-axum-extra = { version = "0.12", features = ["typed-header"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1.0", features = ["raw_value"] }
 futures = "0.3"
-tokio-stream = "0.1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 tokio = { version = "1", features = ["full"] }
@@ -34,7 +32,6 @@ tracing-opentelemetry = "0.34"
 url = "2.5"
 jiff = { version = "0.2.46", default-features = false, features = ["std", "serde"] }
 # For TypedHeader support
-headers = "0.4"
 # OpenAPI documentation generation
 utoipa = { version = "6", features = ["axum_extras", "jiff_0_2", "uuid"] }
 thiserror = "2.0"

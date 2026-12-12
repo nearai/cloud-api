@@ -2,7 +2,6 @@ use crate::models::ErrorResponse;
 use axum::{http::HeaderMap, http::StatusCode, response::Json as ResponseJson};
 use services::completions::CompletionError;
 use std::time::Duration;
-use uuid::Uuid;
 
 /// Bound gateway receipt storage before returning a response or SSE terminator.
 pub(super) const SIGNATURE_STORE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -160,161 +159,6 @@ pub fn mirror_reasoning_usage(body: &mut serde_json::Value) {
         .or_insert(serde_json::Value::Null);
     if standard.is_null() {
         *standard = tokens;
-    }
-}
-
-/// Parse + validate an analytics `start`/`end` window.
-///
-/// Unlike the old "parse-or-default" behavior, a malformed `start`/`end` is a
-/// hard error (a typo must not silently return a polished but wrong chart):
-/// - missing `end` defaults to now; missing `start` defaults to `end - 30d`
-/// - a present-but-unparseable value → 400
-/// - `start >= end` → 400
-/// - per-granularity absolute caps prevent unbounded full-table scans:
-///   - `hour`  → max `max_hour_days` days (caller-specified)
-///   - `day`   → max `max_day_days` days
-///   - `week`  → max 3 years (1096 days)
-///   - `month` → max 5 years (1826 days)
-///   - `None`  → max `max_day_days` days (non-timeseries endpoints)
-#[allow(clippy::type_complexity)]
-pub fn parse_metrics_range(
-    start: Option<&str>,
-    end: Option<&str>,
-    granularity: Option<&str>,
-    max_hour_days: i64,
-    max_day_days: i64,
-) -> Result<(jiff::Timestamp, jiff::Timestamp), (StatusCode, ResponseJson<ErrorResponse>)> {
-    let bad = |field: &str| {
-        (
-            StatusCode::BAD_REQUEST,
-            ResponseJson(ErrorResponse::new(
-                format!("Invalid '{field}': expected an ISO 8601 / RFC 3339 timestamp"),
-                "invalid_parameter".to_string(),
-            )),
-        )
-    };
-    let range_err = |msg: String| {
-        (
-            StatusCode::BAD_REQUEST,
-            ResponseJson(ErrorResponse::new(msg, "invalid_parameter".to_string())),
-        )
-    };
-
-    let end = match end {
-        Some(s) => services::timestamps::parse_timestamp(s).ok_or_else(|| bad("end"))?,
-        None => jiff::Timestamp::now(),
-    };
-    let start = match start {
-        Some(s) => services::timestamps::parse_timestamp(s).ok_or_else(|| bad("start"))?,
-        None => end
-            .checked_sub(jiff::SignedDuration::from_hours(30 * 24))
-            .map_err(|_| {
-                range_err("Default start is outside the supported timestamp range.".to_string())
-            })?,
-    };
-
-    if start >= end {
-        return Err(range_err("'start' must be before 'end'".to_string()));
-    }
-
-    let window = end.duration_since(start);
-    match granularity {
-        Some("hour") => {
-            if window > jiff::SignedDuration::from_hours(max_hour_days * 24) {
-                return Err(range_err(format!(
-                    "'hour' granularity is limited to {max_hour_days} days; use a coarser granularity or a shorter range"
-                )));
-            }
-        }
-        Some("week") => {
-            if window > jiff::SignedDuration::from_hours(1096 * 24) {
-                return Err(range_err(
-                    "'week' granularity is limited to 3 years".to_string(),
-                ));
-            }
-        }
-        Some("month") => {
-            if window > jiff::SignedDuration::from_hours(1826 * 24) {
-                return Err(range_err(
-                    "'month' granularity is limited to 5 years".to_string(),
-                ));
-            }
-        }
-        // "day" or None: caller-configured cap for non-hour ranges.
-        _ => {
-            if window > jiff::SignedDuration::from_hours(max_day_days * 24) {
-                return Err(range_err(format!(
-                    "'day' granularity is limited to {max_day_days} days"
-                )));
-            }
-        }
-    }
-
-    Ok((start, end))
-}
-
-/// Basic non-empty string validation helper
-pub fn validate_non_empty_field(value: &str, field: &str) -> Result<(), String> {
-    if value.is_empty() {
-        return Err(format!("{field} cannot be empty"));
-    }
-    Ok(())
-}
-
-/// Basic max-length string validation helper
-pub fn validate_max_length(value: &str, field: &str, max: usize) -> Result<(), String> {
-    if value.len() > max {
-        return Err(format!("{field} is too long (max {max} bytes)"));
-    }
-    Ok(())
-}
-
-/// Validates and parses a file ID reference from legacy text format.
-///
-/// Legacy format: "[File: file-{uuid}]" or "[File: {uuid}]"
-///
-/// Returns:
-/// - Ok(Some(file_id)) if valid file reference with proper UUID format
-/// - Ok(None) if text doesn't match the file reference pattern
-/// - Err(msg) if pattern matches but UUID validation fails
-///
-/// This allows the caller to distinguish between:
-/// - Regular text that should be treated as-is (Ok(None))
-/// - Malformed file references that might indicate data issues (Err)
-pub fn parse_legacy_file_reference(text: &str) -> Result<Option<String>, String> {
-    // Check if text matches the legacy file reference pattern
-    let file_id = match text
-        .strip_prefix("[File: ")
-        .and_then(|s| s.strip_suffix("]"))
-    {
-        Some(id) => id,
-        None => return Ok(None),
-    };
-
-    // Extract UUID string (with or without "file-" prefix for backward compatibility)
-    let uuid_str = file_id.strip_prefix("file-").unwrap_or(file_id);
-
-    // Validate UUID format - if invalid, return error
-    Uuid::parse_str(uuid_str).map_err(|_| format!("Invalid UUID in file reference: {uuid_str}"))?;
-
-    // Return the full file ID (preserving original format with or without prefix)
-    Ok(Some(file_id.to_string()))
-}
-
-/// Helper function to format amount (fixed scale 9 = nano-dollars, USD)
-pub fn format_amount(amount: i64) -> String {
-    const SCALE: i64 = 9;
-    let divisor = 10_i64.pow(SCALE as u32);
-    let whole = amount / divisor;
-    let frac = amount % divisor;
-
-    if frac == 0 {
-        format!("${whole}.00")
-    } else {
-        // Remove trailing zeros from fractional part
-        let frac_str = format!("{:0>9}", frac.abs());
-        let trimmed = frac_str.trim_end_matches('0');
-        format!("${whole}.{trimmed}")
     }
 }
 
@@ -861,13 +705,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn metrics_default_range_at_timestamp_boundary() {
-        let end = jiff::Timestamp::MIN.to_string();
-        let err = parse_metrics_range(None, Some(&end), None, 30, 30).unwrap_err();
-        assert_eq!(err.0, StatusCode::BAD_REQUEST);
-    }
-
-    #[test]
     fn redact_provider_config_hides_every_present_key() {
         for key in [
             serde_json::json!("sk-secret"),
@@ -886,85 +723,6 @@ mod tests {
             redact_provider_config(Some(serde_json::json!({"base_url": "https://x"}))),
             Some(serde_json::json!({"base_url": "https://x"}))
         );
-    }
-
-    #[test]
-    fn test_parse_legacy_file_reference_valid_with_prefix() {
-        let result =
-            parse_legacy_file_reference("[File: file-32af7670-f5b9-47a0-a952-20d5d3831e67]");
-        assert_eq!(
-            result.unwrap(),
-            Some("file-32af7670-f5b9-47a0-a952-20d5d3831e67".to_string())
-        );
-    }
-
-    #[test]
-    fn test_parse_legacy_file_reference_valid_no_prefix() {
-        // Backward compatibility: accept UUID without "file-" prefix
-        let result = parse_legacy_file_reference("[File: 32af7670-f5b9-47a0-a952-20d5d3831e67]");
-        assert_eq!(
-            result.unwrap(),
-            Some("32af7670-f5b9-47a0-a952-20d5d3831e67".to_string())
-        );
-    }
-
-    #[test]
-    fn test_parse_legacy_file_reference_invalid_uuid() {
-        // Invalid UUID should return Err
-        let result = parse_legacy_file_reference("[File: file-invalid]");
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("Invalid UUID"));
-    }
-
-    #[test]
-    fn test_parse_legacy_file_reference_not_file() {
-        let result = parse_legacy_file_reference("Just some text");
-        assert_eq!(result.unwrap(), None);
-    }
-
-    #[test]
-    fn test_parse_legacy_file_reference_looks_like_file() {
-        // Doesn't match exact pattern (missing space or brackets)
-        let result = parse_legacy_file_reference(
-            "Discussion about [file-32af7670f5b947a0a95220d5d3831e67] in text",
-        );
-        assert_eq!(result.unwrap(), None);
-    }
-
-    #[test]
-    fn test_parse_legacy_file_reference_missing_brackets() {
-        let result = parse_legacy_file_reference("file-32af7670-f5b9-47a0-a952-20d5d3831e67");
-        assert_eq!(result.unwrap(), None);
-    }
-
-    #[test]
-    fn test_parse_legacy_file_reference_malformed_uuid() {
-        // UUID without hyphens is actually accepted by Uuid::parse_str (simple format)
-        let result = parse_legacy_file_reference("[File: 32af7670f5b947a0a95220d5d3831e67]");
-        assert_eq!(
-            result.unwrap(),
-            Some("32af7670f5b947a0a95220d5d3831e67".to_string())
-        );
-    }
-
-    #[test]
-    fn test_parse_legacy_file_reference_truly_invalid_uuid() {
-        // Truly invalid UUID should fail
-        let result = parse_legacy_file_reference("[File: not-a-uuid-at-all]");
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("Invalid UUID"));
-    }
-
-    #[test]
-    fn test_format_amount() {
-        // Test with scale 9 (nano-dollars, USD)
-        assert_eq!(format_amount(1000000000), "$1.00");
-        assert_eq!(format_amount(1500000000), "$1.5");
-        assert_eq!(format_amount(1230000000), "$1.23");
-        assert_eq!(format_amount(100000), "$0.0001");
-        assert_eq!(format_amount(100), "$0.0000001");
-        assert_eq!(format_amount(1), "$0.000000001");
-        assert_eq!(format_amount(0), "$0.00");
     }
 
     #[test]

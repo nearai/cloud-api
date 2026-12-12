@@ -183,6 +183,33 @@ fn unsupported_or_ambiguous_policy_configurations_are_rejected() {
     }
 }
 
+#[test]
+fn api_key_ref_is_validated() {
+    for backend in ["openai_compatible", "anthropic", "gemini", "typesafe"] {
+        let base = |extra: serde_json::Value| {
+            let mut c = json!({"backend": backend, "base_url": "https://example.com"});
+            c.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            c
+        };
+        assert!(
+            validate_external_provider_config(&base(json!({"api_key_ref": "my-key-1"}))).is_ok()
+        );
+        assert!(validate_external_provider_config(&base(
+            json!({"api_key_ref": "k", "api_key": null})
+        ))
+        .is_ok());
+        assert!(validate_external_provider_config(&base(
+            json!({"api_key_ref": "k", "api_key": "sk-x"})
+        ))
+        .is_err());
+        for bad in [json!(""), json!("Bad_Ref"), json!("a".repeat(65)), json!(7)] {
+            assert!(validate_external_provider_config(&base(json!({"api_key_ref": bad}))).is_err());
+        }
+    }
+}
+
 #[tokio::test]
 async fn multipart_operations_fail_before_sending_a_policy_free_request() {
     let server = MockServer::start().await;

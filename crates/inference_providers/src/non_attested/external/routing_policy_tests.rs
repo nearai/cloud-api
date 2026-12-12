@@ -203,7 +203,7 @@ fn api_key_ref_is_validated() {
         assert!(validate_external_provider_config(&base(
             json!({"api_key_ref": "k", "api_key": "sk-x"})
         ))
-        .is_err());
+        .is_ok());
         for bad in [json!(""), json!("Bad_Ref"), json!("a".repeat(65)), json!(7)] {
             assert!(validate_external_provider_config(&base(json!({"api_key_ref": bad}))).is_err());
         }

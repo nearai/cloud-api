@@ -8,6 +8,10 @@
 //! - Fireworks AI
 //! - Anyscale
 //! - Any other OpenAI-compatible provider
+//!
+//! Chat requests to OpenAI hosts (`api.openai.com`, Azure OpenAI) are sent to
+//! the stateless Responses API and translated back (`chat_via_responses`);
+//! other providers receive Chat Completions requests.
 
 use super::backend::{BackendConfig, ExternalBackend};
 use crate::retry_admission::RequestAdmissionExt;
@@ -22,15 +26,14 @@ use reqwest::{header::HeaderValue, Client};
 
 /// OpenAI-compatible backend
 ///
-/// Provides a pass-through implementation for providers that implement OpenAI's API format.
+/// Passes requests through to providers that implement OpenAI's API format,
+/// except chat for OpenAI hosts, which goes through the Responses API.
 /// The main differences from vLLM are auth headers and no TEE-specific headers.
 pub struct OpenAiCompatibleBackend {
     client: Client,
 }
 
 mod chat_via_responses;
-
-pub(super) const CATALOG_MODEL_NAME_KEY: &str = "catalog_model_name";
 
 impl OpenAiCompatibleBackend {
     pub fn new() -> Self {
@@ -70,89 +73,11 @@ impl Default for OpenAiCompatibleBackend {
     }
 }
 
-/// OpenAI's `/v1/chat/completions` rejects the combination of function tools
-/// and `reasoning_effort` for reasoning models (gpt-5.5, o1, o3, …) with:
-///
-/// > "Function tools with reasoning_effort are not supported for gpt-5.5 in
-/// > /v1/chat/completions. Please use /v1/responses instead."
-///
-/// The proper fix is to route tools+reasoning_effort requests through OpenAI's
-/// Responses API; that is a larger effort. As an interim, GPT-5.6 and GPT-6
-/// Sol/Luna (every GPT-6 minor version, e.g. `gpt-6.2-sol`) must receive an
-/// explicit `reasoning_effort: "none"` because their omitted default still
-/// reasons and is rejected with tools. Older models continue to work when the
-/// field is removed. GPT-6 Astra models are excluded because they do not
-/// support `none`. We log a warn when a caller's selector is degraded.
-///
-/// Scoped to OpenAI proper (`api.openai.com`, `api.openai.azure.com` family)
-/// because we cannot assume the same restriction applies to other
-/// openai-compatible providers (Together, Groq, Fireworks, etc.).
-fn normalize_reasoning_effort_for_openai_tools(
-    params: &mut ChatCompletionParams,
-    base_url: &str,
-    model: &str,
-    catalog_model: Option<&str>,
-) {
-    if params.tools.as_ref().is_none_or(|t| t.is_empty()) {
-        return;
-    }
-    if !is_openai_source(base_url) {
-        return;
-    }
-    let supports_none = |name: &str| {
-        let name = name.rsplit('/').next().unwrap_or(name);
-        name.starts_with("gpt-5.6") || is_gpt_6_sol_or_luna(name)
-    };
-    if supports_none(model) || catalog_model.is_some_and(supports_none) {
-        let previous = params
-            .extra
-            .insert("reasoning_effort".to_string(), serde_json::json!("none"));
-        if previous.as_ref().and_then(serde_json::Value::as_str) != Some("none") {
-            tracing::warn!(
-                model = %model,
-                base_url = %base_url,
-                "Forced `reasoning_effort=none` for OpenAI request with tools"
-            );
-        }
-        return;
-    }
-    if params.extra.remove("reasoning_effort").is_some() {
-        tracing::warn!(
-            model = %model,
-            base_url = %base_url,
-            "Stripped `reasoning_effort` from OpenAI request: combination with `tools` is rejected by /v1/chat/completions"
-        );
-    }
-}
-
-/// Matches GPT-6 Sol and Luna at any minor version, with or without a dated
-/// snapshot suffix: `gpt-6-sol`, `gpt-6.2-sol`, `gpt-6.1-luna-2026-10-01`.
-/// Does not match Astra or names such as `gpt-60-sol` or `gpt-6-solar`.
-fn is_gpt_6_sol_or_luna(name: &str) -> bool {
-    let Some(rest) = name.strip_prefix("gpt-6") else {
-        return false;
-    };
-    let rest = match rest.strip_prefix('.') {
-        Some(minor) => {
-            let family = minor.trim_start_matches(|c: char| c.is_ascii_digit());
-            if family.len() == minor.len() {
-                return false;
-            }
-            family
-        }
-        None => rest,
-    };
-    ["-sol", "-luna"].iter().any(|family| {
-        rest.strip_prefix(family)
-            .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('-'))
-    })
-}
-
 /// Returns true for OpenAI proper (`api.openai.com`) and Azure OpenAI
-/// (`*.openai.azure.com`) base URLs. Other OpenAI-*compatible* providers
-/// (Together, Groq, Fireworks, OpenRouter, …) are intentionally excluded
-/// because they tend to accept (or apply) the extra sampling knobs below, and
-/// stripping them there would silently change behaviour.
+/// (`*.openai.azure.com`) base URLs. Chat requests to these hosts go through
+/// the Responses API (see `chat_via_responses`); other OpenAI-*compatible*
+/// providers (Together, Groq, Fireworks, OpenRouter, …) use
+/// `/chat/completions`.
 fn is_openai_source(base_url: &str) -> bool {
     // Match on the parsed URL *host* (lower-cased), not a substring of the whole
     // URL. A substring check would both miss mixed-case hosts (`API.OPENAI.COM`)
@@ -164,60 +89,6 @@ fn is_openai_source(base_url: &str) -> bool {
     {
         Some(host) => host == "api.openai.com" || host.ends_with(".openai.azure.com"),
         None => false,
-    }
-}
-
-/// Sampling knobs that OpenAI's `/v1/chat/completions` does **not** recognise
-/// and hard-rejects with HTTP 400 ("Unrecognized request argument supplied:
-/// …"). OpenRouter clients send these broadly, so any request carrying one and
-/// routed to an OpenAI-backed model would 400 (nearai/cloud-api#697).
-///
-/// These are passthrough-only fields that land in `ChatCompletionParams.extra`
-/// (they have no typed slot on the struct). We strip them before forwarding to
-/// OpenAI-source upstreams so the request succeeds with the unsupported param
-/// silently ignored — the same graceful-ignore semantics the Anthropic path
-/// already has. Self-hosted (vLLM/SGLang) and Anthropic paths use different
-/// backends and are unaffected; other openai-compatible providers are excluded
-/// via `is_openai_source`.
-const OPENAI_UNSUPPORTED_SAMPLING_PARAMS: &[&str] =
-    &["top_k", "repetition_penalty", "min_p", "top_a"];
-
-/// Strip sampling parameters that OpenAI's chat/completions API rejects, but
-/// only when the upstream is OpenAI-source. See
-/// `OPENAI_UNSUPPORTED_SAMPLING_PARAMS` for the rationale.
-///
-/// Also omits `n` when it is 1. The API layer fills in `n = 1` when the client
-/// leaves it out, so it is on every request, and some OpenAI models (GPT-6.2
-/// Astra and Sol) reject any `n`, even 1. Leaving it out is equivalent because
-/// 1 is OpenAI's default. `n > 1` is rejected for external providers before a
-/// request gets here, and is left untouched.
-fn strip_unsupported_sampling_params(
-    params: &mut ChatCompletionParams,
-    base_url: &str,
-    model: &str,
-) {
-    if !is_openai_source(base_url) {
-        return;
-    }
-    if params.n == Some(1) {
-        params.n = None;
-    }
-    // Collect into a single log line rather than one per stripped key: OpenRouter
-    // clients send these params broadly, so per-key logging would multiply log
-    // volume by up to 4x per request. debug! (not warn!) since this is expected,
-    // graceful behaviour and prod runs at info level.
-    let stripped: Vec<&str> = OPENAI_UNSUPPORTED_SAMPLING_PARAMS
-        .iter()
-        .copied()
-        .filter(|key| params.extra.remove(*key).is_some())
-        .collect();
-    if !stripped.is_empty() {
-        tracing::debug!(
-            model = %model,
-            base_url = %base_url,
-            stripped = ?stripped,
-            "Stripped unsupported sampling params from OpenAI request (graceful-ignore, nearai/cloud-api#697)"
-        );
     }
 }
 
@@ -274,9 +145,8 @@ impl ExternalBackend for OpenAiCompatibleBackend {
         model: &str,
         params: ChatCompletionParams,
     ) -> Result<StreamingResult, CompletionError> {
-        // GPT-6 Astra rejects function tools on /chat/completions; send those
-        // requests to /responses and translate the stream back.
-        if chat_via_responses::routes(&params, config, model) {
+        // OpenAI hosts serve chat through the stateless Responses API.
+        if chat_via_responses::routes(config) {
             return chat_via_responses::chat_completion_stream(self, config, model, params).await;
         }
         let url = format!("{}/chat/completions", config.base_url);
@@ -284,31 +154,21 @@ impl ExternalBackend for OpenAiCompatibleBackend {
         // Ensure streaming and usage are enabled
         let mut streaming_params = params;
         // #666: drop Anthropic prompt-caching breakpoints — they ride on the API
-        // model's content parts but openai_compatible upstreams (OpenAI, Azure,
-        // Together, …) may 400 on an unknown `cache_control` content-part field.
+        // model's content parts but openai_compatible chat upstreams (Together,
+        // …) may 400 on an unknown `cache_control` content-part field.
         crate::strip_cache_control(&mut streaming_params.messages);
         crate::strip_reasoning_content(&mut streaming_params.messages);
         streaming_params.model = model.to_string();
         // `continuous_usage_stats` stays unset: not all providers support it.
         streaming_params.set_stream_fields(None);
 
-        // Convert max_tokens to max_completion_tokens for newer OpenAI models
-        // Some models (e.g., gpt-5.2) require max_completion_tokens instead of max_tokens
-        // If max_completion_tokens is not set but max_tokens is, convert it
-        // Always clear max_tokens to avoid sending unsupported parameter to newer models
+        // Send the output limit as `max_completion_tokens` (the current chat
+        // field) and never as the deprecated `max_tokens`.
         if streaming_params.max_completion_tokens.is_none() && streaming_params.max_tokens.is_some()
         {
             streaming_params.max_completion_tokens = streaming_params.max_tokens;
         }
         streaming_params.max_tokens = None;
-
-        normalize_reasoning_effort_for_openai_tools(
-            &mut streaming_params,
-            &config.base_url,
-            model,
-            config.extra.get(CATALOG_MODEL_NAME_KEY).map(String::as_str),
-        );
-        strip_unsupported_sampling_params(&mut streaming_params, &config.base_url, model);
 
         let headers = self
             .build_headers(config)
@@ -354,9 +214,8 @@ impl ExternalBackend for OpenAiCompatibleBackend {
         model: &str,
         params: ChatCompletionParams,
     ) -> Result<ChatCompletionResponseWithBytes, CompletionError> {
-        // GPT-6 Astra rejects function tools on /chat/completions; send those
-        // requests to /responses and translate the response back.
-        if chat_via_responses::routes(&params, config, model) {
+        // OpenAI hosts serve chat through the stateless Responses API.
+        if chat_via_responses::routes(config) {
             return chat_via_responses::chat_completion(self, config, model, params).await;
         }
         let url = format!("{}/chat/completions", config.base_url);
@@ -370,24 +229,14 @@ impl ExternalBackend for OpenAiCompatibleBackend {
         non_streaming_params.model = model.to_string();
         non_streaming_params.stream = Some(false);
 
-        // Convert max_tokens to max_completion_tokens for newer OpenAI models
-        // Some models (e.g., gpt-5.2) require max_completion_tokens instead of max_tokens
-        // If max_completion_tokens is not set but max_tokens is, convert it
-        // Always clear max_tokens to avoid sending unsupported parameter to newer models
+        // Send the output limit as `max_completion_tokens` (the current chat
+        // field) and never as the deprecated `max_tokens`.
         if non_streaming_params.max_completion_tokens.is_none()
             && non_streaming_params.max_tokens.is_some()
         {
             non_streaming_params.max_completion_tokens = non_streaming_params.max_tokens;
         }
         non_streaming_params.max_tokens = None;
-
-        normalize_reasoning_effort_for_openai_tools(
-            &mut non_streaming_params,
-            &config.base_url,
-            model,
-            config.extra.get(CATALOG_MODEL_NAME_KEY).map(String::as_str),
-        );
-        strip_unsupported_sampling_params(&mut non_streaming_params, &config.base_url, model);
 
         let headers = self
             .build_headers(config)
@@ -761,7 +610,7 @@ mod tests {
             extra_request_body: HashMap::new(),
         };
         let response = backend
-            .chat_completion(&config, "upstream-model", make_chat_params(None, None))
+            .chat_completion(&config, "upstream-model", make_chat_params())
             .await
             .unwrap();
 
@@ -914,19 +763,9 @@ mod tests {
         assert!(json.contains("\"style\":\"vivid\""));
     }
 
-    // ============ reasoning_effort + tools mitigation tests ============
+    // ============ chat params helper ============
 
-    fn make_chat_params(
-        tools: Option<Vec<crate::models::ToolDefinition>>,
-        reasoning_effort: Option<&str>,
-    ) -> ChatCompletionParams {
-        let mut extra: HashMap<String, serde_json::Value> = HashMap::new();
-        if let Some(re) = reasoning_effort {
-            extra.insert(
-                "reasoning_effort".to_string(),
-                serde_json::Value::String(re.to_string()),
-            );
-        }
+    fn make_chat_params() -> ChatCompletionParams {
         ChatCompletionParams {
             placement: Default::default(),
             request_priority: 0,
@@ -946,7 +785,7 @@ mod tests {
             top_logprobs: None,
             user: None,
             seed: None,
-            tools,
+            tools: None,
             tool_choice: None,
             parallel_tool_calls: None,
             metadata: None,
@@ -957,381 +796,8 @@ mod tests {
             original_request: None,
             upstream_cache_salt: None,
             raw_body: None,
-            extra,
+            extra: HashMap::new(),
         }
-    }
-
-    fn bash_tool() -> Vec<crate::models::ToolDefinition> {
-        vec![crate::models::ToolDefinition {
-            type_: "function".to_string(),
-            function: crate::models::FunctionDefinition {
-                strict: None,
-                name: "bash".to_string(),
-                description: Some("run bash".to_string()),
-                parameters: serde_json::json!({"type": "object", "properties": {}}),
-            },
-        }]
-    }
-
-    /// Reproduces the exact failure mode: OpenAI gpt-5.5 with tools +
-    /// `reasoning_effort` is rejected by `/v1/chat/completions`. The strip
-    /// must drop the field so the request succeeds.
-    #[test]
-    fn test_strip_reasoning_effort_openai_with_tools() {
-        let mut params = make_chat_params(Some(bash_tool()), Some("low"));
-        normalize_reasoning_effort_for_openai_tools(
-            &mut params,
-            "https://api.openai.com/v1",
-            "gpt-5.5",
-            None,
-        );
-        assert!(!params.extra.contains_key("reasoning_effort"));
-    }
-
-    #[test]
-    fn test_supported_openai_families_force_none_reasoning_effort_with_tools() {
-        for model in [
-            "gpt-5.6-sol",
-            "gpt-5.6-terra",
-            "gpt-5.6-luna",
-            "gpt-6-sol",
-            "gpt-6-sol-2026-09-22",
-            "gpt-6-luna",
-            "gpt-6-luna-2026-09-22",
-            "gpt-6.1-sol",
-            "gpt-6.2-sol",
-            "gpt-6.2-sol-2026-11-12",
-            "gpt-6.2-luna",
-            "gpt-6.10-luna",
-        ] {
-            let mut params = make_chat_params(Some(bash_tool()), Some("high"));
-            normalize_reasoning_effort_for_openai_tools(
-                &mut params,
-                "https://api.openai.com/v1",
-                model,
-                None,
-            );
-            assert_eq!(
-                params.extra.get("reasoning_effort"),
-                Some(&serde_json::json!("none")),
-                "reasoning effort should be disabled for {model}"
-            );
-        }
-    }
-
-    #[test]
-    fn test_supported_openai_families_disable_omitted_reasoning_effort() {
-        for model in [
-            "gpt-5.6-sol",
-            "gpt-6-sol",
-            "gpt-6-luna",
-            "gpt-6.1-sol",
-            "gpt-6.2-sol",
-        ] {
-            let mut params = make_chat_params(Some(bash_tool()), None);
-            normalize_reasoning_effort_for_openai_tools(
-                &mut params,
-                "https://api.openai.com/v1",
-                model,
-                None,
-            );
-            assert_eq!(
-                params.extra.get("reasoning_effort"),
-                Some(&serde_json::json!("none")),
-                "omitted reasoning effort should be disabled for {model}"
-            );
-        }
-    }
-
-    #[test]
-    fn test_gpt_6_astra_does_not_force_unsupported_none_reasoning_effort() {
-        for model in ["gpt-6-astra", "gpt-6.2-astra"] {
-            let mut params = make_chat_params(Some(bash_tool()), Some("high"));
-            normalize_reasoning_effort_for_openai_tools(
-                &mut params,
-                "https://api.openai.com/v1",
-                model,
-                None,
-            );
-            assert!(
-                !params.extra.contains_key("reasoning_effort"),
-                "reasoning effort should be stripped, not forced to none, for {model}"
-            );
-        }
-    }
-
-    #[test]
-    fn test_gpt_6_sol_or_luna_name_matching() {
-        for name in [
-            "gpt-6-sol",
-            "gpt-6-luna",
-            "gpt-6-sol-2026-09-22",
-            "gpt-6.1-sol",
-            "gpt-6.2-sol",
-            "gpt-6.2-sol-2026-11-12",
-            "gpt-6.2-luna",
-            "gpt-6.10-luna",
-        ] {
-            assert!(is_gpt_6_sol_or_luna(name), "{name} should match");
-        }
-        for name in [
-            "gpt-6-astra",
-            "gpt-6.2-astra",
-            "gpt-6.-sol",
-            "gpt-6x-sol",
-            "gpt-60-sol",
-            "gpt-6-solar",
-            "gpt-6.2-lunar",
-            "gpt-5.5-sol",
-            "openai/gpt-6.2-sol",
-        ] {
-            assert!(!is_gpt_6_sol_or_luna(name), "{name} should not match");
-        }
-    }
-
-    #[test]
-    fn test_catalog_model_gpt_6_2_sol_forces_none_for_azure_deployment() {
-        let mut params = make_chat_params(Some(bash_tool()), None);
-        normalize_reasoning_effort_for_openai_tools(
-            &mut params,
-            "https://my-resource.openai.azure.com",
-            "sol-62-prod",
-            Some("openai/gpt-6.2-sol"),
-        );
-        assert_eq!(
-            params.extra.get("reasoning_effort"),
-            Some(&serde_json::json!("none"))
-        );
-    }
-
-    #[test]
-    fn test_azure_deployment_override_uses_catalog_model_capability() {
-        let mut params = make_chat_params(Some(bash_tool()), Some("high"));
-        normalize_reasoning_effort_for_openai_tools(
-            &mut params,
-            "https://my-resource.openai.azure.com",
-            "sol-prod",
-            Some("openai/gpt-6-sol"),
-        );
-        assert_eq!(
-            params.extra.get("reasoning_effort"),
-            Some(&serde_json::json!("none"))
-        );
-    }
-
-    /// `reasoning_effort` on OpenAI without tools is fine — model still
-    /// honors the effort selector. Don't strip.
-    #[test]
-    fn test_strip_reasoning_effort_openai_no_tools_keeps_field() {
-        let mut params = make_chat_params(None, Some("low"));
-        normalize_reasoning_effort_for_openai_tools(
-            &mut params,
-            "https://api.openai.com/v1",
-            "gpt-5.5",
-            None,
-        );
-        assert_eq!(
-            params.extra.get("reasoning_effort"),
-            Some(&serde_json::Value::String("low".to_string()))
-        );
-    }
-
-    /// Empty tools array is treated as no tools — keep `reasoning_effort`.
-    /// Guards against a client that always sends `tools: []`.
-    #[test]
-    fn test_strip_reasoning_effort_empty_tools_keeps_field() {
-        let mut params = make_chat_params(Some(vec![]), Some("low"));
-        normalize_reasoning_effort_for_openai_tools(
-            &mut params,
-            "https://api.openai.com/v1",
-            "gpt-5.5",
-            None,
-        );
-        assert_eq!(
-            params.extra.get("reasoning_effort"),
-            Some(&serde_json::Value::String("low".to_string()))
-        );
-    }
-
-    /// Non-OpenAI providers (Together, Groq, Fireworks, Anyscale, …) may
-    /// accept the combo. Scope of the workaround is OpenAI proper only.
-    #[test]
-    fn test_strip_reasoning_effort_non_openai_provider_keeps_field() {
-        for base_url in &[
-            "https://api.together.xyz/v1",
-            "https://api.groq.com/openai/v1",
-            "https://api.fireworks.ai/inference/v1",
-            "https://api.anyscale.com/v1",
-        ] {
-            let mut params = make_chat_params(Some(bash_tool()), Some("low"));
-            normalize_reasoning_effort_for_openai_tools(&mut params, base_url, "gpt-5.5", None);
-            assert_eq!(
-                params.extra.get("reasoning_effort"),
-                Some(&serde_json::Value::String("low".to_string())),
-                "should not strip for non-OpenAI provider {}",
-                base_url
-            );
-        }
-    }
-
-    /// Azure OpenAI hosts the same models with the same restriction.
-    #[test]
-    fn test_strip_reasoning_effort_azure_openai_strips() {
-        let mut params = make_chat_params(Some(bash_tool()), Some("medium"));
-        normalize_reasoning_effort_for_openai_tools(
-            &mut params,
-            "https://my-resource.openai.azure.com",
-            "gpt-5.5",
-            None,
-        );
-        assert!(!params.extra.contains_key("reasoning_effort"));
-    }
-
-    /// No `reasoning_effort` in the request → no-op, no log noise.
-    #[test]
-    fn test_strip_reasoning_effort_no_field_present() {
-        let mut params = make_chat_params(Some(bash_tool()), None);
-        normalize_reasoning_effort_for_openai_tools(
-            &mut params,
-            "https://api.openai.com/v1",
-            "gpt-5.5",
-            None,
-        );
-        assert!(!params.extra.contains_key("reasoning_effort"));
-    }
-
-    /// Other extras (e.g. `verbosity`, `parallel_tool_calls`) must survive
-    /// when `reasoning_effort` is stripped.
-    #[test]
-    fn test_strip_reasoning_effort_preserves_other_extras() {
-        let mut params = make_chat_params(Some(bash_tool()), Some("low"));
-        params.extra.insert(
-            "verbosity".to_string(),
-            serde_json::Value::String("high".to_string()),
-        );
-        normalize_reasoning_effort_for_openai_tools(
-            &mut params,
-            "https://api.openai.com/v1",
-            "gpt-5.5",
-            None,
-        );
-        assert!(!params.extra.contains_key("reasoning_effort"));
-        assert_eq!(
-            params.extra.get("verbosity"),
-            Some(&serde_json::Value::String("high".to_string()))
-        );
-    }
-
-    // ===== unsupported sampling-param stripping (nearai/cloud-api#697) =====
-
-    /// Insert every non-OpenAI sampling knob from the issue into `extra`.
-    fn with_sampling_extras() -> ChatCompletionParams {
-        let mut params = make_chat_params(None, None);
-        params
-            .extra
-            .insert("top_k".to_string(), serde_json::json!(5));
-        params
-            .extra
-            .insert("repetition_penalty".to_string(), serde_json::json!(1.3));
-        params
-            .extra
-            .insert("min_p".to_string(), serde_json::json!(0.5));
-        params
-            .extra
-            .insert("top_a".to_string(), serde_json::json!(0.5));
-        params
-    }
-
-    /// The exact repro from #697: OpenAI proper rejects `top_k`/`min_p`/
-    /// `top_a`/`repetition_penalty`. All four must be stripped before
-    /// forwarding so the request is a 200 with the knobs ignored, not a 400.
-    #[test]
-    fn test_strip_sampling_params_openai_strips_all() {
-        let mut params = with_sampling_extras();
-        strip_unsupported_sampling_params(&mut params, "https://api.openai.com/v1", "gpt-4.1");
-        for key in OPENAI_UNSUPPORTED_SAMPLING_PARAMS {
-            assert!(
-                !params.extra.contains_key(*key),
-                "{key} should be stripped for OpenAI upstream"
-            );
-        }
-    }
-
-    /// Azure OpenAI hosts the same models with the same rejection behaviour.
-    #[test]
-    fn test_strip_sampling_params_azure_strips_all() {
-        let mut params = with_sampling_extras();
-        strip_unsupported_sampling_params(
-            &mut params,
-            "https://my-resource.openai.azure.com",
-            "gpt-4.1",
-        );
-        for key in OPENAI_UNSUPPORTED_SAMPLING_PARAMS {
-            assert!(
-                !params.extra.contains_key(*key),
-                "{key} should be stripped for Azure OpenAI upstream"
-            );
-        }
-    }
-
-    /// Other openai-compatible providers (Together, Groq, Fireworks, OpenRouter)
-    /// often accept/apply these knobs — never strip there.
-    #[test]
-    fn test_strip_sampling_params_non_openai_keeps_all() {
-        for base_url in &[
-            "https://api.together.xyz/v1",
-            "https://api.groq.com/openai/v1",
-            "https://api.fireworks.ai/inference/v1",
-            "https://openrouter.ai/api/v1",
-        ] {
-            let mut params = with_sampling_extras();
-            strip_unsupported_sampling_params(&mut params, base_url, "some-model");
-            for key in OPENAI_UNSUPPORTED_SAMPLING_PARAMS {
-                assert!(
-                    params.extra.contains_key(*key),
-                    "{key} must be preserved for non-OpenAI provider {base_url}"
-                );
-            }
-        }
-    }
-
-    /// Stripping the unsupported knobs must not disturb legitimate OpenAI
-    /// passthrough extras that also ride in `extra` (seed, logprobs,
-    /// response_format, reasoning_effort, …).
-    #[test]
-    fn test_strip_sampling_params_preserves_supported_extras() {
-        let mut params = with_sampling_extras();
-        params
-            .extra
-            .insert("seed".to_string(), serde_json::json!(12345));
-        params
-            .extra
-            .insert("logprobs".to_string(), serde_json::json!(true));
-        params.extra.insert(
-            "response_format".to_string(),
-            serde_json::json!({"type": "json_object"}),
-        );
-        strip_unsupported_sampling_params(&mut params, "https://api.openai.com/v1", "gpt-4.1");
-        assert_eq!(params.extra.get("seed"), Some(&serde_json::json!(12345)));
-        assert_eq!(params.extra.get("logprobs"), Some(&serde_json::json!(true)));
-        assert_eq!(
-            params.extra.get("response_format"),
-            Some(&serde_json::json!({"type": "json_object"}))
-        );
-        for key in OPENAI_UNSUPPORTED_SAMPLING_PARAMS {
-            assert!(!params.extra.contains_key(*key));
-        }
-    }
-
-    /// No-op when none of the unsupported knobs are present (no log noise).
-    #[test]
-    fn test_strip_sampling_params_no_unsupported_present() {
-        let mut params = make_chat_params(None, None);
-        params
-            .extra
-            .insert("seed".to_string(), serde_json::json!(7));
-        strip_unsupported_sampling_params(&mut params, "https://api.openai.com/v1", "gpt-4.1");
-        assert_eq!(params.extra.get("seed"), Some(&serde_json::json!(7)));
     }
 
     /// `is_openai_source` matches on the parsed host, so it is case-insensitive
@@ -1355,14 +821,14 @@ mod tests {
         assert!(!is_openai_source("not a url"));
     }
 
-    /// #666 NO-LEAK at the openai_compatible serialization boundary: the strip
-    /// the backend applies before `.json(&params)` must leave NO `cache_control`
-    /// in the bytes sent to an openai_compatible upstream (OpenAI may 400 on an
-    /// unknown content-part field). Build params with a breakpoint, strip, then
-    /// serialize exactly as the backend does.
+    /// Non-OpenAI hosts receive the chat request as serialized params: the
+    /// strip the backend applies before `.json(&params)` must leave no
+    /// `cache_control` in those bytes. Build params with a breakpoint, strip,
+    /// then serialize exactly as the backend does. (OpenAI hosts take the
+    /// Responses path, which builds its own body.)
     #[test]
-    fn test_cache_control_stripped_before_serializing_to_openai() {
-        let mut params = make_chat_params(None, None);
+    fn test_cache_control_stripped_before_serializing_to_chat_upstream() {
+        let mut params = make_chat_params();
         params.messages = vec![crate::ChatMessage {
             reasoning_content: None,
             role: crate::MessageRole::User,
@@ -1385,73 +851,10 @@ mod tests {
         let wire = serde_json::to_string(&params).unwrap();
         assert!(
             !wire.contains("cache_control"),
-            "cache_control must not reach an openai_compatible upstream: {wire}"
+            "cache_control must not reach a chat upstream: {wire}"
         );
         assert!(wire.contains("Cached context"));
         assert!(wire.contains("Volatile"));
-    }
-
-    /// The API layer defaults `n` to 1, and GPT-6.2 models reject any `n`.
-    /// For an OpenAI upstream the default must not reach the wire.
-    #[test]
-    fn test_strip_sampling_params_openai_omits_default_n() {
-        for base_url in &[
-            "https://api.openai.com/v1",
-            "https://my-resource.openai.azure.com/openai",
-        ] {
-            let mut params = make_chat_params(None, None);
-            params.n = Some(1);
-            strip_unsupported_sampling_params(&mut params, base_url, "gpt-6.2-astra");
-            assert_eq!(params.n, None, "n=1 must be omitted for {base_url}");
-            let wire = serde_json::to_value(&params).unwrap();
-            assert!(
-                wire.get("n").is_none(),
-                "n must not be serialized for {base_url}: {wire}"
-            );
-        }
-    }
-
-    /// Only the default is omitted: any other value is left for the upstream
-    /// (n > 1 is rejected earlier for external providers).
-    #[test]
-    fn test_strip_sampling_params_openai_keeps_non_default_n() {
-        let mut params = make_chat_params(None, None);
-        params.n = Some(2);
-        strip_unsupported_sampling_params(&mut params, "https://api.openai.com/v1", "gpt-4.1");
-        assert_eq!(params.n, Some(2));
-    }
-
-    /// Other openai-compatible providers and look-alike hosts keep `n`.
-    #[test]
-    fn test_strip_sampling_params_non_openai_keeps_default_n() {
-        for base_url in &[
-            "https://api.together.xyz/v1",
-            "https://openrouter.ai/api/v1",
-            "https://api.openai.com.evil.example/v1",
-        ] {
-            let mut params = make_chat_params(None, None);
-            params.n = Some(1);
-            strip_unsupported_sampling_params(&mut params, base_url, "some-model");
-            assert_eq!(params.n, Some(1), "n must be preserved for {base_url}");
-        }
-    }
-
-    /// A look-alike host must keep the sampling knobs (we only strip for the
-    /// genuine OpenAI upstream that rejects them).
-    #[test]
-    fn test_strip_sampling_params_lookalike_host_keeps_all() {
-        let mut params = with_sampling_extras();
-        strip_unsupported_sampling_params(
-            &mut params,
-            "https://api.openai.com.evil.example/v1",
-            "some-model",
-        );
-        for key in OPENAI_UNSUPPORTED_SAMPLING_PARAMS {
-            assert!(
-                params.extra.contains_key(*key),
-                "{key} must be preserved for look-alike host"
-            );
-        }
     }
 }
 

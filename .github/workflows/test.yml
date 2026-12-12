@@ -168,7 +168,7 @@ jobs:
         DEV: "true"
 
   # vLLM provider integration tests. Uses MockProvider by default
-  # (USE_REAL_VLLM is not set), so these run without external dependencies
+  # (USE_REAL_VLLM is not set), so these run without external dependencies.
   # Kept as a separate job so a flake here doesn't
   # block the e2e suite.
   integration-test:

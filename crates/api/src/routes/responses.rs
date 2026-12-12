@@ -1935,18 +1935,6 @@ mod tests {
             unimplemented!()
         }
 
-        async fn record_usage_from_api(
-            &self,
-            _organization_id: Uuid,
-            _workspace_id: Uuid,
-            _api_key_id: Uuid,
-            _request: services::usage::RecordUsageApiRequest,
-            _discount: Option<services::usage::UsageDiscount>,
-            _admission_id: Option<Uuid>,
-        ) -> Result<services::usage::UsageLogEntry, services::usage::UsageError> {
-            unimplemented!()
-        }
-
         async fn check_can_use(
             &self,
             _organization_id: Uuid,

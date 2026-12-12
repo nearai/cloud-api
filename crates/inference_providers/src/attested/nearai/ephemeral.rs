@@ -1,7 +1,6 @@
 use super::fleet::Fleet;
 use super::placement_report::PlacementRequest;
 
-use crate::retry_admission::RequestAdmissionExt;
 use crate::{AttestationError, CompletionError};
 use reqwest::{header::HeaderMap, Response};
 use std::collections::HashMap;
@@ -355,11 +354,11 @@ impl Fleet {
         // decryption in case index membership changed since discovery.
         let builder = client.post(url).headers(headers).body(body.clone());
         let response = if streaming {
-            tokio::time::timeout(timeout, builder.send_with_admission())
+            tokio::time::timeout(timeout, builder.send())
                 .await
                 .map_err(|_| replica_unavailable())?
         } else {
-            builder.timeout(timeout).send_with_admission().await
+            builder.timeout(timeout).send().await
         };
         let response = match response {
             Ok(response) => response,

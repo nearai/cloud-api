@@ -228,7 +228,7 @@ impl From<CompletionError> for crate::models::ErrorResponse {
                 status_code,
                 message,
             } => {
-                let kind = services::usage::budget::admission_error_type(status_code, &message);
+                let kind = services::usage::admission_error_type(status_code, &message);
                 ErrorResponse::new(message, kind.into())
             }
             CompletionError::ProviderError {
@@ -299,63 +299,6 @@ pub fn current_unix_timestamp() -> i64 {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs() as i64
-}
-
-// Organization-related conversions helper functions
-
-// Legacy DB conversion functions - TODO: Remove once all routes migrated
-pub fn db_create_org_req_to_services(
-    req: database::CreateOrganizationRequest,
-) -> services::organization::ports::CreateOrganizationRequest {
-    services::organization::ports::CreateOrganizationRequest {
-        name: req.name,
-        description: req.description,
-    }
-}
-
-// Legacy DB role conversion functions - TODO: Remove once all routes migrated
-pub fn db_role_to_member_role(
-    role: database::OrganizationRole,
-) -> services::organization::ports::MemberRole {
-    match role {
-        database::OrganizationRole::Owner => services::organization::ports::MemberRole::Owner,
-        database::OrganizationRole::Admin => services::organization::ports::MemberRole::Admin,
-        database::OrganizationRole::Member => services::organization::ports::MemberRole::Member,
-    }
-}
-
-pub fn member_role_to_db_role(
-    role: services::organization::ports::MemberRole,
-) -> database::OrganizationRole {
-    match role {
-        services::organization::ports::MemberRole::Owner => database::OrganizationRole::Owner,
-        services::organization::ports::MemberRole::Admin => database::OrganizationRole::Admin,
-        services::organization::ports::MemberRole::Member => database::OrganizationRole::Member,
-    }
-}
-
-// Legacy DB member conversion functions - TODO: Remove once all routes migrated
-pub fn db_add_member_req_to_services(
-    req: database::AddOrganizationMemberRequest,
-) -> services::organization::ports::AddOrganizationMemberRequest {
-    services::organization::ports::AddOrganizationMemberRequest {
-        user_id: req.user_id,
-        role: db_role_to_member_role(req.role),
-    }
-}
-
-// Legacy DB member conversion function - TODO: Remove once all routes migrated
-pub fn services_member_to_db_member(
-    member: services::organization::ports::OrganizationMember,
-) -> database::OrganizationMember {
-    database::OrganizationMember {
-        id: uuid::Uuid::new_v4(), // Generate new ID for database
-        organization_id: member.organization_id.0,
-        user_id: member.user_id.0,
-        role: member_role_to_db_role(member.role),
-        joined_at: member.joined_at,
-        invited_by: None, // Not available in ports model
-    }
 }
 
 #[cfg(test)]

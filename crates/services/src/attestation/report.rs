@@ -60,13 +60,9 @@ pub(in crate::attestation) struct ReportCacheKey {
     /// (and the pool's disabled-source filter), so a report cached before a
     /// source was disabled must not be reachable once the policy changes.
     disabled_sources: Vec<inference_providers::ProviderSource>,
-    /// The caller may not use the model's long-context tier, so its report
-    /// leaves that tier out.
-    long_context_restricted: bool,
 }
 
-/// The cache key for the request parameters, with no source disabled and no
-/// long-context restriction.
+/// The cache key for the request parameters, with no source disabled.
 fn report_cache_key(
     model: Option<&str>,
     signing_algo: Option<&str>,
@@ -81,7 +77,6 @@ fn report_cache_key(
         provider_filter,
         signing_address: signing_address.map(str::to_string),
         disabled_sources: Vec::new(),
-        long_context_restricted: false,
     }
 }
 
@@ -157,19 +152,6 @@ impl AttestationService {
             None
         };
 
-        // An organization that may not use the model's long-context tier gets
-        // a report without it. Decided from its access policy alone, before
-        // the cache lookup like the model resolution above, whether or not the
-        // model has a long tier right now: the build filters wherever a tier
-        // boundary exists at that time, and only such callers get a separate
-        // key, so every other caller keeps sharing cache entries.
-        let long_context_allowed = match (&resolved_canonical, caller, &self.long_context_access) {
-            (Some(canonical), ModelCaller::Organization(organization_id), Some(access)) => {
-                access.is_allowed(organization_id, canonical).await
-            }
-            _ => true,
-        };
-
         // Precompute the no-nonce cache key BEFORE the params are moved into the
         // build closure below. The live kill-switch policy applies on this
         // instance immediately, for filtered and unfiltered requests.
@@ -180,7 +162,6 @@ impl AttestationService {
                 .load()
                 .iter()
                 .collect(),
-            long_context_restricted: !long_context_allowed,
             ..report_cache_key(
                 model.as_deref(),
                 signing_algo.as_deref(),
@@ -280,7 +261,7 @@ impl AttestationService {
                                         )
                                     })?,
                                     signing_address,
-                                    long_context_allowed,
+                                    true,
                                 )
                                 .await
                                 .map_err(|e| AttestationError::ProviderError(e.to_string()));
@@ -296,7 +277,7 @@ impl AttestationService {
                             signing_address,
                             include_tls_fingerprint,
                             provider_filter,
-                            long_context_allowed,
+                            true,
                         )
                         .await
                         .map_err(|e| AttestationError::ProviderError(e.to_string()))
@@ -509,23 +490,11 @@ mod cache_key_tests {
 
     #[test]
     fn a_crafted_signing_address_cannot_spell_a_policy_field() {
-        let restricted = ReportCacheKey {
-            long_context_restricted: true,
-            ..report_cache_key(Some("m"), None, false, None, Some("0xabc"))
-        };
-        // The marker the previous string key appended after the address.
-        let crafted = report_cache_key(Some("m"), None, false, None, Some("0xabc|lc=base"));
-        assert_ne!(restricted, crafted);
-
         let disabled = ReportCacheKey {
             disabled_sources: vec![ProviderSource::Chutes],
             ..report_cache_key(Some("m"), None, false, None, Some("0xabc"))
         };
         let crafted = report_cache_key(Some("m"), None, false, None, Some("0xabc|off=chutes"));
         assert_ne!(disabled, crafted);
-        assert_ne!(
-            restricted,
-            report_cache_key(Some("m"), None, false, None, Some("0xabc"))
-        );
     }
 }

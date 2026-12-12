@@ -7,8 +7,6 @@ license.workspace = true
 description.workspace = true
 
 [dependencies]
-# Read uploaded audio timing for optional admission estimation.
-lofty = "0.25.5"
 axum = { version = "0.8", features = ["macros", "multipart"] }
 axum-extra = { version = "0.12", features = ["typed-header"] }
 serde = { version = "1", features = ["derive"] }
@@ -18,7 +16,6 @@ tokio-stream = "0.1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 tokio = { version = "1", features = ["full"] }
-tokio-postgres = "0.7.18"
 anyhow = "1.0"
 config = { path = "../config" }
 database = { path = "../database" }
@@ -77,7 +74,6 @@ dotenvy = "0.15.7"
 k256 = { version = "0.14", features = ["ecdsa", "arithmetic"] }
 sha3 = "0.12"
 hmac = "0.13"
-deadpool-postgres = { version = "0.14", features = ["rt_tokio_1"] }
 ed25519-dalek = { version = "3.0", features = ["rand_core"] }
 rand = "0.10"
 services = { path = "../services", features = ["test-mocks"] }

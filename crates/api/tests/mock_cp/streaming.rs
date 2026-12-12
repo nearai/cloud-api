@@ -222,29 +222,6 @@ async fn a_stream_without_provider_usage_bills_an_estimate_marked_incomplete() {
     assert_eq!(record["payload"]["stop_reason"], "incomplete");
 }
 
-#[tokio::test]
-async fn with_estimates_off_a_stream_without_provider_usage_bills_nothing() {
-    let stack = Stack::start_with(StackOptions {
-        estimate_incomplete_streams: Some(false),
-        ..StackOptions::default()
-    })
-    .await;
-    let (key, _) = stack.tenant("noestimate").await;
-    stack
-        .provider
-        .set_default_response(ResponseTemplate::new("hello world from mock").with_usage_omitted())
-        .await;
-
-    let response = stack.chat_once(&key, stream_body(MODEL, json!({}))).await;
-    assert_eq!(response.status_code(), 200, "{}", response.text());
-    assert!(response.text().contains("[DONE]"));
-    // The admitted request ends with nothing billed: its one final is `not_billed`.
-    // `published_exactly` waits for a late record and fails on one.
-    let record = &stack.published_exactly(1).await[0];
-    assert_eq!(record["payload"]["status"], "not_billed");
-    assert_eq!(record["payload"]["meters"], json!([]));
-}
-
 /// The cached prompt tokens the provider reports are in the response and in the event.
 #[tokio::test]
 async fn cached_prompt_tokens_reach_the_response_and_the_event_for_chat_and_streams() {

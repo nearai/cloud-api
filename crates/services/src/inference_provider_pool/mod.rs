@@ -22,18 +22,6 @@ impl BudgetOperation {
             Self::Test(name) => name,
         }
     }
-    fn requires_admission(self) -> bool {
-        match self {
-            Self::Chat
-            | Self::Stream
-            | Self::Image
-            | Self::ImageEdit
-            | Self::Audio
-            | Self::SystemOne => true,
-            #[cfg(test)]
-            Self::Test(_) => false,
-        }
-    }
 }
 
 // Existing routing-only tests use arbitrary labels; production dispatch requires the enum.
@@ -4149,16 +4137,7 @@ impl InferenceProviderPool {
                         provider_fn(provider.clone()),
                     )
                 };
-                let result = if operation.requires_admission() {
-                    crate::usage::budget::run_provider_attempt(provider.provider_source(), dispatch)
-                        .await
-                        .map_err(crate::usage::budget::completion_error)?
-                } else {
-                    dispatch().await
-                };
-                if result.is_err() {
-                    inference_providers::retry_admission::attempt_failed().await;
-                }
+                let result = dispatch().await;
                 match result {
                     Ok(result) => {
                         // Reset failure counter on success
@@ -6185,9 +6164,6 @@ impl InferenceProviderPool {
             provider.as_ref(),
             self.is_registered_fallback_provider(model, &provider),
         );
-        crate::usage::budget::before_attempt()
-            .await
-            .map_err(crate::usage::budget::completion_error)?;
         crate::usage_sink::sent_to(provider.provider_source());
         let response = route_limits::bound_attempt(
             crate::usage_sink::attempt_timeout_ms(provider.provider_source()),
@@ -6195,9 +6171,6 @@ impl InferenceProviderPool {
             provider.responses_raw(body),
         )
         .await;
-        if response.is_err() {
-            inference_providers::retry_admission::attempt_failed().await;
-        }
         let response = response?;
         Ok((response, attribution))
     }
@@ -6221,14 +6194,6 @@ impl InferenceProviderPool {
             .ok_or(AnthropicRawError::UnsupportedProvider)?;
 
         let provider_attribution = served_provider_attribution(provider.as_ref(), false);
-        if request.endpoint == inference_providers::AnthropicRawEndpoint::Messages {
-            crate::usage::budget::before_attempt().await.map_err(|e| {
-                AnthropicRawError::Budget {
-                    status_code: crate::usage::budget::admission_status(&e),
-                    message: crate::usage::budget::public_message(&e),
-                }
-            })?;
-        }
         crate::usage_sink::sent_to(provider.provider_source());
         let response = route_limits::bound_attempt(
             crate::usage_sink::attempt_timeout_ms(provider.provider_source()),
@@ -6236,9 +6201,6 @@ impl InferenceProviderPool {
             provider.anthropic_raw(request),
         )
         .await;
-        if response.is_err() {
-            inference_providers::retry_admission::attempt_failed().await;
-        }
         let response = response?;
 
         Ok(AttributedAnthropicRawResponse {
@@ -6563,7 +6525,7 @@ impl InferenceProviderPool {
         // Admin reads return the key as "***". A row that stored that
         // placeholder has no real key, so fail closed rather than send it
         // upstream or fall back to a server key.
-        if per_model_api_key.as_deref() == Some(crate::admin::REDACTED_API_KEY) {
+        if per_model_api_key.as_deref() == Some(crate::common::REDACTED_API_KEY) {
             tracing::error!(
                 model = %model_name,
                 "providerConfig.api_key is the redaction placeholder; provider not registered"
@@ -7915,7 +7877,6 @@ impl InferenceProviderPool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_utils::with_test_budget;
 
     fn provider_model(
         model_id: &str,
@@ -9606,39 +9567,18 @@ mod tests {
         )
         .await;
         let calls = std::sync::atomic::AtomicUsize::new(0);
-        for operation in ["chat_completion", "chat_completion_stream"] {
-            let result = pool
-                .retry_with_fallback("admission-test", operation, None, |_| async {
-                    calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    Ok(())
-                })
-                .await;
-            assert!(matches!(
-                result,
-                Err(CompletionError::Admission {
-                    status_code: 503,
-                    ..
-                })
-            ));
-            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
-            assert!(pool.provider_failure_counts.read().unwrap().is_empty());
-        }
-        // Non-text requests have no monetary scope and still reach their provider once.
+        // An admission refusal reaches the provider once and leaves its health alone.
         for status_code in [403, 429, 503] {
             let calls = std::sync::atomic::AtomicUsize::new(0);
-            let result = crate::test_utils::with_test_budget(pool.retry_with_fallback(
-                "admission-test",
-                "chat_completion",
-                None,
-                |_| async {
+            let result = pool
+                .retry_with_fallback("admission-test", "chat_completion", None, |_| async {
                     calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     Err::<(), _>(CompletionError::Admission {
                         status_code,
                         message: "local admission".into(),
                     })
-                },
-            ))
-            .await;
+                })
+                .await;
             assert!(
                 matches!(result, Err(CompletionError::Admission { status_code: actual, .. }) if actual == status_code)
             );
@@ -9706,13 +9646,14 @@ mod tests {
             extra: std::collections::HashMap::new(),
         };
 
-        let mut stream = with_test_budget(pool.chat_completion_stream(
-            params,
-            "test-request-hash".to_string(),
-            ChatRoutingHints::default(),
-        ))
-        .await
-        .expect("Should create stream");
+        let mut stream = pool
+            .chat_completion_stream(
+                params,
+                "test-request-hash".to_string(),
+                ChatRoutingHints::default(),
+            )
+            .await
+            .expect("Should create stream");
 
         let first_event = stream.next().await.unwrap().unwrap();
         let chat_id = match first_event.chunk {
@@ -9785,12 +9726,13 @@ mod tests {
         };
 
         // When
-        let result = with_test_budget(pool.chat_completion_stream(
-            params,
-            "test-request-hash".to_string(),
-            ChatRoutingHints::default(),
-        ))
-        .await;
+        let result = pool
+            .chat_completion_stream(
+                params,
+                "test-request-hash".to_string(),
+                ChatRoutingHints::default(),
+            )
+            .await;
 
         // Then
         match result {
@@ -11435,7 +11377,7 @@ mod tests {
         );
 
         // When: the request crosses the non-streaming pool boundary.
-        with_test_budget(pool.chat_completion(params, "test-request-hash".to_string()))
+        pool.chat_completion(params, "test-request-hash".to_string())
             .await
             .expect("provider was called");
 
@@ -11469,13 +11411,14 @@ mod tests {
         );
 
         // When: the request crosses the streaming pool boundary.
-        let _stream = with_test_budget(pool.chat_completion_stream(
-            params,
-            "test-request-hash".to_string(),
-            ChatRoutingHints::default(),
-        ))
-        .await
-        .expect("provider was called");
+        let _stream = pool
+            .chat_completion_stream(
+                params,
+                "test-request-hash".to_string(),
+                ChatRoutingHints::default(),
+            )
+            .await
+            .expect("provider was called");
 
         // Then: the dispatched clone still carries the routing pin.
         let received = mock.last_chat_params().await.expect("provider was called");
@@ -12636,7 +12579,8 @@ mod tests {
         let mut params = fallback_params(&model_id);
         params.request_priority = -2;
         let started = std::time::Instant::now();
-        let resp = with_test_budget(pool.chat_completion(params, "test-hash".to_string()))
+        let resp = pool
+            .chat_completion(params, "test-hash".to_string())
             .await
             .expect("NEAR 5xx must fall back to Chutes, not fail the client request");
         let elapsed = started.elapsed();
@@ -12727,11 +12671,10 @@ mod tests {
         pool.set_declared_ctx(&(tinfoil.clone() as Arc<InferenceProviderTrait>), 128_000);
         pool.set_declared_ctx(&(chutes.clone() as Arc<InferenceProviderTrait>), 1_000_000);
 
-        let resp = with_test_budget(
-            pool.chat_completion(fallback_params(&model_id), "test-hash".to_string()),
-        )
-        .await
-        .expect("a Tinfoil auth failure must fall through to Chutes");
+        let resp = pool
+            .chat_completion(fallback_params(&model_id), "test-hash".to_string())
+            .await
+            .expect("a Tinfoil auth failure must fall through to Chutes");
         assert!(near.last_chat_params().await.is_some());
         assert!(tinfoil.last_chat_params().await.is_some());
         assert!(chutes.last_chat_params().await.is_some());
@@ -12770,10 +12713,9 @@ mod tests {
             );
         }
 
-        let result = with_test_budget(
-            pool.chat_completion(fallback_params(&model_id), "test-hash".to_string()),
-        )
-        .await;
+        let result = pool
+            .chat_completion(fallback_params(&model_id), "test-hash".to_string())
+            .await;
         assert!(
             result.is_err(),
             "all providers failing must surface an error, not a false success"
@@ -12810,11 +12752,10 @@ mod tests {
             );
         }
 
-        let resp = with_test_budget(
-            pool.chat_completion(fallback_params(&model_id), "test-hash".to_string()),
-        )
-        .await
-        .expect("healthy NEAR must serve");
+        let resp = pool
+            .chat_completion(fallback_params(&model_id), "test-hash".to_string())
+            .await
+            .expect("healthy NEAR must serve");
         let body = String::from_utf8_lossy(&resp.raw_bytes);
         assert!(
             body.contains("served-by-near-primary"),
@@ -12869,13 +12810,12 @@ mod tests {
                 );
             }
 
-            let resp = with_test_budget(
-                pool.chat_completion(fallback_params(&model_id), "test-hash".to_string()),
-            )
-            .await
-            .unwrap_or_else(|e| {
-                panic!("NEAR {status_code} model-not-found must fall back to Chutes, got: {e}")
-            });
+            let resp = pool
+                .chat_completion(fallback_params(&model_id), "test-hash".to_string())
+                .await
+                .unwrap_or_else(|e| {
+                    panic!("NEAR {status_code} model-not-found must fall back to Chutes, got: {e}")
+                });
             assert!(
                 near.last_chat_params().await.is_some(),
                 "NEAR must be attempted first ({status_code})"
@@ -12973,8 +12913,8 @@ mod tests {
                     .max_context_tokens = Some(1_048_576);
             }
 
-            let resp = with_test_budget(pool
-                .chat_completion(fallback_params(&model_id), "test-hash".to_string()))
+            let resp = pool
+                .chat_completion(fallback_params(&model_id), "test-hash".to_string())
                 .await
                 .unwrap_or_else(|e| {
                     panic!("context-length 400 must fall through to the bigger provider, got: {e} (message: {message})")
@@ -13111,7 +13051,8 @@ mod tests {
         let mut params = fallback_params(&model_id);
         params.messages[0].content = Some(serde_json::Value::String("a".repeat(1_200_000)));
 
-        let err = with_test_budget(pool.chat_completion(params, "test-hash".to_string()))
+        let err = pool
+            .chat_completion(params, "test-hash".to_string())
             .await
             .expect_err("both providers fail");
         assert!(
@@ -13394,15 +13335,16 @@ mod tests {
         let mut params = fallback_params(&model_id);
         params.messages[0].content = Some(serde_json::Value::String("a".repeat(1_200_000)));
 
-        let result = with_test_budget(pool.chat_completion_with_attribution_and_hints(
-            params,
-            "test-hash".to_string(),
-            ChatRoutingHints {
-                request_priority: -2,
-                ..Default::default()
-            },
-        ))
-        .await;
+        let result = pool
+            .chat_completion_with_attribution_and_hints(
+                params,
+                "test-hash".to_string(),
+                ChatRoutingHints {
+                    request_priority: -2,
+                    ..Default::default()
+                },
+            )
+            .await;
         let err = match result {
             Err(e) => e,
             Ok(_) => panic!("the long tier's 503 must surface, not a base success"),
@@ -13487,15 +13429,16 @@ mod tests {
         let mut params = fallback_params(&model_id);
         params.messages[0].content = Some(serde_json::Value::String("a".repeat(833_334)));
 
-        let result = with_test_budget(pool.chat_completion_with_attribution_and_hints(
-            params,
-            "test-hash".to_string(),
-            ChatRoutingHints {
-                request_priority: -2,
-                ..Default::default()
-            },
-        ))
-        .await;
+        let result = pool
+            .chat_completion_with_attribution_and_hints(
+                params,
+                "test-hash".to_string(),
+                ChatRoutingHints {
+                    request_priority: -2,
+                    ..Default::default()
+                },
+            )
+            .await;
 
         match result {
             Ok(_) => {}
@@ -13556,15 +13499,16 @@ mod tests {
         }
         let mut params = fallback_params(&model_id);
         params.messages[0].content = Some(serde_json::Value::String("a".repeat(833_334)));
-        let result = with_test_budget(pool.chat_completion_with_attribution_and_hints(
-            params,
-            "test-hash".to_string(),
-            ChatRoutingHints {
-                request_priority: -2,
-                ..Default::default()
-            },
-        ))
-        .await;
+        let result = pool
+            .chat_completion_with_attribution_and_hints(
+                params,
+                "test-hash".to_string(),
+                ChatRoutingHints {
+                    request_priority: -2,
+                    ..Default::default()
+                },
+            )
+            .await;
         if let Err(error) = result {
             panic!("model-not-found fall-through should reach the other NEAR tier: {error}");
         }
@@ -13630,15 +13574,16 @@ mod tests {
 
         let mut params = fallback_params(&model_id);
         params.messages[0].content = Some(serde_json::Value::String("a".repeat(833_334)));
-        let result = with_test_budget(pool.chat_completion_with_attribution_and_hints(
-            params,
-            "test-hash".to_string(),
-            ChatRoutingHints {
-                request_priority: -2,
-                ..Default::default()
-            },
-        ))
-        .await;
+        let result = pool
+            .chat_completion_with_attribution_and_hints(
+                params,
+                "test-hash".to_string(),
+                ChatRoutingHints {
+                    request_priority: -2,
+                    ..Default::default()
+                },
+            )
+            .await;
         if let Err(error) = result {
             panic!("context fall-through should survive a busy same-tier provider: {error}");
         }
@@ -13951,13 +13896,14 @@ mod tests {
         pool.seed_ttft(&near_dyn, 3000.0);
         pool.seed_ttft(&backup_dyn, 100.0);
 
-        let served = with_test_budget(pool.chat_completion_stream_with_attribution(
-            fallback_params(&model_id),
-            "slow-near".to_string(),
-            ChatRoutingHints::default(),
-        ))
-        .await
-        .expect("slow NEAR must still serve");
+        let served = pool
+            .chat_completion_stream_with_attribution(
+                fallback_params(&model_id),
+                "slow-near".to_string(),
+                ChatRoutingHints::default(),
+            )
+            .await
+            .expect("slow NEAR must still serve");
         assert!(near.last_chat_params().await.is_some());
         assert!(
             backup.last_chat_params().await.is_none(),
@@ -14061,13 +14007,10 @@ mod tests {
         // Short: fits the base tier, so it is not heavy.
         let mut short = sized_params(model, 4_000);
         short.max_tokens = Some(2_000);
-        let _stream = with_test_budget(pool.chat_completion_stream(
-            short,
-            "h1".to_string(),
-            ChatRoutingHints::default(),
-        ))
-        .await
-        .expect("served");
+        let _stream = pool
+            .chat_completion_stream(short, "h1".to_string(), ChatRoutingHints::default())
+            .await
+            .expect("served");
         let ctx = served_placement(base).await;
         assert_eq!(ctx.prompt_tokens, Some(heuristic_requirement(4_000)));
         assert!(!ctx.prefill_heavy);
@@ -14076,13 +14019,10 @@ mod tests {
         // input, over the 100k base window.
         let mut heavy = sized_params(model, 400_000);
         heavy.max_tokens = Some(8_000);
-        let _stream = with_test_budget(pool.chat_completion_stream(
-            heavy,
-            "h2".to_string(),
-            ChatRoutingHints::default(),
-        ))
-        .await
-        .expect("served");
+        let _stream = pool
+            .chat_completion_stream(heavy, "h2".to_string(), ChatRoutingHints::default())
+            .await
+            .expect("served");
         let ctx = served_placement(long).await;
         let prompt = heuristic_requirement(400_000);
         assert_eq!(ctx.prompt_tokens, Some(prompt));
@@ -14096,13 +14036,14 @@ mod tests {
         let (pool, providers) = capacity_pool(model, &[100_000]).await;
 
         // Oversized for the only tier: still sized, never heavy.
-        let _stream = with_test_budget(pool.chat_completion_stream(
-            sized_params(model, 600_000),
-            "h".to_string(),
-            ChatRoutingHints::default(),
-        ))
-        .await
-        .expect("served");
+        let _stream = pool
+            .chat_completion_stream(
+                sized_params(model, 600_000),
+                "h".to_string(),
+                ChatRoutingHints::default(),
+            )
+            .await
+            .expect("served");
         let ctx = served_placement(&providers[0]).await;
         assert_eq!(ctx.prompt_tokens, Some(heuristic_requirement(600_000)));
         assert!(!ctx.prefill_heavy);
@@ -14127,13 +14068,10 @@ mod tests {
         assert_eq!(params.placement.prompt_tokens, Some(prompt));
         assert!(!params.placement.prefill_heavy);
 
-        let _stream = with_test_budget(pool.chat_completion_stream(
-            params,
-            "h".to_string(),
-            ChatRoutingHints::default(),
-        ))
-        .await
-        .expect("served");
+        let _stream = pool
+            .chat_completion_stream(params, "h".to_string(), ChatRoutingHints::default())
+            .await
+            .expect("served");
         assert!(
             base.last_chat_params().await.is_some(),
             "a short prompt sorts base first"
@@ -14169,13 +14107,14 @@ mod tests {
         let model = "acme/any-new-model";
         let (pool, providers) = capacity_pool(model, &[262_144, 1_048_576]).await;
 
-        let _stream = with_test_budget(pool.chat_completion_stream(
-            sized_params(model, 1_200_000),
-            "h".to_string(),
-            ChatRoutingHints::default(),
-        ))
-        .await
-        .expect("served");
+        let _stream = pool
+            .chat_completion_stream(
+                sized_params(model, 1_200_000),
+                "h".to_string(),
+                ChatRoutingHints::default(),
+            )
+            .await
+            .expect("served");
         let ctx = served_placement(&providers[1]).await;
         assert_eq!(ctx.prompt_tokens, Some(heuristic_requirement(1_200_000)));
         assert!(ctx.prefill_heavy);
@@ -14190,7 +14129,7 @@ mod tests {
         // The service's affinity survives the pool's context.
         params.placement.affinity = Some(placement::affinity::AffinityKey::from_bytes([1; 16]));
         params.placement.affinity_source = placement::decision::AffinitySource::Header;
-        with_test_budget(pool.chat_completion(params, "h".to_string()))
+        pool.chat_completion(params, "h".to_string())
             .await
             .expect("served");
         let ctx = served_placement(&providers[1]).await;
@@ -14391,7 +14330,7 @@ mod tests {
                     ],
                 );
             }
-            with_test_budget(pool.chat_completion(fallback_params(&model_id), "h".to_string()))
+            pool.chat_completion(fallback_params(&model_id), "h".to_string())
                 .await
                 .expect("served");
 
@@ -14463,7 +14402,7 @@ mod tests {
             );
         }
 
-        with_test_budget(pool.chat_completion(fallback_params(&model_id), "h".to_string()))
+        pool.chat_completion(fallback_params(&model_id), "h".to_string())
             .await
             .expect("NEAR primary should serve");
 
@@ -14539,7 +14478,7 @@ mod tests {
             );
         }
 
-        with_test_budget(pool.chat_completion(fallback_params(&model_id), "h".to_string()))
+        pool.chat_completion(fallback_params(&model_id), "h".to_string())
             .await
             .expect("Chutes fallback should serve after retryable NEAR failure");
 
@@ -14733,28 +14672,29 @@ mod tests {
                 .insert(model.to_string(), vec![provider]);
             let dispatches = AtomicUsize::new(0);
 
-            let result = with_test_budget(pool.retry_with_fallback_inner(
-                model,
-                BudgetOperation::Chat,
-                Some(&key),
-                true,
-                true,
-                true,
-                &ChatRoutingHints::default(),
-                |_| {
-                    dispatches.fetch_add(1, Ordering::Relaxed);
-                    std::future::ready(if fail {
-                        Err(CompletionError::HttpError {
-                            status_code: 503,
-                            message: "temporarily unavailable".into(),
-                            is_external: false,
+            let result = pool
+                .retry_with_fallback_inner(
+                    model,
+                    BudgetOperation::Chat,
+                    Some(&key),
+                    true,
+                    true,
+                    true,
+                    &ChatRoutingHints::default(),
+                    |_| {
+                        dispatches.fetch_add(1, Ordering::Relaxed);
+                        std::future::ready(if fail {
+                            Err(CompletionError::HttpError {
+                                status_code: 503,
+                                message: "temporarily unavailable".into(),
+                                is_external: false,
+                            })
+                        } else {
+                            Ok(())
                         })
-                    } else {
-                        Ok(())
-                    })
-                },
-            ))
-            .await;
+                    },
+                )
+                .await;
 
             assert_eq!(result.is_err(), fail);
             assert_eq!(dispatches.load(Ordering::Relaxed), 1);
@@ -14829,9 +14769,9 @@ mod tests {
             );
         }
 
-        let result =
-            with_test_budget(pool.chat_completion(fallback_params(&model_id), "h".to_string()))
-                .await;
+        let result = pool
+            .chat_completion(fallback_params(&model_id), "h".to_string())
+            .await;
 
         assert!(
             result.is_err(),
@@ -14983,10 +14923,9 @@ mod tests {
             );
         }
 
-        let genuine_4xx_result = with_test_budget(
-            genuine_4xx_pool.chat_completion(fallback_params(&model_id), "h".to_string()),
-        )
-        .await;
+        let genuine_4xx_result = genuine_4xx_pool
+            .chat_completion(fallback_params(&model_id), "h".to_string())
+            .await;
         assert!(
             genuine_4xx_result.is_err(),
             "genuine client 4xx must still return the provider error"
@@ -15049,10 +14988,9 @@ mod tests {
             );
         }
 
-        let client_media_result = with_test_budget(
-            client_media_pool.chat_completion(fallback_params(&model_id), "h".to_string()),
-        )
-        .await;
+        let client_media_result = client_media_pool
+            .chat_completion(fallback_params(&model_id), "h".to_string())
+            .await;
         assert!(
             matches!(
                 client_media_result,
@@ -15123,11 +15061,10 @@ mod tests {
                 .insert(near_key, 10);
         }
 
-        let served = with_test_budget(
-            pool.chat_completion_with_attribution(fallback_params(&model_id), "h".to_string()),
-        )
-        .await
-        .expect("demoted NEAR should allow Chutes to serve");
+        let served = pool
+            .chat_completion_with_attribution(fallback_params(&model_id), "h".to_string())
+            .await
+            .expect("demoted NEAR should allow Chutes to serve");
 
         let body = String::from_utf8_lossy(&served.response.raw_bytes);
         assert!(
@@ -15185,11 +15122,10 @@ mod tests {
             .await;
         pool.prune_stale_pinned(&HashSet::new()).await;
 
-        let served = with_test_budget(
-            pool.chat_completion_with_attribution(fallback_params(&model_id), "h".to_string()),
-        )
-        .await
-        .expect("pinned Chutes should serve after NEAR disappears");
+        let served = pool
+            .chat_completion_with_attribution(fallback_params(&model_id), "h".to_string())
+            .await
+            .expect("pinned Chutes should serve after NEAR disappears");
 
         let body = String::from_utf8_lossy(&served.response.raw_bytes);
         assert!(
@@ -15231,11 +15167,10 @@ mod tests {
         pool.register_pinned_provider(model_id.clone(), chutes, None, ProviderPoolRole::Primary)
             .await;
 
-        let served = with_test_budget(
-            pool.chat_completion_with_attribution(fallback_params(&model_id), "h".to_string()),
-        )
-        .await
-        .expect("Chutes-only model should serve");
+        let served = pool
+            .chat_completion_with_attribution(fallback_params(&model_id), "h".to_string())
+            .await
+            .expect("Chutes-only model should serve");
 
         let body = String::from_utf8_lossy(&served.response.raw_bytes);
         assert!(
@@ -15344,29 +15279,23 @@ mod tests {
         pool.register_provider(model.into(), primary).await;
         pool.register_pinned_secondary_provider(model.into(), fallback.clone(), None)
             .await;
-        assert!(with_test_budget(pool.responses_raw(
-            model,
-            serde_json::json!({"store":false}),
-            false
-        ))
-        .await
-        .is_err());
+        assert!(pool
+            .responses_raw(model, serde_json::json!({"store":false}), false)
+            .await
+            .is_err());
         assert_eq!(calls.load(Ordering::SeqCst), 0);
-        let (_, attribution) =
-            with_test_budget(pool.responses_raw(model, serde_json::json!({"store":false}), true))
-                .await
-                .unwrap();
+        let (_, attribution) = pool
+            .responses_raw(model, serde_json::json!({"store":false}), true)
+            .await
+            .unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(attribution.served_via_fallback);
         pool.register_provider("native/primary".into(), fallback)
             .await;
-        let (_, attribution) = with_test_budget(pool.responses_raw(
-            "native/primary",
-            serde_json::json!({"store":false}),
-            false,
-        ))
-        .await
-        .unwrap();
+        let (_, attribution) = pool
+            .responses_raw("native/primary", serde_json::json!({"store":false}), false)
+            .await
+            .unwrap();
         assert!(!attribution.served_via_fallback);
     }
 
@@ -15403,15 +15332,16 @@ mod tests {
         )
         .await;
 
-        let disabled = with_test_budget(pool.chat_completion_with_attribution_and_hints(
-            fallback_params(&model_id),
-            "disabled".to_string(),
-            ChatRoutingHints {
-                fallback_disabled: true,
-                ..Default::default()
-            },
-        ))
-        .await;
+        let disabled = pool
+            .chat_completion_with_attribution_and_hints(
+                fallback_params(&model_id),
+                "disabled".to_string(),
+                ChatRoutingHints {
+                    fallback_disabled: true,
+                    ..Default::default()
+                },
+            )
+            .await;
         assert!(disabled.is_err(), "the primary error must surface");
         assert!(primary.last_chat_params().await.is_some());
         assert!(
@@ -15419,11 +15349,8 @@ mod tests {
             "disabled policy must not invoke the registered fallback"
         );
 
-        let enabled =
-            with_test_budget(pool.chat_completion_with_attribution(
-                fallback_params(&model_id),
-                "enabled".to_string(),
-            ))
+        let enabled = pool
+            .chat_completion_with_attribution(fallback_params(&model_id), "enabled".to_string())
             .await
             .expect("default policy should allow the registered fallback");
         assert!(fallback.last_chat_params().await.is_some());
@@ -15502,28 +15429,30 @@ mod tests {
         )
         .await;
 
-        let disabled = with_test_budget(pool.chat_completion_stream_with_attribution(
-            fallback_params(&model_id),
-            "disabled".to_string(),
-            ChatRoutingHints {
-                fallback_disabled: true,
-                ..Default::default()
-            },
-        ))
-        .await;
+        let disabled = pool
+            .chat_completion_stream_with_attribution(
+                fallback_params(&model_id),
+                "disabled".to_string(),
+                ChatRoutingHints {
+                    fallback_disabled: true,
+                    ..Default::default()
+                },
+            )
+            .await;
         assert!(disabled.is_err(), "the primary stream error must surface");
         assert!(
             fallback.last_chat_params().await.is_none(),
             "disabled policy must not invoke the registered fallback stream"
         );
 
-        let enabled = with_test_budget(pool.chat_completion_stream_with_attribution(
-            fallback_params(&model_id),
-            "enabled".to_string(),
-            ChatRoutingHints::default(),
-        ))
-        .await
-        .expect("default policy should allow the registered fallback stream");
+        let enabled = pool
+            .chat_completion_stream_with_attribution(
+                fallback_params(&model_id),
+                "enabled".to_string(),
+                ChatRoutingHints::default(),
+            )
+            .await
+            .expect("default policy should allow the registered fallback stream");
         assert!(fallback.last_chat_params().await.is_some());
         assert!(enabled.provider_attribution.served_via_fallback);
     }
@@ -15619,16 +15548,17 @@ mod tests {
         )
         .await;
 
-        let served = with_test_budget(pool.chat_completion_with_attribution_and_hints(
-            fallback_params(&model_id),
-            "primary-retry".to_string(),
-            ChatRoutingHints {
-                fallback_disabled: true,
-                ..Default::default()
-            },
-        ))
-        .await
-        .expect("a primary peer should serve after another primary fails");
+        let served = pool
+            .chat_completion_with_attribution_and_hints(
+                fallback_params(&model_id),
+                "primary-retry".to_string(),
+                ChatRoutingHints {
+                    fallback_disabled: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("a primary peer should serve after another primary fails");
         assert!(first.last_chat_params().await.is_some());
         assert!(second.last_chat_params().await.is_some());
         assert!(fallback.last_chat_params().await.is_none());
@@ -15654,16 +15584,17 @@ mod tests {
             )
             .await;
 
-        let single = with_test_budget(single_pool.chat_completion_with_attribution_and_hints(
-            fallback_params(&single_model),
-            "single".to_string(),
-            ChatRoutingHints {
-                fallback_disabled: true,
-                ..Default::default()
-            },
-        ))
-        .await
-        .expect("a model that has never had a primary peer remains directly usable");
+        let single = single_pool
+            .chat_completion_with_attribution_and_hints(
+                fallback_params(&single_model),
+                "single".to_string(),
+                ChatRoutingHints {
+                    fallback_disabled: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("a model that has never had a primary peer remains directly usable");
         assert!(only_provider.last_chat_params().await.is_some());
         assert!(!single.provider_attribution.served_via_fallback);
     }
@@ -16105,23 +16036,24 @@ mod tests {
         };
 
         // 1. Image generation preserves MODEL_PUB_KEY pin and surfaces HTTP 400 (not 500).
-        let img_err = match with_test_budget(pool.image_generation_with_attribution(
-            ImageGenerationParams {
-                model: model.clone(),
-                prompt: String::new(),
-                n: None,
-                size: None,
-                response_format: None,
-                quality: None,
-                style: None,
-                extra: v4_extra(),
-                raw_body: Some(bytes::Bytes::from_static(
-                    br#"{"model":"v4-nonchat-model","encrypted_request":"aabb"}"#,
-                )),
-            },
-            "img-hash".to_string(),
-        ))
-        .await
+        let img_err = match pool
+            .image_generation_with_attribution(
+                ImageGenerationParams {
+                    model: model.clone(),
+                    prompt: String::new(),
+                    n: None,
+                    size: None,
+                    response_format: None,
+                    quality: None,
+                    style: None,
+                    extra: v4_extra(),
+                    raw_body: Some(bytes::Bytes::from_static(
+                        br#"{"model":"v4-nonchat-model","encrypted_request":"aabb"}"#,
+                    )),
+                },
+                "img-hash".to_string(),
+            )
+            .await
         {
             Ok(_) => panic!("expected image_generation_with_attribution to return HttpError 400"),
             Err(err) => err,
@@ -16494,7 +16426,7 @@ mod tests {
 
         let pool = make_pool(Arc::new(V4NonChatProbeProvider::new_replay()), p2.clone()).await;
         assert!(matches!(
-            with_test_budget(pool.image_generation_with_attribution(
+            pool.image_generation_with_attribution(
                 ImageGenerationParams {
                     model: model.clone(),
                     prompt: String::new(),
@@ -16509,7 +16441,7 @@ mod tests {
                     )),
                 },
                 "img-hash".to_string(),
-            ))
+            )
             .await,
             Err(ImageGenerationError::E2eeReplay(_))
         ));

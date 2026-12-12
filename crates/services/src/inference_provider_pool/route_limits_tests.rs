@@ -1,6 +1,5 @@
 use super::super::InferenceProviderPool;
 use super::*;
-use crate::test_utils::with_test_budget;
 use crate::usage_sink::test_support::{facts, install_sink};
 use crate::usage_sink::{request_usage, with_request_usage};
 use inference_providers::mock::MockProvider;
@@ -77,7 +76,7 @@ async fn a_native_attempt_past_the_candidates_timeout_ends() {
 
     let responses = with_request_usage(
         Some(usage.clone()),
-        with_test_budget(pool.responses_raw("native/held", json!({"store": false}), true)),
+        pool.responses_raw("native/held", json!({"store": false}), true),
     )
     .await;
     assert!(
@@ -93,7 +92,7 @@ async fn a_native_attempt_past_the_candidates_timeout_ends() {
     );
     let anthropic = with_request_usage(
         Some(usage),
-        with_test_budget(pool.anthropic_raw("native/held", anthropic_request(5))),
+        pool.anthropic_raw("native/held", anthropic_request(5)),
     )
     .await;
     assert!(

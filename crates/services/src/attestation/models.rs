@@ -237,5 +237,3 @@ pub struct AttestationReport {
     pub model_attestations: Vec<serde_json::Map<String, serde_json::Value>>,
     pub tls_certificate: Option<String>,
 }
-
-pub type DstackAppInfo = dstack_sdk::dstack_client::InfoResponse;

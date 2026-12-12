@@ -776,43 +776,12 @@ pub fn redact_provider_config(config: Option<serde_json::Value>) -> Option<serde
             if obj.get("api_key").is_some_and(|key| !key.is_null()) {
                 obj.insert(
                     "api_key".to_string(),
-                    serde_json::Value::String(services::admin::REDACTED_API_KEY.to_string()),
+                    serde_json::Value::String(services::common::REDACTED_API_KEY.to_string()),
                 );
             }
         }
         v
     })
-}
-
-/// Build request-local admission state without changing provider parameters.
-pub(crate) fn usage_execution(
-    state: &crate::routes::api::AppState,
-    key: &crate::middleware::auth::AuthenticatedApiKey,
-    model_id: uuid::Uuid,
-    features: services::usage::budget::UsageFeatures,
-) -> Result<
-    services::usage::budget::BudgetExecution,
-    (StatusCode, axum::Json<crate::models::ErrorResponse>),
-> {
-    let api_key_id = uuid::Uuid::parse_str(&key.api_key.id.0).map_err(|_| {
-        (
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            axum::Json(crate::models::ErrorResponse::new(
-                "Invalid billing identity".into(),
-                "server_error".into(),
-            )),
-        )
-    })?;
-    Ok(services::usage::budget::BudgetExecution::new(
-        state.usage_service.clone(),
-        services::usage::BillingIdentity {
-            organization_id: key.organization.id.0,
-            workspace_id: key.workspace.id.0,
-            api_key_id,
-            model_id,
-        },
-        features,
-    ))
 }
 
 /// Keys of a client's JSON body that would choose an engine's scheduling priority or its

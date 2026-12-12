@@ -6,12 +6,11 @@
 //! - Response/event parsing (Anthropic → OpenAI)
 //! - Streaming state management for tool calls
 
-#[cfg(test)]
-use crate::TokenUsage;
 use crate::{
-    ChatMessage, CompletionError, FunctionCall, MessageRole, SSEEventParser, StreamChunk, ToolCall,
-    ToolDefinition,
+    ChatMessage, CompletionError, MessageRole, SSEEventParser, StreamChunk, ToolDefinition,
 };
+#[cfg(test)]
+use crate::{FunctionCall, TokenUsage, ToolCall};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -181,139 +180,6 @@ pub struct AnthropicRequest {
     /// named fields above, so `flatten` cannot emit duplicate keys.
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
-}
-
-// =============================================================================
-// Anthropic Response Types (Streaming)
-// =============================================================================
-
-/// Streaming event types from Anthropic
-#[derive(Debug, Clone, Deserialize)]
-#[serde(tag = "type")]
-pub enum AnthropicStreamEvent {
-    #[serde(rename = "message_start")]
-    MessageStart { message: AnthropicMessageInfo },
-    #[serde(rename = "content_block_start")]
-    ContentBlockStart {
-        index: i64,
-        content_block: AnthropicContentBlock,
-    },
-    #[serde(rename = "content_block_delta")]
-    ContentBlockDelta { index: i64, delta: AnthropicDelta },
-    #[serde(rename = "content_block_stop")]
-    ContentBlockStop { index: i64 },
-    #[serde(rename = "message_delta")]
-    MessageDelta {
-        delta: AnthropicMessageDelta,
-        usage: AnthropicUsage,
-    },
-    #[serde(rename = "message_stop")]
-    MessageStop,
-    #[serde(rename = "ping")]
-    Ping,
-    #[serde(rename = "error")]
-    Error { error: AnthropicError },
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct AnthropicMessageInfo {
-    pub id: String,
-    pub usage: AnthropicUsage,
-}
-
-/// Content block in streaming responses (uses struct for forward compatibility)
-#[derive(Debug, Clone, Deserialize)]
-pub struct AnthropicContentBlock {
-    #[serde(rename = "type")]
-    pub type_: String,
-    #[serde(default)]
-    pub text: Option<String>,
-    #[serde(default)]
-    pub id: Option<String>,
-    #[serde(default)]
-    pub name: Option<String>,
-    #[serde(default)]
-    pub input: Option<serde_json::Value>,
-}
-
-impl AnthropicContentBlock {
-    pub fn is_tool_use(&self) -> bool {
-        self.type_ == "tool_use"
-    }
-
-    pub fn is_text(&self) -> bool {
-        self.type_ == "text"
-    }
-}
-
-/// Delta in streaming responses
-#[derive(Debug, Clone, Deserialize)]
-pub struct AnthropicDelta {
-    #[serde(rename = "type")]
-    pub type_: String,
-    #[serde(default)]
-    pub text: Option<String>,
-    #[serde(default)]
-    pub partial_json: Option<String>,
-}
-
-impl AnthropicDelta {
-    pub fn is_text_delta(&self) -> bool {
-        self.type_ == "text_delta"
-    }
-
-    pub fn is_input_json_delta(&self) -> bool {
-        self.type_ == "input_json_delta"
-    }
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct AnthropicMessageDelta {
-    pub stop_reason: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize, Default)]
-pub struct AnthropicUsage {
-    #[serde(default)]
-    pub input_tokens: i32,
-    #[serde(default)]
-    pub output_tokens: i32,
-    /// Tokens served from the prompt cache (cache hit). Reported by Anthropic
-    /// SEPARATELY from `input_tokens` (#666). Defaults to 0 when the field is
-    /// absent (no caching, or older API versions).
-    #[serde(default)]
-    pub cache_read_input_tokens: i32,
-    /// Tokens written to the prompt cache on this request (cache miss/creation).
-    /// Also reported separately from `input_tokens`.
-    #[serde(default)]
-    pub cache_creation_input_tokens: i32,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct AnthropicError {
-    #[serde(rename = "type")]
-    pub type_: String,
-    pub message: String,
-}
-
-// =============================================================================
-// Anthropic Response Types (Non-streaming)
-// =============================================================================
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct AnthropicResponse {
-    pub id: String,
-    pub content: Vec<AnthropicContentBlock>,
-    // #632: Anthropic returns the upstream dated canonical name here (e.g.
-    // `claude-haiku-4-5-20251001`). We deserialize it for completeness/parity
-    // with the wire payload, but intentionally do NOT surface it on our
-    // response: the non-streaming path echoes the requested/sent model name to
-    // stay consistent with the streaming path (which never sees this field).
-    // Hence it is read only in tests; allow dead_code in non-test builds.
-    #[allow(dead_code)]
-    pub model: String,
-    pub stop_reason: Option<String>,
-    pub usage: AnthropicUsage,
 }
 
 // =============================================================================
@@ -784,70 +650,6 @@ pub fn convert_tool_choice(tool_choice: &crate::ToolChoice) -> Option<AnthropicT
     }
 }
 
-/// Map Anthropic's stop_reason to OpenAI-compatible finish_reason
-pub fn map_finish_reason(stop_reason: Option<String>) -> Option<crate::FinishReason> {
-    stop_reason.map(|r| match r.as_str() {
-        "end_turn" | "stop_sequence" => crate::FinishReason::Stop,
-        "max_tokens" => crate::FinishReason::Length,
-        "tool_use" => crate::FinishReason::ToolCalls,
-        _ => crate::FinishReason::Stop,
-    })
-}
-
-/// Map Anthropic's stop_reason to string (for non-streaming)
-pub fn map_finish_reason_string(stop_reason: Option<String>) -> Option<String> {
-    stop_reason.map(|r| match r.as_str() {
-        "end_turn" | "stop_sequence" => "stop".to_string(),
-        "max_tokens" => "length".to_string(),
-        "tool_use" => "tool_calls".to_string(),
-        _ => "stop".to_string(),
-    })
-}
-
-/// Extract text and tool calls from non-streaming response
-pub fn extract_response_content(
-    content: &[AnthropicContentBlock],
-) -> (Option<String>, Option<Vec<ToolCall>>) {
-    let text: String = content
-        .iter()
-        .filter_map(|c| if c.is_text() { c.text.as_deref() } else { None })
-        .collect::<Vec<_>>()
-        .join("");
-
-    let tool_calls: Vec<ToolCall> = content
-        .iter()
-        .enumerate()
-        .filter_map(|(i, c)| {
-            if c.is_tool_use() {
-                Some(ToolCall {
-                    id: c.id.clone(),
-                    type_: Some("function".to_string()),
-                    function: FunctionCall {
-                        name: c.name.clone(),
-                        arguments: c
-                            .input
-                            .as_ref()
-                            .map(|v| serde_json::to_string(v).unwrap_or_default()),
-                    },
-                    index: Some(i as i64),
-                    thought_signature: None, // Anthropic doesn't use thought_signature
-                })
-            } else {
-                None
-            }
-        })
-        .collect();
-
-    let text_option = if text.is_empty() { None } else { Some(text) };
-    let tool_calls_option = if tool_calls.is_empty() {
-        None
-    } else {
-        Some(tool_calls)
-    };
-
-    (text_option, tool_calls_option)
-}
-
 // =============================================================================
 // Streaming Parser State & Implementation
 // =============================================================================
@@ -1030,95 +832,6 @@ mod tests {
             } => assert_eq!(url, "https://example.com/cat.jpg"),
             other => panic!("expected url image source, got {other:?}"),
         }
-    }
-
-    #[test]
-    fn test_map_finish_reason() {
-        assert_eq!(
-            map_finish_reason(Some("end_turn".to_string())),
-            Some(crate::FinishReason::Stop)
-        );
-        assert_eq!(
-            map_finish_reason(Some("tool_use".to_string())),
-            Some(crate::FinishReason::ToolCalls)
-        );
-        assert_eq!(
-            map_finish_reason(Some("max_tokens".to_string())),
-            Some(crate::FinishReason::Length)
-        );
-        assert_eq!(map_finish_reason(None), None);
-    }
-
-    #[test]
-    fn test_parse_tool_use_content_block() {
-        let json = r#"{"type":"tool_use","id":"toolu_123","name":"web_search","input":{}}"#;
-        let block: AnthropicContentBlock = serde_json::from_str(json).unwrap();
-
-        assert!(block.is_tool_use());
-        assert_eq!(block.id, Some("toolu_123".to_string()));
-        assert_eq!(block.name, Some("web_search".to_string()));
-    }
-
-    #[test]
-    fn test_parse_text_delta() {
-        let json = r#"{"type":"text_delta","text":"Hello"}"#;
-        let delta: AnthropicDelta = serde_json::from_str(json).unwrap();
-
-        assert!(delta.is_text_delta());
-        assert_eq!(delta.text, Some("Hello".to_string()));
-    }
-
-    #[test]
-    fn test_parse_input_json_delta() {
-        let json = r#"{"type":"input_json_delta","partial_json":"{\"query\":"}"#;
-        let delta: AnthropicDelta = serde_json::from_str(json).unwrap();
-
-        assert!(delta.is_input_json_delta());
-        assert_eq!(delta.partial_json, Some("{\"query\":".to_string()));
-    }
-
-    #[test]
-    fn test_extract_response_content_text_only() {
-        let content = vec![AnthropicContentBlock {
-            type_: "text".to_string(),
-            text: Some("Hello world".to_string()),
-            id: None,
-            name: None,
-            input: None,
-        }];
-
-        let (text, tool_calls) = extract_response_content(&content);
-
-        assert_eq!(text, Some("Hello world".to_string()));
-        assert!(tool_calls.is_none());
-    }
-
-    #[test]
-    fn test_extract_response_content_with_tool_calls() {
-        let content = vec![
-            AnthropicContentBlock {
-                type_: "text".to_string(),
-                text: Some("Let me search.".to_string()),
-                id: None,
-                name: None,
-                input: None,
-            },
-            AnthropicContentBlock {
-                type_: "tool_use".to_string(),
-                text: None,
-                id: Some("toolu_123".to_string()),
-                name: Some("web_search".to_string()),
-                input: Some(serde_json::json!({"query": "weather"})),
-            },
-        ];
-
-        let (text, tool_calls) = extract_response_content(&content);
-
-        assert_eq!(text, Some("Let me search.".to_string()));
-        assert!(tool_calls.is_some());
-        let calls = tool_calls.unwrap();
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].id, Some("toolu_123".to_string()));
     }
 
     #[test]
@@ -2195,25 +1908,6 @@ mod tests {
             .map(|cache_control| cache_control["label"].as_str().unwrap())
             .collect::<Vec<_>>();
         assert_eq!(labels, vec!["user-1", "user-3", "user-4", "tool"]);
-    }
-
-    #[test]
-    fn test_anthropic_usage_deserializes_cache_fields() {
-        let json = r#"{"input_tokens":100,"output_tokens":20,"cache_read_input_tokens":80,"cache_creation_input_tokens":40}"#;
-        let usage: AnthropicUsage = serde_json::from_str(json).unwrap();
-        assert_eq!(usage.input_tokens, 100);
-        assert_eq!(usage.output_tokens, 20);
-        assert_eq!(usage.cache_read_input_tokens, 80);
-        assert_eq!(usage.cache_creation_input_tokens, 40);
-    }
-
-    #[test]
-    fn test_anthropic_usage_cache_fields_default_to_zero() {
-        // Absent cache fields default to 0 (older API versions / no caching).
-        let json = r#"{"input_tokens":100,"output_tokens":20}"#;
-        let usage: AnthropicUsage = serde_json::from_str(json).unwrap();
-        assert_eq!(usage.cache_read_input_tokens, 0);
-        assert_eq!(usage.cache_creation_input_tokens, 0);
     }
 
     #[test]

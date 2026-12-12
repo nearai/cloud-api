@@ -2,7 +2,18 @@ use jiff::Timestamp;
 use serde::Deserialize;
 
 use super::ModelWithPricing;
-use crate::{admin::ScheduledPricingChangeStatus, usage::TextPricingProfile};
+use crate::usage::TextPricingProfile;
+
+/// Lifecycle status of a scheduled model pricing change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduledPricingChangeStatus {
+    Pending,
+    Applying,
+    Applied,
+    Cancelled,
+    Failed,
+}
 
 /// Public pricing metadata only, selected alongside a canonical model. The
 /// administrator's identity, reason and delivery history never enter this DTO.

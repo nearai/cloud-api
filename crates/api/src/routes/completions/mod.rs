@@ -276,11 +276,6 @@ pub(super) async fn record_usage_before_response(
     model_name: &str,
 ) -> Result<(), Response> {
     let organization_id = request.organization_id;
-    let mut outcome = services::usage::budget::OutcomeGuard::new(
-        usage_service.clone(),
-        organization_id,
-        request.budget_id,
-    );
     let Some(inference_id) = request.inference_id.filter(|_| request.dedupe_on_conflict) else {
         tracing::error!(
             operation = operation_label,
@@ -322,7 +317,6 @@ pub(super) async fn record_usage_before_response(
         .await
         {
             Ok(Ok(_)) => {
-                outcome.disarm();
                 return Ok(());
             }
             Ok(Err(_)) => "write_error",
@@ -331,7 +325,6 @@ pub(super) async fn record_usage_before_response(
             // that publish ends; sending the same bytes again would only add a copy.
             Err(_) if plan.is_publish() => {
                 services::usage_sink::count_still_publishing();
-                outcome.disarm();
                 return Ok(());
             }
             Err(_) => "timeout",

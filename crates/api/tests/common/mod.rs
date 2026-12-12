@@ -37,7 +37,6 @@ pub fn test_config() -> ApiConfig {
                 .unwrap_or_else(|_| "http://localhost:8000".to_string()),
         },
         auth: config::AuthConfig {
-            near: config::NearConfig::default(),
             legacy_session_affinity_key: "mock_legacy_session_affinity_key".to_string(),
         },
         database: config::DatabaseConfig {
@@ -67,10 +66,6 @@ pub fn test_config() -> ApiConfig {
             traces_sample_ratio: 0.01,
         },
         external_providers: config::ExternalProvidersConfig::default(),
-        staking_farm: config::StakingFarmConfig::default(),
-        aml: config::AmlConfig::default(),
-        usage_estimate_incomplete_streams: true,
-        credit_allocation: config::CreditAllocationConfig::default(),
         ita: config::ItaAttestationConfig::default(),
         placement: config::PlacementConfig::default(),
     }

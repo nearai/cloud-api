@@ -229,12 +229,6 @@ impl ToolCall {
             thought_signature: None,
         }
     }
-
-    /// Attach provider metadata that must survive a tool-call round trip.
-    pub fn with_thought_signature(mut self, thought_signature: impl Into<String>) -> Self {
-        self.thought_signature = Some(thought_signature.into());
-        self
-    }
 }
 
 /// Template for generating responses
@@ -340,19 +334,6 @@ impl ResponseTemplate {
         self
     }
 
-    /// Set OpenAI cache-write tokens in prompt_tokens_details.
-    pub fn with_cache_write_tokens(mut self, cache_write_tokens: i32) -> Self {
-        self.cache_write_tokens = Some(cache_write_tokens);
-        self
-    }
-
-    /// Override the provider-reported processing tier, for example to model a
-    /// Fast request that OpenAI downgraded to Standard.
-    pub fn with_service_tier(mut self, service_tier: impl Into<String>) -> Self {
-        self.service_tier_override = Some(service_tier.into());
-        self
-    }
-
     fn token_usage(
         &self,
         input_tokens: i32,
@@ -384,13 +365,6 @@ impl ResponseTemplate {
         self
     }
 
-    /// Simulate client disconnect after N chunks
-    /// The stream will be truncated and end without the final usage chunk
-    pub fn with_disconnect_after(mut self, chunks: usize) -> Self {
-        self.disconnect_after_chunks = Some(chunks);
-        self
-    }
-
     pub fn with_usage_omitted(mut self) -> Self {
         self.usage_omitted = true;
         self
@@ -399,13 +373,6 @@ impl ResponseTemplate {
     /// Simulate an upstream stream error after N chunks
     pub fn with_stream_error_after(mut self, chunks: usize, error: CompletionError) -> Self {
         self.stream_error_after_chunks = Some((chunks, error));
-        self
-    }
-
-    /// Prefix a stream with deterministic raw comments to exercise bounded
-    /// chat-id peeking without discarding any client-visible bytes.
-    pub fn with_leading_control_events(mut self, count: usize) -> Self {
-        self.leading_control_events = count;
         self
     }
 
@@ -1249,13 +1216,6 @@ impl MockProvider {
         self
     }
 
-    /// Accept one exact request-time public-key pin without advertising it as
-    /// an Ed25519/ECDSA signing key in the mock attestation report.
-    pub fn with_per_request_pubkey_routing(mut self, public_key: String) -> Self {
-        self.per_request_public_key = Some(public_key);
-        self
-    }
-
     /// Make get_attestation_report return an error (simulates blocked/broken backend).
     pub fn set_fail_attestation(&self, fail: bool) {
         self.fail_attestation
@@ -1416,38 +1376,9 @@ impl MockProvider {
         config.rerank_error_override = error;
     }
 
-    /// Override the score response with an error (useful for testing error paths).
-    /// Pass `None` to clear the override.
-    pub async fn set_score_error_override(&self, error: Option<ScoreError>) {
-        let mut config = self.config.lock().await;
-        config.score_error_override = error;
-    }
-
-    /// Override the image generation response with an error (useful for testing error paths).
-    /// Pass `None` to clear the override.
-    pub async fn set_image_generation_error_override(&self, error: Option<ImageGenerationError>) {
-        let mut config = self.config.lock().await;
-        config.image_generation_error_override = error;
-    }
-
-    /// Override the audio transcription response with an error (useful for
-    /// testing the provider-error mapping path). Pass `None` to clear.
-    pub async fn set_audio_transcription_error_override(
-        &self,
-        error: Option<AudioTranscriptionError>,
-    ) {
-        let mut config = self.config.lock().await;
-        config.audio_transcription_error_override = error;
-    }
-
     /// Model providers whose JSON format has text but no duration receipt.
     pub async fn omit_audio_duration(&self) {
         self.config.lock().await.omit_audio_duration = true;
-    }
-
-    /// Supply the duration normally carried by the provider's `usage.seconds`.
-    pub async fn set_audio_usage_seconds(&self, seconds: Option<f64>) {
-        self.config.lock().await.audio_usage_seconds = seconds;
     }
 
     /// Override privacy classify responses (body or HTTP error). Pass `None`

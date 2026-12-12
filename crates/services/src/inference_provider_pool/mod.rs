@@ -1080,9 +1080,6 @@ pub struct InferenceProviderPool {
     provider_mappings: Arc<RwLock<ProviderMappings>>,
     /// Configuration for external providers (API keys, timeouts, etc.)
     external_configs: ExternalProvidersConfig,
-    /// `(model, api_key_ref)` pairs already warned about a missing key, so a
-    /// refresh does not repeat the warning every cycle.
-    missing_key_ref_warned: Arc<std::sync::Mutex<std::collections::HashSet<(String, String)>>>,
     /// Round-robin index for each model.
     /// Uses std::sync::RwLock because operations are instant HashMap lookups/inserts.
     load_balancer_index: Arc<std::sync::RwLock<HashMap<String, usize>>>,
@@ -1515,7 +1512,6 @@ impl InferenceProviderPool {
             api_key,
             provider_mappings: Arc::new(RwLock::new(ProviderMappings::new())),
             external_configs,
-            missing_key_ref_warned: Arc::default(),
             load_balancer_index: Arc::new(std::sync::RwLock::new(HashMap::new())),
             chat_id_mapping: Arc::new(RwLock::new(HashMap::new())),
             refresh_task_handle: Arc::new(Mutex::new(None)),
@@ -6389,18 +6385,11 @@ impl InferenceProviderPool {
         // key (including the "***" placeholder) or a server key in its place.
         if let Some(key_ref) = api_key_ref {
             let Some(key) = self.external_configs.provider_keys.get(&key_ref) else {
-                let first = self
-                    .missing_key_ref_warned
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert((model_name.to_string(), key_ref.clone()));
-                if first {
-                    tracing::warn!(
-                        model = %model_name,
-                        api_key_ref = %key_ref,
-                        "api_key_ref not in EXTERNAL_PROVIDER_KEYS; provider not registered"
-                    );
-                }
+                tracing::warn!(
+                    model = %model_name,
+                    api_key_ref = %key_ref,
+                    "api_key_ref not in EXTERNAL_PROVIDER_KEYS; provider not registered"
+                );
                 return Err(format!(
                     "api_key_ref '{key_ref}' is not configured in EXTERNAL_PROVIDER_KEYS"
                 ));

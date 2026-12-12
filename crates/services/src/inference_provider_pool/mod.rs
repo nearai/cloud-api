@@ -6386,7 +6386,7 @@ impl InferenceProviderPool {
             .and_then(|obj| obj.remove("api_key_ref"))
             .and_then(|v| v.as_str().map(String::from));
         // A row that names its key is served only with that key: never a stored
-        // key or a server key in its place.
+        // key (including the "***" placeholder) or a server key in its place.
         if let Some(key_ref) = api_key_ref {
             let Some(key) = self.external_configs.provider_keys.get(&key_ref) else {
                 let first = self
@@ -6409,19 +6409,18 @@ impl InferenceProviderPool {
                 .map_err(|e| format!("Failed to parse provider config: {e}"))?;
             return Ok(self.build_external_provider(model_name, config, key.clone()));
         }
-        // Admin reads return the key as "***". A row that stored that
-        // placeholder has no real key, so fail closed rather than send it
-        // upstream or fall back to a server key.
+        // The catalog returns a stored key as "***", so a row with a key and no
+        // `api_key_ref` has no usable key here. Fail closed rather than send the
+        // placeholder upstream or fall back to a server key.
         if per_model_api_key.as_deref() == Some(crate::common::REDACTED_API_KEY) {
-            tracing::error!(
+            tracing::warn!(
                 model = %model_name,
-                "providerConfig.api_key is the redaction placeholder; provider not registered"
+                "providerConfig has a stored api_key but no api_key_ref; provider not registered. \
+                 Set api_key_ref on the model's providerConfig"
             );
-            return Err(
-                "providerConfig.api_key is the redaction placeholder \"***\", not a key; \
-                 set the real key in the model's provider configuration"
-                    .to_string(),
-            );
+            return Err("providerConfig has a stored api_key but no api_key_ref; \
+                 set api_key_ref to a key configured in EXTERNAL_PROVIDER_KEYS"
+                .to_string());
         }
         let config: ProviderConfig = serde_json::from_value(provider_config)
             .map_err(|e| format!("Failed to parse provider config: {e}"))?;
@@ -9802,6 +9801,15 @@ mod tests {
             .await
             .unwrap_err();
         assert!(!pool.has_provider("m").await);
+        // With a ref present the ref wins: a "***" stored key is ignored.
+        pool.load_external_providers(vec![(
+            "m2".to_string(),
+            serde_json::json!({"backend": "openai_compatible", "base_url": upstream.uri(),
+                "api_key_ref": "agg-1", "api_key": "***"}),
+        )])
+        .await
+        .unwrap();
+        assert!(pool.has_provider("m2").await);
         // No server-key fallback for a named ref, even on the official host.
         pool.load_external_providers(vec![(
             "official".to_string(),

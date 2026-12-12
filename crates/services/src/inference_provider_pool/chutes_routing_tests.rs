@@ -61,7 +61,7 @@ async fn pool_with_chutes(
         )
         .unwrap(),
     );
-    pool.register_pinned_secondary_provider(MODEL.into(), chutes.clone(), None)
+    pool.register_pinned_provider(MODEL.into(), chutes.clone(), None)
         .await;
     (pool, near, chutes)
 }

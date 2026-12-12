@@ -30,7 +30,7 @@ fn near(reports: Vec<Map<String, Value>>) -> Arc<MockProvider> {
 async fn pool_with(providers: Vec<Arc<MockProvider>>) -> InferenceProviderPool {
     let pool = InferenceProviderPool::new(None, ExternalProvidersConfig::default());
     for provider in providers {
-        pool.register_pinned_secondary_provider(MODEL.into(), provider, None)
+        pool.register_pinned_provider(MODEL.into(), provider, None)
             .await;
     }
     pool

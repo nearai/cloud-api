@@ -23,7 +23,6 @@ A Rust-based cloud API for AI model inference and organization administration. P
    ```
 
    This starts:
-   - PostgreSQL database on port 5432
    - NEAR AI Cloud API on port 3000
 
 3. **Run without Docker**:

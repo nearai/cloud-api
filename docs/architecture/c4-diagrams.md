@@ -2,6 +2,8 @@
 
 This document provides comprehensive architecture views of the NEAR AI Cloud API system using the C4 model (Context and Container levels).
 
+> **Out of date:** cloud-api no longer has a database. Accounts, API keys, usage and billing live in cloud-platform; the model catalog is read from it. The PostgreSQL, repository and SQL elements in the diagrams below describe the earlier design and have not been redrawn yet.
+
 ## Table of Contents
 - [Quick Overview](#quick-overview)
 - [System Context (Level 1)](#level-1-system-context-diagram)
@@ -1023,7 +1025,7 @@ erDiagram
 
 ### Data Security
 
-- **Encryption at Rest**: PostgreSQL encryption
+- **Encryption at Rest**: handled by cloud-platform's storage (cloud-api keeps no database)
 - **Encryption in Transit**: HTTPS/TLS for all communications
 - **Secure Storage**: Hashed API keys and admin tokens (SHA-256)
 - **TEE Execution**: All processing in Trusted Execution Environment
@@ -1042,9 +1044,6 @@ erDiagram
 ### Core Platform
 - **Language**: Rust (latest stable)
 - **Web Framework**: Axum (async HTTP server)
-- **Database**: PostgreSQL 16
-- **Schema**: owned by nearai/cloud-platform and applied by its `migrate` step before deploy; cloud-api does not migrate
-- **ORM**: SQLx (compile-time SQL verification)
 
 ### External Integrations
 - **AI Inference**: vLLM (via HTTP/SSE)
@@ -1139,7 +1138,7 @@ The NEAR AI Cloud API is a modern, multi-tenant AI inference platform built with
 - Cryptographic chat signatures for content verification
 
 For additional details, see:
-- Database schema: `nearai/cloud-platform`, `crates/schema/migrations/sql/` (applied by `scripts/apply-schema.sh` locally)
+- Accounts, keys, usage and schema: owned by `nearai/cloud-platform`
 - API documentation: OpenAPI/Swagger UI (when server is running)
 - Service interfaces: `/crates/services/src/*/ports.rs`
 - Configuration: `/config/config.yaml`

@@ -45,7 +45,6 @@ EVERYTHING = (
     re.compile(r"^\.github/workflows/test\.yml$"),
     re.compile(r"^\.github/actions/"),
     re.compile(r"^scripts/(check_dep_guards\.sh|check_zdr_logging\.py|affected_crates\.py|zdr_logging_allowlist\.txt)$"),
-    re.compile(r"^scripts/(apply-schema\.sh|cloud-platform-schema\.env)$"),
 )
 CRATE_PATH = re.compile(r"^crates/([^/]+)/")
 DEP_TABLES = ("dependencies", "dev-dependencies", "build-dependencies")

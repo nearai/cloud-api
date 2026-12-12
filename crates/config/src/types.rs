@@ -31,7 +31,6 @@ pub struct ApiConfig {
     pub logging: LoggingConfig,
     pub dstack_client: DstackClientConfig,
     pub auth: AuthConfig,
-    pub database: DatabaseConfig,
     pub otlp: OtlpConfig,
     pub external_providers: ExternalProvidersConfig,
     pub ita: ItaAttestationConfig,
@@ -51,7 +50,6 @@ impl std::fmt::Debug for ApiConfig {
             logging,
             dstack_client,
             auth,
-            database,
             otlp,
             external_providers,
             ita,
@@ -66,7 +64,6 @@ impl std::fmt::Debug for ApiConfig {
             .field("logging", logging)
             .field("dstack_client", dstack_client)
             .field("auth", auth)
-            .field("database", database)
             .field("otlp", otlp)
             .field("external_providers", external_providers)
             .field("ita", ita)
@@ -100,7 +97,6 @@ impl ApiConfig {
             logging: LoggingConfig::from_env()?,
             dstack_client: DstackClientConfig::from_env()?,
             auth,
-            database: DatabaseConfig::from_env()?,
             otlp: OtlpConfig::from_env()?,
             external_providers: ExternalProvidersConfig::from_env(),
             ita: ItaAttestationConfig::from_env()?,
@@ -771,7 +767,6 @@ mod tests {
                 url: "http://localhost:8000".to_string(),
             },
             auth: AuthConfig::default(),
-            database: sample_database_config(),
             otlp: OtlpConfig {
                 endpoint: "http://localhost:4317".to_string(),
                 protocol: "grpc".to_string(),
@@ -794,13 +789,12 @@ mod tests {
         for secret in [
             "sentinel-inference-api-key",
             "sentinel-internal-usage-token",
-            "sentinel-db-password",
             "sentinel-openai-key",
             "sentinel-redis-password",
         ] {
             assert!(!debug.contains(secret), "Debug output leaked {secret}");
         }
-        assert!(debug.contains("cloud_user"));
+        assert!(debug.contains("127.0.0.1"));
     }
 
     #[test]
@@ -1123,6 +1117,33 @@ mod tests {
             tls_enabled: true,
             tls_ca_cert_path: None,
             refresh_interval: 30,
+        }
+    }
+
+    /// The server needs no database: its configuration loads with every
+    /// `DATABASE_*` variable unset.
+    #[test]
+    #[serial]
+    fn api_config_loads_without_any_database_environment() {
+        let saved: Vec<(OsString, OsString)> = env::vars_os()
+            .filter(|(key, _)| key.to_string_lossy().starts_with("DATABASE_"))
+            .collect();
+        for (key, _) in &saved {
+            env::remove_var(key);
+        }
+        // The one setting with no default that is not a database setting.
+        let affinity = env::var_os("LEGACY_SESSION_AFFINITY_KEY");
+        env::set_var("LEGACY_SESSION_AFFINITY_KEY", "test-affinity-key");
+        let result = ApiConfig::from_env();
+        match affinity {
+            Some(value) => env::set_var("LEGACY_SESSION_AFFINITY_KEY", value),
+            None => env::remove_var("LEGACY_SESSION_AFFINITY_KEY"),
+        }
+        for (key, value) in &saved {
+            env::set_var(key, value);
+        }
+        if let Err(error) = result {
+            panic!("config without DATABASE_*: {error}");
         }
     }
 

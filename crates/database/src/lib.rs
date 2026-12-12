@@ -4,12 +4,10 @@ pub mod models;
 pub mod patroni_discovery;
 pub mod pool;
 pub mod repositories;
-pub mod shutdown_coordinator;
 
 pub use constants::*;
 pub use models::*;
 pub use pool::DbPool;
-pub use shutdown_coordinator::{ShutdownCoordinator, ShutdownStage, ShutdownStageResult};
 
 use crate::pool::create_pool_with_native_tls;
 use anyhow::Result;

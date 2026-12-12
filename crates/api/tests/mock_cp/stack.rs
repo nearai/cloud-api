@@ -1,16 +1,13 @@
 //! The app under test: the production router built with no database pool, a cloud-platform
 //! client pointed at [`MockCp`], mock inference providers and an in-memory usage queue.
 //!
-//! The database handle is `DbPool::uninitialized()`, so any code path that still reads or
-//! writes PostgreSQL fails with a closed-pool error instead of passing by accident. That
-//! failure is the signal for a remaining coupling to cloud-platform.
+//! The server has no database: everything it reads comes from cloud-platform.
 
 use crate::common::{test_config, E2E_QWEN_MODEL_NAME};
 use crate::cp::{key, CatalogModelFixture, GrantFixture, MockCp};
 use api::cloud_platform::CloudPlatform;
 use api::middleware::authorize::AuthorizeConfig;
 use cp_client::{CpClient, CpClientConfig};
-use database::{Database, DbPool};
 use services::metrics::capturing::CapturingMetricsService;
 use services::usage_sink::{install_from_config, Destination, MemorySink, UsageSinkConfig};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -134,7 +131,6 @@ impl Stack {
             metrics.clone(),
         );
 
-        let database = Arc::new(Database::new(DbPool::uninitialized()));
         let (pool, provider) = api::init_inference_providers_with_mocks(&config).await;
 
         let client = Arc::new(
@@ -154,7 +150,6 @@ impl Stack {
             runtime_config: options.runtime_config,
         };
         let services = api::init_domain_services_with_cloud_platform(
-            database.clone(),
             &config,
             pool.clone(),
             metrics.clone(),

@@ -133,7 +133,6 @@ dependencies = [
  "cloud-platform-events",
  "config",
  "cp_client",
- "database",
  "dotenvy",
  "ed25519-dalek",
  "futures",

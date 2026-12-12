@@ -10,7 +10,6 @@ pub const E2E_PRIVACY_FILTER_MODEL_NAME: &str = "openai/privacy-filter";
 
 pub fn test_config() -> ApiConfig {
     let _ = dotenvy::dotenv();
-    let db_name = "platform_api".to_string();
     ApiConfig {
         server: config::ServerConfig {
             host: std::env::var("SERVER_HOST").unwrap_or_else(|_| "127.0.0.1".to_string()),
@@ -38,24 +37,6 @@ pub fn test_config() -> ApiConfig {
         },
         auth: config::AuthConfig {
             legacy_session_affinity_key: "mock_legacy_session_affinity_key".to_string(),
-        },
-        database: config::DatabaseConfig {
-            connection_mode: config::DatabaseConnectionMode::Patroni,
-            primary_app_id: "postgres-test".to_string(),
-            gateway_subdomain: "cvm1.near.ai".to_string(),
-            port: std::env::var("DATABASE_PORT")
-                .ok()
-                .and_then(|p| p.parse().ok())
-                .unwrap_or(5432),
-            host: std::env::var("DATABASE_HOST").ok(),
-            database: db_name,
-            username: std::env::var("DATABASE_USERNAME").unwrap_or_else(|_| "postgres".to_string()),
-            password: std::env::var("DATABASE_PASSWORD").unwrap_or_else(|_| "postgres".to_string()),
-            max_connections: 4,
-            recycling_method: config::DatabaseRecyclingMethod::Fast,
-            tls_enabled: false,
-            tls_ca_cert_path: None,
-            refresh_interval: 30,
         },
         otlp: config::OtlpConfig {
             endpoint: std::env::var("TELEMETRY_OTLP_ENDPOINT")

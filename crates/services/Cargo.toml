@@ -81,6 +81,7 @@ test-mocks = ["mockall"]
 
 [dev-dependencies]
 tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt"] }
+uuid = { version = "1.23", features = ["v7"] }
 tokio-test = "0.4"
 async-trait = "0.1"
 # Validates published v3 records against the JSON Schema the events crate generates.

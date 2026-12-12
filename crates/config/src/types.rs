@@ -31,7 +31,6 @@ pub struct ApiConfig {
     pub logging: LoggingConfig,
     pub dstack_client: DstackClientConfig,
     pub auth: AuthConfig,
-    pub database: DatabaseConfig,
     pub otlp: OtlpConfig,
     pub external_providers: ExternalProvidersConfig,
     pub ita: ItaAttestationConfig,
@@ -51,7 +50,6 @@ impl std::fmt::Debug for ApiConfig {
             logging,
             dstack_client,
             auth,
-            database,
             otlp,
             external_providers,
             ita,
@@ -66,7 +64,6 @@ impl std::fmt::Debug for ApiConfig {
             .field("logging", logging)
             .field("dstack_client", dstack_client)
             .field("auth", auth)
-            .field("database", database)
             .field("otlp", otlp)
             .field("external_providers", external_providers)
             .field("ita", ita)
@@ -100,7 +97,6 @@ impl ApiConfig {
             logging: LoggingConfig::from_env()?,
             dstack_client: DstackClientConfig::from_env()?,
             auth,
-            database: DatabaseConfig::from_env()?,
             otlp: OtlpConfig::from_env()?,
             external_providers: ExternalProvidersConfig::from_env(),
             ita: ItaAttestationConfig::from_env()?,
@@ -229,171 +225,6 @@ pub(crate) fn parse_u32_env(key: &str, default: u32) -> Result<u32, String> {
             .parse::<u32>()
             .map_err(|_| format!("{key} must be an unsigned integer")),
         Err(_) => Ok(default),
-    }
-}
-
-/// Database configuration
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum DatabaseConnectionMode {
-    #[default]
-    Patroni,
-    Direct,
-}
-
-impl std::str::FromStr for DatabaseConnectionMode {
-    type Err = String;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "patroni" => Ok(Self::Patroni),
-            "direct" => Ok(Self::Direct),
-            _ => Err("DATABASE_CONNECTION_MODE must be exactly 'patroni' or 'direct' (lowercase, no surrounding whitespace)".into()),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum DatabaseRecyclingMethod {
-    #[default]
-    Fast,
-    Verified,
-}
-
-impl std::str::FromStr for DatabaseRecyclingMethod {
-    type Err = String;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "fast" => Ok(Self::Fast),
-            "verified" => Ok(Self::Verified),
-            _ => Err("DATABASE_RECYCLING_METHOD must be exactly 'fast' or 'verified' (lowercase, no surrounding whitespace)".into()),
-        }
-    }
-}
-
-#[derive(Clone)]
-pub struct DatabaseConfig {
-    pub connection_mode: DatabaseConnectionMode,
-    pub primary_app_id: String,
-    pub gateway_subdomain: String,
-    pub host: Option<String>,
-    pub port: u16,
-    pub database: String,
-    pub username: String,
-    pub password: String,
-    pub max_connections: usize,
-    pub recycling_method: DatabaseRecyclingMethod,
-    /// Enable TLS. Direct mode requires encryption and verifies certificates/hostname.
-    /// Legacy Patroni/test mode retains its existing native-tls behavior.
-    pub tls_enabled: bool,
-    /// Path to a custom CA certificate file (optional)
-    /// Direct mode uses this PEM bundle as its trust roots instead of platform trust.
-    pub tls_ca_cert_path: Option<String>,
-    /// Interval in seconds for refreshing cluster state
-    pub refresh_interval: u64,
-}
-
-impl std::fmt::Debug for DatabaseConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Self {
-            connection_mode,
-            primary_app_id,
-            gateway_subdomain,
-            host,
-            port,
-            database,
-            username,
-            password: _,
-            max_connections,
-            recycling_method,
-            tls_enabled,
-            tls_ca_cert_path,
-            refresh_interval,
-        } = self;
-        f.debug_struct("DatabaseConfig")
-            .field("connection_mode", connection_mode)
-            .field("primary_app_id", primary_app_id)
-            .field("gateway_subdomain", gateway_subdomain)
-            .field("host", host)
-            .field("port", port)
-            .field("database", database)
-            .field("username", username)
-            .field("password", &"<redacted>")
-            .field("max_connections", max_connections)
-            .field("recycling_method", recycling_method)
-            .field("tls_enabled", tls_enabled)
-            .field("tls_ca_cert_path", tls_ca_cert_path)
-            .field("refresh_interval", refresh_interval)
-            .finish()
-    }
-}
-
-impl DatabaseConfig {
-    /// Load from environment variables
-    pub fn from_env() -> Result<Self, String> {
-        // Password is read from a file: DATABASE_PASSWORD_FILE.
-        // This file would be mounted as a secret in production deployments.
-        let password = if let Ok(path) = env::var("DATABASE_PASSWORD_FILE") {
-            std::fs::read_to_string(path)
-                .map_err(|e| format!("Failed to read DATABASE_PASSWORD_FILE: {e}"))?
-                .trim()
-                .to_string()
-        } else {
-            env::var("DATABASE_PASSWORD").map_err(|_| "DATABASE_PASSWORD not set".to_string())?
-        };
-        if password.is_empty() {
-            return Err("Database password cannot be empty".to_string());
-        }
-        let connection_mode = env::var("DATABASE_CONNECTION_MODE")
-            .unwrap_or_else(|_| "patroni".into())
-            .parse::<DatabaseConnectionMode>()?;
-        let host = env::var("DATABASE_HOST").ok();
-        if connection_mode == DatabaseConnectionMode::Direct
-            && host.as_deref().is_none_or(|host| host.trim().is_empty())
-        {
-            return Err("DATABASE_HOST is required in direct mode".into());
-        }
-        Ok(Self {
-            connection_mode,
-            primary_app_id: env::var("POSTGRES_PRIMARY_APP_ID").or_else(|_| {
-                if connection_mode == DatabaseConnectionMode::Direct {
-                    Ok(String::new())
-                } else {
-                    Err("POSTGRES_PRIMARY_APP_ID not set".to_string())
-                }
-            })?,
-            gateway_subdomain: env::var("GATEWAY_SUBDOMAIN").or_else(|_| {
-                if connection_mode == DatabaseConnectionMode::Direct {
-                    Ok(String::new())
-                } else {
-                    Err("GATEWAY_SUBDOMAIN not set".to_string())
-                }
-            })?,
-            host,
-            port: env::var("DATABASE_PORT")
-                .unwrap_or_else(|_| "5432".to_string())
-                .parse()
-                .map_err(|_| "DATABASE_PORT must be a valid port number")?,
-            database: env::var("DATABASE_NAME").map_err(|_| "DATABASE_NAME not set")?,
-            username: env::var("DATABASE_USERNAME").map_err(|_| "DATABASE_USERNAME not set")?,
-            max_connections: env::var("DATABASE_MAX_CONNECTIONS")
-                .unwrap_or_else(|_| "16".to_string())
-                .parse()
-                .map_err(|_| "DATABASE_MAX_CONNECTIONS must be a valid number")?,
-            recycling_method: env::var("DATABASE_RECYCLING_METHOD")
-                .unwrap_or_else(|_| "fast".to_string())
-                .parse()?,
-            tls_enabled: env::var("DATABASE_TLS_ENABLED")
-                .unwrap_or_else(|_| "true".to_string())
-                .parse()
-                .map_err(|_| "DATABASE_TLS_ENABLED must be true or false")?,
-            tls_ca_cert_path: env::var("DATABASE_TLS_CA_CERT_PATH").ok(),
-            refresh_interval: env::var("DATABASE_REFRESH_INTERVAL")
-                .unwrap_or_else(|_| "30".to_string())
-                .parse()
-                .map_err(|_| "DATABASE_REFRESH_INTERVAL must be a valid number")?,
-            password,
-        })
     }
 }
 
@@ -771,7 +602,6 @@ mod tests {
                 url: "http://localhost:8000".to_string(),
             },
             auth: AuthConfig::default(),
-            database: sample_database_config(),
             otlp: OtlpConfig {
                 endpoint: "http://localhost:4317".to_string(),
                 protocol: "grpc".to_string(),
@@ -794,120 +624,12 @@ mod tests {
         for secret in [
             "sentinel-inference-api-key",
             "sentinel-internal-usage-token",
-            "sentinel-db-password",
             "sentinel-openai-key",
             "sentinel-redis-password",
         ] {
             assert!(!debug.contains(secret), "Debug output leaked {secret}");
         }
-        assert!(debug.contains("cloud_user"));
-    }
-
-    #[test]
-    fn database_connection_mode_requires_exact_values() {
-        for value in ["DIRECT", "direct ", " patroni", ""] {
-            let error = value.parse::<DatabaseConnectionMode>().unwrap_err();
-            assert!(error.contains("lowercase, no surrounding whitespace"));
-        }
-        assert_eq!(
-            "direct".parse::<DatabaseConnectionMode>().unwrap(),
-            DatabaseConnectionMode::Direct
-        );
-        assert_eq!(
-            "patroni".parse::<DatabaseConnectionMode>().unwrap(),
-            DatabaseConnectionMode::Patroni
-        );
-    }
-
-    #[test]
-    fn database_recycling_method_requires_exact_values() {
-        assert_eq!(
-            "fast".parse::<DatabaseRecyclingMethod>().unwrap(),
-            DatabaseRecyclingMethod::Fast
-        );
-        assert_eq!(
-            "verified".parse::<DatabaseRecyclingMethod>().unwrap(),
-            DatabaseRecyclingMethod::Verified
-        );
-        for value in ["FAST", "verified ", "", "clean"] {
-            assert!(value
-                .parse::<DatabaseRecyclingMethod>()
-                .unwrap_err()
-                .contains("DATABASE_RECYCLING_METHOD"));
-        }
-    }
-
-    #[test]
-    #[serial]
-    fn database_connection_mode_environment() {
-        let keys = [
-            "DATABASE_CONNECTION_MODE",
-            "DATABASE_HOST",
-            "DATABASE_PORT",
-            "DATABASE_NAME",
-            "DATABASE_USERNAME",
-            "DATABASE_PASSWORD",
-            "DATABASE_PASSWORD_FILE",
-            "DATABASE_MAX_CONNECTIONS",
-            "DATABASE_RECYCLING_METHOD",
-            "DATABASE_TLS_ENABLED",
-            "DATABASE_TLS_CA_CERT_PATH",
-            "DATABASE_REFRESH_INTERVAL",
-            "POSTGRES_PRIMARY_APP_ID",
-            "GATEWAY_SUBDOMAIN",
-        ];
-        struct Restore(Vec<(&'static str, Option<OsString>)>);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                for (key, value) in &self.0 {
-                    match value {
-                        Some(value) => env::set_var(key, value),
-                        None => env::remove_var(key),
-                    }
-                }
-            }
-        }
-        let _restore = Restore(keys.iter().map(|key| (*key, env::var_os(key))).collect());
-        for key in keys {
-            env::remove_var(key);
-        }
-        env::set_var("DATABASE_PASSWORD", "test-only");
-        env::set_var("DATABASE_NAME", "postgres");
-        env::set_var("DATABASE_USERNAME", "app");
-        assert!(DatabaseConfig::from_env()
-            .unwrap_err()
-            .contains("POSTGRES_PRIMARY_APP_ID"));
-        env::set_var("POSTGRES_PRIMARY_APP_ID", "existing-patroni");
-        env::set_var("GATEWAY_SUBDOMAIN", "example.test");
-        assert_eq!(
-            DatabaseConfig::from_env().unwrap().connection_mode,
-            DatabaseConnectionMode::Patroni
-        );
-        env::remove_var("POSTGRES_PRIMARY_APP_ID");
-        env::remove_var("GATEWAY_SUBDOMAIN");
-        env::set_var("DATABASE_CONNECTION_MODE", "direct");
-        assert!(DatabaseConfig::from_env()
-            .unwrap_err()
-            .contains("DATABASE_HOST"));
-        env::set_var("DATABASE_HOST", "example.rds.amazonaws.com");
-        let config = DatabaseConfig::from_env().unwrap();
-        assert_eq!(config.connection_mode, DatabaseConnectionMode::Direct);
-        assert!(config.tls_enabled);
-        assert_eq!(config.recycling_method, DatabaseRecyclingMethod::Fast);
-        env::set_var("DATABASE_RECYCLING_METHOD", "verified");
-        assert_eq!(
-            DatabaseConfig::from_env().unwrap().recycling_method,
-            DatabaseRecyclingMethod::Verified
-        );
-        env::set_var("DATABASE_RECYCLING_METHOD", "VERIFIED");
-        assert!(DatabaseConfig::from_env()
-            .unwrap_err()
-            .contains("DATABASE_RECYCLING_METHOD"));
-        env::remove_var("DATABASE_RECYCLING_METHOD");
-        env::set_var("DATABASE_CONNECTION_MODE", "typo");
-        assert!(DatabaseConfig::from_env()
-            .unwrap_err()
-            .contains("DATABASE_CONNECTION_MODE"));
+        assert!(debug.contains("127.0.0.1"));
     }
 
     struct TelemetryEnvGuard {
@@ -1106,33 +828,6 @@ mod tests {
 
         std::env::set_var("OTEL_SDK_DISABLED", "false");
         assert!(OtlpConfig::from_env().unwrap().traces_enabled);
-    }
-
-    fn sample_database_config() -> DatabaseConfig {
-        DatabaseConfig {
-            connection_mode: DatabaseConnectionMode::Direct,
-            primary_app_id: "app".to_string(),
-            gateway_subdomain: "gateway".to_string(),
-            host: Some("db.internal".to_string()),
-            port: 5432,
-            database: "cloud".to_string(),
-            username: "cloud_user".to_string(),
-            password: "sentinel-db-password".to_string(),
-            max_connections: 4,
-            recycling_method: DatabaseRecyclingMethod::Fast,
-            tls_enabled: true,
-            tls_ca_cert_path: None,
-            refresh_interval: 30,
-        }
-    }
-
-    #[test]
-    fn database_config_debug_redacts_password() {
-        let debug = format!("{:?}", sample_database_config());
-        assert!(!debug.contains("sentinel-db-password"));
-        assert!(debug.contains("password: \"<redacted>\""));
-        assert!(debug.contains("cloud_user"));
-        assert!(debug.contains("db.internal"));
     }
 
     #[test]
@@ -1581,7 +1276,7 @@ pub struct ExternalProvidersConfig {
     pub typesafe_api_key: Option<String>,
     /// Default timeout for external provider requests (seconds)
     pub timeout_seconds: i64,
-    /// Interval in seconds for refreshing external providers from the database.
+    /// Interval in seconds for refreshing external providers from the catalog.
     /// Set to 0 to disable periodic refresh. Default: 900 (15 minutes) in production.
     pub refresh_interval_secs: u64,
     /// Chutes attested provider — hard-off by default (`ENABLE_CHUTES`).
@@ -1599,6 +1294,10 @@ pub struct ExternalProvidersConfig {
     /// Intel PCCS URL for DCAP collateral (shared with the NEAR attestation
     /// verifier), from `PCCS_URL`. One source of truth instead of ad-hoc env reads.
     pub pccs_url: Option<String>,
+    /// External provider keys by reference name, from `EXTERNAL_PROVIDER_KEYS`
+    /// (a JSON object `{ref: key}`). A catalog row names its key with
+    /// `provider_config.api_key_ref`. Values are secrets.
+    pub provider_keys: std::collections::HashMap<String, String>,
 }
 
 impl std::fmt::Debug for ExternalProvidersConfig {
@@ -1622,7 +1321,10 @@ impl std::fmt::Debug for ExternalProvidersConfig {
             tinfoil_api_key,
             chutes_enable_streaming,
             pccs_url,
+            provider_keys,
         } = self;
+        let mut key_refs: Vec<&str> = provider_keys.keys().map(String::as_str).collect();
+        key_refs.sort_unstable();
         f.debug_struct("ExternalProvidersConfig")
             .field("openai_api_key", &redact(openai_api_key))
             .field("anthropic_api_key", &redact(anthropic_api_key))
@@ -1637,7 +1339,33 @@ impl std::fmt::Debug for ExternalProvidersConfig {
             .field("tinfoil_api_key", &redact(tinfoil_api_key))
             .field("chutes_enable_streaming", chutes_enable_streaming)
             .field("pccs_url", pccs_url)
+            .field("provider_keys", &key_refs)
             .finish()
+    }
+}
+
+/// Parse `EXTERNAL_PROVIDER_KEYS`: a JSON object of non-empty string keys by
+/// reference name. Unset is an empty map. A malformed value warns (naming the
+/// variable, never its contents) and yields an empty map, so every row that
+/// names a key is not served rather than served with a wrong one. Empty keys
+/// are dropped.
+fn parse_provider_keys(raw: Option<&str>) -> std::collections::HashMap<String, String> {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Default::default();
+    };
+    match serde_json::from_str::<std::collections::HashMap<String, String>>(raw) {
+        Ok(mut keys) => {
+            keys.retain(|_, key| !key.trim().is_empty());
+            keys.values_mut()
+                .for_each(|key| *key = key.trim().to_string());
+            keys
+        }
+        Err(_) => {
+            eprintln!(
+                "WARN: EXTERNAL_PROVIDER_KEYS is not a JSON object of string keys; ignoring it"
+            );
+            Default::default()
+        }
     }
 }
 
@@ -1753,6 +1481,7 @@ impl ExternalProvidersConfig {
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
         let pccs_url = env::var("PCCS_URL").ok().filter(|s| !s.is_empty());
+        let provider_keys = parse_provider_keys(env::var("EXTERNAL_PROVIDER_KEYS").ok().as_deref());
 
         Self {
             openai_api_key,
@@ -1768,6 +1497,7 @@ impl ExternalProvidersConfig {
             tinfoil_api_key,
             chutes_enable_streaming,
             pccs_url,
+            provider_keys,
         }
     }
 
@@ -1858,6 +1588,35 @@ impl Default for OtlpConfig {
             instance_id: None,
             traces_enabled: false,
             traces_sample_ratio: DEFAULT_TRACES_SAMPLE_RATIO,
+        }
+    }
+}
+
+#[cfg(test)]
+mod provider_keys_tests {
+    use super::{parse_provider_keys, ExternalProvidersConfig};
+
+    #[test]
+    fn parses_the_map_and_never_prints_a_key() {
+        let keys = parse_provider_keys(Some(r#"{"agg-1": " sk-secret ", "empty": ""}"#));
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys["agg-1"], "sk-secret");
+        let printed = format!(
+            "{:?}",
+            ExternalProvidersConfig {
+                provider_keys: keys,
+                ..Default::default()
+            }
+        );
+        assert!(printed.contains("agg-1") && !printed.contains("sk-secret"));
+        for bad in [
+            None,
+            Some(""),
+            Some("not json"),
+            Some(r#"{"a": 1}"#),
+            Some("[]"),
+        ] {
+            assert!(parse_provider_keys(bad).is_empty(), "{bad:?}");
         }
     }
 }

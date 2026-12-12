@@ -18,7 +18,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 tokio = { version = "1", features = ["full"] }
 anyhow = "1.0"
 config = { path = "../config" }
-database = { path = "../database" }
+async-trait = "0.1"
 cp_client = { path = "../cp_client" }
 services = { path = "../services" }
 arc-swap = "1.9.1"
@@ -60,7 +60,6 @@ reqwest = { version = "0.12", features = ["json", "stream"] }
 # The admit contract fixtures, for the mock platform's answers.
 cloud-platform-events = { git = "https://github.com/nearai/cloud-platform-events", tag = "v3.3.1", features = ["fixtures"] }
 opentelemetry_sdk = { version = "0.33", features = ["rt-tokio", "trace", "testing"] }
-database = { path = "../database", features = ["test-support"] }
 axum-test = "21"
 # Validates published v3 records against the JSON Schema the events crate generates.
 jsonschema = { version = "0.46", default-features = false }
@@ -77,7 +76,6 @@ hmac = "0.13"
 ed25519-dalek = { version = "3.0", features = ["rand_core"] }
 rand = "0.10"
 services = { path = "../services", features = ["test-mocks"] }
-async-trait = "0.1"
 
 # DB-free end-to-end tier: the app runs against a mock cloud-platform (wiremock) and an
 # in-memory usage queue, with no database pool. See tests/mock_cp/README.md.

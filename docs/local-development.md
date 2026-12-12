@@ -14,28 +14,20 @@ real inference backends.
 
 - Rust (toolchain pinned in `rust-toolchain.toml`)
 - Docker & Docker Compose
-- `psql` is helpful but not required
 - A Bash-compatible shell with `curl` and `jq` (the §4 walkthrough uses
   Bash array syntax)
 
 ## 2. Bring up the stack
 
 ```bash
-# Postgres only — runs the API on the host so you get fast rebuilds.
-# Postgres only. `make dev` below also starts it and applies the schema.
-docker compose up -d postgres
-
 cp env.example .env
-# The defaults already match docker-compose.yml:
-#   POSTGRES_PRIMARY_APP_ID=postgres-test   ← already the default
 # CLOUD_PLATFORM_URL and CLOUD_PLATFORM_API_KEY_FILE are required: the
 # server authenticates every API key through cloud-platform.
 
 make dev
 ```
 
-`make dev` starts the compose Postgres, applies the cloud-platform schema through the compose
-`schema` service, and starts the API on `http://localhost:3000`. Useful endpoints once it's up:
+`make dev` runs the API on the host (fast rebuilds) on `http://localhost:3000`. Useful endpoints once it's up:
 
 | Path                          | Purpose                              |
 | ----------------------------- | ------------------------------------ |
@@ -48,35 +40,16 @@ make dev
 To pull down everything:
 
 ```bash
-docker compose down       # keeps the postgres volume
-docker compose down -v    # nukes data
+docker compose down
 ```
 
 ### Running everything in Docker
 
-`docker compose up -d` brings up Postgres, the Datadog agent, and the API
+`docker compose up -d` brings up the Datadog agent and the API
 in containers. It's slower to iterate on (full image rebuild per change)
 but useful for reproducing a containerized environment. Set `DD_API_KEY`
 in `.env` if you want the Datadog agent to actually report; otherwise the
 agent will start, complain in logs, and the API will still work.
-
-The `schema` service runs once before `api` starts. It applies the
-cloud-platform schema from the pinned image (`scripts/cloud-platform-schema.env`,
-or `CLOUD_PLATFORM_IMAGE` if you set it in `.env`) to the compose Postgres.
-The API waits for it to finish successfully, so a fresh volume is never
-served against an empty database. The database secret is a dev file,
-`docker/schema-dev-db-secret.json`, mounted read-only; the password is not in
-the environment or on any command line.
-
-The image is private. Run `docker login ghcr.io` with a token that can read
-`nearai/cloud-platform` packages before the first `up`. Check the schema step
-with `docker compose logs schema`.
-
-Without compose (your own local Postgres), apply the schema with
-`scripts/apply-schema.sh`. It takes explicit `PGHOST`, `PGPORT`, `PGDATABASE`,
-`PGUSER` and `PGPASSWORD` and reads no `.env`. It is for local and CI databases
-only, since it uses plaintext to local hosts. Deployed environments are migrated
-by the deploy pipeline.
 
 ## 3. Auth flows for manual testing
 
@@ -123,9 +96,9 @@ curl -s "$BASE/v1/chat/completions" \
 
 ## 5. Wiring up inference backends
 
-cloud-api itself doesn't run vLLM/SGLang — it loads model rows from the
-`models` table and forwards requests to whatever URL is in
-`models.inference_url`. The legacy discovery-server path was removed in
+cloud-api itself doesn't run vLLM/SGLang — it loads its model catalog from
+cloud-platform and forwards requests to the inference URL each catalog row
+carries. The legacy discovery-server path was removed in
 PR #513, so `MODEL_DISCOVERY_SERVER_URL` / `MODEL_DISCOVERY_REFRESH_INTERVAL`
 in `env.example` are **no-ops** today; only `INFERENCE_API_KEY` (a.k.a.
 `MODEL_DISCOVERY_API_KEY`) is read, as the bearer token forwarded to
@@ -146,30 +119,12 @@ verify request/response shapes — no local server required.
 
 ### Option B — local OpenAI-compatible server
 
-Run vLLM, SGLang, or any OpenAI-compatible mock locally and insert a
-matching `models` row.
-
-```bash
-# 1. Start a local OpenAI-compatible server on :8002
-#    (vLLM, SGLang, ollama-compat, etc.)
-
-# 2. Insert a model row that targets it. The columns below are the
-#    bare minimum — check `crates/schema/migrations/sql/` in `nearai/cloud-platform` for the
-#    latest schema (it drifts faster than this doc does).
-#
-#    URL: use http://localhost:8002 when cloud-api runs on the host
-#    (the default `make dev` flow). Use http://host.docker.internal:8002
-#    when cloud-api runs inside the docker-compose stack.
-psql "host=localhost user=postgres password=postgres dbname=platform_api" <<'SQL'
-INSERT INTO models (id, model_id, inference_url, is_active)
-VALUES (
-  gen_random_uuid(),
-  'local/test-model',
-  'http://localhost:8002',
-  true
-);
-SQL
-```
+Run vLLM, SGLang, or any OpenAI-compatible mock locally on `:8002`, then
+make the catalog served by cloud-platform (or the mock in
+`crates/api/tests/mock_cp/`) contain a row whose inference URL targets it.
+Use `http://localhost:8002` when cloud-api runs on the host (the default
+`make dev` flow) and `http://host.docker.internal:8002` when it runs inside
+the docker-compose stack.
 
 Provider refresh runs every 300s by default
 (`EXTERNAL_PROVIDER_REFRESH_INTERVAL`). Lower it while iterating.

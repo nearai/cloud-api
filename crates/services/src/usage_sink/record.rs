@@ -456,6 +456,8 @@ pub enum BuildError {
     UnpricedMeter(Vec<Meter>),
     /// The producer has no dp for a record that carries no admit answer.
     NoDp,
+    /// The request id a companion derives from is not a UUIDv7.
+    ParentNotV7,
 }
 
 impl BuildError {
@@ -470,6 +472,7 @@ impl BuildError {
             Self::Manifest(_) => "manifest",
             Self::UnpricedMeter(_) => "unpriced_meter",
             Self::NoDp => "no_dp",
+            Self::ParentNotV7 => "parent_not_v7",
         }
     }
 }
@@ -765,13 +768,26 @@ impl CompanionKind {
     }
 }
 
-/// `request_id` of a companion record:
-/// `UUIDv5(NS_COMPANION, lower(request_id) ":" kind)`.
-pub fn companion_request_id(request_id: Uuid, kind: CompanionKind) -> Uuid {
-    Uuid::new_v5(
-        &NS_COMPANION,
-        format!("{}:{}", request_id.hyphenated(), kind.name()).as_bytes(),
-    )
+/// `request_id` of a companion record, a UUIDv7 that carries its parent's creation time: the
+/// parent's 48-bit millisecond timestamp, then the leading bits of
+/// `SHA-256(NS_COMPANION || parent || kind)`, with the version and variant bits set.
+/// `None` when `request_id` is not a UUIDv7.
+pub fn companion_request_id(request_id: Uuid, kind: CompanionKind) -> Option<Uuid> {
+    use sha2::{Digest, Sha256};
+    if request_id.get_version_num() != 7 {
+        return None;
+    }
+    let digest = Sha256::new()
+        .chain_update(NS_COMPANION.as_bytes())
+        .chain_update(request_id.as_bytes())
+        .chain_update(kind.name().as_bytes())
+        .finalize();
+    let mut bytes = [0u8; 16];
+    bytes[..6].copy_from_slice(&request_id.as_bytes()[..6]);
+    bytes[6..].copy_from_slice(&digest[..10]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x70;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Some(Uuid::from_bytes(bytes))
 }
 
 /// The companion record of a request: its own key at the admitted attempt, billed at
@@ -786,7 +802,7 @@ pub fn companion_record(
 ) -> Result<Built, BuildError> {
     let allowed = &facts.allowed;
     let org_id = allowed.org_id.0;
-    let request_id = companion_request_id(facts.request_id, kind);
+    let request_id = companion_request_id(facts.request_id, kind).ok_or(BuildError::ParentNotV7)?;
     let occurred_at = now();
     let mut payload = UsagePayload {
         request_id: request_id.into(),

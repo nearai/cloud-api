@@ -548,11 +548,23 @@ async fn a_response_without_billable_units_is_a_502() {
     }
 }
 
-/// The companion key of a request's auto-redact classify pass (spec v1.5.4 producer
-/// pricing): `UUIDv5(NS_COMPANION, lower(request_id) ":auto_redact_classify")`.
+/// The companion key of a request's auto-redact classify pass: a UUIDv7 with the parent's
+/// timestamp and the rest from `SHA-256(NS_COMPANION || parent || kind)`.
 fn classify_companion_id(request_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let parent = Uuid::parse_str(request_id).unwrap();
     let ns = Uuid::parse_str("3f7c1e86-5a2d-4b90-9c3e-6d1a8b4f2e07").unwrap();
-    Uuid::new_v5(&ns, format!("{request_id}:auto_redact_classify").as_bytes()).to_string()
+    let digest = Sha256::new()
+        .chain_update(ns.as_bytes())
+        .chain_update(parent.as_bytes())
+        .chain_update(b"auto_redact_classify")
+        .finalize();
+    let mut bytes = [0u8; 16];
+    bytes[..6].copy_from_slice(&parent.as_bytes()[..6]);
+    bytes[6..].copy_from_slice(&digest[..10]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x70;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Uuid::from_bytes(bytes).to_string()
 }
 
 /// P7: with auto-redact on, a chat publishes its own record and the classify pass's companion

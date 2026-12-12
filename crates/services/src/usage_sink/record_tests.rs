@@ -518,17 +518,27 @@ fn a_producer_value_outside_the_manifest_is_named_and_never_echoed() {
     assert!(producer.incarnation().starts_with("api-1:"));
 }
 
-/// The companion key follows the spec's rule (UUIDv5 under `NS_COMPANION` of the lower-case
-/// request id and the kind).
+/// The companion key is a UUIDv7 with its parent's timestamp; the golden vector pins the rule.
 #[test]
 fn the_companion_key_follows_the_rule() {
-    let expected = Uuid::new_v5(
-        &Uuid::parse_str("3f7c1e86-5a2d-4b90-9c3e-6d1a8b4f2e07").unwrap(),
-        format!("{}:auto_redact_classify", REQUEST.hyphenated()).as_bytes(),
-    );
+    let id = companion_request_id(REQUEST, CompanionKind::AutoRedactClassify).unwrap();
+    assert_eq!(id.to_string(), GOLDEN);
+}
+
+#[test]
+fn the_companion_key_carries_the_parent_time_and_is_stable() {
+    let id = companion_request_id(REQUEST, CompanionKind::AutoRedactClassify).unwrap();
+    assert_eq!(id.get_version_num(), 7);
+    assert_eq!(id.get_variant(), uuid::Variant::RFC4122);
+    assert_eq!(id.as_bytes()[..6], REQUEST.as_bytes()[..6]);
+    assert_ne!(id, REQUEST);
     assert_eq!(
         companion_request_id(REQUEST, CompanionKind::AutoRedactClassify),
-        expected
+        Some(id)
+    );
+    assert_eq!(
+        companion_request_id(Uuid::new_v4(), CompanionKind::AutoRedactClassify),
+        None
     );
 }
 
@@ -554,7 +564,7 @@ fn a_companion_is_at_the_admitted_attempt_and_never_touches_the_reservation() {
     let payload = &record.payload;
     assert_eq!(
         payload.request_id.0,
-        companion_request_id(REQUEST, CompanionKind::AutoRedactClassify)
+        companion_request_id(REQUEST, CompanionKind::AutoRedactClassify).unwrap()
     );
     assert_eq!(payload.attempt, 1);
     assert_eq!(payload.model_id, "openai/privacy-filter");
@@ -596,3 +606,5 @@ fn served_candidate_is_the_unambiguous_match_or_candidate_0_with_a_reason() {
     // Every candidate priced alike: no served type is needed.
     assert_eq!(served_candidate(&single.allowed, None), (0, None));
 }
+
+const GOLDEN: &str = "0197a3b2-5c4d-7766-8db8-6b078a36e2a4";

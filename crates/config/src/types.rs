@@ -1599,6 +1599,10 @@ pub struct ExternalProvidersConfig {
     /// Intel PCCS URL for DCAP collateral (shared with the NEAR attestation
     /// verifier), from `PCCS_URL`. One source of truth instead of ad-hoc env reads.
     pub pccs_url: Option<String>,
+    /// External provider keys by reference name, from `EXTERNAL_PROVIDER_KEYS`
+    /// (a JSON object `{ref: key}`). A catalog row names its key with
+    /// `provider_config.api_key_ref`. Values are secrets.
+    pub provider_keys: std::collections::HashMap<String, String>,
 }
 
 impl std::fmt::Debug for ExternalProvidersConfig {
@@ -1622,7 +1626,10 @@ impl std::fmt::Debug for ExternalProvidersConfig {
             tinfoil_api_key,
             chutes_enable_streaming,
             pccs_url,
+            provider_keys,
         } = self;
+        let mut key_refs: Vec<&str> = provider_keys.keys().map(String::as_str).collect();
+        key_refs.sort_unstable();
         f.debug_struct("ExternalProvidersConfig")
             .field("openai_api_key", &redact(openai_api_key))
             .field("anthropic_api_key", &redact(anthropic_api_key))
@@ -1637,7 +1644,33 @@ impl std::fmt::Debug for ExternalProvidersConfig {
             .field("tinfoil_api_key", &redact(tinfoil_api_key))
             .field("chutes_enable_streaming", chutes_enable_streaming)
             .field("pccs_url", pccs_url)
+            .field("provider_keys", &key_refs)
             .finish()
+    }
+}
+
+/// Parse `EXTERNAL_PROVIDER_KEYS`: a JSON object of non-empty string keys by
+/// reference name. Unset is an empty map. A malformed value warns (naming the
+/// variable, never its contents) and yields an empty map, so every row that
+/// names a key is not served rather than served with a wrong one. Empty keys
+/// are dropped.
+fn parse_provider_keys(raw: Option<&str>) -> std::collections::HashMap<String, String> {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Default::default();
+    };
+    match serde_json::from_str::<std::collections::HashMap<String, String>>(raw) {
+        Ok(mut keys) => {
+            keys.retain(|_, key| !key.trim().is_empty());
+            keys.values_mut()
+                .for_each(|key| *key = key.trim().to_string());
+            keys
+        }
+        Err(_) => {
+            eprintln!(
+                "WARN: EXTERNAL_PROVIDER_KEYS is not a JSON object of string keys; ignoring it"
+            );
+            Default::default()
+        }
     }
 }
 
@@ -1753,6 +1786,7 @@ impl ExternalProvidersConfig {
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
         let pccs_url = env::var("PCCS_URL").ok().filter(|s| !s.is_empty());
+        let provider_keys = parse_provider_keys(env::var("EXTERNAL_PROVIDER_KEYS").ok().as_deref());
 
         Self {
             openai_api_key,
@@ -1768,6 +1802,7 @@ impl ExternalProvidersConfig {
             tinfoil_api_key,
             chutes_enable_streaming,
             pccs_url,
+            provider_keys,
         }
     }
 
@@ -1858,6 +1893,35 @@ impl Default for OtlpConfig {
             instance_id: None,
             traces_enabled: false,
             traces_sample_ratio: DEFAULT_TRACES_SAMPLE_RATIO,
+        }
+    }
+}
+
+#[cfg(test)]
+mod provider_keys_tests {
+    use super::{parse_provider_keys, ExternalProvidersConfig};
+
+    #[test]
+    fn parses_the_map_and_never_prints_a_key() {
+        let keys = parse_provider_keys(Some(r#"{"agg-1": " sk-secret ", "empty": ""}"#));
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys["agg-1"], "sk-secret");
+        let printed = format!(
+            "{:?}",
+            ExternalProvidersConfig {
+                provider_keys: keys,
+                ..Default::default()
+            }
+        );
+        assert!(printed.contains("agg-1") && !printed.contains("sk-secret"));
+        for bad in [
+            None,
+            Some(""),
+            Some("not json"),
+            Some(r#"{"a": 1}"#),
+            Some("[]"),
+        ] {
+            assert!(parse_provider_keys(bad).is_empty(), "{bad:?}");
         }
     }
 }

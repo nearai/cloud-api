@@ -1080,6 +1080,9 @@ pub struct InferenceProviderPool {
     provider_mappings: Arc<RwLock<ProviderMappings>>,
     /// Configuration for external providers (API keys, timeouts, etc.)
     external_configs: ExternalProvidersConfig,
+    /// `(model, api_key_ref)` pairs already warned about a missing key, so a
+    /// refresh does not repeat the warning every cycle.
+    missing_key_ref_warned: Arc<std::sync::Mutex<std::collections::HashSet<(String, String)>>>,
     /// Round-robin index for each model.
     /// Uses std::sync::RwLock because operations are instant HashMap lookups/inserts.
     load_balancer_index: Arc<std::sync::RwLock<HashMap<String, usize>>>,
@@ -1512,6 +1515,7 @@ impl InferenceProviderPool {
             api_key,
             provider_mappings: Arc::new(RwLock::new(ProviderMappings::new())),
             external_configs,
+            missing_key_ref_warned: Arc::default(),
             load_balancer_index: Arc::new(std::sync::RwLock::new(HashMap::new())),
             chat_id_mapping: Arc::new(RwLock::new(HashMap::new())),
             refresh_task_handle: Arc::new(Mutex::new(None)),
@@ -6370,12 +6374,41 @@ impl InferenceProviderPool {
         )
         .map_err(str::to_string)?;
 
-        // Extract and remove per-model api_key after validating the complete raw
-        // shape, then deserialize the remaining backend-specific configuration.
+        // Extract and remove per-model api_key / api_key_ref after validating the
+        // complete raw shape, then deserialize the remaining backend-specific
+        // configuration.
         let per_model_api_key = provider_config
             .as_object_mut()
             .and_then(|obj| obj.remove("api_key"))
             .and_then(|v| v.as_str().map(String::from));
+        let api_key_ref = provider_config
+            .as_object_mut()
+            .and_then(|obj| obj.remove("api_key_ref"))
+            .and_then(|v| v.as_str().map(String::from));
+        // A row that names its key is served only with that key: never a stored
+        // key or a server key in its place.
+        if let Some(key_ref) = api_key_ref {
+            let Some(key) = self.external_configs.provider_keys.get(&key_ref) else {
+                let first = self
+                    .missing_key_ref_warned
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert((model_name.to_string(), key_ref.clone()));
+                if first {
+                    tracing::warn!(
+                        model = %model_name,
+                        api_key_ref = %key_ref,
+                        "api_key_ref not in EXTERNAL_PROVIDER_KEYS; provider not registered"
+                    );
+                }
+                return Err(format!(
+                    "api_key_ref '{key_ref}' is not configured in EXTERNAL_PROVIDER_KEYS"
+                ));
+            };
+            let config: ProviderConfig = serde_json::from_value(provider_config)
+                .map_err(|e| format!("Failed to parse provider config: {e}"))?;
+            return Ok(self.build_external_provider(model_name, config, key.clone()));
+        }
         // Admin reads return the key as "***". A row that stored that
         // placeholder has no real key, so fail closed rather than send it
         // upstream or fall back to a server key.
@@ -6412,21 +6445,36 @@ impl InferenceProviderPool {
                     "No API key configured for backend type '{}'. \
                      Server keys (OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY, TYPESAFE_API_KEY) \
                      are only used for their provider's official HTTPS host; \
-                     for any other base_url include 'api_key' in the model's providerConfig",
+                     for any other base_url set 'api_key_ref' in the model's providerConfig",
                     backend_type
                 )
             })?;
 
+        Ok(self.build_external_provider(model_name, config, api_key))
+    }
+
+    fn build_external_provider(
+        &self,
+        model_name: &str,
+        config: ProviderConfig,
+        api_key: String,
+    ) -> (Arc<InferenceProviderTrait>, String) {
+        let backend_type = match &config {
+            ProviderConfig::OpenAiCompatible { .. } => "openai_compatible",
+            ProviderConfig::Anthropic { .. } => "anthropic",
+            ProviderConfig::Gemini { .. } => "gemini",
+            ProviderConfig::TypeSafe { .. } => "typesafe",
+        }
+        .to_string();
         let external_config = ExternalProviderConfig {
             model_name: model_name.to_string(),
             provider_config: config,
             api_key,
             timeout_seconds: self.external_configs.timeout_seconds,
         };
-
         let provider =
             Arc::new(ExternalProvider::new(external_config)) as Arc<InferenceProviderTrait>;
-        Ok((provider, backend_type))
+        (provider, backend_type)
     }
 
     /// Return the set of model names currently registered in provider_mappings.
@@ -9699,6 +9747,69 @@ mod tests {
         .await
         .unwrap();
         assert!(pool.has_provider("aggregator-model").await);
+    }
+
+    /// A row's `api_key_ref` is the only key it is served with: the named key
+    /// reaches the upstream; a ref missing from the map is not served (even
+    /// where a server key would apply) and removes a route already serving.
+    #[tokio::test]
+    async fn api_key_ref_resolves_from_the_key_map_and_a_missing_ref_is_not_served() {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let upstream = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .and(header("authorization", "Bearer sk-from-ref"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "x", "object": "chat.completion", "created": 0, "model": "m",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"},
+                    "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+            })))
+            .expect(1)
+            .mount(&upstream)
+            .await;
+        let pool = InferenceProviderPool::new(
+            None,
+            ExternalProvidersConfig {
+                openai_api_key: Some("sk-server".to_string()),
+                provider_keys: [("agg-1".to_string(), "sk-from-ref".to_string())].into(),
+                timeout_seconds: 5,
+                ..Default::default()
+            },
+        );
+        let row = |base_url: &str, key_ref: &str| {
+            serde_json::json!({"backend": "openai_compatible", "base_url": base_url,
+                "api_key_ref": key_ref, "api_key": null})
+        };
+
+        pool.load_external_providers(vec![("m".to_string(), row(&upstream.uri(), "agg-1"))])
+            .await
+            .unwrap();
+        let params: ChatCompletionParams = serde_json::from_value(serde_json::json!({
+            "model": "m", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 4
+        }))
+        .unwrap();
+        let provider = pool.provider_mappings.read().await.model_to_providers["m"][0].clone();
+        provider
+            .chat_completion(params, String::new())
+            .await
+            .unwrap();
+
+        // The ref disappears from the map's view of this row: the route goes.
+        pool.load_external_providers(vec![("m".to_string(), row(&upstream.uri(), "gone"))])
+            .await
+            .unwrap_err();
+        assert!(!pool.has_provider("m").await);
+        // No server-key fallback for a named ref, even on the official host.
+        pool.load_external_providers(vec![(
+            "official".to_string(),
+            row("https://api.openai.com/v1", "gone"),
+        )])
+        .await
+        .unwrap_err();
+        assert!(!pool.has_provider("official").await);
     }
 
     #[tokio::test]

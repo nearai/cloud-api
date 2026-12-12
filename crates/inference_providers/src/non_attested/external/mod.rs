@@ -167,6 +167,7 @@ pub fn validate_external_provider_config(config: &serde_json::Value) -> Result<(
         return Err("external provider config api_key must be a string or null");
     }
     // `api_key_ref` is accepted but not yet resolved; it names a key held elsewhere.
+    // It may coexist with `api_key` so refs can be set before stored keys are removed.
     if let Some(key_ref) = config.get("api_key_ref").filter(|v| !v.is_null()) {
         let valid = key_ref.as_str().is_some_and(|r| {
             (1..=64).contains(&r.len())
@@ -175,9 +176,6 @@ pub fn validate_external_provider_config(config: &serde_json::Value) -> Result<(
         });
         if !valid {
             return Err("external provider config api_key_ref must be 1-64 chars of [a-z0-9-]");
-        }
-        if config.get("api_key").is_some_and(|v| !v.is_null()) {
-            return Err("external provider config must not set both api_key and api_key_ref");
         }
     }
 

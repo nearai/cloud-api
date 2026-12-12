@@ -4,9 +4,7 @@ help:
 	@echo "NEAR AI Cloud API - Development Commands"
 	@echo ""
 	@echo "Quick Start:"
-	@echo "  make dev           Apply the schema and run the API server (recommended)"
-	@echo ""
-	@echo "Setup & Database:"
+	@echo "  make dev           Run the API server (recommended)"
 	@echo ""
 	@echo "Running Services:"
 	@echo "  make api           Run the API server (port 3000)"
@@ -16,7 +14,7 @@ help:
 	@echo "  make build         Build all crates"
 	@echo "  make test          Run all tests (unit + integration)"
 	@echo "  make test-unit     Run unit tests only"
-	@echo "  make test-integration  Run integration/e2e tests (requires database)"
+	@echo "  make test-integration  Run integration/e2e tests"
 	@echo "  make lint          Run clippy linter (strict mode)"
 	@echo "  make fmt           Format code with rustfmt"
 	@echo "  make check-clippy  Check clippy without fixing"
@@ -34,14 +32,9 @@ api:
 	@echo ""
 	cargo run --bin api
 
-# The compose `schema` service applies the pinned cloud-platform schema to the compose Postgres
-# and exits; `docker compose run` returns its exit status, so a failed schema stops here.
 dev:
 	@echo "Starting development environment..."
 	@echo ""
-	docker compose up -d postgres
-	docker compose run --rm schema
-	echo "" && \
 	echo "Starting API server on http://localhost:3000" && \
 	echo "  Documentation: http://localhost:3000/docs" && \
 	echo "  OpenAPI spec: http://localhost:3000/api-docs/openapi.json" && \
@@ -63,11 +56,6 @@ test-unit:
 
 test-integration:
 	@echo "Running integration/e2e tests..."
-	PGHOST="$${PGHOST:-$${DATABASE_HOST:-localhost}}" \
-	PGPORT="$${PGPORT:-$${DATABASE_PORT:-5432}}" \
-	PGDATABASE="$${PGDATABASE:-$${DATABASE_NAME:-platform_api}}" \
-	PGUSER="$${PGUSER:-$${DATABASE_USERNAME:-postgres}}" \
-	PGPASSWORD="$${PGPASSWORD:-$${DATABASE_PASSWORD:-postgres}}" \
 	cargo nextest run --test '*'
 
 lint:

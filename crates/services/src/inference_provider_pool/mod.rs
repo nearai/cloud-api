@@ -512,7 +512,8 @@ pub trait ExternalModelsSource: Send + Sync {
     /// (`chutes` / `tinfoil`). The row says who serves the model.
     ///
     /// Required: a read failure must be an `Err` (the pool then keeps the live
-    /// providers); `Ok(vec![])` means "no active rows" and unregisters them all.
+    /// providers); `Ok(vec![])` means "no active rows", which the pool also
+    /// treats as a failed read while attested providers are held.
     async fn fetch_attested_3p_models(&self) -> Result<Vec<Attested3pRow>, String>;
 }
 
@@ -1922,13 +1923,29 @@ impl InferenceProviderPool {
     }
 
     /// Reconcile attested third-party providers with the active catalog rows.
-    /// A failed read keeps whatever is live.
+    /// A failed read keeps whatever is live, and so does a successful but empty
+    /// read while attested providers are held (treated like a failed read).
     pub async fn sync_attested_3p_providers(&self, source: &dyn ExternalModelsSource) {
         let Some(reconciler) = self.attested_3p_reconciler.get() else {
             return;
         };
         match source.fetch_attested_3p_models().await {
-            Ok(rows) => reconciler.reconcile(self, rows).await,
+            Ok(rows) => {
+                let held = self
+                    .pinned_models
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .len();
+                if rows.is_empty() && held > 0 {
+                    warn!(
+                        failure_kind = "empty_catalog",
+                        held_providers = held,
+                        "Attested catalog returned no rows; keeping existing providers"
+                    );
+                    return;
+                }
+                reconciler.reconcile(self, rows).await
+            }
             Err(e) => warn!(
                 error_message_len = e.len(),
                 "Failed to refresh attested 3P models"
@@ -10068,6 +10085,63 @@ mod tests {
             )
             .await
             .unwrap());
+    }
+
+    #[tokio::test]
+    async fn empty_attested_read_keeps_held_providers() {
+        use inference_providers::mock::MockProvider;
+
+        struct EmptySource;
+        #[async_trait::async_trait]
+        impl ExternalModelsSource for EmptySource {
+            async fn fetch_external_models(
+                &self,
+            ) -> Result<Vec<(String, serde_json::Value)>, String> {
+                Ok(vec![])
+            }
+            async fn fetch_inference_url_models(
+                &self,
+            ) -> Result<Vec<(String, String, Option<u32>)>, String> {
+                Ok(vec![])
+            }
+            async fn fetch_attested_3p_models(&self) -> Result<Vec<Attested3pRow>, String> {
+                Ok(vec![])
+            }
+        }
+
+        // Mirrors the real reconciler: an empty row set unregisters everything held.
+        struct DropAll;
+        impl Attested3pReconciler for DropAll {
+            fn reconcile<'a>(
+                &'a self,
+                pool: &'a InferenceProviderPool,
+                rows: Vec<Attested3pRow>,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+                Box::pin(async move {
+                    if rows.is_empty() {
+                        pool.unregister_provider("chutes-model").await;
+                    }
+                })
+            }
+        }
+
+        let pool = InferenceProviderPool::new(None, ExternalProvidersConfig::default());
+        pool.set_attested_3p_reconciler(Arc::new(DropAll));
+        pool.register_pinned_provider(
+            "chutes-model".to_string(),
+            Arc::new(MockProvider::new()),
+            None,
+        )
+        .await;
+
+        pool.sync_attested_3p_providers(&EmptySource).await;
+        assert!(pool.has_provider("chutes-model").await);
+
+        // Startup: nothing held, an empty read still reaches the reconciler (no-op).
+        let cold = InferenceProviderPool::new(None, ExternalProvidersConfig::default());
+        cold.set_attested_3p_reconciler(Arc::new(DropAll));
+        cold.sync_attested_3p_providers(&EmptySource).await;
+        assert!(!cold.has_provider("chutes-model").await);
     }
 
     #[tokio::test]

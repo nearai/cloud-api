@@ -79,3 +79,6 @@ pub enum RepositoryError {
     #[error("Data conversion error: {0}")]
     DataConversionError(#[source] anyhow::Error),
 }
+
+/// Value admin reads return in place of a stored `providerConfig.api_key`.
+pub const REDACTED_API_KEY: &str = "***";

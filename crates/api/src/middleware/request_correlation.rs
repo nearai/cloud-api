@@ -108,16 +108,10 @@ pub async fn request_correlation_middleware(mut request: Request<Body>, next: Ne
     );
 
     // Calls to cloud-platform made while serving this request carry its id.
-    // Only when some cloud-platform area is on: with every flag off the request
-    // carries no extra scope.
     let run = async move { next.run(request).await };
-    let mut response = if cp_client::client::configured() {
-        cp_client::with_request_id(request_id, run)
-            .instrument(span.clone())
-            .await
-    } else {
-        run.instrument(span.clone()).await
-    };
+    let mut response = cp_client::with_request_id(request_id, run)
+        .instrument(span.clone())
+        .await;
     let status = response.status();
     span.record("http.response.status_code", i64::from(status.as_u16()));
     if status.is_server_error() {

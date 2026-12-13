@@ -215,9 +215,6 @@ pub struct ToolCall {
     pub name: String,
     /// JSON arguments for the tool
     pub arguments: String,
-    /// Provider metadata required when replaying the call (for example
-    /// Gemini's thought signature).
-    pub thought_signature: Option<String>,
 }
 
 impl ToolCall {
@@ -226,14 +223,7 @@ impl ToolCall {
         Self {
             name: name.into(),
             arguments: arguments.into(),
-            thought_signature: None,
         }
-    }
-
-    /// Attach provider metadata that must survive a tool-call round trip.
-    pub fn with_thought_signature(mut self, thought_signature: impl Into<String>) -> Self {
-        self.thought_signature = Some(thought_signature.into());
-        self
     }
 }
 
@@ -247,22 +237,13 @@ pub struct ResponseTemplate {
     /// Hold a stream after this many events until the gate is released.
     stream_pause: Option<(usize, Arc<tokio::sync::Semaphore>)>,
     reasoning_content: Option<String>,
-    /// Simulate client disconnect after N chunks (stream ends without final usage chunk)
-    disconnect_after_chunks: Option<usize>,
     /// Simulate an upstream stream error after N chunks.
     stream_error_after_chunks: Option<(usize, CompletionError)>,
     usage_omitted: bool,
-    /// Number of raw SSE comments emitted before the first chat-id-bearing chunk.
-    leading_control_events: usize,
     /// Tool calls to include in the response
     tool_calls: Option<Vec<ToolCall>>,
     /// If set, usage will include prompt_tokens_details.cached_tokens (for cache-hit tests)
     cache_tokens: Option<i32>,
-    /// If set, usage will include OpenAI prompt_tokens_details.cache_write_tokens.
-    cache_write_tokens: Option<i32>,
-    /// Actual provider tier override. When absent, the mock echoes the canonical
-    /// requested tier, which mirrors OpenAI's normal response behavior.
-    service_tier_override: Option<String>,
     /// If set, the response `model` field echoes this value instead of the
     /// request's model param — simulates external backends that answer with
     /// their upstream model name (`provider_config.model_name` overrides).
@@ -278,14 +259,10 @@ impl ResponseTemplate {
             error_after_gate: None,
             stream_pause: None,
             reasoning_content: None,
-            disconnect_after_chunks: None,
             stream_error_after_chunks: None,
             usage_omitted: false,
-            leading_control_events: 0,
             tool_calls: None,
             cache_tokens: None,
-            cache_write_tokens: None,
-            service_tier_override: None,
             model_override: None,
         }
     }
@@ -340,19 +317,6 @@ impl ResponseTemplate {
         self
     }
 
-    /// Set OpenAI cache-write tokens in prompt_tokens_details.
-    pub fn with_cache_write_tokens(mut self, cache_write_tokens: i32) -> Self {
-        self.cache_write_tokens = Some(cache_write_tokens);
-        self
-    }
-
-    /// Override the provider-reported processing tier, for example to model a
-    /// Fast request that OpenAI downgraded to Standard.
-    pub fn with_service_tier(mut self, service_tier: impl Into<String>) -> Self {
-        self.service_tier_override = Some(service_tier.into());
-        self
-    }
-
     fn token_usage(
         &self,
         input_tokens: i32,
@@ -363,9 +327,6 @@ impl ResponseTemplate {
         let mut details = serde_json::Map::new();
         if let Some(tokens) = self.cache_tokens {
             details.insert("cached_tokens".to_string(), tokens.into());
-        }
-        if let Some(tokens) = self.cache_write_tokens {
-            details.insert("cache_write_tokens".to_string(), tokens.into());
         }
         if !details.is_empty() {
             usage.prompt_tokens_details = Some(details.into());
@@ -384,13 +345,6 @@ impl ResponseTemplate {
         self
     }
 
-    /// Simulate client disconnect after N chunks
-    /// The stream will be truncated and end without the final usage chunk
-    pub fn with_disconnect_after(mut self, chunks: usize) -> Self {
-        self.disconnect_after_chunks = Some(chunks);
-        self
-    }
-
     pub fn with_usage_omitted(mut self) -> Self {
         self.usage_omitted = true;
         self
@@ -399,13 +353,6 @@ impl ResponseTemplate {
     /// Simulate an upstream stream error after N chunks
     pub fn with_stream_error_after(mut self, chunks: usize, error: CompletionError) -> Self {
         self.stream_error_after_chunks = Some((chunks, error));
-        self
-    }
-
-    /// Prefix a stream with deterministic raw comments to exercise bounded
-    /// chat-id peeking without discarding any client-visible bytes.
-    pub fn with_leading_control_events(mut self, count: usize) -> Self {
-        self.leading_control_events = count;
         self
     }
 
@@ -447,7 +394,7 @@ impl ResponseTemplate {
                         name: Some(tc.name.clone()),
                         arguments: Some(tc.arguments.clone()),
                     },
-                    thought_signature: tc.thought_signature.clone(),
+                    thought_signature: None,
                 })
                 .collect()
         });
@@ -485,10 +432,7 @@ impl ResponseTemplate {
                 token_ids: None,
                 extra: Default::default(),
             }],
-            service_tier: self
-                .service_tier_override
-                .clone()
-                .or(requested_service_tier),
+            service_tier: requested_service_tier,
             system_fingerprint: None,
             usage: self.token_usage(input_tokens, output_tokens, reasoning_tokens),
             prompt_logprobs: None,
@@ -553,10 +497,7 @@ impl ResponseTemplate {
                         output_token_count,
                         reasoning_token_count,
                     )),
-                    service_tier: self
-                        .service_tier_override
-                        .clone()
-                        .or_else(|| requested_service_tier.clone()),
+                    service_tier: requested_service_tier.clone(),
                     prompt_token_ids: None,
                     modality: None,
                     v4_frame_kind: None,
@@ -609,10 +550,7 @@ impl ResponseTemplate {
                         output_token_count,
                         reasoning_token_count,
                     )),
-                    service_tier: self
-                        .service_tier_override
-                        .clone()
-                        .or_else(|| requested_service_tier.clone()),
+                    service_tier: requested_service_tier.clone(),
                     prompt_token_ids: None,
                     modality: None,
                     v4_frame_kind: None,
@@ -650,7 +588,7 @@ impl ResponseTemplate {
                                     name: Some(tc.name.clone()),
                                     arguments: None,
                                 }),
-                                thought_signature: tc.thought_signature.clone(),
+                                thought_signature: None,
                             }]),
                             reasoning_content: None,
                             reasoning: None,
@@ -666,10 +604,7 @@ impl ResponseTemplate {
                         output_token_count,
                         reasoning_token_count,
                     )),
-                    service_tier: self
-                        .service_tier_override
-                        .clone()
-                        .or_else(|| requested_service_tier.clone()),
+                    service_tier: requested_service_tier.clone(),
                     prompt_token_ids: None,
                     modality: None,
                     v4_frame_kind: None,
@@ -728,10 +663,7 @@ impl ResponseTemplate {
                             output_token_count,
                             reasoning_token_count,
                         )),
-                        service_tier: self
-                            .service_tier_override
-                            .clone()
-                            .or_else(|| requested_service_tier.clone()),
+                        service_tier: requested_service_tier.clone(),
                         prompt_token_ids: None,
                         modality: None,
                         v4_frame_kind: None,
@@ -750,10 +682,7 @@ impl ResponseTemplate {
             system_fingerprint: None,
             choices: vec![],
             usage: Some(self.token_usage(input_tokens, output_token_count, reasoning_token_count)),
-            service_tier: self
-                .service_tier_override
-                .clone()
-                .or(requested_service_tier),
+            service_tier: requested_service_tier,
             prompt_token_ids: None,
             modality: None,
             v4_frame_kind: None,
@@ -789,14 +718,7 @@ struct MockConfig {
     embedding_error_override: Option<EmbeddingError>,
     /// When set, all rerank calls return this error instead of generating a response
     rerank_error_override: Option<RerankError>,
-    /// When set, all score calls return this error instead of generating a response
-    score_error_override: Option<ScoreError>,
-    /// When set, all image generation calls return this error instead of generating a response
-    image_generation_error_override: Option<ImageGenerationError>,
-    /// When set, all audio transcription calls return this error instead of a response.
-    audio_transcription_error_override: Option<AudioTranscriptionError>,
     omit_audio_duration: bool,
-    audio_usage_seconds: Option<f64>,
     /// When set, privacy classify calls return this instead of running the
     /// built-in shape-based detector.
     privacy_classify_override: Option<PrivacyClassifyOverride>,
@@ -912,9 +834,6 @@ pub struct MockProvider {
     /// to `true`. Set via [`MockProvider::with_chat_signature_support`] to model a
     /// provider whose response integrity does not use per-response signatures.
     supports_chat_signatures: bool,
-    /// Exact request-time routing key accepted by this fixture, independently
-    /// of the signing-key attestation map (as used by Chutes).
-    per_request_public_key: Option<String>,
     /// Chat ids passed to [`InferenceProvider::unpin_chat_connection`], in call
     /// order. Lets lifecycle tests assert the signature-fetch routing pin was
     /// released. `std::sync::Mutex` because the trait method is synchronous.
@@ -1081,11 +1000,7 @@ impl MockProvider {
                 stream_error_override: None,
                 embedding_error_override: None,
                 rerank_error_override: None,
-                score_error_override: None,
-                image_generation_error_override: None,
-                audio_transcription_error_override: None,
                 omit_audio_duration: false,
-                audio_usage_seconds: None,
                 privacy_classify_override: None,
                 report_zero_usage: false,
                 operation_gate: None,
@@ -1101,7 +1016,6 @@ impl MockProvider {
             supports_client_e2ee: true,
             supports_chat_signatures: true,
             count_poll: crate::CountPoll::Skipped,
-            per_request_public_key: None,
             unpinned_chat_ids: Arc::new(std::sync::Mutex::new(Vec::new())),
             pinned_chat_ids: Arc::new(std::sync::Mutex::new(Vec::new())),
             chat_id_override: None,
@@ -1131,11 +1045,7 @@ impl MockProvider {
                 stream_error_override: None,
                 embedding_error_override: None,
                 rerank_error_override: None,
-                score_error_override: None,
-                image_generation_error_override: None,
-                audio_transcription_error_override: None,
                 omit_audio_duration: false,
-                audio_usage_seconds: None,
                 privacy_classify_override: None,
                 report_zero_usage: false,
                 operation_gate: None,
@@ -1151,7 +1061,6 @@ impl MockProvider {
             supports_client_e2ee: true,
             supports_chat_signatures: true,
             count_poll: crate::CountPoll::Skipped,
-            per_request_public_key: None,
             unpinned_chat_ids: Arc::new(std::sync::Mutex::new(Vec::new())),
             pinned_chat_ids: Arc::new(std::sync::Mutex::new(Vec::new())),
             chat_id_override: None,
@@ -1179,11 +1088,7 @@ impl MockProvider {
                 stream_error_override: None,
                 embedding_error_override: None,
                 rerank_error_override: None,
-                score_error_override: None,
-                image_generation_error_override: None,
-                audio_transcription_error_override: None,
                 omit_audio_duration: false,
-                audio_usage_seconds: None,
                 privacy_classify_override: None,
                 report_zero_usage: false,
                 operation_gate: None,
@@ -1199,7 +1104,6 @@ impl MockProvider {
             supports_client_e2ee: true,
             supports_chat_signatures: true,
             count_poll: crate::CountPoll::Skipped,
-            per_request_public_key: None,
             unpinned_chat_ids: Arc::new(std::sync::Mutex::new(Vec::new())),
             pinned_chat_ids: Arc::new(std::sync::Mutex::new(Vec::new())),
             chat_id_override: None,
@@ -1246,13 +1150,6 @@ impl MockProvider {
     /// which use a different integrity mechanism.
     pub fn with_chat_signature_support(mut self, supported: bool) -> Self {
         self.supports_chat_signatures = supported;
-        self
-    }
-
-    /// Accept one exact request-time public-key pin without advertising it as
-    /// an Ed25519/ECDSA signing key in the mock attestation report.
-    pub fn with_per_request_pubkey_routing(mut self, public_key: String) -> Self {
-        self.per_request_public_key = Some(public_key);
         self
     }
 
@@ -1416,38 +1313,9 @@ impl MockProvider {
         config.rerank_error_override = error;
     }
 
-    /// Override the score response with an error (useful for testing error paths).
-    /// Pass `None` to clear the override.
-    pub async fn set_score_error_override(&self, error: Option<ScoreError>) {
-        let mut config = self.config.lock().await;
-        config.score_error_override = error;
-    }
-
-    /// Override the image generation response with an error (useful for testing error paths).
-    /// Pass `None` to clear the override.
-    pub async fn set_image_generation_error_override(&self, error: Option<ImageGenerationError>) {
-        let mut config = self.config.lock().await;
-        config.image_generation_error_override = error;
-    }
-
-    /// Override the audio transcription response with an error (useful for
-    /// testing the provider-error mapping path). Pass `None` to clear.
-    pub async fn set_audio_transcription_error_override(
-        &self,
-        error: Option<AudioTranscriptionError>,
-    ) {
-        let mut config = self.config.lock().await;
-        config.audio_transcription_error_override = error;
-    }
-
     /// Model providers whose JSON format has text but no duration receipt.
     pub async fn omit_audio_duration(&self) {
         self.config.lock().await.omit_audio_duration = true;
-    }
-
-    /// Supply the duration normally carried by the provider's `usage.seconds`.
-    pub async fn set_audio_usage_seconds(&self, seconds: Option<f64>) {
-        self.config.lock().await.audio_usage_seconds = seconds;
     }
 
     /// Override privacy classify responses (body or HTTP error). Pass `None`
@@ -1670,10 +1538,6 @@ impl crate::InferenceProvider for MockProvider {
         self.count_poll
     }
 
-    fn supports_per_request_pubkey_routing(&self, public_key: &str) -> bool {
-        self.per_request_public_key.as_deref() == Some(public_key)
-    }
-
     fn pin_chat_connection(&self, _request_hash: &str, chat_id: &str) {
         if let Ok(mut ids) = self.pinned_chat_ids.lock() {
             ids.push(chat_id.to_string());
@@ -1764,11 +1628,6 @@ impl crate::InferenceProvider for MockProvider {
             requested_service_tier,
         );
 
-        // If disconnect simulation is enabled, truncate chunks (simulates client disconnect)
-        // The stream will end abruptly without the final usage chunk
-        if let Some(disconnect_at) = response_template.disconnect_after_chunks {
-            chunks.truncate(disconnect_at);
-        }
         let stream_error =
             if let Some((error_at, error)) = &response_template.stream_error_after_chunks {
                 chunks.truncate(*error_at);
@@ -1788,19 +1647,13 @@ impl crate::InferenceProvider for MockProvider {
         // verbatim — re-serializing the parsed chunk yields different bytes.
         // This makes the e2e signature tests a regression guard for byte-exact
         // streaming passthrough (issue #701).
-        let leading_controls: Vec<Bytes> = (0..response_template.leading_control_events)
-            .map(|index| Bytes::from(format!(": mock control {index}\r\n\r\n")))
-            .collect();
         let chat_id_opt = chunks.first().map(|c| c.id.clone());
         if let Some(chat_id) = chat_id_opt {
             let mut accumulated: Vec<u8> = Vec::new();
-            for control in &leading_controls {
-                accumulated.extend_from_slice(control);
-            }
             for chunk in &chunks {
                 accumulated.extend_from_slice(&Self::mock_chunk_wire_bytes(chunk)?);
             }
-            if response_template.disconnect_after_chunks.is_none() && stream_error.is_none() {
+            if stream_error.is_none() {
                 accumulated.extend_from_slice(b"data: [DONE]\n\n");
             }
             let response_hash = compute_sha256_hex(&accumulated);
@@ -1808,31 +1661,23 @@ impl crate::InferenceProvider for MockProvider {
                 .await;
         }
 
-        let send_done =
-            response_template.disconnect_after_chunks.is_none() && stream_error.is_none();
+        let send_done = stream_error.is_none();
 
         // Convert chunks to an SSE event stream carrying the exact wire bytes
         // alongside the parsed chunk, like the real BufferedSSEParser does.
         // The trailing [DONE] terminator is emitted as a chunk-less control
         // event, matching the lossless passthrough parser behavior.
         let stream = stream::iter(
-            leading_controls
+            chunks
                 .into_iter()
-                .map(|raw_bytes| {
-                    Ok(SSEEvent {
-                        raw_bytes,
-                        chunk: None,
-                        raw_passthrough: true,
-                    })
-                })
-                .chain(chunks.into_iter().map(move |chunk| {
+                .map(move |chunk| {
                     let raw_bytes = Bytes::from(Self::mock_chunk_wire_bytes(&chunk)?);
                     Ok(SSEEvent {
                         raw_bytes,
                         chunk: Some(StreamChunk::Chat(chunk)),
                         raw_passthrough: true,
                     })
-                }))
+                })
                 .chain(send_done.then(|| {
                     Ok(SSEEvent {
                         raw_bytes: Bytes::from_static(b"data: [DONE]\n\n"),
@@ -1983,9 +1828,6 @@ impl crate::InferenceProvider for MockProvider {
             "image_generation",
             serde_json::to_value(&params).unwrap_or_default(),
         );
-        if let Some(ref error) = self.config.lock().await.image_generation_error_override {
-            return Err(error.clone());
-        }
         // Check for invalid model
         if !self.is_valid_model(&params.model) {
             return Err(ImageGenerationError::GenerationError(format!(
@@ -2074,9 +1916,6 @@ impl crate::InferenceProvider for MockProvider {
         self.record_tracing("score");
         self.pass_operation_gate().await;
         self.record_body("score", serde_json::to_value(&params).unwrap_or_default());
-        if let Some(ref error) = self.config.lock().await.score_error_override {
-            return Err(error.clone());
-        }
         // Mock implementation returns a similarity score based on text length similarity
         let len_1 = params.text_1.len() as f64;
         let len_2 = params.text_2.len() as f64;
@@ -2423,9 +2262,6 @@ impl crate::InferenceProvider for MockProvider {
         self.record_tracing("audio_transcription");
         // Test hook: when set, return the injected error (e.g. a provider
         // HttpError) so tests can exercise the error-mapping path.
-        if let Some(ref error) = self.config.lock().await.audio_transcription_error_override {
-            return Err(error.clone());
-        }
 
         // Mock implementation returns simple transcription with mock timing
         let file_size_kb = params.file_bytes.len() / 1024;
@@ -2447,11 +2283,8 @@ impl crate::InferenceProvider for MockProvider {
         Ok(AudioTranscriptionResponse {
             text: mock_text.clone(),
             duration: (verbose_json && !config.omit_audio_duration).then_some(mock_duration),
-            usage: config
-                .audio_usage_seconds
-                .or_else(|| {
-                    (!verbose_json && !config.omit_audio_duration).then_some(mock_duration.ceil())
-                })
+            usage: (!verbose_json && !config.omit_audio_duration)
+                .then_some(mock_duration.ceil())
                 .map(|seconds| crate::models::AudioTranscriptionUsage {
                     usage_type: Some("duration".to_string()),
                     seconds: Some(seconds),

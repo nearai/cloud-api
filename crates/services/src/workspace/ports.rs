@@ -1,10 +1,8 @@
-use async_trait::async_trait;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::auth::ports::UserId;
-use crate::common::RepositoryError;
 use crate::organization::OrganizationId;
 
 // Domain ID types
@@ -59,46 +57,4 @@ pub struct ApiKey {
     pub spend_limit: Option<i64>,
     /// Total usage/spend in nano-dollars (scale 9, USD). None if not fetched.
     pub usage: Option<i64>,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-pub struct CreateApiKeyRequest {
-    pub name: String,
-    pub workspace_id: WorkspaceId,
-    pub created_by_user_id: UserId,
-    pub expires_at: Option<Timestamp>,
-    /// Optional spending limit in nano-dollars (scale 9, USD). None means no limit.
-    pub spend_limit: Option<i64>,
-}
-
-// Error types
-// Repository trait for workspace data access
-#[async_trait]
-pub trait WorkspaceRepository: Send + Sync {
-    async fn get_by_id(
-        &self,
-        workspace_id: WorkspaceId,
-    ) -> Result<Option<Workspace>, RepositoryError>;
-
-    async fn get_workspace_with_organization(
-        &self,
-        workspace_id: WorkspaceId,
-    ) -> Result<Option<(Workspace, crate::organization::Organization)>, RepositoryError>;
-}
-
-// Repository trait for API key data access
-#[async_trait]
-pub trait ApiKeyRepository: Send + Sync {
-    async fn validate(&self, api_key: String) -> Result<Option<ApiKey>, RepositoryError>;
-
-    async fn update_last_used(&self, id: ApiKeyId) -> Result<(), RepositoryError>;
-
-    /// Get all active key hashes (for Bloom Filter initialization)
-    async fn get_all_active_key_hashes(&self) -> Result<Vec<String>, RepositoryError>;
-
-    /// Get key hashes created after a timestamp (for incremental Bloom Filter updates)
-    async fn get_active_key_hashes_created_after(
-        &self,
-        timestamp: Timestamp,
-    ) -> Result<Vec<String>, RepositoryError>;
 }

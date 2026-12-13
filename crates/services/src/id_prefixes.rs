@@ -3,20 +3,11 @@
 //! These prefixes are used to create human-readable IDs that follow
 //! our naming conventions.
 
-/// Prefix for chat completion IDs
-pub const PREFIX_CHATCMPL: &str = "chatcmpl-";
-
 /// Prefix for response IDs
 pub const PREFIX_RESP: &str = "resp_";
 
-/// Prefix for message IDs
-pub const PREFIX_MSG: &str = "msg_";
-
 /// Prefix for conversation IDs
 pub const PREFIX_CONV: &str = "conv_";
-
-/// Prefix for secret/API key IDs
-pub const PREFIX_SK: &str = "sk-";
 
 /// Prefix for function call IDs
 pub const PREFIX_FC: &str = "fc_";

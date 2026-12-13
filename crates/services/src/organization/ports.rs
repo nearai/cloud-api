@@ -1,7 +1,4 @@
 use super::super::auth::ports::UserId;
-use super::super::common::RepositoryError;
-use anyhow::Result;
-use async_trait::async_trait;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -151,56 +148,4 @@ impl LongContextDisabledModels {
             Self::All => true,
         }
     }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct OrganizationMember {
-    pub organization_id: OrganizationId,
-    pub user_id: UserId,
-    pub role: MemberRole,
-    pub joined_at: Timestamp,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "lowercase")]
-pub enum MemberRole {
-    Owner,
-    Admin,
-    Member,
-}
-
-impl std::fmt::Display for MemberRole {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            MemberRole::Owner => write!(f, "owner"),
-            MemberRole::Admin => write!(f, "admin"),
-            MemberRole::Member => write!(f, "member"),
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct CreateOrganizationRequest {
-    pub name: String,
-    pub description: Option<String>,
-}
-
-#[derive(Debug, Clone)]
-pub struct AddOrganizationMemberRequest {
-    pub user_id: Uuid,
-    pub role: MemberRole,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RemoveOrganizationMemberResult {
-    Removed,
-    NotFound,
-    Unauthorized,
-    LastOwner,
-}
-
-#[cfg_attr(any(test, feature = "test-mocks"), mockall::automock)]
-#[async_trait]
-pub trait OrganizationRepository: Send + Sync {
-    async fn get_by_id(&self, id: Uuid) -> Result<Option<Organization>, RepositoryError>;
 }

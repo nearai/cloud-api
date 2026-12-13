@@ -235,7 +235,6 @@ async fn settle_privacy_usage(
     };
 
     let usage_request = services::usage::RecordUsageServiceRequest {
-        budget_id: None,
         organization_id,
         workspace_id: api_key.workspace.id.0,
         api_key_id,
@@ -264,7 +263,6 @@ async fn settle_privacy_usage(
     };
 
     record_usage_before_response(
-        app_state.usage_service.clone(),
         usage_request,
         endpoint.label(),
         identity.usage.clone(),

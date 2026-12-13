@@ -95,7 +95,6 @@ pub(super) async fn respond(
         key.api_key.id.0.clone(),
         key.organization.id.0,
         key.workspace.id.0,
-        key.organization.fallback_enabled(),
         key.organization.request_priority,
         signing.request_hash.clone(),
         None,

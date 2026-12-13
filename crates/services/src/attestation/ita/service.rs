@@ -79,6 +79,7 @@ impl AttestationService {
         &self,
         query: ItaTokenQuery,
     ) -> Result<ItaTokenResponse, AttestationError> {
+        self.refresh_tls_cert_fingerprint();
         if !self.ita_config.enabled {
             return Err(AttestationError::ItaUnavailable {
                 reason: "ITA attestation is disabled".to_string(),
@@ -173,7 +174,7 @@ impl AttestationService {
     ) -> Result<super::super::models::DstackCpuQuote, AttestationError> {
         let signing_address = self.get_signing_address_hex(signing_algo)?;
         let tls_fingerprint = if include_tls_fingerprint {
-            Some(self.tls_cert_fingerprint.clone().ok_or_else(|| {
+            Some(self.tls_cert_fingerprint.current().ok_or_else(|| {
                 AttestationError::InternalError(
                     "include_tls_fingerprint=true but TLS_CERT_PATH is not set or fingerprint could not be computed".to_string(),
                 )
@@ -255,6 +256,10 @@ impl AttestationService {
         }))
     }
 }
+
+#[cfg(test)]
+#[path = "service_tls_cert_tests.rs"]
+mod tls_cert_tests;
 
 fn ita_gateway_signing_algo(algo: Option<ItaGatewaySigningAlg>) -> &'static str {
     match algo.unwrap_or(ItaGatewaySigningAlg::Ed25519) {

@@ -1262,7 +1262,6 @@ async fn create_legacy_response(
                 correlation.request_id,
                 api_key.organization.id.0,
                 api_key.workspace.id.0,
-                api_key.organization.fallback_enabled(),
                 api_key.organization.request_priority,
                 body_hash.hash.clone(),
                 signing_algo.clone(),
@@ -1332,7 +1331,6 @@ async fn create_legacy_response(
                 correlation.request_id,
                 api_key.organization.id.0,
                 api_key.workspace.id.0,
-                api_key.organization.fallback_enabled(),
                 api_key.organization.request_priority,
                 body_hash.hash.clone(),
                 signing_algo.clone(),
@@ -1928,32 +1926,6 @@ mod tests {
 
     #[async_trait]
     impl UsageServiceTrait for CostLookupUsageService {
-        async fn record_usage(
-            &self,
-            _request: services::usage::RecordUsageServiceRequest,
-        ) -> Result<services::usage::UsageLogEntry, services::usage::UsageError> {
-            unimplemented!()
-        }
-
-        async fn record_usage_from_api(
-            &self,
-            _organization_id: Uuid,
-            _workspace_id: Uuid,
-            _api_key_id: Uuid,
-            _request: services::usage::RecordUsageApiRequest,
-            _discount: Option<services::usage::UsageDiscount>,
-            _admission_id: Option<Uuid>,
-        ) -> Result<services::usage::UsageLogEntry, services::usage::UsageError> {
-            unimplemented!()
-        }
-
-        async fn check_can_use(
-            &self,
-            _organization_id: Uuid,
-        ) -> Result<services::usage::UsageCheckResult, services::usage::UsageError> {
-            unimplemented!()
-        }
-
         async fn get_costs_by_inference_ids(
             &self,
             organization_id: Uuid,

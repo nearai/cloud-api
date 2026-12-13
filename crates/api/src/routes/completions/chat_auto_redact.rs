@@ -208,14 +208,7 @@ pub(super) async fn bill_auto_redact_classify(
         )
     };
 
-    if let Err(e) = services::usage_sink::record(
-        app_state.usage_service.as_ref(),
-        usage_request,
-        None,
-        &model.model_name,
-    )
-    .await
-    {
+    if let Err(e) = services::usage_sink::record(usage_request, None, &model.model_name).await {
         tracing::error!(error = %e, "auto_redact: failed to record classify usage");
     }
 }

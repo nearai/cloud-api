@@ -3,15 +3,9 @@ paths:
   - "crates/database/**"
   - "crates/services/src/**/ports.rs"
   - "crates/services/src/usage/**"
-  - "crates/services/src/admin/**"
   - "crates/services/src/admin_settings/**"
-  - "crates/services/src/service_usage/**"
-  - "crates/services/src/staking_farm/**"
   - "crates/services/src/models/**"
-  - "crates/services/src/aml.rs"
-  - "crates/services/src/email.rs"
   - "crates/services/src/common.rs"
-  - "crates/services/src/staking_farm.rs"
   - "crates/api/src/routes/**"
 ---
 
@@ -29,20 +23,22 @@ The schema and the data logic for chat-completion usage, admin APIs, admin confi
 4. **Exceptions** are stated in the PR and approved under the repo's normal review requirements.
 5. The freeze lifts when phase 2 cuts cloud-api over to cloud-platform and deletes the moved code.
 
-Frozen repositories (`crates/database/src/repositories/`, tables owned by the platform repository): `admin_composite`, `aml`, `api_key`, `attestation`, `credit_allocation`, `lifecycle`, `model`, `model_alias`, `model_repository_impl`, `organization`, `organization_limits`, `organization_limits_repository_impl`, `organization_service_usage`, `organization_staking_farm_sources`, `organization_usage`, `service_usage_repository_impl`, `usage_repository_impl`, `workspace`, plus `retry.rs`, `utils.rs`, and `crates/database/src/{pool,models}.rs`.
+Frozen repositories (`crates/database/src/repositories/`, tables owned by the platform repository): `credit_allocation`, `model`, `model_repository_impl`, `organization_limits`, `organization_limits_repository_impl`, `organization_usage`, `usage_repository_impl`, plus `retry.rs`, `utils.rs`, and `crates/database/src/{pool,models}.rs`.
 
-Frozen services and routes: `crates/services/src/{usage,admin,admin_settings,service_usage,staking_farm,models}`, `crates/services/src/{aml,email,common,staking_farm}.rs`, and the admin route module in `crates/api/src/routes/`. These lists are the freeze; the platform repository's drift check watches every path in them.
+Frozen services: `crates/services/src/{usage,admin_settings,models}` and `crates/services/src/common.rs`.
+
+Deleting code that nothing in this service reaches is not a divergence: the platform repository keeps its own copy.
 
 Not frozen (`cloud_api_responses` tables): `conversations`, `database_encryption_jobs`, `files`, `mcp_connector_usage`, `mcp_connectors`, `response_items`, `responses`, in `conversation`, `response`, `response_item`, `file`, and `mcp_connector`. Table ownership: `crates/schema/ownership.toml` in cloud-platform. A table not listed there is a schema change: rule 1.
 
 ## Prefer typed Rust parsing over a new migration
 
-Before adding a migration, check whether existing columns can already encode the new state. If they can, add a typed layer in the repository that parses the row into an enum, and have services consume the enum, not raw columns. `UserLifecycle::from_columns` in `crates/services/src/lifecycle.rs` is the reference shape.
+Before adding a migration, check whether existing columns can already encode the new state. If they can, add a typed layer in the repository that parses the row into an enum, and have services consume the enum, not raw columns.
 
 - Only operator-owned columns with a known value set may carry state: flags, provider names, status values, relationships between rows.
 - Never encode state in customer-editable or free-form data (`organizations.settings`, names, descriptions). Customers can write those, so the state could be forged or erased.
 - Parsing is strict: a combination of column values that maps to no variant is an error, never a silent default. Watch for `match s.as_str() { ..., _ => SomeVariant }`.
-- Write sentinel values through their constant (for example `ERASED_AUTH_PROVIDER`), never a string literal.
+- Write sentinel values through their constant, never a string literal.
 - Propose a migration only when no existing column can carry the state, and state that trade-off in the PR description.
 
 ## When a migration is needed

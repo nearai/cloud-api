@@ -39,11 +39,10 @@ use services::completions::ports::{CompletionError, ConcurrentRequestGuard};
 use services::models::{ModelCaller, ModelWithPricing, ModelsError, ModelsServiceTrait};
 use services::usage::{
     five_minute_cache_write_rate, CacheWriteBilling, InferenceType, ProviderAttribution,
-    RecordUsageServiceRequest, StopReason, UsageServiceTrait,
+    RecordUsageServiceRequest, StopReason,
 };
 use std::collections::VecDeque;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 use uuid::Uuid;
@@ -148,9 +147,8 @@ impl NativeUsage {
         );
     }
 
-    fn supplement_output(&mut self, enabled: bool, stop_reason: &StopReason) {
-        if enabled
-            && *stop_reason != StopReason::ProviderError
+    fn supplement_output(&mut self, stop_reason: &StopReason) {
+        if *stop_reason != StopReason::ProviderError
             && self.output_bytes > self.output_bytes_at_last_usage
         {
             let estimate = (self.output_bytes / 4).max(1).min(i64::MAX as usize) as i64;
@@ -194,8 +192,6 @@ impl NativeUsage {
 
 #[derive(Clone)]
 struct NativeBillingContext {
-    budget_id: Option<Uuid>,
-    usage_service: Arc<dyn UsageServiceTrait + Send + Sync>,
     organization_id: Uuid,
     workspace_id: Uuid,
     api_key_id: Uuid,
@@ -203,7 +199,6 @@ struct NativeBillingContext {
     inference_type: InferenceType,
     provider_attribution: ProviderAttribution,
     cache_write_cost_per_token: i64,
-    estimate_incomplete_streams: bool,
     /// The admitted request's usage, when it goes to the usage destination.
     usage_ticket: Option<services::usage_sink::UsageTicket>,
     /// Canonical name of the model that served the request.
@@ -402,7 +397,7 @@ impl NativeUsageStream {
         };
         let mut usage = self.parser.finish();
         let stop_reason = usage.stop_reason.take().unwrap_or(default_reason);
-        usage.supplement_output(context.estimate_incomplete_streams, &stop_reason);
+        usage.supplement_output(&stop_reason);
         spawn_native_usage_recording(self.runtime_handle.clone(), context, usage, stop_reason);
     }
 }
@@ -413,11 +408,6 @@ fn spawn_native_usage_recording(
     usage: NativeUsage,
     stop_reason: StopReason,
 ) {
-    let mut outcome = services::usage::budget::OutcomeGuard::new(
-        context.usage_service.clone(),
-        context.organization_id,
-        context.budget_id,
-    );
     let task_handle = handle.clone();
     // A record published to the queue keeps the stream cap of the chat path, so its
     // attempts are not cut short; a database write keeps its short one.
@@ -429,7 +419,7 @@ fn spawn_native_usage_recording(
     // Counted from now, so a shutdown drain waits for it even before the thread starts.
     let tracked = services::detached::track(async move {
         match tokio::time::timeout(cap, record_native_usage(context, usage, stop_reason)).await {
-            Ok(Ok(())) => outcome.disarm(),
+            Ok(Ok(())) => {}
             Ok(Err(_)) => {
                 tracing::error!(
                     error_kind = "usage_write_failed",
@@ -682,26 +672,6 @@ async fn handle_request(
         None
     };
 
-    let budget = if let Some(seed) = &billing_seed {
-        let bounds = services::usage::budget::UsageFeatures::measure_json(
-            InferenceType::ChatCompletion,
-            &prepared.body,
-        )
-        .with_model(&model);
-        Some(services::usage::budget::BudgetExecution::new(
-            app_state.usage_service.clone(),
-            services::usage::BillingIdentity {
-                organization_id: api_key.organization.id.0,
-                workspace_id: api_key.workspace.id.0,
-                api_key_id: seed.api_key_id,
-                model_id: model.id,
-            },
-            bounds,
-        ))
-    } else {
-        None
-    };
-
     let request = AnthropicRawRequest {
         endpoint,
         beta: prepared.beta_query,
@@ -711,18 +681,8 @@ async fn handle_request(
     let call = app_state
         .inference_provider_pool
         .anthropic_raw(&model.model_name, request);
-    let served = match if let Some(budget) = &budget {
-        budget.run(call).await
-    } else {
-        call.await
-    } {
+    let served = match call.await {
         Ok(response) => response,
-        Err(AnthropicRawError::Budget {
-            status_code,
-            message,
-        }) => {
-            return admission_error(status_code, message).into_response();
-        }
         Err(AnthropicRawError::UnsupportedProvider) => {
             return anthropic_error(
                 StatusCode::BAD_REQUEST,
@@ -743,22 +703,7 @@ async fn handle_request(
         }
     };
 
-    let budget_id = match &budget {
-        Some(budget) => match budget.id().await {
-            Ok(id) => id,
-            Err(_) => {
-                return anthropic_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "api_error",
-                    "Missing budget reservation",
-                )
-            }
-        },
-        None => None, // CountTokens has no billing context and performs no paid execution.
-    };
     let billing = billing_seed.map(|seed| NativeBillingContext {
-        budget_id,
-        usage_service: app_state.usage_service,
         organization_id: api_key.organization.id.0,
         workspace_id: api_key.workspace.id.0,
         api_key_id: seed.api_key_id,
@@ -770,7 +715,6 @@ async fn handle_request(
         },
         provider_attribution: served.provider_attribution,
         cache_write_cost_per_token: seed.cache_write_cost_per_token,
-        estimate_incomplete_streams: app_state.config.usage_estimate_incomplete_streams,
         usage_ticket: services::usage_sink::ticket(),
         model_name: model.model_name.clone(),
     });
@@ -1203,13 +1147,6 @@ async fn build_upstream_response(
     alias_from: Option<String>,
     signing: Option<MessageSigningContext>,
 ) -> Response {
-    let mut outcome = billing.as_ref().map(|billing| {
-        services::usage::budget::OutcomeGuard::new(
-            billing.usage_service.clone(),
-            billing.organization_id,
-            billing.budget_id,
-        )
-    });
     let status = upstream.status;
     if status.is_success() && endpoint == AnthropicRawEndpoint::Messages && !stream {
         let bytes = match collect_body(&mut upstream).await {
@@ -1286,9 +1223,6 @@ async fn build_upstream_response(
                 "Failed to record usage",
             );
         }
-        if let Some(outcome) = outcome.as_mut() {
-            outcome.disarm();
-        }
         return response_from_bytes(status, upstream.headers, bytes, alias_from, inference_id);
     }
 
@@ -1312,9 +1246,6 @@ async fn build_upstream_response(
             concurrent_slot,
             runtime_handle: tokio::runtime::Handle::current(),
         };
-        if let Some(outcome) = outcome.as_mut() {
-            outcome.disarm();
-        }
         let _ = tokio::time::timeout(STREAM_ID_PEEK_TIMEOUT, usage_stream.peek_message_id()).await;
         inference_id = request_usage_id;
         if usage_stream.parser.usage.provider_request_id.is_none() {
@@ -1389,12 +1320,6 @@ async fn record_native_usage(
     let output_tokens = usage.output_tokens_for_billing();
     if input_tokens == 0 && output_tokens == 0 {
         tracing::warn!("Native Anthropic response carried no billable usage");
-        services::usage::budget::unknown_outcome(
-            context.usage_service.as_ref(),
-            context.organization_id,
-            context.budget_id,
-        )
-        .await;
         return Ok(());
     }
 
@@ -1407,7 +1332,6 @@ async fn record_native_usage(
         .or_else(|| usage.inference_id())
         .unwrap_or_else(Uuid::new_v4);
     let request = RecordUsageServiceRequest {
-        budget_id: context.budget_id,
         input_tokens,
         output_tokens,
         cache_read_tokens: usage.cache_read_tokens_for_billing(),
@@ -1430,13 +1354,7 @@ async fn record_native_usage(
         )
     };
 
-    services::usage_sink::record(
-        context.usage_service.as_ref(),
-        request,
-        context.usage_ticket,
-        &context.model_name,
-    )
-    .await
+    services::usage_sink::record(request, context.usage_ticket, &context.model_name).await
 }
 
 fn response_from_bytes(
@@ -1546,6 +1464,7 @@ fn map_stop_reason(reason: &str) -> StopReason {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     fn request_headers() -> HeaderMap {
         let mut headers = HeaderMap::new();
@@ -2089,84 +2008,180 @@ redact-thinking-2026-02-12";
         assert!(stream.inner_done);
     }
 
-    /// Captures `record_usage` requests for assertion. Recording is the only
-    /// method the streaming billing path calls; the rest stay unimplemented.
-    /// Returning Err spares constructing a full UsageLogEntry — the request
-    /// is captured before the result is inspected.
-    #[derive(Default)]
-    pub(super) struct RecordingUsageService {
-        pub(super) records: std::sync::Mutex<Vec<RecordUsageServiceRequest>>,
-        pub(super) panic_on_record: bool,
-        pub(super) stall_recording: bool,
-        pub(super) unknown: Option<tokio::sync::mpsc::UnboundedSender<(Uuid, Uuid)>>,
+    /// What a native usage record billed.
+    pub(super) struct RecordedUsage {
+        pub(super) input_tokens: u64,
+        pub(super) output_tokens: u64,
+        pub(super) cache_read_tokens: u64,
+        pub(super) cache_write_tokens: u64,
+        pub(super) stop_reason: Option<StopReason>,
     }
 
-    #[async_trait::async_trait]
-    impl UsageServiceTrait for RecordingUsageService {
-        async fn mark_budget_unknown(
-            &self,
-            organization_id: Uuid,
-            id: Uuid,
-        ) -> Result<(), services::usage::UsageError> {
-            if let Some(unknown) = &self.unknown {
-                unknown.send((organization_id, id)).unwrap();
+    static SINK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// A usage destination installed for one test (tests that bill share the process-wide
+    /// destination, so they run one at a time).
+    pub(super) struct RecordingUsageService {
+        pub(super) sink: Arc<services::usage_sink::MemorySink>,
+        _serial: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl Drop for RecordingUsageService {
+        fn drop(&mut self) {
+            services::usage_sink::uninstall();
+        }
+    }
+
+    impl RecordingUsageService {
+        pub(super) fn new() -> Self {
+            let serial = SINK_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+            let sink = Arc::new(services::usage_sink::MemorySink::default());
+            services::usage_sink::install_from_config(
+                services::usage_sink::UsageSinkConfig {
+                    max_attempts: 1,
+                    topics: services::usage_sink::TopicArns {
+                        usage: "usage-topic".into(),
+                        usage_priority: "usage-priority-topic".into(),
+                        telemetry: "telemetry-topic".into(),
+                    },
+                    spill_queue_url: "spill-location".into(),
+                    credentials_url: "http://127.0.0.1:9912".into(),
+                    region: "us-east-1".into(),
+                    test_endpoint_url: None,
+                    producer: services::usage_sink::Producer::new(
+                        "dev",
+                        "api-test",
+                        "api-test",
+                        &"0".repeat(40),
+                    )
+                    .unwrap(),
+                    drain: std::time::Duration::from_secs(60),
+                },
+                sink.clone(),
+                sink.clone(),
+                Arc::new(services::metrics::capturing::CapturingMetricsService::new()),
+            );
+            Self {
+                sink,
+                _serial: serial,
             }
-            Ok(())
         }
 
-        async fn record_usage(
-            &self,
-            request: RecordUsageServiceRequest,
-        ) -> Result<services::usage::UsageLogEntry, services::usage::UsageError> {
-            assert!(!self.panic_on_record, "fixture usage panic");
-            self.records
-                .lock()
-                .expect("records mutex should not poison")
-                .push(request);
-            if self.stall_recording {
-                std::future::pending::<()>().await;
+        /// A destination that refuses every record.
+        pub(super) fn failing() -> Self {
+            let usage = Self::new();
+            usage
+                .sink
+                .down
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            usage
+                .sink
+                .spill_down
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            usage
+        }
+
+        /// The usage records published so far.
+        pub(super) fn published(&self) -> Vec<serde_json::Value> {
+            self.sink
+                .sent_to(services::usage_sink::Destination::Usage)
+                .iter()
+                .map(|body| serde_json::from_str(body).unwrap())
+                .collect()
+        }
+    }
+
+    pub(super) async fn billing_context(usage: &RecordingUsageService) -> NativeBillingContext {
+        let _ = usage;
+        let organization_id = Uuid::new_v4();
+        let workspace_id = Uuid::new_v4();
+        let api_key_id = Uuid::new_v4();
+        let request_id = Uuid::now_v7();
+        let allowed: cp_client::admit::AdmitAllowed = serde_json::from_value(serde_json::json!({
+            "decision": "allow", "status": "ok", "tier": "headroom",
+            "org_id": organization_id.to_string(),
+            "api_key_id": api_key_id.to_string(),
+            "identity": {"workspace_id": workspace_id.to_string(),
+                "created_by_user_id": Uuid::nil().to_string()},
+            "admission": {"est_micro": 10, "est_tokens": 10, "dp": "dp1", "scopes": [],
+                "prices": [[{"meter": "input_tokens", "price_per_m_nano": 1000},
+                            {"meter": "output_tokens", "price_per_m_nano": 2000},
+                            {"meter": "cached_input_tokens", "price_per_m_nano": 100},
+                            {"meter": "cache_write_tokens", "price_per_m_nano": 1250}]]},
+            "route": [{"provider_id": "p", "provider_type": "vllm", "upstream_model": "m",
+                "endpoint_ref": "f", "price_idx": 0}],
+            "catalog_version": 1, "request_id": request_id.to_string(),
+        }))
+        .unwrap();
+        let admitted = services::usage_sink::request_usage(services::usage_sink::AdmissionFacts {
+            started: std::time::Instant::now(),
+            request_id,
+            first_attempt: 0,
+            product: cp_client::admit::Product::Chat,
+            allowed,
+        });
+        let usage_ticket = services::usage_sink::with_request_usage(admitted, async {
+            services::usage_sink::ticket()
+        })
+        .await;
+        NativeBillingContext {
+            organization_id,
+            workspace_id,
+            api_key_id,
+            model_id: Uuid::new_v4(),
+            inference_type: InferenceType::ChatCompletionStream,
+            provider_attribution: ProviderAttribution::default(),
+            cache_write_cost_per_token: 0,
+            usage_ticket,
+            model_name: "claude-test".to_string(),
+        }
+    }
+
+    /// Billing runs on a spawned blocking task after the stream finishes;
+    /// poll briefly instead of racing it.
+    pub(super) async fn wait_for_recorded_usage(
+        usage_service: &RecordingUsageService,
+    ) -> RecordedUsage {
+        for _ in 0..200 {
+            if let Some(record) = usage_service.published().pop() {
+                let qty = |meter: &str| -> u64 {
+                    record["payload"]["meters"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .find(|line| line["meter"] == meter)
+                        .map_or(0, |line| line["qty"].as_u64().unwrap())
+                };
+                let stop_reason =
+                    record["payload"]["stop_reason"]
+                        .as_str()
+                        .map(|reason| match reason {
+                            "completed" => StopReason::Completed,
+                            "incomplete" => StopReason::Incomplete,
+                            "client_disconnect" => StopReason::ClientDisconnect,
+                            "provider_error" => StopReason::ProviderError,
+                            other => panic!("unexpected stop reason {other}"),
+                        });
+                return RecordedUsage {
+                    input_tokens: qty("input_tokens")
+                        + qty("cached_input_tokens")
+                        + qty("cache_write_tokens"),
+                    output_tokens: qty("output_tokens"),
+                    cache_read_tokens: qty("cached_input_tokens"),
+                    cache_write_tokens: qty("cache_write_tokens"),
+                    stop_reason,
+                };
             }
-            Err(services::usage::UsageError::InternalError(
-                "recorded".to_string(),
-            ))
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-
-        async fn record_usage_from_api(
-            &self,
-            _organization_id: Uuid,
-            _workspace_id: Uuid,
-            _api_key_id: Uuid,
-            _request: services::usage::RecordUsageApiRequest,
-            _discount: Option<services::usage::UsageDiscount>,
-            _admission_id: Option<Uuid>,
-        ) -> Result<services::usage::UsageLogEntry, services::usage::UsageError> {
-            unimplemented!()
-        }
-
-        async fn check_can_use(
-            &self,
-            _organization_id: Uuid,
-        ) -> Result<services::usage::UsageCheckResult, services::usage::UsageError> {
-            unimplemented!()
-        }
-
-        async fn get_costs_by_inference_ids(
-            &self,
-            _organization_id: Uuid,
-            _inference_ids: Vec<Uuid>,
-        ) -> Result<Vec<services::usage::InferenceCost>, services::usage::UsageError> {
-            unimplemented!()
-        }
+        panic!("usage was not recorded within 2s");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn disconnected_native_output_uses_estimate_and_preserves_cache_usage() {
-        for (enabled, final_usage, expected) in
-            [(true, false, 12), (false, false, 1), (true, true, 7)]
-        {
-            let service = Arc::new(RecordingUsageService::default());
-            let mut context = billing_context(service.clone());
-            context.estimate_incomplete_streams = enabled;
+        for (final_usage, expected) in [(false, 12), (true, 7)] {
+            let service = RecordingUsageService::new();
+            let context = billing_context(&service).await;
             let mut stream = usage_stream_over(vec![], Some(context));
             let start = serde_json::json!({"type":"message_start", "message": {"id":"msg_estimate", "usage":{"input_tokens":4,"output_tokens":1,"cache_read_input_tokens":20,"cache_creation_input_tokens":3}}});
             stream.parser.apply_event(&start);
@@ -2187,170 +2202,16 @@ redact-thinking-2026-02-12";
             assert_eq!(recorded.output_tokens, expected);
             assert_eq!(recorded.input_tokens, 27);
             assert_eq!(recorded.cache_read_tokens, 20);
-            assert_eq!(recorded.cache_write.unwrap().tokens, 3);
+            assert_eq!(recorded.cache_write_tokens, 3);
             assert_eq!(recorded.stop_reason, Some(StopReason::ClientDisconnect));
         }
     }
 
-    pub(super) fn billing_context(
-        usage_service: Arc<RecordingUsageService>,
-    ) -> NativeBillingContext {
-        NativeBillingContext {
-            budget_id: Some(Uuid::new_v4()),
-            usage_service,
-            organization_id: Uuid::new_v4(),
-            workspace_id: Uuid::new_v4(),
-            api_key_id: Uuid::new_v4(),
-            model_id: Uuid::new_v4(),
-            inference_type: InferenceType::ChatCompletionStream,
-            provider_attribution: ProviderAttribution::default(),
-            cache_write_cost_per_token: 0,
-            estimate_incomplete_streams: true,
-            usage_ticket: None,
-            model_name: "claude-test".to_string(),
-        }
-    }
-
-    /// Billing runs on a spawned blocking task after the stream finishes;
-    /// poll briefly instead of racing it.
-    pub(super) async fn wait_for_recorded_usage(
-        usage_service: &RecordingUsageService,
-    ) -> RecordUsageServiceRequest {
-        for _ in 0..200 {
-            {
-                let mut records = usage_service
-                    .records
-                    .lock()
-                    .expect("records mutex should not poison");
-                if let Some(request) = records.pop() {
-                    return request;
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        panic!("usage was not recorded within 2s");
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn native_stream_settlement_marks_unknown_on_timeout_or_panic() {
-        for panic_on_record in [false, true] {
-            let (unknown, mut outcomes) = tokio::sync::mpsc::unbounded_channel();
-            let service = Arc::new(RecordingUsageService {
-                stall_recording: true,
-                panic_on_record,
-                unknown: Some(unknown),
-                ..Default::default()
-            });
-            let context = billing_context(service.clone());
-            let expected = (context.organization_id, context.budget_id.unwrap());
-            let mut stream = usage_stream_over(vec![], Some(context));
-            stream.parser.usage.input_tokens = 4;
-            drop(stream);
-
-            let outcome = tokio::time::timeout(Duration::from_secs(5), outcomes.recv())
-                .await
-                .expect("interrupted native stream settlement should mark its reservation unknown");
-            assert_eq!(outcome, Some(expected));
-            if !panic_on_record {
-                assert_eq!(service.records.lock().unwrap().len(), 1);
-            }
-        }
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn completed_stream_records_usage_under_the_derived_inference_id() {
-        let usage_service = Arc::new(RecordingUsageService::default());
-        let context = billing_context(usage_service.clone());
-        let budget_id = context.budget_id;
-        let mut stream = usage_stream_over(
-            vec![
-                Ok(Bytes::from_static(
-                    b"data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_stream\",\"usage\":{\"input_tokens\":4}}}\n\n",
-                )),
-                Ok(Bytes::from_static(
-                    b"data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":9}}\n\n",
-                )),
-            ],
-            Some(context),
-        );
-        stream.peek_message_id().await;
-
-        use futures_util::StreamExt as _;
-        let mut stream = Box::pin(stream);
-        while let Some(item) = stream.next().await {
-            item.unwrap();
-        }
-        drop(stream);
-
-        let recorded = wait_for_recorded_usage(&usage_service).await;
-        assert_eq!(recorded.budget_id, budget_id);
-        assert_eq!(
-            recorded.inference_id,
-            Some(services::usage::database_row_id("msg_stream"))
-        );
-        assert_eq!(recorded.provider_request_id.as_deref(), Some("msg_stream"));
-        assert_eq!(recorded.stop_reason, Some(StopReason::Completed));
-        assert_eq!(recorded.input_tokens, 4);
-        assert_eq!(recorded.output_tokens, 9);
-    }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_published_stream_records_under_its_request_id() {
-        let sink = Arc::new(services::usage_sink::MemorySink::default());
-        services::usage_sink::install_from_config(
-            services::usage_sink::UsageSinkConfig {
-                max_attempts: 2,
-                topics: services::usage_sink::TopicArns {
-                    usage: "usage-topic".into(),
-                    usage_priority: "usage-priority-topic".into(),
-                    telemetry: "telemetry-topic".into(),
-                },
-                spill_queue_url: "spill-location".into(),
-                credentials_url: "http://127.0.0.1:9912".into(),
-                region: "us-east-1".into(),
-                test_endpoint_url: None,
-                producer: services::usage_sink::Producer::new(
-                    "dev",
-                    "api-test",
-                    "api-test",
-                    &"0".repeat(40),
-                )
-                .unwrap(),
-                drain: std::time::Duration::from_secs(60),
-            },
-            sink.clone(),
-            sink.clone(),
-            Arc::new(services::metrics::capturing::CapturingMetricsService::new()),
-        );
-        let usage_service = Arc::new(RecordingUsageService::default());
-        let mut context = billing_context(usage_service.clone());
-        context.budget_id = None;
-        let request_id = Uuid::now_v7();
-        let allowed: cp_client::admit::AdmitAllowed = serde_json::from_value(serde_json::json!({
-            "decision": "allow", "status": "ok", "tier": "headroom",
-            "org_id": context.organization_id.to_string(),
-            "api_key_id": context.api_key_id.to_string(),
-            "identity": {"workspace_id": context.workspace_id.to_string(),
-                "created_by_user_id": Uuid::nil().to_string()},
-            "admission": {"est_micro": 10, "est_tokens": 10, "dp": "dp1", "scopes": [],
-                "prices": [[{"meter": "input_tokens", "price_per_m_nano": 1000},
-                            {"meter": "output_tokens", "price_per_m_nano": 2000}]]},
-            "route": [{"provider_id": "p", "provider_type": "vllm", "upstream_model": "m",
-                "endpoint_ref": "f", "price_idx": 0}],
-            "catalog_version": 1, "request_id": request_id.to_string(),
-        }))
-        .unwrap();
-        let usage = services::usage_sink::request_usage(services::usage_sink::AdmissionFacts {
-            started: std::time::Instant::now(),
-            request_id,
-            first_attempt: 0,
-            product: cp_client::admit::Product::Chat,
-            allowed,
-        });
-        context.usage_ticket = services::usage_sink::with_request_usage(usage, async {
-            services::usage_sink::ticket()
-        })
-        .await;
+        let usage_service = RecordingUsageService::new();
+        let context = billing_context(&usage_service).await;
+        let request_id = context.usage_ticket.as_ref().unwrap().request_id();
         let mut stream = usage_stream_over(
             vec![
                 Ok(Bytes::from_static(
@@ -2370,14 +2231,11 @@ redact-thinking-2026-02-12";
             item.unwrap();
         }
         drop(stream);
-        let usage_topic = services::usage_sink::Destination::Usage;
-        for _ in 0..100 {
-            if !sink.sent_to(usage_topic).is_empty() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        let sent = sink.sent_to(usage_topic);
+        let recorded = wait_for_recorded_usage(&usage_service).await;
+        assert_eq!(recorded.stop_reason, Some(StopReason::Completed));
+        let sent = usage_service
+            .sink
+            .sent_to(services::usage_sink::Destination::Usage);
         assert_eq!(sent.len(), 1);
         let record: serde_json::Value = serde_json::from_str(&sent[0]).unwrap();
         assert_eq!(record["payload"]["request_id"], request_id.to_string());
@@ -2387,15 +2245,12 @@ redact-thinking-2026-02-12";
             !sent[0].contains("msg_stream"),
             "no provider id in a record"
         );
-        assert!(usage_service.records.lock().unwrap().is_empty());
-        services::usage_sink::uninstall();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn stream_ending_without_a_declared_stop_reason_is_billed_as_incomplete() {
-        let usage_service = Arc::new(RecordingUsageService::default());
-        let context = billing_context(usage_service.clone());
-        let budget_id = context.budget_id;
+        let usage_service = RecordingUsageService::new();
+        let context = billing_context(&usage_service).await;
         let mut stream = usage_stream_over(
             vec![
                 Ok(Bytes::from_static(
@@ -2417,16 +2272,14 @@ redact-thinking-2026-02-12";
         drop(stream);
 
         let recorded = wait_for_recorded_usage(&usage_service).await;
-        assert_eq!(recorded.budget_id, budget_id);
         assert_eq!(recorded.stop_reason, Some(StopReason::Incomplete));
         assert_eq!(recorded.output_tokens, 9);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn upstream_ending_before_a_parseable_id_is_billed_as_incomplete() {
-        let usage_service = Arc::new(RecordingUsageService::default());
-        let context = billing_context(usage_service.clone());
-        let budget_id = context.budget_id;
+        let usage_service = RecordingUsageService::new();
+        let context = billing_context(&usage_service).await;
         let leading = Bytes::from_static(
             b"data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_stream\",\"usage\":{\"input_tokens\":4}}}",
         );
@@ -2442,16 +2295,14 @@ redact-thinking-2026-02-12";
         drop(stream);
 
         let recorded = wait_for_recorded_usage(&usage_service).await;
-        assert_eq!(recorded.budget_id, budget_id);
         assert_eq!(recorded.stop_reason, Some(StopReason::Incomplete));
         assert_eq!(recorded.input_tokens, 4);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn upstream_error_during_peek_is_replayed_and_billed_as_provider_error() {
-        let usage_service = Arc::new(RecordingUsageService::default());
-        let context = billing_context(usage_service.clone());
-        let budget_id = context.budget_id;
+        let usage_service = RecordingUsageService::new();
+        let context = billing_context(&usage_service).await;
         // No trailing newline: the peek cannot parse the id from the
         // buffered line, so it keeps reading and captures the error;
         // `finish()` still recovers the id and tokens for billing.
@@ -2479,11 +2330,6 @@ redact-thinking-2026-02-12";
         drop(stream);
 
         let recorded = wait_for_recorded_usage(&usage_service).await;
-        assert_eq!(recorded.budget_id, budget_id);
-        assert_eq!(
-            recorded.inference_id,
-            Some(services::usage::database_row_id("msg_stream"))
-        );
         assert_eq!(recorded.stop_reason, Some(StopReason::ProviderError));
         assert_eq!(recorded.input_tokens, 4);
     }

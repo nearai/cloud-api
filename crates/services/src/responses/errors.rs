@@ -166,7 +166,7 @@ fn completion_response_error(
             message,
         } => response_error(
             message,
-            crate::usage::budget::admission_error_type(*status_code, message),
+            crate::usage::admission_error_type(*status_code, message),
             None,
         ),
         crate::completions::CompletionError::ProviderError {

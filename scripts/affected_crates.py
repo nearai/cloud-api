@@ -8,7 +8,7 @@ Reads changed paths (one per line) from stdin, or from `--paths-file`, and print
   full      `true` when the whole suite must run
   packages  `-p a -p b ...` for the affected crates (empty when `full` is true)
   api       `true` when the api crate is affected (its end-to-end tiers run)
-  database  `true` when the database crate is affected (its typed-query tests run)
+  database  `true` when the database crate is affected
 
 The whole suite runs when the diff is unavailable, on any change that can alter every
 build (lockfile, toolchain, cargo config, workspace manifest, vendored code, this workflow,

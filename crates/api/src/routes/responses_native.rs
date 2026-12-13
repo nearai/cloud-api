@@ -56,7 +56,6 @@ pub(super) async fn handle(
         organization_id: api_key.organization.id.0,
         workspace_id: api_key.workspace.id.0,
         api_key_id,
-        fallback_enabled: api_key.organization.fallback_enabled(),
     };
     match service.execute(model, body, context).await {
         Ok(result) => response(

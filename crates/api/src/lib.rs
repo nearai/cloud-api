@@ -1,6 +1,5 @@
 #[doc(hidden)]
 pub mod attested_3p_startup;
-mod audio_duration;
 pub mod cloud_platform;
 pub mod conversions;
 pub mod middleware;
@@ -231,12 +230,6 @@ pub async fn init_domain_services_with_cloud_platform(
     // knows which trust tier served each request.
     inference_provider_pool.set_metrics_service(metrics_service.clone());
 
-    // The pool and the usage pricing read the local models repository.
-    let models_repo = Arc::new(database::repositories::ModelRepository::new(
-        database.pool().clone(),
-    ));
-
-    cp_client::client::mark_configured();
     let catalog_models = Arc::new(cp_client::CatalogModels::new(
         cloud_platform.client.clone(),
         cloud_platform.catalog_ttl,
@@ -285,20 +278,6 @@ pub async fn init_domain_services_with_cloud_platform(
         .unwrap(),
     );
 
-    // Prepare repositories for usage service
-    let usage_repository = Arc::new(
-        database::repositories::OrganizationUsageRepository::with_accounting_config(
-            database.pool().clone(),
-            &config.credit_allocation,
-        ),
-    ) as Arc<dyn services::usage::UsageRepository>;
-    let limits_repository_for_usage = Arc::new(
-        database::repositories::OrganizationLimitsRepository::with_accounting_config(
-            database.pool().clone(),
-            &config.credit_allocation,
-        ),
-    );
-
     // Runtime settings: the production path registers and loads them in
     // `init_inference_providers`, before their consumers read.
     let RuntimeSettings {
@@ -326,25 +305,19 @@ pub async fn init_domain_services_with_cloud_platform(
     );
 
     // Create the usage service
-    let usage_service = Arc::new(services::usage::UsageServiceImpl::new(
-        usage_repository,
-        models_repo.clone() as Arc<dyn services::usage::ModelRepository>,
-        limits_repository_for_usage.clone()
-            as Arc<dyn services::usage::OrganizationLimitsRepository>,
-        metrics_service.clone(),
-    )) as Arc<dyn services::usage::UsageServiceTrait + Send + Sync>;
+    let usage_service = Arc::new(services::usage::UsageServiceImpl::new(Arc::new(
+        database::repositories::InferenceCostsRepository::new(database.pool().clone()),
+    ))) as Arc<dyn services::usage::UsageServiceTrait + Send + Sync>;
 
-    // Create completion service with usage tracking (needs usage_service). The platform's
+    // Create completion service with usage tracking The platform's
     // answer carries the organization's concurrency limit: no database source.
     let mut completion_service = services::CompletionServiceImpl::new(
         inference_provider_pool.clone(),
         attestation_service.clone(),
-        usage_service.clone(),
         metrics_service.clone(),
         catalog_models.clone(),
     )
     .with_model_resolve_cache(models_service.model_resolve_cache())
-    .with_usage_estimate_incomplete_streams(config.usage_estimate_incomplete_streams)
     .with_legacy_session_affinity(config.auth.legacy_session_affinity_key.as_bytes());
     // Affinity keys only matter to a pool that places requests.
     if let Some(affinity_secret) = inference_provider_pool.affinity_secret() {
@@ -468,10 +441,6 @@ pub async fn init_inference_providers(
     let models_source =
         models_repo.clone() as Arc<dyn services::inference_provider_pool::ExternalModelsSource>;
 
-    // Fail-closed reservation (MUST run before external/discovery loads below);
-    // see `attested_3p_startup::reserve_attested_3p`.
-    attested_3p_startup::reserve_attested_3p(&pool, &config.external_providers);
-
     // Load inference_url models (our own vLLM/SGLang backends)
     match models_source.fetch_inference_url_models().await {
         Ok(models) if !models.is_empty() => {
@@ -503,18 +472,18 @@ pub async fn init_inference_providers(
     // Start periodic refresh task
     let refresh_interval = config.external_providers.refresh_interval_secs;
     pool.clone()
-        .start_refresh_task(models_source, refresh_interval)
+        .start_refresh_task(models_source.clone(), refresh_interval)
         .await;
 
-    // Attested third-party providers (Chutes, then Tinfoil).
-    attested_3p_startup::register_attested_3p(
-        &pool,
-        &models_repo,
-        &config.external_providers,
+    // Attested third-party providers (Chutes, Tinfoil) come from catalog rows:
+    // built now, then kept in step by the refresh task.
+    pool.set_attested_3p_reconciler(Arc::new(attested_3p_startup::Attested3pProviders::new(
+        config.external_providers.clone(),
         tinfoil_trust,
         metrics_service,
-    )
-    .await;
+    )));
+    pool.sync_attested_3p_providers(models_source.as_ref())
+        .await;
 
     (pool, runtime)
 }
@@ -800,7 +769,6 @@ pub fn build_completion_routes(
                 model_deprecation_state.clone(),
                 middleware::model_deprecation_middleware,
             ))
-            .layer(from_fn(middleware::usage::anthropic_usage_check_middleware))
             .layer(from_fn_with_state(
                 rate_limit_state.clone(),
                 middleware::rate_limit::anthropic_api_key_rate_limit_middleware,
@@ -855,7 +823,6 @@ pub fn build_completion_routes(
                 model_deprecation_state.clone(),
                 middleware::model_deprecation_middleware,
             ))
-            .layer(from_fn(middleware::usage_check_middleware))
             .layer(from_fn_with_state(
                 rate_limit_state.clone(),
                 middleware::api_key_rate_limit_middleware,
@@ -969,7 +936,6 @@ pub fn build_response_routes(
             model_deprecation_state,
             middleware::model_deprecation_middleware,
         ))
-        .layer(from_fn(middleware::usage_check_middleware))
         .layer(from_fn_with_state(
             rate_limit_state.clone(),
             middleware::api_key_rate_limit_middleware,
@@ -1271,7 +1237,6 @@ async fn swagger_ui_handler() -> Html<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::attested_3p_startup::{CHUTES_SUPPORTED_FEATURES, CHUTES_SUPPORTED_SAMPLING_PARAMS};
     use crate::openapi::ApiDoc;
 
     async fn status_and_body(
@@ -1437,23 +1402,6 @@ mod tests {
     /// NON-EMPTY `supported_features` / `supported_sampling_parameters` so
     /// OpenRouter-style routers don't silently treat the model as supporting
     /// nothing (which disables tool routing).
-    #[test]
-    fn chutes_seed_advertises_nonempty_capabilities() {
-        assert!(
-            !CHUTES_SUPPORTED_SAMPLING_PARAMS.is_empty(),
-            "Chutes seed must advertise at least one sampling parameter"
-        );
-        assert!(
-            !CHUTES_SUPPORTED_FEATURES.is_empty(),
-            "Chutes seed must advertise at least one feature"
-        );
-        // tool/function-calling is the capability routers gate on; it must be present.
-        assert!(
-            CHUTES_SUPPORTED_FEATURES.contains(&"tools"),
-            "Chutes seed must advertise tool/function-calling support"
-        );
-    }
-
     #[test]
     fn test_openapi_spec_generation() {
         // Test that we can generate the OpenAPI spec without errors

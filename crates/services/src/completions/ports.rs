@@ -111,8 +111,6 @@ pub struct CompletionRequest {
     pub api_key_id: String, // For usage tracking (ID only, no name)
     pub organization_id: Uuid,
     pub workspace_id: Uuid,
-    /// Whether providers explicitly registered as fallbacks may be used.
-    pub fallback_enabled: bool,
     pub metadata: Option<serde_json::Value>,
     /// Whether to store the output (required for metadata to be sent to OpenAI)
     pub store: Option<bool>,
@@ -188,15 +186,6 @@ pub struct ModelCapabilities {
 }
 
 // Port/Trait definitions (no implementations!)
-
-/// Repository trait for fetching organization concurrent limits
-/// Used by CompletionService to look up per-org rate limits
-#[async_trait]
-pub trait OrganizationConcurrentLimitRepository: Send + Sync {
-    /// Get the concurrent request limit for an organization
-    /// Returns None if no custom limit is set (use default)
-    async fn get_concurrent_limit(&self, org_id: Uuid) -> Result<Option<u32>, anyhow::Error>;
-}
 
 #[cfg_attr(test, mockall::automock)]
 #[async_trait]

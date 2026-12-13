@@ -35,7 +35,7 @@ make dev
 ```
 
 `make dev` starts the compose Postgres, applies the cloud-platform schema through the compose
-`schema` service, seeds the mock admin user, and starts the API on `http://localhost:3000`. Useful endpoints once it's up:
+`schema` service, and starts the API on `http://localhost:3000`. Useful endpoints once it's up:
 
 | Path                          | Purpose                              |
 | ----------------------------- | ------------------------------------ |
@@ -49,7 +49,7 @@ To pull down everything:
 
 ```bash
 docker compose down       # keeps the postgres volume
-docker compose down -v    # nukes data; useful if seed conflicts
+docker compose down -v    # nukes data
 ```
 
 ### Running everything in Docker
@@ -71,12 +71,6 @@ the environment or on any command line.
 The image is private. Run `docker login ghcr.io` with a token that can read
 `nearai/cloud-platform` packages before the first `up`. Check the schema step
 with `docker compose logs schema`.
-
-`make seed` runs the seed binary only. It loads its settings as the API does
-(`.env`, the environment, `DATABASE_PASSWORD_FILE`) and seeds that database. It
-does not apply the schema, so the schema must already be there. `make dev` does
-that first: it starts the compose Postgres, runs the `schema` service to
-completion, then seeds and starts the API on the host.
 
 Without compose (your own local Postgres), apply the schema with
 `scripts/apply-schema.sh`. It takes explicit `PGHOST`, `PGPORT`, `PGDATABASE`,
@@ -296,10 +290,6 @@ input. The `/v1/files` endpoints are not registered and answer `404`.
 
 ## 7. Troubleshooting
 
-**`make dev` fails with "Seed directory not found"**
-The seeder reads `crates/database/src/seed/` relative to the current
-directory. Run `make dev` from the repo root.
-
 **401 on API-key endpoints right after creating the key**
 The API key cache refreshes asynchronously. Wait ~10 seconds and retry.
 
@@ -349,15 +339,6 @@ Intel Trust Authority policy UUIDs, and requests can specify at most 10.
 Do not paste raw ITA JWTs, nonce values, quotes, GPU evidence, certs, API
 keys, request bodies, or response bodies into logs, tickets, docs, or
 evidence files.
-
-**Postgres seed fails with `duplicate key value … users_email_key`**
-Another user already owns `admin@test.com`. Run:
-```sql
-DELETE FROM users
-WHERE email = 'admin@test.com'
-  AND id != '11111111-1111-1111-1111-111111111111';
-```
-or `docker compose down -v` to wipe the volume.
 
 ## 8. Reproduction scripts
 

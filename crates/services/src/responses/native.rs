@@ -32,10 +32,6 @@ const SIGNATURE_STORE_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a request waits for the usage write's verdict. Bounds only the
 /// waiter: the write itself keeps running on its own task.
 const BILLING_VERDICT_WAIT: Duration = Duration::from_secs(35);
-/// Upper bound on a provider response id echoed in a billing failure frame.
-const MAX_RESPONSE_ID_LEN: usize = 128;
-const BILLING_FAILURE_MESSAGE: &str = "Failed to record usage";
-
 const CLIENT_TOOLS_ERROR: &str = "Native stateless Responses supports valid client-managed function, custom, and namespace tools, client-executed tool_search, and top-level web_search";
 
 /// Terminal Responses events contain the complete output, not just usage.
@@ -59,7 +55,6 @@ pub struct NativeResponsesContext {
     pub organization_id: Uuid,
     pub workspace_id: Uuid,
     pub api_key_id: Uuid,
-    pub fallback_enabled: bool,
 }
 
 #[derive(Debug)]
@@ -168,27 +163,10 @@ impl NativeResponsesService {
                 .unwrap_or(i64::from(limit));
             body["max_output_tokens"] = json!(requested.min(i64::from(limit)));
         }
-        let budget = crate::usage::budget::BudgetExecution::new(
-            self.usage_service.clone(),
-            crate::usage::BillingIdentity {
-                organization_id: context.organization_id,
-                workspace_id: context.workspace_id,
-                api_key_id: context.api_key_id,
-                model_id: model.id,
-            },
-            crate::usage::budget::UsageFeatures::measure_json(
-                crate::usage::InferenceType::ChatCompletion,
-                &body,
-            )
-            .with_model(&model),
-        );
         let stream = body["stream"] == true;
-        let (upstream, attribution) = budget
-            .run(self.inference_provider_pool.responses_raw(
-                &model.model_name,
-                body,
-                context.fallback_enabled,
-            ))
+        let (upstream, attribution) = self
+            .inference_provider_pool
+            .responses_raw(&model.model_name, body)
             .await
             .map_err(|error| match error {
                 CompletionError::Admission { status_code, .. } => {
@@ -198,11 +176,6 @@ impl NativeResponsesService {
             })?;
         let ticket = crate::usage_sink::ticket();
         let billing = Billing {
-            budget_id: budget
-                .id()
-                .await
-                .map_err(|_| NativeResponsesError::Internal("Missing budget reservation"))?,
-            usage_service: self.usage_service.clone(),
             attestation_service: self.attestation_service.clone(),
             inference_id: ticket
                 .as_ref()
@@ -267,8 +240,6 @@ fn normalize_max_tool_calls(body: &mut Value) -> Result<(), &'static str> {
 }
 
 struct Billing {
-    budget_id: Option<Uuid>,
-    usage_service: Arc<dyn UsageServiceTrait + Send + Sync>,
     attestation_service: Arc<dyn AttestationServiceTrait>,
     /// The request id (a fresh id for a process with no usage destination).
     inference_id: Uuid,
@@ -424,43 +395,21 @@ impl Usage {
 enum BillingVerdict {
     /// The write returned `Ok`, or there was nothing to bill.
     Recorded,
-    /// The write failed before reaching the repository, so no row exists.
-    Rejected,
-    /// The write failed in a way that may follow a committed row.
+    /// The write failed or did not finish in time; a row may exist.
     Unknown,
 }
 
-impl BillingVerdict {
-    /// `UsageServiceImpl::record_usage` returns these kinds only while
-    /// resolving the model and computing the price, before the repository
-    /// write. Every other kind, including `InternalError` (which also wraps
-    /// repository errors) and `ReportingTimeout`, may follow a commit.
-    fn of_error(error: &UsageError) -> Self {
-        match error {
-            UsageError::ModelNotFound(_)
-            | UsageError::CostCalculationOverflow(_)
-            | UsageError::ValidationError(_) => Self::Rejected,
-            UsageError::InternalError(_)
-            | UsageError::ReportingTimeout
-            | UsageError::LimitExceeded(_)
-            | UsageError::CapacityExceeded
-            | UsageError::Unauthorized(_)
-            | UsageError::NotFound(_) => Self::Unknown,
-        }
-    }
-
-    fn error_kind(error: &UsageError) -> &'static str {
-        match error {
-            UsageError::ModelNotFound(_) => "model_not_found",
-            UsageError::CostCalculationOverflow(_) => "cost_overflow",
-            UsageError::ValidationError(_) => "validation",
-            UsageError::InternalError(_) => "internal",
-            UsageError::ReportingTimeout => "timeout",
-            UsageError::LimitExceeded(_) => "limit_exceeded",
-            UsageError::CapacityExceeded => "capacity_exceeded",
-            UsageError::Unauthorized(_) => "unauthorized",
-            UsageError::NotFound(_) => "not_found",
-        }
+fn usage_error_kind(error: &UsageError) -> &'static str {
+    match error {
+        UsageError::ModelNotFound(_) => "model_not_found",
+        UsageError::CostCalculationOverflow(_) => "cost_overflow",
+        UsageError::ValidationError(_) => "validation",
+        UsageError::InternalError(_) => "internal",
+        UsageError::ReportingTimeout => "timeout",
+        UsageError::LimitExceeded(_) => "limit_exceeded",
+        UsageError::CapacityExceeded => "capacity_exceeded",
+        UsageError::Unauthorized(_) => "unauthorized",
+        UsageError::NotFound(_) => "not_found",
     }
 }
 
@@ -486,11 +435,6 @@ impl Billing {
         reason: StopReason,
         digest: Option<String>,
     ) -> BillingTask {
-        let mut reservation_outcome = crate::usage::budget::OutcomeGuard::new(
-            self.usage_service.clone(),
-            self.organization_id,
-            self.budget_id,
-        );
         let (verdict, recorded) = oneshot::channel();
         // The spawned task leaves the request's scope; its signature write needs the key.
         let caller = self.caller.clone();
@@ -511,9 +455,6 @@ impl Billing {
             crate::caller_credential::with_carried(caller, request_id, store).await;
             let outcome = self.record(&usage, reason).await;
             let _ = verdict.send(outcome);
-            if outcome == BillingVerdict::Recorded {
-                reservation_outcome.disarm();
-            }
         }));
         BillingTask { recorded, done }
     }
@@ -522,12 +463,6 @@ impl Billing {
     /// layer); `Recorded` when there is nothing to bill.
     async fn record(&self, usage: &Usage, reason: StopReason) -> BillingVerdict {
         let Some(tokens) = usage.tokens.as_ref() else {
-            crate::usage::budget::unknown_outcome(
-                self.usage_service.as_ref(),
-                self.organization_id,
-                self.budget_id,
-            )
-            .await;
             return BillingVerdict::Recorded;
         };
         let request = RecordUsageServiceRequest {
@@ -541,7 +476,6 @@ impl Billing {
             // repeated insert returns the stored row) keeps repository
             // retries exact.
             inference_id: Some(self.inference_id),
-            budget_id: self.budget_id,
             provider_request_id: usage.id.clone(),
             stop_reason: Some(reason),
             provider_attribution: self.attribution,
@@ -555,24 +489,15 @@ impl Billing {
                 self.inference_type,
             )
         };
-        match crate::usage_sink::record(
-            self.usage_service.as_ref(),
-            request,
-            self.ticket.clone(),
-            &self.model_name,
-        )
-        .await
-        {
+        match crate::usage_sink::record(request, self.ticket.clone(), &self.model_name).await {
             Ok(()) => BillingVerdict::Recorded,
             Err(e) => {
-                let verdict = BillingVerdict::of_error(&e);
                 tracing::error!(
                     inference_id = %self.inference_id,
-                    error_kind = BillingVerdict::error_kind(&e),
-                    verdict = ?verdict,
+                    error_kind = usage_error_kind(&e),
                     "Failed to record native Responses usage"
                 );
-                verdict
+                BillingVerdict::Unknown
             }
         }
     }
@@ -620,11 +545,6 @@ async fn account(
 ) -> Result<NativeResponse, NativeResponsesError> {
     billing.caller = crate::caller_credential::current_caller_credential();
     billing.request_id = crate::request_id::current_request_id();
-    let mut outcome = crate::usage::budget::OutcomeGuard::new(
-        billing.usage_service.clone(),
-        billing.organization_id,
-        billing.budget_id,
-    );
     let inference_id = billing.inference_id;
     if !upstream.status.is_success() {
         return Ok(NativeResponse {
@@ -635,7 +555,6 @@ async fn account(
     let runtime = tokio::runtime::Handle::current();
     if stream {
         upstream.body = Box::pin(UsageStream::new(upstream.body, billing, guard, runtime));
-        outcome.disarm();
         return Ok(NativeResponse {
             upstream,
             inference_id,
@@ -664,7 +583,6 @@ async fn account(
     let digest = hex::encode(Sha256::digest(&bytes));
     // The task outlives this handler, so a disconnect cannot cancel the write.
     let task = billing.spawn(&runtime, usage, reason, Some(digest));
-    outcome.disarm();
     let verdict = match tokio::time::timeout(BILLING_VERDICT_WAIT, task.recorded).await {
         Ok(verdict) => verdict.unwrap_or(BillingVerdict::Unknown),
         Err(_) => {
@@ -674,12 +592,6 @@ async fn account(
     };
     match verdict {
         BillingVerdict::Recorded => {}
-        BillingVerdict::Rejected => {
-            return Err(NativeResponsesError::BillingOutcome {
-                inference_id,
-                message: "Failed to record Responses usage",
-            });
-        }
         // The row may exist: report the billing id without claiming a
         // failed charge.
         BillingVerdict::Unknown => {
@@ -719,10 +631,6 @@ struct EventUsage {
     /// or everything since the terminal event.
     pending: Vec<u8>,
     usage: Usage,
-    /// Sequence number of the terminal event, which a failure frame replaces.
-    terminal_sequence: Option<u64>,
-    /// `created_at` of the observed response, when it is an integer.
-    created_at: Option<i64>,
 }
 impl EventUsage {
     /// Observe upstream bytes, appending those safe to forward to `out`.
@@ -775,126 +683,26 @@ impl EventUsage {
         }
         let event: Value =
             serde_json::from_slice(data).map_err(|_| "Invalid Responses SSE JSON")?;
-        let was_terminal = self.usage.terminal;
         if let Some(response) = event.get("response") {
             self.usage.apply(response)?;
-            if let Some(created_at) = response["created_at"].as_i64() {
-                self.created_at = Some(created_at);
-            }
         }
         if event["type"] == "error" {
             self.usage.terminal = true;
             self.usage.reason = Some(StopReason::ProviderError);
         }
-        if !was_terminal && self.usage.terminal {
-            self.terminal_sequence = event["sequence_number"].as_u64();
-        }
         Ok(())
     }
-
-    /// The frame sent instead of the withheld terminal event if its usage
-    /// write fails. Built before the observed usage moves to the write.
-    fn billing_failure_event(&self, inference_id: Uuid, model: &str) -> Bytes {
-        billing_failure_event(&FailureFrame {
-            response_id: self.usage.id.as_deref(),
-            inference_id,
-            created_at: self.created_at,
-            model,
-            tokens: self.usage.tokens.as_ref(),
-            sequence: self.terminal_sequence,
-        })
-    }
-}
-
-/// Whitelisted inputs of a billing failure frame: ids, a timestamp, the
-/// canonical model name, token counts, and the replaced sequence number.
-struct FailureFrame<'a> {
-    response_id: Option<&'a str>,
-    inference_id: Uuid,
-    created_at: Option<i64>,
-    model: &'a str,
-    tokens: Option<&'a inference_providers::TokenUsage>,
-    sequence: Option<u64>,
-}
-
-/// The id the client already saw in earlier events, when it is a plain
-/// bounded token; otherwise a value derived from the billing id.
-fn failure_response_id(observed: Option<&str>, inference_id: Uuid) -> String {
-    observed
-        .filter(|id| {
-            !id.is_empty()
-                && id.len() <= MAX_RESPONSE_ID_LEN
-                && id
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-        })
-        .map_or_else(|| format!("resp_{}", inference_id.simple()), str::to_owned)
-}
-
-/// A complete `response.failed` event that replaces the withheld terminal
-/// event (and so takes its sequence number). Carries no output, request
-/// parameters, metadata, or upstream error text.
-fn billing_failure_event(frame: &FailureFrame<'_>) -> Bytes {
-    let (input_tokens, output_tokens, total_tokens) = frame.tokens.map_or((0, 0, 0), |t| {
-        (t.prompt_tokens, t.completion_tokens, t.total_tokens)
-    });
-    let mut event = json!({
-        "type": "response.failed",
-        "response": {
-            "id": failure_response_id(frame.response_id, frame.inference_id),
-            "object": "response",
-            "created_at": frame.created_at.unwrap_or_else(|| jiff::Timestamp::now().as_second()),
-            "status": "failed",
-            "background": false,
-            "error": {
-                "type": "server_error",
-                "code": "server_error",
-                "message": BILLING_FAILURE_MESSAGE,
-                "param": null,
-            },
-            "incomplete_details": null,
-            "instructions": null,
-            "max_output_tokens": null,
-            "max_tool_calls": null,
-            "model": frame.model,
-            "output": [],
-            "parallel_tool_calls": true,
-            "previous_response_id": null,
-            "reasoning": null,
-            "service_tier": "default",
-            "store": false,
-            "temperature": 1.0,
-            "tool_choice": "auto",
-            "tools": [],
-            "top_logprobs": 0,
-            "top_p": 1.0,
-            "truncation": "disabled",
-            "usage": {
-                "input_tokens": input_tokens,
-                "output_tokens": output_tokens,
-                "total_tokens": total_tokens,
-            },
-            "user": null,
-            "metadata": {},
-        },
-    });
-    if let Some(sequence) = frame.sequence {
-        event["sequence_number"] = json!(sequence);
-    }
-    Bytes::from(format!("event: response.failed\ndata: {event}\n\n"))
 }
 
 enum StreamState {
     Streaming,
     /// Upstream ended with a terminal event; `held` waits for the write's
-    /// verdict, and `failure` replaces it only if the write was rejected
-    /// before reaching the repository. `deadline` bounds the wait only.
+    /// verdict. `deadline` bounds the wait only.
     Billing {
         recorded: oneshot::Receiver<BillingVerdict>,
         deadline: Pin<Box<tokio::time::Sleep>>,
         inference_id: Uuid,
         held: Bytes,
-        failure: Bytes,
     },
     Done,
 }
@@ -960,9 +768,6 @@ impl UsageStream {
             )));
         };
         let inference_id = billing.inference_id;
-        let failure = self
-            .parser
-            .billing_failure_event(inference_id, &billing.model_name);
         let usage = std::mem::take(&mut self.parser.usage);
         let needs_write = usage.tokens.is_some();
         let reason = usage.reason.clone().unwrap_or(StopReason::Incomplete);
@@ -976,7 +781,6 @@ impl UsageStream {
                 deadline: Box::pin(tokio::time::sleep(BILLING_VERDICT_WAIT)),
                 inference_id,
                 held,
-                failure,
             };
             None
         } else {
@@ -1022,7 +826,6 @@ impl Stream for UsageStream {
                     deadline,
                     inference_id,
                     held,
-                    failure,
                 } => {
                     let verdict = match Pin::new(recorded).poll(cx) {
                         Poll::Ready(verdict) => verdict.unwrap_or(BillingVerdict::Unknown),
@@ -1037,9 +840,8 @@ impl Stream for UsageStream {
                     };
                     let item = match verdict {
                         BillingVerdict::Recorded => Ok(std::mem::take(held)),
-                        BillingVerdict::Rejected => Ok(std::mem::take(failure)),
-                        // The row may exist, so neither a success nor a
-                        // failure frame: end the body with a transport error.
+                        // The row may exist: end the body with a transport
+                        // error rather than a success or failure frame.
                         BillingVerdict::Unknown => Err(CompletionError::InvalidResponse(
                             "Responses usage outcome is unavailable".into(),
                         )),

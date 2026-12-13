@@ -36,12 +36,11 @@ usage report there is no evidence of a cache hit to discount.
 
 Estimated records debit credits and count toward spend limits in the same way
 as exact records. A client retry after a cut stream is a separate request
-and is billed separately. `USAGE_ESTIMATE_INCOMPLETE_STREAMS` defaults to
-`true`; set it to `false` or `0` to disable the estimate of output tokens. A
+and is billed separately. A
 stream the provider had started that is cut short with no usage report (the
 client left, or the provider failed) is always billed at least the stream's own input estimate (the same
 number whether it is cut before or after its first chunk), because the provider
-charges for the input whatever the switch says. A stream that withholds its
+charges for the input. A stream that withholds its
 estimate (a client-encrypted request, see above) is billed none. Invalid values fail configuration loading.
 
 The native Anthropic streaming endpoint uses the same switch and output

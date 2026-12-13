@@ -33,7 +33,6 @@ postgres-types = { version = "0.2.14", features = ["derive", "with-jiff-0_2", "w
 # Core dependencies
 tokio = { version = "1", features = ["full"] }
 async-trait = "0.1"
-thiserror = "2.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 uuid = { version = "1.23", features = ["v4", "serde"] }

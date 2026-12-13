@@ -137,7 +137,7 @@ async fn unusable_start_ids_stream_immediately_and_bill_without_receipts() {
         None,
     ] {
         let store = Arc::new(ReceiptStore::default());
-        let usage = Arc::new(RecordingUsageService::default());
+        let usage = RecordingUsageService::new();
         let mut message = json!({"usage":{"input_tokens":3}});
         if let Some(id) = id {
             message["id"] = id;
@@ -162,6 +162,8 @@ async fn unusable_start_ids_stream_immediately_and_bill_without_receipts() {
                 upstream_release.notified().await;
                 Ok(upstream_tail)
             }));
+        let context = billing_context(&usage).await;
+        let request_id = context.usage_ticket.as_ref().unwrap().request_id();
         // The tail is deliberately unavailable. The response must be ready
         // immediately, without waiting for the 30-second peek timeout.
         let response = build_upstream_response(
@@ -172,7 +174,7 @@ async fn unusable_start_ids_stream_immediately_and_bill_without_receipts() {
             },
             AnthropicRawEndpoint::Messages,
             true,
-            Some(billing_context(usage.clone())),
+            Some(context),
             None,
             None,
             Some(receipt_context(&store)),
@@ -180,7 +182,11 @@ async fn unusable_start_ids_stream_immediately_and_bill_without_receipts() {
         .now_or_never()
         .expect("an observed invalid/missing ID must end the peek");
         assert_eq!(response.status(), StatusCode::OK);
-        assert!(!response.headers().contains_key("inference-id"));
+        assert_eq!(
+            response.headers()["inference-id"],
+            request_id.to_string().as_str(),
+            "the request's id, never one made of the provider's"
+        );
         let mut body = response.into_body().into_data_stream();
         assert_eq!(body.next().now_or_never().unwrap().unwrap().unwrap(), start);
         release.notify_one();
@@ -191,20 +197,18 @@ async fn unusable_start_ids_stream_immediately_and_bill_without_receipts() {
         assert_eq!(returned_tail, tail);
         drop(body);
         let recorded = wait_for_recorded_usage(&usage).await;
-        assert_eq!(recorded.provider_request_id, None);
         assert_eq!(recorded.input_tokens, 3);
         assert_eq!(recorded.output_tokens, 9);
         assert_eq!(
             recorded.stop_reason,
             Some(services::usage::StopReason::Completed)
         );
-        assert!(usage.records.lock().unwrap().is_empty());
         assert_eq!(store.attempts.load(Ordering::SeqCst), 0);
     }
 }
 
 #[tokio::test]
-async fn json_billing_errors_and_task_panics_keep_distinct_diagnostics() {
+async fn json_billing_errors_are_logged_with_their_kind() {
     #[derive(Clone)]
     struct LogWriter(Arc<Mutex<Vec<u8>>>);
     impl std::io::Write for LogWriter {
@@ -217,12 +221,9 @@ async fn json_billing_errors_and_task_panics_keep_distinct_diagnostics() {
         }
     }
 
-    for panic_on_record in [false, true] {
+    {
         let store = Arc::new(ReceiptStore::default());
-        let usage = Arc::new(RecordingUsageService {
-            panic_on_record,
-            ..Default::default()
-        });
+        let usage = RecordingUsageService::failing();
         let logs = Arc::new(Mutex::new(Vec::new()));
         let writer = LogWriter(logs.clone());
         let subscriber = tracing_subscriber::fmt()
@@ -242,7 +243,7 @@ async fn json_billing_errors_and_task_panics_keep_distinct_diagnostics() {
             },
             AnthropicRawEndpoint::Messages,
             false,
-            Some(billing_context(usage)),
+            Some(billing_context(&usage).await),
             None,
             None,
             Some(receipt_context(&store)),
@@ -254,15 +255,8 @@ async fn json_billing_errors_and_task_panics_keep_distinct_diagnostics() {
         assert_eq!(error["error"]["message"], "Failed to record usage");
         assert_eq!(store.attempts.load(Ordering::SeqCst), 0);
         let logs = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
-        if panic_on_record {
-            assert!(logs.contains("Native Anthropic usage finalization task failed"));
-            assert!(logs.contains("task_panicked=true"));
-            assert!(logs.contains("task_cancelled=false"));
-            assert!(!logs.contains("fixture usage panic"));
-        } else {
-            assert!(logs.contains("Failed to record native Anthropic usage"));
-            assert!(logs.contains("usage_write_failed"));
-        }
+        assert!(logs.contains("Failed to record native Anthropic usage"));
+        assert!(logs.contains("usage_write_failed"));
     }
 }
 
@@ -514,7 +508,9 @@ async fn multiline_events_keep_signature_and_billing_ids_in_sync_and_ignore_trai
     let expected = [start.as_slice(), delta.as_slice(), STOP].concat();
     let raw = [expected.as_slice(), START].concat();
     let store = Arc::new(ReceiptStore::default());
-    let usage = Arc::new(RecordingUsageService::default());
+    let usage = RecordingUsageService::new();
+    let context = billing_context(&usage).await;
+    let request_id = context.usage_ticket.as_ref().unwrap().request_id();
     let response = build_upstream_response(
         AnthropicRawResponse {
             status: StatusCode::OK,
@@ -523,27 +519,27 @@ async fn multiline_events_keep_signature_and_billing_ids_in_sync_and_ignore_trai
         },
         AnthropicRawEndpoint::Messages,
         true,
-        Some(billing_context(usage.clone())),
+        Some(context),
         None,
         None,
         Some(receipt_context(&store)),
     )
     .await;
-    let inference_id = services::usage::database_row_id("msg_multiline");
-    assert!(response.headers().get("inference-id").is_none());
+    assert_eq!(
+        response.headers()["inference-id"],
+        request_id.to_string().as_str()
+    );
     assert_eq!(
         to_bytes(response.into_body(), 4096).await.unwrap(),
         expected
     );
     let recorded = wait_for_recorded_usage(&usage).await;
-    assert_eq!(recorded.inference_id, Some(inference_id));
     assert_eq!(recorded.input_tokens, 4);
     assert_eq!(recorded.output_tokens, 9);
     assert_eq!(
         recorded.stop_reason,
         Some(services::usage::StopReason::Completed)
     );
-    assert!(usage.records.lock().unwrap().is_empty());
     assert_eq!(
         *store.records.lock().unwrap(),
         vec![(
@@ -558,7 +554,7 @@ async fn multiline_events_keep_signature_and_billing_ids_in_sync_and_ignore_trai
 async fn signed_stream_disconnect_and_error_still_bill_without_creating_receipts() {
     for disconnect in [true, false] {
         let store = Arc::new(ReceiptStore::default());
-        let usage = Arc::new(RecordingUsageService::default());
+        let usage = RecordingUsageService::new();
         let response = build_upstream_response(
             AnthropicRawResponse {
                 status: StatusCode::OK,
@@ -574,7 +570,7 @@ async fn signed_stream_disconnect_and_error_still_bill_without_creating_receipts
             },
             AnthropicRawEndpoint::Messages,
             true,
-            Some(billing_context(usage.clone())),
+            Some(billing_context(&usage).await),
             None,
             None,
             Some(receipt_context(&store)),
@@ -587,10 +583,6 @@ async fn signed_stream_disconnect_and_error_still_bill_without_creating_receipts
         }
         drop(body);
         let recorded = wait_for_recorded_usage(&usage).await;
-        assert_eq!(
-            recorded.inference_id,
-            Some(services::usage::database_row_id("msg_receipt"))
-        );
         assert_eq!(recorded.input_tokens, 3);
         assert_eq!(
             recorded.stop_reason,
@@ -600,7 +592,6 @@ async fn signed_stream_disconnect_and_error_still_bill_without_creating_receipts
                 services::usage::StopReason::ProviderError
             })
         );
-        assert!(usage.records.lock().unwrap().is_empty());
         assert_eq!(store.attempts.load(Ordering::SeqCst), 0);
     }
 }
@@ -608,7 +599,7 @@ async fn signed_stream_disconnect_and_error_still_bill_without_creating_receipts
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn disconnect_preserves_usage_already_peeked_in_a_partial_event() {
     let store = Arc::new(ReceiptStore::default());
-    let usage = Arc::new(RecordingUsageService::default());
+    let usage = RecordingUsageService::new();
     // The provider delivered usage in the same chunk as message_start, but
     // the last event is incomplete and the client consumes only the start.
     let raw = [
@@ -626,7 +617,7 @@ async fn disconnect_preserves_usage_already_peeked_in_a_partial_event() {
         },
         AnthropicRawEndpoint::Messages,
         true,
-        Some(billing_context(usage.clone())),
+        Some(billing_context(&usage).await),
         None,
         None,
         Some(receipt_context(&store)),

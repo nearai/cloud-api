@@ -32,8 +32,6 @@ pub struct StackOptions {
     pub enable_anthropic_messages: bool,
     /// The service token of the `/v1/internal/*` routes; they answer 503 without one.
     pub internal_usage_token: Option<String>,
-    /// Bill an estimate for a stream that ended without the provider's usage (on by default).
-    pub estimate_incomplete_streams: Option<bool>,
     /// How the runtime configuration is first loaded and retried while nothing has loaded.
     pub runtime_config: cp_client::RuntimeConfigOptions,
 }
@@ -50,7 +48,6 @@ impl Default for StackOptions {
             authorize_timeout: Duration::from_millis(500),
             enable_anthropic_messages: false,
             internal_usage_token: None,
-            estimate_incomplete_streams: None,
             // Quick, so a stack whose first load fails becomes ready within a test's wait.
             runtime_config: cp_client::RuntimeConfigOptions {
                 request_deadline: Duration::from_secs(2),
@@ -105,9 +102,6 @@ impl Stack {
         let mut config = test_config();
         config.external_providers.enable_anthropic_messages = options.enable_anthropic_messages;
         config.internal_usage_token = options.internal_usage_token.clone();
-        if let Some(estimate) = options.estimate_incomplete_streams {
-            config.usage_estimate_incomplete_streams = estimate;
-        }
         let metrics = Arc::new(CapturingMetricsService::new());
 
         // The usage destination is process-wide: the tier runs under nextest, one test per

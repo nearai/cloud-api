@@ -263,20 +263,15 @@ pub async fn init_domain_services_with_cloud_platform(
 
     // Create the usage service. Usage is published to the usage queue; there is
     // no local store behind it.
-    let no_store = Arc::new(usage_store::NoLocalUsageStore);
-    let usage_service = Arc::new(services::usage::UsageServiceImpl::new(
-        no_store.clone(),
-        no_store.clone(),
-        no_store,
-        metrics_service.clone(),
-    )) as Arc<dyn services::usage::UsageServiceTrait + Send + Sync>;
+    let usage_service = Arc::new(services::usage::UsageServiceImpl::new(Arc::new(
+        usage_store::NoLocalUsageStore,
+    ))) as Arc<dyn services::usage::UsageServiceTrait + Send + Sync>;
 
-    // Create completion service with usage tracking (needs usage_service). The platform's
+    // Create completion service with usage tracking The platform's
     // answer carries the organization's concurrency limit: no database source.
     let mut completion_service = services::CompletionServiceImpl::new(
         inference_provider_pool.clone(),
         attestation_service.clone(),
-        usage_service.clone(),
         metrics_service.clone(),
         catalog_models.clone(),
     )

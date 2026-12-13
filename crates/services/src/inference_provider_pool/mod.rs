@@ -1658,14 +1658,6 @@ impl InferenceProviderPool {
         let _ = self.metrics_service.set(metrics);
     }
 
-    /// Invalidate any periodic database snapshot that began before a completed
-    /// admin model write. Call this before reconciling the new row into the live
-    /// provider mappings, including deactivations that do not load a replacement.
-    pub async fn invalidate_periodic_provider_refreshes(&self) {
-        let mut generation = self.external_provider_reload_generation.lock().await;
-        *generation = generation.wrapping_add(1);
-    }
-
     /// Telemetry definition of "fallback": a retry after a failed attempt, or a
     /// non-NEAR provider serving while a NEAR primary exists for the model.
     fn served_via_fallback(
@@ -3394,6 +3386,8 @@ impl InferenceProviderPool {
             E::RtmrMismatch(_) => "rtmr_mismatch",
             E::ImageHashMismatch(_) => "image_hash_mismatch",
             E::GpuVerificationFailed(_) => "gpu_verification_failed",
+            E::SnpVerificationFailed(_) => "snp_verification_failed",
+            E::SnpKdsUnavailable(_) => "snp_kds_unavailable",
         }
     }
 
@@ -6544,18 +6538,6 @@ impl InferenceProviderPool {
         }
 
         max_metadata
-    }
-
-    pub async fn max_context_lengths_by_model(&self) -> HashMap<String, i32> {
-        self.max_model_metadata_by_model()
-            .await
-            .into_iter()
-            .filter_map(|(model_name, metadata)| {
-                metadata
-                    .context_length
-                    .map(|context_length| (model_name, context_length))
-            })
-            .collect()
     }
 
     async fn external_provider_reload_generation(&self) -> u64 {

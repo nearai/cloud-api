@@ -251,7 +251,6 @@ pub async fn systemone(
             // The signature is stored first, then the usage.
             signature.await;
             if let Err(response) = completions::record_usage_before_response(
-                state.usage_service,
                 usage_request,
                 "System One",
                 usage_ticket,

@@ -214,7 +214,6 @@ pub async fn score(
             };
 
             if let Err(response) = record_usage_before_response(
-                app_state.usage_service.clone(),
                 usage_request,
                 "Score",
                 usage_ticket,

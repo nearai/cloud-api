@@ -1,6 +1,5 @@
 //! Records one usage record: taken by its request's [`UsageTicket`] and published as version
-//! 3 records. Without an installed destination (tests) it is written through the usage
-//! service.
+//! 3 records.
 
 use std::future::Future;
 use std::sync::{Arc, Mutex};
@@ -9,42 +8,32 @@ use uuid::Uuid;
 
 use super::record::{self, AttemptUsage, Built};
 use super::{installed, UsageTicket, METRIC_PUBLISHED};
-use crate::usage::{RecordUsageServiceRequest, UsageError, UsageServiceTrait};
+use crate::usage::{RecordUsageServiceRequest, UsageError};
 
 /// How one record is written, fixed before its first attempt. A route that retries a
 /// record executes the same plan each time, so every attempt sends identical bytes.
-pub enum Plan {
-    /// The usage service write, for a process with no destination installed (tests).
-    Db(Box<RecordUsageServiceRequest>),
+pub struct Plan {
     /// The records the usage ends its request with, built once. Empty when a dispatch loop
     /// reports the request's attempts: its records leave when the request ends.
-    Publish {
-        records: Vec<Built>,
-        request_id: Uuid,
-        organization_id: Uuid,
-    },
-}
-
-impl Plan {
-    /// Whether the plan publishes records (on a task of their own) rather than writing to the
-    /// database.
-    pub fn is_publish(&self) -> bool {
-        matches!(self, Self::Publish { .. })
-    }
+    records: Vec<Built>,
+    request_id: Uuid,
+    organization_id: Uuid,
 }
 
 /// Decides how `request` is written. `ticket` is the usage of the admitted request it bills,
 /// taken when its work started; `model_name` is the canonical name of the model the route
 /// resolved. With a destination installed the usage is recorded against its request's
 /// attempt in progress, and a usage without a ticket, or for another organization, fails;
-/// the usage service write exists only for a process with no destination (tests).
+/// so does a process with no destination installed.
 pub async fn plan(
     request: RecordUsageServiceRequest,
     ticket: Option<UsageTicket>,
     model_name: &str,
 ) -> Result<Plan, UsageError> {
     let Some(router) = installed() else {
-        return Ok(Plan::Db(Box::new(request)));
+        return Err(UsageError::InternalError(
+            "Usage sink is not available".to_string(),
+        ));
     };
     let Some(ticket) = ticket else {
         tracing::error!(
@@ -76,7 +65,7 @@ pub async fn plan(
         .served_provider_type
         .map(record::served_provider_type);
     match ticket.usage().record(usage, served) {
-        Ok(records) => Ok(Plan::Publish {
+        Ok(records) => Ok(Plan {
             records,
             request_id: ticket.request_id(),
             organization_id: request.organization_id,
@@ -98,15 +87,8 @@ pub async fn plan(
 
 /// Carries out `plan` once. A publish always gets its whole budget (the topic retries, then
 /// the spill queue), whatever the caller waits for.
-pub async fn execute(usage: &dyn UsageServiceTrait, plan: &Plan) -> Result<(), UsageError> {
-    match plan {
-        Plan::Db(request) => usage.record_usage((**request).clone()).await.map(|_| ()),
-        Plan::Publish {
-            records,
-            request_id,
-            organization_id,
-        } => publish_plan(records, *request_id, *organization_id).await,
-    }
+pub async fn execute(plan: &Plan) -> Result<(), UsageError> {
+    publish_plan(&plan.records, plan.request_id, plan.organization_id).await
 }
 
 async fn publish_plan(
@@ -160,7 +142,6 @@ async fn publish_plan(
 
 /// Records `request`: [`plan`], then [`execute`] once.
 pub async fn record(
-    usage: &dyn UsageServiceTrait,
     request: RecordUsageServiceRequest,
     ticket: Option<UsageTicket>,
     model_name: &str,
@@ -185,13 +166,13 @@ pub async fn record(
             });
             return match rejected {
                 None => Ok(()),
-                Some(held) => held.send(usage).await,
+                Some(held) => held.send().await,
             };
         }
-        return held.send(usage).await;
+        return held.send().await;
     }
     let plan = plan(request, ticket, model_name).await?;
-    execute(usage, &plan).await
+    execute(&plan).await
 }
 
 tokio::task_local! {
@@ -206,31 +187,15 @@ struct Held {
 }
 
 impl Held {
-    async fn send(self, usage: &dyn UsageServiceTrait) -> Result<(), UsageError> {
+    async fn send(self) -> Result<(), UsageError> {
         let plan = plan(self.request, self.ticket, &self.model_name).await?;
-        execute(usage, &plan).await
-    }
-
-    /// For a record kept while a destination was installed: the plan is a publish and needs
-    /// no usage service.
-    async fn send_published(self) -> Result<(), UsageError> {
-        match plan(self.request, self.ticket, &self.model_name).await? {
-            Plan::Publish {
-                records,
-                request_id,
-                organization_id,
-            } => publish_plan(&records, request_id, organization_id).await,
-            Plan::Db(_) => Err(UsageError::InternalError(
-                "Usage sink is not available".to_string(),
-            )),
-        }
+        execute(&plan).await
     }
 }
 
 /// Runs `fut`; the first usage record it makes through [`record`] is kept, not sent, and
 /// handed back as a [`UsageDeferral`]. For a route that signs the response after the service
-/// that recorded it has returned. Only for work awaited in the same task. In a process with
-/// no destination the record is written inline as always.
+/// that recorded it has returned. Only for work awaited in the same task.
 ///
 /// The deferral exists before `fut` is polled, so a caller dropped after the record was kept
 /// but before `fut` returned still publishes it (from the deferral's drop).
@@ -282,19 +247,19 @@ impl UsageDeferral {
     /// Records the kept record again, as [`record`] would have: sent now, or kept by an
     /// enclosing [`defer_usage`]. For a route that kept the record to be safe from a
     /// cancellation and then goes on as if it had just recorded it. `Ok` when none was kept.
-    pub async fn release(self, usage: &dyn UsageServiceTrait) -> Result<(), UsageError> {
+    pub async fn release(self) -> Result<(), UsageError> {
         match self.take() {
             // With no enclosing deferral the record is published now. That runs as its own
             // task, so a caller that is dropped during the publish does not lose it.
             Some(held) if DEFERRED.try_with(|_| ()).is_err() => {
-                let sent = crate::detached::spawn_tracked(held.send_published());
+                let sent = crate::detached::spawn_tracked(held.send());
                 sent.await.unwrap_or_else(|_| {
                     Err(UsageError::InternalError(
                         "Failed to publish usage".to_string(),
                     ))
                 })
             }
-            Some(held) => record(usage, held.request, held.ticket, &held.model_name).await,
+            Some(held) => record(held.request, held.ticket, &held.model_name).await,
             None => Ok(()),
         }
     }
@@ -302,7 +267,7 @@ impl UsageDeferral {
     /// Sends the kept record. `Ok` when none was kept.
     pub async fn send(self) -> Result<(), UsageError> {
         match self.take() {
-            Some(held) => held.send_published().await,
+            Some(held) => held.send().await,
             None => Ok(()),
         }
     }
@@ -319,7 +284,7 @@ impl Drop for UsageDeferral {
             return;
         };
         handle.spawn(crate::detached::track(async move {
-            if held.send_published().await.is_err() {
+            if held.send().await.is_err() {
                 tracing::error!(
                     error_kind = "usage_publish_failed",
                     "A kept usage record was not published"

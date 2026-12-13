@@ -1,8 +1,7 @@
 use super::provider_attribution::ProviderAttribution;
-use super::text_pricing::{TextPricingProfile, TextServiceTier};
+use super::text_pricing::TextServiceTier;
 use crate::responses::models::ResponseId;
 pub use crate::usage::reporting::{InferenceUsageHistoryQuery, InferenceUsageReportRow};
-use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -221,14 +220,6 @@ impl std::fmt::Display for StopReason {
 
 #[async_trait::async_trait]
 pub trait UsageServiceTrait: Send + Sync {
-    async fn record_usage(
-        &self,
-        request: RecordUsageServiceRequest,
-    ) -> Result<UsageLogEntry, UsageError>;
-
-    /// Check if organization can make an API call (pre-flight check)
-    async fn check_can_use(&self, organization_id: Uuid) -> Result<UsageCheckResult, UsageError>;
-
     /// Get costs by inference IDs (for HuggingFace billing integration)
     /// Returns costs for each inference_id that was found and belongs to the organization
     async fn get_costs_by_inference_ids(
@@ -243,19 +234,7 @@ pub trait UsageServiceTrait: Send + Sync {
 // ============================================
 
 #[async_trait::async_trait]
-pub trait UsageRepository: Send + Sync {
-    /// Record usage and update balance atomically.
-    async fn record_usage(&self, request: RecordUsageDbRequest) -> anyhow::Result<UsageLogEntry>;
-
-    /// Get current balance for an organization
-    async fn get_balance(
-        &self,
-        organization_id: Uuid,
-    ) -> anyhow::Result<Option<OrganizationBalanceInfo>>;
-
-    /// Get total spend for a specific API key
-    async fn get_api_key_spend(&self, api_key_id: Uuid) -> anyhow::Result<i64>;
-
+pub trait InferenceCostRepository: Send + Sync {
     /// Get costs by inference IDs (for HuggingFace billing integration)
     /// Returns costs for each inference_id that was found and belongs to the organization
     async fn get_costs_by_inference_ids(
@@ -263,24 +242,6 @@ pub trait UsageRepository: Send + Sync {
         organization_id: Uuid,
         inference_ids: Vec<Uuid>,
     ) -> anyhow::Result<Vec<InferenceCost>>;
-}
-
-#[async_trait::async_trait]
-pub trait ModelRepository: Send + Sync {
-    /// Get model by name
-    async fn get_model_by_name(&self, model_name: &str) -> anyhow::Result<Option<ModelPricing>>;
-
-    /// Get model by UUID
-    async fn get_model_by_id(&self, model_id: Uuid) -> anyhow::Result<Option<ModelPricing>>;
-}
-
-#[async_trait::async_trait]
-pub trait OrganizationLimitsRepository: Send + Sync {
-    /// Get current limits for an organization
-    async fn get_current_limits(
-        &self,
-        organization_id: Uuid,
-    ) -> anyhow::Result<Option<OrganizationLimit>>;
 }
 
 // ============================================
@@ -652,73 +613,6 @@ impl UsageDiscount {
     }
 }
 
-/// Request to record usage (database layer)
-/// All costs use fixed scale of 9 (nano-dollars) and USD currency
-#[derive(Debug, Clone)]
-pub struct RecordUsageDbRequest {
-    pub organization_id: Uuid,
-    pub workspace_id: Uuid,
-    pub api_key_id: Uuid,
-    pub model_id: Uuid,
-    pub model_name: String, // Denormalized canonical model name
-    pub input_tokens: i32,
-    pub output_tokens: i32,
-    pub cache_read_tokens: i32,
-    pub cache_write_tokens: i32,
-    pub billing_details: Option<serde_json::Value>,
-    pub service_tier: Option<String>,
-    pub context_band: Option<String>,
-    pub input_cost: i64,
-    pub output_cost: i64,
-    pub total_cost: i64,
-    pub inference_type: InferenceType,
-    /// Time to first token in milliseconds
-    pub ttft_ms: Option<i32>,
-    /// Average inter-token latency in milliseconds
-    pub avg_itl_ms: Option<f64>,
-    /// Inference UUID (hashed from provider_request_id)
-    pub inference_id: Option<Uuid>,
-    /// Raw request ID from the inference provider (e.g., vLLM chat_id)
-    pub provider_request_id: Option<String>,
-    /// Why the inference stream ended
-    pub stop_reason: Option<StopReason>,
-    /// Response ID for Response API calls (FK to responses table)
-    pub response_id: Option<ResponseId>,
-    /// Number of images generated (for image generation requests)
-    pub image_count: Option<i32>,
-    pub provider_attribution: ProviderAttribution,
-    /// See [`RecordUsageServiceRequest::dedupe_on_conflict`].
-    pub dedupe_on_conflict: bool,
-}
-
-/// Model pricing information
-/// All costs use fixed scale of 9 (nano-dollars) and USD currency
-#[derive(Debug, Clone)]
-pub struct ModelPricing {
-    pub id: Uuid,
-    pub model_name: String, // Canonical model name
-    pub input_cost_per_token: i64,
-    pub output_cost_per_token: i64,
-    pub cost_per_image: i64,
-    /// Cost per cached input token. `None` = cache pricing disabled (cached
-    /// tokens billed at `input_cost_per_token`); `Some(x)` (x >= 0) = cached
-    /// tokens billed at `x` (`Some(0)` = genuinely free).
-    pub cache_read_cost_per_token: Option<i64>,
-    pub text_pricing: Option<TextPricingProfile>,
-}
-
-/// Organization spending limit
-/// All amounts use fixed scale of 9 (nano-dollars) and USD currency
-#[derive(Debug, Clone)]
-pub struct OrganizationLimit {
-    pub spend_limit: i64,
-    /// Remaining attributed capacity across active credit types.
-    pub available: i64,
-    /// Unresolved overage from already-executed usage. New usage is blocked
-    /// while this is positive. Added capacity automatically settles the debt.
-    pub unfunded: i64,
-}
-
 /// Immutable portion of a usage charge paid by one credit type.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct CreditAllocation {
@@ -747,82 +641,6 @@ pub struct CostBreakdown {
 pub struct InferenceCost {
     pub inference_id: Uuid,
     pub cost_nano_usd: i64,
-}
-
-/// Result of checking if organization can use credits
-/// All amounts use fixed scale of 9 (nano-dollars) and USD currency
-#[derive(Debug, Clone)]
-pub enum UsageCheckResult {
-    Allowed { remaining: i64 },
-    LimitExceeded { spent: i64, limit: i64 },
-    NoCredits,  // No credits available - must purchase credits
-    NoLimitSet, // No spending limit configured - must set limit
-}
-
-/// Organization balance information
-/// All amounts use fixed scale of 9 (nano-dollars) and USD currency
-#[derive(Debug, Clone)]
-pub struct OrganizationBalanceInfo {
-    pub organization_id: Uuid,
-    /// Historical consumption not yet assigned to a credit type, in nano-USD.
-    pub legacy_unattributed_amount: i64,
-    pub total_spent: i64,
-    pub last_usage_at: Option<Timestamp>,
-    pub total_requests: i64,
-    pub total_tokens: i64,
-    pub updated_at: Timestamp,
-}
-
-/// Usage log entry
-/// All costs use fixed scale of 9 (nano-dollars) and USD currency
-#[derive(Debug, Clone)]
-pub struct UsageLogEntry {
-    pub id: Uuid,
-    pub organization_id: Uuid,
-    pub workspace_id: Uuid,
-    pub api_key_id: Uuid,
-    pub model_id: Uuid,
-    pub model: String, // Canonical model name from models table
-    pub input_tokens: i32,
-    pub output_tokens: i32,
-    pub cache_read_tokens: i32,
-    pub cache_write_tokens: i32,
-    pub billing_details: Option<serde_json::Value>,
-    pub service_tier: Option<String>,
-    pub context_band: Option<String>,
-    pub total_tokens: i32,
-    pub input_cost: i64,
-    pub output_cost: i64,
-    pub total_cost: i64,
-    pub inference_type: InferenceType,
-    pub created_at: Timestamp,
-    /// Time to first token in milliseconds
-    pub ttft_ms: Option<i32>,
-    /// Average inter-token latency in milliseconds
-    pub avg_itl_ms: Option<f64>,
-    /// Inference UUID (hashed from provider_request_id)
-    pub inference_id: Option<Uuid>,
-    /// Raw request ID from the inference provider (e.g., vLLM chat_id)
-    pub provider_request_id: Option<String>,
-    /// Why the inference stream ended
-    pub stop_reason: Option<StopReason>,
-    /// Response ID for Response API calls (FK to responses table)
-    pub response_id: Option<ResponseId>,
-    /// Number of images generated (for image generation requests)
-    pub image_count: Option<i32>,
-    /// True if this was a newly inserted record, false if it was a duplicate.
-    /// This flag is used internally to prevent double-counting cost metrics
-    /// when idempotent requests are retried with the same inference_id.
-    /// The database balance is correctly updated only for new inserts,
-    /// and this flag ensures metrics tracking follows the same pattern.
-    pub was_inserted: bool,
-    /// None marks pre-attribution historical usage. New zero-cost usage uses
-    /// Some(empty), preserving the distinction without fake allocations.
-    pub credit_allocations: Option<Vec<CreditAllocation>>,
-    pub funded_amount: Option<i64>,
-    pub unfunded_amount: Option<i64>,
-    pub allocation_policy_version: Option<String>,
-    pub provider_attribution: ProviderAttribution,
 }
 
 // ============================================

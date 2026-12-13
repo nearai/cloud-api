@@ -1,7 +1,5 @@
 use crate::models::*;
-use inference_providers::{
-    ChatCompletionParams, ChatMessage, FinishReason, MessageRole, StreamOptions,
-};
+use inference_providers::{ChatCompletionParams, ChatMessage, MessageRole, StreamOptions};
 use services::completions::CompletionError;
 
 impl From<crate::models::Message> for ChatMessage {
@@ -178,16 +176,6 @@ impl From<ChatMessage> for crate::models::Message {
     }
 }
 
-#[allow(dead_code)]
-fn finish_reason_to_string(reason: &FinishReason) -> String {
-    match reason {
-        FinishReason::Stop => "stop".to_string(),
-        FinishReason::Length => "length".to_string(),
-        FinishReason::ContentFilter => "content_filter".to_string(),
-        FinishReason::ToolCalls => "tool_calls".to_string(),
-    }
-}
-
 // Note: ChatCompletionResult and CompletionResult types no longer exist
 // since the service only supports streaming. Response construction is handled
 // directly in the route handlers by collecting stream events.
@@ -275,30 +263,6 @@ impl From<CompletionError> for crate::models::ErrorResponse {
             ),
         }
     }
-}
-
-pub fn generate_completion_id() -> String {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    let mut hasher = DefaultHasher::new();
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_millis()
-        .hash(&mut hasher);
-
-    format!("{:x}", hasher.finish())
-}
-
-pub fn current_unix_timestamp() -> i64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs() as i64
 }
 
 #[cfg(test)]

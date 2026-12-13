@@ -299,14 +299,9 @@ pub async fn audio_transcriptions(
             };
 
             // Publish usage synchronously - fail the request if publishing fails
-            if services::usage_sink::record(
-                app_state.usage_service.as_ref(),
-                usage_request,
-                usage_ticket,
-                &model.model_name,
-            )
-            .await
-            .is_err()
+            if services::usage_sink::record(usage_request, usage_ticket, &model.model_name)
+                .await
+                .is_err()
             {
                 tracing::error!(
                     %organization_id,

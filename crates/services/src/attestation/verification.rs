@@ -10,6 +10,7 @@ use sha2::Digest;
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use super::dstack_snp::{DstackSnpContext, DstackSnpVerifier};
 use super::measurement::MeasurementPolicy;
 use super::report_data::{ReportDataVerifier, StrictBoundReportDataVerifier};
 
@@ -136,6 +137,9 @@ pub struct AttestationVerifier {
     report_data_verifier: Arc<dyn ReportDataVerifier>,
     /// Optional PCCS URL override for Intel collateral fetching.
     pccs_url: Option<String>,
+    /// AMD SEV-SNP v5 verifier for NEAR's own dstack model backends (`None` for
+    /// third-party providers so they never allocate a KDS client/cache).
+    dstack_snp: Option<DstackSnpVerifier>,
 }
 
 impl AttestationVerifier {
@@ -170,6 +174,8 @@ impl AttestationVerifier {
         // own verifier in a later PR.
         let report_data_verifier: Arc<dyn ReportDataVerifier> =
             Arc::new(StrictBoundReportDataVerifier);
+        let dstack_snp = matches!(policy.tier(), inference_providers::ProviderTier::Near)
+            .then(DstackSnpVerifier::new);
         Self {
             http_client,
             nras_jwks: moka::future::Cache::builder()
@@ -180,6 +186,7 @@ impl AttestationVerifier {
             policy,
             report_data_verifier,
             pccs_url,
+            dstack_snp,
         }
     }
 
@@ -222,6 +229,30 @@ impl AttestationVerifier {
         //    carry an enforceable measurement allowlist before we trust any
         //    measurement. No-op for NEAR's own fleet (empty allowlist = skip).
         self.policy.assert_enforceable()?;
+
+        // 0b. Dispatch non-null `dstack_attestation` to the AMD SEV-SNP v5 path
+        //     only when `intel_quote` is absent or empty. If a non-empty
+        //     `intel_quote` is present (e.g. a future dual-format TDX proxy
+        //     release), the live Intel TDX path below runs unchanged.
+        let has_intel_quote = attestation_report
+            .get("intel_quote")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.is_empty());
+        if !has_intel_quote {
+            if let Some(dstack_val) = attestation_report
+                .get("dstack_attestation")
+                .filter(|v| !v.is_null())
+            {
+                return self
+                    .verify_dstack_snp_attestation_report_with(
+                        dstack_val,
+                        attestation_report,
+                        request_nonce,
+                        None,
+                    )
+                    .await;
+            }
+        }
 
         // 1. Verify the TDX quote: DCAP signature chain, TCB floor, debug bit.
         let intel_quote_hex = attestation_report
@@ -282,6 +313,78 @@ impl AttestationVerifier {
             compose_hash: event_log_data.compose_hash,
             gpu_verdict,
             replica_report_key: event_log_data.replica_report_key,
+        })
+    }
+
+    /// Verify a dstack AMD SEV-SNP v5 attestation report from an inference backend.
+    ///
+    /// Keeps NEAR's admission model aligned with Intel TDX: verifies the hardware
+    /// SEV-SNP v5 report + exact CPU TCB floor + `HOST_DATA` (`mr_config` with
+    /// `key_provider == "kms"`), strict `report_data` SPKI/signing-address/nonce
+    /// binding, fail-closed `ALLOWED_IMAGE_HASHES` check if configured, and
+    /// NVIDIA NRAS GPU evidence.
+    async fn verify_dstack_snp_attestation_report_with(
+        &self,
+        dstack_val: &serde_json::Value,
+        attestation_report: &serde_json::Map<String, serde_json::Value>,
+        request_nonce: &str,
+        ctx: Option<DstackSnpContext<'_>>,
+    ) -> Result<VerifiedAttestation, AttestationVerificationError> {
+        let Some(snp_verifier) = &self.dstack_snp else {
+            return Err(AttestationVerificationError::SnpVerificationFailed(
+                "dstack SEV-SNP attestation is not enabled for this provider tier".to_string(),
+            ));
+        };
+        let dstack_att_hex = dstack_val.as_str().ok_or_else(|| {
+            AttestationVerificationError::InvalidFormat(
+                "dstack_attestation must be a hex string".to_string(),
+            )
+        })?;
+
+        let verified_snp = match ctx {
+            Some(c) => snp_verifier.verify_hex_with(dstack_att_hex, c).await?,
+            None => snp_verifier.verify_hex(dstack_att_hex).await?,
+        };
+        tracing::debug!(
+            product = ?verified_snp.product,
+            reported_tcb = ?verified_snp.reported_tcb,
+            "verified dstack AMD SEV-SNP v5 attestation"
+        );
+
+        let signing_address = attestation_report
+            .get("signing_address")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                AttestationVerificationError::MissingField("signing_address".to_string())
+            })?;
+        let tls_cert_fingerprint = attestation_report
+            .get("tls_cert_fingerprint")
+            .and_then(|v| v.as_str());
+
+        self.report_data_verifier.verify(
+            &verified_snp.report_data,
+            signing_address,
+            tls_cert_fingerprint,
+            request_nonce,
+        )?;
+
+        // If an operator/third-party policy requires an OS image allowlist, fail
+        // closed rather than bypassing it (NEAR's fleet leaves it empty).
+        self.check_os_image_hash(None)?;
+
+        let gpu_verdict = self
+            .verify_gpu_evidence(attestation_report, request_nonce)
+            .await?;
+
+        Ok(VerifiedAttestation {
+            tls_cert_fingerprint: tls_cert_fingerprint.map(str::to_string),
+            signing_address: signing_address.to_string(),
+            tcb_status: "UpToDate".to_string(),
+            advisory_ids: Vec::new(),
+            os_image_hash: None,
+            compose_hash: Some(verified_snp.compose_hash),
+            gpu_verdict,
+            replica_report_key: None,
         })
     }
 
@@ -1291,6 +1394,12 @@ pub enum AttestationVerificationError {
 
     #[error("TDX quote verification failed: {0}")]
     TdxVerificationFailed(String),
+
+    #[error("SEV-SNP verification failed: {0}")]
+    SnpVerificationFailed(String),
+
+    #[error("AMD KDS unavailable for SEV-SNP verification: {0}")]
+    SnpKdsUnavailable(String),
 
     #[error("report data binding mismatch: {0}")]
     ReportDataMismatch(String),
@@ -2727,5 +2836,186 @@ mod tests {
             format_failure_summary(&agg),
             "NVIDIA attestation verdict failed; 0/8 GPU(s) failed"
         );
+    }
+
+    fn strict_report_data(signing_address: &str, tls_fp_hex: &str, nonce_hex: &str) -> [u8; 64] {
+        let addr_bytes = hex::decode(
+            signing_address
+                .strip_prefix("0x")
+                .unwrap_or(signing_address),
+        )
+        .expect("addr hex");
+        let fp_bytes = hex::decode(tls_fp_hex).expect("fp hex");
+        let nonce_bytes = hex::decode(nonce_hex).expect("nonce hex");
+        let mut hasher = sha2::Sha256::new();
+        hasher.update(&addr_bytes);
+        hasher.update(&fp_bytes);
+        let digest = hasher.finalize();
+        let mut rd = [0u8; 64];
+        rd[..32].copy_from_slice(&digest);
+        rd[32..64].copy_from_slice(&nonce_bytes);
+        rd
+    }
+
+    #[tokio::test]
+    async fn both_intel_quote_and_dstack_attestation_routes_to_tdx_path() {
+        // Non-empty intel_quote must win over dstack_attestation so a future
+        // dual-format TDX proxy release cannot break live TDX backends.
+        let verifier = AttestationVerifier::new(HashSet::new(), None, false);
+        let mut report = serde_json::Map::new();
+        report.insert("intel_quote".into(), serde_json::json!("zzzz-not-hex"));
+        report.insert("dstack_attestation".into(), serde_json::json!("000004aa"));
+        let err = verifier
+            .verify_attestation_report(&report, &"00".repeat(32))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, AttestationVerificationError::InvalidFormat(ref m) if m.contains("intel_quote")),
+            "expected TDX intel_quote path, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn dstack_attestation_null_falls_through_to_tdx_path() {
+        let verifier = AttestationVerifier::new(HashSet::new(), None, false);
+        let mut report = serde_json::Map::new();
+        report.insert("dstack_attestation".into(), serde_json::Value::Null);
+        let err = verifier
+            .verify_attestation_report(&report, &"00".repeat(32))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, AttestationVerificationError::MissingField(ref f) if f == "intel_quote"),
+            "expected MissingField(intel_quote), got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn dstack_attestation_invalid_or_tdx_fails_closed_without_fallback() {
+        let verifier = AttestationVerifier::new(HashSet::new(), None, false);
+        let nonce = "00".repeat(32);
+
+        for bad in [
+            serde_json::json!(12345),
+            serde_json::json!(""),
+            serde_json::json!("zzzz"),
+            serde_json::json!("000004aa"), // SCALE kind 0 (TDX)
+        ] {
+            let mut report = serde_json::Map::new();
+            report.insert("intel_quote".into(), serde_json::json!(""));
+            report.insert("dstack_attestation".into(), bad);
+            assert!(matches!(
+                verifier
+                    .verify_attestation_report(&report, &nonce)
+                    .await
+                    .unwrap_err(),
+                AttestationVerificationError::InvalidFormat(_)
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn third_party_verifier_rejects_dstack_attestation() {
+        let mut allow = HashSet::new();
+        allow.insert("ab".repeat(32));
+        let verifier = AttestationVerifier::with_policy(MeasurementPolicy::attested3p(allow), None);
+        assert!(verifier.dstack_snp.is_none());
+
+        let mut report = serde_json::Map::new();
+        report.insert("intel_quote".into(), serde_json::json!(""));
+        report.insert("dstack_attestation".into(), serde_json::json!("0003"));
+        let err = verifier
+            .verify_attestation_report(&report, &"00".repeat(32))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, AttestationVerificationError::SnpVerificationFailed(ref m) if m.contains("not enabled")),
+            "expected third-party rejection, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn dstack_snp_end_to_end_enforces_strict_report_data_binding_and_allowlist() {
+        use super::super::dstack_snp::tests::{
+            synth_turin_chain, synth_turin_v5_scale_hex, SynthTurinSpec,
+        };
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let chain = synth_turin_chain();
+        let signing_address = "0x1111111111111111111111111111111111111111";
+        let tls_fp = "22".repeat(32);
+        let nonce = "33".repeat(32);
+        let spec = SynthTurinSpec {
+            report_data: strict_report_data(signing_address, &tls_fp, &nonce),
+            ..Default::default()
+        };
+        let att_hex = synth_turin_v5_scale_hex(&chain, &spec);
+        let ctx = DstackSnpContext {
+            anchors: &chain.anchors,
+            now: UNIX_EPOCH + Duration::from_secs(1_796_860_800),
+        };
+
+        let mut report = serde_json::Map::new();
+        report.insert("intel_quote".into(), serde_json::json!(""));
+        report.insert("dstack_attestation".into(), serde_json::json!(att_hex));
+        report.insert("signing_address".into(), serde_json::json!(signing_address));
+        report.insert("tls_cert_fingerprint".into(), serde_json::json!(tls_fp));
+
+        let dstack_val = report.get("dstack_attestation").unwrap().clone();
+
+        // 1. Real StrictBoundReportDataVerifier passes end-to-end when binding matches.
+        let near_verifier = AttestationVerifier::new(HashSet::new(), None, false);
+        let verified = near_verifier
+            .verify_dstack_snp_attestation_report_with(&dstack_val, &report, &nonce, Some(ctx))
+            .await
+            .expect("matching strict report_data must succeed end-to-end");
+        assert_eq!(verified.tcb_status, "UpToDate");
+        assert_eq!(verified.os_image_hash, None);
+        assert_eq!(verified.replica_report_key, None);
+        assert_eq!(
+            verified.compose_hash.as_deref(),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+
+        // 2. Wrong request nonce fails with ReportDataMismatch.
+        let wrong_nonce = "44".repeat(32);
+        let err = near_verifier
+            .verify_dstack_snp_attestation_report_with(
+                &dstack_val,
+                &report,
+                &wrong_nonce,
+                Some(ctx),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            AttestationVerificationError::ReportDataMismatch(_)
+        ));
+
+        // 3. Missing tls_cert_fingerprint fails with ReportDataMismatch (strict binding).
+        let mut no_fp = report.clone();
+        no_fp.remove("tls_cert_fingerprint");
+        let err = near_verifier
+            .verify_dstack_snp_attestation_report_with(&dstack_val, &no_fp, &nonce, Some(ctx))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            AttestationVerificationError::ReportDataMismatch(_)
+        ));
+
+        // 4. Non-empty ALLOWED_IMAGE_HASHES fails closed with ImageHashMismatch.
+        let mut allow = HashSet::new();
+        allow.insert("ab".repeat(32));
+        let strict_allow = AttestationVerifier::new(allow, None, false);
+        let err = strict_allow
+            .verify_dstack_snp_attestation_report_with(&dstack_val, &report, &nonce, Some(ctx))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            AttestationVerificationError::ImageHashMismatch(_)
+        ));
     }
 }

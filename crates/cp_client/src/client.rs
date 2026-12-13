@@ -662,14 +662,6 @@ impl CpClient {
             metrics.record_count(METRIC_CP_ERRORS, 1, &[&call_tag, &kind_tag]);
         }
     }
-
-    /// Current state of every breaker, for health reporting.
-    pub fn breaker_states(&self) -> Vec<(&'static str, BreakerState)> {
-        CallType::ALL
-            .iter()
-            .map(|call| (call.as_str(), self.breaker_state(*call)))
-            .collect()
-    }
 }
 
 /// How an answer that reached us is judged.

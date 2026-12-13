@@ -205,7 +205,6 @@ pub async fn image_generations(
                 return response;
             }
             let provider_request_id = response_with_bytes.response.id.clone();
-            let usage_service = app_state.usage_service.clone();
 
             // Parse API key ID early for usage recording
             let api_key_id = match Uuid::parse_str(&api_key_id_str) {
@@ -242,7 +241,6 @@ pub async fn image_generations(
                 api_key.signature_owner(),
                 provider_request_id.clone(),
                 "image_generation",
-                usage_service,
                 usage_request,
                 "Image generation",
                 usage_ticket,
@@ -693,7 +691,6 @@ pub async fn image_edits(
                 return response;
             }
             let provider_request_id = response_with_bytes.response.id.clone();
-            let usage_service = app_state.usage_service.clone();
 
             // Parse API key ID early for usage recording
             let api_key_id = match Uuid::parse_str(&api_key_id_str) {
@@ -728,7 +725,6 @@ pub async fn image_edits(
                 api_key.signature_owner(),
                 provider_request_id.clone(),
                 "image_edit",
-                usage_service,
                 usage_request,
                 "Image edit",
                 usage_ticket,
@@ -800,7 +796,6 @@ async fn sign_and_record_usage(
     owner: services::attestation::SignatureOwner,
     id: String,
     operation: &'static str,
-    usage_service: Arc<dyn services::usage::UsageServiceTrait + Send + Sync>,
     request: services::usage::RecordUsageServiceRequest,
     operation_label: &'static str,
     usage_ticket: Option<services::usage_sink::UsageTicket>,
@@ -809,14 +804,7 @@ async fn sign_and_record_usage(
     let model_name = model_name.to_string();
     let work = async move {
         store_provider_signature_before_response(attestation_service, owner, id, operation).await;
-        record_usage_before_response(
-            usage_service,
-            request,
-            operation_label,
-            usage_ticket,
-            &model_name,
-        )
-        .await
+        record_usage_before_response(request, operation_label, usage_ticket, &model_name).await
     };
     let work = services::caller_credential::with_carried(
         services::caller_credential::current_caller_credential(),

@@ -262,7 +262,6 @@ mod tests {
             Ok(vec![minted, hash_inference_id_to_uuid("chatcmpl-db")])
         );
 
-        let usage = crate::test_utils::CapturingUsageService::new();
         let request = crate::usage::RecordUsageServiceRequest::base(
             crate::usage::BillingIdentity {
                 organization_id: crate::usage_sink::test_support::ORG,
@@ -272,7 +271,7 @@ mod tests {
             },
             crate::usage::InferenceType::ChatCompletionStream,
         );
-        crate::usage_sink::record(&usage, request, Some(ticket), "canonical-model")
+        crate::usage_sink::record(request, Some(ticket), "canonical-model")
             .await
             .unwrap();
         assert_eq!(

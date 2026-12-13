@@ -6,4 +6,5 @@
 pub mod chutes;
 pub mod nearai;
 pub(crate) mod openai_wire;
+pub mod registers;
 pub mod tinfoil;

@@ -18,7 +18,7 @@ use super::tinfoil_trust::{
 };
 
 use super::snp::{self, SnpError, SnpEvidence, SnpPolicy, Tcb, VerifiedSnpReport};
-use super::tinfoil_pins::{TinfoilPins, COMPILED_PINS_JSON};
+use super::tinfoil_pins::{registers_eq, ModelEvidence, TinfoilPins, COMPILED_PINS_JSON};
 use crate::admin_settings::Versioned;
 
 /// The repository whose Sigstore-signed releases may vouch for a router.
@@ -138,10 +138,6 @@ pub fn observe_bound_router(
         return Err(TinfoilVerifyError::ReportDataMismatch);
     }
     Ok((report, spki_sha256))
-}
-
-fn registers_eq(a: &[String], b: &[String]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.eq_ignore_ascii_case(y))
 }
 
 type SigstoreCache = HashMap<(String, [u8; 32]), Result<Provenance, TinfoilVerifyError>>;
@@ -386,30 +382,15 @@ impl TinfoilVerifier for TinfoilPolicyVerifier {
         slug: &str,
         entry: &ProxyModelEntry,
     ) -> Result<PinnedModel, TinfoilVerifyError> {
-        if entry.project.is_some()
-            && !matches!(
-                (
-                    entry.measurement.kind.as_str(),
-                    entry.measurement.registers.len()
-                ),
-                ("sev-snp", 1) | ("tdx", 5)
-            )
-        {
-            return Err(TinfoilVerifyError::Malformed {
-                stage: "project_measurement",
-            });
-        }
-        // Bind the complete release identity and registers to one row.
-        let pinned = self.pins.models.get(slug).is_some_and(|ps| {
-            ps.iter().any(|p| {
-                registers_eq(&p.registers, &entry.measurement.registers)
-                    && p.project == entry.project
-                    && p.revision == entry.revision
-                    && p.repo == entry.repo
-                    && p.tag == entry.tag
-            })
-        });
-        if pinned {
+        let model = ModelEvidence {
+            repo: &entry.repo,
+            tag: &entry.tag,
+            project: entry.project.as_deref(),
+            revision: entry.revision.as_deref(),
+            kind: &entry.measurement.kind,
+            registers: &entry.measurement.registers,
+        };
+        if self.pins.matches_model(slug, model)? {
             return Ok(PinnedModel {
                 slug: slug.to_string(),
                 entry: entry.clone(),
@@ -497,12 +478,11 @@ mod tests {
     /// Every compiled row must identify a release and its measurement.
     #[test]
     fn compiled_pins_parse() {
+        use inference_providers::attested::registers::is_register_hex;
         let p = vetted_tinfoil_pins().unwrap();
-        // SEV-SNP measurements and model registers are 48-byte digests (96 hex).
-        let hex96 = |s: &str| s.len() == 96 && s.chars().all(|c| c.is_ascii_hexdigit());
         for r in &p.router {
             assert!(
-                hex96(&r.measurement) && !r.repo.is_empty() && !r.tag.is_empty(),
+                is_register_hex(&r.measurement) && !r.repo.is_empty() && !r.tag.is_empty(),
                 "bad router pin: {r:?}"
             );
         }
@@ -510,7 +490,7 @@ mod tests {
             for m in pins {
                 assert!(
                     !m.registers.is_empty()
-                        && m.registers.iter().all(|reg| hex96(reg))
+                        && m.registers.iter().all(|reg| is_register_hex(reg))
                         && match (&m.project, &m.revision) {
                             (None, None) => !m.repo.is_empty(),
                             (Some(project), Some(revision)) =>

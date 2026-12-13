@@ -19,8 +19,7 @@
 //! Fail-closed: an empty allow-list, or any malformed golden value, is rejected
 //! rather than silently never-matching.
 
-/// SHA-384 register length — MRTD and each RTMR are 48 bytes.
-pub const REGISTER_LEN: usize = 48;
+pub use crate::attested::registers::{is_register_hex, REGISTER_LEN};
 
 /// One accepted configuration: a row from `/servers/tee/measurements`. `mrtd` +
 /// `rtmr0..2` are the boot chain (firmware/kernel/cmdline); `rtmr3` is the
@@ -84,11 +83,6 @@ impl ExpectedMeasurement {
 pub fn normalize_register(s: &str) -> String {
     let t = s.trim().to_ascii_lowercase();
     t.strip_prefix("0x").unwrap_or(&t).to_string()
-}
-
-/// Whether `s` is exactly one 48-byte register in hex.
-pub fn is_register_hex(s: &str) -> bool {
-    hex::decode(s).is_ok_and(|b| b.len() == REGISTER_LEN)
 }
 
 /// Errors from register-pinning Chutes boot measurements. Every variant is fatal.

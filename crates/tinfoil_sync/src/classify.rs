@@ -3,7 +3,9 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
-use services::attestation::tinfoil_pins::{ModelPin, RouterPin, TinfoilPins};
+use services::attestation::tinfoil_pins::{
+    registers_eq, ModelEvidence, ModelPin, RouterPin, TinfoilPins,
+};
 
 use tinfoil_provenance::Provenance;
 
@@ -62,12 +64,21 @@ pub fn unpinned_projects(base: &TinfoilPins, observed: &Observations) -> Vec<Str
         .models
         .iter()
         .filter(|m| m.is_registry())
-        .filter(|m| !has(base, &Row::Model(m.slug.clone(), m.pin())))
-        .map(|m| {
-            format!(
-                "model {}: registry revision requires a reviewed pin",
-                m.slug
-            )
+        .filter_map(|m| {
+            let evidence = ModelEvidence {
+                repo: &m.repo,
+                tag: &m.tag,
+                project: m.project.as_deref(),
+                revision: m.revision.as_deref(),
+                kind: &m.kind,
+                registers: &m.registers,
+            };
+            let reason = match base.matches_model(&m.slug, evidence) {
+                Ok(true) => return None,
+                Ok(false) => "registry revision requires a reviewed pin",
+                Err(_) => "malformed registry measurement or project identity",
+            };
+            Some(format!("model {}: {reason}", m.slug))
         })
         .collect()
 }
@@ -207,12 +218,8 @@ fn evaluate(observed: &Observations, sigstore: &SigstoreResults) -> (TinfoilPins
         let equal = s.repo == m.repo
             && s.tag == m.tag
             && s.predicate_type == m.kind
-            && s.registers().is_some_and(|r| {
-                r.len() == m.registers.len()
-                    && r.iter()
-                        .zip(&m.registers)
-                        .all(|(a, b)| a.eq_ignore_ascii_case(b))
-            });
+            && s.registers()
+                .is_some_and(|r| registers_eq(&r, &m.registers));
         if equal {
             live.models.entry(m.slug.clone()).or_default().push(m.pin());
         } else {
@@ -376,10 +383,18 @@ mod tests {
         let mut base = TinfoilPins::default();
         assert_eq!(unpinned_projects(&base, &obs).len(), 1);
         assert!(classify(&base, &obs, &model_sig("aa")).0.models.is_empty());
-        base.models.insert("m".into(), vec![obs.models[0].pin()]);
+        let m = &mut obs.models[0];
+        m.repo.clear();
+        m.kind = "sev-snp".into();
+        m.registers = vec!["ab".repeat(48)];
+        base.models.insert("m".into(), vec![m.pin()]);
+        m.registers[0].make_ascii_uppercase();
         assert!(unpinned_projects(&base, &obs).is_empty());
+        obs.models[0].kind = "tdx".into();
+        assert!(unpinned_projects(&base, &obs)[0].contains("malformed"));
+        obs.models[0].kind = "sev-snp".into();
         obs.models[0].revision = Some("v3".into());
-        assert_eq!(unpinned_projects(&base, &obs).len(), 1);
+        assert!(unpinned_projects(&base, &obs)[0].contains("requires a reviewed pin"));
     }
 
     fn model_sig(snp: &str) -> SigstoreResults {

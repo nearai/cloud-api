@@ -344,10 +344,10 @@ impl TinfoilRouterSession {
                 match checked.get(slug) {
                     Some(Ok(_)) => self
                         .trust_timer
-                        .admitted(TrustKind::Model, &format!("{slug}@{}", entry.tag)),
+                        .admitted(TrustKind::Model, &entry.trust_key(slug)),
                     Some(Err(TinfoilVerifyError::UnknownModelMeasurement)) => self
                         .trust_timer
-                        .rejected(TrustKind::Model, &format!("{slug}@{}", entry.tag)),
+                        .rejected(TrustKind::Model, &entry.trust_key(slug)),
                     _ => {}
                 }
             }
@@ -452,7 +452,14 @@ impl TinfoilRouterSession {
         for (slug, m) in &models {
             match m {
                 Ok(p) => {
-                    tracing::info!(slug = %slug, repo = %p.entry.repo, tag = %p.entry.tag, "Tinfoil model pinned")
+                    tracing::info!(
+                        slug = %slug,
+                        repo = %p.entry.repo,
+                        tag = %p.entry.tag,
+                        project = p.entry.project.as_deref(),
+                        revision = p.entry.revision.as_deref(),
+                        "Tinfoil model pinned"
+                    )
                 }
                 Err(e) => tracing::warn!(slug = %slug, reason = e.reason(), "Tinfoil model closed"),
             }

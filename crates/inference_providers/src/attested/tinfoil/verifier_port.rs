@@ -3,6 +3,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::attested::registers::is_register_hex;
+
 /// The ATC (`atc.tinfoil.sh/attestation`) bundle for the router.
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct AtcBundle {
@@ -79,6 +81,15 @@ pub struct ProxyModelEntry {
     pub enclaves: BTreeMap<String, ProxyEnclave>,
 }
 
+impl ProxyModelEntry {
+    pub(super) fn trust_key(&self, slug: &str) -> String {
+        match (&self.project, &self.revision) {
+            (None, None) => format!("{slug}@{}", self.tag),
+            (project, revision) => format!("{slug:?}@{:?}:{project:?}:{revision:?}", self.tag),
+        }
+    }
+}
+
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 #[serde(try_from = "WireMeasurement")]
 pub struct ProxyMeasurement {
@@ -126,10 +137,7 @@ impl TryFrom<WireMeasurement> for ProxyMeasurement {
                 rtmr3,
             } => ("tdx", vec![mrtd, rtmr0, rtmr1, rtmr2, rtmr3]),
         };
-        if !registers
-            .iter()
-            .all(|r| r.len() == 96 && r.bytes().all(|b| b.is_ascii_hexdigit()))
-        {
+        if !registers.iter().all(|r| is_register_hex(r)) {
             return Err("expected a 48-byte hex register");
         }
         Ok(Self {

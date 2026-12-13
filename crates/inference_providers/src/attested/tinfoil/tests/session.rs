@@ -608,6 +608,27 @@ async fn time_to_trust_is_sampled_once_when_a_rejected_measurement_is_admitted()
 }
 
 #[tokio::test]
+async fn trust_timer_separates_project_revisions_on_the_same_runtime() {
+    use super::super::trust_timer::{TrustKind, TrustTimer};
+
+    let mut entry: ProxyModelEntry =
+        serde_json::from_value(proxy_doc()["models"][SLUG].clone()).unwrap();
+    assert_eq!(entry.trust_key(SLUG), format!("{SLUG}@{}", entry.tag));
+    entry.repo.clear();
+    entry.project = Some("org/model".into());
+    entry.revision = Some("v1".into());
+    let first = entry.trust_key(SLUG);
+    let timer = TrustTimer::default();
+    timer.rejected(TrustKind::Model, &first);
+
+    entry.revision = Some("v2".into());
+    timer.admitted(TrustKind::Model, &entry.trust_key(SLUG));
+    assert!(timer.take().is_empty());
+    timer.admitted(TrustKind::Model, &first);
+    assert_eq!(timer.take().len(), 1);
+}
+
+#[tokio::test]
 async fn router_time_to_trust_waits_for_session_publication() {
     use std::sync::atomic::Ordering;
     let e = env().await;

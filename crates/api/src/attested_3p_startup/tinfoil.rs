@@ -70,7 +70,7 @@ fn ctx_over_published(ctx: u32, published: Option<u32>) -> Option<(u32, u32)> {
 }
 
 /// Background first verification: never blocks startup. Providers are already
-/// registered and answer 503 until this (or a later refresh) succeeds.
+/// registered and answer 502 until this (or a later refresh) succeeds.
 fn spawn_initial_verification(
     session: Arc<TinfoilRouterSession>,
     entries: Vec<AttestedThirdPartyModelEntry>,
@@ -95,7 +95,7 @@ fn spawn_initial_verification(
             }
             Err(e) => tracing::warn!(
                 reason = e.reason(),
-                "Initial Tinfoil verification failed; providers answer 503 until a re-verify succeeds"
+                "Initial Tinfoil verification failed; providers stay closed until a re-verify succeeds"
             ),
         }
     });
@@ -125,7 +125,7 @@ pub(super) async fn register_tinfoil(
 /// a session that cannot be built, a missing `@ctx` or a missing catalog row
 /// means that provider is not registered (its id stays reserved). Providers
 /// are registered before the first verification, which runs in the background:
-/// they answer 503 until it (or a later re-verify) succeeds, and an oversized
+/// they answer 502 until it (or a later re-verify) succeeds, and an oversized
 /// `@ctx` fails closed per request. Pins and the session constructor are injected so
 /// the branches can be tested without the network.
 pub async fn register_tinfoil_with(
@@ -156,14 +156,14 @@ pub async fn register_tinfoil_with(
     };
     if pins.router.is_empty() && !trust.load().value.router_sigstore {
         tracing::warn!(
-            "Tinfoil compiled router pins are empty and tinfoil_trust.router_sigstore is off; Tinfoil serves 503 until the switch is turned on or pins are compiled in"
+            "Tinfoil compiled router pins are empty and tinfoil_trust.router_sigstore is off; Tinfoil stays closed until the switch is turned on or pins are compiled in"
         );
     }
     for entry in unpinned_models(&cfg.tinfoil_models, &pins) {
         tracing::warn!(
             canonical = %entry.canonical_id,
             slug = %entry.upstream_id,
-            "TINFOIL_MODELS entry has no row in the compiled model pins; it is registered closed and serves 503 until the pins include it; add an admin pin via tinfoil_trust or wait for the compiled pins"
+            "TINFOIL_MODELS entry has no row in the compiled model pins; it is registered closed until the pins include it; add an admin pin via tinfoil_trust or wait for the compiled pins"
         );
     }
     let verifier = Arc::new(services::attestation::tinfoil::TinfoilPolicyVerifier::new(
@@ -179,7 +179,7 @@ pub async fn register_tinfoil_with(
         }
     };
     session.spawn_refresh();
-    // Register first (session starts closed -> 503), verify in the background
+    // Register first (session starts closed -> 502), verify in the background
     // so API startup never waits on the network.
     register_tinfoil_models(pool, models_repo, cfg, &session, &pcfg, metrics).await;
     spawn_initial_verification(session, cfg.tinfoil_models.clone());

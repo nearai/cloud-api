@@ -31,6 +31,10 @@ pub struct ModelPin {
     pub registers: Vec<String>,
     pub repo: String,
     pub tag: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
 }
 
 impl TinfoilPins {
@@ -85,6 +89,8 @@ mod tests {
     }
     fn mp(r: &str) -> ModelPin {
         ModelPin {
+            project: None,
+            revision: None,
             registers: vec![r.into()],
             repo: "r".into(),
             tag: "t".into(),

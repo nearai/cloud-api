@@ -3,7 +3,7 @@
 use super::*;
 
 #[tokio::test]
-async fn session_starts_blocked_and_unverified_calls_are_503() {
+async fn session_starts_blocked_and_unverified_calls_are_502() {
     let e = env().await;
     assert!(matches!(
         e.session.fingerprint_state(),
@@ -13,14 +13,14 @@ async fn session_starts_blocked_and_unverified_calls_are_503() {
         e.provider
             .chat_completion(params(false, None), "h".into())
             .await,
-        503,
+        502,
     );
     assert!(msg.contains("not_verified"));
     let msg = expect_http(
         e.provider
             .chat_completion_stream(params(true, None), "h".into())
             .await,
-        503,
+        502,
     );
     assert!(msg.contains("not_verified"));
     assert_eq!(e.verifier.router_calls.load(Ordering::SeqCst), 0);
@@ -118,7 +118,7 @@ async fn upstream_statuses_map_per_spec() {
             e.provider
                 .chat_completion(params(false, None), "h".into())
                 .await,
-            503,
+            502,
         );
     }
     assert_eq!(e.session.upstream_auth_failures(), 0);
@@ -128,7 +128,7 @@ async fn upstream_statuses_map_per_spec() {
             e.provider
                 .chat_completion(params(false, None), "h".into())
                 .await,
-            503,
+            502,
         );
         assert!(!msg.contains("nope"), "upstream auth error must not leak");
         assert_eq!(e.session.upstream_auth_failures(), n as u64 + 1);
@@ -146,7 +146,7 @@ async fn upstream_statuses_map_per_spec() {
             e.provider
                 .chat_completion(params(false, None), "h".into())
                 .await,
-            503,
+            502,
         );
     }
     assert_eq!(e.session.upstream_auth_failures(), 3, "not auth failures");
@@ -168,7 +168,7 @@ async fn upstream_statuses_map_per_spec() {
 }
 
 #[tokio::test]
-async fn spki_mismatch_reverifies_once_then_503() {
+async fn spki_mismatch_reverifies_once_then_502() {
     let e = env().await;
     e.session.verify_now().await.unwrap();
     assert_eq!(e.verifier.router_calls.load(Ordering::SeqCst), 1);
@@ -179,7 +179,7 @@ async fn spki_mismatch_reverifies_once_then_503() {
         e.provider
             .chat_completion(params(false, None), "h".into())
             .await,
-        503,
+        502,
     );
     // The re-verify runs detached from the request.
     wait_for(|| e.verifier.router_calls.load(Ordering::SeqCst) == 2).await;
@@ -204,7 +204,7 @@ async fn spki_mismatch_reverifies_once_then_503() {
         e.provider
             .chat_completion(params(false, None), "h".into())
             .await,
-        503,
+        502,
     );
     assert!(msg.contains("not_verified"));
     assert_eq!(e.verifier.router_calls.load(Ordering::SeqCst), 2);
@@ -221,7 +221,7 @@ async fn verify_failure_fails_closed() {
         e.provider
             .chat_completion(params(false, None), "h".into())
             .await,
-        503,
+        502,
     );
 }
 
@@ -239,6 +239,26 @@ async fn malformed_directory_entry_closes_only_that_model() {
             stage: "proxy_entry"
         }
     );
+    let blocked = Provider::new(
+        e.session.clone(),
+        &Config::new(String::new(), 5),
+        PLACEHOLDER_SLUG.into(),
+        CANON.into(),
+    );
+    let message = expect_http(
+        blocked
+            .chat_completion(params(false, None), "h".into())
+            .await,
+        502,
+    );
+    assert!(message.contains("malformed_evidence"));
+    expect_http(
+        blocked
+            .chat_completion_stream(params(true, None), "h".into())
+            .await,
+        502,
+    );
+    assert!(e.server.last_chat.lock().unwrap().is_none());
     e.session.reread_proxy().await;
     assert!(e.session.model_status(SLUG).is_ok(), "and after a reread");
     assert_eq!(
@@ -269,7 +289,7 @@ async fn proxy_reread_picks_up_pins_miss() {
         e.provider
             .chat_completion(params(false, None), "h".into())
             .await,
-        503,
+        502,
     );
     assert!(msg.contains("unknown_model_measurement"));
     assert_eq!(

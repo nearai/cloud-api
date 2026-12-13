@@ -27,10 +27,49 @@ pub struct RouterObservation {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelObservation {
     pub slug: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
     pub repo: String,
     pub tag: String,
     pub kind: String,
     pub registers: Vec<String>,
+}
+
+impl ModelObservation {
+    fn is_registry(&self) -> bool {
+        self.project.is_some() || self.revision.is_some()
+    }
+
+    fn pin(&self) -> ModelPin {
+        ModelPin {
+            project: self.project.clone(),
+            revision: self.revision.clone(),
+            registers: self
+                .registers
+                .iter()
+                .map(|r| r.to_ascii_lowercase())
+                .collect(),
+            repo: self.repo.clone(),
+            tag: self.tag.clone(),
+        }
+    }
+}
+
+pub fn unpinned_projects(base: &TinfoilPins, observed: &Observations) -> Vec<String> {
+    observed
+        .models
+        .iter()
+        .filter(|m| m.is_registry())
+        .filter(|m| !has(base, &Row::Model(m.slug.clone(), m.pin())))
+        .map(|m| {
+            format!(
+                "model {}: registry revision requires a reviewed pin",
+                m.slug
+            )
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -160,7 +199,7 @@ fn evaluate(observed: &Observations, sigstore: &SigstoreResults) -> (TinfoilPins
             });
         }
     }
-    for m in &observed.models {
+    for m in observed.models.iter().filter(|m| !m.is_registry()) {
         let release = format!("{}@{}", m.repo, m.tag);
         let Some(s) = sigstore.models.get(&release) else {
             continue;
@@ -175,14 +214,7 @@ fn evaluate(observed: &Observations, sigstore: &SigstoreResults) -> (TinfoilPins
                         .all(|(a, b)| a.eq_ignore_ascii_case(b))
             });
         if equal {
-            live.models
-                .entry(m.slug.clone())
-                .or_default()
-                .push(ModelPin {
-                    registers: m.registers.iter().map(|r| r.to_ascii_lowercase()).collect(),
-                    repo: m.repo.clone(),
-                    tag: m.tag.clone(),
-                });
+            live.models.entry(m.slug.clone()).or_default().push(m.pin());
         } else {
             rejected.push(format!(
                 "model {}: live registers differ from sigstore predicate for {release}",
@@ -327,6 +359,8 @@ mod tests {
             router: None,
             models: vec![ModelObservation {
                 slug: "m".into(),
+                project: None,
+                revision: None,
                 repo: "tinfoilsh/x".into(),
                 tag: "v1".into(),
                 kind: "p".into(),
@@ -334,6 +368,20 @@ mod tests {
             }],
         }
     }
+    #[test]
+    fn registry_observations_are_audited_but_never_auto_pinned() {
+        let mut obs = model_obs(&["aa", "r1", "r2"]);
+        obs.models[0].project = Some("org/model".into());
+        obs.models[0].revision = Some("v2".into());
+        let mut base = TinfoilPins::default();
+        assert_eq!(unpinned_projects(&base, &obs).len(), 1);
+        assert!(classify(&base, &obs, &model_sig("aa")).0.models.is_empty());
+        base.models.insert("m".into(), vec![obs.models[0].pin()]);
+        assert!(unpinned_projects(&base, &obs).is_empty());
+        obs.models[0].revision = Some("v3".into());
+        assert_eq!(unpinned_projects(&base, &obs).len(), 1);
+    }
+
     fn model_sig(snp: &str) -> SigstoreResults {
         let mut r = sig(snp);
         r.repo = "tinfoilsh/x".into();
@@ -376,6 +424,8 @@ mod tests {
             models: BTreeMap::from([(
                 "gone".to_string(),
                 vec![ModelPin {
+                    project: None,
+                    revision: None,
                     registers: vec!["x".into()],
                     repo: "r".into(),
                     tag: "t".into(),
@@ -520,6 +570,8 @@ mod tests {
             let repo = format!("tinfoilsh/{slug}");
             observed.models.push(ModelObservation {
                 slug: slug.into(),
+                project: None,
+                revision: None,
                 repo: repo.clone(),
                 tag: "v1".into(),
                 kind: "p".into(),
@@ -534,6 +586,8 @@ mod tests {
         base.models.insert(
             "compiled".into(),
             vec![ModelPin {
+                project: None,
+                revision: None,
                 registers: regs.iter().map(|r| r.to_string()).collect(),
                 repo: "tinfoilsh/compiled".into(),
                 tag: "v1".into(),

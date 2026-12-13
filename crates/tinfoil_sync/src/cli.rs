@@ -85,6 +85,7 @@ pub async fn run_sync(
     // Disagreements between a live row and its verified Sigstore predicate are
     // reported with the other not-pinned notes.
     let mut notes = out.notes.clone();
+    notes.extend(crate::classify::unpinned_projects(&base, &out.observations));
     notes.extend(rejections(&out.observations, &out.sigstore));
     let (verified, _) =
         crate::classify::classify(&TinfoilPins::default(), &out.observations, &out.sigstore);

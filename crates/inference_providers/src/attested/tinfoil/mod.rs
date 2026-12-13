@@ -142,7 +142,7 @@ impl Provider {
     /// Map a non-success upstream status per spec §3.5. Never logs the body.
     fn status_error(&self, status: u16, body: &str) -> CompletionError {
         match map_upstream_status(status) {
-            UpstreamDisposition::Retryable503 => {
+            UpstreamDisposition::Retryable502 => {
                 if is_auth_status(status) {
                     self.session.record_auth_failure();
                     tracing::error!(
@@ -229,11 +229,11 @@ async fn read_capped_text(resp: reqwest::Response) -> String {
 
 /// Upper bound on a successful non-stream response body. Generous (a completion
 /// is far smaller) but finite, so a misbehaving or compromised upstream cannot
-/// make us buffer without limit; larger bodies fall through as retryable 503.
+/// make us buffer without limit; larger bodies fall through as retryable 502.
 pub(super) const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 
 /// Read a successful response body under `cap` and the request `deadline`.
-/// Exceeding the cap or a body-stream error is the same retryable 503 the
+/// Exceeding the cap or a body-stream error is the same retryable 502 the
 /// status mapping uses for upstream failures.
 async fn read_success_body(
     resp: reqwest::Response,
@@ -435,6 +435,10 @@ impl InferenceProvider for Provider {
                 "pin_source": pinned.source.as_str(),
                 "replicas": replicas,
         });
+        if let (Some(project), Some(revision)) = (&pinned.entry.project, &pinned.entry.revision) {
+            model_entry["project"] = json!(project);
+            model_entry["revision"] = json!(revision);
+        }
         if let Some(index) = pinned.rekor_log_index {
             model_entry["rekor_log_index"] = json!(index);
         }

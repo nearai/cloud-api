@@ -386,12 +386,25 @@ impl TinfoilVerifier for TinfoilPolicyVerifier {
         slug: &str,
         entry: &ProxyModelEntry,
     ) -> Result<PinnedModel, TinfoilVerifyError> {
-        // Registers, repo and tag must all equal one pinned row: a pin proves
-        // a specific release, so reused registers under other provenance are
-        // not accepted.
+        if entry.project.is_some()
+            && !matches!(
+                (
+                    entry.measurement.kind.as_str(),
+                    entry.measurement.registers.len()
+                ),
+                ("sev-snp", 1) | ("tdx", 5)
+            )
+        {
+            return Err(TinfoilVerifyError::Malformed {
+                stage: "project_measurement",
+            });
+        }
+        // Bind the complete release identity and registers to one row.
         let pinned = self.pins.models.get(slug).is_some_and(|ps| {
             ps.iter().any(|p| {
                 registers_eq(&p.registers, &entry.measurement.registers)
+                    && p.project == entry.project
+                    && p.revision == entry.revision
                     && p.repo == entry.repo
                     && p.tag == entry.tag
             })
@@ -403,6 +416,11 @@ impl TinfoilVerifier for TinfoilPolicyVerifier {
                 source: PinSource::Compiled,
                 rekor_log_index: None,
             });
+        }
+        // Registry revisions have no GitHub release identity. Only an exact
+        // compiled project, revision, runtime tag and register set can admit one.
+        if entry.project.is_some() || entry.revision.is_some() {
+            return Err(TinfoilVerifyError::UnknownModelMeasurement);
         }
         // Not compiled: an admin pin whose Sigstore bundle verified here for
         // exactly this slug, repo, tag and registers.
@@ -476,9 +494,7 @@ mod tests {
         }
     }
 
-    /// The compiled pins come only from the sync bot's reviewed PRs, so their
-    /// content changes over time; this checks they always parse and that no
-    /// row is missing its measurement.
+    /// Every compiled row must identify a release and its measurement.
     #[test]
     fn compiled_pins_parse() {
         let p = vetted_tinfoil_pins().unwrap();
@@ -495,7 +511,15 @@ mod tests {
                 assert!(
                     !m.registers.is_empty()
                         && m.registers.iter().all(|reg| hex96(reg))
-                        && !m.repo.is_empty()
+                        && match (&m.project, &m.revision) {
+                            (None, None) => !m.repo.is_empty(),
+                            (Some(project), Some(revision)) =>
+                                m.repo.is_empty()
+                                    && !project.is_empty()
+                                    && !revision.is_empty()
+                                    && matches!(m.registers.len(), 1 | 5),
+                            _ => false,
+                        }
                         && !m.tag.is_empty(),
                     "bad model pin for {slug}: {m:?}"
                 );
@@ -745,6 +769,50 @@ mod tests {
     }
 
     #[test]
+    fn registry_pin_binds_revision_runtime_and_all_registers() {
+        let pins = vetted_tinfoil_pins().unwrap();
+        let verifier = TinfoilPolicyVerifier::new(pins.clone(), trust_handle(true));
+        let slug = "glm-5-3";
+        let mut platforms = Vec::new();
+        for pin in pins.models[slug].iter().filter(|p| p.project.is_some()) {
+            let measurement = match pin.registers.as_slice() {
+                [launch] => serde_json::json!({"Launch": launch}),
+                [mrtd, r0, r1, r2, r3] => serde_json::json!({
+                    "MRTD": mrtd, "RTMR0": r0, "RTMR1": r1, "RTMR2": r2, "RTMR3": r3
+                }),
+                _ => panic!("unexpected project register count"),
+            };
+            let entry: ProxyModelEntry = serde_json::from_value(serde_json::json!({
+                "repo": "", "project": pin.project, "revision": pin.revision,
+                "tag": pin.tag, "measurement": measurement, "enclaves": {}
+            }))
+            .unwrap();
+            assert_eq!(
+                verifier.check_model(slug, &entry).unwrap().source,
+                PinSource::Compiled
+            );
+            platforms.push(entry.measurement.registers.len());
+            for field in ["project", "revision", "tag", "repo", "kind"] {
+                let mut changed = entry.clone();
+                match field {
+                    "project" => changed.project = Some("other/project".into()),
+                    "revision" => changed.revision = None,
+                    "tag" => changed.tag = "other".into(),
+                    "repo" => changed.repo = "other/repo".into(),
+                    _ => changed.measurement.kind = "other".into(),
+                }
+                assert!(verifier.check_model(slug, &changed).is_err(), "{field}");
+            }
+            for i in 0..pin.registers.len() {
+                let mut changed = entry.clone();
+                changed.measurement.registers[i] = "ff".repeat(48);
+                assert!(verifier.check_model(slug, &changed).is_err());
+            }
+        }
+        assert!(platforms.contains(&1) && platforms.contains(&5));
+    }
+
+    #[test]
     fn pinned_slug_with_different_registers_is_unknown_model() {
         use super::super::tinfoil_pins::ModelPin;
         let proxy: ProxyDoc =
@@ -753,6 +821,8 @@ mod tests {
         pins.models.insert(
             "glm-5-3".into(),
             vec![ModelPin {
+                project: None,
+                revision: None,
                 registers: vec!["aa".into(), "bb".into(), "cc".into()],
                 repo: "r".into(),
                 tag: "t".into(),
@@ -1063,6 +1133,8 @@ mod tests {
         let pin = recorded_model_pin(ADMIN_SLUG);
         let prov = tinfoil_provenance::verify_release(&pin.sigstore_bundle, &pin.repo).unwrap();
         ProxyModelEntry {
+            project: None,
+            revision: None,
             repo: pin.repo,
             tag: pin.tag,
             measurement: ProxyMeasurement {
@@ -1138,6 +1210,8 @@ mod tests {
         pins.models.insert(
             ADMIN_SLUG.into(),
             vec![ModelPin {
+                project: None,
+                revision: None,
                 registers: e.measurement.registers.clone(),
                 repo: e.repo.clone(),
                 tag: e.tag.clone(),

@@ -12593,24 +12593,16 @@ mod tests {
         );
     }
 
-    /// A Tinfoil 401/402/403 (our key or billing) is mapped by the provider to a
-    /// retryable external 503, so it never short-circuits past Chutes and the
-    /// client never sees an upstream auth error. This test injects the 503 the
-    /// provider produces; the real status -> 503 mapping is exercised by
-    /// `inference_providers::attested::tinfoil::tests::upstream_statuses_map_per_spec`.
+    /// A retryable authentication failure should fall through to the next provider.
     #[tokio::test]
     async fn tinfoil_auth_failure_falls_through_to_chutes() {
+        use inference_providers::attested::tinfoil::unavailable;
         use inference_providers::mock::{MockProvider, RequestMatcher, ResponseTemplate};
         use inference_providers::{CompletionError, ProviderSource, ProviderTier};
 
         let pool = InferenceProviderPool::new(None, ExternalProvidersConfig::default());
         let model_id = "z-ai/glm-5.1".to_string();
 
-        let unavailable = || CompletionError::HttpError {
-            status_code: 503,
-            message: "Tinfoil temporarily unavailable (upstream_auth)".to_string(),
-            is_external: true,
-        };
         let near = Arc::new(MockProvider::new_accept_all().with_tier(ProviderTier::Near));
         near.set_error_override(Some(CompletionError::HttpError {
             status_code: 503,
@@ -12623,7 +12615,9 @@ mod tests {
                 .with_tier(ProviderTier::Attested3p)
                 .with_provider_source(ProviderSource::Tinfoil),
         );
-        tinfoil.set_error_override(Some(unavailable())).await;
+        tinfoil
+            .set_error_override(Some(unavailable("upstream_auth")))
+            .await;
         let chutes = Arc::new(
             MockProvider::new_accept_all()
                 .with_tier(ProviderTier::Attested3p)

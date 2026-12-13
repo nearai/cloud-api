@@ -1,6 +1,11 @@
 {
   "router": [
     {
+      "measurement": "20311ea83553d4c04ad1c4e546da4134253c4b250eae002300e0c4d55a0702df90daa14e8735a46c91a6531a8806f4a8",
+      "repo": "tinfoilsh/confidential-model-router",
+      "tag": "v0.0.184"
+    },
+    {
       "measurement": "38d78f2dc338d57bb25ebdcf47be52e6e98da59ebc205bda6d82c60101ef8d2d893f6b0092e3b6bd7a6c683942a067e3",
       "repo": "tinfoilsh/confidential-model-router",
       "tag": "v0.0.156"
@@ -244,12 +249,34 @@
       },
       {
         "registers": [
+          "b558c26b4b2909e86a39e9c035052e19c55e24b2bef73963eb041f27196a96e6eccd26771bd92d9ac13567a30f17b981"
+        ],
+        "repo": "",
+        "tag": "v0.15.8",
+        "project": "tinfoil-inference/glm-5-3",
+        "revision": "v0.0.16"
+      },
+      {
+        "registers": [
           "b64eb23f1441a8f25e29d901782fbb82f894f434db70cb1658dd37c398715bfff070f3b732f2e623bf151e56d2699188",
           "7e57f9877b4533e7dcb8dd7419dfaf422f3c7cef6fd337a4eaf27ae90a751ff04945ef0d4fb6c3753285cb1f09ce048e",
           "affb1973ecb2abb9edfe87939de38030f1a38ce4de08966e3580721b41436409d6bc9ab8c6dbdbe7a4476d360b639721"
         ],
         "repo": "tinfoilsh/confidential-glm5-3-nvfp4",
         "tag": "v0.0.7"
+      },
+      {
+        "registers": [
+          "c811bc64e2007ce48ea4c34fd8f92e3a6e7498e5906be4e2270cb96ff01c84ceab057ea1ca7edbe39c6b74c916b52b2e",
+          "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+          "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+          "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+          "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+        ],
+        "repo": "",
+        "tag": "v0.15.8",
+        "project": "tinfoil-inference/glm-5-3",
+        "revision": "v0.0.16"
       }
     ],
     "glm-5-3-flash": [

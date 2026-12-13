@@ -14,7 +14,7 @@ async fn rotate_to_unattested_cert(e: &Env) {
 }
 
 #[tokio::test]
-async fn connect_failure_returns_503_promptly_while_the_reverify_stalls() {
+async fn connect_failure_returns_502_promptly_while_the_reverify_stalls() {
     let e = env().await;
     e.session.verify_now().await.unwrap();
     rotate_to_unattested_cert(&e).await;
@@ -27,7 +27,7 @@ async fn connect_failure_returns_503_promptly_while_the_reverify_stalls() {
     )
     .await
     .expect("a connect failure must not wait for the re-verify");
-    let msg = expect_http(r, 503);
+    let msg = expect_http(r, 502);
     assert!(msg.contains("connect_failed"), "{msg}");
     assert!(started.elapsed() < std::time::Duration::from_secs(3));
 
@@ -40,7 +40,7 @@ async fn connect_failure_returns_503_promptly_while_the_reverify_stalls() {
     )
     .await
     .expect("second failure must not wait either");
-    expect_http(r, 503);
+    expect_http(r, 502);
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     assert_eq!(e.server.hits("/attestation"), 2, "no second verify");
     assert_eq!(
@@ -73,7 +73,7 @@ async fn second_connect_failure_within_cooldown_does_not_reverify() {
 }
 
 #[tokio::test]
-async fn request_timeout_maps_to_503_timeout() {
+async fn request_timeout_maps_to_502_timeout() {
     let e = env().await;
     e.session.verify_now().await.unwrap();
     e.server.chat_delay_ms.store(3000, Ordering::SeqCst);
@@ -81,7 +81,7 @@ async fn request_timeout_maps_to_503_timeout() {
     let started = std::time::Instant::now();
     let msg = expect_http(
         p.chat_completion(params(false, None), "h".into()).await,
-        503,
+        502,
     );
     assert!(msg.contains("timeout"), "{msg}");
     assert!(started.elapsed() < std::time::Duration::from_millis(2500));
@@ -103,7 +103,7 @@ async fn stalled_error_body_is_bounded_by_the_request_timeout() {
     let started = std::time::Instant::now();
     let msg = expect_http(
         p.chat_completion(params(false, None), "h".into()).await,
-        503,
+        502,
     );
     assert!(msg.contains("upstream_error"), "{msg}");
     assert!(started.elapsed() < std::time::Duration::from_secs(4));
@@ -124,7 +124,7 @@ async fn assert_single_deadline(e: &Env, status: u16) {
     let started = std::time::Instant::now();
     let msg = expect_http(
         p.chat_completion(params(false, None), "h".into()).await,
-        503,
+        502,
     );
     let took = started.elapsed();
     assert!(
@@ -210,20 +210,20 @@ async fn successful_body_is_read_under_a_cap() {
         body: body.clone(),
     };
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-    // At the cap: passes. One byte over: the retryable 503.
+    // At the cap: passes. One byte over: the retryable 502.
     let ok = super::super::read_success_body(post().await, body.len(), deadline)
         .await
         .unwrap();
     assert_eq!(ok, body);
     let msg = expect_http(
         super::super::read_success_body(post().await, body.len() - 1, deadline).await,
-        503,
+        502,
     );
     assert!(msg.contains("response_too_large"), "{msg}");
 }
 
 #[tokio::test]
-async fn oversized_success_body_through_the_provider_is_retryable_503() {
+async fn oversized_success_body_through_the_provider_is_retryable_502() {
     let e = env().await;
     e.session.verify_now().await.unwrap();
     *e.server.chat.lock().unwrap() = ChatReply {
@@ -235,7 +235,7 @@ async fn oversized_success_body_through_the_provider_is_retryable_503() {
         e.provider
             .chat_completion(params(false, None), "h".into())
             .await,
-        503,
+        502,
     );
     assert!(msg.contains("response_too_large"), "{msg}");
 }
@@ -414,7 +414,7 @@ async fn declared_ctx_above_the_published_window_fails_closed() {
         .with_declared_ctx(131_072);
     let msg = expect_http(
         over.chat_completion(params(false, None), "h".into()).await,
-        503,
+        502,
     );
     assert!(msg.contains("not_verified"), "{msg}");
 
@@ -422,14 +422,14 @@ async fn declared_ctx_above_the_published_window_fails_closed() {
     for _ in 0..2 {
         let msg = expect_http(
             over.chat_completion(params(false, None), "h".into()).await,
-            503,
+            502,
         );
         assert!(msg.contains("ctx_exceeds_published"), "{msg}");
     }
     expect_http(
         over.chat_completion_stream(params(true, None), "h".into())
             .await,
-        503,
+        502,
     );
     assert!(
         e.server.last_chat.lock().unwrap().is_none(),
@@ -458,7 +458,7 @@ async fn failed_models_fetch_on_reverify_keeps_the_last_published_window() {
     assert_eq!(e.session.published_context_window(SLUG), Some(published));
     let msg = expect_http(
         over.chat_completion(params(false, None), "h".into()).await,
-        503,
+        502,
     );
     assert!(msg.contains("ctx_exceeds_published"), "{msg}");
     assert!(e.server.last_chat.lock().unwrap().is_none());

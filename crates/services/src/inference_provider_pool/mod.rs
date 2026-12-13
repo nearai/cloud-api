@@ -6564,6 +6564,23 @@ impl InferenceProviderPool {
             return Ok(false);
         }
 
+        // A successful but empty catalog while the pool holds providers is treated like
+        // a failed read: keep the mappings. A cold start with an empty catalog stays empty.
+        if valid_model_names.is_empty()
+            && !self
+                .provider_mappings
+                .read()
+                .await
+                .model_to_providers
+                .is_empty()
+        {
+            warn!(
+                failure_kind = "empty_catalog",
+                "Catalog returned no models; keeping existing providers"
+            );
+            return Ok(false);
+        }
+
         let load_result = if let Some(models) = external_models {
             self.load_external_providers_inner(models).await
         } else {
@@ -10020,6 +10037,37 @@ mod tests {
     async fn test_unregister_nonexistent_provider() {
         let pool = InferenceProviderPool::new(None, ExternalProvidersConfig::default());
         assert!(!pool.unregister_provider("nonexistent-model").await);
+    }
+
+    #[tokio::test]
+    async fn empty_catalog_refresh_keeps_populated_pool() {
+        use inference_providers::mock::MockProvider;
+        let pool = InferenceProviderPool::new(None, ExternalProvidersConfig::default());
+        pool.register_provider("db-model".to_string(), Arc::new(MockProvider::new()))
+            .await;
+        let generation = pool.external_provider_reload_generation().await;
+        let applied = pool
+            .apply_periodic_provider_refresh(
+                Some(vec![]),
+                &std::collections::HashSet::new(),
+                generation,
+            )
+            .await
+            .unwrap();
+        assert!(!applied);
+        assert!(pool.has_provider("db-model").await);
+
+        // Cold start: an empty pool stays empty and the refresh applies normally.
+        let cold = InferenceProviderPool::new(None, ExternalProvidersConfig::default());
+        let generation = cold.external_provider_reload_generation().await;
+        assert!(cold
+            .apply_periodic_provider_refresh(
+                Some(vec![]),
+                &std::collections::HashSet::new(),
+                generation,
+            )
+            .await
+            .unwrap());
     }
 
     #[tokio::test]

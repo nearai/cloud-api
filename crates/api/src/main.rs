@@ -447,7 +447,6 @@ mod tests {
         let output = emitted_under(&filter);
         assert!(output.contains("application-debug"), "{output}");
         assert!(output.contains("dependency-aws-sigv4-info"), "{output}");
-        assert!(!output.contains("dependency-postgres-debug"), "{output}");
         assert!(!output.contains("dependency-aws-runtime-debug"), "{output}");
         assert!(!output.contains("dependency-aws-sigv4-debug"), "{output}");
     }
@@ -470,7 +469,7 @@ mod tests {
         ] {
             let output = emitted_under(&build_log_filter(&logging(level, &[])));
             assert!(
-                output.contains("dependency-postgres-debug"),
+                output.contains("dependency-aws-sigv4-debug"),
                 "{level}: {output}"
             );
             assert!(
@@ -490,7 +489,7 @@ mod tests {
         ] {
             let output = emitted_under(&build_log_filter(&logging(level, &[])));
             assert!(
-                !output.contains("dependency-postgres-debug"),
+                !output.contains("dependency-aws-sigv4-debug"),
                 "{level}: {output}"
             );
         }

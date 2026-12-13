@@ -135,9 +135,23 @@ pub fn validate_external_provider_config(config: &serde_json::Value) -> Result<(
             "extra_request_body",
             "enforced_request_body",
             "api_key",
+            "api_key_ref",
         ],
-        "anthropic" => &["backend", "base_url", "version", "model_name", "api_key"],
-        "gemini" | "typesafe" => &["backend", "base_url", "model_name", "api_key"],
+        "anthropic" => &[
+            "backend",
+            "base_url",
+            "version",
+            "model_name",
+            "api_key",
+            "api_key_ref",
+        ],
+        "gemini" | "typesafe" => &[
+            "backend",
+            "base_url",
+            "model_name",
+            "api_key",
+            "api_key_ref",
+        ],
         _ => return Err("unsupported external provider backend"),
     };
     if config
@@ -151,6 +165,18 @@ pub fn validate_external_provider_config(config: &serde_json::Value) -> Result<(
         .is_some_and(|value| !value.is_null() && !value.is_string())
     {
         return Err("external provider config api_key must be a string or null");
+    }
+    // `api_key_ref` is accepted but not yet resolved; it names a key held elsewhere.
+    // It may coexist with `api_key` so refs can be set before stored keys are removed.
+    if let Some(key_ref) = config.get("api_key_ref").filter(|v| !v.is_null()) {
+        let valid = key_ref.as_str().is_some_and(|r| {
+            (1..=64).contains(&r.len())
+                && r.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        });
+        if !valid {
+            return Err("external provider config api_key_ref must be 1-64 chars of [a-z0-9-]");
+        }
     }
 
     if let Some(enforced) = config.get("enforced_request_body").filter(|v| !v.is_null()) {
@@ -178,6 +204,10 @@ pub fn validate_external_provider_config(config: &serde_json::Value) -> Result<(
         .as_object_mut()
         .expect("backend config was constructed from an object")
         .remove("api_key");
+    backend_config
+        .as_object_mut()
+        .expect("backend config was constructed from an object")
+        .remove("api_key_ref");
     serde_json::from_value::<ProviderConfig>(backend_config)
         .map_err(|_| "external provider config does not match the backend schema")?;
 

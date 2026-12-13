@@ -420,7 +420,7 @@ async fn no_nonce_cache_does_not_serve_a_source_disabled_after_caching() {
             .with_tier(ProviderTier::Attested3p)
             .with_provider_source(ProviderSource::Chutes),
     );
-    pool.register_pinned_secondary_provider(MODEL.to_string(), chutes, None)
+    pool.register_pinned_provider(MODEL.to_string(), chutes, None)
         .await;
     let disabled = pool.attested_3p_disabled();
 

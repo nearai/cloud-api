@@ -167,7 +167,6 @@ pub async fn systemone(
             request,
             body_hash.hash.clone(),
             encryption.model_pub_key.as_deref(),
-            !api_key.organization.fallback_enabled(),
             long_context_allowed,
         ))
         .await

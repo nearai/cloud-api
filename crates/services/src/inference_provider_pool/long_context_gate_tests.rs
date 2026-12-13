@@ -458,7 +458,7 @@ async fn systemone_never_reaches_the_long_tier_when_restricted() {
         .unwrap();
 
         let result = pool
-            .systemone_with_attribution(request, "h".into(), None, false, long_context_allowed)
+            .systemone_with_attribution(request, "h".into(), None, long_context_allowed)
             .await;
 
         assert!(result.is_err());
@@ -593,7 +593,7 @@ async fn oversized_systemone_request_is_rejected_when_restricted() {
     );
 
     match pool
-        .systemone_with_attribution(oversized, "h".into(), None, false, false)
+        .systemone_with_attribution(oversized, "h".into(), None, false)
         .await
     {
         Err(CompletionError::HttpError {

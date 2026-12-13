@@ -2290,7 +2290,6 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
         let routing_hints = super::inference_provider_pool::ChatRoutingHints {
             prefix_hash: Some(compute_prefix_hash(&chat_params.messages)),
             estimated_tokens: Some(estimate_text_input_tokens(&chat_params)),
-            fallback_disabled: !request.fallback_enabled,
             request_priority: chat_params.request_priority,
             long_context_allowed,
         };
@@ -2533,7 +2532,6 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
                 chat_params,
                 request.body_hash.clone(),
                 super::inference_provider_pool::ChatRoutingHints {
-                    fallback_disabled: !request.fallback_enabled,
                     request_priority,
                     long_context_allowed,
                     ..Default::default()

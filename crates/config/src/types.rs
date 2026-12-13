@@ -1395,77 +1395,10 @@ mod tests {
 
     #[test]
     #[serial]
-    fn chutes_models_parses_canonical_slug_pairs_and_bare_entries() {
-        // `canonical=upstream_id` pairs; a bare entry means canonical == slug.
-        // Surrounding whitespace is trimmed; empty/half-empty tokens dropped.
-        let parsed = parse_attested_3p_models(
-            "CHUTES_MODELS",
-            "zai-org/GLM-5.1-FP8=zai-org/GLM-5.1-TEE , moonshotai/Kimi-K2.6-TEE ,, =bad, alsobad=",
-        );
-
-        assert_eq!(
-            parsed,
-            vec![
-                AttestedThirdPartyModelEntry {
-                    canonical_id: "zai-org/GLM-5.1-FP8".to_string(),
-                    upstream_id: "zai-org/GLM-5.1-TEE".to_string(),
-                    max_context_tokens: None,
-                },
-                // Bare entry: canonical == slug.
-                AttestedThirdPartyModelEntry {
-                    canonical_id: "moonshotai/Kimi-K2.6-TEE".to_string(),
-                    upstream_id: "moonshotai/Kimi-K2.6-TEE".to_string(),
-                    max_context_tokens: None,
-                },
-            ],
-            "pairs split on '='; bare => canonical==slug; empty/half-empty tokens dropped"
-        );
-    }
-
-    #[test]
-    fn chutes_models_parses_optional_max_context_suffix() {
-        let parsed = parse_attested_3p_models(
-            "CHUTES_MODELS",
-            "z-ai/glm-5.2=zai-org/GLM-5.2-TEE@1048576, bare/model@131072, weird/slug@notanumber",
-        );
-
-        assert_eq!(
-            parsed,
-            vec![
-                AttestedThirdPartyModelEntry {
-                    canonical_id: "z-ai/glm-5.2".to_string(),
-                    upstream_id: "zai-org/GLM-5.2-TEE".to_string(),
-                    max_context_tokens: Some(1_048_576),
-                },
-                // Bare entry: suffix stripped BEFORE canonical == slug.
-                AttestedThirdPartyModelEntry {
-                    canonical_id: "bare/model".to_string(),
-                    upstream_id: "bare/model".to_string(),
-                    max_context_tokens: Some(131_072),
-                },
-                // Unparseable suffix stays part of the slug (fail-open).
-                AttestedThirdPartyModelEntry {
-                    canonical_id: "weird/slug@notanumber".to_string(),
-                    upstream_id: "weird/slug@notanumber".to_string(),
-                    max_context_tokens: None,
-                },
-            ],
-        );
-    }
-
-    #[test]
-    fn chutes_models_empty_input_yields_no_entries() {
-        assert!(parse_attested_3p_models("CHUTES_MODELS", "").is_empty());
-    }
-
-    #[test]
-    #[serial]
-    fn attested_3p_models_and_keys_are_read_from_env() {
+    fn attested_3p_keys_are_read_from_env() {
         let vars = [
-            "CHUTES_MODELS",
             "CHUTES_API_KEY",
             "CHUTES_API_KEY_FILE",
-            "TINFOIL_MODELS",
             "TINFOIL_API_KEY",
             "TINFOIL_API_KEY_FILE",
         ];
@@ -1473,25 +1406,16 @@ mod tests {
         for v in vars {
             std::env::remove_var(v);
         }
-        std::env::set_var("CHUTES_MODELS", "z-ai/glm=zai-org/GLM-TEE@1048576");
         std::env::set_var("CHUTES_API_KEY", "cpk_SECRET");
-        std::env::set_var("TINFOIL_MODELS", "gpt-oss-120b@131072");
         std::env::set_var("TINFOIL_API_KEY", "tin-SECRET");
 
         let cfg = ExternalProvidersConfig::from_env();
-        assert_eq!(cfg.chutes_models.len(), 1);
-        assert_eq!(cfg.chutes_models[0].canonical_id, "z-ai/glm");
         assert_eq!(cfg.chutes_api_key.as_deref(), Some("cpk_SECRET"));
-        assert_eq!(cfg.tinfoil_models.len(), 1);
-        assert_eq!(cfg.tinfoil_models[0].canonical_id, "gpt-oss-120b");
-        assert_eq!(cfg.tinfoil_models[0].max_context_tokens, Some(131_072));
         assert_eq!(cfg.tinfoil_api_key.as_deref(), Some("tin-SECRET"));
 
-        // Unset -> empty (the `unwrap_or_default` wiring) and empty key -> None.
-        std::env::remove_var("TINFOIL_MODELS");
+        // An empty key reads as unset.
         std::env::set_var("TINFOIL_API_KEY", "");
         let cfg = ExternalProvidersConfig::from_env();
-        assert!(cfg.tinfoil_models.is_empty());
         assert_eq!(cfg.tinfoil_api_key, None);
 
         for (v, prev) in vars.iter().zip(previous) {
@@ -1500,51 +1424,6 @@ mod tests {
                 None => std::env::remove_var(v),
             }
         }
-    }
-
-    #[test]
-    fn chutes_models_dedup_duplicate_canonical_ids_first_wins() {
-        // Duplicate canonical id (even with a different slug) is dropped so a
-        // misconfig can't register redundant fallback providers — first wins.
-        let parsed = parse_attested_3p_models(
-            "CHUTES_MODELS",
-            "zai-org/GLM-5.1-FP8=zai-org/GLM-5.1-TEE,zai-org/GLM-5.1-FP8=zai-org/GLM-5-TEE,other/model",
-        );
-
-        assert_eq!(
-            parsed,
-            vec![
-                AttestedThirdPartyModelEntry {
-                    canonical_id: "zai-org/GLM-5.1-FP8".to_string(),
-                    upstream_id: "zai-org/GLM-5.1-TEE".to_string(),
-                    max_context_tokens: None,
-                },
-                AttestedThirdPartyModelEntry {
-                    canonical_id: "other/model".to_string(),
-                    upstream_id: "other/model".to_string(),
-                    max_context_tokens: None,
-                },
-            ],
-            "duplicate canonical id dropped (first wins); the second slug is ignored"
-        );
-    }
-
-    #[test]
-    fn parse_attested_3p_models_reads_ctx_and_bare_entries() {
-        let v = parse_attested_3p_models(
-            "TINFOIL_MODELS",
-            "z-ai/glm-5.3=glm-5-3@1048576, gpt-oss-120b@131072",
-        );
-        assert_eq!(
-            v[0],
-            AttestedThirdPartyModelEntry {
-                canonical_id: "z-ai/glm-5.3".into(),
-                upstream_id: "glm-5-3".into(),
-                max_context_tokens: Some(1_048_576),
-            }
-        );
-        assert_eq!(v[1].canonical_id, "gpt-oss-120b");
-        assert_eq!(v[1].max_context_tokens, Some(131_072));
     }
 
     #[test]
@@ -1678,94 +1557,6 @@ mod tests {
     }
 }
 
-/// One attested third-party model to register, parsed from a single
-/// `CHUTES_MODELS` / `TINFOIL_MODELS` token.
-///
-/// The token is `canonical_id=upstream_id` (e.g. `zai-org/GLM-5.1-FP8=zai-org/GLM-5.1-TEE`),
-/// or a bare `name` meaning `canonical_id == upstream_id`. We deliberately keep
-/// the two ids distinct: the **canonical id** is what we expose in `/v1/models`
-/// and route under (the NEAR-served id when NEAR also serves the model, else the
-/// OpenRouter id) — never the provider's internal id; the **upstream id** is the
-/// internal upstream identity we send to the provider (Chutes: the chute slug,
-/// resolved to a `chute_id`; Tinfoil: the upstream model name).
-///
-/// The upstream side takes an optional `@<max_context_tokens>` suffix (e.g.
-/// `z-ai/glm-5.2=zai-org/GLM-5.2-TEE@1048576`) declaring the upstream model's
-/// context window, so the pool's context-length routing knows whether the
-/// provider can take a long request. Unset means "no declared limit" (today's
-/// behavior: the provider is never filtered by size).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AttestedThirdPartyModelEntry {
-    /// User-facing / catalog model id (e.g. `zai-org/GLM-5.1-FP8`).
-    pub canonical_id: String,
-    /// Upstream id sent to the provider (Chutes: chute slug, e.g.
-    /// `zai-org/GLM-5.1-TEE`; Tinfoil: upstream model name).
-    pub upstream_id: String,
-    /// Declared context window of the upstream model (`@<n>` suffix), if any.
-    pub max_context_tokens: Option<u32>,
-}
-
-/// Parse a comma-separated `canonical_id=upstream_id[@ctx]` model list
-/// (`CHUTES_MODELS` / `TINFOIL_MODELS`); `var` is only used in warnings.
-///
-/// A bare token means `canonical_id == upstream_id`. Drop tokens missing either
-/// side, and dedup by canonical id (first wins) so a misconfig can't register
-/// duplicate fallback providers that every refresh would re-attach.
-pub fn parse_attested_3p_models(var: &str, raw: &str) -> Vec<AttestedThirdPartyModelEntry> {
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut entries: Vec<AttestedThirdPartyModelEntry> = Vec::new();
-    for tok in raw.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
-        // Optional `@<max_context_tokens>` suffix on the upstream side. A
-        // suffix that doesn't parse as a number is treated as part of
-        // the id (fail-open: no declared limit) rather than dropped.
-        let split_ctx = |slug: &str| -> (String, Option<u32>) {
-            match slug.rsplit_once('@') {
-                Some((base, ctx)) => match ctx.trim().parse::<u32>() {
-                    Ok(n) if !base.trim().is_empty() => (base.trim().to_string(), Some(n)),
-                    _ => (slug.to_string(), None),
-                },
-                None => (slug.to_string(), None),
-            }
-        };
-        let entry = match tok.split_once('=') {
-            Some((canonical, slug)) => {
-                let (upstream_id, max_context_tokens) = split_ctx(slug.trim());
-                AttestedThirdPartyModelEntry {
-                    canonical_id: canonical.trim().to_string(),
-                    upstream_id,
-                    max_context_tokens,
-                }
-            }
-            None => {
-                let (upstream_id, max_context_tokens) = split_ctx(tok);
-                AttestedThirdPartyModelEntry {
-                    canonical_id: upstream_id.clone(),
-                    upstream_id,
-                    max_context_tokens,
-                }
-            }
-        };
-        if entry.canonical_id.is_empty() || entry.upstream_id.is_empty() {
-            continue;
-        }
-        if !seen.insert(entry.canonical_id.clone()) {
-            // `eprintln!` (not `tracing::warn!`) on purpose: the `config`
-            // crate has no `tracing` dependency, and `from_env` runs during
-            // startup config parsing — potentially before the tracing
-            // subscriber is installed, where a `tracing::warn!` would be
-            // dropped. stderr is always captured by the container log
-            // pipeline. Consistent with the sibling CHUTES_API_KEY_FILE warn.
-            eprintln!(
-                "WARN: duplicate {var} canonical id '{}' ignored (first wins)",
-                entry.canonical_id
-            );
-            continue;
-        }
-        entries.push(entry);
-    }
-    entries
-}
-
 /// External providers configuration for third-party AI providers
 /// API keys are loaded from environment variables or secret files.
 ///
@@ -1797,15 +1588,8 @@ pub struct ExternalProvidersConfig {
     pub enable_chutes: bool,
     /// Chutes API key (`cpk_...`), from `CHUTES_API_KEY[_FILE]`. A secret.
     pub chutes_api_key: Option<String>,
-    /// Chutes models to register, from `CHUTES_MODELS` (comma-separated
-    /// `canonical_id=upstream_id` pairs; a bare entry means the two are equal).
-    /// See [`AttestedThirdPartyModelEntry`].
-    pub chutes_models: Vec<AttestedThirdPartyModelEntry>,
     /// Tinfoil API key, from `TINFOIL_API_KEY[_FILE]`. A secret.
     pub tinfoil_api_key: Option<String>,
-    /// Tinfoil models, from `TINFOIL_MODELS` (same token grammar as
-    /// `CHUTES_MODELS`). Ids are reserved fail-closed whenever non-empty.
-    pub tinfoil_models: Vec<AttestedThirdPartyModelEntry>,
     /// Expose Chutes **streaming** as an attested path (`CHUTES_ENABLE_STREAMING`,
     /// default off). Off because Chutes' stream protocol has no authenticated
     /// frame sequence numbers, so an on-path gateway could drop/reorder frames
@@ -1835,9 +1619,7 @@ impl std::fmt::Debug for ExternalProvidersConfig {
             refresh_interval_secs,
             enable_chutes,
             chutes_api_key,
-            chutes_models,
             tinfoil_api_key,
-            tinfoil_models,
             chutes_enable_streaming,
             pccs_url,
         } = self;
@@ -1852,9 +1634,7 @@ impl std::fmt::Debug for ExternalProvidersConfig {
             .field("refresh_interval_secs", refresh_interval_secs)
             .field("enable_chutes", enable_chutes)
             .field("chutes_api_key", &redact(chutes_api_key))
-            .field("chutes_models", chutes_models)
             .field("tinfoil_api_key", &redact(tinfoil_api_key))
-            .field("tinfoil_models", tinfoil_models)
             .field("chutes_enable_streaming", chutes_enable_streaming)
             .field("pccs_url", pccs_url)
             .finish()
@@ -1967,15 +1747,7 @@ impl ExternalProvidersConfig {
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
         let chutes_api_key = read_secret_env("CHUTES_API_KEY_FILE", "CHUTES_API_KEY");
-        let chutes_models = parse_attested_3p_models(
-            "CHUTES_MODELS",
-            &env::var("CHUTES_MODELS").unwrap_or_default(),
-        );
         let tinfoil_api_key = read_secret_env("TINFOIL_API_KEY_FILE", "TINFOIL_API_KEY");
-        let tinfoil_models = parse_attested_3p_models(
-            "TINFOIL_MODELS",
-            &env::var("TINFOIL_MODELS").unwrap_or_default(),
-        );
         let chutes_enable_streaming = env::var("CHUTES_ENABLE_STREAMING")
             .ok()
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -1993,9 +1765,7 @@ impl ExternalProvidersConfig {
             refresh_interval_secs,
             enable_chutes,
             chutes_api_key,
-            chutes_models,
             tinfoil_api_key,
-            tinfoil_models,
             chutes_enable_streaming,
             pccs_url,
         }

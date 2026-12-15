@@ -1108,6 +1108,38 @@ fn finish_chunk_with_empty_delta_drains_tool_call_arguments_in_place() {
 }
 
 #[test]
+fn provider_client_errors_replace_python_object_reprs() {
+    let message = "Invalid data <Buffer object at 0x7f1234567890>";
+    for status in [400, 404, 422, 429] {
+        let (code, _, detail) =
+            super::embeddings::classify_provider_error_with(status, message.into(), "Failed");
+        assert_eq!(code.as_u16(), status);
+        assert_eq!(detail, "Invalid data <object>");
+    }
+    let (_, _, detail) = super::embeddings::classify_rerank_or_score_provider_error(
+        false,
+        421,
+        message.into(),
+        "Failed",
+    );
+    assert_eq!(detail, "Invalid data <object>");
+}
+
+#[test]
+fn sse_error_frame_sanitizes_provider_details() {
+    let frame = sse_error_frame(&inference_providers::CompletionError::HttpError {
+        status_code: 400,
+        message: "Invalid <function <lambda> at 0x7f1234567890> from https://example.test/clip at 192.0.2.1:8000".into(),
+        is_external: false,
+    });
+    let payload: serde_json::Value = serde_json::from_slice(&frame[b"data: ".len()..]).unwrap();
+    assert_eq!(
+        payload["error"]["message"],
+        "HTTP error 400: Invalid <object> from [URL_REDACTED] at [IP_REDACTED]"
+    );
+}
+
+#[test]
 fn test_classify_provider_error_404_surfaces_message() {
     let (status, error_type, message) =
         classify_provider_error(404, "model 'foo' not found".to_string());

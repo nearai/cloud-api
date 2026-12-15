@@ -132,9 +132,57 @@ pub fn requested_input_modalities(messages: &[Message]) -> Vec<&'static str> {
     out
 }
 
-/// Modalities refused up front when the catalog does not declare them. Only
-/// `video` for now: no chat model on our stack serves it and every engine
-/// answers it with an error, so an undeclared video part can only fail.
+/// Embedding inputs and messages can mix typed content parts and direct media fields.
+pub(crate) fn requested_embedding_input_modalities(
+    input: &Value,
+) -> Result<Vec<&'static str>, &'static str> {
+    fn visit(
+        value: &Value,
+        depth: usize,
+        requested: &mut Vec<&'static str>,
+    ) -> Result<(), &'static str> {
+        if depth >= 16 && (value.is_array() || value.is_object()) {
+            return Err("Embedding input exceeds the maximum nesting depth of 16.");
+        }
+        match value {
+            Value::Array(items) => {
+                for item in items {
+                    visit(item, depth + 1, requested)?;
+                }
+            }
+            Value::Object(fields) => {
+                let kind = fields.get("type").and_then(Value::as_str);
+                let has = |key: &str| fields.get(key).is_some_and(|v| !v.is_null());
+                let video =
+                    matches!(kind, Some("video_url" | "video")) || has("video_url") || has("video");
+                let image = matches!(kind, Some("image_url" | "input_image" | "image"))
+                    || has("image_url")
+                    || has("input_image")
+                    || has("image");
+                let audio = matches!(kind, Some("audio_url" | "input_audio" | "audio"))
+                    || has("audio_url")
+                    || has("input_audio");
+                for (modality, present) in [("video", video), ("image", image), ("audio", audio)] {
+                    if present && !requested.contains(&modality) {
+                        requested.push(modality);
+                    }
+                }
+                for field in fields.values() {
+                    visit(field, depth + 1, requested)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    let mut requested = Vec::new();
+    visit(input, 0, &mut requested)?;
+    Ok(requested)
+}
+
+/// Chat and embeddings reject undeclared input modalities on this list before
+/// dispatch. Only `video` is gated for now because our models do not serve it.
 /// `audio` and `file` are real plumbed chat paths (`convert_part_to_vllm`
 /// turns `input_audio` into an `audio_url` for omni models) and their catalog
 /// declarations have not been audited; `text` and `image` likewise stay
@@ -3796,6 +3844,7 @@ mod credit_type_tests {
 #[cfg(test)]
 mod input_modality_tests {
     use crate::models::*;
+    use serde_json::json;
 
     fn msg(content: Option<MessageContent>) -> Message {
         Message {
@@ -3844,6 +3893,83 @@ mod input_modality_tests {
             requested_input_modalities(&messages),
             vec!["text", "image", "video", "audio", "file"]
         );
+    }
+
+    #[test]
+    fn embedding_video_inputs_follow_the_catalog() {
+        let text = ["text".to_string()];
+        let video = ["VIDEO".to_string()];
+        for input in [
+            json!([{"text": "caption", "video": "clip"}]),
+            json!({"video_url": {"url": "clip"}}),
+            json!([{"type": "video"}]),
+            json!([{"role": "user", "content": [{"type": "video_url"}]}]),
+            json!({"messages": [{"role": "user", "content": [
+                {"type": "video_url", "video_url": {"url": "clip"}}
+            ]}]}),
+        ] {
+            let requested = requested_embedding_input_modalities(&input).unwrap();
+            assert_eq!(
+                unsupported_input_modality(&requested, Some(&text)),
+                Some("video")
+            );
+            assert_eq!(unsupported_input_modality(&requested, Some(&video)), None);
+            assert_eq!(unsupported_input_modality(&requested, None), None);
+            assert_eq!(unsupported_input_modality(&requested, Some(&[])), None);
+        }
+    }
+
+    #[test]
+    fn embedding_text_tokens_and_images_are_allowed() {
+        for input in [
+            json!("video_url"),
+            json!(["text", "video"]),
+            json!([1, 2]),
+            json!([[1, 2], [3]]),
+            json!([{"text": "caption", "image": "image"}]),
+            json!({"text": "hi", "image": "x", "video": null}),
+            json!({"type": "text", "text": "x", "video_url": null}),
+            json!({"content": [{"type": "image_url", "image_url": {"url": "image"}}]}),
+        ] {
+            let requested = requested_embedding_input_modalities(&input).unwrap();
+            assert_eq!(
+                unsupported_input_modality(&requested, Some(&["text".into()])),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn embedding_media_parts_and_fields_are_detected_independently() {
+        for (key, modality) in [
+            ("image_url", "image"),
+            ("input_image", "image"),
+            ("image", "image"),
+            ("audio_url", "audio"),
+            ("input_audio", "audio"),
+        ] {
+            for part in [json!({"type": key}), json!({(key): "x"})] {
+                assert_eq!(
+                    requested_embedding_input_modalities(&part).unwrap(),
+                    [modality]
+                );
+            }
+            assert!(requested_embedding_input_modalities(&json!({(key): null}))
+                .unwrap()
+                .is_empty());
+        }
+        let mixed = json!([{"image": "x", "type": "audio"}, {"type": "image_url"}]);
+        assert_eq!(
+            requested_embedding_input_modalities(&mixed).unwrap(),
+            ["image", "audio"]
+        );
+    }
+
+    #[test]
+    fn embedding_input_accepts_up_to_sixteen_nested_containers() {
+        let input = (0..16).fold(json!("text"), |v, _| json!([v]));
+        assert!(requested_embedding_input_modalities(&input).is_ok());
+        assert!(requested_embedding_input_modalities(&json!({"video": input})).is_err());
     }
 
     #[test]

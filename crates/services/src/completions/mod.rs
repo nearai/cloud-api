@@ -5,7 +5,7 @@ mod tool_results;
 
 use crate::attestation::ports::AttestationServiceTrait;
 use crate::attestation::STREAM_SIGNATURE_STORE_TIMEOUT;
-use crate::inference_provider_pool::InferenceProviderPool;
+use crate::inference_provider_pool::{scrub_python_object_reprs, InferenceProviderPool};
 use crate::models::ModelsRepository;
 use crate::responses::models::ResponseId;
 use crate::usage::{
@@ -1637,12 +1637,12 @@ impl CompletionServiceImpl {
                 // 400 Bad Request = invalid params (context too long, bad format, etc.)
                 (400, _) => {
                     tracing::warn!(%organization_id, model, status_code, "Client error during {}", operation);
-                    ports::CompletionError::InvalidParams(message.clone())
+                    ports::CompletionError::InvalidParams(scrub_python_object_reprs(message))
                 }
                 // 413 Payload Too Large = client sent too much data
                 (413, _) => {
                     tracing::warn!(%organization_id, model, status_code, "Payload too large during {}", operation);
-                    ports::CompletionError::InvalidParams(message.clone())
+                    ports::CompletionError::InvalidParams(scrub_python_object_reprs(message))
                 }
                 // 422 Unprocessable Entity = invalid request content
                 (422, _) => {
@@ -1653,7 +1653,7 @@ impl CompletionServiceImpl {
                         "Unprocessable entity during {}",
                         operation
                     );
-                    ports::CompletionError::InvalidParams(message.clone())
+                    ports::CompletionError::InvalidParams(scrub_python_object_reprs(message))
                 }
                 // 429 Too Many Requests = rate limited
                 (429, _) => {
@@ -1701,7 +1701,7 @@ impl CompletionServiceImpl {
                 // 404 from vLLM = model not found in our infrastructure
                 (404, false) => {
                     tracing::warn!(%organization_id, model, status_code, "Not found during {}", operation);
-                    ports::CompletionError::InvalidModel(message.clone())
+                    ports::CompletionError::InvalidModel(scrub_python_object_reprs(message))
                 }
                 // 408 Request Timeout = provider timed out
                 (408, _) => {
@@ -1782,7 +1782,7 @@ impl CompletionServiceImpl {
                     tracing::warn!(%organization_id, model, status_code, "Provider error during {}", operation);
                     ports::CompletionError::ProviderError {
                         status_code: *status_code,
-                        message: message.clone(),
+                        message: scrub_python_object_reprs(message),
                     }
                 }
             },
@@ -1823,11 +1823,11 @@ impl CompletionServiceImpl {
                     "E2EE v4 replay nonce rejected during {}",
                     operation
                 );
-                ports::CompletionError::E2eeReplay(msg.clone())
+                ports::CompletionError::E2eeReplay(scrub_python_object_reprs(msg))
             }
             inference_providers::CompletionError::CompletionError(msg) => {
                 if msg.contains("not found in any configured provider") {
-                    ports::CompletionError::InvalidModel(msg.clone())
+                    ports::CompletionError::InvalidModel(scrub_python_object_reprs(msg))
                 } else {
                     tracing::error!(
                         %organization_id,
@@ -5094,6 +5094,24 @@ mod tests {
     }
 
     #[test]
+    fn provider_error_mapping_replaces_python_object_reprs() {
+        for status_code in [400, 404, 413, 415, 422] {
+            let error = inference_providers::CompletionError::HttpError {
+                status_code,
+                message: "Invalid data <Buffer object at 0x7f1234567890>".into(),
+                is_external: false,
+            };
+            let result = CompletionServiceImpl::map_provider_error(
+                "test-model",
+                &error,
+                "test",
+                Uuid::nil(),
+            );
+            assert!(result.to_string().ends_with("Invalid data <object>"));
+        }
+    }
+
+    #[test]
     fn test_map_provider_error_400_preserves_message() {
         let error = inference_providers::CompletionError::HttpError {
             status_code: 400,
@@ -5394,7 +5412,7 @@ mod tests {
         // that URL-redaction would strip.
         let error = inference_providers::CompletionError::ClientMediaError(
             "HTTP error 500: 404, message='Not Found', url='https://x/y.jpg': \
-             cannot identify image file <_io.BytesIO>"
+             cannot identify image file <Buffer>"
                 .to_string(),
         );
         let result =
@@ -5402,7 +5420,7 @@ mod tests {
         match result {
             ports::CompletionError::InvalidParams(out) => {
                 assert!(
-                    !out.contains("BytesIO") && !out.contains("http") && !out.contains("y.jpg"),
+                    !out.contains("Buffer") && !out.contains("http") && !out.contains("y.jpg"),
                     "must not echo carried provider body, got: {}",
                     out
                 );

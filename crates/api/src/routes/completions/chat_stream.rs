@@ -1,4 +1,5 @@
 use super::*;
+use services::inference_provider_pool::InferenceProviderPool;
 
 /// Returns a safe-to-log category string for a stream-level completion error.
 pub(super) fn completion_stream_error_category(
@@ -55,7 +56,7 @@ pub(super) fn completion_stream_error_openai_type(
 pub(super) fn sse_error_frame(e: &inference_providers::CompletionError) -> Bytes {
     let payload = serde_json::json!({
         "error": {
-            "message": e.to_string(),
+            "message": InferenceProviderPool::sanitize_error_message(&e.to_string()),
             "type": completion_stream_error_openai_type(e),
         }
     });

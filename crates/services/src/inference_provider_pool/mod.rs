@@ -95,6 +95,16 @@ pub use provider_attribution::{
 
 type InferenceProviderTrait = dyn InferenceProvider + Send + Sync;
 
+/// Replace Python object representations in provider errors while retaining the surrounding text.
+pub fn scrub_python_object_reprs(message: &str) -> String {
+    static OBJECT_REPR: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        // The pattern is a fixed literal exercised by the message sanitizer tests.
+        Regex::new(r"<(?:[^<>]|<[^<>]*>)+\s+at\s+0x[0-9a-fA-F]+>")
+            .expect("valid Python object repr pattern")
+    });
+    OBJECT_REPR.replace_all(message, "<object>").into_owned()
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BackendModelMetadata {
     pub context_length: Option<i32>,
@@ -3415,8 +3425,8 @@ impl InferenceProviderPool {
     }
 
     /// Sanitize error message by removing sensitive information like IP addresses, URLs, and internal details
-    fn sanitize_error_message(error: &str) -> String {
-        let mut sanitized = error.to_string();
+    pub fn sanitize_error_message(error: &str) -> String {
+        let mut sanitized = scrub_python_object_reprs(error);
 
         // Remove URLs (http://..., https://...)
         let url_regex = Regex::new(r"https?://[^\s)]+").unwrap();
@@ -9052,7 +9062,7 @@ mod tests {
         assert_eq!(
             InferenceProviderPool::classify_retry_decision(&CompletionError::HttpError {
                 status_code: 500,
-                message: "Internal server error: An exception occurred while loading IMAGE data at index 0: Error while loading data ...: cannot identify image file <_io.BytesIO object at 0x7f151d152b10>".to_string(),
+                message: "Internal server error: An exception occurred while loading IMAGE data at index 0: Error while loading data ...: cannot identify image file <Buffer object at 0x7f1234567890>".to_string(),
                 is_external: false,
             }),
             "non_retryable_client_media_error",
@@ -9323,6 +9333,17 @@ mod tests {
                 is_external: false,
             } if message == stale_code
         ));
+    }
+
+    #[test]
+    fn sanitized_messages_replace_only_python_object_reprs() {
+        let message =
+            "Input <Buffer object at 0x7f1234567890>, <function <lambda> at 0x7f1234567890>, \
+                       <Item  at\t0xAbC>, <label> and 0x123";
+        assert_eq!(
+            InferenceProviderPool::sanitize_error_message(message),
+            "Input <object>, <object>, <object>, <label> and 0x123"
+        );
     }
 
     #[test]
@@ -11386,7 +11407,7 @@ mod tests {
             ),
             (
                 500,
-                "cannot identify image file <_io.BytesIO PROVIDER_BODY_SENTINEL>",
+                "cannot identify image file <Buffer PROVIDER_BODY_SENTINEL>",
                 400,
                 "Client media-fetch failure",
             ),
@@ -11505,7 +11526,7 @@ mod tests {
                             status_code: 500,
                             message: "Internal server error: An exception occurred \
                                       while loading IMAGE data at index 0: cannot \
-                                      identify image file <_io.BytesIO ...>"
+                                      identify image file <Buffer ...>"
                                 .to_string(),
                             is_external: false,
                         })

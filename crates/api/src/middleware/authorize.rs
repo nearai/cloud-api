@@ -470,8 +470,9 @@ impl AdmitTask {
 }
 
 /// The response a denial gives the caller: the status and text cloud-api gave for the same
-/// case before admission decided it, with the platform's retry hint where it gave one. The
-/// contract's own text ([`ErrorCode::message`]) is not shown: no code's text is today's.
+/// case before admission decided it, with the platform's retry hint where it gave one, except
+/// `InsufficientBudget`, whose text explains that the request's worst-case cost exceeds the
+/// remaining balance. The contract's own text ([`ErrorCode::message`]) is not shown.
 fn refusal(denial: &AdmitDenied, input: &AdmitInput, request_id: Uuid) -> AuthRejection {
     let retry = retry_after_secs(denial);
     match denial.code {
@@ -488,7 +489,7 @@ fn refusal(denial: &AdmitDenied, input: &AdmitInput, request_id: Uuid) -> AuthRe
         ),
         ErrorCode::InsufficientBudget => AuthRejection::new(
             StatusCode::PAYMENT_REQUIRED,
-            "Credit limit exceeded. Please purchase more credits.",
+            "This request could cost more than your remaining credit balance allows. Lower the maximum output tokens, wait for in-flight requests and pending usage to settle, or add credits.",
             "insufficient_credits",
         ),
         ErrorCode::LimitZero => AuthRejection::new(

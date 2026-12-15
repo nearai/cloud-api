@@ -80,6 +80,88 @@ async fn a_text_completion_is_metered_like_a_chat_completion() {
 }
 
 #[tokio::test]
+async fn embeddings_check_video_support_before_dispatch() {
+    use crate::usage_routes::EMBEDDING;
+
+    let mut text = CatalogModelFixture::listed(EMBEDDING, 1_000, 0);
+    text.input_modalities = Some(vec!["text".into(), "image".into()]);
+    let mut video = CatalogModelFixture::listed(MODEL, 1_000, 0);
+    video.input_modalities = Some(vec!["video".into()]);
+    let stack = Stack::start_with(StackOptions {
+        models: vec![text, video],
+        ..StackOptions::default()
+    })
+    .await;
+    let (key, _) = stack.tenant("embedding-input").await;
+    let post = |model: &str, input: &Value| {
+        stack.post_once(
+            &key,
+            "/v1/embeddings",
+            json!({"model": model, "input": input}),
+        )
+    };
+    let inputs = [
+        json!([{"text": "caption", "video": "clip"}]),
+        json!([{"content": [{"type": "video_url", "video_url": {"url": "clip"}}]}]),
+    ];
+    let messages = json!([{"role": "user", "content": [
+        {"type": "video_url", "video_url": {"url": "clip"}}
+    ]}]);
+    let rejected = [
+        (json!({"model": EMBEDDING, "input": inputs[0]}), "input"),
+        (json!({"model": EMBEDDING, "input": inputs[1]}), "input"),
+        (
+            json!({"model": EMBEDDING, "messages": messages}),
+            "messages",
+        ),
+        (
+            json!({"model": EMBEDDING, "input": "hi", "messages": messages}),
+            "messages",
+        ),
+    ];
+    for (body, param) in &rejected {
+        let response = stack.post_once(&key, "/v1/embeddings", body.clone()).await;
+        assert_eq!(response.status_code(), 400);
+        let error = &response.json::<Value>()["error"];
+        assert_eq!(error["type"], "invalid_request_error");
+        assert_eq!(error["param"], *param);
+        assert_eq!(
+            error["message"],
+            format!("Model '{EMBEDDING}' does not support video input. Supported input modalities: text, image.")
+        );
+    }
+    let deep = (0..17).fold(json!("text"), |v, _| json!([v]));
+    let response = post(EMBEDDING, &deep).await;
+    assert_eq!(response.status_code(), 400);
+    let error = &response.json::<Value>()["error"];
+    assert_eq!(error["type"], "invalid_request_error");
+    assert_eq!(error["param"], "input");
+    assert!(stack.provider.last_request_body("embeddings_raw").is_none());
+    let records = stack.published_exactly(rejected.len() + 1).await;
+    crate::records::assert_not_billed(&records);
+    for record in records {
+        assert_eq!(record["payload"]["admission"]["billed_attempts"], json!([]));
+    }
+
+    for (model, input) in [
+        (EMBEDDING, json!("text")),
+        (EMBEDDING, json!(["one", "two"])),
+        (EMBEDDING, json!([1, 2])),
+        (EMBEDDING, json!([{"text": "caption", "image": "image"}])),
+        (EMBEDDING, json!([{"text": "hi", "video": null}])),
+    ]
+    .into_iter()
+    .chain(inputs.into_iter().map(|input| (MODEL, input)))
+    {
+        post(model, &input).await.assert_status_ok();
+        assert_eq!(
+            stack.provider.last_request_body("embeddings_raw").unwrap()["input"],
+            input
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_model_the_catalog_does_not_list_is_400_on_the_model_param_and_costs_nothing() {
     let stack = Stack::start().await;
     let (key, _) = stack.tenant("nomodel").await;

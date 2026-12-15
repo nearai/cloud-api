@@ -1012,6 +1012,67 @@ fn estimate_input_tokens(params: &inference_providers::ChatCompletionParams) -> 
     .unwrap_or(u32::MAX)
 }
 
+fn is_ephemeral_replica_unavailable(status_code: u16, message: &str) -> bool {
+    matches!(status_code, 429 | 503)
+        && message
+            == inference_providers::attested::nearai::ephemeral::EPHEMERAL_REPLICA_UNAVAILABLE
+}
+
+fn is_model_not_found(message: &str) -> bool {
+    message.contains("not found in any configured provider")
+}
+
+/// Select the client-facing message for both completion responses and stream events.
+pub fn public_provider_error_message(
+    error: &inference_providers::CompletionError,
+    model: Option<&str>,
+) -> String {
+    use inference_providers::CompletionError as ProviderError;
+
+    const UNAVAILABLE: &str = "The model is currently unavailable. Please try again later.";
+    const MODEL_TIMEOUT: &str =
+        "The request timed out waiting for the model to respond. Please try again.";
+
+    match error {
+        ProviderError::Admission { message, .. } => message.clone(),
+        ProviderError::HttpError {
+            status_code,
+            message,
+            is_external,
+        } => match (*status_code, *is_external) {
+            (status, false) if is_ephemeral_replica_unavailable(status, message) => message.clone(),
+            (400 | 413 | 422, _) => InferenceProviderPool::sanitize_error_message(message),
+            (408, _) => "The request timed out. Please try again.".into(),
+            (429, _) => match model {
+                Some(model) => format!(
+                    "Rate limit exceeded by upstream provider for model '{model}'. Please retry with exponential backoff."
+                ),
+                None => "Rate limit exceeded by upstream provider. Please retry with exponential backoff.".into(),
+            },
+            (503, _) => "The service is temporarily overloaded. Please retry with exponential backoff.".into(),
+            (504, false) => MODEL_TIMEOUT.into(),
+            (401 | 403 | 407 | 500..=599, _) | (_, true) => UNAVAILABLE.into(),
+            (400..=499, false) => InferenceProviderPool::sanitize_error_message(message),
+            (_, false) => UNAVAILABLE.into(),
+        },
+        ProviderError::ClientMediaError(_) => {
+            "One or more image or video inputs could not be fetched or decoded. \
+             Ensure each URL is reachable and resolves to a valid image or video.".into()
+        }
+        ProviderError::NoPubKeyProvider(_) => {
+            "The encryption key is no longer valid. Please refresh your attestation report and retry.".into()
+        }
+        ProviderError::E2eeReplay(message) => InferenceProviderPool::sanitize_error_message(message),
+        ProviderError::CompletionError(message) if is_model_not_found(message) => {
+            InferenceProviderPool::sanitize_error_message(message)
+        }
+        ProviderError::CompletionError(_)
+        | ProviderError::InvalidResponse(_)
+        | ProviderError::Unknown(_) => UNAVAILABLE.into(),
+        ProviderError::Timeout { .. } => MODEL_TIMEOUT.into(),
+    }
+}
+
 impl CompletionServiceImpl {
     pub fn new(
         inference_provider_pool: Arc<InferenceProviderPool>,
@@ -1614,19 +1675,23 @@ impl CompletionServiceImpl {
         operation: &str,
         organization_id: Uuid,
     ) -> ports::CompletionError {
+        let public_message = public_provider_error_message(error, Some(model));
         match error {
-            inference_providers::CompletionError::Admission {
+            inference_providers::CompletionError::Admission { status_code, .. } => {
+                ports::CompletionError::Admission {
+                    status_code: *status_code,
+                    message: public_message,
+                }
+            }
+            inference_providers::CompletionError::HttpError {
                 status_code,
                 message,
-            } => ports::CompletionError::Admission {
-                status_code: *status_code,
-                message: message.clone(),
-            },
-            inference_providers::CompletionError::HttpError {
-                status_code, message, is_external: false,
-            } if matches!(status_code, 429 | 503)
-                && message == inference_providers::attested::nearai::ephemeral::EPHEMERAL_REPLICA_UNAVAILABLE => {
-                ports::CompletionError::ProviderError { status_code: *status_code, message: message.clone() }
+                is_external: false,
+            } if is_ephemeral_replica_unavailable(*status_code, message) => {
+                ports::CompletionError::ProviderError {
+                    status_code: *status_code,
+                    message: public_message,
+                }
             }
             inference_providers::CompletionError::HttpError {
                 status_code,
@@ -1637,12 +1702,12 @@ impl CompletionServiceImpl {
                 // 400 Bad Request = invalid params (context too long, bad format, etc.)
                 (400, _) => {
                     tracing::warn!(%organization_id, model, status_code, "Client error during {}", operation);
-                    ports::CompletionError::InvalidParams(message.clone())
+                    ports::CompletionError::InvalidParams(public_message)
                 }
                 // 413 Payload Too Large = client sent too much data
                 (413, _) => {
                     tracing::warn!(%organization_id, model, status_code, "Payload too large during {}", operation);
-                    ports::CompletionError::InvalidParams(message.clone())
+                    ports::CompletionError::InvalidParams(public_message)
                 }
                 // 422 Unprocessable Entity = invalid request content
                 (422, _) => {
@@ -1653,21 +1718,18 @@ impl CompletionServiceImpl {
                         "Unprocessable entity during {}",
                         operation
                     );
-                    ports::CompletionError::InvalidParams(message.clone())
+                    ports::CompletionError::InvalidParams(public_message)
                 }
                 // 429 Too Many Requests = rate limited
                 (429, _) => {
                     tracing::warn!(%organization_id, model, status_code, "Rate limited during {}", operation);
-                    ports::CompletionError::RateLimitExceeded(format!(
-                        "Rate limit exceeded by upstream provider for model '{}'. Please retry with exponential backoff.",
-                        model
-                    ))
+                    ports::CompletionError::RateLimitExceeded(public_message)
                 }
 
                 // --- Infrastructure errors that should be masked ---
 
-                // 401/403 = auth errors from our infrastructure — never leak details
-                (401 | 403, _) => {
+                // 401/403/407 = auth errors from our infrastructure — never leak details
+                (401 | 403 | 407, _) => {
                     tracing::error!(
                         %organization_id,
                         model,
@@ -1678,8 +1740,7 @@ impl CompletionServiceImpl {
                     );
                     ports::CompletionError::ProviderError {
                         status_code: 500,
-                        message: "The model is currently unavailable. Please try again later."
-                            .to_string(),
+                        message: public_message,
                     }
                 }
                 // 404 from external provider = provider can't serve the model, not client's fault
@@ -1694,14 +1755,13 @@ impl CompletionServiceImpl {
                     );
                     ports::CompletionError::ProviderError {
                         status_code: 502,
-                        message: "The model is currently unavailable. Please try again later."
-                            .to_string(),
+                        message: public_message,
                     }
                 }
                 // 404 from vLLM = model not found in our infrastructure
                 (404, false) => {
                     tracing::warn!(%organization_id, model, status_code, "Not found during {}", operation);
-                    ports::CompletionError::InvalidModel(message.clone())
+                    ports::CompletionError::InvalidModel(public_message)
                 }
                 // 408 Request Timeout = provider timed out
                 (408, _) => {
@@ -1715,7 +1775,7 @@ impl CompletionServiceImpl {
                     );
                     ports::CompletionError::ProviderError {
                         status_code: 504,
-                        message: "The request timed out. Please try again.".to_string(),
+                        message: public_message,
                     }
                 }
                 // 503 Service Unavailable = service overloaded
@@ -1727,9 +1787,7 @@ impl CompletionServiceImpl {
                         "Service overloaded during {}",
                         operation
                     );
-                    ports::CompletionError::ServiceOverloaded(
-                        "The service is temporarily overloaded. Please retry with exponential backoff.".to_string(),
-                    )
+                    ports::CompletionError::ServiceOverloaded(public_message)
                 }
                 // 504 Gateway Timeout = TTFB timeout waiting for our vLLM infrastructure
                 (504, false) => {
@@ -1742,7 +1800,7 @@ impl CompletionServiceImpl {
                     );
                     ports::CompletionError::ProviderError {
                         status_code: 504,
-                        message: "The request timed out waiting for the model to respond. Please try again.".to_string(),
+                        message: public_message,
                     }
                 }
                 // 5xx = provider error, use generic message
@@ -1757,8 +1815,7 @@ impl CompletionServiceImpl {
                     );
                     ports::CompletionError::ProviderError {
                         status_code: 502,
-                        message: "The model is currently unavailable. Please try again later."
-                            .to_string(),
+                        message: public_message,
                     }
                 }
                 // Any other external provider error = infrastructure problem, use generic message
@@ -1773,16 +1830,15 @@ impl CompletionServiceImpl {
                     );
                     ports::CompletionError::ProviderError {
                         status_code: 502,
-                        message: "The model is currently unavailable. Please try again later."
-                            .to_string(),
+                        message: public_message,
                     }
                 }
-                // Any other vLLM error = pass through status and message
+                // Preserve other internal provider status codes.
                 _ => {
                     tracing::warn!(%organization_id, model, status_code, "Provider error during {}", operation);
                     ports::CompletionError::ProviderError {
                         status_code: *status_code,
-                        message: message.clone(),
+                        message: public_message,
                     }
                 }
             },
@@ -1798,11 +1854,7 @@ impl CompletionServiceImpl {
                     "Client media fetch/decode error during {}",
                     operation
                 );
-                ports::CompletionError::InvalidParams(
-                    "One or more image or video inputs could not be fetched or decoded. \
-                     Ensure each URL is reachable and resolves to a valid image or video."
-                        .to_string(),
-                )
+                ports::CompletionError::InvalidParams(public_message)
             }
             inference_providers::CompletionError::NoPubKeyProvider(msg) => {
                 tracing::warn!(
@@ -1813,21 +1865,21 @@ impl CompletionServiceImpl {
                 );
                 ports::CompletionError::ProviderError {
                     status_code: 421,
-                    message: "The encryption key is no longer valid. Please refresh your attestation report and retry.".to_string(),
+                    message: public_message,
                 }
             }
-            inference_providers::CompletionError::E2eeReplay(msg) => {
+            inference_providers::CompletionError::E2eeReplay(_) => {
                 tracing::warn!(
                     %organization_id,
                     model,
                     "E2EE v4 replay nonce rejected during {}",
                     operation
                 );
-                ports::CompletionError::E2eeReplay(msg.clone())
+                ports::CompletionError::E2eeReplay(public_message)
             }
             inference_providers::CompletionError::CompletionError(msg) => {
-                if msg.contains("not found in any configured provider") {
-                    ports::CompletionError::InvalidModel(msg.clone())
+                if is_model_not_found(msg) {
+                    ports::CompletionError::InvalidModel(public_message)
                 } else {
                     tracing::error!(
                         %organization_id,
@@ -1838,8 +1890,7 @@ impl CompletionServiceImpl {
                     );
                     ports::CompletionError::ProviderError {
                         status_code: 502,
-                        message: "The model is currently unavailable. Please try again later."
-                            .to_string(),
+                        message: public_message,
                     }
                 }
             }
@@ -1853,8 +1904,7 @@ impl CompletionServiceImpl {
                 );
                 ports::CompletionError::ProviderError {
                     status_code: 502,
-                    message: "The model is currently unavailable. Please try again later."
-                        .to_string(),
+                    message: public_message,
                 }
             }
             inference_providers::CompletionError::Unknown(msg) => {
@@ -1867,8 +1917,7 @@ impl CompletionServiceImpl {
                 );
                 ports::CompletionError::ProviderError {
                     status_code: 502,
-                    message: "The model is currently unavailable. Please try again later."
-                        .to_string(),
+                    message: public_message,
                 }
             }
             inference_providers::CompletionError::Timeout {
@@ -1885,9 +1934,7 @@ impl CompletionServiceImpl {
                 );
                 ports::CompletionError::ProviderError {
                     status_code: 504,
-                    message:
-                        "The request timed out waiting for the model to respond. Please try again."
-                            .to_string(),
+                    message: public_message,
                 }
             }
         }
@@ -5094,6 +5141,24 @@ mod tests {
     }
 
     #[test]
+    fn provider_error_mapping_replaces_python_object_reprs() {
+        for status_code in [400, 404, 413, 415, 422] {
+            let error = inference_providers::CompletionError::HttpError {
+                status_code,
+                message: "Invalid data <Buffer object at 0x7f1234567890>".into(),
+                is_external: false,
+            };
+            let result = CompletionServiceImpl::map_provider_error(
+                "test-model",
+                &error,
+                "test",
+                Uuid::nil(),
+            );
+            assert!(result.to_string().ends_with("Invalid data <object>"));
+        }
+    }
+
+    #[test]
     fn test_map_provider_error_400_preserves_message() {
         let error = inference_providers::CompletionError::HttpError {
             status_code: 400,
@@ -5173,6 +5238,30 @@ mod tests {
                 assert!(
                     !message.contains("10.0.0.1"),
                     "Should not expose internal IPs"
+                );
+            }
+            other => panic!("Expected ProviderError, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_map_provider_error_407_masks_auth_details() {
+        let error = inference_providers::CompletionError::HttpError {
+            status_code: 407,
+            message: "Proxy authentication required for 10.0.0.1".to_string(),
+            is_external: false,
+        };
+        let result =
+            CompletionServiceImpl::map_provider_error("test-model", &error, "test", Uuid::nil());
+        match result {
+            ports::CompletionError::ProviderError {
+                status_code,
+                message,
+            } => {
+                assert_eq!(status_code, 500, "Proxy auth errors should map to 500");
+                assert_eq!(
+                    message,
+                    "The model is currently unavailable. Please try again later."
                 );
             }
             other => panic!("Expected ProviderError, got {:?}", other),
@@ -5394,7 +5483,7 @@ mod tests {
         // that URL-redaction would strip.
         let error = inference_providers::CompletionError::ClientMediaError(
             "HTTP error 500: 404, message='Not Found', url='https://x/y.jpg': \
-             cannot identify image file <_io.BytesIO>"
+             cannot identify image file <Buffer>"
                 .to_string(),
         );
         let result =
@@ -5402,7 +5491,7 @@ mod tests {
         match result {
             ports::CompletionError::InvalidParams(out) => {
                 assert!(
-                    !out.contains("BytesIO") && !out.contains("http") && !out.contains("y.jpg"),
+                    !out.contains("Buffer") && !out.contains("http") && !out.contains("y.jpg"),
                     "must not echo carried provider body, got: {}",
                     out
                 );

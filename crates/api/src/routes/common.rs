@@ -332,7 +332,7 @@ pub fn validate_encryption_headers_with_policy(
         return Err((
             StatusCode::BAD_REQUEST,
             ResponseJson(ErrorResponse::with_param(
-                "Ephemeral model keys are available only on Chat Completions".to_string(),
+                "Ephemeral model keys are unavailable on this route".to_string(),
                 "invalid_parameter".to_string(),
                 "X-Key-Mode".to_string(),
             )),
@@ -340,6 +340,31 @@ pub fn validate_encryption_headers_with_policy(
     }
 
     validate_chat_encryption_headers(headers, min_e2ee_version, metrics)
+}
+
+pub(super) fn validate_non_chat_v4_encryption_headers(
+    headers: &HeaderMap,
+    min_e2ee_version: u8,
+    metrics: Option<&dyn services::metrics::MetricsServiceTrait>,
+) -> Result<EncryptionHeaders, (StatusCode, ResponseJson<ErrorResponse>)> {
+    let parsed = validate_chat_encryption_headers(headers, min_e2ee_version, metrics)?;
+    if parsed.key_mode.is_some()
+        && !matches!(
+            parsed.signing_algo.as_deref(),
+            Some("ml-dsa-65" | "ml-dsa-87")
+        )
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            ResponseJson(ErrorResponse::with_param(
+                "This route requires ML-DSA for ephemeral keys".to_string(),
+                "invalid_parameter".to_string(),
+                "X-Key-Mode".to_string(),
+            )),
+        ));
+    }
+
+    Ok(parsed)
 }
 
 pub(super) fn validate_chat_encryption_headers(
@@ -689,7 +714,7 @@ pub(crate) fn strip_client_engine_control(body: bytes::Bytes) -> bytes::Bytes {
 mod tests {
 
     #[test]
-    fn ephemeral_mode_requires_chat_v4_and_a_pin_for_the_signing_algorithm() {
+    fn classical_ephemeral_mode_requires_chat_v4_and_a_matching_pin() {
         use axum::http::{HeaderMap, HeaderValue, StatusCode};
 
         let mut headers = HeaderMap::new();
@@ -704,6 +729,8 @@ mod tests {
             "x-client-pub-key",
             HeaderValue::from_str(&"cd".repeat(32)).unwrap(),
         );
+
+        assert!(super::validate_non_chat_v4_encryption_headers(&headers, 1, None).is_err());
 
         let parsed = super::validate_chat_encryption_headers(&headers, 1, None).unwrap();
         assert_eq!(parsed.key_mode.as_deref(), Some("ephemeral"));
@@ -1188,6 +1215,9 @@ mod pq_tests {
                 "x-model-pub-key",
                 format!("{prefix}{}", "ab".repeat(64)).parse().unwrap(),
             );
+
+            assert!(validate_non_chat_v4_encryption_headers(&headers, 4, None).is_ok());
+            assert!(validate_encryption_headers(&headers).is_err());
 
             let validate = |h: &HeaderMap| validate_chat_encryption_headers(h, 4, None);
             assert!(validate(&headers).is_ok());

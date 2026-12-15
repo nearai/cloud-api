@@ -37,7 +37,7 @@ pub async fn score(
 
     // Extract and validate encryption headers before body validation so E2EE v4
     // outer envelopes without plaintext text_1/text_2 are validated strictly.
-    let encryption_headers = match crate::routes::common::validate_encryption_headers_with_policy(
+    let encryption_headers = match crate::routes::common::validate_non_chat_v4_encryption_headers(
         &headers,
         app_state.config.min_e2ee_version,
         Some(app_state.metrics_service.as_ref()),
@@ -153,6 +153,15 @@ pub async fn score(
                     crate::routes::common::require_v4_encrypted_response_bytes(raw_bytes)
                 {
                     return err.into_response();
+                }
+                if encryption_headers.key_mode.is_some() {
+                    store_provider_signature_before_response(
+                        app_state.attestation_service.clone(),
+                        api_key.signature_owner(),
+                        response.id.clone(),
+                        "score",
+                    )
+                    .await;
                 }
             }
             let organization_id = api_key.organization.id.0;

@@ -195,7 +195,7 @@ pub async fn rerank(
 
     // Extract and validate encryption headers before body validation so E2EE v4
     // outer envelopes without plaintext query/documents are validated strictly.
-    let encryption_headers = match crate::routes::common::validate_encryption_headers_with_policy(
+    let encryption_headers = match crate::routes::common::validate_non_chat_v4_encryption_headers(
         &headers,
         app_state.config.min_e2ee_version,
         Some(app_state.metrics_service.as_ref()),
@@ -306,6 +306,15 @@ pub async fn rerank(
                     crate::routes::common::require_v4_encrypted_response_bytes(raw_bytes)
                 {
                     return err.into_response();
+                }
+                if encryption_headers.key_mode.is_some() {
+                    store_provider_signature_before_response(
+                        app_state.attestation_service.clone(),
+                        api_key.signature_owner(),
+                        response.id.clone(),
+                        "rerank",
+                    )
+                    .await;
                 }
             } else if response.encrypted_response.is_none() {
                 apply_rerank_response_options(&request, &mut response);

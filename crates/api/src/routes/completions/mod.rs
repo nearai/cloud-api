@@ -93,6 +93,56 @@ pub(super) fn strip_encryption_headers(
     }
 }
 
+/// Stores the provider's signature of `id` before the response is returned, so a client
+/// that fetches it as soon as it has the response finds it. The usage record
+/// waits for it. The store runs as its own task, with the caller's key and the request's
+/// ids, and is awaited: it finishes if the client leaves first. The provider fetch is
+/// bounded like the end of a stream, and a store that runs out of time releases the
+/// routing pin it had taken.
+async fn store_provider_signature_before_response(
+    attestation_service: Arc<dyn services::attestation::ports::AttestationServiceTrait>,
+    owner: services::attestation::SignatureOwner,
+    id: String,
+    operation: &'static str,
+) {
+    let ticket = services::usage_sink::expect_signature(owner.organization_id, &id);
+    let store = async move {
+        let _ticket = ticket;
+        match tokio::time::timeout(
+            SIGNATURE_STORE_TIMEOUT,
+            attestation_service.store_stream_chat_signature_from_provider(owner, &id),
+        )
+        .await
+        {
+            Ok(Ok(())) => tracing::debug!(operation, "Stored chat signature"),
+            Ok(Err(error)) => tracing::warn!(
+                operation,
+                error_kind = error.kind(),
+                "Provider signature storage failed"
+            ),
+            Err(_elapsed) => {
+                tracing::warn!(
+                    operation,
+                    error_kind = "signature_store_timeout",
+                    "Provider signature storage failed"
+                );
+                // A timeout cancels the store before it releases the routing pin.
+                attestation_service.release_chat_signature_pin(&id).await;
+            }
+        }
+    };
+    let stored = inference_providers::tracing_context::spawn_with_tracing_context(
+        services::caller_credential::with_carried(
+            services::caller_credential::current_caller_credential(),
+            services::request_id::current_request_id(),
+            store,
+        ),
+    );
+    if stored.await.is_err() {
+        tracing::error!(operation, "Provider signature task failed");
+    }
+}
+
 /// Insert validated E2EE headers into a provider `extra` HashMap.
 fn insert_encryption_headers(
     encryption_headers: &crate::routes::common::EncryptionHeaders,

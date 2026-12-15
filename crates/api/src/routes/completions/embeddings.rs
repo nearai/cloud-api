@@ -194,7 +194,7 @@ pub async fn embeddings(
     let organization_id = api_key.organization.id.0;
 
     // Extract and validate encryption headers if present
-    let encryption_headers = match crate::routes::common::validate_encryption_headers_with_policy(
+    let encryption_headers = match crate::routes::common::validate_non_chat_v4_encryption_headers(
         &headers,
         app_state.config.min_e2ee_version,
         Some(app_state.metrics_service.as_ref()),
@@ -275,6 +275,18 @@ pub async fn embeddings(
                     crate::routes::common::require_v4_encrypted_response_bytes(&response_bytes)
                 {
                     return err.into_response();
+                }
+                if encryption_headers.key_mode.is_some() {
+                    let Ok(id) = inference_providers::v4_receipt_id(&response_bytes) else {
+                        return StatusCode::BAD_GATEWAY.into_response();
+                    };
+                    store_provider_signature_before_response(
+                        app_state.attestation_service.clone(),
+                        api_key.signature_owner(),
+                        id,
+                        "embeddings",
+                    )
+                    .await;
                 }
             }
             // Minimal deserialization: extract only usage for billing

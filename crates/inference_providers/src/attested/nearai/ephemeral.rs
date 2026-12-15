@@ -824,6 +824,44 @@ mod tests {
     }
 
     #[test]
+    fn pq_json_receipt_tracks_the_signer_and_serving_index_until_release() {
+        let provider = Provider::new(Config::new("https://example.test".to_string(), None, None));
+        let fleet = &provider.fleet;
+
+        for algorithm in ["ml-dsa-65", "ml-dsa-87"] {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-key-mode", HeaderValue::from_static("ephemeral"));
+            headers.insert("x-signing-algo", HeaderValue::from_static(algorithm));
+
+            assert!(fleet
+                .track_ephemeral_receipt(&headers, "", Some(1))
+                .is_err());
+            fleet
+                .track_ephemeral_receipt(&headers, "result", Some(1))
+                .unwrap();
+
+            assert_eq!(fleet.chat_signature_algorithms("result"), &[algorithm]);
+            assert_eq!(
+                fleet.signature_rotation.lock().unwrap().get("result"),
+                Some(&1)
+            );
+
+            fleet.unpin_chat("result");
+
+            assert!(!fleet
+                .signature_rotation
+                .lock()
+                .unwrap()
+                .contains_key("result"));
+            assert!(!fleet
+                .ephemeral_receipts
+                .lock()
+                .unwrap()
+                .contains_key("result"));
+        }
+    }
+
+    #[test]
     fn ephemeral_stream_receipt_uses_only_its_signing_algorithm_until_unpinned() {
         let provider = Provider::new(Config::new("https://example.test".to_string(), None, None));
         let fleet = &provider.fleet;

@@ -39,7 +39,7 @@ pub async fn image_generations(
 
     // Extract and validate encryption headers before body validation so E2EE v4
     // outer envelopes without plaintext prompt are validated strictly.
-    let encryption_headers = match crate::routes::common::validate_encryption_headers_with_policy(
+    let encryption_headers = match crate::routes::common::validate_non_chat_v4_encryption_headers(
         &headers,
         app_state.config.min_e2ee_version,
         Some(app_state.metrics_service.as_ref()),
@@ -822,54 +822,4 @@ async fn sign_and_record_usage(
             );
             Err(usage_recording_error())
         })
-}
-
-/// Stores the provider's signature of `id` before the response is returned, so a client
-/// that fetches it as soon as it has the response finds it. The usage record of the image
-/// waits for it. The store runs as its own task, with the caller's key and the request's
-/// ids, and is awaited: it finishes if the client leaves first. The provider fetch is
-/// bounded like the end of a stream, and a store that runs out of time releases the
-/// routing pin it had taken.
-async fn store_provider_signature_before_response(
-    attestation_service: Arc<dyn services::attestation::ports::AttestationServiceTrait>,
-    owner: services::attestation::SignatureOwner,
-    id: String,
-    operation: &'static str,
-) {
-    let ticket = services::usage_sink::expect_signature(owner.organization_id, &id);
-    let store = async move {
-        let _ticket = ticket;
-        match tokio::time::timeout(
-            SIGNATURE_STORE_TIMEOUT,
-            attestation_service.store_stream_chat_signature_from_provider(owner, &id),
-        )
-        .await
-        {
-            Ok(Ok(())) => tracing::debug!(operation, "Stored chat signature"),
-            Ok(Err(error)) => tracing::warn!(
-                operation,
-                error_kind = error.kind(),
-                "Image signature storage failed"
-            ),
-            Err(_elapsed) => {
-                tracing::warn!(
-                    operation,
-                    error_kind = "signature_store_timeout",
-                    "Image signature storage failed"
-                );
-                // A timeout cancels the store before it releases the routing pin.
-                attestation_service.release_chat_signature_pin(&id).await;
-            }
-        }
-    };
-    let stored = inference_providers::tracing_context::spawn_with_tracing_context(
-        services::caller_credential::with_carried(
-            services::caller_credential::current_caller_credential(),
-            services::request_id::current_request_id(),
-            store,
-        ),
-    );
-    if stored.await.is_err() {
-        tracing::error!(operation, "Image signature task failed");
-    }
 }

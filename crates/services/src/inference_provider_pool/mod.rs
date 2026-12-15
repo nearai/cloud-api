@@ -3674,6 +3674,32 @@ impl InferenceProviderPool {
         .await
     }
 
+    async fn non_chat_providers(
+        &self,
+        model: &str,
+        key: Option<&str>,
+        ephemeral: bool,
+    ) -> Result<Option<Vec<Arc<InferenceProviderTrait>>>, (u16, String)> {
+        let hints = ChatRoutingHints::default();
+        if !ephemeral {
+            return Ok(self.get_providers_with_fallback(model, key, &hints).await);
+        }
+
+        let pinned = self
+            .resolve_ephemeral_provider(model, key, &hints)
+            .await
+            .map_err(|error| match error {
+                CompletionError::HttpError {
+                    status_code,
+                    message,
+                    ..
+                } => (status_code, message),
+                _ => (503, "Ephemeral provider unavailable".to_string()),
+            })?;
+
+        Ok(Some(vec![pinned]))
+    }
+
     async fn resolve_ephemeral_provider(
         &self,
         model_id: &str,
@@ -5384,7 +5410,11 @@ impl InferenceProviderPool {
                 model_pub_key,
                 needs_client_e2ee,
                 is_e2ee_v4,
-                false,
+                params
+                    .extra
+                    .get(encryption_headers::KEY_MODE)
+                    .and_then(|value| value.as_str())
+                    == Some("ephemeral"),
                 &ChatRoutingHints::default(),
                 |provider| {
                     let params = cloned_params.clone();
@@ -5679,10 +5709,18 @@ impl InferenceProviderPool {
             "Starting rerank request"
         );
 
+        let ephemeral = params
+            .extra
+            .get(encryption_headers::KEY_MODE)
+            .and_then(|mode| mode.as_str())
+            == Some("ephemeral");
         let providers = match self
-            .get_providers_with_fallback(&model_id, model_pub_key, &ChatRoutingHints::default())
+            .non_chat_providers(&model_id, model_pub_key, ephemeral)
             .await
-        {
+            .map_err(|(status_code, message)| RerankError::HttpError {
+                status_code,
+                message,
+            })? {
             Some(p) => p,
             None => {
                 if model_pub_key.is_some() {
@@ -5713,6 +5751,11 @@ impl InferenceProviderPool {
             .await
             {
                 Ok(response) => {
+                    if ephemeral {
+                        self.store_chat_id_mapping(response.id.clone(), provider.clone())
+                            .await;
+                    }
+
                     tracing::info!(
                         model = %model_id,
                         result_count = response.results.len(),
@@ -5845,10 +5888,19 @@ impl InferenceProviderPool {
             .is_some_and(|v| v.trim() == "4");
         tracing::debug!(model = %model, "Starting embeddings request");
 
+        let ephemeral = extra
+            .get(encryption_headers::KEY_MODE)
+            .and_then(|mode| mode.as_str())
+            == Some("ephemeral");
         let providers = match self
-            .get_providers_with_fallback(model, model_pub_key, &ChatRoutingHints::default())
+            .non_chat_providers(model, model_pub_key, ephemeral)
             .await
-        {
+            .map_err(
+                |(status_code, message)| inference_providers::EmbeddingError::HttpError {
+                    status_code,
+                    message,
+                },
+            )? {
             Some(p) => p,
             None => {
                 if model_pub_key.is_some() {
@@ -5879,6 +5931,12 @@ impl InferenceProviderPool {
             .await
             {
                 Ok(response) => {
+                    if ephemeral {
+                        let id = inference_providers::v4_receipt_id(&response)
+                            .map_err(inference_providers::EmbeddingError::RequestFailed)?;
+                        self.store_chat_id_mapping(id, provider.clone()).await;
+                    }
+
                     tracing::info!(model = %model, "Embeddings completed successfully");
                     return Ok(response);
                 }
@@ -6197,10 +6255,20 @@ impl InferenceProviderPool {
 
         tracing::debug!(model = %model_id, "Starting score request");
 
+        let ephemeral = params
+            .extra
+            .get(encryption_headers::KEY_MODE)
+            .and_then(|mode| mode.as_str())
+            == Some("ephemeral");
         let providers = match self
-            .get_providers_with_fallback(&model_id, model_pub_key, &ChatRoutingHints::default())
+            .non_chat_providers(&model_id, model_pub_key, ephemeral)
             .await
-        {
+            .map_err(
+                |(status_code, message)| inference_providers::ScoreError::HttpError {
+                    status_code,
+                    message,
+                },
+            )? {
             Some(p) => p,
             None => {
                 if model_pub_key.is_some() {
@@ -6231,6 +6299,11 @@ impl InferenceProviderPool {
             .await
             {
                 Ok(response) => {
+                    if ephemeral {
+                        self.store_chat_id_mapping(response.id.clone(), provider.clone())
+                            .await;
+                    }
+
                     tracing::info!(
                         model = %model_id,
                         "Score completed successfully"

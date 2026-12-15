@@ -19,7 +19,8 @@ pub struct SignatureQuery {
 /// Response for signature endpoint
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct SignatureResponse {
-    /// ML-DSA receipts use a versioned JSON array with SHA-512 body digests.
+    /// ML-DSA uses distinct signed arrays for model and gateway receipts.
+    /// The gateway binds the response ID and SHA-256 body digests.
     /// For classical signatures the format depends on `signature_kind`:
     /// - `provider_tee`: `"{model_id}:{request_hash}:{response_hash}"` —
     ///   signed inside the model-serving TEE over the bytes the model backend

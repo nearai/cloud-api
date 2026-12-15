@@ -642,6 +642,7 @@ fn provider_signature() -> ChatSignature {
 
 fn owner() -> SignatureOwner {
     SignatureOwner {
+        gateway_profile: None,
         organization_id: ORG,
         workspace_id: Uuid::new_v4(),
     }

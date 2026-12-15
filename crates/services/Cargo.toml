@@ -54,6 +54,7 @@ cloud-platform-events = { git = "https://github.com/nearai/cloud-platform-events
 # HMAC for session token signing and affinity keys
 hmac = "0.13"
 # HKDF for deriving the placement affinity/pin secrets
+ml-dsa = { version = "0.1.1", features = ["zeroize"] }
 hkdf = "0.13"
 sha2 = "0.11"
 # SEV-SNP report verification (attestation/snp.rs). x509-parser's `verify`

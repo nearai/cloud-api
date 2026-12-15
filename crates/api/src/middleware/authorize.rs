@@ -613,6 +613,7 @@ fn authenticated_from_admit(
     let mut policy = RequestPolicy::default();
     policy.long_context.disabled_all = !long_context_allowed;
     AuthenticatedApiKey {
+        gateway_profile: None,
         api_key: ApiKey {
             id: ApiKeyId(allowed.api_key_id.0.to_string()),
             key: None,
@@ -697,6 +698,7 @@ fn authenticated_from(grant: Grant) -> Option<Result<AuthenticatedApiKey, AuthRe
         },
     };
     Some(Ok(AuthenticatedApiKey {
+        gateway_profile: None,
         api_key: ApiKey {
             id: ApiKeyId(api_key_id.to_string()),
             key: None,

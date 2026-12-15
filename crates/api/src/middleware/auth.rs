@@ -72,6 +72,7 @@ fn anthropic_from(rejection: AuthRejection) -> AnthropicAuthRejection {
 /// Authenticated API key with workspace and organization context
 #[derive(Clone, Debug)]
 pub struct AuthenticatedApiKey {
+    pub gateway_profile: Option<services::attestation::GatewayProfile>,
     pub api_key: services::workspace::ApiKey,
     pub workspace: services::workspace::Workspace,
     pub organization: services::organization::Organization,
@@ -85,6 +86,7 @@ impl AuthenticatedApiKey {
     /// reads are not limited to it.
     pub fn signature_owner(&self) -> services::attestation::SignatureOwner {
         services::attestation::SignatureOwner {
+            gateway_profile: self.gateway_profile,
             organization_id: self.organization.id.0,
             workspace_id: self.workspace.id.0,
         }
@@ -261,12 +263,52 @@ async fn run_in_scope(
     response
 }
 
+fn gateway_profile(
+    headers: &axum::http::HeaderMap,
+) -> Result<Option<services::attestation::GatewayProfile>, AuthRejection> {
+    let mut values = headers.get_all("x-gateway-signing-algo").iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    if [
+        "x-signing-algo",
+        "x-encryption-version",
+        "x-model-pub-key",
+        "x-client-pub-key",
+        "x-key-mode",
+    ]
+    .iter()
+    .any(|name| headers.contains_key(*name))
+    {
+        return Err(AuthRejection::new(
+            StatusCode::BAD_REQUEST,
+            "Gateway signing cannot replace an encrypted model receipt",
+            "invalid_request_error",
+        ));
+    }
+    if values.next().is_none() {
+        if let Some(profile) = value
+            .to_str()
+            .ok()
+            .and_then(services::attestation::GatewayProfile::parse)
+        {
+            return Ok(Some(profile));
+        }
+    }
+    Err(AuthRejection::new(
+        StatusCode::BAD_REQUEST,
+        "Expected one gateway signing algorithm, ml-dsa-65 or ml-dsa-87",
+        "invalid_request_error",
+    ))
+}
+
 /// API Key middleware with workspace/organization context resolution
 pub async fn auth_middleware_with_workspace_context(
     State(state): State<AuthState>,
     request: Request,
     next: Next,
 ) -> Result<Response, AuthRejection> {
+    let profile = gateway_profile(request.headers())?;
     let auth_header = request
         .headers()
         .get("authorization")
@@ -298,7 +340,8 @@ pub async fn auth_middleware_with_workspace_context(
     };
 
     match auth_result {
-        Ok((authenticated_api_key, admission)) => {
+        Ok((mut authenticated_api_key, admission)) => {
+            authenticated_api_key.gateway_profile = profile;
             debug!("Adding authenticated API key with workspace context to request");
             let caller_token = caller_key(bearer(auth_header));
             let tracing = tracing_context_for(&request, &authenticated_api_key);
@@ -392,11 +435,13 @@ pub async fn anthropic_auth_middleware_with_workspace_context(
         .to_owned();
     let token = token.as_str();
 
-    let (authenticated, admission) =
+    let profile = gateway_profile(request.headers()).map_err(anthropic_from)?;
+    let (mut authenticated, admission) =
         authenticate_api_key_with_context(&state, token, admit_source(&request))
             .await
             .map_err(anthropic_from)?;
 
+    authenticated.gateway_profile = profile;
     let caller_token = caller_key(Some(token));
     let tracing = tracing_context_for(&request, &authenticated);
     record_tenant_on_span(&authenticated);

@@ -173,6 +173,7 @@ async fn the_signature_fixtures_are_read_by_the_production_adapter() {
     let caller = key("signature");
     let reads = ChatSignatureReads::new(client(&cp));
     let owner = SignatureOwner {
+        gateway_profile: None,
         organization_id: Uuid::new_v4(),
         workspace_id: Uuid::new_v4(),
     };

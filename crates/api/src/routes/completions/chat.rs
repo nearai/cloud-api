@@ -552,7 +552,8 @@ pub(super) async fn chat_completions_inner(
     // the exact upstream wire bytes, so issue a Gateway signature instead.
     let request_mutation_requires_gateway_signature =
         request_body_mutated_by_gateway && model_attestation_supported.unwrap_or(false);
-    let gateway_signature_enabled = non_attested_requires_gateway_signature
+    let gateway_signature_enabled = api_key.gateway_profile.is_some()
+        || non_attested_requires_gateway_signature
         || usage_mode.gateway_signature_enabled
         || auto_redact_requires_gateway_signature(auto_redact_enabled, model_attestation_supported)
         || request_mutation_requires_gateway_signature;

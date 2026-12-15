@@ -262,6 +262,7 @@ where
         }
 
         let owner = crate::attestation::SignatureOwner {
+            gateway_profile: None,
             organization_id,
             workspace_id: self.workspace_id,
         };
@@ -2735,6 +2736,7 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
             let chat_id = response_with_bytes.response.id.clone();
             let model_name = model.model_name.clone();
             let owner = crate::attestation::SignatureOwner {
+                gateway_profile: None,
                 organization_id,
                 workspace_id: request.workspace_id,
             };

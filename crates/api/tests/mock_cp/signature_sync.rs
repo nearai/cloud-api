@@ -602,3 +602,89 @@ async fn an_image_edit_client_that_leaves_during_the_signature_write_still_has_i
     let messages = stack.published_exactly(1).await;
     assert_eq!(messages.len(), 1);
 }
+
+#[tokio::test]
+async fn gateway_profile_selects_one_attested_signer() {
+    use sha2::{Digest, Sha256, Sha512};
+
+    let stack = Stack::start().await;
+    let (key, _) = stack.tenant("gateway").await;
+    let nonce = "42".repeat(32);
+    let missing_nonce = stack
+        .server
+        .get("/v1/attestation/report?signing_algo=ml-dsa-65")
+        .await;
+    assert_eq!(missing_nonce.status_code(), 400);
+
+    for algo in ["ml-dsa-65", "ml-dsa-87"] {
+        let report = stack
+            .server
+            .get(&format!(
+                "/v1/attestation/report?signing_algo={algo}&nonce={nonce}"
+            ))
+            .await;
+        assert_eq!(report.status_code(), 200);
+        let gateway = &report.json::<Value>()["gateway_attestation"];
+        let public = hex::decode(gateway["signing_public_key"].as_str().unwrap()).unwrap();
+        assert_eq!(gateway["signing_algo"], algo);
+        assert_eq!(
+            gateway["signing_address"],
+            hex::encode(Sha512::digest(&public))
+        );
+
+        let binding = Sha512::new_with_prefix(b"nearai-gateway-key-v1\0")
+            .chain_update(algo)
+            .chain_update([0])
+            .chain_update(&public)
+            .chain_update([0])
+            .chain_update([0x42; 32])
+            .finalize();
+        assert_eq!(gateway["report_data"], hex::encode(binding));
+
+        for stream in [false, true] {
+            let mut body = chat();
+            body["stream"] = json!(stream);
+            let response = stack
+                .chat(&key, body.clone())
+                .add_header("x-gateway-signing-algo", algo)
+                .await;
+            assert_eq!(response.status_code(), 200);
+            let id = first_id(&response.text());
+
+            for other in ["ecdsa", "ed25519", "ml-dsa-65", "ml-dsa-87"] {
+                if other != algo {
+                    assert!(stack.cp.stored_signatures().get(&id, other).is_none());
+                }
+            }
+
+            let receipt = read_signature(&stack, &key, &id, algo).await;
+            assert_eq!(receipt["signature_kind"], "gateway");
+            assert_eq!(receipt["signing_address"], gateway["signing_address"]);
+            assert_eq!(
+                receipt["text"],
+                json!([
+                    "nearai-gateway-receipt-v1",
+                    algo,
+                    gateway["signing_address"],
+                    id,
+                    hex::encode(Sha256::digest(serde_json::to_vec(&body).unwrap())),
+                    hex::encode(Sha256::digest(response.as_bytes())),
+                ])
+                .to_string()
+            );
+        }
+    }
+
+    let conflict = stack
+        .chat(&key, chat())
+        .add_header("x-gateway-signing-algo", "ml-dsa-65")
+        .add_header("x-encryption-version", "4")
+        .await;
+    assert_eq!(conflict.status_code(), 400);
+
+    let invalid = stack
+        .chat(&key, chat())
+        .add_header("x-gateway-signing-algo", "invalid")
+        .await;
+    assert_eq!(invalid.status_code(), 400);
+}

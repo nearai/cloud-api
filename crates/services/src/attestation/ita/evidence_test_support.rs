@@ -56,6 +56,7 @@ fn report_data(runtime_data: &[u8]) -> String {
 
 pub(super) fn gateway_quote(runtime_data: &[u8]) -> DstackCpuQuote {
     DstackCpuQuote {
+        signing_public_key: None,
         signing_address: "0xabc123".to_string(),
         signing_algo: "ed25519".to_string(),
         intel_quote: "0x01020304".to_string(),

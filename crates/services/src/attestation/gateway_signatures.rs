@@ -22,6 +22,16 @@ impl AttestationService {
         let start_time = std::time::Instant::now();
         let environment = get_environment();
         let env_tag = format!("{TAG_ENVIRONMENT}:{environment}");
+        if let Some(profile) = owner.gateway_profile {
+            let receipt =
+                self.gateway_pq
+                    .sign(profile, signature_id, &request_hash, &response_hash)?;
+            return self
+                .repository
+                .add_chat_signatures(owner, signature_id, vec![receipt])
+                .await;
+        }
+
         let signature_text = format!("{request_hash}:{response_hash}");
 
         let mut signatures = Vec::with_capacity(2);

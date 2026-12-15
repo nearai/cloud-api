@@ -37,46 +37,51 @@ impl AttestationService {
         let vpc_info = load_vpc_info();
         let tls_cert_fingerprint = TlsCertTracker::new(std::env::var("TLS_CERT_PATH").ok());
 
-        let (ed25519_signing_key, ed25519_verifying_key, ecdsa_signing_key, ecdsa_verifying_key) =
-            match Self::derive_signing_keys_from_dstack().await {
-                Ok(keys) => keys,
-                Err(e) => {
-                    #[cfg(debug_assertions)]
-                    {
-                        if std::env::var("DEV").is_ok() {
-                            tracing::warn!(
+        let (
+            ed25519_signing_key,
+            ed25519_verifying_key,
+            ecdsa_signing_key,
+            ecdsa_verifying_key,
+            gateway_pq,
+        ) = match Self::derive_signing_keys_from_dstack().await {
+            Ok(keys) => keys,
+            Err(e) => {
+                #[cfg(debug_assertions)]
+                {
+                    if std::env::var("DEV").is_ok() {
+                        tracing::warn!(
                                 "DEV mode: Unable to derive signing keys from dstack ({}); falling back to ephemeral keys",
                                 e
                             );
-                            Self::generate_ephemeral_signing_keys()?
-                        } else {
-                            tracing::error!(
-                                "Failed to derive signing keys from dstack ({}). \
-                                 This service must run in a CVM/TEE with dstack available.",
-                                e
-                            );
-                            return Err(AttestationError::InternalError(format!(
-                                "Failed to derive signing keys from dstack: {}. \
-                                 Ensure this service runs in a CVM/TEE with dstack available.",
-                                e
-                            )));
-                        }
-                    }
-                    #[cfg(not(debug_assertions))]
-                    {
+                        Self::generate_ephemeral_signing_keys()?
+                    } else {
                         tracing::error!(
                             "Failed to derive signing keys from dstack ({}). \
-                             This service must run in a CVM/TEE with dstack available.",
+                                 This service must run in a CVM/TEE with dstack available.",
                             e
                         );
                         return Err(AttestationError::InternalError(format!(
                             "Failed to derive signing keys from dstack: {}. \
-                             Ensure this service runs in a CVM/TEE with dstack available.",
+                                 Ensure this service runs in a CVM/TEE with dstack available.",
                             e
                         )));
                     }
                 }
-            };
+                #[cfg(not(debug_assertions))]
+                {
+                    tracing::error!(
+                        "Failed to derive signing keys from dstack ({}). \
+                             This service must run in a CVM/TEE with dstack available.",
+                        e
+                    );
+                    return Err(AttestationError::InternalError(format!(
+                        "Failed to derive signing keys from dstack: {}. \
+                             Ensure this service runs in a CVM/TEE with dstack available.",
+                        e
+                    )));
+                }
+            }
+        };
 
         let ita_client = if ita_config.enabled {
             match ItaClient::from_config(&ita_config) {
@@ -127,6 +132,7 @@ impl AttestationService {
             metrics_service,
             vpc_info,
             tls_cert_fingerprint,
+            gateway_pq,
             ed25519_signing_key: Arc::new(ed25519_signing_key),
             ed25519_verifying_key: Arc::new(ed25519_verifying_key),
             ecdsa_signing_key: Arc::new(ecdsa_signing_key),

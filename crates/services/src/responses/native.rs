@@ -52,6 +52,7 @@ pub struct NativeResponsesService {
 
 pub struct NativeResponsesContext {
     pub request_hash: String,
+    pub gateway_profile: Option<crate::attestation::GatewayProfile>,
     pub organization_id: Uuid,
     pub workspace_id: Uuid,
     pub api_key_id: Uuid,
@@ -182,6 +183,7 @@ impl NativeResponsesService {
                 .map_or_else(Uuid::new_v4, |ticket| ticket.request_id()),
             ticket,
             request_hash: context.request_hash,
+            gateway_profile: context.gateway_profile,
             organization_id: context.organization_id,
             workspace_id: context.workspace_id,
             api_key_id: context.api_key_id,
@@ -246,6 +248,7 @@ struct Billing {
     /// The usage of the admitted request, when it goes to the usage destination.
     ticket: Option<crate::usage_sink::UsageTicket>,
     request_hash: String,
+    gateway_profile: Option<crate::attestation::GatewayProfile>,
     organization_id: Uuid,
     workspace_id: Uuid,
     api_key_id: Uuid,
@@ -508,6 +511,7 @@ impl Billing {
         };
         // Only digest material is retained, never response/input content.
         let owner = crate::attestation::SignatureOwner {
+            gateway_profile: self.gateway_profile,
             organization_id: self.organization_id,
             workspace_id: self.workspace_id,
         };

@@ -12,15 +12,14 @@ pub(super) fn validate(chat_id: &str, receipt: &ChatSignature) -> Result<(), &'s
             graphic(&receipt.signature, 1024)
                 && valid_classical_text(receipt.signature_kind, &receipt.text)
         }
-        "ml-dsa-65" | "ml-dsa-87" => {
-            receipt.signature_kind == Some(SignatureKind::ProviderTee)
-                && valid_pq_receipt(
-                    &receipt.signing_algo,
-                    &receipt.signing_address,
-                    &receipt.signature,
-                    &receipt.text,
-                )
-        }
+        "ml-dsa-65" | "ml-dsa-87" => valid_pq_receipt(
+            receipt.signature_kind,
+            chat_id,
+            &receipt.signing_algo,
+            &receipt.signing_address,
+            &receipt.signature,
+            &receipt.text,
+        ),
         _ => return Err("algorithm"),
     };
 
@@ -45,13 +44,44 @@ fn valid_classical_text(kind: Option<SignatureKind>, text: &str) -> bool {
 
 // Only these two profiles use the compact, signed v1 receipt. Preserve the
 // original bytes for verification by the client.
-fn valid_pq_receipt(algorithm: &str, address: &str, signature: &str, text: &str) -> bool {
+fn valid_pq_receipt(
+    kind: Option<SignatureKind>,
+    id: &str,
+    algorithm: &str,
+    address: &str,
+    signature: &str,
+    text: &str,
+) -> bool {
     let signature_bytes = match algorithm {
         "ml-dsa-65" => 3309,
         "ml-dsa-87" => 4627,
         _ => return false,
     };
     if text.len() > 1024 || !lower_hex(address, 64) || !lower_hex(signature, signature_bytes) {
+        return false;
+    }
+
+    if kind == Some(SignatureKind::Gateway) {
+        let Ok([domain, algo, signer, receipt_id, request, response]) =
+            serde_json::from_str::<[&str; 6]>(text)
+        else {
+            return false;
+        };
+
+        return domain == "nearai-gateway-receipt-v1"
+            && algo == algorithm
+            && signer == address
+            && receipt_id == id
+            && !id.is_empty()
+            && id.len() <= 255
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
+            && lower_hex(request, 32)
+            && lower_hex(response, 32)
+            && !text.bytes().any(|b| b.is_ascii_whitespace());
+    }
+    if kind != Some(SignatureKind::ProviderTee) {
         return false;
     }
 

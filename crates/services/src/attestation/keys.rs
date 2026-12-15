@@ -12,11 +12,18 @@ use super::{AttestationError, AttestationService};
 const GATEWAY_KEY_PATH_ED25519: &str = "/signing-key/ed25519";
 const GATEWAY_KEY_PATH_ECDSA: &str = "/signing-key/ecdsa";
 
+type GatewaySigningKeys = (
+    SigningKey,
+    VerifyingKey,
+    EcdsaSigningKey,
+    EcdsaVerifyingKey,
+    super::gateway_pq::GatewayKeys,
+);
+
 impl AttestationService {
     #[cfg(debug_assertions)]
     pub(in crate::attestation) fn generate_ephemeral_signing_keys(
-    ) -> Result<(SigningKey, VerifyingKey, EcdsaSigningKey, EcdsaVerifyingKey), AttestationError>
-    {
+    ) -> Result<GatewaySigningKeys, AttestationError> {
         let mut seed = zeroize::Zeroizing::new([0u8; 32]);
         SysRng.try_fill_bytes(seed.as_mut()).map_err(|_| {
             AttestationError::InternalError("operating system randomness unavailable".into())
@@ -45,12 +52,12 @@ impl AttestationService {
             ed25519_verifying_key,
             ecdsa_signing_key,
             ecdsa_verifying_key,
+            super::gateway_pq::GatewayKeys::generate(),
         ))
     }
 
     pub(in crate::attestation) async fn derive_signing_keys_from_dstack(
-    ) -> Result<(SigningKey, VerifyingKey, EcdsaSigningKey, EcdsaVerifyingKey), AttestationError>
-    {
+    ) -> Result<GatewaySigningKeys, AttestationError> {
         let client = dstack_client::DstackClient::new(None);
         let ed25519_key_resp = client
             .get_key(Some(GATEWAY_KEY_PATH_ED25519.into()), None)
@@ -123,6 +130,7 @@ impl AttestationService {
             ed25519_verifying_key,
             ecdsa_signing_key,
             ecdsa_verifying_key,
+            super::gateway_pq::GatewayKeys::derive(&client).await?,
         ))
     }
 
@@ -146,6 +154,9 @@ impl AttestationService {
     }
 
     pub fn get_signing_address(&self, algo: &str) -> Result<Vec<u8>, AttestationError> {
+        if let Some(profile) = super::GatewayProfile::parse(&algo.to_ascii_lowercase()) {
+            return Ok(sha2::Sha512::digest(self.gateway_pq.public(profile)).to_vec());
+        }
         match algo.to_lowercase().as_str() {
             "ed25519" => Ok(self.ed25519_verifying_key.as_bytes().to_vec()),
             "ecdsa" => Ok(Self::ecdsa_public_key_to_ethereum_address(
@@ -163,7 +174,7 @@ impl AttestationService {
                 let addr = self.get_signing_address(algo)?;
                 Ok(format!("0x{}", hex::encode(addr)))
             }
-            "ed25519" => {
+            "ed25519" | "ml-dsa-65" | "ml-dsa-87" => {
                 let addr = self.get_signing_address(algo)?;
                 Ok(hex::encode(addr))
             }

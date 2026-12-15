@@ -52,6 +52,7 @@ pub(super) async fn handle(
         Err(_) => return error(StatusCode::INTERNAL_SERVER_ERROR, "Invalid billing context"),
     };
     let context = NativeResponsesContext {
+        gateway_profile: api_key.gateway_profile,
         request_hash,
         organization_id: api_key.organization.id.0,
         workspace_id: api_key.workspace.id.0,

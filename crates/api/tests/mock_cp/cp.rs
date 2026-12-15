@@ -163,6 +163,8 @@ pub struct CatalogModelFixture {
     pub is_listed: bool,
     pub created_at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_modalities: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub output_modalities: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider_config: Option<Value>,
@@ -187,6 +189,7 @@ impl CatalogModelFixture {
             attestation_supported: true,
             is_listed: true,
             created_at: "2026-01-01T00:00:00Z".to_string(),
+            input_modalities: None,
             output_modalities: None,
             provider_config: None,
         }

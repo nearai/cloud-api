@@ -321,8 +321,7 @@ pub(crate) mod encryption_headers {
     /// Key for client public key (x-client-pub-key header)
     pub const CLIENT_PUB_KEY: &str = "x_client_pub_key";
     /// Key for model public key (x-model-pub-key header)
-    /// Note: This is not forwarded to vllm-proxy (vllm-proxy doesn't accept it),
-    /// but kept here for consistency with other encryption header constants
+    /// Forward this pin only when the model must verify an ephemeral key.
     pub const MODEL_PUB_KEY: &str = "x_model_pub_key";
     /// Key for encryption version (x-encryption-version header)
     pub const ENCRYPTION_VERSION: &str = "x_encryption_version";
@@ -1470,8 +1469,7 @@ impl Fleet {
             }
         }
 
-        // Capture x_model_pub_key for backend affinity, but do not forward it
-        // to vllm-proxy or leave it in the serialized request body.
+        // Retain the routing pin for affinity and ephemeral header forwarding.
         let pinned_pub_key = extra
             .remove(encryption_headers::MODEL_PUB_KEY)
             .and_then(|value| value.as_str().map(str::to_string));

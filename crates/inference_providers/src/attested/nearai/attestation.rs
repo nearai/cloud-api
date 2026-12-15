@@ -54,7 +54,15 @@ impl ReportQuery {
     }
 
     pub(super) fn ephemeral_lookup(model: String, key: &str) -> Self {
-        let mut query = if key.len() == 128 {
+        let mut query = if key.len() == 130 {
+            // A PQ pin identifies both keys. Compare the digest locally after discovery.
+            let algorithm = if key.starts_with("03") {
+                "ml-dsa-65"
+            } else {
+                "ml-dsa-87"
+            };
+            Self::new(model, Some(algorithm.into()), None, None, false)
+        } else if key.len() == 128 {
             let mut query = Self::new(model, Some("ecdsa".into()), None, None, false);
             query.signing_public_key = Some(key.to_owned());
             query

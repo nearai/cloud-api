@@ -144,6 +144,16 @@ impl AttestationService {
                     },
                     None => fetch.await,
                 };
+                let result = result.and_then(|signature| {
+                    if !signature.signing_algo.eq_ignore_ascii_case(algo) {
+                        return Err(AttestationError::ProviderError(
+                            "Signature algorithm differs from the requested algorithm".into(),
+                        ));
+                    }
+
+                    Ok(signature)
+                });
+
                 (algo, result)
             }
         };

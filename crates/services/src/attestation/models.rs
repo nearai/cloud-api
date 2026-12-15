@@ -89,9 +89,8 @@ pub enum SignatureLookupResult {
 /// Which key produced a stored chat signature.
 ///
 /// The two kinds sign different payloads:
-/// - [`SignatureKind::ProviderTee`]: signed inside the model-serving TEE over
-///   `"{model_id}:{request_hash}:{response_hash}"` (the provider's canonical
-///   text), covering the exact bytes the model backend emitted.
+/// - [`SignatureKind::ProviderTee`]: the model signs a classical hash pair
+///   with the model ID or a versioned ML-DSA receipt covering the encrypted bodies.
 /// - [`SignatureKind::Gateway`]: signed by the cloud-api gateway TEE over
 ///   `"{request_hash}:{response_hash}"`, covering the exact bytes the client
 ///   received. Used when the gateway rewrites the stream (usage accounting or

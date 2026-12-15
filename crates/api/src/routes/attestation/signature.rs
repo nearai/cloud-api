@@ -19,7 +19,8 @@ pub struct SignatureQuery {
 /// Response for signature endpoint
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct SignatureResponse {
-    /// The signed payload. Its format depends on `signature_kind`:
+    /// ML-DSA receipts use a versioned JSON array with SHA-512 body digests.
+    /// For classical signatures the format depends on `signature_kind`:
     /// - `provider_tee`: `"{model_id}:{request_hash}:{response_hash}"` —
     ///   signed inside the model-serving TEE over the bytes the model backend
     ///   emitted.
@@ -135,10 +136,10 @@ pub(super) fn validate_signing_algo(
     signing_algo: Option<&str>,
 ) -> Result<(), (StatusCode, ResponseJson<ErrorResponse>)> {
     match signing_algo.map(str::to_ascii_lowercase).as_deref() {
-        None | Some("ecdsa") | Some("ed25519") => Ok(()),
+        None | Some("ecdsa" | "ed25519" | "ml-dsa-65" | "ml-dsa-87") => Ok(()),
         Some(signing_algo) => Err(error_response(
             StatusCode::BAD_REQUEST,
-            format!("Invalid signing algorithm: {signing_algo}, must be 'ecdsa' or 'ed25519'"),
+            format!("Invalid signing algorithm: {signing_algo}"),
             "invalid_request_error",
             Some("signing_algo"),
         )),

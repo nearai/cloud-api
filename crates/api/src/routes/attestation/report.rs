@@ -32,10 +32,11 @@ const ANONYMOUS_REPORT_RETRY_AFTER_SECS: u32 = 1;
 #[derive(Debug, Serialize, Deserialize, ToSchema, IntoParams)]
 pub struct AttestationQuery {
     pub model: Option<String>,
+    /// Select ml-dsa-65 or ml-dsa-87 explicitly for ephemeral PQ model keys.
     pub signing_algo: Option<String>,
     pub nonce: Option<String>,
     pub signing_address: Option<String>,
-    /// Request a process-scoped model key (NEAR Ed25519 or ECDSA).
+    /// Request a process-scoped model key.
     pub key_mode: Option<String>,
     /// Include the TLS certificate SPKI fingerprint in the report-data binding.
     /// Defaults to false; when true, report_data[..32] = SHA256(signing_address || tls_cert_fingerprint).
@@ -244,13 +245,13 @@ pub async fn get_attestation_report(
             .unwrap_or("ecdsa")
             .to_ascii_lowercase();
         let valid = mode == "ephemeral"
-            && matches!(signing_algo.as_str(), "ed25519" | "ecdsa")
+            && matches!(signing_algo.as_str(), "ed25519" | "ecdsa" | "ml-dsa-65" | "ml-dsa-87")
             && matches!(provider_filter, None | Some(ProviderFilter::Near))
             && !params.include_tls_fingerprint.unwrap_or(false);
         let (Some(model), Some(nonce), true) = (params.model, params.nonce, valid) else {
             return Err(error_response(
                 StatusCode::BAD_REQUEST,
-                "Ephemeral attestation requires a model, caller nonce, ed25519 or ecdsa, provider near, and no TLS fingerprint"
+                "Ephemeral attestation requires a model, caller nonce, supported signing algorithm, provider near, and no TLS fingerprint"
                     .to_string(),
                 "invalid_request_error",
                 Some("key_mode"),

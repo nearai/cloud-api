@@ -712,6 +712,75 @@ async fn a_signature_is_normalised_before_the_platform_write() {
     }
 }
 
+fn pq_signature(algo: &str, bytes: usize) -> ChatSignature {
+    let address = "a".repeat(128);
+    let text = serde_json::to_string(&(
+        "nearai-e2ee-receipt-v1",
+        algo,
+        &address,
+        "b".repeat(128),
+        "c".repeat(32),
+        "/v1/chat/completions",
+        "model-α",
+        true,
+        "success",
+        "d".repeat(128),
+        "e".repeat(128),
+    ))
+    .unwrap();
+
+    ChatSignature {
+        text,
+        signing_algo: algo.into(),
+        signing_address: address,
+        signature: "ab".repeat(bytes),
+        signature_kind: Some(crate::attestation::SignatureKind::ProviderTee),
+    }
+}
+
+#[tokio::test]
+async fn pq_signatures_preserve_the_signed_bytes_and_reject_invalid_rows() {
+    for (algo, bytes) in [("ml-dsa-65", 3309), ("ml-dsa-87", 4627)] {
+        let installed = install_sink(5);
+        let inner = Arc::new(HeldSignatures::default());
+        let repository = SignatureQueueRepository::new(inner.clone());
+        let valid = pq_signature(algo, bytes);
+        let mut wrong_signer = valid.clone();
+        wrong_signer.signing_address = "f".repeat(128);
+        let mut wrong_algo = valid.clone();
+        wrong_algo.text = wrong_algo.text.replace(algo, "other");
+        let mut wrong_kind = valid.clone();
+        wrong_kind.signature_kind = Some(crate::attestation::SignatureKind::Gateway);
+        let mut bad_digest = valid.clone();
+        bad_digest.text = bad_digest.text.replace(&"d".repeat(128), "bad");
+
+        let batch = vec![
+            pq_signature(algo, bytes - 1),
+            pq_signature(algo, bytes + 1),
+            wrong_signer,
+            wrong_algo,
+            wrong_kind,
+            bad_digest,
+            valid.clone(),
+            valid.clone(),
+        ];
+        repository
+            .add_chat_signatures(owner(), "chat-pq", batch)
+            .await
+            .unwrap();
+
+        let stored = inner.0.lock().unwrap();
+        assert_eq!(stored.len(), 1);
+        let (_, receipt) = &stored[0];
+        assert_eq!(receipt.signing_algo, algo);
+        assert_eq!(receipt.signing_address, valid.signing_address);
+        assert_eq!(receipt.text, valid.text);
+        assert_eq!(receipt.signature, valid.signature);
+        assert_eq!(receipt.signature_kind, valid.signature_kind);
+        assert_eq!(write_outcomes(&installed).len(), 1);
+    }
+}
+
 fn write_outcomes(installed: &super::test_support::Installed) -> Vec<Vec<String>> {
     installed
         .metrics
@@ -749,6 +818,28 @@ impl AttestationRepository for Flaky {
         _: &str,
     ) -> Result<ChatSignature, AttestationError> {
         Err(AttestationError::InternalError("none".into()))
+    }
+}
+
+#[tokio::test]
+async fn a_pq_signature_failure_is_reported_after_bounded_retries() {
+    for (bytes, failures, attempts, ok) in
+        [(3308, 0, 0, false), (3309, 1, 2, true), (3309, 2, 2, false)]
+    {
+        let _installed = install_sink(1);
+        let inner = Arc::new(Flaky {
+            kind: "timeout",
+            failures,
+            attempts: Default::default(),
+        });
+        let repository = SignatureQueueRepository::new(inner.clone());
+
+        let result = repository
+            .add_chat_signature(owner(), "chat-pq", pq_signature("ml-dsa-65", bytes))
+            .await;
+
+        assert_eq!(result.is_ok(), ok);
+        assert_eq!(inner.attempts.load(Ordering::SeqCst), attempts);
     }
 }
 

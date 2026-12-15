@@ -99,9 +99,12 @@ fn normalize_signing_algo(signing_algo: Option<&str>) -> Result<Option<String>, 
     };
     let algo = algo.to_lowercase();
 
-    if algo != "ecdsa" && algo != "ed25519" {
+    if !matches!(
+        algo.as_str(),
+        "ecdsa" | "ed25519" | "ml-dsa-65" | "ml-dsa-87"
+    ) {
         return Err(AttestationError::InvalidParameter(format!(
-            "Invalid signing algorithm: {algo}, must be 'ecdsa' or 'ed25519'"
+            "Invalid signing algorithm: {algo}"
         )));
     }
 
@@ -131,6 +134,13 @@ impl AttestationService {
         };
         let env_tag = format!("{TAG_ENVIRONMENT}:{}", get_environment());
         let signing_algo = normalize_signing_algo(signing_algo.as_deref())?;
+        if matches!(signing_algo.as_deref(), Some("ml-dsa-65" | "ml-dsa-87"))
+            && (!ephemeral || model.is_none())
+        {
+            return Err(AttestationError::InvalidParameter(
+                "ML-DSA requires ephemeral model attestation".to_string(),
+            ));
+        }
         if ephemeral && nonce.is_none() {
             return Err(AttestationError::InvalidParameter(
                 "Ephemeral attestation requires a caller nonce".to_string(),
@@ -200,8 +210,10 @@ impl AttestationService {
                 generate_nonce_hex()
             });
             let nonce_bytes = decode_nonce_hex(&nonce)?;
+            // ML-DSA selects the model receipt signer. The gateway has its own quote.
             let algo = signing_algo
                 .as_deref()
+                .filter(|algo| matches!(*algo, "ecdsa" | "ed25519"))
                 .unwrap_or(DEFAULT_GATEWAY_SIGNING_ALGO)
                 .to_string();
 

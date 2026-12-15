@@ -3,6 +3,7 @@ use super::placement_report::PlacementRequest;
 
 use crate::{AttestationError, CompletionError};
 use reqwest::{header::HeaderMap, Response};
+use sha2::{Digest, Sha512};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -24,6 +25,8 @@ struct EphemeralRequestModel {
 pub(super) enum ReceiptAlgorithm {
     Ed25519,
     Ecdsa,
+    MlDsa65,
+    MlDsa87,
 }
 
 impl ReceiptAlgorithm {
@@ -34,6 +37,8 @@ impl ReceiptAlgorithm {
         {
             Some(algo) if algo.eq_ignore_ascii_case("ed25519") => Ok(Self::Ed25519),
             Some(algo) if algo.eq_ignore_ascii_case("ecdsa") => Ok(Self::Ecdsa),
+            Some("ml-dsa-65") => Ok(Self::MlDsa65),
+            Some("ml-dsa-87") => Ok(Self::MlDsa87),
             _ => Err(CompletionError::CompletionError(
                 "Missing ephemeral signing algorithm".into(),
             )),
@@ -44,6 +49,8 @@ impl ReceiptAlgorithm {
         match self {
             Self::Ed25519 => &["ed25519"],
             Self::Ecdsa => &["ecdsa"],
+            Self::MlDsa65 => &["ml-dsa-65"],
+            Self::MlDsa87 => &["ml-dsa-87"],
         }
     }
 }
@@ -70,14 +77,16 @@ fn replica_unavailable() -> CompletionError {
     }
 }
 
-pub(super) fn ephemeral_report_key<'a>(
-    report: &'a serde_json::Map<String, serde_json::Value>,
+pub(super) fn ephemeral_report_key(
+    report: &serde_json::Map<String, serde_json::Value>,
     model: &str,
     requested_algo: Option<&str>,
-) -> Option<(ReceiptAlgorithm, &'a str)> {
+) -> Option<(ReceiptAlgorithm, String)> {
     let (algorithm, length) = match requested_algo {
         Some("ed25519") => (ReceiptAlgorithm::Ed25519, 64),
         Some("ecdsa") => (ReceiptAlgorithm::Ecdsa, 128),
+        Some("ml-dsa-65") => (ReceiptAlgorithm::MlDsa65, 1952 * 2),
+        Some("ml-dsa-87") => (ReceiptAlgorithm::MlDsa87, 2592 * 2),
         _ => return None,
     };
     if report.get("key_mode").and_then(|v| v.as_str()) != Some("ephemeral")
@@ -87,7 +96,34 @@ pub(super) fn ephemeral_report_key<'a>(
         return None;
     }
     let key = report.get("signing_public_key")?.as_str()?;
-    (key.len() == length && key.bytes().all(|b| b.is_ascii_hexdigit())).then_some((algorithm, key))
+    if key.len() != length || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let suite = match algorithm {
+        ReceiptAlgorithm::MlDsa65 => 3,
+        ReceiptAlgorithm::MlDsa87 => 4,
+        _ => return Some((algorithm, key.to_owned())),
+    };
+
+    // The pin is stable across challenges and TLS certificate changes.
+    let encryption = report.get("encryption_public_key")?.as_str()?;
+    if encryption.len() != 1216 * 2 {
+        return None;
+    }
+    let mut hash = Sha512::new_with_prefix(b"nearai-e2ee-bundle-v1\0");
+    hash.update(format!(
+        "nearai-ephemeral-xwing-{}-model-key-v1\0",
+        requested_algo?
+    ));
+    hash.update(hex::decode(encryption).ok()?);
+    hash.update(hex::decode(key).ok()?);
+    hash.update(u32::try_from(model.len()).ok()?.to_be_bytes());
+    hash.update(model.as_bytes());
+
+    Some((
+        algorithm,
+        format!("{suite:02x}{}", hex::encode(hash.finalize())),
+    ))
 }
 
 #[derive(Clone, Copy)]
@@ -171,7 +207,7 @@ impl Fleet {
             .ephemeral_routes
             .write()
             .unwrap_or_else(|e| e.into_inner());
-        routes.retain(|_, observed| !observed.eq_ignore_ascii_case(key));
+        routes.retain(|_, observed| !observed.eq_ignore_ascii_case(&key));
         routes.insert((index, algorithm), key.to_ascii_lowercase());
         true
     }
@@ -435,6 +471,34 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     #[test]
+    fn pq_report_pin_matches_both_keys_and_model() {
+        let cases: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("../../../../../test-fixtures/pq-v4.json")).unwrap();
+        for case in cases {
+            let algorithm = case["algorithm"].as_str();
+            let model = case["model"].as_str().unwrap();
+            let size = case["signing_size"].as_u64().unwrap() as usize;
+            let mut report = json!({
+                "key_mode": "ephemeral",
+                "signing_algo": algorithm,
+                "model_name": model,
+                "encryption_public_key": "11".repeat(1216),
+                "signing_public_key": "22".repeat(size),
+            });
+            let pin = |report: &serde_json::Value| {
+                ephemeral_report_key(report.as_object().unwrap(), model, algorithm)
+                    .map(|(_, key)| key)
+            };
+
+            assert_eq!(pin(&report).as_deref(), case["pin"].as_str());
+            report["encryption_public_key"] = json!("55".repeat(1216));
+            assert_ne!(pin(&report).as_deref(), case["pin"].as_str());
+            report["encryption_public_key"] = json!("");
+            assert!(pin(&report).is_none());
+        }
+    }
+
+    #[test]
     fn observing_a_moved_ephemeral_key_replaces_its_index() {
         let provider = Provider::new(Config::new("https://example.test".to_string(), None, None));
         let fleet = &provider.fleet;
@@ -516,6 +580,69 @@ mod tests {
         headers.insert("x-signing-algo", HeaderValue::from_static("ed25519"));
         headers.insert("x-model-pub-key", HeaderValue::from_str(key).unwrap());
         headers
+    }
+
+    #[tokio::test]
+    async fn pq_cold_lookup_checks_the_bundle_before_dispatch() {
+        let cases: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("../../../../../test-fixtures/pq-v4.json")).unwrap();
+
+        for case in cases.iter().filter(|case| case["tls"] == false) {
+            let algorithm = case["algorithm"].as_str().unwrap();
+            let model = case["model"].as_str().unwrap();
+            let key = case["pin"].as_str().unwrap();
+            let size = case["signing_size"].as_u64().unwrap() as usize;
+            let backend = MockServer::start().await;
+            let provider = Provider::new(Config::new(backend.uri(), None, Some(2)));
+            let body = format!(r#"{{ "model" : "{model}" }}"#);
+            let report = json!({
+                "key_mode": "ephemeral",
+                "signing_algo": algorithm,
+                "model_name": model,
+                "encryption_public_key": "11".repeat(1216),
+                "signing_public_key": "22".repeat(size),
+            });
+            Mock::given(method("GET"))
+                .and(path("/v1/attestation/report"))
+                .and(query_param("signing_algo", algorithm))
+                .and(query_param("key_mode", "ephemeral"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(report))
+                .expect(2)
+                .mount(&backend)
+                .await;
+            Mock::given(method("POST"))
+                .and(header("x-model-pub-key", key))
+                .and(header("x-signing-algo", algorithm))
+                .and(body_string(body.clone()))
+                .respond_with(ResponseTemplate::new(200))
+                .expect(1)
+                .mount(&backend)
+                .await;
+
+            let stale = format!("{}{}", &key[..2], "00".repeat(64));
+            assert!(!provider
+                .fleet
+                .resolve_ephemeral_route(model, &stale)
+                .await
+                .unwrap());
+
+            let mut headers = request_headers(key);
+            headers.insert("x-signing-algo", algorithm.parse().unwrap());
+            headers.insert("x-encryption-version", HeaderValue::from_static("4"));
+            let (response, _) = provider
+                .fleet
+                .send_ephemeral(
+                    "/v1/chat/completions",
+                    headers,
+                    body.into(),
+                    Duration::from_secs(2),
+                )
+                .await
+                .unwrap();
+
+            assert_eq!(response.status(), 200);
+            backend.verify().await;
+        }
     }
 
     #[tokio::test]

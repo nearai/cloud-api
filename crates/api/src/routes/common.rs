@@ -400,7 +400,40 @@ pub(super) fn validate_chat_encryption_headers(
         }
     };
 
-    if parsed_version == 4
+    let pq_prefix = match signing_algo.as_deref() {
+        Some("ml-dsa-65") => Some("03"),
+        Some("ml-dsa-87") => Some("04"),
+        _ => None,
+    };
+    if headers.get_all("x-signing-algo").iter().count() > 1
+        || headers.get_all("x-encryption-version").iter().count() > 1
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            ResponseJson(ErrorResponse::new(
+                "Ambiguous encryption headers".to_string(),
+                "invalid_parameter".to_string(),
+            )),
+        ));
+    }
+    if let Some(prefix) = pq_prefix {
+        if parsed_version != 4
+            || headers.contains_key("x-client-pub-key")
+            || !headers.contains_key("x-key-mode")
+            || !model_pub_key
+                .as_deref()
+                .is_some_and(|key| key.starts_with(prefix) && key.len() == 130)
+        {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                ResponseJson(ErrorResponse::new(
+                    "ML-DSA requires ephemeral v4, a matching key bundle and no client public key"
+                        .to_string(),
+                    "invalid_parameter".to_string(),
+                )),
+            ));
+        }
+    } else if parsed_version == 4
         && (signing_algo.is_none() || client_pub_key.is_none() || model_pub_key.is_none())
     {
         return Err((
@@ -416,12 +449,12 @@ pub(super) fn validate_chat_encryption_headers(
     // Validate signing algorithm if provided
     if let Some(ref algo) = signing_algo {
         let algo_lower = algo.to_lowercase();
-        if algo_lower != "ecdsa" && algo_lower != "ed25519" {
+        if pq_prefix.is_none() && algo_lower != "ecdsa" && algo_lower != "ed25519" {
             return Err((
                 StatusCode::BAD_REQUEST,
                 ResponseJson(ErrorResponse::new(
                     format!(
-                        "Invalid X-Signing-Algo: '{}'. Must be 'ecdsa' or 'ed25519'",
+                        "Invalid X-Signing-Algo: '{}'. Expected ecdsa, ed25519, ml-dsa-65 or ml-dsa-87",
                         algo
                     ),
                     "invalid_parameter".to_string(),
@@ -531,6 +564,7 @@ pub(super) fn validate_chat_encryption_headers(
                     let length = match signing_algo.as_deref() {
                         Some(algo) if algo.eq_ignore_ascii_case("ed25519") => 64,
                         Some(algo) if algo.eq_ignore_ascii_case("ecdsa") => 128,
+                        Some("ml-dsa-65" | "ml-dsa-87") => 130,
                         _ => return false,
                     };
                     key.len() == length && key.bytes().all(|b| b.is_ascii_hexdigit())
@@ -570,6 +604,8 @@ pub(super) fn validate_chat_encryption_headers(
         {
             Some("ecdsa") => "algo:ecdsa",
             Some("ed25519") => "algo:ed25519",
+            Some("ml-dsa-65") => "algo:ml-dsa-65",
+            Some("ml-dsa-87") => "algo:ml-dsa-87",
             _ => "algo:unknown",
         };
         if parsed_version < min_e2ee_version {
@@ -1133,6 +1169,47 @@ mod tests {
         ] {
             let body = bytes::Bytes::copy_from_slice(untouched);
             assert_eq!(strip_client_engine_control(body.clone()), body);
+        }
+    }
+}
+
+#[cfg(test)]
+mod pq_tests {
+    use super::*;
+
+    #[test]
+    fn pq_headers_require_one_matching_profile_and_no_reply_key() {
+        for (algorithm, prefix) in [("ml-dsa-65", "03"), ("ml-dsa-87", "04")] {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-signing-algo", algorithm.parse().unwrap());
+            headers.insert("x-key-mode", "ephemeral".parse().unwrap());
+            headers.insert("x-encryption-version", "4".parse().unwrap());
+            headers.insert(
+                "x-model-pub-key",
+                format!("{prefix}{}", "ab".repeat(64)).parse().unwrap(),
+            );
+
+            let validate = |h: &HeaderMap| validate_chat_encryption_headers(h, 4, None);
+            assert!(validate(&headers).is_ok());
+
+            for name in [
+                "x-key-mode",
+                "x-signing-algo",
+                "x-model-pub-key",
+                "x-encryption-version",
+            ] {
+                let mut modified = headers.clone();
+                let value = modified.remove(name).unwrap();
+                assert!(validate(&modified).is_err());
+                modified.insert(name, value.clone());
+                modified.append(name, value);
+                assert!(validate(&modified).is_err());
+            }
+            headers.insert("x-client-pub-key", "ab".repeat(32).parse().unwrap());
+            assert!(validate(&headers).is_err());
+            headers.remove("x-client-pub-key");
+            headers.insert("x-model-pub-key", "ab".repeat(65).parse().unwrap());
+            assert!(validate(&headers).is_err());
         }
     }
 }

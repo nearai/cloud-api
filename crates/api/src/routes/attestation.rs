@@ -161,15 +161,19 @@ mod tests {
     }
 
     #[test]
+    fn allow_pq_receipt_lookup() {
+        for algo in ["ml-dsa-65", "ml-dsa-87"] {
+            assert!(validate_signing_algo(Some(algo)).is_ok());
+        }
+    }
+
+    #[test]
     fn invalid_signature_algorithm_is_rejected_before_lookup() {
         let (status, ResponseJson(body)) =
             validate_signing_algo(Some("rsa")).expect_err("rsa must be rejected");
 
         assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(
-            body.error.message,
-            "Invalid signing algorithm: rsa, must be 'ecdsa' or 'ed25519'"
-        );
+        assert_eq!(body.error.message, "Invalid signing algorithm: rsa");
         assert_eq!(body.error.r#type, "invalid_request_error");
         assert_eq!(body.error.param.as_deref(), Some("signing_algo"));
         assert_eq!(body.error.code, None);

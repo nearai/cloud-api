@@ -250,7 +250,7 @@ fn each_code_gives_todays_exact_response() {
             ErrorCode::InsufficientBudget,
             402,
             "insufficient_credits",
-            "Credit limit exceeded. Please purchase more credits.",
+            "This request could cost more than your remaining credit balance allows. Lower max_tokens, wait for in-flight requests to finish, or add credits.",
             None,
         ),
         (

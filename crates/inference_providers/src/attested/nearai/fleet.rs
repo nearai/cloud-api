@@ -317,9 +317,7 @@ pub(super) struct Fleet {
     backend_keys: Arc<RwLock<HashMap<String, Vec<usize>>>>,
     pub(super) ephemeral_lookups: std::sync::Mutex<super::ephemeral::EphemeralLookupState>,
     pub(super) ephemeral_lookup_slots: tokio::sync::Semaphore,
-    // One observed ephemeral key per index and signing algorithm.
-    pub(super) ephemeral_routes:
-        RwLock<HashMap<(Option<usize>, super::ephemeral::ReceiptAlgorithm), String>>,
+    pub(super) ephemeral_routes: RwLock<super::ephemeral::EphemeralRoutes>,
     /// Lowercased signing public keys confirmed across every live backend of a
     /// complete homogeneous discovery cycle. Empty until a complete cycle
     /// proves homogeneity, cleared on backend-count change or divergence.

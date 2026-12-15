@@ -135,6 +135,10 @@ enum LookupOutcome {
     Cancelled,
 }
 
+// A provider can serve several models on the same backend. Each model's
+// signing algorithms have independent pins and rotation lifetimes.
+pub(super) type EphemeralRoutes = HashMap<(Option<usize>, ReceiptAlgorithm, String), String>;
+
 type LookupKey = (String, String);
 type LookupResult = Option<(LookupOutcome, Instant)>;
 
@@ -207,19 +211,32 @@ impl Fleet {
             .ephemeral_routes
             .write()
             .unwrap_or_else(|e| e.into_inner());
-        routes.retain(|_, observed| !observed.eq_ignore_ascii_case(&key));
-        routes.insert((index, algorithm), key.to_ascii_lowercase());
+        routes
+            .retain(|(_, _, name), observed| name != model || !observed.eq_ignore_ascii_case(&key));
+        routes.insert(
+            (index, algorithm, model.to_owned()),
+            key.to_ascii_lowercase(),
+        );
         true
     }
 
-    fn ephemeral_route(&self, key: &str) -> Option<Option<usize>> {
+    fn ephemeral_route(&self, model: &str, key: &str) -> Option<Option<usize>> {
         let routes = self
             .ephemeral_routes
             .read()
             .unwrap_or_else(|e| e.into_inner());
-        routes
-            .iter()
-            .find_map(|((index, _), observed)| observed.eq_ignore_ascii_case(key).then_some(*index))
+        routes.iter().find_map(|((index, _, name), observed)| {
+            (name == model && observed.eq_ignore_ascii_case(key)).then_some(*index)
+        })
+    }
+
+    fn forget_ephemeral_route(&self, index: Option<usize>, model: &str, key: &str) {
+        self.ephemeral_routes
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(slot, _, name), observed| {
+                *slot != index || name != model || !observed.eq_ignore_ascii_case(key)
+            });
     }
 
     pub(super) async fn resolve_ephemeral_route(
@@ -227,7 +244,7 @@ impl Fleet {
         model: &str,
         key: &str,
     ) -> Result<bool, CompletionError> {
-        if self.ephemeral_route(key).is_some() {
+        if self.ephemeral_route(model, key).is_some() {
             return Ok(true);
         }
 
@@ -246,7 +263,7 @@ impl Fleet {
             message: "Ephemeral model key routing is temporarily unavailable".to_string(),
             is_external: false,
         };
-        if self.ephemeral_route(key).is_some() {
+        if self.ephemeral_route(model, key).is_some() {
             return Ok(true);
         }
 
@@ -313,7 +330,7 @@ impl Fleet {
 
         let outcome = *receiver.borrow();
         match outcome {
-            Some((LookupOutcome::Found, _)) => Ok(self.ephemeral_route(key).is_some()),
+            Some((LookupOutcome::Found, _)) => Ok(self.ephemeral_route(model, key).is_some()),
             Some((LookupOutcome::Missing, _)) => Ok(false),
             Some((LookupOutcome::Unavailable, _)) => Err(replica_unavailable()),
             _ => Err(unavailable()),
@@ -361,11 +378,13 @@ impl Fleet {
         let request: EphemeralRequestModel = serde_json::from_slice(&body).map_err(|_| {
             CompletionError::InvalidResponse("Invalid encrypted request model".into())
         })?;
-        if self.ephemeral_route(&pinned).is_none() {
+        if self.ephemeral_route(&request.model, &pinned).is_none() {
             self.resolve_ephemeral_route(&request.model, &pinned)
                 .await?;
         }
-        let index = self.ephemeral_route(&pinned).ok_or_else(stale_model_key)?;
+        let index = self
+            .ephemeral_route(&request.model, &pinned)
+            .ok_or_else(stale_model_key)?;
         let lease = index.map(|index| match placement {
             Some((messages, request)) => self.reserve_ephemeral_index(index, messages, request),
             None => self.reserve_index(0, index),
@@ -403,10 +422,7 @@ impl Fleet {
                     if let Some(index) = index {
                         self.clear_index(index);
                     }
-                    self.ephemeral_routes
-                        .write()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .retain(|_, observed| !observed.eq_ignore_ascii_case(&pinned));
+                    self.forget_ephemeral_route(index, &request.model, &pinned);
                     if !self.lookup_ephemeral_key(&request.model, &pinned).await? {
                         return Err(stale_model_key());
                     }
@@ -423,10 +439,7 @@ impl Fleet {
                 // Older v4 proxies can reject the payload with an untyped
                 // 400. Verify the pin with a fresh lookup before evicting it.
                 (400, None) if legacy_decryption_error(&error_body) => {
-                    self.ephemeral_routes
-                        .write()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .retain(|_, observed| !observed.eq_ignore_ascii_case(&pinned));
+                    self.forget_ephemeral_route(index, &request.model, &pinned);
                     matches!(
                         self.lookup_ephemeral_key(&request.model, &pinned).await,
                         Ok(false)
@@ -435,12 +448,7 @@ impl Fleet {
                 _ => false,
             };
             if stale {
-                self.ephemeral_routes
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .retain(|(observed_index, _), observed| {
-                        *observed_index != index || !observed.eq_ignore_ascii_case(&pinned)
-                    });
+                self.forget_ephemeral_route(index, &request.model, &pinned);
                 return Err(stale_model_key());
             }
             if matches!(status.as_u16(), 429 | 502 | 503 | 504) {
@@ -499,6 +507,43 @@ mod tests {
     }
 
     #[test]
+    fn pq_routes_for_shared_backends_rotate_independently() {
+        let provider = Provider::new(Config::new("https://example.test".to_string(), None, None));
+        let fleet = &provider.fleet;
+
+        for (algorithm, size) in [("ml-dsa-65", 1952), ("ml-dsa-87", 2592)] {
+            let observe = |model: &str, byte: &str| {
+                let report = json!({
+                    "key_mode": "ephemeral",
+                    "signing_algo": algorithm,
+                    "model_name": model,
+                    "encryption_public_key": byte.repeat(1216),
+                    "signing_public_key": "22".repeat(size),
+                });
+                let report = report.as_object().unwrap();
+                assert!(fleet.observe_ephemeral_report(Some(0), report, model, Some(algorithm)));
+                ephemeral_report_key(report, model, Some(algorithm))
+                    .unwrap()
+                    .1
+            };
+
+            let first = observe("first", "11");
+            let second = observe("second", "11");
+
+            assert_eq!(fleet.ephemeral_route("first", &first), Some(Some(0)));
+            assert_eq!(fleet.ephemeral_route("second", &second), Some(Some(0)));
+            assert_eq!(fleet.ephemeral_route("second", &first), None);
+
+            let rotated = observe("first", "33");
+            fleet.forget_ephemeral_route(Some(0), "first", &first);
+
+            assert_eq!(fleet.ephemeral_route("first", &first), None);
+            assert_eq!(fleet.ephemeral_route("first", &rotated), Some(Some(0)));
+            assert_eq!(fleet.ephemeral_route("second", &second), Some(Some(0)));
+        }
+    }
+
+    #[test]
     fn observing_a_moved_ephemeral_key_replaces_its_index() {
         let provider = Provider::new(Config::new("https://example.test".to_string(), None, None));
         let fleet = &provider.fleet;
@@ -513,12 +558,12 @@ mod tests {
         assert!(fleet.observe_ephemeral_report(Some(3), &report, "test-model", Some("ed25519")));
         assert!(fleet.observe_ephemeral_report(Some(0), &report, "test-model", Some("ed25519")));
 
-        assert_eq!(fleet.ephemeral_route(&key), Some(Some(0)));
+        assert_eq!(fleet.ephemeral_route("test-model", &key), Some(Some(0)));
         assert_eq!(fleet.ephemeral_routes.read().unwrap().len(), 1);
 
         fleet.store_backend_count(2);
 
-        assert!(fleet.ephemeral_route(&key).is_none());
+        assert!(fleet.ephemeral_route("test-model", &key).is_none());
     }
 
     #[tokio::test]
@@ -568,9 +613,9 @@ mod tests {
 
         assert_eq!(response.status(), 200);
         observe(&next_ed_key, "ed25519");
-        assert_eq!(fleet.ephemeral_route(&ed_key), None);
-        assert_eq!(fleet.ephemeral_route(&next_ed_key), Some(None));
-        assert_eq!(fleet.ephemeral_route(&ec_key), Some(None));
+        assert_eq!(fleet.ephemeral_route(model, &ed_key), None);
+        assert_eq!(fleet.ephemeral_route(model, &next_ed_key), Some(None));
+        assert_eq!(fleet.ephemeral_route(model, &ec_key), Some(None));
         backend.verify().await;
     }
 
@@ -675,11 +720,10 @@ mod tests {
         });
         let fleet = &provider.fleet;
         let key = "ab".repeat(32);
-        fleet
-            .ephemeral_routes
-            .write()
-            .unwrap()
-            .insert((None, ReceiptAlgorithm::Ed25519), key.clone());
+        fleet.ephemeral_routes.write().unwrap().insert(
+            (None, ReceiptAlgorithm::Ed25519, "test-model".into()),
+            key.clone(),
+        );
         Mock::given(method("POST"))
             .and(path("/v1/chat/completions"))
             .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_millis(1250)))
@@ -726,7 +770,7 @@ mod tests {
             ),
             "{error:?}"
         );
-        assert_eq!(fleet.ephemeral_route(&key), Some(None));
+        assert_eq!(fleet.ephemeral_route("test-model", &key), Some(None));
         backend.verify().await;
     }
 
@@ -755,11 +799,10 @@ mod tests {
             .build()
             .unwrap();
         let key = "ab".repeat(32);
-        fleet
-            .ephemeral_routes
-            .write()
-            .unwrap()
-            .insert((None, ReceiptAlgorithm::Ed25519), key.clone());
+        fleet.ephemeral_routes.write().unwrap().insert(
+            (None, ReceiptAlgorithm::Ed25519, "test-model".into()),
+            key.clone(),
+        );
 
         let result = fleet
             .send_ephemeral(
@@ -777,7 +820,7 @@ mod tests {
                 ..
             })
         ));
-        assert!(fleet.ephemeral_route(&key).is_none());
+        assert!(fleet.ephemeral_route("test-model", &key).is_none());
         backend.verify().await;
     }
 
@@ -803,11 +846,10 @@ mod tests {
             verbatim_request: crate::VerbatimRequestSupport::Unknown,
         });
         let key = "ab".repeat(32);
-        fleet
-            .ephemeral_routes
-            .write()
-            .unwrap()
-            .insert((Some(0), ReceiptAlgorithm::Ed25519), key.clone());
+        fleet.ephemeral_routes.write().unwrap().insert(
+            (Some(0), ReceiptAlgorithm::Ed25519, "test-model".into()),
+            key.clone(),
+        );
 
         let result = fleet
             .send_ephemeral(
@@ -820,7 +862,7 @@ mod tests {
 
         assert!(result.is_err());
         assert!(fleet.index_clients[0].lock().unwrap().is_none());
-        assert!(fleet.ephemeral_route(&key).is_none());
+        assert!(fleet.ephemeral_route("test-model", &key).is_none());
     }
 
     #[test]
@@ -1015,7 +1057,7 @@ mod tests {
             };
             assert_eq!((status_code, message.as_str()), expected_error);
             if expected_stale {
-                assert!(fleet.ephemeral_route(&key).is_none());
+                assert!(fleet.ephemeral_route("test-model", &key).is_none());
             }
             backend.verify().await;
         }
@@ -1085,7 +1127,7 @@ mod tests {
                 ..
             }
         ));
-        assert!(provider.fleet.ephemeral_route(&key).is_none());
+        assert!(provider.fleet.ephemeral_route("test-model", &key).is_none());
         backend.verify().await;
     }
     #[tokio::test]
@@ -1106,12 +1148,10 @@ mod tests {
         });
         let provider = Provider::new(Config::new(format!("http://{address}"), None, Some(2)));
         let key = "ab".repeat(32);
-        provider
-            .fleet
-            .ephemeral_routes
-            .write()
-            .unwrap()
-            .insert((None, ReceiptAlgorithm::Ed25519), key.clone());
+        provider.fleet.ephemeral_routes.write().unwrap().insert(
+            (None, ReceiptAlgorithm::Ed25519, "test-model".into()),
+            key.clone(),
+        );
 
         let (response, _, _) = provider
             .fleet
@@ -1167,12 +1207,10 @@ mod tests {
         let backend = MockServer::start().await;
         let provider = Provider::new(Config::new(backend.uri(), None, Some(2)));
         let key = "ab".repeat(32);
-        provider
-            .fleet
-            .ephemeral_routes
-            .write()
-            .unwrap()
-            .insert((None, ReceiptAlgorithm::Ed25519), key.clone());
+        provider.fleet.ephemeral_routes.write().unwrap().insert(
+            (None, ReceiptAlgorithm::Ed25519, "test-model".into()),
+            key.clone(),
+        );
         Mock::given(method("POST"))
             .respond_with(
                 ResponseTemplate::new(400)
@@ -1204,7 +1242,10 @@ mod tests {
                 ..
             })
         ));
-        assert_eq!(provider.fleet.ephemeral_route(&key), Some(None));
+        assert_eq!(
+            provider.fleet.ephemeral_route("test-model", &key),
+            Some(None)
+        );
         backend.verify().await;
     }
 
@@ -1321,12 +1362,10 @@ mod tests {
             let backend = MockServer::start().await;
             let provider = Provider::new(Config::new(backend.uri(), None, Some(2)));
             let key = "ab".repeat(32);
-            provider
-                .fleet
-                .ephemeral_routes
-                .write()
-                .unwrap()
-                .insert((None, ReceiptAlgorithm::Ed25519), key.clone());
+            provider.fleet.ephemeral_routes.write().unwrap().insert(
+                (None, ReceiptAlgorithm::Ed25519, "test-model".into()),
+                key.clone(),
+            );
             Mock::given(method("POST"))
                 .respond_with(ResponseTemplate::new(status))
                 .expect(1)
@@ -1368,12 +1407,10 @@ mod tests {
         fleet.client = client.clone();
         fleet.fallback_client = client;
         let key = "ab".repeat(32);
-        provider
-            .fleet
-            .ephemeral_routes
-            .write()
-            .unwrap()
-            .insert((None, ReceiptAlgorithm::Ed25519), key.clone());
+        provider.fleet.ephemeral_routes.write().unwrap().insert(
+            (None, ReceiptAlgorithm::Ed25519, "test-model".into()),
+            key.clone(),
+        );
 
         for _ in 0..2 {
             let error = provider
@@ -1395,7 +1432,7 @@ mod tests {
                     ..
                 } if message == EPHEMERAL_REPLICA_UNAVAILABLE
             ));
-            assert!(provider.fleet.ephemeral_route(&key).is_none());
+            assert!(provider.fleet.ephemeral_route("test-model", &key).is_none());
         }
     }
 
@@ -1404,12 +1441,10 @@ mod tests {
         let backend = MockServer::start().await;
         let provider = Provider::new(Config::new(backend.uri(), None, Some(2)));
         let key = "ab".repeat(32);
-        provider
-            .fleet
-            .ephemeral_routes
-            .write()
-            .unwrap()
-            .insert((None, ReceiptAlgorithm::Ed25519), key.clone());
+        provider.fleet.ephemeral_routes.write().unwrap().insert(
+            (None, ReceiptAlgorithm::Ed25519, "test-model".into()),
+            key.clone(),
+        );
         Mock::given(method("POST"))
             .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(1)))
             .expect(1)

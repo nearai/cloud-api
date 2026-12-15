@@ -301,6 +301,14 @@ pub async fn image_generations(
                     status_code,
                     message,
                 } => {
+                    if let Some(response) = super::chat::ephemeral_recovery_response(
+                        *status_code,
+                        message,
+                        &encryption_headers,
+                    ) {
+                        return response;
+                    }
+
                     // Map HTTP status codes appropriately
                     let code = StatusCode::from_u16(*status_code)
                         .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);

@@ -393,6 +393,14 @@ pub async fn embeddings(
                     status_code,
                     message,
                 } => {
+                    if let Some(response) = super::chat::ephemeral_recovery_response(
+                        status_code,
+                        &message,
+                        &encryption_headers,
+                    ) {
+                        return response;
+                    }
+
                     let classified = classify_provider_error(status_code, message.clone());
                     if classified.0.is_client_error() {
                         tracing::warn!(

@@ -1584,6 +1584,31 @@ pub(super) async fn chat_completions_inner(
     }
 }
 
+pub(super) fn ephemeral_recovery_response(
+    status_code: u16,
+    message: &str,
+    encryption: &crate::routes::common::EncryptionHeaders,
+) -> Option<Response> {
+    use inference_providers::attested::nearai::ephemeral::{
+        EPHEMERAL_REPLICA_UNAVAILABLE, STALE_MODEL_KEY,
+    };
+
+    if encryption.key_mode.is_none()
+        || !matches!(
+            (status_code, message),
+            (409, STALE_MODEL_KEY) | (429 | 503, EPHEMERAL_REPLICA_UNAVAILABLE)
+        )
+    {
+        return None;
+    }
+
+    let error = services::completions::CompletionError::ProviderError {
+        status_code,
+        message: message.to_owned(),
+    };
+    Some(chat_completion_error_response(error, encryption))
+}
+
 fn chat_completion_error_response(
     error: services::completions::CompletionError,
     encryption: &crate::routes::common::EncryptionHeaders,
@@ -1636,6 +1661,37 @@ mod tests {
     use super::*;
     use crate::routes::common::{EncryptionHeaders, HEADER_SHOULD_RETRY};
     use inference_providers::attested::nearai::ephemeral::STALE_MODEL_KEY;
+
+    #[tokio::test]
+    async fn non_chat_recovery_preserves_replica_status_and_disables_retries() {
+        use inference_providers::attested::nearai::ephemeral::EPHEMERAL_REPLICA_UNAVAILABLE;
+
+        let encryption = EncryptionHeaders {
+            signing_algo: Some("ml-dsa-87".into()),
+            client_pub_key: None,
+            model_pub_key: Some("04".to_owned() + &"ab".repeat(64)),
+            encryption_version: Some("4".into()),
+            key_mode: Some("ephemeral".into()),
+            encrypt_all_fields: None,
+        };
+
+        for status in [429, 503] {
+            let response =
+                ephemeral_recovery_response(status, EPHEMERAL_REPLICA_UNAVAILABLE, &encryption)
+                    .unwrap();
+
+            assert_eq!(response.status(), status);
+            assert_eq!(response.headers()[HEADER_SHOULD_RETRY], "false");
+
+            let body = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["error"]["code"], EPHEMERAL_REPLICA_UNAVAILABLE);
+        }
+
+        assert!(ephemeral_recovery_response(503, "unrelated", &encryption).is_none());
+    }
 
     #[tokio::test]
     async fn ephemeral_stale_key_response_identifies_the_submitted_pin() {

@@ -273,7 +273,6 @@ fn gateway_profile(
     if [
         "x-signing-algo",
         "x-encryption-version",
-        "x-model-pub-key",
         "x-client-pub-key",
         "x-key-mode",
     ]
@@ -663,6 +662,30 @@ impl AuthState {
 mod tests {
     use super::*;
     use axum::http::{HeaderMap, HeaderValue};
+
+    #[test]
+    fn gateway_signatures_allow_a_plaintext_routing_pin_only() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-gateway-signing-algo",
+            HeaderValue::from_static("ml-dsa-65"),
+        );
+        headers.insert("x-model-pub-key", "ab".repeat(32).parse().unwrap());
+
+        assert!(matches!(gateway_profile(&headers), Ok(Some(_))));
+
+        for name in [
+            "x-encryption-version",
+            "x-key-mode",
+            "x-client-pub-key",
+            "x-signing-algo",
+        ] {
+            let mut mixed = headers.clone();
+            mixed.insert(name, HeaderValue::from_static("4"));
+
+            assert!(gateway_profile(&mixed).is_err());
+        }
+    }
 
     /// A credit or spend refusal from the platform reads on `/v1/messages` exactly as the
     /// local usage check read it: same status, same error type and message.

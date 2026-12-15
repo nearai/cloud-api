@@ -268,6 +268,14 @@ pub async fn score(
                     status_code,
                     message,
                 } => {
+                    if let Some(response) = super::chat::ephemeral_recovery_response(
+                        status_code,
+                        &message,
+                        &encryption_headers,
+                    ) {
+                        return response;
+                    }
+
                     let classified = super::embeddings::classify_rerank_or_score_provider_error(
                         encryption_headers.is_e2ee_v4(),
                         status_code,

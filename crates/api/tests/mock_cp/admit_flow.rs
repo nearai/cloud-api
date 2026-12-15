@@ -400,8 +400,15 @@ async fn the_breaker_counts_faults_only() {
     for _ in 0..2 {
         assert_eq!(stack.chat(&down, hello()).await.status_code(), 503);
     }
+
+    // A fault can trigger a background repeat after the caller receives 503.
+    // Finish those calls before counting requests made with the breaker open.
+    stack.settled().await;
     let mark = stack.cp.mark().await;
+
     let response = stack.chat(&admitted, hello()).await;
+    stack.settled().await;
+
     assert_eq!(response.status_code(), 503, "the breaker is open");
     assert!(stack.cp.admit_requests_since(mark).await.is_empty());
 }

@@ -188,7 +188,8 @@ fn denial(code: ErrorCode, retry_after_ms: Option<u64>) -> AdmitDenied {
 /// The compatibility table: every contract code, the status, error type, exact message and
 /// `Retry-After` the caller gets. Each row is the response cloud-api gave for the same case
 /// before admission decided it; a row whose case did not exist (marked) uses an existing
-/// generic body. The contract's own text never reaches the caller.
+/// generic body; `InsufficientBudget` has its own explanatory text. The contract's own text
+/// never reaches the caller.
 #[test]
 fn each_code_gives_todays_exact_response() {
     let chat = input(RouteFamily::Chat);
@@ -250,7 +251,7 @@ fn each_code_gives_todays_exact_response() {
             ErrorCode::InsufficientBudget,
             402,
             "insufficient_credits",
-            "This request could cost more than your remaining credit balance allows. Lower max_tokens, wait for in-flight requests to finish, or add credits.",
+            "This request could cost more than your remaining credit balance allows. Lower the maximum output tokens, wait for in-flight requests and pending usage to settle, or add credits.",
             None,
         ),
         (

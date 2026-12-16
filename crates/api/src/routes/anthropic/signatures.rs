@@ -23,6 +23,13 @@ pub(super) struct MessageSigningContext {
     service: Arc<dyn AttestationServiceTrait>,
     owner: SignatureOwner,
     pub(super) request_hash: String,
+    /// The caller's key, taken while the request's scope is in place: the receipt is
+    /// written from a spawned task or after the body started streaming.
+    caller_credential: Option<String>,
+    request_id: Option<uuid::Uuid>,
+    /// The request's usage, taken with the key: the receipt names the request and attempt
+    /// its usage event carries.
+    usage: Option<Arc<services::usage_sink::RequestUsage>>,
 }
 
 impl MessageSigningContext {
@@ -35,16 +42,30 @@ impl MessageSigningContext {
             service,
             owner,
             request_hash,
+            caller_credential: services::caller_credential::current_caller_credential(),
+            request_id: services::request_id::current_request_id(),
+            usage: services::usage_sink::current_request_usage(),
         }
     }
 
     pub(super) async fn store(self, id: String, response_hash: String) {
+        if let Some(usage) = &self.usage {
+            services::usage_sink::note_served_chat_of(usage, &id);
+        }
         // Native Messages never pins a provider connection: the gateway signs
         // these bytes. Bound the database write as well as signature creation.
-        let result = tokio::time::timeout(
-            SIGNATURE_STORE_TIMEOUT,
-            self.service
-                .store_chat_signature(self.owner, &id, self.request_hash, response_hash),
+        let result = services::caller_credential::with_carried(
+            self.caller_credential,
+            self.request_id,
+            tokio::time::timeout(
+                SIGNATURE_STORE_TIMEOUT,
+                self.service.store_chat_signature(
+                    self.owner,
+                    &id,
+                    self.request_hash,
+                    response_hash,
+                ),
+            ),
         )
         .await;
         if !matches!(result, Ok(Ok(()))) {
@@ -76,6 +97,15 @@ struct SignedStream {
     eligible: bool,
     passthrough: bool,
     done: bool,
+    awaited: Option<(uuid::Uuid, String)>,
+}
+
+impl Drop for SignedStream {
+    fn drop(&mut self) {
+        if let Some((organization_id, id)) = self.awaited.take() {
+            services::usage_sink::settle_signature(organization_id, &id);
+        }
+    }
 }
 
 impl SignedStream {
@@ -93,6 +123,7 @@ impl SignedStream {
             eligible: true,
             passthrough: false,
             done: false,
+            awaited: None,
         }
     }
 
@@ -153,6 +184,12 @@ impl SignedStream {
                                     // schedule a receipt.
                                     if tokio::spawn(signing.store(id, hash)).await.is_err() {
                                         tracing::error!("Native Anthropic signature task failed");
+                                    }
+                                    if let Some((organization_id, id)) = self.awaited.take() {
+                                        services::usage_sink::settle_signature(
+                                            organization_id,
+                                            &id,
+                                        );
                                     }
                                 }
                             }
@@ -219,6 +256,17 @@ impl SignedStream {
                     self.eligible = false;
                 } else {
                     self.message_id = id.map(str::to_string);
+                    // The usage record of this message waits for its receipt, stored at
+                    // the end of the stream.
+                    if let (Some(id), Some(signing)) = (id, self.signing.as_ref()) {
+                        let organization_id = signing.owner.organization_id;
+                        if let Some(ticket) =
+                            services::usage_sink::expect_signature(organization_id, id)
+                        {
+                            ticket.leave_open();
+                            self.awaited = Some((organization_id, id.to_string()));
+                        }
+                    }
                 }
             }
             Some("error") => self.eligible = false,

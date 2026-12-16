@@ -2,7 +2,7 @@ use crate::models::ErrorResponse;
 use crate::routes::common::{HEADER_SHOULD_RETRY, SHOULD_RETRY_FALSE};
 use axum::extract::OriginalUri;
 use axum::http::{Method, StatusCode};
-use axum::routing::{any, get, post};
+use axum::routing::{any, delete, get, patch, post};
 use axum::{Json, Router};
 
 /// Known OpenAI-compatible endpoints that are not implemented yet.
@@ -30,7 +30,7 @@ pub fn openai_compat_routes() -> Router {
 ///
 /// Returns a stable generic OpenAI-style error envelope instead of Axum's
 /// default empty-body 404, so unmapped paths never surface framework or
-/// infrastructure detail (nearai/infra#192). The body is intentionally
+/// infrastructure detail. The body is intentionally
 /// static: no method/path echo, no version, no implementation hints.
 pub async fn unknown_route() -> (
     StatusCode,
@@ -45,6 +45,106 @@ pub async fn unknown_route() -> (
             "invalid_request_error".to_string(),
         )),
     )
+}
+
+/// Static body for endpoints that have been removed from this API.
+pub const REMOVED_ENDPOINT_MESSAGE: &str =
+    "This endpoint has been removed from this API. See the API documentation for its new location.";
+
+/// Handler for removed endpoints: 410 Gone with a static body, no auth and no
+/// database access. Clients must not retry, and intermediaries must not cache.
+pub async fn removed_endpoint() -> (
+    StatusCode,
+    [(&'static str, &'static str); 2],
+    Json<ErrorResponse>,
+) {
+    (
+        StatusCode::GONE,
+        [
+            (HEADER_SHOULD_RETRY, SHOULD_RETRY_FALSE),
+            ("cache-control", "no-store"),
+        ],
+        Json(ErrorResponse::new(
+            REMOVED_ENDPOINT_MESSAGE.to_string(),
+            "gone".to_string(),
+        )),
+    )
+}
+
+/// Removed read routes, mounted under `/v1` with no auth layer. Only the exact
+/// method+path pairs listed here return 410; other methods keep the app-wide
+/// 404/405 fallbacks.
+pub fn removed_read_routes() -> Router {
+    Router::new()
+        .route("/organizations", get(removed_endpoint))
+        .route(
+            "/organizations/{org_id}/usage/history",
+            get(removed_endpoint),
+        )
+        .route(
+            "/organizations/{org_id}/usage/by-model",
+            get(removed_endpoint),
+        )
+        .route(
+            "/organizations/{org_id}/usage/metrics",
+            get(removed_endpoint),
+        )
+        .route(
+            "/organizations/{org_id}/usage/timeseries",
+            get(removed_endpoint),
+        )
+        .route("/organizations/{org_id}/workspaces", get(removed_endpoint))
+        .route("/workspaces/{workspace_id}/api-keys", get(removed_endpoint))
+        .route(
+            "/workspaces/{workspace_id}/api-keys/{key_id}/usage/history",
+            get(removed_endpoint),
+        )
+        .route(
+            "/organizations/{org_id}/credit/transfers",
+            get(removed_endpoint),
+        )
+        .route(
+            "/organizations/{org_id}/credit/transfer/capacity",
+            get(removed_endpoint),
+        )
+        .route("/services", get(removed_endpoint))
+        .route("/services/{service_name}", get(removed_endpoint))
+}
+
+/// Removed write, sign-in, balance and billing-cost routes, mounted under `/v1`
+/// with no auth layer. Only the exact method+path pairs listed here return 410;
+/// other methods keep the app-wide 404/405 fallbacks.
+pub fn removed_write_routes() -> Router {
+    Router::new()
+        .route("/organizations", post(removed_endpoint))
+        .route("/organizations/{org_id}/workspaces", post(removed_endpoint))
+        .route(
+            "/workspaces/{workspace_id}/api-keys",
+            post(removed_endpoint),
+        )
+        .route(
+            "/workspaces/{workspace_id}/api-keys/{key_id}",
+            delete(removed_endpoint).patch(removed_endpoint),
+        )
+        .route(
+            "/workspaces/{workspace_id}/api-keys/{key_id}/spend-limit",
+            patch(removed_endpoint),
+        )
+        .route(
+            "/organizations/{org_id}/credit/transfer",
+            post(removed_endpoint),
+        )
+        .route("/users/me/access-tokens", post(removed_endpoint))
+        .route("/auth/login", get(removed_endpoint))
+        .route("/auth/github", get(removed_endpoint))
+        .route("/auth/google", get(removed_endpoint))
+        .route("/auth/callback", get(removed_endpoint))
+        .route("/auth/near", post(removed_endpoint))
+        .route(
+            "/organizations/{org_id}/usage/balance",
+            get(removed_endpoint),
+        )
+        .route("/billing/costs", post(removed_endpoint))
 }
 
 /// Fallback for requests that match a route path but not the HTTP method:

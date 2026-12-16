@@ -31,6 +31,7 @@ pub(crate) const INTERNAL_KEYS: &[&str] = {
         eh::CLIENT_PUB_KEY,
         eh::MODEL_PUB_KEY,
         eh::ENCRYPTION_VERSION,
+        eh::KEY_MODE,
         eh::ENCRYPT_ALL_FIELDS,
     ]
 };

@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       force_staging:
-        description: 'Force push to staging even during freeze window'
+        description: 'Force push to staging even during the daily freeze window'
         required: false
         type: boolean
         default: false
@@ -69,13 +69,18 @@ jobs:
           echo "IMAGE_REFERENCE=${REGISTRY}/${IMAGE_REPOSITORY}:${TAG}" >> "$GITHUB_ENV"
 
           # On main branch, also promote to staging for continuous integration
-          # Skip staging tag on Tuesday (2) and Wednesday (3) — staging is frozen
-          # for prod-candidate testing until Thursday promotion
+          # Skip the staging tags (:staging and the stamped tag) while the prod candidate
+          # is frozen: Monday-Friday (UTC) from 21:40 until midnight, and Tuesday-Saturday
+          # (UTC) from midnight until 01:00. Scheduled runs can start late, so the freeze
+          # holds :staging until 01:00 UTC so the promotion reads the candidate frozen at
+          # 21:40. :latest is still pushed. force_staging overrides the freeze.
           if [[ "${GITHUB_REF_NAME}" == 'main' ]]; then
             FORCE_STAGING="${INPUT_FORCE_STAGING}"
             DAY_OF_WEEK=$(date -u +%u)
-            if [[ "$DAY_OF_WEEK" -ge 2 && "$DAY_OF_WEEK" -le 3 ]] && [[ "$FORCE_STAGING" != 'true' ]]; then
-              echo "Staging frozen (day $DAY_OF_WEEK) — skipping :staging tag (use force_staging to override)"
+            HHMM=$(date -u +%H%M)
+            if { [[ "$DAY_OF_WEEK" -ge 1 && "$DAY_OF_WEEK" -le 5 && $((10#$HHMM)) -ge 2140 ]] ||
+                 [[ "$DAY_OF_WEEK" -ge 2 && "$DAY_OF_WEEK" -le 6 && $((10#$HHMM)) -lt 100 ]]; } && [[ "$FORCE_STAGING" != 'true' ]]; then
+              echo "Staging frozen (day $DAY_OF_WEEK, ${HHMM} UTC) — skipping :staging tag (use force_staging to override)"
             else
               echo "ALSO_TAG_STAGING=true" >> "$GITHUB_ENV"
             fi

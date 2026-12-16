@@ -366,7 +366,7 @@ async fn provider_stalled_ecdsa_fetch_preserves_ed25519_signature() {
     assert_eq!(repository.batch_sizes(), vec![1]);
     assert_eq!(repository.stored()[0].1.signing_algo, "ed25519");
     let lookup = service
-        .get_chat_signature(owner(), chat_id, Some("ed25519".to_string()))
+        .get_chat_signature(chat_id, Some("ed25519".to_string()))
         .await
         .unwrap();
     assert!(matches!(

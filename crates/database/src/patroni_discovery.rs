@@ -142,12 +142,8 @@ impl PatroniDiscovery {
 
         if !response.status().is_success() {
             let status = response.status();
-            let body = response
-                .text()
-                .await
-                .unwrap_or_else(|_| "No body".to_string());
-            error!("Failed to get cluster info: {} - {}", status, body);
-            return Err(anyhow!("HTTP {status}: {body}"));
+            error!("Failed to get cluster info: {}", status);
+            return Err(anyhow!("HTTP {status}"));
         }
 
         let cluster_info: ClusterInfo = response

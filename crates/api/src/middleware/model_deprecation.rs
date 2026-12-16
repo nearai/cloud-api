@@ -98,7 +98,7 @@ impl ModelDeprecationNotice {
     pub fn apply(&self, headers: &mut HeaderMap) {
         // Guarded construction: a header-invalid byte in a model name drops
         // that one header instead of failing the request.
-        let date = crate::routes::admin::format_deprecation_date(&self.deprecation_date);
+        let date = crate::routes::common::format_deprecation_date(&self.deprecation_date);
         if let Ok(value) = HeaderValue::from_str(&date) {
             headers.insert(HEADER_MODEL_DEPRECATION_DATE, value);
         }
@@ -184,7 +184,7 @@ pub async fn model_deprecation_middleware(
         notice.apply(response.headers_mut());
     }
     if let Some(pricing) = &model.upcoming_pricing {
-        let date = crate::routes::admin::format_deprecation_date(&pricing.effective_at);
+        let date = crate::routes::common::format_deprecation_date(&pricing.effective_at);
         if let Ok(value) = HeaderValue::from_str(&date) {
             response
                 .headers_mut()

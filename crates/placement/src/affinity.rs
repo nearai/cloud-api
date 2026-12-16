@@ -30,6 +30,13 @@ impl AffinityKey {
     pub fn from_bytes(b: [u8; 16]) -> Self {
         Self(b)
     }
+
+    /// Seed the gateway's fallback replica selection. Keep it in process.
+    pub fn legacy_route_key(&self) -> u64 {
+        let mut bytes = [0; 8];
+        bytes.copy_from_slice(&self.0[..8]);
+        u64::from_be_bytes(bytes)
+    }
 }
 
 /// An opaque follow-pin identifier: `HMAC-SHA256(pin_secret, key)`,

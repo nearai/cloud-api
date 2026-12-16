@@ -1,6 +1,7 @@
 use crate::attestation::ita::{ItaTokenQuery, ItaTokenResponse};
 use crate::attestation::models::{
     AttestationError, AttestationReport, ChatSignature, SignatureLookupResult, SignatureOwner,
+    SignatureRequest,
 };
 use crate::models::ModelCaller;
 use async_trait::async_trait;
@@ -9,12 +10,12 @@ use inference_providers::ProviderFilter;
 #[async_trait]
 pub trait AttestationServiceTrait: Send + Sync {
     /// Get a stored chat signature by id, whichever workspace stored it, so
-    /// any API key can verify it. `owner` (the caller) only scopes the
-    /// disconnect check made when no signature is stored.
+    /// any API key can verify it. When none is stored, the caller's own
+    /// client disconnect (decided by the platform from the caller's key) is
+    /// reported as `STREAM_DISCONNECTED`.
     /// signing_algo: Optional signing algorithm ("ed25519" or "ecdsa"), defaults to "ecdsa" if None.
     async fn get_chat_signature(
         &self,
-        owner: SignatureOwner,
         chat_id: &str,
         signing_algo: Option<String>,
     ) -> Result<SignatureLookupResult, AttestationError>;
@@ -105,6 +106,17 @@ pub trait AttestationServiceTrait: Send + Sync {
         caller: ModelCaller,
     ) -> Result<AttestationReport, AttestationError>;
 
+    async fn get_ephemeral_attestation_report(
+        &self,
+        model: String,
+        _signing_algo: String,
+        _nonce: String,
+        _signing_address: Option<String>,
+        _caller: ModelCaller,
+    ) -> Result<AttestationReport, AttestationError> {
+        Err(AttestationError::UnknownModel(model))
+    }
+
     /// Intel Trust Authority tokens for the gateway and, when the query names
     /// one, a model. Served to the public: the model is resolved for an
     /// anonymous caller, so an unlisted model is reported as `UnknownModel`.
@@ -141,6 +153,21 @@ pub trait AttestationRepository: Send + Sync {
             self.add_chat_signature(owner, chat_id, signature).await?;
         }
         Ok(())
+    }
+
+    /// [`Self::add_chat_signatures`] under the short deadline of a write that has a
+    /// fallback (the usage message). A backend with no such deadline stores as usual.
+    ///
+    /// `request` names the request and attempt whose usage event bills `chat_id`, when the
+    /// response is metered; a backend that keeps no such link ignores it.
+    async fn add_chat_signatures_bounded(
+        &self,
+        owner: SignatureOwner,
+        chat_id: &str,
+        signatures: Vec<ChatSignature>,
+        _request: Option<SignatureRequest>,
+    ) -> Result<(), AttestationError> {
+        self.add_chat_signatures(owner, chat_id, signatures).await
     }
 
     /// The signature stored for `chat_id`, whatever its owner, including rows

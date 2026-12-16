@@ -9,9 +9,6 @@ use std::sync::{
 };
 use uuid::Uuid;
 
-/// Default concurrent request limit per organization per model
-pub const DEFAULT_CONCURRENT_LIMIT: u32 = 64;
-
 /// RAII lease for one organization/model concurrency slot.
 ///
 /// Routes that bypass the typed completion request path can hold this guard
@@ -69,6 +66,9 @@ pub enum CompletionError {
     #[error("{}", crate::inference_provider_pool::long_context_limit_message(*limit))]
     ContextLengthExceeded { limit: u32 },
 
+    #[error("E2EE replay nonce rejected: {0}")]
+    E2eeReplay(String),
+
     #[error("Provider error (HTTP {status_code}): {message}")]
     ProviderError { status_code: u16, message: String },
 
@@ -90,13 +90,12 @@ pub struct CompletionRequest {
     /// Operator-controlled scheduler priority. Never accepted from or exposed in JSON.
     #[serde(skip)]
     pub request_priority: inference_providers::models::RequestPriority,
-    /// The `x-session-id` request header, if present. Used only to derive a
-    /// placement affinity key (see `completions::affinity::derive`); never
-    /// accepted from or exposed in the JSON body, and never logged.
+    /// The `x-session-id` request header, if present. Used to derive routing
+    /// affinity keys. Never accepted in JSON or logged.
     #[serde(skip)]
     pub session_hint: Option<String>,
-    /// UUIDv4 correlation ID generated (or echoed) by the API layer.
-    /// Propagated downstream as `X-Request-Id` so every hop can join on it.
+    /// The request id the API layer minted at ingress (a client value is never
+    /// accepted). Propagated downstream as `X-Request-Id` so every hop can join on it.
     pub request_id: uuid::Uuid,
     pub model: String,
     pub messages: Vec<CompletionMessage>,
@@ -112,14 +111,17 @@ pub struct CompletionRequest {
     pub api_key_id: String, // For usage tracking (ID only, no name)
     pub organization_id: Uuid,
     pub workspace_id: Uuid,
-    /// Whether providers explicitly registered as fallbacks may be used.
-    pub fallback_enabled: bool,
     pub metadata: Option<serde_json::Value>,
     /// Whether to store the output (required for metadata to be sent to OpenAI)
     pub store: Option<bool>,
     pub body_hash: String,
     /// Response ID when called from Responses API (for usage tracking FK)
     pub response_id: Option<ResponseId>,
+    /// The usage of the admitted request, taken while the request's work started; `None`
+    /// keeps the database write (a process with no usage destination). Never accepted from
+    /// a client.
+    #[serde(skip)]
+    pub usage: Option<crate::usage_sink::UsageTicket>,
     /// Skip provider-side chat signature fetch/storage because the API route
     /// will store a gateway signature over bytes it rewrites before returning.
     pub skip_provider_chat_signature: bool,
@@ -128,6 +130,12 @@ pub struct CompletionRequest {
     /// provider-specific wire adapter. It is never logged or persisted.
     #[serde(default, skip_serializing, skip_deserializing)]
     pub original_request: Option<serde_json::Value>,
+
+    /// Exact unmodified client wire body bytes for verbatim forwarding to an
+    /// attested NEAR backend when the gateway has not rewritten the request
+    /// body. Never logged, serialized, or persisted.
+    #[serde(skip)]
+    pub raw_body: Option<bytes::Bytes>,
 
     pub extra: std::collections::HashMap<String, serde_json::Value>,
 }
@@ -179,15 +187,6 @@ pub struct ModelCapabilities {
 
 // Port/Trait definitions (no implementations!)
 
-/// Repository trait for fetching organization concurrent limits
-/// Used by CompletionService to look up per-org rate limits
-#[async_trait]
-pub trait OrganizationConcurrentLimitRepository: Send + Sync {
-    /// Get the concurrent request limit for an organization
-    /// Returns None if no custom limit is set (use default)
-    async fn get_concurrent_limit(&self, org_id: Uuid) -> Result<Option<u32>, anyhow::Error>;
-}
-
 #[cfg_attr(test, mockall::automock)]
 #[async_trait]
 pub trait CompletionServiceTrait: Send + Sync {
@@ -206,6 +205,16 @@ pub trait CompletionServiceTrait: Send + Sync {
     /// for a model without such a tier now; the pool enforces it only where a
     /// tier boundary exists.
     async fn long_context_allowed(&self, organization_id: Uuid, model_name: &str) -> bool;
+
+    /// [`Self::long_context_allowed`], with an internal error when the platform decides
+    /// every request and none is in scope.
+    async fn try_long_context_allowed(
+        &self,
+        organization_id: Uuid,
+        model_name: &str,
+    ) -> Result<bool, CompletionError> {
+        Ok(self.long_context_allowed(organization_id, model_name).await)
+    }
 
     /// Fail with [`CompletionError::ContextLengthExceeded`] when `request`
     /// needs more context than its organization may use on the model, for a
@@ -329,12 +338,4 @@ pub trait CompletionServiceTrait: Send + Sync {
     fn get_inference_provider_pool(
         &self,
     ) -> std::sync::Arc<crate::inference_provider_pool::InferenceProviderPool>;
-
-    /// Drop the cached concurrent-limit entry for an organization so the next
-    /// request reads the freshly-written value from the repository.
-    ///
-    /// Called by the admin service after a successful PATCH of
-    /// `organizations.concurrent_limit` so admin changes take effect
-    /// immediately instead of waiting for the 5-minute TTL.
-    async fn invalidate_org_concurrent_limit(&self, org_id: Uuid);
 }

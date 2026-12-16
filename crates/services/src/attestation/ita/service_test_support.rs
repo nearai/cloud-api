@@ -10,22 +10,17 @@ use config::{ExternalProvidersConfig, ItaAttestationConfig, ItaBaseUrl, ItaPolic
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
-use super::super::{client::client_test_support::FakeIta, ItaClient};
+use crate::attestation::ita::{client::client_test_support::FakeIta, ItaClient};
 use crate::{
     attestation::{
         models::{ChatSignature, DstackCpuQuote, SignatureOwner},
         ports::AttestationRepository,
         AttestationError, AttestationService, GatewayQuoteCollector, GatewayQuoteInput,
-        ModelAttestationCollector, ModelAttestationInput,
+        ModelAttestationCollector, ModelAttestationInput, TlsCertTracker,
     },
     inference_provider_pool::InferenceProviderPool,
     metrics::MetricsServiceTrait,
     models::{ModelWithPricing, ModelsRepository},
-    usage::{
-        InferenceCost, InferenceUsageHistoryQuery, InferenceUsageReportRow,
-        OrganizationBalanceInfo, RecordUsageDbRequest, UsageByModelEntry, UsageLogEntry,
-        UsageRepository,
-    },
 };
 
 pub(super) fn service_for_fake_ita(
@@ -67,7 +62,7 @@ pub(super) fn service_with_ita_client(
     )
 }
 
-fn service_with_collectors(
+pub(super) fn service_with_collectors(
     ita_config: ItaAttestationConfig,
     ita_client: Option<ItaClient>,
     gateway_collector: RecordingGatewayQuoteCollector,
@@ -84,9 +79,8 @@ fn service_with_collectors(
         models_repository: Arc::new(FakeModelsRepository),
         model_resolve_cache: crate::models::new_model_resolve_cache(),
         metrics_service: Arc::new(NoopMetricsService),
-        usage_repository: Arc::new(NoopUsageRepository),
         vpc_info: None,
-        tls_cert_fingerprint: None,
+        tls_cert_fingerprint: TlsCertTracker::new(None),
         ed25519_signing_key: Arc::new(ed25519_signing_key),
         ed25519_verifying_key: Arc::new(ed25519_verifying_key),
         ecdsa_signing_key: Arc::new(ecdsa_signing_key),
@@ -96,7 +90,6 @@ fn service_with_collectors(
         gateway_quote_collector: Arc::new(gateway_collector),
         model_attestation_collector: Arc::new(model_collector),
         report_cache: None,
-        long_context_access: None,
     }
 }
 
@@ -334,67 +327,4 @@ impl MetricsServiceTrait for NoopMetricsService {
     fn record_latency(&self, _name: &str, _duration: Duration, _tags: &[&str]) {}
     fn record_count(&self, _name: &str, _value: i64, _tags: &[&str]) {}
     fn record_histogram(&self, _name: &str, _value: f64, _tags: &[&str]) {}
-}
-
-struct NoopUsageRepository;
-
-#[async_trait]
-impl UsageRepository for NoopUsageRepository {
-    async fn record_usage(&self, _request: RecordUsageDbRequest) -> anyhow::Result<UsageLogEntry> {
-        anyhow::bail!("unused")
-    }
-
-    async fn get_balance(
-        &self,
-        _organization_id: Uuid,
-    ) -> anyhow::Result<Option<OrganizationBalanceInfo>> {
-        Ok(None)
-    }
-
-    async fn get_usage_history(
-        &self,
-        _organization_id: Uuid,
-        _limit: Option<i64>,
-        _offset: Option<i64>,
-    ) -> anyhow::Result<(Vec<UsageLogEntry>, i64)> {
-        Ok((Vec::new(), 0))
-    }
-
-    async fn get_usage_history_by_api_key(
-        &self,
-        _api_key_id: Uuid,
-        _credit_type: Option<&str>,
-        _limit: Option<i64>,
-        _offset: Option<i64>,
-    ) -> anyhow::Result<(Vec<UsageLogEntry>, i64)> {
-        Ok((Vec::new(), 0))
-    }
-
-    async fn get_api_key_spend(&self, _api_key_id: Uuid) -> anyhow::Result<i64> {
-        Ok(0)
-    }
-
-    async fn get_costs_by_inference_ids(
-        &self,
-        _organization_id: Uuid,
-        _inference_ids: Vec<Uuid>,
-    ) -> anyhow::Result<Vec<InferenceCost>> {
-        Ok(Vec::new())
-    }
-
-    async fn get_usage_by_model(
-        &self,
-        _organization_id: Uuid,
-        _start_date: jiff::Timestamp,
-        _end_date: Option<jiff::Timestamp>,
-    ) -> anyhow::Result<Vec<UsageByModelEntry>> {
-        Ok(Vec::new())
-    }
-
-    async fn list_inference_usage_history(
-        &self,
-        _query: InferenceUsageHistoryQuery,
-    ) -> anyhow::Result<(Vec<InferenceUsageReportRow>, i64)> {
-        Ok((Vec::new(), 0))
-    }
 }

@@ -80,9 +80,11 @@ fn map_snp(e: SnpError) -> TinfoilVerifyError {
         SnpError::Chain | SnpError::Signature => TinfoilVerifyError::BadSignature,
         SnpError::Debug | SnpError::MigrateMa => TinfoilVerifyError::DebugPolicy,
         SnpError::Tcb => TinfoilVerifyError::TcbTooLow,
-        SnpError::Malformed => TinfoilVerifyError::Malformed {
-            stage: "snp_report",
-        },
+        SnpError::Malformed | SnpError::UnsupportedReportVersion(_) => {
+            TinfoilVerifyError::Malformed {
+                stage: "snp_report",
+            }
+        }
         SnpError::Product => TinfoilVerifyError::Malformed {
             stage: "snp_product",
         },

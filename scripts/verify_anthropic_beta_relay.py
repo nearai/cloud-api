@@ -211,6 +211,8 @@ def validate(reply: Reply, probe: Probe) -> None:
         == ("text/event-stream" if probe.kind == "stream" else "application/json"),
         "unexpected content type",
     )
+    # Every response, errors included, names its request in inference-id.
+    require(bool(reply.headers.get("inference-id")), "missing inference ID")
     upstream = bool(reply.headers.get("request-id"))
     require(upstream == (probe.kind != "router_error"), "wrong error/response origin")
     if is_error:
@@ -226,16 +228,12 @@ def validate(reply: Reply, probe: Probe) -> None:
             and probe.error_text in error["message"],
             "wrong error reason",
         )
-        require(
-            not reply.headers.get("inference-id"), "error unexpectedly has inference ID"
-        )
     elif probe.kind == "count":
         require(
             token_count(object_json(reply.body), "input_tokens") > 0,
             "empty token count",
         )
     else:
-        require(bool(reply.headers.get("inference-id")), "missing inference ID")
         if probe.kind == "stream":
             validate_stream(reply)
         else:

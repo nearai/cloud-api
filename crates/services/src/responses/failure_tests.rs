@@ -100,7 +100,6 @@ async fn interrupted_reasoning_and_custom_arguments_keep_the_original_failure() 
         &items,
         &request,
         Uuid::new_v4(),
-        None,
     )
     .await
     .expect("partial custom arguments must not replace the provider failure");
@@ -230,7 +229,6 @@ async fn completion_rounds_record_billing_identity_and_detect_missing_usage() {
             items,
             request,
             Uuid::new_v4(),
-            None,
         )
         .await
         .unwrap()
@@ -254,15 +252,11 @@ async fn completion_rounds_record_billing_identity_and_detect_missing_usage() {
     assert!(!first.stream_error);
     assert_eq!(
         ctx.billing.billed_inference_ids(),
-        Ok(vec![crate::completions::hash_inference_id_to_uuid(
-            "chatcmpl-round-1"
-        )])
+        Ok(vec![crate::usage::database_row_id("chatcmpl-round-1")])
     );
     assert_eq!(
         ctx.billing.first_inference_id(),
-        Some(crate::completions::hash_inference_id_to_uuid(
-            "chatcmpl-round-1"
-        ))
+        Some(crate::usage::database_row_id("chatcmpl-round-1"))
     );
 
     // A provider stream that ends cleanly but omits final usage.

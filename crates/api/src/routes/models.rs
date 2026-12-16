@@ -163,7 +163,7 @@ pub async fn list_models(
                 deprecation_date: model
                     .deprecation_date
                     .as_ref()
-                    .map(crate::routes::admin::format_deprecation_date),
+                    .map(crate::routes::common::format_deprecation_date),
                 successor_model_id: model.successor_model_name,
                 openrouter_slug: model.openrouter_slug,
                 is_listed: None,
@@ -294,7 +294,7 @@ pub async fn get_model_by_name(
             deprecation_date: model
                 .deprecation_date
                 .as_ref()
-                .map(crate::routes::admin::format_deprecation_date),
+                .map(crate::routes::common::format_deprecation_date),
             successor_model_id: model.successor_model_name,
             openrouter_slug: model.openrouter_slug,
             is_listed: None,

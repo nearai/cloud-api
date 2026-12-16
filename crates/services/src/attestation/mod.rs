@@ -5,6 +5,7 @@ pub mod chutes;
 pub mod chutes_observer;
 pub mod chutes_pins;
 pub mod chutes_pins_view;
+pub(crate) mod dstack_snp;
 mod environment;
 mod gateway_quote;
 mod gateway_signatures;
@@ -32,6 +33,7 @@ pub mod tinfoil_observer;
 pub mod tinfoil_pins;
 pub mod tinfoil_pins_view;
 pub mod tinfoil_trust;
+mod tls_cert_tracker;
 pub mod verification;
 
 use std::sync::Arc;
@@ -41,15 +43,17 @@ use ed25519_dalek::{SigningKey, VerifyingKey};
 use k256::ecdsa::{SigningKey as EcdsaSigningKey, VerifyingKey as EcdsaVerifyingKey};
 
 pub(crate) use chat_signatures::STREAM_SIGNATURE_STORE_TIMEOUT;
-pub use environment::{compute_spki_hash, load_tls_cert_fingerprint, load_vpc_info};
+pub use environment::{compute_spki_hash, load_vpc_info};
 pub use gateway_quote::{DstackGatewayQuoteCollector, GatewayQuoteCollector, GatewayQuoteInput};
 pub use ita::{ModelAttestationCollector, ModelAttestationInput};
 pub use measurement::MeasurementPolicy;
 pub use models::{
     AttestationError, ChatSignature, SignatureKind, SignatureLookupResult, SignatureOwner,
+    SignatureRequest,
 };
 pub(in crate::attestation) use report::{decode_nonce_hex, generate_nonce_hex};
 pub use report_data::{ReportDataVerifier, StrictBoundReportDataVerifier};
+pub use tls_cert_tracker::{TlsCertSnapshot, TlsCertTracker};
 pub use verification::{
     AttestationVerificationError, AttestationVerifier, BackendAttestationVerifier,
     ReplicaReportKey, VerifiedAttestation,
@@ -60,7 +64,6 @@ use crate::{
     inference_provider_pool::InferenceProviderPool,
     metrics::MetricsServiceTrait,
     models::{ModelResolveCache, ModelsRepository},
-    usage::UsageRepository,
 };
 
 pub struct AttestationService {
@@ -72,9 +75,8 @@ pub struct AttestationService {
     /// the request path uses.
     pub model_resolve_cache: ModelResolveCache,
     pub metrics_service: Arc<dyn MetricsServiceTrait>,
-    pub usage_repository: Arc<dyn UsageRepository>,
     pub vpc_info: Option<VpcInfo>,
-    pub tls_cert_fingerprint: Option<String>,
+    pub tls_cert_fingerprint: TlsCertTracker,
     ed25519_signing_key: Arc<SigningKey>,
     ed25519_verifying_key: Arc<VerifyingKey>,
     ecdsa_signing_key: Arc<EcdsaSigningKey>,
@@ -93,20 +95,4 @@ pub struct AttestationService {
     /// defeat the freshness/replay guarantee.
     report_cache:
         Option<moka::future::Cache<report::ReportCacheKey, Arc<models::AttestationReport>>>,
-    /// Per-organization access to long-context tiers: a report for an
-    /// organization that may not use a model's long tier leaves that tier
-    /// out. `None` until `with_long_context_access`: nobody is restricted.
-    long_context_access: Option<Arc<crate::long_context_access::LongContextAccess>>,
-}
-
-impl AttestationService {
-    /// Apply each organization's access to long-context tiers to its reports
-    /// (see [`crate::long_context_access`]). Production wiring must call it.
-    pub fn with_long_context_access(
-        mut self,
-        access: Arc<crate::long_context_access::LongContextAccess>,
-    ) -> Self {
-        self.long_context_access = Some(access);
-        self
-    }
 }

@@ -16,7 +16,7 @@ use super::*;
         (status = 200, description = "Successful transcription", content(
             (AudioTranscriptionResponse = "application/json"),
             (String = "text/plain")
-        ), headers(("Inference-Id" = String, description = "Billing UUID of the request, usable with /v1/billing/costs"))),
+        ), headers(("Inference-Id" = String, description = "Request id of the call, the same value as x-request-id"))),
         (status = 400, description = "Invalid request (empty file, unsupported format, file too large)", body = ErrorResponse),
         (status = 401, description = "Unauthorized (missing or invalid API key)", body = ErrorResponse),
         (status = 404, description = "Model not found", body = ErrorResponse),
@@ -133,8 +133,7 @@ pub async fn audio_transcriptions(
     requested_model.set(&request.model);
 
     debug!(
-        "Audio transcription: model={}, filename_len={}, file_size_kb={}, org={}, workspace={}",
-        request.model,
+        "Audio transcription: filename_len={}, file_size_kb={}, org={}, workspace={}",
         request.filename.len(),
         request.file_bytes.len() / 1024,
         api_key.organization.id,
@@ -190,10 +189,24 @@ pub async fn audio_transcriptions(
     let organization_id = api_key.organization.id.0;
 
     // Extract and validate encryption headers if present
-    let encryption_headers = match crate::routes::common::validate_encryption_headers(&headers) {
+    let encryption_headers = match crate::routes::common::validate_encryption_headers_with_policy(
+        &headers,
+        app_state.config.min_e2ee_version,
+        Some(app_state.metrics_service.as_ref()),
+    ) {
         Ok(headers) => headers,
         Err(err) => return err.into_response(),
     };
+    if encryption_headers.is_e2ee_v4() {
+        return (
+            StatusCode::BAD_REQUEST,
+            ResponseJson(ErrorResponse::new(
+                "E2EE v4 is not supported for multipart /v1/audio/transcriptions".to_string(),
+                "unsupported_encryption_version".to_string(),
+            )),
+        )
+            .into_response();
+    }
 
     // Convert API request to provider params
     let mut extra = std::collections::HashMap::new();
@@ -208,29 +221,7 @@ pub async fn audio_transcriptions(
         _ => request.response_format.clone(),
     };
 
-    let mut features = services::usage::budget::UsageFeatures::measure_json(
-        services::usage::InferenceType::AudioTranscription,
-        &serde_json::json!({}),
-    );
-    features.media_bytes = request.file_bytes.len() as u64;
-    // Meter a shared view of the upload; keep the original available even if the
-    // blocking parser fails. Once it finishes, the provider reuses the same buffer.
     let file_bytes = bytes::Bytes::from(request.file_bytes);
-    let file_duration_seconds = if app_state.usage_service.measure_admission(organization_id) {
-        crate::audio_duration::measure(file_bytes.clone()).await
-    } else {
-        None
-    };
-    features.audio_duration_seconds = file_duration_seconds.map(|n| n as u64);
-    let budget = match crate::routes::common::usage_execution(
-        &app_state,
-        &api_key,
-        model_id,
-        features.with_model(&model),
-    ) {
-        Ok(budget) => budget,
-        Err(response) => return response.into_response(),
-    };
     let params = inference_providers::AudioTranscriptionParams {
         model: model_name.clone(),
         file_bytes: file_bytes.into(),
@@ -245,20 +236,16 @@ pub async fn audio_transcriptions(
     };
 
     // Call completion service which handles concurrent request limiting
-    let result = budget
-        .run(app_state.completion_service.audio_transcription(
+    let result = app_state
+        .completion_service
+        .audio_transcription(
             organization_id,
             model_id,
             &model_name,
             params,
             body_hash.hash.clone(),
-        ))
+        )
         .await;
-    let mut outcome = services::usage::budget::OutcomeGuard::new(
-        app_state.usage_service.clone(),
-        organization_id,
-        budget.id().await.ok().flatten(),
-    );
     match result {
         Ok(response) => {
             // Record usage for audio transcription SYNCHRONOUSLY before returning response
@@ -292,9 +279,11 @@ pub async fn audio_transcriptions(
                 }
             };
 
-            let inference_id = uuid::Uuid::new_v4();
+            let usage_ticket = services::usage_sink::ticket();
+            let inference_id = usage_ticket
+                .as_ref()
+                .map_or_else(uuid::Uuid::new_v4, |ticket| ticket.request_id());
             let usage_request = services::usage::RecordUsageServiceRequest {
-                budget_id: budget.id().await.ok().flatten(),
                 input_tokens: duration_seconds, // Bill by duration in seconds
                 inference_id: Some(inference_id),
                 stop_reason: Some(services::usage::StopReason::Completed),
@@ -309,17 +298,15 @@ pub async fn audio_transcriptions(
                 )
             };
 
-            // Record usage synchronously - fail the request if usage recording fails
-            if app_state
-                .usage_service
-                .record_usage(usage_request)
+            // Publish usage synchronously - fail the request if publishing fails
+            if services::usage_sink::record(usage_request, usage_ticket, &model.model_name)
                 .await
                 .is_err()
             {
                 tracing::error!(
                     %organization_id,
                     %workspace_id,
-                    "Failed to record audio transcription usage"
+                    "Failed to publish audio transcription usage"
                 );
                 return (
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -331,12 +318,11 @@ pub async fn audio_transcriptions(
                     .into_response();
             }
 
-            outcome.disarm();
             tracing::info!(
                 %organization_id,
                 %workspace_id,
                 duration_seconds,
-                "Audio transcription completed and usage recorded successfully"
+                "Audio transcription completed and usage published"
             );
 
             let response = if requested_response_format.as_deref() == Some("text") {
@@ -350,7 +336,7 @@ pub async fn audio_transcriptions(
                 let response_body = crate::models::AudioTranscriptionResponse::from(response);
                 (StatusCode::OK, ResponseJson(response_body)).into_response()
             };
-            with_billing_inference_id(response, inference_id)
+            response
         }
         Err(e) => {
             let (status_code, error_type, message) = match e {
@@ -359,7 +345,7 @@ pub async fn audio_transcriptions(
                     message,
                 } => (
                     StatusCode::from_u16(status_code).unwrap_or(StatusCode::SERVICE_UNAVAILABLE),
-                    services::usage::budget::admission_error_type(status_code, &message),
+                    services::usage::admission_error_type(status_code, &message),
                     message,
                 ),
                 services::completions::ports::CompletionError::RateLimitExceeded(msg) => {

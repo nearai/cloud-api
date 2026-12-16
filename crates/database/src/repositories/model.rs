@@ -1445,57 +1445,6 @@ impl ModelRepository {
         Ok(row.is_some())
     }
 
-    /// Every unlisted model, active or not, with the active organizations
-    /// that hold a grant for it, ordered by model name. A model nobody may
-    /// use is listed with no organizations.
-    ///
-    /// Inactive models are included on purpose. The reader takes a model that
-    /// is absent from the list to be unrestricted, and it may still be
-    /// serving a model that was deactivated here.
-    pub async fn list_restricted_model_access(
-        &self,
-    ) -> Result<Vec<services::models::RestrictedModelAccess>> {
-        let rows = retry_db!("list_restricted_model_access", {
-            let client = self
-                .pool
-                .get()
-                .await
-                .context("Failed to get database connection")
-                .map_err(RepositoryError::PoolError)?;
-
-            client
-                .query(
-                    r#"
-                    SELECT
-                        m.model_name,
-                        COALESCE(
-                            array_agg(o.id ORDER BY o.id) FILTER (WHERE o.id IS NOT NULL),
-                            '{}'
-                        ) AS organization_ids
-                    FROM models m
-                    LEFT JOIN organization_model_access a ON a.model_id = m.id
-                    LEFT JOIN organizations o
-                        ON o.id = a.organization_id
-                        AND o.is_active = true
-                    WHERE m.is_listed = false
-                    GROUP BY m.id
-                    ORDER BY m.model_name
-                    "#,
-                    &[],
-                )
-                .await
-                .map_err(map_db_error)
-        })?;
-
-        Ok(rows
-            .iter()
-            .map(|row| services::models::RestrictedModelAccess {
-                model_name: row.get("model_name"),
-                organization_ids: row.get("organization_ids"),
-            })
-            .collect())
-    }
-
     /// Helper method to convert database row to Model
     fn row_to_model(&self, row: &Row) -> Model {
         let model_name: String = row.get("model_name");
@@ -1705,6 +1654,48 @@ impl ModelRepository {
             .collect();
         Ok(models)
     }
+
+    /// Get all active models served by an attested third party (Chutes or Tinfoil)
+    pub async fn get_attested_3p_models(&self) -> Result<Vec<Model>> {
+        let rows = retry_db!("get_attested_3p_models", {
+            let client = self
+                .pool
+                .get()
+                .await
+                .context("Failed to get database connection")
+                .map_err(RepositoryError::PoolError)?;
+
+            client
+                .query(
+                    r#"
+                    SELECT
+                        m.id, m.model_name, m.model_display_name, m.model_description, m.model_icon,
+                        m.input_cost_per_token, m.output_cost_per_token, m.cost_per_image, m.cache_read_cost_per_token, m.text_pricing,
+                        m.context_length, m.verifiable, m.is_active, m.owned_by, m.created_at, m.updated_at,
+                        m.provider_type, m.provider_config, m.attestation_supported,
+                        m.input_modalities, m.output_modalities, m.inference_url,
+                        m.hugging_face_id, m.quantization, m.max_output_length,
+                        m.supported_sampling_parameters, m.supported_features, m.datacenters,
+                        m.is_ready, m.deprecation_date, m.successor_model_name, m.openrouter_slug, m.allow_free, m.is_listed,
+                        COALESCE(array_agg(a.alias_name) FILTER (WHERE a.alias_name IS NOT NULL), '{}') AS aliases
+                    FROM models m
+                    LEFT JOIN model_aliases a ON a.canonical_model_id = m.id AND a.is_active = true
+                    WHERE m.is_active = true AND m.provider_type IN ('chutes', 'tinfoil')
+                    GROUP BY m.id
+                    ORDER BY m.model_name ASC
+                    "#,
+                    &[],
+                )
+                .await
+                .map_err(map_db_error)
+        })?;
+
+        let models = rows
+            .into_iter()
+            .map(|row| self.row_to_model(&row))
+            .collect();
+        Ok(models)
+    }
 }
 
 // Implement ExternalModelsSource trait for periodic refresh of external providers
@@ -1732,6 +1723,24 @@ impl services::inference_provider_pool::ExternalModelsSource for ModelRepository
         self.get_inference_url_models()
             .await
             .map_err(|e| format!("Failed to fetch inference_url models: {e}"))
+    }
+
+    async fn fetch_attested_3p_models(
+        &self,
+    ) -> Result<Vec<services::inference_provider_pool::Attested3pRow>, String> {
+        let models = self
+            .get_attested_3p_models()
+            .await
+            .map_err(|e| format!("Failed to fetch attested 3P models: {e}"))?;
+        Ok(models
+            .into_iter()
+            .map(|m| services::inference_provider_pool::Attested3pRow {
+                model_name: m.model_name,
+                provider_type: m.provider_type,
+                provider_config: m.provider_config,
+                context_length: m.context_length,
+            })
+            .collect())
     }
 }
 
@@ -1835,11 +1844,5 @@ impl services::models::ModelsRepository for ModelRepository {
     ) -> Result<bool> {
         self.organization_has_model_access(organization_id, model_id)
             .await
-    }
-
-    async fn list_restricted_model_access(
-        &self,
-    ) -> Result<Vec<services::models::RestrictedModelAccess>> {
-        self.list_restricted_model_access().await
     }
 }

@@ -1,0 +1,977 @@
+//! The input estimate of a request body, counted while the body is parsed: nothing of the
+//! request's content is collected into a `Vec`, a `Map` or a `Value`.
+//!
+//! [`RequirementCounter`] reads the fields the estimate counts (see [`body_requirement`]) one
+//! by one from any serde deserializer. Each value is summarized in a single pass into a few
+//! counters (the bytes of text it carries, the bytes of parts of unknown shape, its media
+//! parts, its compact JSON length), and the parent combines the summaries by the rules of
+//! [`body_requirement`]. Memory use is a fixed-size summary per nesting level.
+//!
+//! Duplicate keys inside a nested object: the fields the rules look up (`content`, `text`,
+//! `type`, `source`, ...) keep the last occurrence, as a parsed JSON object does. The compact
+//! length of an object that repeats a key counts every occurrence, so such a body is
+//! estimated at no less than its parsed form would be.
+
+use std::fmt;
+
+use serde::de::{DeserializeSeed, Deserializer, Error as _, MapAccess, SeqAccess, Visitor};
+
+use super::context_routing::{
+    media_part_tokens, requirement, serialized_len, InputEstimate, MEDIA_PART_TYPES,
+};
+
+/// The top-level body fields the estimate counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CountedField {
+    Messages,
+    Input,
+    System,
+    Instructions,
+    Prompt,
+    Query,
+    Documents,
+    Text1,
+    Text2,
+    Tools,
+    ToolChoice,
+    State,
+    Questions,
+    Assets,
+    EncryptedRequest,
+}
+
+impl CountedField {
+    /// The counted field a top-level key names, if it names one.
+    pub fn of(key: &str) -> Option<Self> {
+        Some(match key {
+            "messages" => Self::Messages,
+            "input" => Self::Input,
+            "system" => Self::System,
+            "instructions" => Self::Instructions,
+            "prompt" => Self::Prompt,
+            "query" => Self::Query,
+            "documents" => Self::Documents,
+            "text_1" => Self::Text1,
+            "text_2" => Self::Text2,
+            "tools" => Self::Tools,
+            "tool_choice" => Self::ToolChoice,
+            "state" => Self::State,
+            "questions" => Self::Questions,
+            "assets" => Self::Assets,
+            "encrypted_request" => Self::EncryptedRequest,
+            _ => return None,
+        })
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Messages => "messages",
+            Self::Input => "input",
+            Self::System => "system",
+            Self::Instructions => "instructions",
+            Self::Prompt => "prompt",
+            Self::Query => "query",
+            Self::Documents => "documents",
+            Self::Text1 => "text_1",
+            Self::Text2 => "text_2",
+            Self::Tools => "tools",
+            Self::ToolChoice => "tool_choice",
+            Self::State => "state",
+            Self::Questions => "questions",
+            Self::Assets => "assets",
+            Self::EncryptedRequest => "encrypted_request",
+        }
+    }
+
+    fn bit(self) -> u16 {
+        1 << self as u16
+    }
+}
+
+/// Reads the counted fields of one body and gives its [`requirement`].
+#[derive(Default)]
+pub struct RequirementCounter {
+    seen: u16,
+    counts: Counts,
+    messages: u64,
+    encrypted_len: Option<usize>,
+}
+
+impl RequirementCounter {
+    /// Counts the value of `field`. A field read twice is a data error, as a repeated key of
+    /// a derived struct is. A JSON `null` counts as absent.
+    pub fn read<'de, D: Deserializer<'de>>(
+        &mut self,
+        field: CountedField,
+        value: D,
+    ) -> Result<(), D::Error> {
+        if self.seen & field.bit() != 0 {
+            return Err(D::Error::duplicate_field(field.name()));
+        }
+        self.seen |= field.bit();
+        let summary = SummarySeed.deserialize(value)?;
+        if summary.is_null {
+            return Ok(());
+        }
+        match field {
+            CountedField::Messages => {
+                if summary.elements.is_some() {
+                    self.add_fold(summary.as_messages);
+                }
+            }
+            CountedField::Input => {
+                if summary.elements.is_some() {
+                    self.add_fold(summary.as_input);
+                } else {
+                    self.counts.add(summary.content);
+                }
+            }
+            CountedField::System
+            | CountedField::Instructions
+            | CountedField::Prompt
+            | CountedField::Query
+            | CountedField::Documents
+            | CountedField::Text1
+            | CountedField::Text2 => self.counts.add(summary.content),
+            CountedField::Tools
+            | CountedField::ToolChoice
+            | CountedField::State
+            | CountedField::Questions => self.counts.text += summary.ser_len,
+            CountedField::Assets => self.counts.media += summary.elements.unwrap_or(0) as u64,
+            CountedField::EncryptedRequest => {
+                self.encrypted_len = summary.string.map(|(len, _)| len);
+            }
+        }
+        Ok(())
+    }
+
+    /// A seed that reads the value of `field` into this counter, for a map visitor that
+    /// meets the field among others.
+    pub fn field_seed(&mut self, field: CountedField) -> FieldSeed<'_> {
+        FieldSeed {
+            counter: self,
+            field,
+        }
+    }
+
+    fn add_fold(&mut self, fold: Fold) {
+        self.counts.add(fold.counts);
+        self.messages += fold.messages;
+    }
+
+    /// Whether the body read is an E2EE v4 envelope: an `encrypted_request` and no messages.
+    /// The one rule that decides when [`Self::requirement`] counts the encrypted request.
+    pub fn is_encrypted_envelope(&self) -> bool {
+        self.encrypted_len.is_some() && self.messages == 0
+    }
+
+    /// The estimate of the fields read: text at bytes/4, a part of unknown shape at its
+    /// serialized bytes/3 (a conservative rule: more tokens per byte than text), a flat cost
+    /// per media part and per message.
+    pub fn requirement(mut self) -> u64 {
+        if let Some(len) = self.encrypted_len.filter(|_| self.messages == 0) {
+            self.counts.text += (len / 2).saturating_sub(128);
+        }
+        requirement(&InputEstimate {
+            countable_tokens: (self.counts.text / 4 + self.counts.opaque / 3) as u64,
+            uncounted_tokens: self.counts.media * media_part_tokens() + self.messages * 4,
+        })
+    }
+}
+
+/// See [`RequirementCounter::field_seed`].
+pub struct FieldSeed<'a> {
+    counter: &'a mut RequirementCounter,
+    field: CountedField,
+}
+
+impl<'de> DeserializeSeed<'de> for FieldSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        self.counter.read(self.field, deserializer)
+    }
+}
+
+/// [`requirement`] of a request as its JSON body reads, before any route has parsed it: the
+/// caller's estimate that admission compares with the organization's long-context limit.
+/// It counts what the typed chat estimate counts for a chat request (message text, tool
+/// calls, prior reasoning, tool definitions and choice, a flat cost per media part,
+/// per-message overhead, the encrypted payload of an E2EE v4 body) and, for the other request
+/// shapes, the text fields that occupy the window: Anthropic `system`, Responses `input` and
+/// `instructions`, text-completion `prompt`, System One `state` and `questions` (with a flat
+/// cost per asset), and the `input`, `query`, `documents`, `text_1`, `text_2` of the
+/// embedding, rerank, score and privacy routes. Nothing else of the body is read. A field
+/// that is `null` counts as absent.
+///
+/// This reads an already parsed body; the request path counts while it parses the bytes
+/// ([`RequirementCounter`]), by the same rules.
+pub fn body_requirement(body: &serde_json::Value) -> u64 {
+    let mut counter = RequirementCounter::default();
+    if let serde_json::Value::Object(fields) = body {
+        for (key, value) in fields {
+            if let Some(field) = CountedField::of(key) {
+                // Reading a parsed value cannot fail.
+                let _ = counter.read(field, value);
+            }
+        }
+    }
+    counter.requirement()
+}
+
+#[derive(Clone, Copy, Default)]
+struct Counts {
+    text: usize,
+    opaque: usize,
+    media: u64,
+}
+
+impl Counts {
+    fn text(len: usize) -> Self {
+        Self {
+            text: len,
+            ..Self::default()
+        }
+    }
+
+    fn opaque(len: usize) -> Self {
+        Self {
+            opaque: len,
+            ..Self::default()
+        }
+    }
+
+    fn add(&mut self, other: Counts) {
+        self.text += other.text;
+        self.opaque += other.opaque;
+        self.media += other.media;
+    }
+}
+
+/// What a list reads as: its counts and the messages it holds.
+#[derive(Clone, Copy, Default)]
+struct Fold {
+    counts: Counts,
+    messages: u64,
+}
+
+/// What a string says about the part it is the `type` of (or about a document source).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Media,
+    ToolResult,
+    ToolUse,
+    FunctionCall,
+    FunctionCallOutput,
+    SourceText,
+    SourceContent,
+    Other,
+}
+
+fn kind_of(value: &str) -> Kind {
+    match value {
+        "tool_result" => Kind::ToolResult,
+        "tool_use" => Kind::ToolUse,
+        "function_call" => Kind::FunctionCall,
+        "function_call_output" => Kind::FunctionCallOutput,
+        "text" => Kind::SourceText,
+        "content" => Kind::SourceContent,
+        other if MEDIA_PART_TYPES.contains(&other) => Kind::Media,
+        _ => Kind::Other,
+    }
+}
+
+/// Everything a parent needs to know about one value, whatever role it turns out to play.
+#[derive(Default)]
+struct Summary {
+    is_null: bool,
+    /// The length of the value serialized compactly.
+    ser_len: usize,
+    /// For a string: its length in bytes and its kind.
+    string: Option<(usize, Kind)>,
+    /// What the value adds as a content value (a string, or a list of parts).
+    content: Counts,
+    /// What the value adds as one part.
+    part: Counts,
+    /// For an array: its length.
+    elements: Option<usize>,
+    /// For an array: the total of the `text` strings of its objects, if any has one.
+    blocks_text: Option<usize>,
+    /// For an array: what its elements add read as messages, and read as Responses `input`
+    /// entries.
+    as_messages: Fold,
+    as_input: Fold,
+    /// For an object: the length of its `text` string.
+    text_field: Option<usize>,
+    /// For an object: what its `content` adds as a content value, if it has one.
+    content_field: Option<Counts>,
+    /// For an object: the serialized length of its `tool_calls`, if it has them.
+    tool_calls_len: Option<usize>,
+    /// For an object: the length of its `reasoning_content` string.
+    reasoning_len: Option<usize>,
+    /// For an object read as a document `source`: the text it carries inline.
+    as_source_text: Option<usize>,
+}
+
+impl Summary {
+    fn scalar(ser_len: usize) -> Self {
+        Self {
+            ser_len,
+            content: Counts::opaque(ser_len),
+            part: Counts::opaque(ser_len),
+            ..Self::default()
+        }
+    }
+}
+
+struct SummarySeed;
+
+impl<'de> DeserializeSeed<'de> for SummarySeed {
+    type Value = Summary;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Summary, D::Error> {
+        deserializer.deserialize_any(SummaryVisitor)
+    }
+}
+
+struct SummaryVisitor;
+
+impl<'de> Visitor<'de> for SummaryVisitor {
+    type Value = Summary;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("any JSON value")
+    }
+
+    fn visit_unit<E>(self) -> Result<Summary, E> {
+        Ok(Summary {
+            is_null: true,
+            part: Counts::opaque(4),
+            ser_len: 4,
+            ..Summary::default()
+        })
+    }
+
+    fn visit_bool<E>(self, value: bool) -> Result<Summary, E> {
+        Ok(Summary::scalar(if value { 4 } else { 5 }))
+    }
+
+    fn visit_i64<E>(self, value: i64) -> Result<Summary, E> {
+        Ok(Summary::scalar(serialized_len(&value)))
+    }
+
+    fn visit_u64<E>(self, value: u64) -> Result<Summary, E> {
+        Ok(Summary::scalar(serialized_len(&value)))
+    }
+
+    fn visit_f64<E>(self, value: f64) -> Result<Summary, E> {
+        Ok(Summary::scalar(serialized_len(&value)))
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Summary, E> {
+        Ok(Summary {
+            ser_len: serialized_len(&value),
+            string: Some((value.len(), kind_of(value))),
+            content: Counts::text(value.len()),
+            part: Counts::text(value.len()),
+            ..Summary::default()
+        })
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Summary, A::Error> {
+        let mut summary = Summary {
+            ser_len: 2,
+            elements: Some(0),
+            ..Summary::default()
+        };
+        let mut blocks = None::<usize>;
+        let mut count = 0usize;
+        while let Some(element) = seq.next_element_seed(SummarySeed)? {
+            summary.ser_len += element.ser_len + usize::from(count > 0);
+            count += 1;
+            summary.content.add(element.part);
+            if let Some(len) = element.text_field {
+                *blocks.get_or_insert(0) += len;
+            }
+            // As a message: its content, tool calls and prior reasoning.
+            summary.as_messages.messages += 1;
+            if let Some(content) = element.content_field {
+                summary.as_messages.counts.add(content);
+            }
+            summary.as_messages.counts.text +=
+                element.tool_calls_len.unwrap_or(0) + element.reasoning_len.unwrap_or(0);
+            // As a Responses input entry: a message when it has `content`, else a part.
+            match element.content_field {
+                Some(content) => {
+                    summary.as_input.messages += 1;
+                    summary.as_input.counts.add(content);
+                }
+                None => summary.as_input.counts.add(element.part),
+            }
+        }
+        summary.elements = Some(count);
+        summary.blocks_text = blocks;
+        summary.part = Counts::opaque(summary.ser_len);
+        Ok(summary)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Summary, A::Error> {
+        let mut ser_len = 2usize;
+        let mut count = 0usize;
+        let mut type_kind = None;
+        let mut text_field = None;
+        let mut content_field = None;
+        let mut content_text = None;
+        let mut data_len = None;
+        let mut source_text = None;
+        let mut input_len = None;
+        let mut name_len = None;
+        let mut arguments_len = None;
+        let mut output = None;
+        let mut tool_calls_len = None;
+        let mut reasoning_len = None;
+        while let Some(key) = map.next_key_seed(KeySeed)? {
+            let value = map.next_value_seed(SummarySeed)?;
+            ser_len += key.ser_len + 1 + value.ser_len + usize::from(count > 0);
+            count += 1;
+            // A repeated key replaces the earlier value, as in a parsed object.
+            let string_len = value.string.map(|(len, _)| len);
+            match key.field {
+                Key::Type => type_kind = value.string.map(|(_, kind)| kind),
+                Key::Text => text_field = string_len,
+                Key::Content => {
+                    content_field = Some(value.content);
+                    content_text = string_len.or(value.blocks_text);
+                }
+                Key::Data => data_len = string_len,
+                Key::Source => source_text = value.as_source_text,
+                Key::Input => input_len = Some(value.ser_len),
+                Key::Name => name_len = string_len,
+                Key::Arguments => arguments_len = string_len,
+                Key::Output => output = Some(value.content),
+                Key::ToolCalls => tool_calls_len = Some(value.ser_len),
+                Key::ReasoningContent => reasoning_len = string_len,
+                Key::Other => {}
+            }
+        }
+        // One part: text, media, a tool call or result (Anthropic `tool_use`/`tool_result`,
+        // Responses `function_call`/`function_call_output`) counted by the text it carries, or
+        // anything else by its serialized length.
+        let kind = type_kind.unwrap_or(Kind::Other);
+        let part = if let Some(len) = text_field.or(source_text) {
+            Counts::text(len)
+        } else {
+            match kind {
+                Kind::Media => Counts {
+                    media: 1,
+                    ..Counts::default()
+                },
+                Kind::ToolResult => content_field.unwrap_or_default(),
+                Kind::ToolUse => Counts::text(input_len.unwrap_or(0)),
+                Kind::FunctionCall => {
+                    Counts::text(name_len.unwrap_or(0) + arguments_len.unwrap_or(0))
+                }
+                Kind::FunctionCallOutput => output.unwrap_or_default(),
+                _ => Counts::opaque(ser_len),
+            }
+        };
+        Ok(Summary {
+            ser_len,
+            content: part,
+            part,
+            text_field,
+            content_field,
+            tool_calls_len,
+            reasoning_len,
+            // A `source` object carries text inline as a `text` source (its `data`) or a
+            // `content` source (a string, or the `text` of its blocks).
+            as_source_text: match type_kind {
+                Some(Kind::SourceText) => data_len,
+                Some(Kind::SourceContent) => content_text,
+                _ => None,
+            },
+            ..Summary::default()
+        })
+    }
+}
+
+/// The keys of an object whose value the rules look at.
+#[derive(Clone, Copy)]
+enum Key {
+    Type,
+    Text,
+    Content,
+    Data,
+    Source,
+    Input,
+    Name,
+    Arguments,
+    Output,
+    ToolCalls,
+    ReasoningContent,
+    Other,
+}
+
+struct KeyRead {
+    field: Key,
+    /// The key serialized, quotes included.
+    ser_len: usize,
+}
+
+struct KeySeed;
+
+impl<'de> DeserializeSeed<'de> for KeySeed {
+    type Value = KeyRead;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<KeyRead, D::Error> {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl<'de> Visitor<'de> for KeySeed {
+    type Value = KeyRead;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("an object key")
+    }
+
+    fn visit_str<E>(self, key: &str) -> Result<KeyRead, E> {
+        let field = match key {
+            "type" => Key::Type,
+            "text" => Key::Text,
+            "content" => Key::Content,
+            "data" => Key::Data,
+            "source" => Key::Source,
+            "input" => Key::Input,
+            "name" => Key::Name,
+            "arguments" => Key::Arguments,
+            "output" => Key::Output,
+            "tool_calls" => Key::ToolCalls,
+            "reasoning_content" => Key::ReasoningContent,
+            _ => Key::Other,
+        };
+        Ok(KeyRead {
+            field,
+            ser_len: serialized_len(&key),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde::de::IgnoredAny;
+    use serde_json::{json, Value};
+
+    use super::super::context_routing::text_source_len;
+    use super::*;
+
+    /// The estimate as it was computed before the counting was streamed: the counted fields
+    /// of the body (a `null` field is absent) read from a `Value`. The counts are the oracle
+    /// of the equivalence tests below.
+    fn reference_counts(body: &serde_json::Value) -> (usize, usize, u64, u64) {
+        let mut size = BodySize::default();
+        // The arrays are read in place: the body is the caller's, and can be large.
+        fn items(value: Option<&serde_json::Value>) -> &[serde_json::Value] {
+            value
+                .and_then(serde_json::Value::as_array)
+                .map_or(&[], Vec::as_slice)
+        }
+        for message in items(body.get("messages")) {
+            size.messages += 1;
+            if let Some(value) = message.get("content") {
+                size.content(value);
+            }
+            if let Some(tool_calls) = message.get("tool_calls") {
+                size.text_bytes += serialized_len(tool_calls);
+            }
+            if let Some(reasoning) = message.get("reasoning_content").and_then(|r| r.as_str()) {
+                size.text_bytes += reasoning.len();
+            }
+        }
+        // Responses `input`: a string, or items that are messages or other input objects
+        // (function calls and their outputs among them).
+        match body.get("input") {
+            Some(serde_json::Value::Array(entries)) => {
+                for entry in entries {
+                    match entry.get("content") {
+                        Some(value) => {
+                            size.messages += 1;
+                            size.content(value);
+                        }
+                        None => size.part(entry),
+                    }
+                }
+            }
+            Some(other) => size.content(other),
+            None => {}
+        }
+        for field in [
+            "system",
+            "instructions",
+            "prompt",
+            "query",
+            "documents",
+            "text_1",
+            "text_2",
+        ] {
+            if let Some(value) = body.get(field) {
+                size.content(value);
+            }
+        }
+        for field in ["tools", "tool_choice", "state", "questions"] {
+            if let Some(value) = body.get(field) {
+                size.text_bytes += serialized_len(value);
+            }
+        }
+        size.media_parts += items(body.get("assets")).len() as u64;
+        if size.messages == 0 {
+            if let Some(encrypted) = body.get("encrypted_request").and_then(|v| v.as_str()) {
+                size.text_bytes += (encrypted.len() / 2).saturating_sub(128);
+            }
+        }
+        (
+            size.text_bytes,
+            size.opaque_bytes,
+            size.media_parts,
+            size.messages,
+        )
+    }
+
+    /// What the reference has counted so far.
+    #[derive(Default)]
+    struct BodySize {
+        text_bytes: usize,
+        opaque_bytes: usize,
+        media_parts: u64,
+        messages: u64,
+    }
+
+    impl BodySize {
+        /// A content value: a string, or a list of parts.
+        fn content(&mut self, value: &serde_json::Value) {
+            match value {
+                serde_json::Value::String(s) => self.text_bytes += s.len(),
+                serde_json::Value::Array(parts) => parts.iter().for_each(|part| self.part(part)),
+                serde_json::Value::Null => {}
+                other => self.part(other),
+            }
+        }
+
+        /// One part: text, media, a tool call or result (Anthropic `tool_use`/`tool_result`,
+        /// Responses `function_call`/`function_call_output`) counted by the text it carries, or
+        /// anything else by its serialized length.
+        fn part(&mut self, part: &serde_json::Value) {
+            let kind = part.get("type").and_then(|t| t.as_str()).unwrap_or("");
+            if let serde_json::Value::String(s) = part {
+                self.text_bytes += s.len();
+            } else if let Some(text) = part.get("text").and_then(|t| t.as_str()) {
+                self.text_bytes += text.len();
+            } else if let Some(len) = text_source_len(part) {
+                self.text_bytes += len;
+            } else if MEDIA_PART_TYPES.contains(&kind) {
+                self.media_parts += 1;
+            } else if kind == "tool_result" {
+                if let Some(content) = part.get("content") {
+                    self.content(content);
+                }
+            } else if kind == "tool_use" {
+                self.text_bytes += part.get("input").map_or(0, serialized_len);
+            } else if kind == "function_call" {
+                for field in ["name", "arguments"] {
+                    if let Some(text) = part.get(field).and_then(|v| v.as_str()) {
+                        self.text_bytes += text.len();
+                    }
+                }
+            } else if kind == "function_call_output" {
+                if let Some(output) = part.get("output") {
+                    self.content(output);
+                }
+            } else {
+                self.opaque_bytes += serialized_len(part);
+            }
+        }
+    }
+
+    /// The counted fields of a parsed body, as the request path reads them: `null` is absent.
+    fn counted_fields(body: &Value) -> Value {
+        let fields = body.as_object().expect("an object body");
+        Value::Object(
+            fields
+                .iter()
+                .filter(|(key, value)| CountedField::of(key).is_some() && !value.is_null())
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect(),
+        )
+    }
+
+    struct Top;
+
+    impl<'de> Visitor<'de> for Top {
+        type Value = RequirementCounter;
+
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("an object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut counter = RequirementCounter::default();
+            while let Some(key) = map.next_key::<String>()? {
+                match CountedField::of(&key) {
+                    Some(field) => map.next_value_seed(counter.field_seed(field))?,
+                    None => {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+            }
+            Ok(counter)
+        }
+    }
+
+    fn streamed(body: &str) -> Result<RequirementCounter, serde_json::Error> {
+        let mut de = serde_json::Deserializer::from_str(body);
+        let counter = de.deserialize_map(Top)?;
+        de.end()?;
+        Ok(counter)
+    }
+
+    fn counts_of(counter: &RequirementCounter) -> (usize, usize, u64, u64) {
+        let mut counts = counter.counts;
+        if counter.messages == 0 {
+            if let Some(len) = counter.encrypted_len {
+                counts.text += (len / 2).saturating_sub(128);
+            }
+        }
+        (counts.text, counts.opaque, counts.media, counter.messages)
+    }
+
+    /// The streamed counts equal the reference's, and so do the estimates, including the
+    /// estimate of the same body read from a parsed value.
+    fn assert_same(label: &str, body: &str) {
+        let parsed: Value = serde_json::from_str(body).unwrap();
+        let fields = counted_fields(&parsed);
+        let expected = reference_counts(&fields);
+        let counter = streamed(body).unwrap();
+        assert_eq!(counts_of(&counter), expected, "{label}");
+        let reference = requirement(&InputEstimate {
+            countable_tokens: (expected.0 / 4 + expected.1 / 3) as u64,
+            uncounted_tokens: expected.2 * media_part_tokens() + expected.3 * 4,
+        });
+        assert_eq!(counter.requirement(), reference, "{label}");
+        assert_eq!(body_requirement(&parsed), reference, "{label} (parsed)");
+    }
+
+    fn text(len: usize) -> String {
+        "x".repeat(len)
+    }
+
+    #[test]
+    fn the_streamed_counts_equal_the_reference_on_representative_bodies() {
+        let big = text(4000);
+        let cases: Vec<(&str, String)> = vec![
+            ("empty", "{}".into()),
+            (
+                "chat string content",
+                json!({"messages": [{"role": "user", "content": big}]}).to_string(),
+            ),
+            (
+                "chat parts, media, unknown part",
+                json!({"messages": [
+                    {"role": "system", "content": "s"},
+                    {"role": "user", "content": [
+                        {"type": "text", "text": "hello"},
+                        {"type": "image_url", "image_url": {"url": "data:x"}},
+                        {"type": "input_audio", "input_audio": {"data": "AA"}},
+                        {"type": "a_future_part", "payload": [1, 2.5, true, null, "é"]},
+                        "a bare string part",
+                        7, null, [1, 2], {}
+                    ]}
+                ]})
+                .to_string(),
+            ),
+            (
+                "chat tool calls, reasoning, null tool_calls",
+                json!({"messages": [
+                    {"role": "assistant", "content": null, "tool_calls": [
+                        {"id": "c", "type": "function", "function": {"name": "f", "arguments": "{\"a\":1}"}}]},
+                    {"role": "assistant", "content": "a", "reasoning_content": text(40), "tool_calls": null},
+                    {"role": "assistant", "reasoning_content": 5},
+                    "not an object", 3, null
+                ]})
+                .to_string(),
+            ),
+            (
+                "responses input items",
+                json!({"input": [
+                    {"role": "user", "content": [{"type": "input_text", "text": "hi"}, {"type": "input_image"}]},
+                    {"type": "function_call", "call_id": "c", "name": "fn", "arguments": text(30)},
+                    {"type": "function_call_output", "call_id": "c", "output": text(50)},
+                    {"type": "function_call_output", "output": [{"type": "text", "text": "t"}]},
+                    {"type": "function_call", "name": 5},
+                    {"type": "reasoning", "summary": []},
+                    {"content": null}, "plain", 4
+                ], "instructions": "be brief"})
+                .to_string(),
+            ),
+            ("responses input string", json!({"input": text(100)}).to_string()),
+            ("input scalar and object", json!({"input": {"type": "x"}}).to_string()),
+            ("input number", json!({"input": 12}).to_string()),
+            (
+                "anthropic system, tools, tool_use, tool_result",
+                json!({
+                    "system": [{"type": "text", "text": "sys"}, {"type": "text", "text": text(20), "cache_control": {"type": "ephemeral"}}],
+                    "tools": [{"name": "t", "input_schema": {"type": "object", "properties": {"a": {"type": "string"}}}}],
+                    "tool_choice": {"type": "auto"},
+                    "messages": [
+                        {"role": "assistant", "content": [{"type": "tool_use", "id": "t", "name": "f", "input": {"q": text(33), "n": 1.50}}]},
+                        {"role": "user", "content": [
+                            {"type": "tool_result", "tool_use_id": "t", "content": text(44)},
+                            {"type": "tool_result", "tool_use_id": "t", "content": [{"type": "text", "text": "r"}, {"type": "image"}]},
+                            {"type": "tool_result", "tool_use_id": "t"},
+                            {"type": "tool_use", "id": "t"},
+                            {"type": "tool_use", "input": null}
+                        ]}
+                    ]
+                })
+                .to_string(),
+            ),
+            (
+                "document sources",
+                json!({"messages": [{"role": "user", "content": [
+                    {"type": "document", "source": {"type": "text", "data": text(70)}},
+                    {"type": "document", "source": {"type": "text", "data": 5}},
+                    {"type": "document", "source": {"type": "base64", "data": text(90)}},
+                    {"type": "document", "source": {"type": "content", "content": "inline"}},
+                    {"type": "document", "source": {"type": "content", "content": [{"type": "text", "text": "a"}, {"type": "text", "text": "bc"}, {"type": "image"}, 7]}},
+                    {"type": "document", "source": {"type": "content", "content": [{"type": "image"}]}},
+                    {"type": "document", "source": {"type": "content", "content": null}},
+                    {"type": "document", "source": {"type": "content"}},
+                    {"type": "document", "source": "text"},
+                    {"type": "document", "source": {"type": "url", "url": "u"}}
+                ]}]})
+                .to_string(),
+            ),
+            (
+                "embeddings, rerank, score, completion, privacy fields",
+                json!({"input": [text(10), text(20)], "query": text(30), "documents": [text(40), {"text": "d"}],
+                       "text_1": text(50), "text_2": [text(60)], "prompt": [text(70)]})
+                .to_string(),
+            ),
+            (
+                "system one",
+                json!({"state": {"a": [1, 2, {"b": null}]}, "questions": ["q1", {"id": 1}], "assets": [1, 2, 3]})
+                    .to_string(),
+            ),
+            ("assets not a list", json!({"assets": "x", "tools": 5}).to_string()),
+            ("null fields are absent", json!({"messages": null, "tools": null, "state": null, "system": null, "assets": null, "input": null}).to_string()),
+            (
+                "encrypted request alone",
+                json!({"encrypted_request": "ab".repeat(500)}).to_string(),
+            ),
+            (
+                "encrypted request next to messages",
+                json!({"encrypted_request": "ab".repeat(500), "messages": [{"role": "user", "content": "x"}]})
+                    .to_string(),
+            ),
+            (
+                "encrypted request next to an empty messages list",
+                json!({"encrypted_request": "ab".repeat(500), "messages": []}).to_string(),
+            ),
+            (
+                "encrypted request not a string",
+                json!({"encrypted_request": 5, "messages": 3}).to_string(),
+            ),
+            (
+                "encrypted request after input entries with content",
+                json!({"input": [{"content": "c"}], "encrypted_request": "ab".repeat(500)}).to_string(),
+            ),
+            (
+                "numbers, escapes and unicode in serialized fields",
+                r#"{"tools":[{"n":1.50,"e":1e2,"E":1E+2,"neg":-0,"z":0.0,"big":12345678901234567890123,"i":-9223372036854775808,"u":18446744073709551615,"small":1e-7,"pi":3.141592653589793,
+                  "s":"\u00e9\ud83d\ude00\n\t\"\\\/\u0000","uni":"é😀日本","t":true,"f":false,"nul":null,"arr":[],"obj":{}, "sp" :  [ 1 , 2 ] }],
+                  "tool_choice":"auto","state":"  \u2028 ","questions":[1.0,2.50,"\u00e9"]}"#
+                    .to_string(),
+            ),
+            (
+                "unknown part with numbers and escapes",
+                r#"{"messages":[{"content":[{"type":"zzz","v":[1.50,1e3,-0.0,"\u00e9\n"],"w":{"k":"\ud83d\ude00"}}]}]}"#
+                    .to_string(),
+            ),
+            (
+                "nested duplicate keys in looked-up fields keep the last",
+                r#"{"messages":[{"content":"aaaa","content":"b","role":"u","tool_calls":[1],"tool_calls":[1,2,3],"reasoning_content":"rrr","reasoning_content":"r"}],
+                  "input":[{"type":"function_call","name":"abc","name":"a","arguments":"xy"},{"type":"text","type":"tool_use","input":5,"input":"abcdef"},{"text":3,"text":"t"}]}"#
+                    .to_string(),
+            ),
+            (
+                "whitespace and key order",
+                r#" { "messages" : [ { "content" : [ { "text" : "a" , "type" : "text" } ] } ] , "tools" : [ 1 , 2 ] } "#
+                    .to_string(),
+            ),
+            (
+                "parts whose type is not a string",
+                json!({"messages": [{"content": [{"type": 5, "text": "t"}, {"type": null}, {"type": ["image"]}, {"type": "image"}]}]})
+                    .to_string(),
+            ),
+        ];
+        for (label, body) in &cases {
+            assert_same(label, body);
+        }
+    }
+
+    /// A key repeated inside an object that is only measured (not looked into) is counted at
+    /// each occurrence, so the estimate is never below the parsed form's.
+    #[test]
+    fn a_repeated_key_in_a_measured_object_is_counted_at_each_occurrence() {
+        let body = r#"{"tools":[{"a":1,"a":22}],"state":{"k":"v","k":"vv"}}"#;
+        let parsed: Value = serde_json::from_str(body).unwrap();
+        let reference = reference_counts(&counted_fields(&parsed));
+        let counter = streamed(body).unwrap();
+        let (text, opaque, media, messages) = counts_of(&counter);
+        // `[{"a":22}]` is 10 bytes and `{"k":"vv"}` 10; the repeated entries add 6 and 8.
+        assert_eq!(reference, (20, 0, 0, 0));
+        assert_eq!((text, opaque, media, messages), (34, 0, 0, 0));
+    }
+
+    #[test]
+    fn a_counted_field_repeated_at_the_top_level_is_a_data_error() {
+        for field in ["messages", "tools", "assets", "encrypted_request"] {
+            let body = format!(r#"{{"{field}":[],"{field}":null}}"#);
+            let error = streamed(&body).err().unwrap_or_else(|| panic!("{field}"));
+            assert!(error.is_data(), "{field}: {error}");
+            assert!(error.to_string().contains("duplicate field"), "{field}");
+        }
+    }
+
+    /// The estimate must be able to differ: a body counted by one field only moves with it.
+    #[test]
+    fn each_counted_field_moves_the_estimate() {
+        for field in [
+            "messages",
+            "input",
+            "system",
+            "instructions",
+            "prompt",
+            "query",
+            "documents",
+            "text_1",
+            "text_2",
+            "tools",
+            "tool_choice",
+            "state",
+            "questions",
+            "assets",
+            "encrypted_request",
+        ] {
+            let value = match field {
+                "messages" => json!([{"role": "user", "content": text(4000)}]),
+                "assets" => json!([1, 2, 3]),
+                "encrypted_request" => json!(text(4000)),
+                "tools" | "tool_choice" | "state" | "questions" => json!([text(4000)]),
+                _ => json!(text(4000)),
+            };
+            let body = json!({ field: value }).to_string();
+            assert!(streamed(&body).unwrap().requirement() > 0, "{field}");
+            assert_same(field, &body);
+        }
+    }
+}

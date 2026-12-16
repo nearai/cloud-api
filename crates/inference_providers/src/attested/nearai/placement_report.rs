@@ -31,6 +31,7 @@ pub(super) struct PlacementRequest {
     pub(super) prefill_heavy: bool,
     pub(super) affinity: Option<AffinityKey>,
     pub(super) affinity_source: AffinitySource,
+    pub(super) legacy_session_affinity: Option<AffinityKey>,
     /// `params.request_priority` (operator-set, never client JSON).
     pub(super) priority: i32,
     /// The `size:` latency tag: the pool's prompt estimate, bucketed.
@@ -62,6 +63,7 @@ impl PlacementRequest {
             } else {
                 AffinitySource::None
             },
+            legacy_session_affinity: placement.legacy_session_affinity.clone(),
             priority: params.request_priority,
             size: size_tag(placement.prompt_tokens),
         }
@@ -460,6 +462,7 @@ mod observability_tests {
                 AffinitySource::None
             },
             affinity,
+            legacy_session_affinity: None,
             priority: 0,
             size: "size:le8k",
         }

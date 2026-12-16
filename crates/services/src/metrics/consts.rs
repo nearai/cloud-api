@@ -18,6 +18,11 @@ pub const METRIC_VERIFICATION_SUCCESS: &str = "cloud_api.verification.success";
 pub const METRIC_VERIFICATION_FAILURE: &str = "cloud_api.verification.failure";
 pub const METRIC_VERIFICATION_DURATION: &str = "cloud_api.verification.duration";
 
+// E2EE protocol version usage & minimum-version enforcement counter.
+// Closed-cardinality tags only: `version` (1|2|3), `algo` (ecdsa|ed25519|unknown),
+// `outcome` (accepted|rejected_min_version).
+pub const METRIC_E2EE_REQUESTS: &str = "cloud_api.e2ee.requests";
+
 // Gateway signature creation metrics
 pub const METRIC_SIGNATURE_CREATION_SUCCESS: &str = "cloud_api.signature.creation.success";
 pub const METRIC_SIGNATURE_CREATION_DURATION: &str = "cloud_api.signature.creation.duration";
@@ -28,18 +33,6 @@ pub const METRIC_SIGNATURE_CREATION_DURATION: &str = "cloud_api.signature.creati
 // served fresh; hit = no-nonce request served from the short-TTL cache).
 pub const METRIC_ATTESTATION_REPORT_CACHE: &str = "cloud_api.attestation.report_cache";
 pub const TAG_RESULT: &str = "result";
-
-// API-key spend budget (`api_key_spend`): one counter per decision, one
-// counter and a histogram per database read (the first read of a key, a
-// background refresh, or a read with the budget off), the counter tagged
-// `result` = ok|error|timeout (a closed set). No other tags.
-pub const METRIC_API_KEY_SPEND_BUDGET_ADMIT: &str = "cloud_api.api_key_spend_budget.admit";
-pub const METRIC_API_KEY_SPEND_BUDGET_THROTTLE: &str = "cloud_api.api_key_spend_budget.throttle";
-pub const METRIC_API_KEY_SPEND_BUDGET_OVER_LIMIT: &str =
-    "cloud_api.api_key_spend_budget.over_limit";
-pub const METRIC_API_KEY_SPEND_BUDGET_REFRESH: &str = "cloud_api.api_key_spend_budget.refresh";
-pub const METRIC_API_KEY_SPEND_BUDGET_REFRESH_MS: &str =
-    "cloud_api.api_key_spend_budget.refresh_ms";
 
 // Usage/engagement metrics
 pub const METRIC_REQUEST_COUNT: &str = "cloud_api.request.count";
@@ -138,9 +131,6 @@ pub const METRIC_RESPONSES_USAGE_CONFIRMATION_DURATION: &str =
 // HTTP metrics
 pub const METRIC_HTTP_REQUESTS: &str = "cloud_api.http.requests";
 pub const METRIC_HTTP_DURATION: &str = "cloud_api.http.duration";
-
-// Usage aggregate freshness: seconds from the oldest raw hour not yet in usage_hourly to the tick.
-pub const METRIC_USAGE_HOURLY_LAG_SECONDS: &str = "cloud_api.usage_hourly.lag_seconds";
 
 // Low-cardinality tags only (NO org/workspace/api_key - those go to database analytics)
 pub const TAG_MODEL: &str = "model";

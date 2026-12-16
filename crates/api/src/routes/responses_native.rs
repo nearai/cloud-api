@@ -56,10 +56,6 @@ pub(super) async fn handle(
         organization_id: api_key.organization.id.0,
         workspace_id: api_key.workspace.id.0,
         api_key_id,
-        fallback_enabled: api_key.organization.fallback_enabled(),
-        system_prompt: api_key.organization.settings["system_prompt"]
-            .as_str()
-            .map(str::to_owned),
     };
     match service.execute(model, body, context).await {
         Ok(result) => response(
@@ -142,9 +138,7 @@ fn response(
     let mut response = Response::new(body);
     *response.status_mut() = status;
     for (name, value) in upstream_headers {
-        if let Some(name) =
-            name.filter(|n| matches!(n.as_str(), "content-type" | "x-request-id" | "retry-after"))
-        {
+        if let Some(name) = name.filter(|n| matches!(n.as_str(), "content-type" | "retry-after")) {
             response.headers_mut().insert(name, value);
         }
     }

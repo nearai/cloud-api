@@ -6,9 +6,9 @@ pub enum ResponseError {
     InternalError(String),
     #[error(transparent)]
     Completion(#[from] crate::completions::CompletionError),
-    #[error("Unknown tool: {0}. Available tools are: web_search, web_context_search, file_search. Please use one of these valid tool names")]
+    #[error("Unknown tool: {0}. Please use one of the declared tool names")]
     UnknownTool(String),
-    #[error("Tool call is missing a tool name. Please ensure all tool calls include a valid 'name' field. Available tools: web_search, web_context_search, file_search")]
+    #[error("Tool call is missing a tool name. Please ensure all tool calls include a valid 'name' field.")]
     EmptyToolName,
     #[error("Stream interrupted")]
     StreamInterrupted,
@@ -122,6 +122,7 @@ fn completion_http_status_code(error: &crate::completions::CompletionError) -> u
     match error {
         crate::completions::CompletionError::InvalidModel(_)
         | crate::completions::CompletionError::InvalidParams(_)
+        | crate::completions::CompletionError::E2eeReplay(_)
         | crate::completions::CompletionError::ContextLengthExceeded { .. } => 400,
         crate::completions::CompletionError::RateLimitExceeded(_) => 429,
         crate::completions::CompletionError::Admission { status_code, .. }
@@ -144,6 +145,9 @@ fn completion_response_error(
         crate::completions::CompletionError::InvalidParams(msg) => {
             response_error(msg, "invalid_request_error", None)
         }
+        crate::completions::CompletionError::E2eeReplay(msg) => {
+            response_error(msg, "invalid_request_error", Some("e2ee_replay"))
+        }
         crate::completions::CompletionError::ContextLengthExceeded { .. } => response_error(
             &error.to_string(),
             "invalid_request_error",
@@ -162,7 +166,7 @@ fn completion_response_error(
             message,
         } => response_error(
             message,
-            crate::usage::budget::admission_error_type(*status_code, message),
+            crate::usage::admission_error_type(*status_code, message),
             None,
         ),
         crate::completions::CompletionError::ProviderError {

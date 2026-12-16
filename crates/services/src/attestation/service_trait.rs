@@ -13,12 +13,10 @@ use inference_providers::ProviderFilter;
 impl ports::AttestationServiceTrait for AttestationService {
     async fn get_chat_signature(
         &self,
-        owner: SignatureOwner,
         chat_id: &str,
         signing_algo: Option<String>,
     ) -> Result<SignatureLookupResult, AttestationError> {
-        self.get_chat_signature_impl(owner, chat_id, signing_algo)
-            .await
+        self.get_chat_signature_impl(chat_id, signing_algo).await
     }
 
     async fn store_chat_signature_from_provider(
@@ -98,6 +96,28 @@ impl ports::AttestationServiceTrait for AttestationService {
             include_tls_fingerprint,
             provider_filter,
             caller,
+            false,
+        )
+        .await
+    }
+
+    async fn get_ephemeral_attestation_report(
+        &self,
+        model: String,
+        signing_algo: String,
+        nonce: String,
+        signing_address: Option<String>,
+        caller: ModelCaller,
+    ) -> Result<AttestationReport, AttestationError> {
+        self.get_attestation_report_impl(
+            Some(model),
+            Some(signing_algo),
+            Some(nonce),
+            signing_address,
+            false,
+            Some(ProviderFilter::Near),
+            caller,
+            true,
         )
         .await
     }

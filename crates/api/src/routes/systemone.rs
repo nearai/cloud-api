@@ -19,7 +19,6 @@ use inference_providers::{
 };
 use services::{
     attestation::SignatureKind,
-    completions::hash_inference_id_to_uuid,
     models::{ModelCaller, ModelsError},
     usage::{InferenceType, ProviderAttribution, RecordUsageServiceRequest, StopReason},
 };
@@ -37,7 +36,7 @@ pub const HEADER_GENERATION_ID: &str = "x-generation-id";
         ("x-model-pub-key" = Option<String>, Header, description = "Signing public key from the model attestation, used for plaintext routing")
     ),
     responses(
-        (status = 200, description = "Typed decisions. X-Generation-Id identifies the receipt at /v1/signature/{id}; Inference-Id identifies billing usage.", body = SystemOneResponse),
+        (status = 200, description = "Typed decisions. X-Generation-Id identifies the receipt at /v1/signature/{id}; Inference-Id is the request id of the call, the same as x-request-id.", body = SystemOneResponse),
         (status = 400, description = "Invalid request or model modality", body = ErrorResponse),
         (status = 401, description = "Authentication required", body = ErrorResponse),
         (status = 421, description = "Selected model signing key is unavailable", body = ErrorResponse),
@@ -107,10 +106,23 @@ pub async fn systemone(
         None
     };
     request.model = model.model_name.clone();
-    let long_context_allowed = state
+    let long_context_allowed = match state
         .completion_service
-        .long_context_allowed(api_key.organization.id.0, &model.model_name)
-        .await;
+        .try_long_context_allowed(api_key.organization.id.0, &model.model_name)
+        .await
+    {
+        Ok(allowed) => allowed,
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse::new(
+                    "Internal error".to_string(),
+                    "internal_server_error".to_string(),
+                )),
+            )
+                .into_response();
+        }
+    };
     if let Some(limit) = state
         .inference_provider_pool
         .systemone_long_context_limit_exceeded(&request, long_context_allowed)
@@ -148,125 +160,123 @@ pub async fn systemone(
             )
         }
     };
-    let metadata = match serde_json::to_value(&request) {
-        Ok(value) => value,
-        Err(_) => return error(StatusCode::INTERNAL_SERVER_ERROR, "Cannot estimate request"),
-    };
-    let features =
-        services::usage::budget::UsageFeatures::measure_json(InferenceType::Decisions, &metadata);
-    let budget =
-        match common::usage_execution(&state, &api_key, model.id, features.with_model(&model)) {
-            Ok(budget) => budget,
-            Err(response) => return response.into_response(),
-        };
     // System One backends receive no tenant ids: the inference call and the
     // signature fetch in `finalize` both run with the tracing context cleared.
-    let served = match budget
-        .run(without_tracing_context(
-            state.inference_provider_pool.systemone_with_attribution(
-                request,
-                body_hash.hash.clone(),
-                encryption.model_pub_key.as_deref(),
-                !api_key.organization.fallback_enabled(),
-                long_context_allowed,
-            ),
+    let served =
+        match without_tracing_context(state.inference_provider_pool.systemone_with_attribution(
+            request,
+            body_hash.hash.clone(),
+            encryption.model_pub_key.as_deref(),
+            long_context_allowed,
         ))
         .await
-    {
-        Ok(response) => response,
-        Err(err) => {
-            tracing::warn!(model = %model.model_name, "System One inference failed");
-            return provider_error(err);
-        }
-    };
+        {
+            Ok(response) => response,
+            Err(err) => {
+                tracing::warn!(model = %model.model_name, "System One inference failed");
+                return provider_error(err);
+            }
+        };
     // Once inference succeeds, finalize billing and signature pins even if the
     // client disconnects while waiting for persistence.
     let signature_owner = api_key.signature_owner();
-    let finalize = tokio::spawn(without_tracing_context(async move {
-        let _slot = slot;
-        let decision_id = &served.decision_id;
-        let inference_id = hash_inference_id_to_uuid(decision_id);
-        let usage = &served.response.response.usage;
-        let usage_request = RecordUsageServiceRequest {
-            budget_id: budget.id().await.ok().flatten(),
-            input_tokens: usage.input_tokens,
-            output_tokens: usage.output_tokens,
-            inference_id: Some(inference_id),
-            provider_request_id: Some(decision_id.clone()),
-            stop_reason: Some(StopReason::Completed),
-            provider_attribution: served.provider_attribution,
-            ..RecordUsageServiceRequest::base(
-                services::usage::BillingIdentity {
-                    organization_id: api_key.organization.id.0,
-                    workspace_id: api_key.workspace.id.0,
-                    api_key_id,
-                    model_id: model.id,
-                },
-                InferenceType::Decisions,
-            )
-        };
-        let signature = async {
-            let result = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                match served.signature_kind {
-                    SignatureKind::ProviderTee => {
-                        state
-                            .attestation_service
-                            .store_stream_chat_signature_from_provider(signature_owner, decision_id)
-                            .await
+    // The finalizer runs in its own task: the signature write needs the caller's key.
+    let caller_credential = services::caller_credential::current_caller_credential();
+    let request_id = services::request_id::current_request_id();
+    // Taken here: the request's usage does not follow the spawn on its own.
+    let usage_ticket = services::usage_sink::ticket();
+    let finalize = services::detached::spawn_tracked(without_tracing_context(
+        services::caller_credential::with_carried(caller_credential, request_id, async move {
+            let _slot = slot;
+            let decision_id = &served.decision_id;
+            let inference_id = match &usage_ticket {
+                Some(ticket) => ticket.request_id(),
+                None => services::usage::database_row_id(decision_id),
+            };
+            let usage = &served.response.response.usage;
+            let usage_request = RecordUsageServiceRequest {
+                input_tokens: usage.input_tokens,
+                output_tokens: usage.output_tokens,
+                inference_id: Some(inference_id),
+                provider_request_id: Some(decision_id.clone()),
+                stop_reason: Some(StopReason::Completed),
+                provider_attribution: served.provider_attribution,
+                ..RecordUsageServiceRequest::base(
+                    services::usage::BillingIdentity {
+                        organization_id: api_key.organization.id.0,
+                        workspace_id: api_key.workspace.id.0,
+                        api_key_id,
+                        model_id: model.id,
+                    },
+                    InferenceType::Decisions,
+                )
+            };
+            let signature = async {
+                let result = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    match served.signature_kind {
+                        SignatureKind::ProviderTee => {
+                            state
+                                .attestation_service
+                                .store_stream_chat_signature_from_provider(
+                                    signature_owner,
+                                    decision_id,
+                                )
+                                .await
+                        }
+                        SignatureKind::Gateway => {
+                            state
+                                .attestation_service
+                                .store_chat_signature_and_unpin(
+                                    signature_owner,
+                                    decision_id,
+                                    body_hash.hash,
+                                    hex::encode(Sha256::digest(&served.response.raw_bytes)),
+                                )
+                                .await
+                        }
                     }
-                    SignatureKind::Gateway => {
-                        state
-                            .attestation_service
-                            .store_chat_signature_and_unpin(
-                                signature_owner,
-                                decision_id,
-                                body_hash.hash,
-                                hex::encode(Sha256::digest(&served.response.raw_bytes)),
-                            )
-                            .await
-                    }
-                }
-            })
-            .await;
-            // The provider helper bounds fetching, but its database write can
-            // stall. Always release the affinity pin even if the outer budget
-            // cancels that write or the gateway helper's own cleanup.
-            state
-                .attestation_service
-                .release_chat_signature_pin(decision_id)
+                })
                 .await;
-            if !matches!(result, Ok(Ok(()))) {
-                tracing::error!("System One signature finalization failed or timed out");
-            }
-        };
-        let (_, billing_result) = tokio::join!(
-            signature,
-            completions::record_usage_before_response(
-                state.usage_service,
+                // The provider helper bounds fetching, but its database write can
+                // stall. Always release the affinity pin even if the outer budget
+                // cancels that write or the gateway helper's own cleanup.
+                state
+                    .attestation_service
+                    .release_chat_signature_pin(decision_id)
+                    .await;
+                if !matches!(result, Ok(Ok(()))) {
+                    tracing::error!("System One signature finalization failed or timed out");
+                }
+            };
+            // The signature is stored first, then the usage.
+            signature.await;
+            if let Err(response) = completions::record_usage_before_response(
                 usage_request,
-                "System One"
-            ),
-        );
-        if let Err(response) = billing_result {
-            return response;
-        }
-        let tier = serving_from_attribution(&served.provider_attribution).label();
-        let mut response = Response::builder()
-            .header(header::CONTENT_TYPE, "application/json")
-            .header(HEADER_GENERATION_ID, decision_id)
-            .header(completions::HEADER_INFERENCE_ID, inference_id.to_string())
-            .header("x-serving-provider", tier)
-            .header(
-                header::ACCESS_CONTROL_EXPOSE_HEADERS,
-                "X-Generation-Id, Inference-Id, X-Serving-Provider, X-Model-Alias-Resolved",
-            );
-        if let Some(alias) = alias {
-            response = response.header(common::HEADER_MODEL_ALIAS_RESOLVED, alias);
-        }
-        response
-            .body(Body::from(served.response.raw_bytes))
-            .expect("validated System One response headers")
-    }));
+                "System One",
+                usage_ticket,
+                &model.model_name,
+            )
+            .await
+            {
+                return response;
+            }
+            let tier = serving_from_attribution(&served.provider_attribution).label();
+            let mut response = Response::builder()
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(HEADER_GENERATION_ID, decision_id)
+                .header("x-serving-provider", tier)
+                .header(
+                    header::ACCESS_CONTROL_EXPOSE_HEADERS,
+                    "X-Generation-Id, Inference-Id, X-Serving-Provider, X-Model-Alias-Resolved",
+                );
+            if let Some(alias) = alias {
+                response = response.header(common::HEADER_MODEL_ALIAS_RESOLVED, alias);
+            }
+            response
+                .body(Body::from(served.response.raw_bytes))
+                .expect("validated System One response headers")
+        }),
+    ));
     finalize.await.unwrap_or_else(|_| {
         error(
             StatusCode::INTERNAL_SERVER_ERROR,

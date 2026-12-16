@@ -162,16 +162,6 @@ impl PlatformModel {
     }
 }
 
-/// One unlisted model, active or not, and the organizations that may use it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RestrictedModelAccess {
-    /// Canonical model name.
-    pub model_name: String,
-    /// Active organizations that hold a grant for the model. Empty when
-    /// nobody may use it.
-    pub organization_ids: Vec<Uuid>,
-}
-
 #[derive(Debug, thiserror::Error)]
 pub enum ModelsError {
     #[error("Internal error: {0}")]
@@ -221,21 +211,6 @@ pub trait ModelsRepository: Send + Sync {
         _model_id: Uuid,
     ) -> Result<bool, anyhow::Error> {
         Ok(false)
-    }
-
-    /// Every unlisted model, active or not, with the active organizations
-    /// that hold a grant for it, ordered by model name.
-    ///
-    /// A reader takes a model that is absent from the list to be
-    /// unrestricted. So an inactive model stays on it (the reader may still
-    /// be serving it), and the default fails instead of returning an empty
-    /// list.
-    async fn list_restricted_model_access(
-        &self,
-    ) -> Result<Vec<RestrictedModelAccess>, anyhow::Error> {
-        Err(anyhow::anyhow!(
-            "this models repository does not list model access"
-        ))
     }
 }
 
@@ -366,20 +341,6 @@ pub trait ModelsServiceTrait: Send + Sync {
     /// Get list of configured model names (canonical names) from database
     /// Returns only active models that have been configured with pricing
     async fn get_configured_model_names(&self) -> Result<Vec<String>, ModelsError>;
-
-    /// Every unlisted model, active or not, with the active organizations
-    /// that hold a grant for it. Trusted services (a gateway that enforces
-    /// access itself) read this; a model that is absent from it is
-    /// unrestricted, which is why a model that was deactivated here stays on
-    /// it.
-    ///
-    /// The default fails instead of returning an empty list, which a reader
-    /// would take to mean that no model is restricted.
-    async fn get_restricted_model_access(&self) -> Result<Vec<RestrictedModelAccess>, ModelsError> {
-        Err(ModelsError::InternalError(
-            "this models service does not list model access".to_string(),
-        ))
-    }
 
     /// Invalidate any cached model list / metadata and cached access
     /// decisions. Called by admin writes that mutate the `models` or

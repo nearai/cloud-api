@@ -3,7 +3,6 @@
 //! This backend handles HTTP communication with Google's Gemini API.
 //! Format conversion is handled by the `converter` module.
 
-use crate::retry_admission::RequestAdmissionExt;
 mod converter;
 
 use super::backend::{BackendConfig, ExternalBackend};
@@ -315,7 +314,7 @@ impl ExternalBackend for GeminiBackend {
             .headers(headers)
             .timeout(timeout)
             .json(&request)
-            .send_with_admission()
+            .send()
             .await
             .map_err(|e| CompletionError::CompletionError(e.to_string()))?;
 
@@ -355,7 +354,7 @@ impl ExternalBackend for GeminiBackend {
             .headers(headers)
             .timeout(timeout)
             .json(&request)
-            .send_with_admission()
+            .send()
             .await
             .map_err(|e| CompletionError::CompletionError(e.to_string()))?;
 
@@ -436,7 +435,7 @@ impl ExternalBackend for GeminiBackend {
             .headers(headers)
             .timeout(timeout)
             .json(&gemini_request)
-            .send_with_admission()
+            .send()
             .await
             .map_err(|e| ImageGenerationError::GenerationError(e.to_string()))?;
 
@@ -475,6 +474,8 @@ impl ExternalBackend for GeminiBackend {
                     revised_prompt: None,
                 })
                 .collect(),
+            usage: None,
+            encrypted_response: None,
         };
 
         let serialized_bytes = serde_json::to_vec(&openai_response).map_err(|e| {
@@ -529,6 +530,7 @@ mod tests {
             modalities: None,
             original_request: None,
             upstream_cache_salt: None,
+            raw_body: None,
             extra: std::collections::HashMap::new(),
         }
     }

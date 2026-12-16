@@ -11,43 +11,10 @@ use utoipa::openapi::{Deprecated, OpenApi};
 use utoipa::Modify;
 
 /// Added at the start of each deprecated operation's description.
-pub const DEPRECATION_NOTE: &str = "**Deprecated:** this endpoint is moving to cloud-platform at the same path; the cloud-platform base URL will be announced. Behaviour may differ in edge cases.";
+pub const DEPRECATION_NOTE: &str = "**Deprecated:** this endpoint is moving to cloud-platform at the same path. Behaviour may differ in edge cases.";
 
 /// Lowercase HTTP method and OpenAPI path of every operation to deprecate.
-///
-/// Not listed: `/v1/auth/*`, which moves too but has no `#[utoipa::path]`
-/// annotation, so it is not in the generated spec for the hook to mark.
-pub const MOVED_TO_CLOUD_PLATFORM: &[(&str, &str)] = &[
-    ("post", "/v1/billing/costs"),
-    ("post", "/v1/check_api_key"),
-    ("get", "/v1/organizations"),
-    ("post", "/v1/organizations"),
-    ("post", "/v1/organizations/{org_id}/credit/transfer"),
-    ("get", "/v1/organizations/{org_id}/credit/transfer/capacity"),
-    ("get", "/v1/organizations/{org_id}/credit/transfers"),
-    ("get", "/v1/organizations/{org_id}/usage/balance"),
-    ("get", "/v1/organizations/{org_id}/usage/by-model"),
-    ("get", "/v1/organizations/{org_id}/usage/history"),
-    ("get", "/v1/organizations/{org_id}/usage/metrics"),
-    ("get", "/v1/organizations/{org_id}/usage/timeseries"),
-    ("get", "/v1/organizations/{org_id}/workspaces"),
-    ("post", "/v1/organizations/{org_id}/workspaces"),
-    ("get", "/v1/services"),
-    ("get", "/v1/services/{service_name}"),
-    ("post", "/v1/users/me/access-tokens"),
-    ("get", "/v1/workspaces/{workspace_id}/api-keys"),
-    ("post", "/v1/workspaces/{workspace_id}/api-keys"),
-    (
-        "get",
-        "/v1/workspaces/{workspace_id}/api-keys/{api_key_id}/usage/history",
-    ),
-    ("patch", "/v1/workspaces/{workspace_id}/api-keys/{key_id}"),
-    ("delete", "/v1/workspaces/{workspace_id}/api-keys/{key_id}"),
-    (
-        "patch",
-        "/v1/workspaces/{workspace_id}/api-keys/{key_id}/spend-limit",
-    ),
-];
+pub const MOVED_TO_CLOUD_PLATFORM: &[(&str, &str)] = &[("post", "/v1/check_api_key")];
 
 pub struct DeprecatedRoutesAddon;
 
@@ -139,7 +106,7 @@ mod tests {
 
     #[test]
     fn content_paths_stay_in_cloud_api() {
-        const CONTENT: [&str; 13] = [
+        const CONTENT: [&str; 12] = [
             "/v1/chat/completions",
             "/v1/completions",
             "/v1/responses",
@@ -147,7 +114,6 @@ mod tests {
             "/v1/embeddings",
             "/v1/images",
             "/v1/audio",
-            "/v1/files",
             "/v1/attestation",
             "/v1/signature",
             "/v1/models",

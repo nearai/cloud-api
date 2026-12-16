@@ -33,7 +33,6 @@ fn chat_token_limits_are_normalized_before_dispatch() {
             Uuid::nil().to_string(),
             Uuid::nil(),
             Uuid::nil(),
-            false,
             0,
             "original-request-hash".to_string(),
             Some(body.clone()),
@@ -71,6 +70,7 @@ fn session_hint_is_read_from_x_session_id_header() {
 #[test]
 fn model_public_key_alone_does_not_enable_e2ee() {
     let mut headers = crate::routes::common::EncryptionHeaders {
+        key_mode: None,
         signing_algo: None,
         client_pub_key: None,
         model_pub_key: None,
@@ -89,6 +89,7 @@ fn model_public_key_alone_does_not_enable_e2ee() {
 fn encryption_parameters_still_enable_e2ee() {
     for field in ["signing_algo", "encryption_version", "encrypt_all_fields"] {
         let mut headers = crate::routes::common::EncryptionHeaders {
+            key_mode: None,
             signing_algo: None,
             client_pub_key: None,
             model_pub_key: Some("model routing key".to_string()),
@@ -317,22 +318,6 @@ fn model_with_openrouter_slug_emits_nested_object() {
     );
 }
 
-fn make_chat_chunk(id: &str) -> inference_providers::StreamChunk {
-    inference_providers::StreamChunk::Chat(inference_providers::models::ChatCompletionChunk {
-        id: id.to_string(),
-        object: "chat.completion.chunk".to_string(),
-        created: 1234567890,
-        model: "test-model".to_string(),
-        system_fingerprint: None,
-        choices: vec![],
-        usage: None,
-        service_tier: None,
-        prompt_token_ids: None,
-        modality: None,
-        extra: Default::default(),
-    })
-}
-
 fn chat_request_with_include_usage(include_usage: Option<bool>) -> ChatCompletionRequest {
     let mut extra = std::collections::HashMap::new();
     if let Some(include_usage) = include_usage {
@@ -372,6 +357,7 @@ fn chat_stream_chunk_with_usage(
         service_tier: None,
         prompt_token_ids: None,
         modality: None,
+        v4_frame_kind: None,
         extra: Default::default(),
     }
 }
@@ -965,45 +951,6 @@ fn default_chat_stream_strips_usage_from_terminal_choice_chunk() {
     assert!(final_choice_chunk.usage.is_none());
 }
 
-#[test]
-fn test_extract_inference_id_from_chunk_valid() {
-    let chunk = make_chat_chunk("chatcmpl-123abc");
-    let uuid1 = extract_inference_id_from_chunk(&chunk);
-    // UUID should be deterministic - same input produces same UUID
-    let uuid2 = extract_inference_id_from_chunk(&chunk);
-    assert_eq!(uuid1, uuid2);
-}
-
-#[test]
-fn test_extract_inference_id_from_chunk_deterministic() {
-    let chunk1 = make_chat_chunk("chatcmpl-test123");
-    let chunk2 = make_chat_chunk("chatcmpl-test123");
-    let uuid1 = extract_inference_id_from_chunk(&chunk1);
-    let uuid2 = extract_inference_id_from_chunk(&chunk2);
-    assert_eq!(uuid1, uuid2);
-}
-
-#[test]
-fn test_extract_inference_id_from_chunk_different_ids() {
-    let chunk1 = make_chat_chunk("chatcmpl-abc123");
-    let chunk2 = make_chat_chunk("chatcmpl-xyz789");
-    let uuid1 = extract_inference_id_from_chunk(&chunk1);
-    let uuid2 = extract_inference_id_from_chunk(&chunk2);
-    assert_ne!(uuid1, uuid2);
-}
-
-#[test]
-fn test_extract_inference_id_from_chunk_empty_id() {
-    // Given: Chutes omitted its provider inference id at the parsing boundary.
-    let chunk = make_chat_chunk("");
-
-    // When: the route derives the optional public inference id.
-    let result = extract_inference_id_from_chunk(&chunk);
-
-    // Then: absence stays absent instead of becoming a hash of the empty string.
-    assert_eq!(result, None);
-}
-
 fn empty_delta() -> inference_providers::models::ChatDelta {
     inference_providers::models::ChatDelta {
         role: None,
@@ -1039,6 +986,7 @@ fn make_chat_chunk_with_choice(
         service_tier: None,
         prompt_token_ids: None,
         modality: None,
+        v4_frame_kind: None,
         extra: Default::default(),
     })
 }
@@ -1160,6 +1108,134 @@ fn finish_chunk_with_empty_delta_drains_tool_call_arguments_in_place() {
 }
 
 #[test]
+fn provider_client_errors_replace_python_object_reprs() {
+    let message = "Invalid data <Buffer object at 0x7f1234567890>";
+    for status in [400, 404, 422, 429] {
+        let (code, _, detail) =
+            super::embeddings::classify_provider_error_with(status, message.into(), "Failed");
+        assert_eq!(code.as_u16(), status);
+        assert_eq!(detail, "Invalid data <object>");
+    }
+    let (_, _, detail) = super::embeddings::classify_rerank_or_score_provider_error(
+        false,
+        421,
+        message.into(),
+        "Failed",
+    );
+    assert_eq!(detail, "Invalid data <object>");
+}
+
+#[test]
+fn sse_error_frame_sanitizes_provider_details() {
+    for (status_code, is_external) in [
+        (400, false),
+        (400, true),
+        (404, false),
+        (413, true),
+        (422, true),
+    ] {
+        let frame = sse_error_frame(&inference_providers::CompletionError::HttpError {
+            status_code,
+            message: "Invalid input <function <lambda> at 0x7f1234567890> from https://example.test/clip at 192.0.2.1:8000".into(),
+            is_external,
+        });
+        let payload: serde_json::Value = serde_json::from_slice(&frame[b"data: ".len()..]).unwrap();
+        assert_eq!(payload["error"]["type"], "invalid_request_error");
+        assert_eq!(
+            payload["error"]["message"],
+            "Invalid input <object> from [URL_REDACTED] at [IP_REDACTED]"
+        );
+    }
+}
+
+#[test]
+fn sse_error_frame_uses_public_messages_for_provider_failures() {
+    let unavailable = "The model is currently unavailable. Please try again later.";
+    let overloaded =
+        "The service is temporarily overloaded. Please retry with exponential backoff.";
+    let model_timeout = "The request timed out waiting for the model to respond. Please try again.";
+    for (status_code, is_external, expected) in [
+        (401, false, unavailable),
+        (403, false, unavailable),
+        (407, false, unavailable),
+        (408, false, "The request timed out. Please try again."),
+        (404, true, unavailable),
+        (418, true, unavailable),
+        (500, false, unavailable),
+        (502, false, unavailable),
+        (503, false, overloaded),
+        (504, false, model_timeout),
+        (504, true, unavailable),
+    ] {
+        let frame = sse_error_frame(&inference_providers::CompletionError::HttpError {
+            status_code,
+            message: "provider diagnostic".into(),
+            is_external,
+        });
+        let payload: serde_json::Value = serde_json::from_slice(&frame[b"data: ".len()..]).unwrap();
+        assert_eq!(
+            payload["error"],
+            serde_json::json!({"message": expected, "type": "server_error"}),
+            "status {status_code}, external {is_external}"
+        );
+    }
+
+    let rate_limited =
+        "Rate limit exceeded by upstream provider. Please retry with exponential backoff.";
+    let client_media = "One or more image or video inputs could not be fetched or decoded. \
+                        Ensure each URL is reachable and resolves to a valid image or video.";
+    for (error, expected_type, expected_message) in [
+        (
+            inference_providers::CompletionError::HttpError {
+                status_code: 429,
+                message: "provider diagnostic".into(),
+                is_external: false,
+            },
+            "rate_limit_exceeded",
+            rate_limited,
+        ),
+        (
+            inference_providers::CompletionError::CompletionError("provider diagnostic".into()),
+            "server_error",
+            unavailable,
+        ),
+        (
+            inference_providers::CompletionError::InvalidResponse("provider diagnostic".into()),
+            "server_error",
+            unavailable,
+        ),
+        (
+            inference_providers::CompletionError::Unknown("provider diagnostic".into()),
+            "server_error",
+            unavailable,
+        ),
+        (
+            inference_providers::CompletionError::Timeout {
+                operation: "chat_completion_stream".into(),
+                timeout_seconds: 30,
+            },
+            "server_error",
+            model_timeout,
+        ),
+        (
+            inference_providers::CompletionError::ClientMediaError(
+                "https://example.test/clip.png".into(),
+            ),
+            "invalid_request_error",
+            client_media,
+        ),
+    ] {
+        let frame = sse_error_frame(&error);
+        let payload: serde_json::Value = serde_json::from_slice(&frame[b"data: ".len()..]).unwrap();
+        assert_eq!(
+            payload["error"],
+            serde_json::json!({"message": expected_message, "type": expected_type}),
+            "error {error:?}"
+        );
+    }
+}
+
+#[test]
 fn test_classify_provider_error_404_surfaces_message() {
     let (status, error_type, message) =
         classify_provider_error(404, "model 'foo' not found".to_string());
@@ -1245,6 +1321,52 @@ fn test_classify_provider_error_5xx_masked() {
 }
 
 #[test]
+fn test_classify_rerank_or_score_provider_error_preserves_pre_v4_contract() {
+    // Pre-v4 exhausted providers surface as 502 server_error with generic copy.
+    let (status, error_type, message) = super::embeddings::classify_rerank_or_score_provider_error(
+        false,
+        502,
+        "HTTP 404: backend detail".to_string(),
+        "Reranking failed. Please try again later.",
+    );
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_eq!(error_type, "server_error");
+    assert_eq!(message, "Reranking failed. Please try again later.");
+
+    // Pre-v4 stale X-Model-Pub-Key pinning preserves 421.
+    let (status, error_type, message) = super::embeddings::classify_rerank_or_score_provider_error(
+        false,
+        421,
+        "The encryption key is no longer valid.".to_string(),
+        "Reranking failed. Please try again later.",
+    );
+    assert_eq!(status, StatusCode::MISDIRECTED_REQUEST);
+    assert_eq!(error_type, "invalid_request_error");
+    assert_eq!(message, "The encryption key is no longer valid.");
+
+    // E2EE v4 surfaces client 4xx and keeps generic 502 for upstream server failures.
+    let (status, error_type, message) = super::embeddings::classify_rerank_or_score_provider_error(
+        true,
+        400,
+        "Invalid encrypted request".to_string(),
+        "Scoring failed. Please try again later.",
+    );
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error_type, "invalid_request_error");
+    assert_eq!(message, "Invalid encrypted request");
+
+    let (status, error_type, message) = super::embeddings::classify_rerank_or_score_provider_error(
+        true,
+        502,
+        "upstream stack trace".to_string(),
+        "Scoring failed. Please try again later.",
+    );
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_eq!(error_type, "server_error");
+    assert_eq!(message, "Scoring failed. Please try again later.");
+}
+
+#[test]
 fn test_stream_chunk_serialization_preserves_field_order() {
     // Verify that StreamChunk::Chat serializes with struct field order
     // (not alphabetical), matching what serde_json::to_string produces.
@@ -1260,6 +1382,7 @@ fn test_stream_chunk_serialization_preserves_field_order() {
         service_tier: None,
         prompt_token_ids: None,
         modality: None,
+        v4_frame_kind: None,
         extra: Default::default(),
     };
 
@@ -1553,7 +1676,6 @@ fn convert_forwards_penalties_into_extra() {
         "key".to_string(),
         Uuid::nil(),
         Uuid::nil(),
-        true,
         0,
         body_hash,
         Uuid::nil(),
@@ -1602,4 +1724,179 @@ fn prompt_array_shapes_deserialize_without_422() {
 
     let token_batches = parse_completion_request(r#"{"model":"m","prompt":[[1,2],[3,4]]}"#);
     assert!(token_batches.prompt.single_text().is_err());
+}
+
+#[test]
+fn gateway_body_mutation_detectors_match_stripped_fields() {
+    use serde_json::json;
+
+    let clean_req: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "deepseek-ai/DeepSeek-V3.1",
+        "messages": [{"role": "user", "content": [{"type": "text", "text": "hello"}]}],
+        "tools": [{"type": "function", "function": {"name": "get_weather"}}],
+        "tool_choice": "auto"
+    }))
+    .unwrap();
+    assert!(!chat::messages_have_cache_control(&clean_req.messages));
+    assert!(!chat::messages_have_input_audio(&clean_req.messages));
+    assert!(!chat::messages_have_reasoning_alias(&clean_req.messages));
+    assert!(!chat::messages_have_developer_role(&clean_req.messages));
+    assert!(!chat::tool_choice_none_strips_tools(&clean_req.extra));
+    assert!(
+        !inference_providers::attested::nearai::contains_stripped_internal_keys(&clean_req.extra)
+    );
+
+    let reasoning_alias_req: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "deepseek-ai/DeepSeek-V3.1",
+        "messages": [
+            {"role": "assistant", "content": "answer", "reasoning": "step by step"},
+            {"role": "user", "content": "next"}
+        ]
+    }))
+    .unwrap();
+    assert!(chat::messages_have_reasoning_alias(
+        &reasoning_alias_req.messages
+    ));
+
+    let developer_req: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "deepseek-ai/DeepSeek-V3.1",
+        "messages": [
+            {"role": "developer", "content": "be concise"},
+            {"role": "user", "content": "hi"}
+        ]
+    }))
+    .unwrap();
+    assert!(chat::messages_have_developer_role(&developer_req.messages));
+
+    let cached_req: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "deepseek-ai/DeepSeek-V3.1",
+        "messages": [{
+            "role": "user",
+            "content": [{"type": "text", "text": "hello", "cache_control": {"type": "ephemeral"}}]
+        }]
+    }))
+    .unwrap();
+    assert!(chat::messages_have_cache_control(&cached_req.messages));
+
+    let audio_req: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "deepseek-ai/DeepSeek-V3.1",
+        "messages": [{
+            "role": "user",
+            "content": [{"type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}}]
+        }]
+    }))
+    .unwrap();
+    assert!(chat::messages_have_input_audio(&audio_req.messages));
+
+    let tool_none_req: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "deepseek-ai/DeepSeek-V3.1",
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [{"type": "function", "function": {"name": "get_weather"}}],
+        "tool_choice": "none"
+    }))
+    .unwrap();
+    assert!(chat::tool_choice_none_strips_tools(&tool_none_req.extra));
+
+    for key in [
+        "x_placement_affinity",
+        "rid",
+        "request_id",
+        "priority",
+        "request_priority",
+        "x_signing_algo",
+    ] {
+        let mut body = json!({
+            "model": "deepseek-ai/DeepSeek-V3.1",
+            "messages": [{"role": "user", "content": "hi"}],
+        });
+        body.as_object_mut()
+            .unwrap()
+            .insert(key.to_string(), json!("spoofed"));
+        let spoofed_req: ChatCompletionRequest = serde_json::from_value(body).unwrap();
+        assert!(
+            inference_providers::attested::nearai::contains_stripped_internal_keys(
+                &spoofed_req.extra
+            ),
+            "expected key {key} to trigger gateway body mutation"
+        );
+    }
+}
+
+#[test]
+fn insert_encryption_headers_clears_client_body_markers() {
+    use serde_json::json;
+
+    let mut extra = std::collections::HashMap::from([
+        ("x_signing_algo".to_string(), json!("ecdsa")),
+        ("x_client_pub_key".to_string(), json!("04".repeat(65))),
+        ("x_model_pub_key".to_string(), json!("04".repeat(65))),
+        ("x_encryption_version".to_string(), json!("1")),
+        ("x_encrypt_all_fields".to_string(), json!("true")),
+        ("temperature".to_string(), json!(0.2)),
+    ]);
+
+    let empty = crate::routes::common::EncryptionHeaders {
+        key_mode: None,
+        signing_algo: None,
+        client_pub_key: None,
+        model_pub_key: None,
+        encryption_version: None,
+        encrypt_all_fields: None,
+    };
+    insert_encryption_headers(&empty, &mut extra);
+
+    assert!(!extra.contains_key("x_signing_algo"));
+    assert!(!extra.contains_key("x_client_pub_key"));
+    assert!(!extra.contains_key("x_model_pub_key"));
+    assert!(!extra.contains_key("x_encryption_version"));
+    assert!(!extra.contains_key("x_encrypt_all_fields"));
+    assert_eq!(extra.get("temperature"), Some(&json!(0.2)));
+}
+
+#[test]
+fn text_completions_conversion_strips_internal_encryption_markers() {
+    use serde_json::json;
+
+    let req: CompletionRequest = serde_json::from_value(json!({
+        "model": "deepseek-ai/DeepSeek-V3.1",
+        "prompt": "hello",
+        "presence_penalty": 0.5,
+        "seed": 42,
+        "x_signing_algo": "ecdsa",
+        "x_client_pub_key": "04".repeat(65),
+        "x_model_pub_key": "04".repeat(65),
+        "x_encryption_version": "1",
+        "x_encrypt_all_fields": "true"
+    }))
+    .unwrap();
+
+    let service_req = text::convert_text_request_to_service(
+        &req,
+        "hello".to_string(),
+        Uuid::new_v4(),
+        Uuid::new_v4().to_string(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        0,
+        RequestBodyHash {
+            hash: "0".repeat(64),
+            body_bytes: bytes::Bytes::from_static(b"{}"),
+        },
+        Uuid::new_v4(),
+    );
+
+    for key in [
+        "x_signing_algo",
+        "x_client_pub_key",
+        "x_model_pub_key",
+        "x_encryption_version",
+        "x_encrypt_all_fields",
+    ] {
+        assert!(
+            !service_req.extra.contains_key(key),
+            "text completions must strip reserved marker {key}"
+        );
+    }
+    assert_eq!(service_req.extra.get("presence_penalty"), Some(&json!(0.5)));
+    assert_eq!(service_req.extra.get("seed"), Some(&json!(42)));
 }

@@ -1,6 +1,5 @@
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-use services::responses::models::ResponseId;
 use uuid::Uuid;
 
 /// Organization model - top level entity
@@ -110,68 +109,6 @@ pub struct ApiKey {
     pub usage: i64,
 }
 
-/// Session for OAuth authentication
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Session {
-    pub id: Uuid,
-    pub user_id: Uuid,
-    pub token_hash: String, // Store hashed session token
-    pub created_at: Timestamp,
-    pub expires_at: Timestamp,
-    pub ip_address: Option<String>,
-    pub user_agent: String,
-}
-
-/// Immutable permission of an admin access token. Unknown persisted values must
-/// fail validation instead of falling back to the backwards-compatible default.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AdminAccessTokenPermission {
-    ReadOnly,
-    #[default]
-    ReadWrite,
-}
-
-impl AdminAccessTokenPermission {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::ReadOnly => "read_only",
-            Self::ReadWrite => "read_write",
-        }
-    }
-}
-
-impl std::str::FromStr for AdminAccessTokenPermission {
-    type Err = &'static str;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "read_only" => Ok(Self::ReadOnly),
-            "read_write" => Ok(Self::ReadWrite),
-            _ => Err("Invalid admin access token permission"),
-        }
-    }
-}
-
-/// Admin access token for tracking and managing admin access tokens
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AdminAccessToken {
-    pub id: Uuid,
-    pub token_hash: String,
-    pub created_by_user_id: Uuid,
-    pub name: String,
-    pub creation_reason: String,
-    pub created_at: Timestamp,
-    pub expires_at: Timestamp,
-    pub last_used_at: Option<Timestamp>,
-    pub is_active: bool,
-    pub revoked_at: Option<Timestamp>,
-    pub revoked_by_user_id: Option<Uuid>,
-    pub revocation_reason: Option<String>,
-    pub user_agent: Option<String>,
-    pub permission: AdminAccessTokenPermission,
-}
-
 /// Request/Response DTOs
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -193,31 +130,6 @@ pub struct ApiKeyResponse {
     pub name: String,
     pub created_at: Timestamp,
     pub expires_at: Option<Timestamp>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct CreateWorkspaceRequest {
-    pub name: String,
-    pub description: Option<String>,
-}
-
-impl OrganizationRole {
-    pub fn can_manage_organization(&self) -> bool {
-        matches!(self, OrganizationRole::Owner | OrganizationRole::Admin)
-    }
-
-    pub fn can_manage_api_keys(&self) -> bool {
-        // All members can create and manage their own API keys
-        true
-    }
-
-    pub fn can_delete_organization(&self) -> bool {
-        matches!(self, OrganizationRole::Owner)
-    }
-
-    pub fn can_manage_mcp_connectors(&self) -> bool {
-        matches!(self, OrganizationRole::Owner | OrganizationRole::Admin)
-    }
 }
 
 // ============================================
@@ -576,134 +488,9 @@ pub struct UpdateOrganizationLimitsDbRequest {
 // Re-export StopReason from services for convenience
 pub use services::usage::{ServedProviderTier, ServedProviderType, StopReason};
 
-/// Organization usage log entry - records individual API calls with costs
-/// All costs use fixed scale of 9 (nano-dollars) and USD currency
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct OrganizationUsageLog {
-    pub id: Uuid,
-    pub organization_id: Uuid,
-    pub workspace_id: Uuid,
-    pub api_key_id: Uuid,
-    pub model_id: Uuid,
-    pub model: String, // Canonical model name from models table
-    pub input_tokens: i32,
-    pub output_tokens: i32,
-    pub total_tokens: i32,
-    pub input_cost: i64,
-    pub output_cost: i64,
-    pub total_cost: i64,
-    pub inference_type: String,
-    pub created_at: Timestamp,
-    /// Time to first token in milliseconds
-    pub ttft_ms: Option<i32>,
-    /// Average inter-token latency in milliseconds
-    pub avg_itl_ms: Option<f64>,
-    /// Inference UUID (hashed from provider_request_id)
-    pub inference_id: Option<Uuid>,
-    /// Raw request ID from the inference provider (e.g., vLLM chat_id)
-    pub provider_request_id: Option<String>,
-    /// Why the inference stream ended
-    pub stop_reason: Option<StopReason>,
-    /// Response ID for Response API calls (FK to responses table)
-    pub response_id: Option<ResponseId>,
-    /// Number of images generated (for image generation requests)
-    pub image_count: Option<i32>,
-    /// Cached prompt tokens (subset of input_tokens) when provider reports cache hits
-    pub cache_read_tokens: i32,
-    /// Prompt tokens written to provider cache (subset of input_tokens)
-    pub cache_write_tokens: i32,
-    /// Privacy-safe exact pricing decision captured at billing time.
-    pub billing_details: Option<serde_json::Value>,
-    pub service_tier: Option<String>,
-    pub context_band: Option<String>,
-    pub served_provider_tier: Option<ServedProviderTier>,
-    pub served_provider_type: Option<ServedProviderType>,
-    pub served_via_fallback: bool,
-    pub was_inserted: bool,
-    pub credit_allocations: Option<Vec<services::usage::CreditAllocation>>,
-    pub funded_amount: Option<i64>,
-    pub unfunded_amount: Option<i64>,
-    pub allocation_policy_version: Option<String>,
-}
-
-/// Organization balance summary - cached aggregate spending
-/// All amounts use fixed scale of 9 (nano-dollars) and USD currency
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct OrganizationBalance {
-    pub organization_id: Uuid,
-    /// Historical consumption not yet assigned to a credit type, in nano-USD.
-    pub legacy_unattributed_amount: i64,
-    pub total_spent: i64,
-    pub last_usage_at: Option<Timestamp>,
-    pub total_requests: i64,
-    pub total_tokens: i64,
-    pub updated_at: Timestamp,
-}
-
-/// Request to record usage
-/// All costs use fixed scale of 9 (nano-dollars) and USD currency
-#[derive(Debug, Clone)]
-pub struct RecordUsageRequest {
-    pub organization_id: Uuid,
-    pub workspace_id: Uuid,
-    pub api_key_id: Uuid,
-    pub model_id: Uuid,
-    pub model_name: String, // Denormalized for performance
-    pub input_tokens: i32,
-    pub output_tokens: i32,
-    pub input_cost: i64,
-    pub output_cost: i64,
-    pub total_cost: i64,
-    pub inference_type: String,
-    /// Time to first token in milliseconds
-    pub ttft_ms: Option<i32>,
-    /// Average inter-token latency in milliseconds
-    pub avg_itl_ms: Option<f64>,
-    /// Inference UUID (hashed from provider_request_id)
-    pub inference_id: Option<Uuid>,
-    /// Raw request ID from the inference provider (e.g., vLLM chat_id)
-    pub provider_request_id: Option<String>,
-    /// Why the inference stream ended
-    pub stop_reason: Option<StopReason>,
-    /// Response ID for Response API calls (FK to responses table)
-    pub response_id: Option<ResponseId>,
-    /// Number of images generated (for image generation requests)
-    pub image_count: Option<i32>,
-    /// Cached prompt tokens (subset of input_tokens) when provider reports cache hits
-    pub cache_read_tokens: i32,
-    /// Prompt tokens written to provider cache (subset of input_tokens)
-    pub cache_write_tokens: i32,
-    pub billing_details: Option<serde_json::Value>,
-    pub service_tier: Option<String>,
-    pub context_band: Option<String>,
-    pub served_provider_tier: Option<ServedProviderTier>,
-    pub served_provider_type: Option<ServedProviderType>,
-    pub served_via_fallback: bool,
-    /// How a write whose `(organization_id, inference_id)` already exists is
-    /// handled. `true` (the default, for reporters that retry) returns the
-    /// stored row. `false` (the inference pipeline, which writes once per request
-    /// it served) records it under a new `inference_id`.
-    pub dedupe_on_conflict: bool,
-}
-
 // ============================================
 // Services & Service Usage (platform-level forwarding billing)
 // ============================================
-
-/// Platform-level service (e.g. web_search). Used for forwarding billing.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Service {
-    pub id: Uuid,
-    pub service_name: String,
-    pub display_name: String,
-    pub description: Option<String>,
-    pub unit: String,
-    /// Price per unit in nano-USD (scale 9).
-    pub cost_per_unit: i64,
-    pub is_active: bool,
-    pub created_at: Timestamp,
-    pub updated_at: Timestamp,
-}
 
 /// One row in organization_service_usage_log (service usage, nano-USD).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -721,64 +508,4 @@ pub struct OrganizationServiceUsageLog {
     pub funded_amount: Option<i64>,
     pub unfunded_amount: Option<i64>,
     pub allocation_policy_version: Option<String>,
-}
-
-// ============================================
-// File Storage Models
-// ============================================
-
-/// File model - stores uploaded file metadata
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct File {
-    pub id: Uuid,
-    pub filename: String,
-    pub bytes: i64,
-    pub content_type: String,
-    pub purpose: String,
-    pub storage_key: String,
-    pub workspace_id: Uuid,
-    pub uploaded_by_api_key_id: Uuid,
-    pub created_at: Timestamp,
-    pub expires_at: Option<Timestamp>,
-}
-
-/// File purpose enum
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "kebab-case")]
-pub enum FilePurpose {
-    Assistants,
-    Batch,
-    FineTune,
-    Vision,
-    UserData,
-    Evals,
-}
-
-impl std::fmt::Display for FilePurpose {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            FilePurpose::Assistants => write!(f, "assistants"),
-            FilePurpose::Batch => write!(f, "batch"),
-            FilePurpose::FineTune => write!(f, "fine-tune"),
-            FilePurpose::Vision => write!(f, "vision"),
-            FilePurpose::UserData => write!(f, "user_data"),
-            FilePurpose::Evals => write!(f, "evals"),
-        }
-    }
-}
-
-impl std::str::FromStr for FilePurpose {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "assistants" => Ok(FilePurpose::Assistants),
-            "batch" => Ok(FilePurpose::Batch),
-            "fine-tune" => Ok(FilePurpose::FineTune),
-            "vision" => Ok(FilePurpose::Vision),
-            "user_data" => Ok(FilePurpose::UserData),
-            "evals" => Ok(FilePurpose::Evals),
-            _ => Err(format!("Invalid file purpose: {s}")),
-        }
-    }
 }

@@ -1,4 +1,3 @@
-use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -6,7 +5,6 @@ use utoipa::ToSchema;
 
 // Re-export ResponseImageUrl from services to avoid duplication
 pub use services::responses::models::ResponseImageUrl;
-pub use services::service_usage::ports::ServiceUnit;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Delta {
@@ -19,6 +17,7 @@ pub struct Delta {
 #[derive(Debug, Deserialize, Serialize, ToSchema)]
 pub struct ChatCompletionRequest {
     pub model: String,
+    #[serde(default)]
     pub messages: Vec<Message>,
     /// Completion token limit, including reasoning tokens. Takes precedence over `max_tokens`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -133,9 +132,57 @@ pub fn requested_input_modalities(messages: &[Message]) -> Vec<&'static str> {
     out
 }
 
-/// Modalities refused up front when the catalog does not declare them. Only
-/// `video` for now: no chat model on our stack serves it and every engine
-/// answers it with an error, so an undeclared video part can only fail.
+/// Embedding inputs and messages can mix typed content parts and direct media fields.
+pub(crate) fn requested_embedding_input_modalities(
+    input: &Value,
+) -> Result<Vec<&'static str>, &'static str> {
+    fn visit(
+        value: &Value,
+        depth: usize,
+        requested: &mut Vec<&'static str>,
+    ) -> Result<(), &'static str> {
+        if depth >= 16 && (value.is_array() || value.is_object()) {
+            return Err("Embedding input exceeds the maximum nesting depth of 16.");
+        }
+        match value {
+            Value::Array(items) => {
+                for item in items {
+                    visit(item, depth + 1, requested)?;
+                }
+            }
+            Value::Object(fields) => {
+                let kind = fields.get("type").and_then(Value::as_str);
+                let has = |key: &str| fields.get(key).is_some_and(|v| !v.is_null());
+                let video =
+                    matches!(kind, Some("video_url" | "video")) || has("video_url") || has("video");
+                let image = matches!(kind, Some("image_url" | "input_image" | "image"))
+                    || has("image_url")
+                    || has("input_image")
+                    || has("image");
+                let audio = matches!(kind, Some("audio_url" | "input_audio" | "audio"))
+                    || has("audio_url")
+                    || has("input_audio");
+                for (modality, present) in [("video", video), ("image", image), ("audio", audio)] {
+                    if present && !requested.contains(&modality) {
+                        requested.push(modality);
+                    }
+                }
+                for field in fields.values() {
+                    visit(field, depth + 1, requested)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    let mut requested = Vec::new();
+    visit(input, 0, &mut requested)?;
+    Ok(requested)
+}
+
+/// Chat and embeddings reject undeclared input modalities on this list before
+/// dispatch. Only `video` is gated for now because our models do not serve it.
 /// `audio` and `file` are real plumbed chat paths (`convert_part_to_vllm`
 /// turns `input_audio` into an `audio_url` for omni models) and their catalog
 /// declarations have not been audited; `text` and `image` likewise stay
@@ -408,8 +455,12 @@ fn validate_image_size(size: &str) -> Result<(), String> {
 pub struct ImageGenerationRequest {
     /// Model ID to use for generation
     pub model: String,
-    /// Text prompt describing the image to generate
+    /// Text prompt describing the image to generate (omitted in E2EE v4 envelopes)
+    #[serde(default)]
     pub prompt: String,
+    /// E2EE v4 encrypted request envelope
+    #[serde(default)]
+    pub encrypted_request: Option<String>,
     /// Number of images to generate (1-10, default: 1)
     #[serde(default = "default_n_images")]
     pub n: Option<i32>,
@@ -940,10 +991,15 @@ fn is_supported_audio_transcription_language(language: &str) -> bool {
 pub struct RerankRequest {
     /// Model ID to use for reranking
     pub model: String,
-    /// Query to rerank documents against
+    /// Query to rerank documents against (omitted in E2EE v4 envelopes)
+    #[serde(default)]
     pub query: String,
-    /// Documents to rerank
+    /// Documents to rerank (omitted in E2EE v4 envelopes)
+    #[serde(default)]
     pub documents: Vec<String>,
+    /// E2EE v4 encrypted request envelope
+    #[serde(default)]
+    pub encrypted_request: Option<String>,
     /// Maximum number of ranked results to return
     #[serde(skip_serializing_if = "Option::is_none")]
     pub top_n: Option<usize>,
@@ -1135,26 +1191,6 @@ pub struct RerankUsage {
 pub struct ModelsResponse {
     pub object: String,
     pub data: Vec<ModelInfo>,
-}
-
-/// `GET /v1/internal/model-access`: which organizations may use each
-/// restricted model. A model that is absent from `models` is unrestricted.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct ModelAccessDocument {
-    /// Always `"model_access"`.
-    pub object: String,
-    /// One entry per unlisted model, active or not, ordered by model name.
-    pub models: Vec<ModelAccessDocumentEntry>,
-}
-
-/// One restricted model of [`ModelAccessDocument`].
-#[derive(Debug, Serialize, Deserialize)]
-pub struct ModelAccessDocumentEntry {
-    /// Canonical model name, the `id` of `GET /v1/internal/models`.
-    pub id: String,
-    /// The active organizations that hold a grant. Empty when nobody may use
-    /// the model.
-    pub organization_ids: Vec<uuid::Uuid>,
 }
 
 /// Model pricing information.
@@ -1349,11 +1385,6 @@ impl Datacenter {
             _ => None,
         }
     }
-
-    /// Flatten OpenRouter `datacenters` objects back into stored country codes.
-    pub fn to_codes(datacenters: Option<Vec<Datacenter>>) -> Option<Vec<String>> {
-        datacenters.map(|dcs| dcs.into_iter().map(|dc| dc.country_code).collect())
-    }
 }
 
 /// OpenRouter `top_provider` block: context length and max output tokens
@@ -1478,39 +1509,9 @@ impl AnthropicErrorResponse {
     }
 }
 
-// ============================================
-// Web Search (GET /v1/web/search)
-// ============================================
-
-/// GET /v1/web/search response
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct WebSearchResponse {
-    pub query: String,
-    pub result_count: u32,
-    pub results: Vec<WebSearchResultItem>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct WebSearchResultItem {
-    pub title: String,
-    pub url: String,
-    pub description: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub published: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub site_name: Option<String>,
-}
-
 fn default_n() -> Option<i64> {
     Some(1)
 }
-
-// ============================================
-// Common validation helpers (re-exported)
-// ============================================
-
-use crate::consts::{MAX_DESCRIPTION_LENGTH, MAX_NAME_LENGTH};
-use crate::routes::common::{validate_max_length, validate_non_empty_field};
 
 /// Reject non-positive token limits with an error naming the supplied parameter.
 fn validate_token_limit(value: Option<i64>, param: &str) -> Result<(), ErrorResponse> {
@@ -1676,6 +1677,21 @@ impl CompletionRequest {
         self.validate()
             .map_err(|message| ErrorResponse::new(message, "invalid_request_error".to_string()))?;
         validate_token_limit(self.max_tokens, "max_tokens")?;
+        // Not a typed field: it travels in `extra` to the engine, so it is checked here.
+        // Null is the same as absent.
+        match self.extra.get("max_completion_tokens") {
+            None | Some(serde_json::Value::Null) => {}
+            Some(value) => match value.as_i64() {
+                Some(value) => validate_token_limit(Some(value), "max_completion_tokens")?,
+                None => {
+                    return Err(ErrorResponse::with_param(
+                        "max_completion_tokens must be a whole number of at least 1".to_string(),
+                        "invalid_request_error".to_string(),
+                        "max_completion_tokens".to_string(),
+                    ))
+                }
+            },
+        }
         validate_n(self.n)?;
         Ok(())
     }
@@ -1737,6 +1753,17 @@ impl ErrorResponse {
                 r#type: error_type,
                 param: Some(param),
                 code: None,
+            },
+        }
+    }
+
+    pub fn with_code(message: String, error_type: String, code: String) -> Self {
+        Self {
+            error: ErrorDetail {
+                message,
+                r#type: error_type,
+                param: None,
+                code: Some(code),
             },
         }
     }
@@ -1874,15 +1901,6 @@ pub enum ResponseTool {
         #[serde(skip_serializing_if = "Option::is_none")]
         parameters: Option<serde_json::Value>,
     },
-    #[serde(rename = "web_search")]
-    WebSearch {
-        /// Maximum results per search (0–20); zero disables searches. Overrides the model's count when set.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        #[schema(minimum = 0, maximum = 20)]
-        count: Option<u32>,
-    },
-    #[serde(rename = "web_context_search")]
-    WebContextSearch {},
     #[serde(rename = "file_search")]
     FileSearch {},
     #[serde(rename = "code_interpreter")]
@@ -2227,17 +2245,6 @@ impl CreateResponseRequest {
             return Err("Model cannot be empty".to_string());
         }
 
-        for tool in self.tools.iter().flatten() {
-            if let ResponseTool::WebSearch {
-                count: Some(count), ..
-            } = tool
-            {
-                if *count > services::web_search::WEB_SEARCH_MAX_COUNT {
-                    return Err("web_search count must be between 0 and 20".to_string());
-                }
-            }
-        }
-
         if let Some(max_tokens) = self.max_output_tokens {
             if max_tokens < 1 {
                 return Err("max_output_tokens must be greater than 0".to_string());
@@ -2281,337 +2288,9 @@ impl CreateResponseRequest {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
-pub struct CreateApiKeyRequest {
-    pub name: String,
-    pub expires_at: Option<Timestamp>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[serde(rename = "spendLimit")]
-    pub spend_limit: Option<DecimalPriceRequest>,
-}
-
-impl CreateApiKeyRequest {
-    pub fn validate(&self) -> Result<(), String> {
-        validate_non_empty_field(&self.name, "name")?;
-        validate_max_length(&self.name, "name", MAX_NAME_LENGTH)?;
-
-        if let Some(limit) = &self.spend_limit {
-            limit.validate().map_err(|e| format!("spend_limit: {e}"))?;
-        }
-
-        Ok(())
-    }
-}
-
 // ============================================
 // Organization API Models
 // ============================================
-
-/// Request to create a new organization
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
-pub struct CreateOrganizationRequest {
-    pub name: String,
-    pub description: Option<String>,
-}
-
-impl CreateOrganizationRequest {
-    pub fn validate(&self) -> Result<(), String> {
-        validate_non_empty_field(&self.name, "name")?;
-        validate_max_length(&self.name, "name", MAX_NAME_LENGTH)?;
-
-        if let Some(desc) = &self.description {
-            validate_max_length(desc, "description", MAX_DESCRIPTION_LENGTH)?;
-        }
-
-        Ok(())
-    }
-}
-
-/// Organization response model
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct OrganizationResponse {
-    pub id: String,
-    pub name: String,
-    pub description: Option<String>,
-    pub owner_id: String,
-    pub settings: serde_json::Value,
-    pub role: MemberRole,
-    pub is_active: bool,
-    pub created_at: Timestamp,
-    pub updated_at: Timestamp,
-}
-
-/// Paginated organizations list response
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct ListOrganizationsResponse {
-    pub organizations: Vec<OrganizationResponse>,
-    pub total: i64,
-    pub limit: i64,
-    pub offset: i64,
-}
-
-/// Member role enum for API
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, ToSchema)]
-#[serde(rename_all = "lowercase")]
-pub enum MemberRole {
-    Owner,
-    Admin,
-    Member,
-}
-
-/// Wrapper type to distinguish between "field not provided" and "field explicitly set to null"
-/// - Outer None = field not in request body (don't modify)
-/// - Some(None) = field explicitly set to null (delete/clear)
-/// - Some(Some(value)) = field set to a value (update)
-pub type Nullable<T> = Option<Option<T>>;
-
-/// Deserialize a field that can be absent, null, or a value
-fn deserialize_nullable<'de, D, T>(deserializer: D) -> Result<Nullable<T>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: serde::Deserialize<'de>,
-{
-    // If the field is present, deserialize it as Option<T>
-    Ok(Some(Option::deserialize(deserializer)?))
-}
-
-/// Public user response model (for regular members)
-/// Only contains non-sensitive information visible to all organization members
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct PublicUserResponse {
-    pub id: String,
-    pub username: Option<String>,
-    pub display_name: Option<String>,
-    pub avatar_url: Option<String>,
-    pub created_at: Timestamp,
-}
-
-/// Organization usage information (for admin user listing)
-/// All costs use fixed scale of 9 (nano-dollars) and USD currency
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct OrganizationUsage {
-    /// Total amount spent in nano-dollars (scale 9)
-    pub total_spent: i64,
-    /// Human readable total spent, e.g., "$12.50"
-    pub total_spent_display: String,
-    /// Total number of API requests
-    pub total_requests: i64,
-    /// Total number of tokens used
-    pub total_tokens: i64,
-}
-
-/// Organization details with spend limit and usage (for admin user listing)
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct AdminUserOrganizationDetails {
-    pub id: String,
-    pub name: String,
-    pub description: Option<String>,
-    #[serde(rename = "spendLimit", skip_serializing_if = "Option::is_none")]
-    pub spend_limit: Option<SpendLimit>,
-    #[serde(rename = "currentUsage", skip_serializing_if = "Option::is_none")]
-    pub current_usage: Option<OrganizationUsage>,
-}
-
-/// Admin user response model (for owners/admins)
-/// Contains sensitive information only visible to organization owners/admins
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct AdminUserResponse {
-    pub id: String,
-    pub email: String,
-    pub username: Option<String>,
-    pub display_name: Option<String>,
-    pub avatar_url: Option<String>,
-    pub created_at: Timestamp,
-    pub last_login_at: Option<Timestamp>,
-    pub is_active: bool,
-    pub auth_provider: String,
-    pub provider_user_id: String,
-    /// Verified contact address. `email` is the login identity, which is a
-    /// placeholder for NEAR wallet users.
-    pub contact_email: Option<String>,
-    pub contact_email_verified_at: Option<Timestamp>,
-    /// When the user agreed to be emailed at `contact_email`.
-    pub email_opt_in_at: Option<Timestamp>,
-    /// Omitted when the row's `is_active`/`auth_provider` columns are inconsistent.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub lifecycle: Option<services::lifecycle::UserLifecycle>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub organizations: Option<Vec<AdminUserOrganizationDetails>>,
-}
-
-/// User response model (full user profile)
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct UserResponse {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub staking_organization_id: Option<String>,
-    pub id: String,
-    pub email: String,
-    pub username: String,
-    pub display_name: Option<String>,
-    pub avatar_url: Option<String>,
-    pub created_at: Timestamp,
-    pub updated_at: Timestamp,
-    pub last_login_at: Option<Timestamp>,
-    pub is_active: bool,
-    pub auth_provider: String,
-    /// Verified contact address. `email` is the login identity, which is a
-    /// placeholder (`{account_id}@near`) for NEAR wallet users.
-    pub contact_email: Option<String>,
-    pub contact_email_verified: bool,
-    /// Always false: contact email verification is not served.
-    pub needs_contact_email: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub organizations: Option<Vec<UserOrganizationResponse>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub workspaces: Option<Vec<UserWorkspaceResponse>>,
-}
-
-/// User's organization with role (subset of OrganizationResponse)
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct UserOrganizationResponse {
-    pub id: String,
-    pub name: String,
-    pub description: Option<String>,
-    pub role: MemberRole,
-    pub is_active: bool,
-    pub created_at: Timestamp,
-}
-
-/// User's workspace (subset of WorkspaceResponse)
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct UserWorkspaceResponse {
-    pub id: String,
-    pub name: String,
-    pub organization_id: String,
-    pub is_active: bool,
-    pub created_at: Timestamp,
-}
-
-/// Refresh token response model
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct RefreshTokenResponse {
-    pub id: String,
-    pub user_id: String,
-    pub created_at: Timestamp,
-    pub expires_at: Timestamp,
-    pub ip_address: Option<String>,
-    pub user_agent: String,
-}
-
-/// Access token + refresh token response model
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct AccessAndRefreshTokenResponse {
-    pub access_token: String,
-    pub refresh_token: String,
-    pub refresh_token_expiration: Timestamp,
-}
-
-/// Immutable admin-token permission across organizations. Read-only tokens can
-/// invoke explicitly approved reads (including pricing/deprecation previews and
-/// database-encryption scans), but cannot mutate business state. Usage
-/// bookkeeping and audit logging remain enabled. Both permissions are forbidden
-/// from creating, listing, or revoking admin tokens; those require an admin session.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum AdminAccessTokenPermission {
-    ReadOnly,
-    #[default]
-    ReadWrite,
-}
-
-impl From<AdminAccessTokenPermission> for database::models::AdminAccessTokenPermission {
-    fn from(permission: AdminAccessTokenPermission) -> Self {
-        match permission {
-            AdminAccessTokenPermission::ReadOnly => Self::ReadOnly,
-            AdminAccessTokenPermission::ReadWrite => Self::ReadWrite,
-        }
-    }
-}
-
-impl From<database::models::AdminAccessTokenPermission> for AdminAccessTokenPermission {
-    fn from(permission: database::models::AdminAccessTokenPermission) -> Self {
-        match permission {
-            database::models::AdminAccessTokenPermission::ReadOnly => Self::ReadOnly,
-            database::models::AdminAccessTokenPermission::ReadWrite => Self::ReadWrite,
-        }
-    }
-}
-
-/// API Key response model
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct ApiKeyResponse {
-    pub id: String,
-    pub name: Option<String>,
-    pub key: Option<String>,
-    pub key_prefix: String,
-    pub workspace_id: String,
-    pub created_by_user_id: String,
-    pub created_at: Timestamp,
-    pub last_used_at: Option<Timestamp>,
-    pub expires_at: Option<Timestamp>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub spend_limit: Option<DecimalPrice>,
-    pub is_active: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub deleted_at: Option<Timestamp>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub usage: Option<DecimalPrice>,
-}
-
-/// Paginated API keys list response
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct ListApiKeysResponse {
-    pub api_keys: Vec<ApiKeyResponse>,
-    pub total: i64,
-    pub limit: i64,
-    pub offset: i64,
-}
-
-/// Request to update API key spend limit
-#[derive(Debug, Deserialize, ToSchema)]
-pub struct UpdateApiKeySpendLimitRequest {
-    #[serde(rename = "spendLimit")]
-    pub spend_limit: Option<DecimalPriceRequest>,
-}
-
-impl UpdateApiKeySpendLimitRequest {
-    pub fn validate(&self) -> Result<(), String> {
-        if let Some(limit) = &self.spend_limit {
-            limit.validate()?;
-        }
-        Ok(())
-    }
-}
-
-/// Request to update API key (general update for name, expires_at, and/or spend_limit)
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
-pub struct UpdateApiKeyRequest {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub expires_at: Option<Timestamp>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[serde(rename = "spendLimit")]
-    pub spend_limit: Option<DecimalPriceRequest>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub is_active: Option<bool>,
-}
-
-impl UpdateApiKeyRequest {
-    pub fn validate(&self) -> Result<(), String> {
-        if let Some(name) = &self.name {
-            validate_non_empty_field(name, "name")?;
-            validate_max_length(name, "name", MAX_NAME_LENGTH)?;
-        }
-
-        if let Some(limit) = &self.spend_limit {
-            limit.validate()?;
-        }
-
-        Ok(())
-    }
-}
 
 // ============================================
 // Model Listing API Models
@@ -2633,121 +2312,6 @@ pub struct ModelListResponse {
     pub limit: i64,
     pub offset: i64,
     pub total: i64,
-}
-
-/// Platform service (admin CRUD) — single item
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
-pub struct AdminServiceResponse {
-    pub id: uuid::Uuid,
-    #[serde(rename = "serviceName")]
-    pub service_name: String,
-    #[serde(rename = "displayName")]
-    pub display_name: String,
-    pub description: Option<String>,
-    pub unit: ServiceUnit,
-    /// Price per unit in nano-USD (scale 9).
-    #[serde(rename = "costPerUnit")]
-    pub cost_per_unit: i64,
-    #[serde(rename = "isActive")]
-    pub is_active: bool,
-    #[serde(rename = "createdAt")]
-    pub created_at: Timestamp,
-    #[serde(rename = "updatedAt")]
-    pub updated_at: Timestamp,
-}
-
-impl From<services::admin::PlatformServiceInfo> for AdminServiceResponse {
-    fn from(info: services::admin::PlatformServiceInfo) -> Self {
-        AdminServiceResponse {
-            id: info.id,
-            service_name: info.service_name,
-            display_name: info.display_name,
-            description: info.description,
-            unit: info.unit,
-            cost_per_unit: info.cost_per_unit,
-            is_active: info.is_active,
-            created_at: info.created_at,
-            updated_at: info.updated_at,
-        }
-    }
-}
-
-/// Platform service (public) — single item.
-///
-/// Structurally identical to `AdminServiceResponse` today, but kept separate so that
-/// admin vs public representations can evolve independently without breaking clients.
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
-pub struct ServiceResponse {
-    pub id: uuid::Uuid,
-    #[serde(rename = "serviceName")]
-    pub service_name: String,
-    #[serde(rename = "displayName")]
-    pub display_name: String,
-    pub description: Option<String>,
-    pub unit: ServiceUnit,
-    /// Price per unit in nano-USD (scale 9).
-    #[serde(rename = "costPerUnit")]
-    pub cost_per_unit: i64,
-    #[serde(rename = "isActive")]
-    pub is_active: bool,
-    #[serde(rename = "createdAt")]
-    pub created_at: Timestamp,
-    #[serde(rename = "updatedAt")]
-    pub updated_at: Timestamp,
-}
-
-impl From<AdminServiceResponse> for ServiceResponse {
-    fn from(admin: AdminServiceResponse) -> Self {
-        ServiceResponse {
-            id: admin.id,
-            service_name: admin.service_name,
-            display_name: admin.display_name,
-            description: admin.description,
-            unit: admin.unit,
-            cost_per_unit: admin.cost_per_unit,
-            is_active: admin.is_active,
-            created_at: admin.created_at,
-            updated_at: admin.updated_at,
-        }
-    }
-}
-
-/// Response for public service list endpoint
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
-pub struct ServiceListResponse {
-    pub services: Vec<ServiceResponse>,
-    pub limit: i64,
-    pub offset: i64,
-    pub total: i64,
-}
-
-/// Model with pricing information for admin listing
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
-pub struct AdminModelWithPricing {
-    #[serde(rename = "modelId")]
-    pub model_id: String,
-    #[serde(rename = "inputCostPerToken")]
-    pub input_cost_per_token: DecimalPrice,
-    #[serde(rename = "outputCostPerToken")]
-    pub output_cost_per_token: DecimalPrice,
-    #[serde(rename = "costPerImage")]
-    pub cost_per_image: DecimalPrice,
-    /// Cost per cached input token. Omitted when cache pricing is disabled;
-    /// an amount of 0 means cached tokens are genuinely free.
-    #[serde(
-        rename = "cacheReadCostPerToken",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub cache_read_cost_per_token: Option<DecimalPrice>,
-    #[serde(rename = "textPricing", skip_serializing_if = "Option::is_none")]
-    pub text_pricing: Option<serde_json::Value>,
-    pub metadata: ModelMetadata,
-    #[serde(rename = "isActive")]
-    pub is_active: bool,
-    #[serde(rename = "createdAt")]
-    pub created_at: Timestamp,
-    #[serde(rename = "updatedAt")]
-    pub updated_at: Timestamp,
 }
 
 /// A scheduled change on the OpenAI-compatible model catalog. Prices use the
@@ -2777,7 +2341,7 @@ impl From<services::models::UpcomingModelPricing> for UpcomingPricing {
             currency: "USD".to_string(),
         };
         Self {
-            effective_at: crate::routes::admin::format_deprecation_date(&pricing.effective_at),
+            effective_at: crate::routes::common::format_deprecation_date(&pricing.effective_at),
             pricing: PricingFields {
                 input_cost_per_token: decimal(pricing.input_cost_per_token),
                 output_cost_per_token: decimal(pricing.output_cost_per_token),
@@ -2836,34 +2400,6 @@ pub struct ModelWithPricing {
     #[serde(rename = "upcomingPricing", skip_serializing_if = "Option::is_none")]
     pub upcoming_pricing: Option<UpcomingPricing>,
     pub metadata: ModelMetadata,
-}
-
-/// Decimal price for API requests
-///
-/// The system internally uses a fixed scale of 9 (nano-dollars = 1 billionth of a dollar).
-/// Clients must provide amounts in nano-dollars.
-///
-/// Examples:
-///   $100.00 USD: amount=100000000000, currency="USD"
-///   $1.00 USD: amount=1000000000, currency="USD"
-///   $0.01 USD: amount=10000000, currency="USD"
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
-pub struct DecimalPriceRequest {
-    /// Amount in nano-dollars (scale 9). For example, $1.00 = 1000000000 nano-dollars.
-    pub amount: i64,
-    pub currency: String,
-}
-
-impl DecimalPriceRequest {
-    pub fn validate(&self) -> Result<(), String> {
-        if self.amount < 0 {
-            return Err("amount must be non-negative".to_string());
-        }
-        validate_non_empty_field(&self.currency, "currency")?;
-        // Currencies are typically short, e.g. "USD"
-        validate_max_length(&self.currency, "currency", 16)?;
-        Ok(())
-    }
 }
 
 /// Decimal price for API responses
@@ -2989,190 +2525,6 @@ pub struct ModelMetadata {
     pub is_listed: Option<bool>,
 }
 
-/// Request to update model pricing (admin endpoint)
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct UpdateModelApiRequest {
-    #[serde(rename = "inputCostPerToken")]
-    pub input_cost_per_token: Option<DecimalPriceRequest>,
-    #[serde(rename = "outputCostPerToken")]
-    pub output_cost_per_token: Option<DecimalPriceRequest>,
-    #[serde(rename = "costPerImage")]
-    pub cost_per_image: Option<DecimalPriceRequest>,
-    /// Cost per cached input token.
-    ///
-    /// Tri-state PATCH semantics:
-    /// - omitted → leave unchanged
-    /// - `null` → disable cache pricing (cached tokens billed at the full
-    ///   input rate; `cacheReadCostPerToken` / `input_cache_read` omitted from
-    ///   catalog responses)
-    /// - a price → set verbatim (an amount of 0 = genuinely free cache reads)
-    #[serde(
-        rename = "cacheReadCostPerToken",
-        default,
-        deserialize_with = "deserialize_nullable",
-        skip_serializing_if = "Option::is_none"
-    )]
-    #[schema(value_type = Option<DecimalPriceRequest>)]
-    pub cache_read_cost_per_token: Nullable<DecimalPriceRequest>,
-    /// Exact, versioned USD-per-million text pricing profile.
-    /// Omitted leaves it unchanged; null removes it.
-    #[serde(
-        rename = "textPricing",
-        default,
-        deserialize_with = "deserialize_nullable",
-        skip_serializing_if = "Option::is_none"
-    )]
-    #[schema(value_type = Option<Object>)]
-    pub text_pricing: Nullable<serde_json::Value>,
-    #[serde(rename = "modelDisplayName")]
-    pub model_display_name: Option<String>,
-    #[serde(rename = "modelDescription")]
-    pub model_description: Option<String>,
-    #[serde(rename = "modelIcon")]
-    pub model_icon: Option<String>,
-    #[serde(rename = "contextLength")]
-    pub context_length: Option<i32>,
-    pub verifiable: Option<bool>,
-    #[serde(rename = "isActive")]
-    pub is_active: Option<bool>,
-    /// If true, this model may be activated even when both cost fields are 0.
-    /// Required to be set explicitly when activating a zero-price model.
-    #[serde(rename = "allowFree", skip_serializing_if = "Option::is_none")]
-    pub allow_free: Option<bool>,
-    /// `false` unlists the model. It stays active and billable, but it
-    /// leaves the public model catalogs (`GET /v1/models`,
-    /// `GET /v1/model/list`, `GET /v1/model/{name}`) and becomes restricted:
-    /// only organizations that hold a grant
-    /// (an access grant managed through the admin API) may use it, and
-    /// everyone else is answered as if the model did not exist. `true` lists
-    /// it again and opens it to every caller. Omitted = leave unchanged (new
-    /// models are listed).
-    #[serde(rename = "isListed", skip_serializing_if = "Option::is_none")]
-    pub is_listed: Option<bool>,
-    pub aliases: Option<Vec<String>>,
-    #[serde(rename = "ownedBy")]
-    pub owned_by: Option<String>,
-    /// Provider type: "vllm" (default, TEE-enabled) or "external" (3rd party)
-    #[serde(rename = "providerType", skip_serializing_if = "Option::is_none")]
-    pub provider_type: Option<String>,
-    /// JSON config for external providers (backend, base_url, etc.). On an
-    /// existing model it merges into the stored config: keys sent replace
-    /// stored keys, `null` removes a key, omitted keys are kept. `api_key:
-    /// "***"` keeps the stored key.
-    #[serde(rename = "providerConfig", skip_serializing_if = "Option::is_none")]
-    pub provider_config: Option<serde_json::Value>,
-    /// Whether this model supports TEE attestation
-    #[serde(
-        rename = "attestationSupported",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub attestation_supported: Option<bool>,
-    /// Input modalities the model accepts, e.g., ["text"], ["text", "image"]
-    #[serde(rename = "inputModalities", skip_serializing_if = "Option::is_none")]
-    pub input_modalities: Option<Vec<String>>,
-    /// Output modalities the model produces, e.g., ["text"], ["image"]
-    #[serde(rename = "outputModalities", skip_serializing_if = "Option::is_none")]
-    pub output_modalities: Option<Vec<String>>,
-    /// Base URL for the model's inference endpoint
-    #[serde(rename = "inferenceUrl", skip_serializing_if = "Option::is_none")]
-    pub inference_url: Option<String>,
-    /// HuggingFace identifier (required by OpenRouter when the model is on HF).
-    #[serde(rename = "huggingFaceId", skip_serializing_if = "Option::is_none")]
-    pub hugging_face_id: Option<String>,
-    /// Quantization label (int4/int8/fp4/fp6/fp8/fp16/bf16/fp32).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub quantization: Option<String>,
-    /// Maximum number of output tokens the model can produce in a single response.
-    #[serde(rename = "maxOutputLength", skip_serializing_if = "Option::is_none")]
-    pub max_output_length: Option<i32>,
-    /// Sampling parameters accepted by the model (OpenRouter vocabulary).
-    #[serde(
-        rename = "supportedSamplingParameters",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub supported_sampling_parameters: Option<Vec<String>>,
-    /// Feature capabilities (OpenRouter vocabulary).
-    #[serde(rename = "supportedFeatures", skip_serializing_if = "Option::is_none")]
-    pub supported_features: Option<Vec<String>>,
-    /// Datacenters the model runs in (OpenRouter `datacenters`), as
-    /// `[{ "country_code": "US" }]`. Country codes must be 2-letter
-    /// uppercase ISO 3166 Alpha-2.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub datacenters: Option<Vec<Datacenter>>,
-    /// OpenRouter `is_ready`. Stored and exposed verbatim on `GET /v1/models`.
-    ///
-    /// Tri-state PATCH semantics:
-    /// - omitted → leave unchanged
-    /// - `null` → clear back to "unset" (column set to NULL)
-    /// - `true`/`false` → set verbatim
-    #[serde(
-        rename = "isReady",
-        default,
-        deserialize_with = "deserialize_nullable",
-        skip_serializing_if = "Option::is_none"
-    )]
-    #[schema(value_type = Option<bool>)]
-    pub is_ready: Nullable<bool>,
-    /// OpenRouter `deprecation_date`: ISO 8601 string (`YYYY-MM-DD` or
-    /// `YYYY-MM-DDTHH:00:00Z`). Validated at the write path; rejected if it
-    /// does not parse.
-    ///
-    /// Tri-state PATCH semantics:
-    /// - omitted → leave unchanged
-    /// - `null` → clear back to "no planned deprecation" (column set to NULL)
-    /// - a string → set to the normalized deprecation timestamp
-    #[serde(
-        rename = "deprecationDate",
-        default,
-        deserialize_with = "deserialize_nullable",
-        skip_serializing_if = "Option::is_none"
-    )]
-    #[schema(value_type = Option<String>)]
-    pub deprecation_date: Nullable<String>,
-    /// Recommended replacement for a model with a planned deprecation: the
-    /// canonical id of an active model (or of a model created in the same
-    /// request). Announced to API users in the `x-model-successor` response
-    /// header and on `GET /v1/models`.
-    ///
-    /// Tri-state PATCH semantics:
-    /// - omitted → leave unchanged
-    /// - `null` → clear
-    /// - a string → set
-    ///
-    /// Clearing `deprecationDate` also clears the successor.
-    #[serde(
-        rename = "successorModelId",
-        default,
-        deserialize_with = "deserialize_nullable",
-        skip_serializing_if = "Option::is_none"
-    )]
-    #[schema(value_type = Option<String>)]
-    pub successor_model_id: Nullable<String>,
-    /// OpenRouter `openrouter.slug` override (lowercase `author/slug`, e.g.
-    /// `z-ai/glm-5.1`). Set when our canonical `model_name` does not match
-    /// OpenRouter's slug; surfaced as the nested `openrouter: { slug }` object
-    /// on `GET /v1/models`. Validated at the write path; rejected if it does
-    /// not match the `author/slug` shape.
-    ///
-    /// Tri-state PATCH semantics:
-    /// - omitted → leave unchanged
-    /// - `null` → clear back to "unset" (column set to NULL)
-    /// - a string → set verbatim
-    #[serde(
-        rename = "openrouterSlug",
-        default,
-        deserialize_with = "deserialize_nullable",
-        skip_serializing_if = "Option::is_none"
-    )]
-    #[schema(value_type = Option<String>)]
-    pub openrouter_slug: Nullable<String>,
-    #[serde(rename = "changeReason", skip_serializing_if = "Option::is_none")]
-    pub change_reason: Option<String>,
-}
-
-/// Batch update request format - Array of model name to update data
-pub type BatchUpdateModelApiRequest = std::collections::HashMap<String, UpdateModelApiRequest>;
-
 /// Full pricing snapshot. `cacheReadCostPerToken` is omitted when cache
 /// pricing was disabled at snapshot time.
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
@@ -3190,102 +2542,6 @@ pub struct PricingFields {
     pub cost_per_image: DecimalPrice,
     #[serde(rename = "textPricing", skip_serializing_if = "Option::is_none")]
     pub text_pricing: Option<serde_json::Value>,
-}
-
-/// Model history entry - includes pricing, context length, and other model attributes
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
-pub struct ModelHistoryEntry {
-    pub id: String,
-    #[serde(rename = "modelId")]
-    pub model_id: String,
-    #[serde(rename = "inputCostPerToken")]
-    pub input_cost_per_token: DecimalPrice,
-    #[serde(rename = "outputCostPerToken")]
-    pub output_cost_per_token: DecimalPrice,
-    #[serde(rename = "costPerImage")]
-    pub cost_per_image: DecimalPrice,
-    /// Omitted when cache pricing was disabled at this point in time.
-    #[serde(
-        rename = "cacheReadCostPerToken",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub cache_read_cost_per_token: Option<DecimalPrice>,
-    #[serde(rename = "textPricing", skip_serializing_if = "Option::is_none")]
-    pub text_pricing: Option<serde_json::Value>,
-    #[serde(rename = "contextLength")]
-    pub context_length: i32,
-    #[serde(rename = "modelName")]
-    pub model_name: String,
-    #[serde(rename = "modelDisplayName")]
-    pub model_display_name: String,
-    #[serde(rename = "modelDescription")]
-    pub model_description: String,
-    #[serde(rename = "modelIcon")]
-    pub model_icon: Option<String>,
-    pub verifiable: bool,
-    #[serde(rename = "isActive")]
-    pub is_active: bool,
-    #[serde(rename = "ownedBy")]
-    pub owned_by: String,
-    #[serde(rename = "effectiveFrom")]
-    pub effective_from: String,
-    #[serde(rename = "effectiveUntil")]
-    pub effective_until: Option<String>,
-    #[serde(rename = "changedByUserId")]
-    pub changed_by_user_id: Option<String>,
-    #[serde(rename = "changedByUserEmail")]
-    pub changed_by_user_email: Option<String>,
-    #[serde(rename = "changeReason")]
-    pub change_reason: Option<String>,
-    #[serde(rename = "createdAt")]
-    pub created_at: String,
-    /// Input modalities the model accepts, e.g., ["text"], ["text", "image"]
-    #[serde(rename = "inputModalities", skip_serializing_if = "Option::is_none")]
-    pub input_modalities: Option<Vec<String>>,
-    /// Output modalities the model produces, e.g., ["text"], ["image"]
-    #[serde(rename = "outputModalities", skip_serializing_if = "Option::is_none")]
-    pub output_modalities: Option<Vec<String>>,
-    /// Base URL for the model's inference endpoint
-    #[serde(rename = "inferenceUrl", skip_serializing_if = "Option::is_none")]
-    pub inference_url: Option<String>,
-    #[serde(rename = "huggingFaceId", skip_serializing_if = "Option::is_none")]
-    pub hugging_face_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub quantization: Option<String>,
-    #[serde(rename = "maxOutputLength", skip_serializing_if = "Option::is_none")]
-    pub max_output_length: Option<i32>,
-    #[serde(
-        rename = "supportedSamplingParameters",
-        skip_serializing_if = "Vec::is_empty",
-        default
-    )]
-    pub supported_sampling_parameters: Vec<String>,
-    #[serde(
-        rename = "supportedFeatures",
-        skip_serializing_if = "Vec::is_empty",
-        default
-    )]
-    pub supported_features: Vec<String>,
-    /// Datacenters the model ran in (OpenRouter `datacenters`), e.g.
-    /// `[{ "country_code": "US" }]`. Omitted when unset.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub datacenters: Option<Vec<Datacenter>>,
-    #[serde(rename = "isReady", skip_serializing_if = "Option::is_none")]
-    pub is_ready: Option<bool>,
-    #[serde(rename = "deprecationDate", skip_serializing_if = "Option::is_none")]
-    pub deprecation_date: Option<String>,
-    #[serde(rename = "successorModelId", skip_serializing_if = "Option::is_none")]
-    pub successor_model_id: Option<String>,
-    /// OpenRouter `openrouter.slug` override the model carried at this point.
-    #[serde(rename = "openrouterSlug", skip_serializing_if = "Option::is_none")]
-    pub openrouter_slug: Option<String>,
-    /// If true, this model was allowed to serve without pricing at this point in time.
-    #[serde(rename = "allowFree")]
-    pub allow_free: bool,
-    /// Whether the model was listed (in the public model catalogs and open to
-    /// every caller) at this point in time.
-    #[serde(rename = "isListed")]
-    pub is_listed: bool,
 }
 
 // ============================================
@@ -3337,138 +2593,10 @@ impl CreditType {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("unsupported credit type")]
-pub struct ParseCreditTypeError;
-
-impl std::str::FromStr for CreditType {
-    type Err = ParseCreditTypeError;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value.to_ascii_lowercase().as_str() {
-            "grant" => Ok(Self::Grant),
-            "payment" => Ok(Self::Payment),
-            "staking_farm" => Ok(Self::StakingFarm),
-            "transfer" => Ok(Self::Transfer),
-            "postpay" => Ok(Self::Postpay),
-            _ => Err(ParseCreditTypeError),
-        }
-    }
-}
-
-/// Spend limit for API responses
-///
-/// The system uses a fixed scale of 9 (nano-dollars = 1 billionth of a dollar).
-/// The scale field is included in responses for client convenience.
-///
-/// Examples:
-///   $100.00 USD: amount=100000000000, scale=9, currency="USD"
-///   $0.01 USD: amount=10000000, scale=9, currency="USD"
-#[derive(Debug, Serialize, Deserialize, ToSchema, Clone)]
-pub struct SpendLimit {
-    pub amount: i64,
-    pub scale: i64,
-    pub currency: String,
-}
-
-/// Response after updating organization limits
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
-pub struct UpdateOrganizationLimitsResponse {
-    pub organization_id: String,
-    #[serde(rename = "type")]
-    pub credit_type: CreditType,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub source: Option<String>,
-    #[serde(rename = "spendLimit")]
-    pub spend_limit: SpendLimit,
-    pub updated_at: String,
-}
-
-// ============================================
-// Organization Concurrent Limit API Models (Admin)
-// ============================================
-
-// ============================================
-// File Upload Models
-// ============================================
-
-/// File upload response
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
-pub struct FileUploadResponse {
-    pub id: String,
-    pub object: String, // Always "file"
-    pub bytes: i64,
-    pub created_at: i64, // Unix timestamp
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub expires_at: Option<i64>, // Unix timestamp
-    pub filename: String,
-    pub purpose: String,
-}
-
-/// Expires after configuration
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
-pub struct ExpiresAfter {
-    pub anchor: String, // "created_at"
-    pub seconds: i64,   // Max: 31536000 (1 year)
-}
-
-/// File list response
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
-pub struct FileListResponse {
-    pub object: String, // Always "list"
-    pub data: Vec<FileUploadResponse>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub first_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub last_id: Option<String>,
-    pub has_more: bool,
-}
-
-/// File delete response
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
-pub struct FileDeleteResponse {
-    pub id: String,
-    pub object: String, // Always "file"
-    pub deleted: bool,
-}
-
 #[cfg(test)]
 mod tests {
     use crate::models::*;
     use serde_json::json;
-
-    #[test]
-    fn test_web_search_count_validation_and_round_trip() {
-        for count in [None, Some(1), Some(5), Some(20), Some(0), Some(21)] {
-            let mut tool = serde_json::json!({"type": "web_search"});
-            if let Some(count) = count {
-                tool["count"] = serde_json::json!(count);
-            }
-            let request: CreateResponseRequest = serde_json::from_value(serde_json::json!({
-                "model": "test", "input": "Search the web", "tools": [tool.clone()]
-            }))
-            .unwrap();
-            assert_eq!(
-                request.validate().is_ok(),
-                count.is_none_or(|n| (0..=20).contains(&n))
-            );
-            let serialized = serde_json::to_value(&request.tools).unwrap();
-            assert_eq!(serialized[0], tool);
-        }
-        for count in [
-            serde_json::json!(-1),
-            serde_json::json!(1.5),
-            serde_json::json!("5"),
-            serde_json::json!(4294967296u64),
-        ] {
-            assert!(
-                serde_json::from_value::<CreateResponseRequest>(serde_json::json!({
-                    "model": "test", "tools": [{"type": "web_search", "count": count}]
-                }))
-                .is_err()
-            );
-        }
-    }
 
     #[test]
     fn nano_dollars_zero_renders_as_bare_zero() {
@@ -4450,6 +3578,7 @@ mod tests {
         ImageGenerationRequest {
             model: "black-forest-labs/FLUX.2-klein-4B".to_string(),
             prompt: "x".to_string(),
+            encrypted_request: None,
             n: Some(1),
             size: size.map(str::to_string),
             response_format: None,
@@ -4602,10 +3731,15 @@ const MAX_SCORE_TEXT_LENGTH: usize = 100_000;
 pub struct ScoreRequest {
     /// Model ID to use for scoring
     pub model: String,
-    /// First text to compare
+    /// First text to compare (omitted in E2EE v4 envelopes)
+    #[serde(default)]
     pub text_1: String,
-    /// Second text to compare
+    /// Second text to compare (omitted in E2EE v4 envelopes)
+    #[serde(default)]
     pub text_2: String,
+    /// E2EE v4 encrypted request envelope
+    #[serde(default)]
+    pub encrypted_request: Option<String>,
 }
 
 impl ScoreRequest {
@@ -4705,17 +3839,12 @@ mod credit_type_tests {
         assert_eq!(lower.as_str(), "postpay");
         assert_eq!(serde_json::to_string(&lower).unwrap(), "\"postpay\"");
     }
-
-    #[test]
-    fn credit_type_from_str_rejects_unknown_values() {
-        assert_eq!("POSTPAY".parse(), Ok(CreditType::Postpay));
-        assert!("unexpected".parse::<CreditType>().is_err());
-    }
 }
 
 #[cfg(test)]
 mod input_modality_tests {
     use crate::models::*;
+    use serde_json::json;
 
     fn msg(content: Option<MessageContent>) -> Message {
         Message {
@@ -4764,6 +3893,83 @@ mod input_modality_tests {
             requested_input_modalities(&messages),
             vec!["text", "image", "video", "audio", "file"]
         );
+    }
+
+    #[test]
+    fn embedding_video_inputs_follow_the_catalog() {
+        let text = ["text".to_string()];
+        let video = ["VIDEO".to_string()];
+        for input in [
+            json!([{"text": "caption", "video": "clip"}]),
+            json!({"video_url": {"url": "clip"}}),
+            json!([{"type": "video"}]),
+            json!([{"role": "user", "content": [{"type": "video_url"}]}]),
+            json!({"messages": [{"role": "user", "content": [
+                {"type": "video_url", "video_url": {"url": "clip"}}
+            ]}]}),
+        ] {
+            let requested = requested_embedding_input_modalities(&input).unwrap();
+            assert_eq!(
+                unsupported_input_modality(&requested, Some(&text)),
+                Some("video")
+            );
+            assert_eq!(unsupported_input_modality(&requested, Some(&video)), None);
+            assert_eq!(unsupported_input_modality(&requested, None), None);
+            assert_eq!(unsupported_input_modality(&requested, Some(&[])), None);
+        }
+    }
+
+    #[test]
+    fn embedding_text_tokens_and_images_are_allowed() {
+        for input in [
+            json!("video_url"),
+            json!(["text", "video"]),
+            json!([1, 2]),
+            json!([[1, 2], [3]]),
+            json!([{"text": "caption", "image": "image"}]),
+            json!({"text": "hi", "image": "x", "video": null}),
+            json!({"type": "text", "text": "x", "video_url": null}),
+            json!({"content": [{"type": "image_url", "image_url": {"url": "image"}}]}),
+        ] {
+            let requested = requested_embedding_input_modalities(&input).unwrap();
+            assert_eq!(
+                unsupported_input_modality(&requested, Some(&["text".into()])),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn embedding_media_parts_and_fields_are_detected_independently() {
+        for (key, modality) in [
+            ("image_url", "image"),
+            ("input_image", "image"),
+            ("image", "image"),
+            ("audio_url", "audio"),
+            ("input_audio", "audio"),
+        ] {
+            for part in [json!({"type": key}), json!({(key): "x"})] {
+                assert_eq!(
+                    requested_embedding_input_modalities(&part).unwrap(),
+                    [modality]
+                );
+            }
+            assert!(requested_embedding_input_modalities(&json!({(key): null}))
+                .unwrap()
+                .is_empty());
+        }
+        let mixed = json!([{"image": "x", "type": "audio"}, {"type": "image_url"}]);
+        assert_eq!(
+            requested_embedding_input_modalities(&mixed).unwrap(),
+            ["image", "audio"]
+        );
+    }
+
+    #[test]
+    fn embedding_input_accepts_up_to_sixteen_nested_containers() {
+        let input = (0..16).fold(json!("text"), |v, _| json!([v]));
+        assert!(requested_embedding_input_modalities(&input).is_ok());
+        assert!(requested_embedding_input_modalities(&json!({"video": input})).is_err());
     }
 
     #[test]

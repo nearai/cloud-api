@@ -6,7 +6,7 @@ use crate::{
     models::{ModelWithPricing, ModelsError, ModelsServiceTrait},
     usage::{
         InferenceType, ProviderAttribution, RecordUsageServiceRequest, StopReason, TextServiceTier,
-        UsageError, UsageServiceTrait,
+        UsageError,
     },
 };
 use bytes::Bytes;
@@ -46,7 +46,6 @@ pub struct NativeResponsesService {
     pub models_service: Arc<dyn ModelsServiceTrait>,
     pub completion_service: Arc<dyn CompletionServiceTrait>,
     pub inference_provider_pool: Arc<InferenceProviderPool>,
-    pub usage_service: Arc<dyn UsageServiceTrait + Send + Sync>,
     pub attestation_service: Arc<dyn AttestationServiceTrait>,
 }
 

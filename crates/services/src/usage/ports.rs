@@ -215,36 +215,6 @@ impl std::fmt::Display for StopReason {
 }
 
 // ============================================
-// Service Traits
-// ============================================
-
-#[async_trait::async_trait]
-pub trait UsageServiceTrait: Send + Sync {
-    /// Get costs by inference IDs (for HuggingFace billing integration)
-    /// Returns costs for each inference_id that was found and belongs to the organization
-    async fn get_costs_by_inference_ids(
-        &self,
-        organization_id: Uuid,
-        inference_ids: Vec<Uuid>,
-    ) -> Result<Vec<InferenceCost>, UsageError>;
-}
-
-// ============================================
-// Repository Traits
-// ============================================
-
-#[async_trait::async_trait]
-pub trait InferenceCostRepository: Send + Sync {
-    /// Get costs by inference IDs (for HuggingFace billing integration)
-    /// Returns costs for each inference_id that was found and belongs to the organization
-    async fn get_costs_by_inference_ids(
-        &self,
-        organization_id: Uuid,
-        inference_ids: Vec<Uuid>,
-    ) -> anyhow::Result<Vec<InferenceCost>>;
-}
-
-// ============================================
 // Service Data Structures
 // ============================================
 
@@ -633,14 +603,6 @@ pub struct CostBreakdown {
     pub input_cost: i64,
     pub output_cost: i64,
     pub total_cost: i64,
-}
-
-/// Inference cost for billing (HuggingFace compatible)
-/// Cost is in nano-USD (10^-9 USD)
-#[derive(Debug, Clone)]
-pub struct InferenceCost {
-    pub inference_id: Uuid,
-    pub cost_nano_usd: i64,
 }
 
 // ============================================

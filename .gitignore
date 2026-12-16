@@ -19,3 +19,5 @@ oci.tar
 .DS_Store
 secret
 repro_*.sh
+
+__pycache__/

@@ -42,7 +42,6 @@ use axum::{
     Router,
 };
 use config::ApiConfig;
-use database::Database;
 use services::models::ModelsServiceTrait;
 use std::sync::Arc;
 use tower_http::{
@@ -81,7 +80,6 @@ pub struct DomainServices {
     pub models_service: Arc<services::models::ModelsServiceImpl>,
     pub inference_provider_pool: Arc<services::inference_provider_pool::InferenceProviderPool>,
     pub attestation_service: Arc<services::attestation::AttestationService>,
-    pub usage_service: Arc<dyn services::usage::UsageServiceTrait + Send + Sync>,
     pub metrics_service: Arc<dyn services::metrics::MetricsServiceTrait>,
     pub admin_settings_service: Arc<services::admin_settings::AdminSettingsService>,
     /// The runtime configuration served by cloud-platform: the process is not ready
@@ -91,39 +89,6 @@ pub struct DomainServices {
     pub cloud_platform_check_api_key: Arc<cp_client::ApiKeyVerdicts>,
     /// The platform key and credit decision.
     pub admission: Arc<middleware::authorize::Admission>,
-}
-
-/// Initialize the database connection.
-///
-/// The schema belongs to nearai/cloud-platform and is applied by its `migrate` step before
-/// this service deploys, so startup never migrates.
-pub async fn init_database(db_config: &config::DatabaseConfig) -> Arc<Database> {
-    let database = Arc::new(
-        Database::from_config(db_config)
-            .await
-            .expect("Failed to connect to database"),
-    );
-
-    // Start periodic pool status logging
-    let pool = database.pool().clone();
-    tokio::spawn(async move {
-        use std::time::Duration;
-        loop {
-            tokio::time::sleep(Duration::from_secs(60)).await;
-            match pool.status() {
-                Some(status) => tracing::info!(
-                    pool = "database",
-                    size = status.size,
-                    available = status.available,
-                    waiting = status.waiting,
-                    "Pool status"
-                ),
-                None => tracing::warn!(pool = "database", "Pool status: no pool installed"),
-            }
-        }
-    });
-
-    database
 }
 
 /// Initialize domain services
@@ -140,20 +105,13 @@ pub fn install_usage_events(
 }
 
 pub async fn init_domain_services(
-    database: Arc<Database>,
     config: &ApiConfig,
     metrics_service: Arc<dyn services::metrics::MetricsServiceTrait>,
 ) -> DomainServices {
     let (cloud_platform, authorize_config) = cloud_platform_from_env(metrics_service.clone());
-    let (inference_provider_pool, runtime) = init_inference_providers(
-        database.clone(),
-        config,
-        metrics_service.clone(),
-        &cloud_platform,
-    )
-    .await;
+    let (inference_provider_pool, runtime) =
+        init_inference_providers(config, metrics_service.clone(), &cloud_platform).await;
     init_domain_services_with_cloud_platform(
-        database,
         config,
         inference_provider_pool,
         metrics_service,
@@ -193,7 +151,6 @@ fn cloud_platform_from_env(
 /// harnesses, which have no such consumers) registers and loads an equivalent set here
 /// against the pool's handles.
 pub async fn init_domain_services_with_pool(
-    database: Arc<Database>,
     config: &ApiConfig,
     inference_provider_pool: Arc<services::inference_provider_pool::InferenceProviderPool>,
     metrics_service: Arc<dyn services::metrics::MetricsServiceTrait>,
@@ -201,7 +158,6 @@ pub async fn init_domain_services_with_pool(
 ) -> DomainServices {
     let (cloud_platform, authorize_config) = cloud_platform_from_env(metrics_service.clone());
     init_domain_services_with_cloud_platform(
-        database,
         config,
         inference_provider_pool,
         metrics_service,
@@ -217,7 +173,6 @@ pub async fn init_domain_services_with_pool(
 /// process-wide variables.
 #[allow(clippy::too_many_arguments)]
 pub async fn init_domain_services_with_cloud_platform(
-    database: Arc<Database>,
     config: &ApiConfig,
     inference_provider_pool: Arc<services::inference_provider_pool::InferenceProviderPool>,
     metrics_service: Arc<dyn services::metrics::MetricsServiceTrait>,
@@ -304,11 +259,6 @@ pub async fn init_domain_services_with_cloud_platform(
         metrics_service.clone(),
     );
 
-    // Create the usage service
-    let usage_service = Arc::new(services::usage::UsageServiceImpl::new(Arc::new(
-        database::repositories::InferenceCostsRepository::new(database.pool().clone()),
-    ))) as Arc<dyn services::usage::UsageServiceTrait + Send + Sync>;
-
     // Create completion service with usage tracking The platform's
     // answer carries the organization's concurrency limit: no database source.
     let mut completion_service = services::CompletionServiceImpl::new(
@@ -335,7 +285,6 @@ pub async fn init_domain_services_with_cloud_platform(
         models_service,
         inference_provider_pool,
         attestation_service,
-        usage_service,
         metrics_service,
         admin_settings_service,
         runtime_config,
@@ -396,14 +345,13 @@ pub fn install_placement(
 
 /// Initialize inference provider pool
 ///
-/// Loads inference_url models and external providers from the database,
+/// Loads inference_url models and external providers from the catalog,
 /// then starts a periodic refresh task to keep them in sync. The metrics
 /// sink and smart placement are attached before the first load, so
 /// providers created at startup get them exactly like those created by
 /// later discovery refreshes, and counters emitted by the initial
 /// attestation discovery are recorded.
 pub async fn init_inference_providers(
-    database: Arc<Database>,
     config: &ApiConfig,
     metrics_service: Arc<dyn services::metrics::MetricsServiceTrait>,
     cloud_platform: &cloud_platform::CloudPlatform,
@@ -435,11 +383,13 @@ pub async fn init_inference_providers(
     )
     .await;
 
-    let models_repo = Arc::new(database::repositories::ModelRepository::new(
-        database.pool().clone(),
-    ));
-    let models_source =
-        models_repo.clone() as Arc<dyn services::inference_provider_pool::ExternalModelsSource>;
+    // The pool's rows come from the cloud-platform catalog (every active row).
+    let models_source = Arc::new(cp_client::CatalogModels::new(
+        cloud_platform.client.clone(),
+        cloud_platform.catalog_ttl,
+        cloud_platform.catalog_max_stale,
+        Some(metrics_service.clone()),
+    )) as Arc<dyn services::inference_provider_pool::ExternalModelsSource>;
 
     // Load inference_url models (our own vLLM/SGLang backends)
     match models_source.fetch_inference_url_models().await {
@@ -448,7 +398,7 @@ pub async fn init_inference_providers(
             pool.load_inference_url_models(models, false).await;
         }
         Ok(_) => {
-            tracing::info!("No inference_url models found in database");
+            tracing::info!("No inference_url models in the catalog");
         }
         Err(e) => {
             tracing::warn!(error = %e, "Failed to fetch inference_url models");
@@ -600,7 +550,6 @@ pub fn build_app_with_config(domain_services: DomainServices, config: Arc<ApiCon
         completion_service: domain_services.completion_service.clone(),
         models_service: domain_services.models_service.clone(),
         attestation_service: domain_services.attestation_service.clone(),
-        usage_service: domain_services.usage_service.clone(),
         inference_provider_pool: domain_services.inference_provider_pool.clone(),
         metrics_service: domain_services.metrics_service.clone(),
         config: config.clone(),
@@ -920,7 +869,6 @@ pub fn build_response_routes(
             models_service: native_app_state.models_service,
             completion_service: native_app_state.completion_service,
             inference_provider_pool: native_app_state.inference_provider_pool,
-            usage_service: native_app_state.usage_service,
             attestation_service: native_app_state.attestation_service,
         },
         response_service: response_service.clone(),

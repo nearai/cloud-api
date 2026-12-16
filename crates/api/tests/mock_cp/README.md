@@ -1,7 +1,6 @@
 # DB-free end-to-end tier (mock cloud-platform)
 
-The production router, built with no database pool, against a mock cloud-platform. A code path that
-still needs PostgreSQL fails the test with a closed-pool error, which marks a remaining coupling.
+The production router against a mock cloud-platform. The server has no database dependency.
 
 ```bash
 cargo nextest run -p api --test e2e_mock_cp
@@ -57,10 +56,7 @@ ported streaming, billing, privacy and usage route tests send every request thro
 - The only production change is `api::init_domain_services_with_cloud_platform`: the same
   constructor as `init_domain_services_with_pool`, with the platform client and the admission
   timeout passed in instead of read from the environment.
-- Database handle: `Database::new(DbPool::uninitialized())`. Repositories are built lazily and
-  touch the pool only when used.
-- Still unconditional in the real binary and not covered here: `init_database` in `main.rs`
-  (`Database::from_config(..).expect(..)`).
+- No database: the server has no database dependency.
 - The tests that drove the app through local key authentication and the usage database
   (`e2e_all`) were deleted. The catalog and pool code they exercised
   keeps its unit tests beside the code; end-to-end cover returns when routing comes from the

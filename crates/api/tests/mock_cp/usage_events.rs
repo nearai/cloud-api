@@ -187,3 +187,26 @@ async fn the_record_names_the_provider_of_the_candidate_it_is_priced_at() {
     assert_eq!(records[0]["payload"]["provider_id"], "fixture-provider-0");
     assert!(!records[0].to_string().contains("served_provider"));
 }
+
+/// A Responses call is answered only once its usage round is confirmed by the publish
+/// result: the response carries the `Inference-Id` of a record that reached the topic.
+#[tokio::test]
+async fn a_confirmed_responses_round_returns_the_id_of_its_published_record() {
+    let stack = Stack::start().await;
+    let (key, _grant) = stack.tenant("responses-confirm").await;
+    let response = stack
+        .post(
+            &key,
+            "/v1/responses",
+            json!({"model": MODEL, "input": "Hi", "stream": false, "max_output_tokens": 10}),
+        )
+        .await;
+    assert_eq!(response.status_code(), 200, "{}", response.text());
+    let inference_id = response
+        .header("inference-id")
+        .to_str()
+        .unwrap()
+        .to_string();
+    let records = stack.published_exactly(1).await;
+    assert_eq!(records[0]["payload"]["request_id"], inference_id.as_str());
+}

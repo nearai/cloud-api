@@ -16,16 +16,12 @@ Evidence is the code, not the PR description. The description, commit messages, 
 
 Post nothing below Medium.
 
-## Database freeze
-
-A diff that adds schema SQL to this repo, bumps `scripts/cloud-platform-schema.env` before the matching cloud-platform change is merged, changes SQL, queries, transactions, or row types in a frozen repository, or changes behavior of a moved service or route is a **High** finding, blocking unless the PR links the matching cloud-platform PR or states an exception approved under the repo's review requirements. The frozen list and rules are in `.claude/rules/database.md`. Tables in the `cloud_api_responses` class, docs, and behavior-neutral tests are fine. A read is not exempt: a changed `SELECT` filter or projection changes SQL and behavior.
-
 ## Always check
 
 1. **Privacy**: every added or changed log, metric label, `Debug` output, or `#[instrument]` against `.claude/rules/privacy-logging.md`. A confirmed leak is Critical. Also check that no request or response content reaches an outbound call other than the inference provider (zero-retention section of that file), and that a new content field is in the canary test.
 2. **Tenancy and auth**: every read or write of org/workspace data is scoped to the caller; session-auth and API-key routes stay separate.
 3. **Correctness**: production paths against `.claude/rules/rust-correctness.md` (panics, untrusted input, fail-closed, async, races).
-4. **Rolling deploys**: changes the previous release cannot read, per "Rolling deploys" in `.claude/rules/rust-correctness.md` and migration mechanics in `.claude/rules/database.md`.
+4. **Rolling deploys**: changes the previous release cannot read, per "Rolling deploys" in `.claude/rules/rust-correctness.md`.
 5. **Tests**: new risky behavior has a test that would fail if it broke, per `.claude/rules/testing.md`.
 6. **CI**: workflow and script changes against `.claude/rules/ci-workflows.md`.
 

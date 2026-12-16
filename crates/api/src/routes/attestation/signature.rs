@@ -63,15 +63,14 @@ pub struct SignatureUnavailableResponse {
 /// Get completion or Responses API signature
 ///
 /// Get a cryptographic signature for a chat completion or completed stateless
-/// `resp_*` response. Any valid API key can read a stored signature, whichever
-/// organization or workspace created it, so that third parties can verify a
-/// response; this includes signatures stored before owners were recorded.
-/// When no signature is stored for the ID but the calling key's own workspace
-/// has a stream for that ID that ended with a client disconnect, the response
-/// is 200 with `error_code` `STREAM_DISCONNECTED`. Any other missing ID,
-/// including one whose disconnected stream belongs to another workspace, is
-/// reported as not found. The platform decides both from the caller's key;
-/// when it cannot answer, the response is a 5xx, never not found.
+/// `resp_*` response. Use an API key from the organization that created the
+/// response. Keys from other workspaces in that organization can also retrieve
+/// the signature. A key from another organization cannot retrieve it.
+///
+/// If the caller's own workspace recorded a client disconnect and no signature
+/// is available, the response is HTTP 200 with `STREAM_DISCONNECTED`. A model
+/// without per-response signatures can return `SIGNATURE_UNSUPPORTED`.
+/// Other missing signatures return HTTP 404. Lookup failures return a 5xx.
 #[utoipa::path(
     get,
     path = "/v1/signature/{chat_id}",
@@ -80,7 +79,7 @@ pub struct SignatureUnavailableResponse {
         SignatureQuery
     ),
     responses(
-        (status = 200, description = "Signature retrieved (from any workspace), or `STREAM_DISCONNECTED` for the calling workspace's disconnected stream", body = SignatureResponse),
+        (status = 200, description = "Signature for the calling organization, or a reason the signature is unavailable", body = SignatureResponse),
         (status = 404, description = "Signature not found", body = ErrorResponse),
         (status = 400, description = "Invalid parameters", body = ErrorResponse)
     ),

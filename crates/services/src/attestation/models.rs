@@ -129,10 +129,8 @@ impl SignatureKind {
 /// The organization and workspace of the API key that created a signature.
 ///
 /// Taken only from the authenticated API key, never from request content.
-/// Every signature write stores it, and only that owner may replace a stored
-/// signature. Reads are not restricted to it: any API key can verify a stored
-/// signature, including rows stored before the owner was recorded. It is kept
-/// separate from [`ChatSignature`], which is returned to customers.
+/// Stored signatures are read within the caller's organization. Ownership
+/// stays separate from [`ChatSignature`], which is returned to customers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SignatureOwner {
     /// Explicit selection for gateway receipts only. Provider receipts keep their own signer.

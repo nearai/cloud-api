@@ -31,8 +31,8 @@ const SIGNATURE_UNSUPPORTED_MESSAGE: &str = "This model's responses are integrit
      retrieve.";
 
 impl AttestationService {
-    /// A stored row is returned whatever its owner, so any caller can verify
-    /// it. When there is none and the in-memory serving provider for `chat_id`
+    /// Return the signature visible to the caller. When there is none
+    /// and the in-memory serving provider for `chat_id`
     /// is known not to support per-response signatures, the result is
     /// [`SignatureLookupResult::Unavailable`] with [`SIGNATURE_UNSUPPORTED`].
     /// Otherwise, when the repository reports that the caller's own stream for

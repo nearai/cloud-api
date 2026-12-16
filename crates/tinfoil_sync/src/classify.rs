@@ -44,7 +44,7 @@ impl ModelObservation {
         self.project.is_some() || self.revision.is_some()
     }
 
-    fn pin(&self) -> ModelPin {
+    pub(crate) fn pin(&self) -> ModelPin {
         ModelPin {
             project: self.project.clone(),
             revision: self.revision.clone(),
@@ -192,7 +192,10 @@ fn has(p: &TinfoilPins, row: &Row) -> bool {
 /// predicate, and a note for each observed row whose Sigstore result exists but
 /// disagrees with it (categories only: that disagreement is the anomaly a
 /// reviewer must see).
-fn evaluate(observed: &Observations, sigstore: &SigstoreResults) -> (TinfoilPins, Vec<String>) {
+pub(crate) fn evaluate(
+    observed: &Observations,
+    sigstore: &SigstoreResults,
+) -> (TinfoilPins, Vec<String>) {
     let mut live = TinfoilPins::default();
     let mut rejected = Vec::new();
     if let (Some(o), Some(s)) = (&observed.router, &sigstore.router) {
@@ -273,12 +276,21 @@ pub fn classify_with_earlier(
     sigstore: &SigstoreResults,
 ) -> (TinfoilPins, Vec<Added>) {
     let (live, _) = evaluate(observed, sigstore);
+    merge_verified(base, earlier, &live, &observed.observed_at)
+}
+
+pub(crate) fn merge_verified(
+    base: &TinfoilPins,
+    earlier: &Earlier,
+    live: &TinfoilPins,
+    observed_at: &str,
+) -> (TinfoilPins, Vec<Added>) {
     let mut pins = base.clone();
-    pins.merge_never_remove(&live);
+    pins.merge_never_remove(live);
     pins.merge_never_remove(&earlier.pins);
 
     let mut added: Vec<Added> = Vec::new();
-    let candidates = rows(&live).into_iter().map(|r| (r, Source::Live)).chain(
+    let candidates = rows(live).into_iter().map(|r| (r, Source::Live)).chain(
         rows(&earlier.pins)
             .into_iter()
             .map(|r| (r, Source::Earlier)),
@@ -289,7 +301,7 @@ pub fn classify_with_earlier(
             continue;
         }
         let observed_at = match source {
-            Source::Live => observed.observed_at.clone(),
+            Source::Live => observed_at.to_owned(),
             Source::Earlier => earlier.observed_at(&row),
         };
         added.push(match &row {
@@ -303,7 +315,10 @@ pub fn classify_with_earlier(
             },
             Row::Model(slug, m) => Added {
                 slug: Some(slug.clone()),
-                repo: m.repo.clone(),
+                repo: match (&m.project, &m.revision) {
+                    (Some(project), Some(revision)) => format!("{project} / {revision}"),
+                    _ => m.repo.clone(),
+                },
                 tag: m.tag.clone(),
                 measurement: m.registers.clone(),
                 observed_at: observed_at.clone(),

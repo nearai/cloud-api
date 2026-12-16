@@ -31,9 +31,11 @@ The model attestation report (`GET /v1/attestation/report?model=<tinfoil-backed 
 2. **Check the release attestation.** Fetch it from `https://github.com/tinfoilsh/confidential-model-router/releases/tag/<tag>`, or with `gh attestation verify --repo tinfoilsh/confidential-model-router`. Its `snp_measurement` predicate field must equal the report's router `measurement`.
 3. **Check the router's attestation.** Verify the router's SEV-SNP report independently, either with Tinfoil's verifier or by checking the AMD VCEK chain. Its measurement must be the same value.
 
-## Model pins added by an admin
+## Model pins
 
-A model release that is not yet in the compiled pins can be trusted without a deploy. Its Sigstore release bundle is added to the `model_pins` list of the `tinfoil_trust` entry of the runtime configuration:
+Registry projects require a compiled pin. Once a model slug and project have a reviewed pin, the daily sync can propose a new revision or platform. A fresh enclave attestation must match the project's revision, runtime tag and all registers published for that platform. Review the proposed pins before merging. New projects and conflicting measurements for an existing revision and platform require separate review.
+
+For repository releases, an admin can add a verified Sigstore release bundle to `tinfoil_trust.model_pins`. This setting cannot authorize a registry revision.
 
 - **The bundle file.** The daily Tinfoil sync job attaches `tinfoil-admin-pins.json` to every run (`{"model_pins": [...]}`), dry runs included. You can also run the job on demand with `workflow_dispatch` and `dry_run=true`.
 - **The setting holds the whole `model_pins` list.** Merge the new rows with the list currently in the platform's settings first.

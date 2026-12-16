@@ -118,6 +118,7 @@ impl Default for ProbeConfig {
 #[derive(Debug)]
 pub struct ProbeOutput {
     pub observations: Observations,
+    pub(crate) replicas: BTreeMap<String, Vec<String>>,
     pub sigstore: SigstoreResults,
     /// The raw Sigstore bundle of each verified model release, by `repo@tag`,
     /// as GitHub returned it (for the admin-pin artifact).
@@ -136,7 +137,7 @@ pub enum ProbeError {
 }
 
 /// Reads a response body, failing once it exceeds [`MAX_BODY_BYTES`].
-async fn read_capped(mut r: reqwest::Response) -> Result<String, String> {
+pub(crate) async fn read_capped(mut r: reqwest::Response) -> Result<String, String> {
     if r.content_length().is_some_and(|n| n > MAX_BODY_BYTES) {
         return Err("body too large".into());
     }
@@ -409,7 +410,14 @@ pub async fn run(client: &reqwest::Client, cfg: &ProbeConfig) -> Result<ProbeOut
             Err(e) => notes.push(format!("{repo}@{tag}: {e}")),
         }
     }
+    let replicas = proxy
+        .models
+        .into_iter()
+        .filter(|(_, m)| m.project.is_some())
+        .map(|(slug, m)| (slug, m.enclaves.into_keys().collect()))
+        .collect();
     Ok(ProbeOutput {
+        replicas,
         observations,
         sigstore,
         model_bundles,

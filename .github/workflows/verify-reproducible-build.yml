@@ -49,6 +49,13 @@ jobs:
           docker image prune --all --force
           df -h /
 
+      - name: Log in to Docker registry
+        uses: docker/login-action@d0b8297dd55199249f38268efae35fcb03f75aab
+        with:
+          registry: docker.io
+          username: ${{ vars.DOCKER_REGISTRY_USER }}
+          password: ${{ secrets.DOCKER_REGISTRY_TOKEN }}
+
       - name: Install build dependencies
         run: |
           sudo apt-get update || true
@@ -112,6 +119,13 @@ jobs:
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
           docker image prune --all --force
           df -h /
+
+      - name: Log in to Docker registry
+        uses: docker/login-action@d0b8297dd55199249f38268efae35fcb03f75aab
+        with:
+          registry: docker.io
+          username: ${{ vars.DOCKER_REGISTRY_USER }}
+          password: ${{ secrets.DOCKER_REGISTRY_TOKEN }}
 
       - name: Install build dependencies
         run: |

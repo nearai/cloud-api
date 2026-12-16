@@ -1464,6 +1464,7 @@ fn map_stop_reason(reason: &str) -> StopReason {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     fn request_headers() -> HeaderMap {
         let mut headers = HeaderMap::new();
@@ -2016,7 +2017,79 @@ redact-thinking-2026-02-12";
         pub(super) stop_reason: Option<StopReason>,
     }
 
-    pub(super) use crate::usage_test_support::RecordingUsageService;
+    static SINK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// A usage destination installed for one test (tests that bill share the process-wide
+    /// destination, so they run one at a time).
+    pub(super) struct RecordingUsageService {
+        pub(super) sink: Arc<services::usage_sink::MemorySink>,
+        _serial: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl Drop for RecordingUsageService {
+        fn drop(&mut self) {
+            services::usage_sink::uninstall();
+        }
+    }
+
+    impl RecordingUsageService {
+        pub(super) fn new() -> Self {
+            let serial = SINK_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+            let sink = Arc::new(services::usage_sink::MemorySink::default());
+            services::usage_sink::install_from_config(
+                services::usage_sink::UsageSinkConfig {
+                    max_attempts: 1,
+                    topics: services::usage_sink::TopicArns {
+                        usage: "usage-topic".into(),
+                        usage_priority: "usage-priority-topic".into(),
+                        telemetry: "telemetry-topic".into(),
+                    },
+                    spill_queue_url: "spill-location".into(),
+                    credentials_url: "http://127.0.0.1:9912".into(),
+                    region: "us-east-1".into(),
+                    test_endpoint_url: None,
+                    producer: services::usage_sink::Producer::new(
+                        "dev",
+                        "api-test",
+                        "api-test",
+                        &"0".repeat(40),
+                    )
+                    .unwrap(),
+                    drain: std::time::Duration::from_secs(60),
+                },
+                sink.clone(),
+                sink.clone(),
+                Arc::new(services::metrics::capturing::CapturingMetricsService::new()),
+            );
+            Self {
+                sink,
+                _serial: serial,
+            }
+        }
+
+        /// A destination that refuses every record.
+        pub(super) fn failing() -> Self {
+            let usage = Self::new();
+            usage
+                .sink
+                .down
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            usage
+                .sink
+                .spill_down
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            usage
+        }
+
+        /// The usage records published so far.
+        pub(super) fn published(&self) -> Vec<serde_json::Value> {
+            self.sink
+                .sent_to(services::usage_sink::Destination::Usage)
+                .iter()
+                .map(|body| serde_json::from_str(body).unwrap())
+                .collect()
+        }
+    }
 
     pub(super) async fn billing_context(usage: &RecordingUsageService) -> NativeBillingContext {
         let _ = usage;

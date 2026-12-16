@@ -1,7 +1,7 @@
 //! The app under test: the production router built with no database pool, a cloud-platform
 //! client pointed at [`MockCp`], mock inference providers and an in-memory usage queue.
 //!
-//! No database handle is passed to the domain services.
+//! The server has no database: everything it reads comes from cloud-platform.
 
 use crate::common::{test_config, E2E_QWEN_MODEL_NAME};
 use crate::cp::{key, CatalogModelFixture, GrantFixture, MockCp};

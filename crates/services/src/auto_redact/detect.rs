@@ -36,10 +36,14 @@ pub async fn detect_pii(
     let body_bytes = serde_json::to_vec(&req_body)
         .map_err(|e| AutoRedactError::Internal(format!("encode detect req: {e}")))?;
 
-    let resp_bytes = pool
-        .privacy_classify(model, bytes::Bytes::from(body_bytes), HashMap::new())
-        .await
-        .map_err(detector_error)?;
+    // The classify model is not the one the request was admitted for.
+    let resp_bytes = crate::usage_sink::for_other_model(pool.privacy_classify(
+        model,
+        bytes::Bytes::from(body_bytes),
+        HashMap::new(),
+    ))
+    .await
+    .map_err(detector_error)?;
 
     parse_response(&resp_bytes, texts.len())
 }

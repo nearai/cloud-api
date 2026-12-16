@@ -1,7 +1,4 @@
-pub mod admin;
 pub mod admin_settings;
-pub mod aml;
-pub mod api_key_spend;
 pub mod attestation;
 pub mod auth;
 pub mod auto_redact;
@@ -9,25 +6,21 @@ pub mod caller_credential;
 pub mod common;
 pub mod completions;
 pub mod conversations;
-pub mod email;
-pub mod encryption_keys;
+pub mod detached;
 mod key_fingerprint;
 pub use key_fingerprint::key_fingerprint;
-pub mod files;
 pub mod id_prefixes;
 pub mod inference_provider_pool;
-pub mod lifecycle;
-pub mod long_context_access;
 pub mod metrics;
 pub mod models;
 pub mod organization;
 pub mod organization_model_filter;
+pub mod request_id;
+pub mod request_policy;
 pub mod responses;
-pub mod service_usage;
-pub mod staking_farm;
 pub mod timestamps;
 pub mod usage;
-pub mod web_search;
+pub mod usage_sink;
 pub mod workspace;
 
 pub use auth::UserId;
@@ -36,5 +29,3 @@ pub use responses::service::ResponseServiceImpl as ResponseService;
 
 #[cfg(test)]
 mod test_utils;
-
-pub mod organization_credits;

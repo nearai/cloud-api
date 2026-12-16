@@ -1,15 +1,10 @@
-use api::{
-    build_app_with_config, init_auth_services, init_database, init_domain_services, telemetry,
-};
+use api::{build_app_with_config, init_domain_services, telemetry};
 use config::{ApiConfig, LoggingConfig};
-use database::repositories::AdminCompositeRepository;
-use database::{Database, ShutdownCoordinator, ShutdownStage};
 use opentelemetry::global;
 use opentelemetry::trace::TracerProvider as _;
 use opentelemetry_otlp::{MetricExporter, WithExportConfig};
 use opentelemetry_sdk::metrics::SdkMeterProvider;
 use opentelemetry_sdk::trace::SdkTracerProvider;
-use services::admin::ModelPricingScheduler;
 use services::inference_provider_pool::InferenceProviderPool;
 use services::metrics::{MetricsServiceTrait, OtlpMetricsService};
 use std::sync::Arc;
@@ -33,9 +28,6 @@ async fn main() {
     // `rediss://` client is built) — installing it here too makes the
     // default provider exist regardless of whether placement is configured.
     // `install_crypto_provider` is idempotent: a second call is a no-op.
-    // The `database` crate separately installs `ring` as well; both calls
-    // race for "install_default" and only the first one wins, which is fine
-    // since they install the same provider.
     inference_providers::placement_io::install_crypto_provider();
 
     // Load configuration and initialize logging
@@ -55,10 +47,6 @@ async fn main() {
         traces_sample_ratio = config.otlp.traces_sample_ratio,
         "Distributed tracing configured"
     );
-
-    // Initialize core services
-    let database = init_database(&config.database).await;
-    let auth_components = init_auth_services(database.clone(), &config);
 
     // Initialize OpenTelemetry pipeline
     let exporter = MetricExporter::builder()
@@ -83,98 +71,21 @@ async fn main() {
     let metrics_service =
         Arc::new(OtlpMetricsService::new(&meter_provider)) as Arc<dyn MetricsServiceTrait>;
 
-    let domain_services = init_domain_services(
-        database.clone(),
-        &config,
-        auth_components.organization_service.clone(),
-        metrics_service,
-    )
-    .await;
+    api::install_usage_events(metrics_service.clone())
+        .unwrap_or_else(|error| panic!("usage events configuration: {error}"));
+
+    let domain_services = init_domain_services(&config, metrics_service).await;
 
     let config = Arc::new(config);
 
     // Build application router with config
-    let app = build_app_with_config(
-        database.clone(),
-        auth_components,
-        domain_services.clone(),
-        config.clone(),
-    );
-
-    // Start the scheduled-pricing-change apply task. Safe to run on every
-    // instance: due rows are claimed atomically (FOR UPDATE SKIP LOCKED).
-    let pricing_scheduler = Arc::new(ModelPricingScheduler::new(
-        Arc::new(AdminCompositeRepository::new(database.pool().clone())),
-        api::cloud_platform::invalidating_models_service(
-            domain_services.models_service.clone(),
-            domain_services.cloud_platform_catalog.clone(),
-        ),
-    ));
-    pricing_scheduler
-        .clone()
-        .start(config.server.pricing_change_apply_interval_secs)
-        .await;
-
-    // Maintain the usage_hourly aggregate. Safe on every instance: recompute takes a
-    // transaction-scoped try-lock, so one replica writes per tick.
-    let usage_hourly_scheduler = Arc::new(services::usage::UsageHourlyScheduler::new(
-        Arc::new(database::repositories::UsageHourlyRepositoryImpl::new(
-            database.pool().clone(),
-        )),
-        domain_services.metrics_service.clone(),
-    ));
-    usage_hourly_scheduler
-        .clone()
-        .start(config.server.usage_hourly_interval_secs)
-        .await;
-
-    // A durable per-org claim prevents replica duplication. Keep two jobs in
-    // flight so a slow final verification does not stall every other organization.
-    let discount_repository = database::repositories::organization_usage_discount::OrganizationUsageDiscountRepository::new(database.pool().clone());
-    let discount_worker = tokio::spawn(async move {
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut jobs = tokio::task::JoinSet::new();
-        loop {
-            tokio::select! {
-                _ = interval.tick() => {
-                    while jobs.len() < 2 {
-                        match discount_repository.claim_next().await {
-                            Ok(Some(claim)) => {
-                                let repository = discount_repository.clone();
-                                jobs.spawn(async move {
-                                    let organization_id = claim.organization_id;
-                                    if let Err(error) = repository.run_claimed(claim).await {
-                                        tracing::error!(%organization_id, %error, "Usage discount correction deferred for retry");
-                                    }
-                                });
-                            }
-                            Ok(None) => break,
-                            Err(error) => {
-                                tracing::error!(%error, "Failed to claim usage discount work");
-                                break;
-                            }
-                        }
-                    }
-                }
-                result = jobs.join_next(), if !jobs.is_empty() => {
-                    if let Some(Err(error)) = result {
-                        tracing::error!(%error, "Usage discount worker stopped; claim will expire");
-                    }
-                }
-            }
-        }
-    });
+    let app = build_app_with_config(domain_services.clone(), config.clone());
 
     // Start server with graceful shutdown handling
     start_server(
         app,
         config,
-        database,
         domain_services.inference_provider_pool,
-        pricing_scheduler,
-        usage_hourly_scheduler,
-        discount_worker,
         tracer_provider,
     )
     .await;
@@ -192,15 +103,10 @@ fn load_configuration() -> ApiConfig {
 }
 
 /// Start the HTTP server with graceful shutdown on SIGTERM/SIGINT
-#[allow(clippy::too_many_arguments)]
 async fn start_server(
     app: axum::Router,
     config: Arc<ApiConfig>,
-    database: Arc<Database>,
     inference_provider_pool: Arc<InferenceProviderPool>,
-    pricing_scheduler: Arc<ModelPricingScheduler>,
-    usage_hourly_scheduler: Arc<services::usage::UsageHourlyScheduler>,
-    discount_worker: tokio::task::JoinHandle<()>,
     tracer_provider: Option<SdkTracerProvider>,
 ) {
     let bind_address = format!("{}:{}", config.server.host, config.server.port);
@@ -209,41 +115,33 @@ async fn start_server(
         .expect("Failed to bind to address");
 
     tracing::debug!(address = %bind_address, "Server started successfully");
-    tracing::info!(
-        "Authentication: {}",
-        if config.auth.mock {
-            "MOCK MODE"
-        } else {
-            "PRODUCTION MODE"
-        }
-    );
 
     let server = axum::serve(listener, app).with_graceful_shutdown(shutdown_signal());
 
     let result = server.await;
-    discount_worker.abort();
-    let _ = discount_worker.await;
+    // Requests are done: wait for the usage messages still being published.
+    // Bounded: the container's stop grace must exceed USAGE_EVENTS_DRAIN_SECONDS.
+    if let Some(router) = services::usage_sink::installed() {
+        if tokio::time::timeout(router.drain_timeout(), services::detached::join())
+            .await
+            .is_err()
+        {
+            tracing::error!(
+                still_running = services::detached::live(),
+                error_kind = "usage_drain_timeout",
+                "Shutdown stopped waiting for records still being published"
+            );
+        }
+    }
     match result {
         Ok(_) => {
             tracing::info!("Server shutdown successfully, initiating coordinated cleanup");
-            perform_coordinated_shutdown(
-                database,
-                inference_provider_pool,
-                pricing_scheduler,
-                usage_hourly_scheduler,
-            )
-            .await;
+            shutdown_background_tasks(inference_provider_pool).await;
             shutdown_tracer_provider(tracer_provider).await;
         }
         Err(e) => {
             tracing::error!("Server error: {}", e);
-            perform_coordinated_shutdown(
-                database,
-                inference_provider_pool,
-                pricing_scheduler,
-                usage_hourly_scheduler,
-            )
-            .await;
+            shutdown_background_tasks(inference_provider_pool).await;
             shutdown_tracer_provider(tracer_provider).await;
             std::process::exit(1);
         }
@@ -263,70 +161,16 @@ async fn shutdown_tracer_provider(tracer_provider: Option<SdkTracerProvider>) {
     tracing::info!(flushed, "Tracer provider shut down");
 }
 
-/// Perform coordinated shutdown with timeout protection
-async fn perform_coordinated_shutdown(
-    database: Arc<Database>,
-    inference_provider_pool: Arc<InferenceProviderPool>,
-    pricing_scheduler: Arc<ModelPricingScheduler>,
-    usage_hourly_scheduler: Arc<services::usage::UsageHourlyScheduler>,
-) {
-    let mut coordinator = ShutdownCoordinator::new(Duration::from_secs(30));
-    coordinator.start();
-
-    tracing::info!("=== SHUTDOWN PHASE: CANCEL BACKGROUND TASKS ===");
-    tracing::info!("Cancelling all periodic background tasks");
-
-    // Stage 1: Cancel background tasks (should be quick, 5-10 seconds)
-    let (status, remaining) = coordinator
-        .execute_stage(
-            ShutdownStage {
-                name: "Cancel Background Tasks",
-                timeout: Duration::from_secs(10),
-            },
-            || async {
-                tracing::info!("Step 1.1: Cancelling model discovery refresh task");
-                inference_provider_pool.shutdown().await;
-                tracing::info!("Step 1.2: Cancelling pricing change scheduler task");
-                pricing_scheduler.shutdown().await;
-                tracing::info!("Step 1.3: Cancelling usage_hourly scheduler task");
-                usage_hourly_scheduler.shutdown().await;
-                tracing::debug!("All background tasks cancelled");
-            },
-        )
-        .await;
-    tracing::info!("PHASE 1 COMPLETE: {:?}", status);
-    tracing::info!("  Time remaining: {:.2}s", remaining.as_secs_f32());
-
-    if coordinator.has_exceeded_timeout() {
-        tracing::warn!("Global timeout exceeded during Phase 1. Proceeding with Phase 2.");
+/// Stop the pool's background tasks (model discovery refresh), bounded so a stuck
+/// task cannot hold the process past its stop grace.
+async fn shutdown_background_tasks(inference_provider_pool: Arc<InferenceProviderPool>) {
+    tracing::info!("=== SHUTDOWN: CANCEL BACKGROUND TASKS ===");
+    if tokio::time::timeout(Duration::from_secs(10), inference_provider_pool.shutdown())
+        .await
+        .is_err()
+    {
+        tracing::warn!("Background tasks did not stop within 10s");
     }
-
-    tracing::info!("");
-    tracing::info!("=== SHUTDOWN PHASE: CLOSE CONNECTIONS ===");
-    tracing::info!("Closing database connections and resource pools");
-
-    // Stage 2: Close connections (more time-intensive, 10-15 seconds)
-    let (status, remaining) = coordinator
-        .execute_stage(
-            ShutdownStage {
-                name: "Close Connections",
-                timeout: Duration::from_secs(15),
-            },
-            || async {
-                tracing::info!("Step 2.1: Draining active database connections");
-                // Database::shutdown() drains connections with 15s timeout
-                database.shutdown().await;
-                tracing::info!("Step 2.2: Active connections drained and pools closed");
-
-                tracing::debug!("Connection pool resources released");
-            },
-        )
-        .await;
-    tracing::info!("PHASE 2 COMPLETE: {:?}", status);
-    tracing::info!("  Time remaining: {:.2}s", remaining.as_secs_f32());
-
-    tracing::info!("");
-    coordinator.finish();
     tracing::info!("=== SHUTDOWN COMPLETE ===");
 }
 
@@ -364,7 +208,7 @@ async fn shutdown_signal() {
 /// credentials. When the default level is more verbose than `info`, they are
 /// capped at `info`, so a debug-level deployment does not write those values
 /// to logs.
-const CAPPED_DEPENDENCY_TARGETS: &[&str] = &["tokio_postgres", "aws_smithy_runtime", "aws_sigv4"];
+const CAPPED_DEPENDENCY_TARGETS: &[&str] = &["aws_smithy_runtime", "aws_sigv4"];
 
 /// Build the `EnvFilter` directive string from the logging configuration.
 ///
@@ -402,7 +246,7 @@ fn default_level(filter: &str) -> Option<LevelFilter> {
 
 /// Crate targets whose spans are exported. Dependency crates are never
 /// exported, whatever their level.
-const EXPORTED_SPAN_TARGETS: &[&str] = &["api", "services", "inference_providers", "database"];
+const EXPORTED_SPAN_TARGETS: &[&str] = &["api", "services", "inference_providers"];
 
 /// Whether `metadata` describes an INFO-or-more-severe span from one of our
 /// own crates. Events never qualify, so log messages cannot become span
@@ -504,7 +348,7 @@ mod tests {
             drop(_kept);
             tracing::info_span!(target: "services", "kept_exact").in_scope(|| {});
             tracing::debug_span!(target: "api::routes", "too_verbose").in_scope(|| {});
-            tracing::info_span!(target: "tokio_postgres::query", "dependency").in_scope(|| {});
+            tracing::info_span!(target: "aws_sigv4::http_request", "dependency").in_scope(|| {});
             tracing::info_span!(target: "apiary::other", "similar_prefix").in_scope(|| {});
         });
         let spans = exporter.get_finished_spans().unwrap();
@@ -552,13 +396,12 @@ mod tests {
             .with_writer(move || writer.clone())
             .finish();
         tracing::subscriber::with_default(subscriber, || {
-            tracing::debug!(target: "tokio_postgres::query", "dependency-postgres-debug");
             tracing::debug!(
                 target: "aws_smithy_runtime::client::orchestrator::endpoints",
                 "dependency-aws-runtime-debug"
             );
             tracing::debug!(target: "aws_sigv4::http_request", "dependency-aws-sigv4-debug");
-            tracing::info!(target: "tokio_postgres::query", "dependency-postgres-info");
+            tracing::info!(target: "aws_sigv4::http_request", "dependency-aws-sigv4-info");
             tracing::debug!(target: "api::routes", "application-debug");
         });
         let bytes = captured
@@ -569,7 +412,7 @@ mod tests {
         String::from_utf8(bytes).expect("logs should be UTF-8")
     }
 
-    const CAPS: &str = "tokio_postgres=info,aws_smithy_runtime=info,aws_sigv4=info";
+    const CAPS: &str = "aws_smithy_runtime=info,aws_sigv4=info";
 
     #[test]
     fn debug_default_gets_caps_before_configured_directives() {
@@ -603,8 +446,7 @@ mod tests {
         let filter = build_log_filter(&logging("debug", &[("api", "debug")]));
         let output = emitted_under(&filter);
         assert!(output.contains("application-debug"), "{output}");
-        assert!(output.contains("dependency-postgres-info"), "{output}");
-        assert!(!output.contains("dependency-postgres-debug"), "{output}");
+        assert!(output.contains("dependency-aws-sigv4-info"), "{output}");
         assert!(!output.contains("dependency-aws-runtime-debug"), "{output}");
         assert!(!output.contains("dependency-aws-sigv4-debug"), "{output}");
     }
@@ -612,7 +454,7 @@ mod tests {
     #[test]
     fn stricter_default_still_silences_dependency_info() {
         let output = emitted_under(&build_log_filter(&logging("warn", &[])));
-        assert!(!output.contains("dependency-postgres-info"), "{output}");
+        assert!(!output.contains("dependency-aws-sigv4-info"), "{output}");
         let output = emitted_under(&build_log_filter(&logging("off", &[])));
         assert!(output.is_empty(), "{output}");
     }
@@ -620,14 +462,14 @@ mod tests {
     #[test]
     fn explicit_directive_for_a_dependency_is_respected() {
         for level in [
-            "debug,tokio_postgres=debug",
-            "debug,tokio_postgres::query=debug",
+            "debug,aws_sigv4=debug",
+            "debug,aws_sigv4::http_request=debug",
             // A bare target enables every level for it.
-            "debug,tokio_postgres",
+            "debug,aws_sigv4",
         ] {
             let output = emitted_under(&build_log_filter(&logging(level, &[])));
             assert!(
-                output.contains("dependency-postgres-debug"),
+                output.contains("dependency-aws-sigv4-debug"),
                 "{level}: {output}"
             );
             assert!(
@@ -640,14 +482,14 @@ mod tests {
     #[test]
     fn scoped_or_invalid_dependency_directive_keeps_the_cap() {
         for level in [
-            // Covers another submodule, not the query logger.
-            "debug,tokio_postgres::connection=debug",
+            // Covers another submodule, not the request logger.
+            "debug,aws_sigv4::sign=debug",
             // EnvFilter drops a directive with an unknown level.
-            "debug,tokio_postgres=verbose",
+            "debug,aws_sigv4=verbose",
         ] {
             let output = emitted_under(&build_log_filter(&logging(level, &[])));
             assert!(
-                !output.contains("dependency-postgres-debug"),
+                !output.contains("dependency-aws-sigv4-debug"),
                 "{level}: {output}"
             );
         }

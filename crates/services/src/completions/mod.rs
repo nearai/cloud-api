@@ -1,6 +1,7 @@
 pub mod affinity;
 pub mod cache_salt;
 pub mod ports;
+mod tool_results;
 
 use crate::attestation::ports::AttestationServiceTrait;
 use crate::attestation::STREAM_SIGNATURE_STORE_TIMEOUT;
@@ -9,10 +10,8 @@ use crate::models::ModelsRepository;
 use crate::responses::models::ResponseId;
 use crate::usage::{
     five_minute_cache_write_rate, CacheWriteBilling, RecordUsageServiceRequest, TextServiceTier,
-    UsageServiceTrait,
 };
 use inference_providers::{ChatMessage, MessageRole, SSEEvent, StreamChunk, StreamingResult};
-use moka::future::Cache;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use uuid::Uuid;
@@ -54,12 +53,6 @@ fn is_sse_event_separator(event: &SSEEvent) -> bool {
             .all(|byte| matches!(*byte, b'\r' | b'\n'))
 }
 
-/// Hash inference ID to UUID deterministically using MD5 (v5)
-/// Takes the full ID including prefix (e.g., "chatcmpl-abc123") and returns a stable UUID
-pub fn hash_inference_id_to_uuid(full_id: &str) -> Uuid {
-    Uuid::new_v5(&Uuid::NAMESPACE_DNS, full_id.as_bytes())
-}
-
 /// Get input bucket tag based on token count for metrics breakdown
 /// Buckets: 0-1k, 1-4k, 4-16k, 16-32k, 32-64k, 64-128k, 128k+
 /// Per-request prefix-cache hit rate as a percentage (cache-read / prompt
@@ -86,13 +79,14 @@ fn spawn_usage_write<F>(
 where
     F: Future<Output = Result<(), crate::usage::UsageError>> + Send + 'static,
 {
-    handle.spawn(async move {
+    handle.spawn(crate::detached::track(async move {
         match tokio::time::timeout(hard_cap, write).await {
             Ok(Ok(())) => {}
             Ok(Err(_)) => {
                 tracing::error!(%inference_id, error_kind = "usage_write_failed", "Failed to record usage");
             }
             Err(_) => {
+                crate::usage_sink::count_unpublished("write_timeout");
                 tracing::error!(
                     %inference_id,
                     error_kind = "usage_write_timeout",
@@ -101,7 +95,7 @@ where
                 );
             }
         }
-    })
+    }))
 }
 
 fn get_input_bucket(token_count: i32) -> &'static str {
@@ -122,11 +116,9 @@ where
 {
     inner: S,
     attestation_service: Arc<dyn AttestationServiceTrait>,
-    usage_service: Arc<dyn UsageServiceTrait + Send + Sync>,
     metrics_service: Arc<dyn MetricsServiceTrait>,
     // IDs for usage tracking (database) and tracing
     request_id: Uuid,
-    budget_id: Option<Uuid>,
     organization_id: Uuid,
     workspace_id: Uuid,
     api_key_id: Uuid,
@@ -165,8 +157,20 @@ where
     /// the API route may append one and the provider signature does not cover
     /// the complete public stream.
     saw_upstream_done_marker: bool,
+    /// Whether this stream is a negotiated E2EE v4 stream (requires a validated
+    /// `encrypted_end` frame before fetching a provider receipt).
+    is_e2ee_v4: bool,
+    /// Whether a validated E2EE v4 `encrypted_end` frame was observed.
+    v4_saw_end: bool,
+    /// Whether a validated E2EE v4 `encrypted_abort` frame was observed.
+    v4_saw_abort: bool,
     /// Response ID when called from Responses API (for usage tracking FK)
     response_id: Option<ResponseId>,
+    /// The usage of the admitted request this stream bills; `None` keeps the database write
+    /// (a process with no usage destination).
+    usage_ticket: Option<crate::usage_sink::UsageTicket>,
+    /// Canonical name of the model that served the request, for the usage message.
+    model_name: String,
     /// Last finish_reason from provider (e.g., "stop", "length", "tool_calls")
     last_finish_reason: Option<inference_providers::FinishReason>,
     /// Last error from provider (for determining stop_reason)
@@ -190,6 +194,9 @@ where
     /// signature fetch runs while the response body is polled, after the
     /// request's own scope has ended.
     tracing_context: Option<inference_providers::tracing_context::TracingContext>,
+    /// The caller's API key, captured with the ids above: the signature write at the end
+    /// of the stream runs outside the request's scope and is made with this key.
+    caller_credential: Option<String>,
 }
 
 impl<S> InterceptStream<S>
@@ -239,11 +246,14 @@ where
         }
 
         // A provider signature only verifies the exact upstream stream. Do
-        // not publish one if the stream reported an error or if the route
-        // will synthesize its terminator. The route may create a Gateway
-        // signature for a clean synthesized terminator; either way this
-        // releases the routing pin.
-        if self.last_error.is_some() || !self.saw_upstream_done_marker {
+        // not publish one if the stream reported an error, emitted an E2EE v4
+        // `encrypted_abort`, omitted the v4 `encrypted_end` terminal frame on a
+        // negotiated v4 stream, or did not carry an upstream `[DONE]` marker.
+        if self.last_error.is_some()
+            || self.v4_saw_abort
+            || !self.saw_upstream_done_marker
+            || (self.is_e2ee_v4 && !self.v4_saw_end)
+        {
             return Box::pin(async move {
                 attestation_service
                     .release_chat_signature_pin(&chat_id)
@@ -283,6 +293,12 @@ where
                 }
             }
         };
+        // The write of the signature is made with the caller's own key.
+        let store = crate::caller_credential::with_carried(
+            self.caller_credential.clone(),
+            Some(self.request_id),
+            store,
+        );
         // Re-enter the request's ids so the fetch carries them upstream.
         match self.tracing_context {
             Some(context) => Box::pin(inference_providers::tracing_context::with_tracing_context(
@@ -320,11 +336,21 @@ where
         .entered();
 
         let mark_unknown = || {
-            crate::usage::budget::spawn_unknown_outcome(
-                self.usage_service.clone(),
-                organization_id,
-                self.budget_id,
-            );
+            // A stream the client dropped before the provider reported anything, with no
+            // upstream error, is a cancel: it is billed at the stream's own input estimate
+            // (none when the stream withholds it) when the request ends.
+            if self.last_usage_stats.is_none()
+                && self.last_error.is_none()
+                && !self.stream_completed
+            {
+                if let Some(ticket) = &self.usage_ticket {
+                    ticket.mark_cancelled(
+                        crate::usage_sink::CancelKind::MidStream,
+                        &self.model_name,
+                        u64::from(self.estimated_input_tokens),
+                    );
+                }
+            }
         };
 
         let (
@@ -360,22 +386,29 @@ where
                 )
             }
             None => {
-                // Keep the existing provider-error policy. A stream with no
-                // parsed response gives us no evidence of billable execution.
-                if !self.usage_estimate_incomplete_streams
-                    || self.last_error.is_some()
-                    || (self.last_chat_id.is_none() && self.streamed_output_bytes == 0)
+                // A stream with no parsed response gives us no evidence of billable
+                // execution. Once the provider has answered, what it charges is billed
+                // whatever cut the stream short (a client that left, a provider error): the
+                // input estimate always, and the byte estimate of the output unless it is
+                // switched off. A stream that ended cleanly with no usage report is billed
+                // only while estimates are on.
+                let finished_clean = self.stream_completed && self.last_error.is_none();
+                if (self.last_chat_id.is_none() && self.streamed_output_bytes == 0)
+                    || (finished_clean && !self.usage_estimate_incomplete_streams)
                 {
                     mark_unknown();
                     return;
                 }
+                // The stream's own estimate, and only that: a stream that withholds it
+                // (client-encrypted bodies) bills no estimate.
                 let input_tokens = i32::try_from(self.estimated_input_tokens).unwrap_or(i32::MAX);
-                let output_tokens = if self.streamed_output_bytes == 0 {
-                    0
-                } else {
-                    i32::try_from(estimate_tokens_from_bytes(self.streamed_output_bytes))
-                        .unwrap_or(i32::MAX)
-                };
+                let output_tokens =
+                    if self.streamed_output_bytes == 0 || !self.usage_estimate_incomplete_streams {
+                        0
+                    } else {
+                        i32::try_from(estimate_tokens_from_bytes(self.streamed_output_bytes))
+                            .unwrap_or(i32::MAX)
+                    };
                 (input_tokens, output_tokens, 0, 0, 0, true)
             }
         };
@@ -396,11 +429,17 @@ where
             }
         };
 
-        let inference_id = chat_id
-            .as_deref()
-            .map(hash_inference_id_to_uuid)
-            .unwrap_or_else(Uuid::new_v4);
-        let budget_id = self.budget_id;
+        let usage_ticket = self.usage_ticket.clone();
+        let model_name = self.model_name.clone();
+        // The id the usage is recorded under: the request's; the database write of a process
+        // with no usage destination keys its row as before.
+        let inference_id = match &usage_ticket {
+            Some(ticket) => ticket.request_id(),
+            None => chat_id
+                .as_deref()
+                .map(crate::usage::database_row_id)
+                .unwrap_or_else(Uuid::new_v4),
+        };
 
         // Create span with full context for async task
         let span = tracing::info_span!(
@@ -416,12 +455,6 @@ where
         let last_finish_reason = self.last_finish_reason.clone();
         let last_error = self.last_error.clone();
         let response_id = self.response_id.clone();
-        let usage_service = self.usage_service.clone();
-        let mut outcome = crate::usage::budget::OutcomeGuard::new(
-            usage_service.clone(),
-            organization_id,
-            budget_id,
-        );
         let metrics_service = self.metrics_service.clone();
         let ttft_ms = self.ttft_ms;
 
@@ -437,6 +470,8 @@ where
         let e2e_ttft =
             first_token_time.map(|first_token| first_token.duration_since(self.service_start_time));
         let stream_completed = self.stream_completed;
+        let v4_saw_end = self.v4_saw_end;
+        let v4_saw_abort = self.v4_saw_abort;
         let provider_attribution = self.provider_attribution;
         let cache_write = self
             .cache_write_cost_per_token
@@ -465,7 +500,11 @@ where
         let handle_clone = handle.clone();
         let write_handle = handle.clone();
         let write_span = span.clone();
+        // Counted from now, before the blocking task is scheduled, so a drain that starts
+        // in between still waits for this record.
+        let in_flight = crate::detached::hold();
         handle.spawn_blocking(move || {
+            let _in_flight = in_flight;
             // These streaming-only TTFT series require the final usage chunk so
             // the real input-token bucket is known. They intentionally exclude
             // streams that produced a first token but ended without billable
@@ -494,7 +533,11 @@ where
 
             handle_clone.block_on(
                 async move {
-                    let stop_reason = Some(if estimated_usage && stream_completed {
+                    let stop_reason = Some(if v4_saw_abort {
+                        crate::usage::StopReason::ProviderError
+                    } else if v4_saw_end && stream_completed && last_error.is_none() {
+                        crate::usage::StopReason::Stop
+                    } else if estimated_usage && stream_completed {
                         crate::usage::StopReason::Incomplete
                     } else {
                         crate::usage::StopReason::for_stream_outcome(
@@ -504,7 +547,6 @@ where
                         )
                     });
                     let usage_request = RecordUsageServiceRequest {
-                        budget_id,
                         input_tokens,
                         output_tokens,
                         cache_read_tokens,
@@ -519,7 +561,7 @@ where
                         stop_reason,
                         response_id,
                         provider_attribution,
-                        // The durable reservation, not a reused provider id, deduplicates settlement.
+                        // Written once per served request: a provider id seen before is not a retry.
                         dedupe_on_conflict: false,
                         ..RecordUsageServiceRequest::base(
                             crate::usage::BillingIdentity {
@@ -534,8 +576,12 @@ where
                     let usage_write = spawn_usage_write(
                         &write_handle,
                         async move {
-                            usage_service.record_usage(usage_request).await?;
-                            outcome.disarm();
+                            crate::usage_sink::record(
+                                usage_request,
+                                usage_ticket,
+                                &model_name,
+                            )
+                            .await?;
                             Ok(())
                         }
                         .instrument(write_span),
@@ -672,6 +718,15 @@ where
                         }
 
                         if let Some(StreamChunk::Chat(ref chat_chunk)) = event.chunk {
+                            match chat_chunk.v4_frame_kind {
+                                Some(inference_providers::V4SseFrameKind::End) => {
+                                    self.v4_saw_end = true;
+                                }
+                                Some(inference_providers::V4SseFrameKind::Abort) => {
+                                    self.v4_saw_abort = true;
+                                }
+                                Some(inference_providers::V4SseFrameKind::Event) | None => {}
+                            }
                             // Track chat_id for attestation (updated on each chunk).
                             if !chat_chunk.id.is_empty() {
                                 self.last_chat_id = Some(chat_chunk.id.clone());
@@ -877,41 +932,21 @@ impl Drop for ConcurrentSlotGuard {
 pub struct CompletionServiceImpl {
     pub inference_provider_pool: Arc<InferenceProviderPool>,
     pub attestation_service: Arc<dyn AttestationServiceTrait>,
-    pub usage_service: Arc<dyn UsageServiceTrait + Send + Sync>,
     pub metrics_service: Arc<dyn MetricsServiceTrait>,
     pub models_repository: Arc<dyn ModelsRepository>,
-    concurrent_counts: Cache<(Uuid, Uuid), Arc<AtomicU32>>,
-    concurrent_limit: u32,
-    usage_estimate_incomplete_streams: bool,
-    /// Cache for per-organization concurrent limits (5-minute TTL)
-    org_concurrent_limits: Cache<Uuid, u32>,
     /// Cache of model resolution and of access decisions on unlisted models
     /// (30 s TTL), shared with `ModelsServiceImpl` so admin invalidation
     /// clears it.
     model_resolve_cache: crate::models::ModelResolveCache,
-    /// Repository for fetching organization concurrent limits
-    organization_limit_repository: Arc<dyn ports::OrganizationConcurrentLimitRepository>,
     /// HMAC secret for deriving per-request placement affinity keys (see
     /// `affinity::derive`). `None` when placement is off, in which case
     /// affinity derivation is skipped — but the legacy client-supplied
     /// `x_placement_affinity`/`x_placement_affinity_source` extra keys are
     /// still stripped unconditionally (a deny-list). Never logged.
     affinity_secret: Option<[u8; 32]>,
-    /// Per-organization access to long-context tiers. `None` until
-    /// `with_long_context_access`: every organization may use them.
-    long_context_access: Option<Arc<crate::long_context_access::LongContextAccess>>,
+    /// Separate key for encrypted chat session affinity on the fallback path.
+    legacy_session_affinity_secret: Option<[u8; 32]>,
 }
-
-/// TTL for organization concurrent limit cache (5 minutes)
-const ORG_LIMIT_CACHE_TTL_SECS: u64 = 300;
-
-/// TTL for concurrent count cache entries (10 minutes).
-/// Safety net: if a counter gets stuck (e.g., due to a panic or proxy not propagating
-/// client disconnection), the entry expires and is replaced with a fresh zero counter.
-///
-/// Trade-off: if legitimate long-running requests are still in-flight when the TTL fires,
-/// the limit can be temporarily exceeded until those old requests complete.
-const CONCURRENT_COUNT_TTL_SECS: u64 = 600;
 
 /// Compute a prefix hash from the first PREFIX_HASH_MESSAGES messages for cache-hit routing.
 /// We only hash text content (not image URLs) since only text lands in the KV cache.
@@ -977,54 +1012,86 @@ fn estimate_input_tokens(params: &inference_providers::ChatCompletionParams) -> 
     .unwrap_or(u32::MAX)
 }
 
+fn is_ephemeral_replica_unavailable(status_code: u16, message: &str) -> bool {
+    matches!(status_code, 429 | 503)
+        && message
+            == inference_providers::attested::nearai::ephemeral::EPHEMERAL_REPLICA_UNAVAILABLE
+}
+
+fn is_model_not_found(message: &str) -> bool {
+    message.contains("not found in any configured provider")
+}
+
+/// Select the client-facing message for both completion responses and stream events.
+pub fn public_provider_error_message(
+    error: &inference_providers::CompletionError,
+    model: Option<&str>,
+) -> String {
+    use inference_providers::CompletionError as ProviderError;
+
+    const UNAVAILABLE: &str = "The model is currently unavailable. Please try again later.";
+    const MODEL_TIMEOUT: &str =
+        "The request timed out waiting for the model to respond. Please try again.";
+
+    match error {
+        ProviderError::Admission { message, .. } => message.clone(),
+        ProviderError::HttpError {
+            status_code,
+            message,
+            is_external,
+        } => match (*status_code, *is_external) {
+            (status, false) if is_ephemeral_replica_unavailable(status, message) => message.clone(),
+            (400 | 413 | 422, _) => InferenceProviderPool::sanitize_error_message(message),
+            (408, _) => "The request timed out. Please try again.".into(),
+            (429, _) => match model {
+                Some(model) => format!(
+                    "Rate limit exceeded by upstream provider for model '{model}'. Please retry with exponential backoff."
+                ),
+                None => "Rate limit exceeded by upstream provider. Please retry with exponential backoff.".into(),
+            },
+            (503, _) => "The service is temporarily overloaded. Please retry with exponential backoff.".into(),
+            (504, false) => MODEL_TIMEOUT.into(),
+            (401 | 403 | 407 | 500..=599, _) | (_, true) => UNAVAILABLE.into(),
+            (400..=499, false) => InferenceProviderPool::sanitize_error_message(message),
+            (_, false) => UNAVAILABLE.into(),
+        },
+        ProviderError::ClientMediaError(_) => {
+            "One or more image or video inputs could not be fetched or decoded. \
+             Ensure each URL is reachable and resolves to a valid image or video.".into()
+        }
+        ProviderError::NoPubKeyProvider(_) => {
+            "The encryption key is no longer valid. Please refresh your attestation report and retry.".into()
+        }
+        ProviderError::E2eeReplay(message) => InferenceProviderPool::sanitize_error_message(message),
+        ProviderError::CompletionError(message) if is_model_not_found(message) => {
+            InferenceProviderPool::sanitize_error_message(message)
+        }
+        ProviderError::CompletionError(_)
+        | ProviderError::InvalidResponse(_)
+        | ProviderError::Unknown(_) => UNAVAILABLE.into(),
+        ProviderError::Timeout { .. } => MODEL_TIMEOUT.into(),
+    }
+}
+
 impl CompletionServiceImpl {
     pub fn new(
         inference_provider_pool: Arc<InferenceProviderPool>,
         attestation_service: Arc<dyn AttestationServiceTrait>,
-        usage_service: Arc<dyn UsageServiceTrait + Send + Sync>,
         metrics_service: Arc<dyn MetricsServiceTrait>,
         models_repository: Arc<dyn ModelsRepository>,
-        organization_limit_repository: Arc<dyn ports::OrganizationConcurrentLimitRepository>,
     ) -> Self {
-        let concurrent_counts = Cache::builder()
-            .max_capacity(100_000)
-            .time_to_live(Duration::from_secs(CONCURRENT_COUNT_TTL_SECS))
-            .build();
-
-        // Cache for per-organization concurrent limits with 5-minute TTL
-        let org_concurrent_limits = Cache::builder()
-            .time_to_live(Duration::from_secs(ORG_LIMIT_CACHE_TTL_SECS))
-            .max_capacity(10_000)
-            .build();
-
         Self {
             inference_provider_pool,
             attestation_service,
-            usage_service,
             metrics_service,
             models_repository,
-            concurrent_counts,
-            concurrent_limit: DEFAULT_CONCURRENT_LIMIT,
-            usage_estimate_incomplete_streams: true,
-            org_concurrent_limits,
             // Private until `with_model_resolve_cache` shares the one owned by
             // `ModelsServiceImpl`; a private cache is NOT cleared by
             // `invalidate_models_cache`, so production wiring must call it.
             model_resolve_cache: crate::models::new_model_resolve_cache(),
-            organization_limit_repository,
             affinity_secret: None,
-            long_context_access: None,
+            legacy_session_affinity_secret: None,
         }
-    }
-
-    /// Apply each organization's access to long-context tiers (see
-    /// [`crate::long_context_access`]). Production wiring must call it.
-    pub fn with_long_context_access(
-        mut self,
-        access: Arc<crate::long_context_access::LongContextAccess>,
-    ) -> Self {
-        self.long_context_access = Some(access);
-        self
     }
 
     /// Whether `organization_id` may use the long-context tier of
@@ -1033,10 +1100,29 @@ impl CompletionServiceImpl {
     /// right now: a tier that appears during the request is still covered,
     /// and the pool enforces the answer only where a tier boundary exists.
     async fn resolve_long_context_allowed(&self, organization_id: Uuid, model_name: &str) -> bool {
-        match &self.long_context_access {
-            Some(access) => access.is_allowed(organization_id, model_name).await,
-            None => true,
+        // Without a platform decision where one is required the long tier stays closed.
+        self.try_resolve_long_context_allowed(organization_id, model_name)
+            .await
+            .unwrap_or(false)
+    }
+
+    /// [`Self::resolve_long_context_allowed`], with an internal error when the platform
+    /// decides every request and none is in scope.
+    async fn try_resolve_long_context_allowed(
+        &self,
+        _organization_id: Uuid,
+        model_name: &str,
+    ) -> Result<bool, ports::CompletionError> {
+        // The platform's answer for this request, when it carries the policy.
+        if let Some(policy) = crate::request_policy::current_request_policy() {
+            return Ok(policy.long_context.allows(model_name));
         }
+        if crate::request_policy::policy_missing("long_context") {
+            return Err(ports::CompletionError::InternalError(
+                "No platform decision for this request".to_string(),
+            ));
+        }
+        Ok(true)
     }
 
     /// The routing flag for a chat request, or the typed error when the
@@ -1047,9 +1133,15 @@ impl CompletionServiceImpl {
         organization_id: Uuid,
         chat_params: &inference_providers::ChatCompletionParams,
     ) -> Result<bool, ports::CompletionError> {
+        // Accepted gap: an E2EE v4 request is never bounded or refused on context length
+        // by the gateway, which cannot see the plaintext size. The flag returned here
+        // feeds the routing hints, so the pool's tier checks see "allowed" as well.
+        if Self::extra_is_e2ee_v4(&chat_params.extra) {
+            return Ok(true);
+        }
         let allowed = self
-            .resolve_long_context_allowed(organization_id, &chat_params.model)
-            .await;
+            .try_resolve_long_context_allowed(organization_id, &chat_params.model)
+            .await?;
         match self
             .inference_provider_pool
             .long_context_limit_exceeded(chat_params, allowed)
@@ -1087,8 +1179,8 @@ impl CompletionServiceImpl {
             )
             .await?;
         if self
-            .resolve_long_context_allowed(request.organization_id, &model.model_name)
-            .await
+            .try_resolve_long_context_allowed(request.organization_id, &model.model_name)
+            .await?
         {
             return Ok(());
         }
@@ -1125,6 +1217,7 @@ impl CompletionServiceImpl {
             modalities: None,
             original_request: None,
             upstream_cache_salt: None,
+            raw_body: None,
             extra,
         };
         self.long_context_routing(request.organization_id, &params)
@@ -1166,11 +1259,6 @@ impl CompletionServiceImpl {
         self
     }
 
-    pub fn with_usage_estimate_incomplete_streams(mut self, enabled: bool) -> Self {
-        self.usage_estimate_incomplete_streams = enabled;
-        self
-    }
-
     /// Resolve a model for `caller`. `None` covers both an unknown name and an
     /// unlisted model the caller may not use, so both get the same error.
     async fn resolve_model_cached(
@@ -1192,6 +1280,14 @@ impl CompletionServiceImpl {
     /// `params.extra` carries no affinity keys. Never logged.
     pub fn with_affinity_secret(mut self, secret: [u8; 32]) -> Self {
         self.affinity_secret = Some(secret);
+        self
+    }
+
+    /// Enable fallback session affinity using a domain-separated key derived
+    /// from shared gateway key material. Retain only the derived key.
+    pub fn with_legacy_session_affinity(mut self, gateway_secret: &[u8]) -> Self {
+        self.legacy_session_affinity_secret =
+            Some(affinity::legacy_session_secret_from(gateway_secret));
         self
     }
 
@@ -1312,18 +1408,52 @@ impl CompletionServiceImpl {
         changed
     }
 
+    /// Returns true if `tool_results::match_call_order` will reorder any
+    /// parallel tool-result batch in `messages`.
+    pub fn will_reorder_tool_results(messages: &[ports::CompletionMessage]) -> bool {
+        tool_results::will_reorder_completion_messages(messages)
+    }
+
+    /// Returns true if `apply_deepseek_v4_flash_thinking_compat` will rewrite
+    /// `chat_template_kwargs` on this request body.
+    pub fn will_disable_deepseek_v4_flash_thinking(
+        model_name: &str,
+        extra: &std::collections::HashMap<String, serde_json::Value>,
+    ) -> bool {
+        if model_name != DEEPSEEK_V4_FLASH_MODEL {
+            return false;
+        }
+        let has_json_object = Self::is_json_object_response_format(extra);
+        let has_forced_tool_choice = extra
+            .get("tool_choice")
+            .cloned()
+            .and_then(|raw| serde_json::from_value::<inference_providers::ToolChoice>(raw).ok())
+            .is_some_and(|tc| matches!(tc, inference_providers::ToolChoice::Function { .. }));
+        if !has_json_object && !has_forced_tool_choice {
+            return false;
+        }
+        extra
+            .get("chat_template_kwargs")
+            .and_then(|value| value.as_object())
+            .is_some_and(|kwargs| {
+                ["thinking", "enable_thinking"]
+                    .iter()
+                    .any(|key| kwargs.get(*key).and_then(|value| value.as_bool()) == Some(true))
+            })
+    }
+
     fn apply_deepseek_v4_flash_thinking_compat(
         model_name: &str,
         params: &mut inference_providers::ChatCompletionParams,
-    ) {
+    ) -> bool {
         if model_name != DEEPSEEK_V4_FLASH_MODEL {
-            return;
+            return false;
         }
 
         let has_json_object = Self::is_json_object_response_format(&params.extra);
         let has_forced_tool_choice = Self::has_forced_function_tool_choice(&params.tool_choice);
         if !has_json_object && !has_forced_tool_choice {
-            return;
+            return false;
         }
 
         if Self::disable_chat_template_thinking(&mut params.extra) {
@@ -1338,30 +1468,9 @@ impl CompletionServiceImpl {
                 reason,
                 "Disabled DeepSeek-V4-Flash SGLang thinking for OpenAI-compatible response contract"
             );
+            return true;
         }
-    }
-
-    /// Get the concurrent request limit for an organization (cached)
-    async fn get_org_concurrent_limit(&self, organization_id: Uuid) -> u32 {
-        let default_limit = self.concurrent_limit;
-        let repo = self.organization_limit_repository.clone();
-
-        self.org_concurrent_limits
-            .get_with(organization_id, async move {
-                match repo.get_concurrent_limit(organization_id).await {
-                    Ok(Some(limit)) if limit > 0 => limit,
-                    Ok(_) => default_limit, // Use default if NULL or 0
-                    Err(_) => {
-                        tracing::warn!(
-                            organization_id = %organization_id,
-                            error_kind = "limit_lookup_failed",
-                            "Failed to fetch org concurrent limit, using default"
-                        );
-                        default_limit
-                    }
-                }
-            })
-            .await
+        false
     }
 
     /// Create low-cardinality metric tags for a request
@@ -1373,28 +1482,33 @@ impl CompletionServiceImpl {
         model_name: &str,
     ) -> Result<(), ports::CompletionError> {
         if !attestation_supported {
-            if let Some(pub_key) = extra.get(crate::common::encryption_headers::MODEL_PUB_KEY) {
-                if pub_key.as_str().is_some() {
-                    return Err(ports::CompletionError::InvalidModel(format!(
-                        "Model '{}' does not support encryption. \
-                         External providers run outside of our Trusted Execution Environment.",
-                        model_name
-                    )));
-                }
+            let has_e2ee = [
+                crate::common::encryption_headers::MODEL_PUB_KEY,
+                crate::common::encryption_headers::CLIENT_PUB_KEY,
+                crate::common::encryption_headers::SIGNING_ALGO,
+            ]
+            .iter()
+            .any(|key| extra.get(*key).and_then(|v| v.as_str()).is_some())
+                || Self::extra_is_e2ee_v4(extra);
+            if has_e2ee {
+                return Err(ports::CompletionError::InvalidModel(format!(
+                    "Model '{}' does not support encryption. \
+                     External providers run outside of our Trusted Execution Environment.",
+                    model_name
+                )));
             }
         }
         Ok(())
     }
 
-    /// Derive the per-request placement affinity key (if any) and record it
-    /// on the typed, never-serialized `chat_params.placement`. No-op while
-    /// `affinity_secret` is `None` (placement off). Never logs the key or its
-    /// inputs.
-    fn apply_placement_affinity(
+    /// Derive routing affinity in typed, never-serialized request state.
+    /// Encrypted chat can use explicit session affinity without placement.
+    fn apply_chat_affinity(
         chat_params: &mut inference_providers::ChatCompletionParams,
         organization_id: Uuid,
         session_hint: Option<&str>,
         affinity_secret: Option<[u8; 32]>,
+        legacy_session_affinity_secret: Option<[u8; 32]>,
     ) {
         // The request body is flattened into `extra`, so a client can still
         // send the legacy `x_placement_affinity*` keys. Nothing reads them any
@@ -1406,6 +1520,17 @@ impl CompletionServiceImpl {
             chat_params.extra.remove(key);
         }
 
+        let mut organization_id_bytes = Uuid::encode_buffer();
+        let organization_id = organization_id
+            .hyphenated()
+            .encode_lower(&mut organization_id_bytes);
+        if let Some(secret) = legacy_session_affinity_secret
+            .filter(|_| Self::extra_has_client_encryption(&chat_params.extra))
+        {
+            chat_params.placement.legacy_session_affinity =
+                affinity::session_key(organization_id, &chat_params.model, session_hint, &secret);
+        }
+
         let Some(secret) = affinity_secret else {
             return;
         };
@@ -1414,7 +1539,7 @@ impl CompletionServiceImpl {
         // already the canonical name here.
         let is_e2ee = Self::extra_is_e2ee(&chat_params.extra);
         let Some((key, source)) = affinity::derive(
-            &organization_id.to_string(),
+            organization_id,
             &chat_params.model,
             session_hint,
             &chat_params.extra,
@@ -1426,6 +1551,14 @@ impl CompletionServiceImpl {
         };
         chat_params.placement.affinity = Some(key);
         chat_params.placement.affinity_source = source;
+    }
+
+    /// Whether `extra` marks an E2EE v4 request (`x_encryption_version` == "4").
+    fn extra_is_e2ee_v4(extra: &std::collections::HashMap<String, serde_json::Value>) -> bool {
+        extra
+            .get(crate::common::encryption_headers::ENCRYPTION_VERSION)
+            .and_then(|v| v.as_str())
+            .is_some_and(|v| v.trim() == "4")
     }
 
     /// Whether `extra` carries any client-facing E2EE marker: the model
@@ -1542,14 +1675,24 @@ impl CompletionServiceImpl {
         operation: &str,
         organization_id: Uuid,
     ) -> ports::CompletionError {
+        let public_message = public_provider_error_message(error, Some(model));
         match error {
-            inference_providers::CompletionError::Admission {
+            inference_providers::CompletionError::Admission { status_code, .. } => {
+                ports::CompletionError::Admission {
+                    status_code: *status_code,
+                    message: public_message,
+                }
+            }
+            inference_providers::CompletionError::HttpError {
                 status_code,
                 message,
-            } => ports::CompletionError::Admission {
-                status_code: *status_code,
-                message: message.clone(),
-            },
+                is_external: false,
+            } if is_ephemeral_replica_unavailable(*status_code, message) => {
+                ports::CompletionError::ProviderError {
+                    status_code: *status_code,
+                    message: public_message,
+                }
+            }
             inference_providers::CompletionError::HttpError {
                 status_code,
                 message,
@@ -1559,12 +1702,12 @@ impl CompletionServiceImpl {
                 // 400 Bad Request = invalid params (context too long, bad format, etc.)
                 (400, _) => {
                     tracing::warn!(%organization_id, model, status_code, "Client error during {}", operation);
-                    ports::CompletionError::InvalidParams(message.clone())
+                    ports::CompletionError::InvalidParams(public_message)
                 }
                 // 413 Payload Too Large = client sent too much data
                 (413, _) => {
                     tracing::warn!(%organization_id, model, status_code, "Payload too large during {}", operation);
-                    ports::CompletionError::InvalidParams(message.clone())
+                    ports::CompletionError::InvalidParams(public_message)
                 }
                 // 422 Unprocessable Entity = invalid request content
                 (422, _) => {
@@ -1575,21 +1718,18 @@ impl CompletionServiceImpl {
                         "Unprocessable entity during {}",
                         operation
                     );
-                    ports::CompletionError::InvalidParams(message.clone())
+                    ports::CompletionError::InvalidParams(public_message)
                 }
                 // 429 Too Many Requests = rate limited
                 (429, _) => {
                     tracing::warn!(%organization_id, model, status_code, "Rate limited during {}", operation);
-                    ports::CompletionError::RateLimitExceeded(format!(
-                        "Rate limit exceeded by upstream provider for model '{}'. Please retry with exponential backoff.",
-                        model
-                    ))
+                    ports::CompletionError::RateLimitExceeded(public_message)
                 }
 
                 // --- Infrastructure errors that should be masked ---
 
-                // 401/403 = auth errors from our infrastructure — never leak details
-                (401 | 403, _) => {
+                // 401/403/407 = auth errors from our infrastructure — never leak details
+                (401 | 403 | 407, _) => {
                     tracing::error!(
                         %organization_id,
                         model,
@@ -1600,8 +1740,7 @@ impl CompletionServiceImpl {
                     );
                     ports::CompletionError::ProviderError {
                         status_code: 500,
-                        message: "The model is currently unavailable. Please try again later."
-                            .to_string(),
+                        message: public_message,
                     }
                 }
                 // 404 from external provider = provider can't serve the model, not client's fault
@@ -1616,14 +1755,13 @@ impl CompletionServiceImpl {
                     );
                     ports::CompletionError::ProviderError {
                         status_code: 502,
-                        message: "The model is currently unavailable. Please try again later."
-                            .to_string(),
+                        message: public_message,
                     }
                 }
                 // 404 from vLLM = model not found in our infrastructure
                 (404, false) => {
                     tracing::warn!(%organization_id, model, status_code, "Not found during {}", operation);
-                    ports::CompletionError::InvalidModel(message.clone())
+                    ports::CompletionError::InvalidModel(public_message)
                 }
                 // 408 Request Timeout = provider timed out
                 (408, _) => {
@@ -1637,7 +1775,7 @@ impl CompletionServiceImpl {
                     );
                     ports::CompletionError::ProviderError {
                         status_code: 504,
-                        message: "The request timed out. Please try again.".to_string(),
+                        message: public_message,
                     }
                 }
                 // 503 Service Unavailable = service overloaded
@@ -1649,9 +1787,7 @@ impl CompletionServiceImpl {
                         "Service overloaded during {}",
                         operation
                     );
-                    ports::CompletionError::ServiceOverloaded(
-                        "The service is temporarily overloaded. Please retry with exponential backoff.".to_string(),
-                    )
+                    ports::CompletionError::ServiceOverloaded(public_message)
                 }
                 // 504 Gateway Timeout = TTFB timeout waiting for our vLLM infrastructure
                 (504, false) => {
@@ -1664,7 +1800,7 @@ impl CompletionServiceImpl {
                     );
                     ports::CompletionError::ProviderError {
                         status_code: 504,
-                        message: "The request timed out waiting for the model to respond. Please try again.".to_string(),
+                        message: public_message,
                     }
                 }
                 // 5xx = provider error, use generic message
@@ -1679,8 +1815,7 @@ impl CompletionServiceImpl {
                     );
                     ports::CompletionError::ProviderError {
                         status_code: 502,
-                        message: "The model is currently unavailable. Please try again later."
-                            .to_string(),
+                        message: public_message,
                     }
                 }
                 // Any other external provider error = infrastructure problem, use generic message
@@ -1695,16 +1830,15 @@ impl CompletionServiceImpl {
                     );
                     ports::CompletionError::ProviderError {
                         status_code: 502,
-                        message: "The model is currently unavailable. Please try again later."
-                            .to_string(),
+                        message: public_message,
                     }
                 }
-                // Any other vLLM error = pass through status and message
+                // Preserve other internal provider status codes.
                 _ => {
                     tracing::warn!(%organization_id, model, status_code, "Provider error during {}", operation);
                     ports::CompletionError::ProviderError {
                         status_code: *status_code,
-                        message: message.clone(),
+                        message: public_message,
                     }
                 }
             },
@@ -1720,11 +1854,7 @@ impl CompletionServiceImpl {
                     "Client media fetch/decode error during {}",
                     operation
                 );
-                ports::CompletionError::InvalidParams(
-                    "One or more image or video inputs could not be fetched or decoded. \
-                     Ensure each URL is reachable and resolves to a valid image or video."
-                        .to_string(),
-                )
+                ports::CompletionError::InvalidParams(public_message)
             }
             inference_providers::CompletionError::NoPubKeyProvider(msg) => {
                 tracing::warn!(
@@ -1735,12 +1865,21 @@ impl CompletionServiceImpl {
                 );
                 ports::CompletionError::ProviderError {
                     status_code: 421,
-                    message: "The encryption key is no longer valid. Please refresh your attestation report and retry.".to_string(),
+                    message: public_message,
                 }
             }
+            inference_providers::CompletionError::E2eeReplay(_) => {
+                tracing::warn!(
+                    %organization_id,
+                    model,
+                    "E2EE v4 replay nonce rejected during {}",
+                    operation
+                );
+                ports::CompletionError::E2eeReplay(public_message)
+            }
             inference_providers::CompletionError::CompletionError(msg) => {
-                if msg.contains("not found in any configured provider") {
-                    ports::CompletionError::InvalidModel(msg.clone())
+                if is_model_not_found(msg) {
+                    ports::CompletionError::InvalidModel(public_message)
                 } else {
                     tracing::error!(
                         %organization_id,
@@ -1751,8 +1890,7 @@ impl CompletionServiceImpl {
                     );
                     ports::CompletionError::ProviderError {
                         status_code: 502,
-                        message: "The model is currently unavailable. Please try again later."
-                            .to_string(),
+                        message: public_message,
                     }
                 }
             }
@@ -1766,8 +1904,7 @@ impl CompletionServiceImpl {
                 );
                 ports::CompletionError::ProviderError {
                     status_code: 502,
-                    message: "The model is currently unavailable. Please try again later."
-                        .to_string(),
+                    message: public_message,
                 }
             }
             inference_providers::CompletionError::Unknown(msg) => {
@@ -1780,8 +1917,7 @@ impl CompletionServiceImpl {
                 );
                 ports::CompletionError::ProviderError {
                     status_code: 502,
-                    message: "The model is currently unavailable. Please try again later."
-                        .to_string(),
+                    message: public_message,
                 }
             }
             inference_providers::CompletionError::Timeout {
@@ -1798,9 +1934,7 @@ impl CompletionServiceImpl {
                 );
                 ports::CompletionError::ProviderError {
                     status_code: 504,
-                    message:
-                        "The request timed out waiting for the model to respond. Please try again."
-                            .to_string(),
+                    message: public_message,
                 }
             }
         }
@@ -1811,6 +1945,7 @@ impl CompletionServiceImpl {
         let error_type = match error {
             ports::CompletionError::InvalidModel(_) => ERROR_TYPE_INVALID_MODEL,
             ports::CompletionError::InvalidParams(_)
+            | ports::CompletionError::E2eeReplay(_)
             | ports::CompletionError::ContextLengthExceeded { .. } => ERROR_TYPE_INVALID_PARAMS,
             ports::CompletionError::RateLimitExceeded(_) => ERROR_TYPE_RATE_LIMIT,
             ports::CompletionError::Admission { .. } => "admission",
@@ -1909,50 +2044,16 @@ impl CompletionServiceImpl {
         Ok(Some(requested))
     }
 
+    /// The concurrency slot of a request. Admission enforces the organization's concurrency
+    /// (`concurrency_limited`), so nothing is counted or refused here: the slot is a private
+    /// counter its guard releases. The slot plumbing goes with dispatch from the route.
     async fn try_acquire_concurrent_slot(
         &self,
-        organization_id: Uuid,
-        model_id: Uuid,
-        model_name: &str,
+        _organization_id: Uuid,
+        _model_id: Uuid,
+        _model_name: &str,
     ) -> Result<Arc<AtomicU32>, ports::CompletionError> {
-        // Get the dynamic limit for this organization (cached with 5-min TTL)
-        let limit = self.get_org_concurrent_limit(organization_id).await;
-
-        let counter = self
-            .concurrent_counts
-            .get_with((organization_id, model_id), async {
-                Arc::new(AtomicU32::new(0))
-            })
-            .await;
-
-        loop {
-            let current = counter.load(Ordering::Acquire);
-            if current >= limit {
-                tracing::warn!(
-                    organization_id = %organization_id,
-                    model_id = %model_id,
-                    model_name = %model_name,
-                    current_count = current,
-                    limit = limit,
-                    "Organization concurrent request limit exceeded for model"
-                );
-                let msg = format!(
-                    "Concurrent request limit exceeded for model {}. Organization limit: {} concurrent requests per model.",
-                    model_name, limit
-                );
-                self.record_error(
-                    &ports::CompletionError::RateLimitExceeded(msg.clone()),
-                    Some(model_name),
-                );
-                return Err(ports::CompletionError::RateLimitExceeded(msg));
-            }
-            if counter
-                .compare_exchange_weak(current, current + 1, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                return Ok(counter);
-            }
-        }
+        Ok(Arc::new(AtomicU32::new(1)))
     }
 
     // CLIPPY-ALLOW: InterceptStream construction needs the full tracing, billing, timing, and concurrency context at one ownership boundary.
@@ -1961,7 +2062,6 @@ impl CompletionServiceImpl {
         &self,
         llm_stream: StreamingResult,
         request_id: Uuid,
-        budget_id: Option<Uuid>,
         organization_id: Uuid,
         workspace_id: Uuid,
         api_key_id: Uuid,
@@ -1973,12 +2073,14 @@ impl CompletionServiceImpl {
         estimated_input_tokens: Option<u32>,
         concurrent_counter: Option<Arc<AtomicU32>>,
         response_id: Option<ResponseId>,
+        usage_ticket: Option<crate::usage_sink::UsageTicket>,
         attestation_supported: bool,
         store_provider_chat_signature: bool,
         provider_attribution: crate::usage::ProviderAttribution,
         cache_write_cost_per_token: Option<i64>,
         requested_service_tier: Option<TextServiceTier>,
         latency_reporter: Option<super::inference_provider_pool::ProviderLatencyReporter>,
+        is_e2ee_v4: bool,
     ) -> StreamingResult {
         // Create low-cardinality metric tags (no org/workspace/key - those go to database)
         let metric_tags = Self::create_metric_tags(&model_name);
@@ -1994,10 +2096,8 @@ impl CompletionServiceImpl {
         let intercepted_stream = InterceptStream {
             inner: llm_stream,
             attestation_service: self.attestation_service.clone(),
-            usage_service: self.usage_service.clone(),
             metrics_service: self.metrics_service.clone(),
             request_id,
-            budget_id,
             organization_id,
             workspace_id,
             api_key_id,
@@ -2019,12 +2119,16 @@ impl CompletionServiceImpl {
             streamed_output_bytes: 0,
             output_bytes_at_last_usage: 0,
             // No input estimate means no estimate of any kind for this stream.
-            usage_estimate_incomplete_streams: self.usage_estimate_incomplete_streams
-                && estimated_input_tokens.is_some(),
+            usage_estimate_incomplete_streams: estimated_input_tokens.is_some(),
             last_chat_id: None,
             stream_completed: false,
             saw_upstream_done_marker: false,
+            is_e2ee_v4,
+            v4_saw_end: false,
+            v4_saw_abort: false,
             response_id,
+            usage_ticket,
+            model_name,
             last_finish_reason: None,
             last_error: None,
             state: StreamState::Streaming,
@@ -2036,6 +2140,7 @@ impl CompletionServiceImpl {
             provider_service_tier: None,
             latency_reporter,
             tracing_context: inference_providers::tracing_context::current_tracing_context(),
+            caller_credential: crate::caller_credential::current_caller_credential(),
         };
         Box::pin(intercepted_stream)
     }
@@ -2056,6 +2161,15 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
 
     async fn long_context_allowed(&self, organization_id: Uuid, model_name: &str) -> bool {
         self.resolve_long_context_allowed(organization_id, model_name)
+            .await
+    }
+
+    async fn try_long_context_allowed(
+        &self,
+        organization_id: Uuid,
+        model_name: &str,
+    ) -> Result<bool, ports::CompletionError> {
+        self.try_resolve_long_context_allowed(organization_id, model_name)
             .await
     }
 
@@ -2127,6 +2241,7 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
             modalities: None,
             original_request: request.original_request.clone(),
             upstream_cache_salt: None,
+            raw_body: request.raw_body.clone(),
             extra,
         };
         chat_params.strip_client_priority();
@@ -2155,8 +2270,19 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
             .map_err(|message| ports::CompletionError::InvalidParams(message.into()))?;
         let canonical_name = &model.model_name;
         let cache_write_cost_per_token = Self::anthropic_cache_write_rate(&model)?;
+        let initial_service_tier = chat_params.service_tier;
         let requested_service_tier =
             Self::normalize_profiled_service_tier(&model, &mut chat_params)?;
+        if chat_params.service_tier != initial_service_tier {
+            chat_params.raw_body = None;
+        }
+        if matches!(
+            chat_params.tool_choice,
+            Some(inference_providers::ToolChoice::String(ref s)) if s == "none"
+        ) && request.extra.contains_key("tools")
+        {
+            chat_params.raw_body = None;
+        }
 
         // Update params with canonical name if it's different
         if canonical_name != &request.model {
@@ -2166,8 +2292,14 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
                 "Resolved alias to canonical model name"
             );
             chat_params.model = canonical_name.clone();
+            chat_params.raw_body = None;
         }
-        Self::apply_deepseek_v4_flash_thinking_compat(canonical_name, &mut chat_params);
+        if Self::apply_deepseek_v4_flash_thinking_compat(canonical_name, &mut chat_params) {
+            chat_params.raw_body = None;
+        }
+        if tool_results::match_call_order(&mut chat_params.messages) {
+            chat_params.raw_body = None;
+        }
         let long_context_allowed = self
             .long_context_routing(organization_id, &chat_params)
             .await?;
@@ -2188,24 +2320,12 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
 
         Self::reject_n_gt_1_if_unsupported(model.attestation_supported, request.n, canonical_name)?;
 
-        Self::apply_placement_affinity(
+        Self::apply_chat_affinity(
             &mut chat_params,
             organization_id,
             request.session_hint.as_deref(),
             self.affinity_secret,
-        );
-
-        let features =
-            crate::usage::budget::UsageFeatures::measure_chat(&chat_params).with_model(&model);
-        let budget = crate::usage::budget::BudgetExecution::new(
-            self.usage_service.clone(),
-            crate::usage::BillingIdentity {
-                organization_id,
-                workspace_id: request.workspace_id,
-                api_key_id,
-                model_id: model.id,
-            },
-            features,
+            self.legacy_session_affinity_secret,
         );
 
         let provider_start_time = Instant::now();
@@ -2213,23 +2333,21 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
         // Compute routing hints from the request messages for adaptive load balancing.
         let estimated_input_tokens = estimate_input_tokens(&chat_params);
         let client_encryption = Self::extra_has_client_encryption(&chat_params.extra);
+        let is_e2ee_v4 = Self::extra_is_e2ee_v4(&chat_params.extra);
         let routing_hints = super::inference_provider_pool::ChatRoutingHints {
             prefix_hash: Some(compute_prefix_hash(&chat_params.messages)),
             estimated_tokens: Some(estimate_text_input_tokens(&chat_params)),
-            fallback_disabled: !request.fallback_enabled,
             request_priority: chat_params.request_priority,
             long_context_allowed,
         };
 
         // Get the LLM stream
-        let attributed_stream = match budget
-            .run(
-                self.inference_provider_pool
-                    .chat_completion_stream_with_attribution(
-                        chat_params,
-                        request.body_hash.clone(),
-                        routing_hints,
-                    ),
+        let attributed_stream = match self
+            .inference_provider_pool
+            .chat_completion_stream_with_attribution(
+                chat_params,
+                request.body_hash.clone(),
+                routing_hints,
             )
             .await
         {
@@ -2268,10 +2386,6 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
             .handle_stream_with_context(
                 llm_stream,
                 request_id,
-                budget
-                    .id()
-                    .await
-                    .map_err(crate::usage::budget::service_error)?,
                 organization_id,
                 workspace_id,
                 api_key_id,
@@ -2282,13 +2396,19 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
                 provider_start_time,
                 estimated_input_tokens,
                 counter,
-                request.response_id,
+                request.response_id.clone(),
+                // A stored response keeps the database write.
+                request
+                    .usage
+                    .clone()
+                    .filter(|_| request.response_id.is_none()),
                 model.attestation_supported,
                 !request.skip_provider_chat_signature,
                 provider_attribution,
                 cache_write_cost_per_token,
                 requested_service_tier,
                 Some(latency_reporter),
+                is_e2ee_v4,
             )
             .await;
 
@@ -2354,6 +2474,7 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
             modalities: None,
             original_request: request.original_request.clone(),
             upstream_cache_salt: None,
+            raw_body: request.raw_body.clone(),
             extra,
         };
         chat_params.strip_client_priority();
@@ -2382,8 +2503,19 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
             .map_err(|message| ports::CompletionError::InvalidParams(message.into()))?;
         let canonical_name = &model.model_name;
         let cache_write_cost_per_token = Self::anthropic_cache_write_rate(&model)?;
+        let initial_service_tier = chat_params.service_tier;
         let requested_service_tier =
             Self::normalize_profiled_service_tier(&model, &mut chat_params)?;
+        if chat_params.service_tier != initial_service_tier {
+            chat_params.raw_body = None;
+        }
+        if matches!(
+            chat_params.tool_choice,
+            Some(inference_providers::ToolChoice::String(ref s)) if s == "none"
+        ) && request.extra.contains_key("tools")
+        {
+            chat_params.raw_body = None;
+        }
 
         let api_key_id = match uuid::Uuid::parse_str(&request.api_key_id) {
             Ok(id) => id,
@@ -2402,8 +2534,14 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
                 "Resolved alias to canonical model name"
             );
             chat_params.model = canonical_name.clone();
+            chat_params.raw_body = None;
         }
-        Self::apply_deepseek_v4_flash_thinking_compat(canonical_name, &mut chat_params);
+        if Self::apply_deepseek_v4_flash_thinking_compat(canonical_name, &mut chat_params) {
+            chat_params.raw_body = None;
+        }
+        if tool_results::match_call_order(&mut chat_params.messages) {
+            chat_params.raw_body = None;
+        }
 
         let organization_id = request.organization_id;
         let long_context_allowed = self
@@ -2424,42 +2562,27 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
 
         Self::reject_n_gt_1_if_unsupported(model.attestation_supported, request.n, canonical_name)?;
 
-        Self::apply_placement_affinity(
+        Self::apply_chat_affinity(
             &mut chat_params,
             organization_id,
             request.session_hint.as_deref(),
             self.affinity_secret,
-        );
-
-        let features =
-            crate::usage::budget::UsageFeatures::measure_chat(&chat_params).with_model(&model);
-        let budget = crate::usage::budget::BudgetExecution::new(
-            self.usage_service.clone(),
-            crate::usage::BillingIdentity {
-                organization_id,
-                workspace_id: request.workspace_id,
-                api_key_id,
-                model_id: model.id,
-            },
-            features,
+            self.legacy_session_affinity_secret,
         );
 
         let provider_start_time = Instant::now();
         // Read before `chat_params` moves into the call below.
         let request_priority = chat_params.request_priority;
-        let result = budget
-            .run(
-                self.inference_provider_pool
-                    .chat_completion_with_attribution_and_hints(
-                        chat_params,
-                        request.body_hash.clone(),
-                        super::inference_provider_pool::ChatRoutingHints {
-                            fallback_disabled: !request.fallback_enabled,
-                            request_priority,
-                            long_context_allowed,
-                            ..Default::default()
-                        },
-                    ),
+        let result = self
+            .inference_provider_pool
+            .chat_completion_with_attribution_and_hints(
+                chat_params,
+                request.body_hash.clone(),
+                super::inference_provider_pool::ChatRoutingHints {
+                    request_priority,
+                    long_context_allowed,
+                    ..Default::default()
+                },
             )
             .await;
 
@@ -2476,54 +2599,12 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
                 return Err(err);
             }
         };
-        let mut outcome = crate::usage::budget::OutcomeGuard::new(
-            self.usage_service.clone(),
-            organization_id,
-            budget
-                .id()
-                .await
-                .map_err(crate::usage::budget::service_error)?,
-        );
         let response_with_bytes = attributed_response.response;
         let provider_attribution = attributed_response.provider_attribution;
 
         let e2e_latency = service_start_time.elapsed();
         let backend_latency = provider_start_time.elapsed();
         let queue_time = provider_start_time.duration_since(service_start_time);
-
-        // Store a model-side signature only when the API route returns the
-        // provider's exact bytes. Routes that rewrite the public response
-        // store a Gateway signature after the final bytes are available.
-        if model.attestation_supported && !request.skip_provider_chat_signature {
-            let attestation_service = self.attestation_service.clone();
-            let chat_id = response_with_bytes.response.id.clone();
-            let model_name = model.model_name.clone();
-            let owner = crate::attestation::SignatureOwner {
-                organization_id,
-                workspace_id: request.workspace_id,
-            };
-            inference_providers::tracing_context::spawn_with_tracing_context(
-                async move {
-                    match attestation_service
-                        .store_chat_signature_from_provider(owner, chat_id.as_str())
-                        .await
-                    {
-                        Err(e) => {
-                            tracing::error!(
-                                %organization_id,
-                                model = %model_name,
-                                error_kind = e.kind(),
-                                "Failed to store chat signature"
-                            );
-                        }
-                        Ok(()) => {
-                            tracing::debug!("Stored chat signature");
-                        }
-                    }
-                }
-                .instrument(tracing::Span::current()),
-            );
-        }
 
         // Record metrics with low-cardinality tags only
         let metrics_service = self.metrics_service.clone();
@@ -2563,33 +2644,53 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
 
         // Record usage with model UUID
         // Note: TTFT doesn't apply to non-streaming (you get all tokens at once)
-        let usage_service = self.usage_service.clone();
         let workspace_id = request.workspace_id;
         let model_id = model.id;
         let input_tokens = response_with_bytes.response.usage.prompt_tokens;
         let output_tokens = response_with_bytes.response.usage.completion_tokens;
         let cache_read_tokens = response_with_bytes.response.usage.cached_tokens();
-        // Hash the full chat ID to UUID for storage
         let provider_request_id = response_with_bytes.response.id.clone();
-        let inference_id = hash_inference_id_to_uuid(&provider_request_id);
-        let budget_id = budget
-            .id()
-            .await
-            .map_err(crate::usage::budget::service_error)?;
+        // Taken at request start (never for a stored response). The database write of a
+        // process with no usage destination keys its row as before.
+        let usage_ticket = request
+            .usage
+            .clone()
+            .filter(|_| request.response_id.is_none());
+        let inference_id = match &usage_ticket {
+            Some(ticket) => ticket.request_id(),
+            None if provider_request_id.trim().is_empty() => Uuid::new_v4(),
+            None => crate::usage::database_row_id(&provider_request_id),
+        };
         let response_id = request.response_id;
 
-        // Extract finish_reason from provider response
+        // For validated E2EE v4 responses, choices are encrypted inside
+        // `encrypted_response`, so a completed envelope maps to `Stop`.
+        let is_v4_encrypted = response_with_bytes
+            .response
+            .extra
+            .get("encrypted_response")
+            .and_then(|v| v.as_str())
+            .is_some_and(inference_providers::is_valid_non_empty_hex);
         let stop_reason = response_with_bytes
             .response
             .choices
             .first()
             .and_then(|c| c.finish_reason.as_ref())
             .map(|reason| crate::usage::StopReason::from_finish_reason(reason))
-            .unwrap_or(crate::usage::StopReason::Incomplete);
+            .unwrap_or_else(|| {
+                if is_v4_encrypted {
+                    crate::usage::StopReason::Stop
+                } else {
+                    crate::usage::StopReason::Incomplete
+                }
+            });
 
-        usage_service
-            .record_usage(RecordUsageServiceRequest {
-                budget_id,
+        // Made before the signature wait and kept: a client that leaves during the wait
+        // drops this future, and the kept record is then sent in the background, so the
+        // usage of a finished inference is recorded once either way. After the wait the
+        // record goes where it would have gone without it.
+        let (recorded, deferral) = crate::usage_sink::defer_usage(crate::usage_sink::record(
+            RecordUsageServiceRequest {
                 input_tokens,
                 output_tokens,
                 cache_read_tokens,
@@ -2620,24 +2721,94 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
                     },
                     crate::usage::ports::InferenceType::ChatCompletion,
                 )
-            })
-            .await
-            .map_err(|e| {
-                let err =
-                    ports::CompletionError::InternalError(format!("Failed to record usage: {e}"));
-                self.record_error(&err, Some(&model.model_name));
-                err
-            })?;
+            },
+            usage_ticket,
+            &model.model_name,
+        ))
+        .await;
+
+        // Store a model-side signature only when the API route returns the
+        // provider's exact bytes. Routes that rewrite the public response
+        // store a Gateway signature after the final bytes are available.
+        if model.attestation_supported && !request.skip_provider_chat_signature {
+            let attestation_service = self.attestation_service.clone();
+            let chat_id = response_with_bytes.response.id.clone();
+            let model_name = model.model_name.clone();
+            let owner = crate::attestation::SignatureOwner {
+                organization_id,
+                workspace_id: request.workspace_id,
+            };
+            // The usage record of this chat waits for the signature.
+            let ticket = crate::usage_sink::expect_signature(organization_id, chat_id.as_str());
+            // The signature is stored before the response is returned, so a client that
+            // fetches it as soon as it has the response finds it. The task is awaited,
+            // and runs to its end if the client leaves first. The fetch has the deadline
+            // a stream's end has.
+            let store = async move {
+                let _ticket = ticket;
+                match tokio::time::timeout(
+                    STREAM_SIGNATURE_STORE_TIMEOUT,
+                    attestation_service
+                        .store_stream_chat_signature_from_provider(owner, chat_id.as_str()),
+                )
+                .await
+                {
+                    Ok(Ok(())) => {
+                        tracing::debug!("Stored chat signature");
+                    }
+                    Ok(Err(e)) => {
+                        tracing::error!(
+                            %organization_id,
+                            model = %model_name,
+                            error_kind = e.kind(),
+                            "Failed to store chat signature"
+                        );
+                    }
+                    Err(_elapsed) => {
+                        tracing::error!(
+                            %organization_id,
+                            model = %model_name,
+                            error_kind = "signature_store_timeout",
+                            "Failed to store chat signature"
+                        );
+                        // A timeout cancels the store before it releases the routing pin.
+                        attestation_service
+                            .release_chat_signature_pin(chat_id.as_str())
+                            .await;
+                    }
+                }
+            }
+            .instrument(tracing::Span::current());
+            let stored = inference_providers::tracing_context::spawn_with_tracing_context(
+                crate::caller_credential::with_carried(
+                    crate::caller_credential::current_caller_credential(),
+                    crate::request_id::current_request_id(),
+                    store,
+                ),
+            );
+            if stored.await.is_err() {
+                tracing::error!(%organization_id, "Chat signature task failed");
+            }
+        }
+
+        let recorded = match recorded {
+            Ok(()) => deferral.release().await,
+            Err(e) => Err(e),
+        };
+        recorded.map_err(|e| {
+            let err = ports::CompletionError::InternalError(format!("Failed to record usage: {e}"));
+            self.record_error(&err, Some(&model.model_name));
+            err
+        })?;
 
         tracing::debug!(
-            "Recorded usage for org {}: {} input, {} output tokens (api_key: {})",
-            organization_id,
+            %organization_id,
+            %api_key_id,
             input_tokens,
             output_tokens,
-            api_key_id
+            "Usage published"
         );
 
-        outcome.disarm();
         Ok(response_with_bytes)
     }
 
@@ -2740,6 +2911,9 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
                     message: msg,
                 }
             }
+            inference_providers::RerankError::E2eeReplay(msg) => {
+                ports::CompletionError::E2eeReplay(msg)
+            }
             inference_providers::RerankError::HttpError {
                 status_code,
                 message,
@@ -2787,6 +2961,9 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
                         status_code: 502,
                         message: msg,
                     }
+                }
+                inference_providers::EmbeddingError::E2eeReplay(msg) => {
+                    ports::CompletionError::E2eeReplay(msg)
                 }
                 inference_providers::EmbeddingError::HttpError {
                     status_code,
@@ -2902,6 +3079,9 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
                     message: msg,
                 }
             }
+            inference_providers::ScoreError::E2eeReplay(msg) => {
+                ports::CompletionError::E2eeReplay(msg)
+            }
             inference_providers::ScoreError::HttpError {
                 status_code,
                 message,
@@ -2940,10 +3120,6 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
     ) -> std::sync::Arc<crate::inference_provider_pool::InferenceProviderPool> {
         self.inference_provider_pool.clone()
     }
-
-    async fn invalidate_org_concurrent_limit(&self, org_id: Uuid) {
-        self.org_concurrent_limits.invalidate(&org_id).await;
-    }
 }
 
 pub use ports::*;
@@ -2952,14 +3128,13 @@ pub use ports::*;
 mod provider_attribution_tests;
 
 #[cfg(test)]
-mod long_context_tests;
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use crate::metrics::capturing::{CapturingMetricsService, MetricValue};
-    use crate::test_utils::{MockAttestationService, MockUsageService};
+    use crate::test_utils::MockAttestationService;
+    use crate::usage_sink::test_support::{install_sink, qty, total_input, Installed};
     use bytes::Bytes;
+    use cloud_platform_events::registry::Meter;
     use futures::{stream, StreamExt};
     use inference_providers::models::{
         ChatChoice, ChatCompletionChunk, ChatDelta, FinishReason, TokenUsage,
@@ -3023,10 +3198,8 @@ mod tests {
         InterceptStream {
             inner: stream::iter(events),
             attestation_service: Arc::new(MockAttestationService),
-            usage_service: Arc::new(MockUsageService),
             metrics_service: Arc::new(CapturingMetricsService::new()),
             request_id: Uuid::new_v4(),
-            budget_id: Some(Uuid::new_v4()),
             organization_id: Uuid::new_v4(),
             workspace_id: Uuid::new_v4(),
             api_key_id: Uuid::new_v4(),
@@ -3051,7 +3224,12 @@ mod tests {
             last_chat_id: None,
             stream_completed: false,
             saw_upstream_done_marker: false,
+            is_e2ee_v4: false,
+            v4_saw_end: false,
+            v4_saw_abort: false,
             response_id: None,
+            usage_ticket: None,
+            model_name: "test-model".to_string(),
             last_finish_reason: None,
             last_error: None,
             state: StreamState::Streaming,
@@ -3063,6 +3241,7 @@ mod tests {
             provider_service_tier: None,
             latency_reporter: None,
             tracing_context: None,
+            caller_credential: None,
         }
     }
 
@@ -3105,98 +3284,279 @@ mod tests {
                 prompt_token_ids: None,
                 system_fingerprint: None,
                 modality: None,
+                v4_frame_kind: None,
                 extra: Default::default(),
             })),
         }
     }
 
-    async fn recorded_usage(
-        service: &crate::test_utils::CapturingUsageService,
-    ) -> Vec<crate::usage::RecordUsageServiceRequest> {
-        tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                let requests = service.get_requests();
-                if !requests.is_empty() {
-                    return requests;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("usage should be recorded")
-    }
-
-    #[tokio::test]
-    async fn chat_stream_settlement_marks_unknown_only_after_the_write_hard_cap() {
-        let service = Arc::new(crate::test_utils::CapturingUsageService::new());
-        service
-            .stall_recording
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        let mut stream = terminal_test_stream(vec![Ok(usage_test_chunk(
-            Some("hello"),
-            Some("chat"),
-            Some(TokenUsage::new(4, 1)),
-            None,
-        ))]);
-        stream.usage_service = service.clone();
-        let budget_id = stream.budget_id.unwrap();
-        assert!(stream.next().await.unwrap().is_ok());
-        drop(stream);
-        assert_eq!(recorded_usage(&service).await[0].budget_id, Some(budget_id));
-
-        tokio::time::pause();
-        tokio::time::advance(Duration::from_secs(3)).await;
-        assert!(service.unknown_outcomes.lock().unwrap().is_empty());
-        tokio::time::advance(Duration::from_secs(30)).await;
-        tokio::time::resume();
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while service.unknown_outcomes.lock().unwrap().is_empty() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("the write hard cap should mark the reservation unknown");
-        assert_eq!(*service.unknown_outcomes.lock().unwrap(), [budget_id]);
+    /// Points `stream` at the destination `installed`, as a request of the test organization
+    /// admitted with one route candidate.
+    fn attach<S>(stream: &mut InterceptStream<S>, installed: &Installed)
+    where
+        S: Stream<Item = Result<SSEEvent, inference_providers::CompletionError>> + Unpin,
+    {
+        stream.organization_id = crate::usage_sink::test_support::ORG;
+        stream.usage_ticket = Some(crate::usage_sink::test_support::test_ticket(installed));
     }
 
     #[tokio::test]
     async fn streamed_usage_without_provider_id_is_recorded_once() {
-        use crate::test_utils::CapturingUsageService;
-
         for usage in [None, Some(TokenUsage::new(42, 11))] {
-            let service = Arc::new(CapturingUsageService::new());
+            let installed = install_sink(3);
             let mut event = usage_test_chunk(Some("hello world"), None, usage.clone(), None);
             if let Some(StreamChunk::Chat(chunk)) = event.chunk.as_mut() {
                 chunk.id.clear();
             }
             let mut stream = terminal_test_stream(vec![Ok(event)]);
-            stream.usage_service = service.clone();
+            attach(&mut stream, &installed);
             assert!(stream.next().await.unwrap().is_ok());
             drop(stream);
-            let requests = recorded_usage(&service).await;
+            let requests = installed.published().await;
             assert_eq!(requests.len(), 1);
             assert_eq!(
-                requests[0].input_tokens,
+                total_input(&requests[0]),
                 if usage.is_some() { 42 } else { 7 }
             );
             assert_eq!(
-                requests[0].output_tokens,
+                qty(&requests[0], Meter::OutputTokens),
                 if usage.is_some() { 11 } else { 2 }
             );
-            assert!(requests[0].provider_request_id.is_none());
-            assert!(requests[0].inference_id.is_some());
             assert_eq!(
-                requests[0].stop_reason,
-                Some(crate::usage::StopReason::ClientDisconnect)
+                requests[0].payload.stop_reason,
+                Some(cloud_platform_events::StopReason::ClientDisconnect)
             );
         }
     }
 
     #[tokio::test]
-    async fn partial_nonzero_usage_is_supplemented_after_more_output() {
-        use crate::test_utils::CapturingUsageService;
+    async fn a_dropped_stream_counts_as_in_flight_before_its_write_runs() {
+        let installed = install_sink(3);
+        installed
+            .sink
+            .delay_ms
+            .store(60_000, std::sync::atomic::Ordering::SeqCst);
+        let mut stream = terminal_test_stream(vec![Ok(usage_test_chunk(
+            Some("hello"),
+            None,
+            Some(TokenUsage::new(42, 11)),
+            None,
+        ))]);
+        attach(&mut stream, &installed);
+        assert!(stream.next().await.unwrap().is_ok());
+        drop(stream);
+        // Counted synchronously by the drop itself, so a shutdown drain cannot miss it
+        // while the blocking task has not started.
+        assert!(crate::detached::live() >= 1);
+    }
 
-        let service = Arc::new(CapturingUsageService::new());
+    #[tokio::test]
+    async fn a_stream_record_is_published_as_its_requests_final() {
+        let installed = crate::usage_sink::test_support::install_sink(3);
+        let ticket = crate::usage_sink::test_support::test_ticket(&installed);
+        let request_id = ticket.request_id();
+        let mut stream = terminal_test_stream(vec![Ok(usage_test_chunk(
+            Some("hello"),
+            None,
+            Some(TokenUsage::new(42, 11)),
+            None,
+        ))]);
+        stream.organization_id = crate::usage_sink::test_support::ORG;
+        stream.usage_ticket = Some(ticket);
+        assert!(stream.next().await.unwrap().is_ok());
+        drop(stream);
+        let sent = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let sent = installed
+                    .sink
+                    .sent_to(crate::usage_sink::Destination::Usage);
+                if !sent.is_empty() {
+                    return sent;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the record is published");
+        assert_eq!(sent.len(), 1);
+        let record = crate::usage_sink::test_support::usage_of(&sent[0]);
+        // Keyed by the request, not by the provider's id.
+        assert_eq!(record.payload.request_id.0, request_id);
+        assert!(record.payload.admission.is_final);
+        assert_eq!(record.payload.meters[0].qty, 42);
+        assert_eq!(record.payload.meters[1].qty, 11);
+    }
+
+    /// A client that drops a stream before the provider sent anything is billed what its
+    /// provider charges for the input: the stream's own input estimate.
+    #[tokio::test]
+    async fn a_stream_dropped_before_any_chunk_is_billed_the_stream_estimate() {
+        use cloud_platform_events::registry::{BillingBasis, UsageStatus};
+
+        let installed = crate::usage_sink::test_support::install_sink(3);
+        let ticket = crate::usage_sink::test_support::test_ticket(&installed);
+        let mut stream = terminal_test_stream(vec![]);
+        stream.organization_id = crate::usage_sink::test_support::ORG;
+        stream.usage_ticket = Some(ticket);
+        stream.estimated_input_tokens = crate::usage_sink::test_support::ESTIMATE as u32;
+        drop(stream);
+        let _published = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let sent = installed
+                    .sink
+                    .sent_to(crate::usage_sink::Destination::Usage);
+                if !sent.is_empty() {
+                    return sent;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the final is published");
+        crate::detached::join().await;
+        let sent = installed
+            .sink
+            .sent_to(crate::usage_sink::Destination::Usage);
+        assert_eq!(sent.len(), 1, "exactly one final");
+        let record = crate::usage_sink::test_support::usage_of(&sent[0]);
+        assert_eq!(record.payload.status, UsageStatus::ClientCancelled);
+        assert_eq!(record.payload.billing_basis, BillingBasis::InputOnly);
+        assert_eq!(
+            record.payload.meters[0].qty,
+            crate::usage_sink::test_support::ESTIMATE
+        );
+        assert_eq!(record.payload.meters.len(), 1, "no output is billed");
+        assert!(record.payload.admission.is_final);
+    }
+
+    /// Switching the output estimate off does not make a dropped stream free: the provider
+    /// had answered, so the stream's own input estimate is billed, with no output.
+    #[tokio::test]
+    async fn a_dropped_stream_with_output_estimates_off_is_billed_the_input_estimate() {
+        let installed = crate::usage_sink::test_support::install_sink(3);
+        let ticket = crate::usage_sink::test_support::test_ticket(&installed);
+        let mut stream =
+            terminal_test_stream(vec![Ok(usage_test_chunk(Some("hello"), None, None, None))]);
+        stream.organization_id = crate::usage_sink::test_support::ORG;
+        stream.usage_ticket = Some(ticket);
+        stream.estimated_input_tokens = crate::usage_sink::test_support::ESTIMATE as u32;
+        stream.usage_estimate_incomplete_streams = false;
+        assert!(stream.next().await.unwrap().is_ok());
+        drop(stream);
+        let _published = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let sent = installed
+                    .sink
+                    .sent_to(crate::usage_sink::Destination::Usage);
+                if !sent.is_empty() {
+                    return sent;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the final is published");
+        crate::detached::join().await;
+        let sent = installed
+            .sink
+            .sent_to(crate::usage_sink::Destination::Usage);
+        assert_eq!(sent.len(), 1, "exactly one final");
+        let record = crate::usage_sink::test_support::usage_of(&sent[0]);
+        assert_eq!(
+            record.payload.meters[0].qty,
+            crate::usage_sink::test_support::ESTIMATE
+        );
+        assert_eq!(record.payload.meters[1].qty, 0, "no output estimate");
+        assert!(record.payload.admission.is_final);
+    }
+
+    /// The one final a dropped stream publishes, built from `events` and `stream_estimate`.
+    async fn final_of_dropped_stream(
+        events: Vec<Result<SSEEvent, inference_providers::CompletionError>>,
+        stream_estimate: u32,
+        output_estimates: bool,
+        model_name: &str,
+    ) -> cloud_platform_events::v3::UsageRecord {
+        let installed = crate::usage_sink::test_support::install_sink(3);
+        let ticket = crate::usage_sink::test_support::test_ticket(&installed);
+        let chunks = events.len();
+        let mut stream = terminal_test_stream(events);
+        stream.organization_id = crate::usage_sink::test_support::ORG;
+        stream.usage_ticket = Some(ticket);
+        stream.estimated_input_tokens = stream_estimate;
+        stream.usage_estimate_incomplete_streams = output_estimates;
+        stream.model_name = model_name.to_string();
+        // The client reads the chunks there are, then leaves before the stream ends.
+        for _ in 0..chunks {
+            assert!(stream.next().await.unwrap().is_ok());
+        }
+        drop(stream);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while installed
+                .sink
+                .sent_to(crate::usage_sink::Destination::Usage)
+                .is_empty()
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the final is published");
+        crate::detached::join().await;
+        let sent = installed
+            .sink
+            .sent_to(crate::usage_sink::Destination::Usage);
+        assert_eq!(sent.len(), 1, "exactly one final");
+        crate::usage_sink::test_support::usage_of(&sent[0])
+    }
+
+    /// A stream that withholds its estimate (client-encrypted body: byte counts over
+    /// ciphertext are not a prompt size) and is cut after chunks that carry an id but no usage
+    /// is not billed an estimate: neither its own nor the admission's.
+    #[tokio::test]
+    async fn an_encrypted_stream_cut_after_id_only_chunks_is_not_billed_an_estimate() {
+        use cloud_platform_events::registry::UsageStatus;
+        let record = final_of_dropped_stream(
+            vec![Ok(usage_test_chunk(None, None, None, None))],
+            0,
+            false,
+            "test-model",
+        )
+        .await;
+        assert_eq!(record.payload.status, UsageStatus::NotBilled);
+        assert!(record.payload.admission.is_final);
+    }
+
+    /// The input estimate of a cut stream is the same number whether it is cut before or after
+    /// its first data chunk, and is recorded under the catalog name: a 40,000-byte user
+    /// message is 10,004 tokens both ways (no safety factor).
+    #[tokio::test]
+    async fn a_cut_stream_bills_the_same_input_before_and_after_its_first_chunk() {
+        let params: inference_providers::ChatCompletionParams =
+            serde_json::from_value(serde_json::json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": "a".repeat(40_000)}]
+            }))
+            .unwrap();
+        let tokens = estimate_input_tokens(&params);
+        assert_eq!(tokens, 10_004);
+        let before = final_of_dropped_stream(vec![], tokens, false, "catalog-model").await;
+        let after = final_of_dropped_stream(
+            vec![Ok(usage_test_chunk(Some("hi"), None, None, None))],
+            tokens,
+            false,
+            "catalog-model",
+        )
+        .await;
+        for record in [&before, &after] {
+            assert_eq!(record.payload.meters[0].qty, 10_004);
+            assert_eq!(record.payload.model_id, "catalog-model");
+        }
+    }
+
+    #[tokio::test]
+    async fn partial_nonzero_usage_is_supplemented_after_more_output() {
+        let installed = install_sink(3);
         let mut stream = terminal_test_stream(vec![
             Ok(usage_test_chunk(
                 Some("abcd"),
@@ -3206,23 +3566,21 @@ mod tests {
             )),
             Ok(usage_test_chunk(Some("efghijklmnop"), None, None, None)),
         ]);
-        stream.usage_service = service.clone();
+        attach(&mut stream, &installed);
         assert!(stream.next().await.unwrap().is_ok());
         assert!(stream.next().await.unwrap().is_ok());
         drop(stream);
-        let requests = recorded_usage(&service).await;
+        let requests = installed.published().await;
         assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].input_tokens, 42);
-        assert_eq!(requests[0].output_tokens, 4);
-        assert_eq!(requests[0].cache_read_tokens, 30);
-        assert!(requests[0].avg_itl_ms.is_none());
+        assert_eq!(total_input(&requests[0]), 42);
+        assert_eq!(qty(&requests[0], Meter::OutputTokens), 4);
+        assert_eq!(qty(&requests[0], Meter::CachedInputTokens), 30);
+        assert!(requests[0].payload.itl_ms.is_none());
     }
 
     #[tokio::test]
     async fn final_usage_survives_disconnect_before_done_without_estimation() {
-        use crate::test_utils::CapturingUsageService;
-
-        let service = Arc::new(CapturingUsageService::new());
+        let installed = install_sink(3);
         let mut stream = terminal_test_stream(vec![
             Ok(usage_test_chunk(Some("abcdefghijklmnop"), None, None, None)),
             Ok(usage_test_chunk(
@@ -3233,61 +3591,38 @@ mod tests {
             )),
             Ok(terminal_control_event(b"data: [DONE]\n\n")),
         ]);
-        stream.usage_service = service.clone();
+        attach(&mut stream, &installed);
         assert!(stream.next().await.unwrap().is_ok());
         assert!(stream.next().await.unwrap().is_ok());
         drop(stream);
-        let requests = recorded_usage(&service).await;
+        let requests = installed.published().await;
         assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].output_tokens, 1);
+        assert_eq!(qty(&requests[0], Meter::OutputTokens), 1);
     }
 
     #[tokio::test]
     async fn incomplete_stream_records_estimated_usage() {
-        use crate::test_utils::CapturingUsageService;
-
-        let usage_service = Arc::new(CapturingUsageService::new());
+        let installed = install_sink(3);
         let metrics_service = Arc::new(CapturingMetricsService::new());
         let mut stream = terminal_test_stream(vec![
             Ok(usage_test_chunk(Some("hello"), None, None, None)),
             Ok(usage_test_chunk(Some("world"), Some("abc"), None, None)),
         ]);
-        stream.usage_service = usage_service.clone();
+        attach(&mut stream, &installed);
         stream.metrics_service = metrics_service.clone();
-        let budget_id = stream.budget_id.expect("stream has a reservation");
-        let organization_id = stream.organization_id;
-        let workspace_id = stream.workspace_id;
-        let api_key_id = stream.api_key_id;
-        let model_id = stream.model_id;
         assert!(stream.next().await.is_some());
         assert!(stream.next().await.is_some());
         drop(stream);
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let requests = usage_service.get_requests();
+        let requests = installed.usage_records();
         assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].budget_id, Some(budget_id));
-        assert!(usage_service.unknown_outcomes.lock().unwrap().is_empty());
-        assert_eq!(requests[0].input_tokens, 7);
-        assert_eq!(requests[0].output_tokens, 3);
-        assert_eq!(requests[0].cache_read_tokens, 0);
-        assert!(requests[0].cache_write.is_none());
-        assert_eq!(requests[0].profiled_cache_write_tokens, 0);
-        assert_eq!(requests[0].organization_id, organization_id);
-        assert_eq!(requests[0].workspace_id, workspace_id);
-        assert_eq!(requests[0].api_key_id, api_key_id);
-        assert_eq!(requests[0].model_id, model_id);
+        assert_eq!(total_input(&requests[0]), 7);
+        assert_eq!(qty(&requests[0], Meter::OutputTokens), 3);
+        assert_eq!(qty(&requests[0], Meter::CachedInputTokens), 0);
         assert_eq!(
-            requests[0].provider_request_id.as_deref(),
-            Some("chat-usage-test")
-        );
-        assert_eq!(
-            requests[0].inference_id,
-            Some(hash_inference_id_to_uuid("chat-usage-test"))
-        );
-        assert_eq!(
-            requests[0].stop_reason,
-            Some(crate::usage::StopReason::ClientDisconnect)
+            requests[0].payload.stop_reason,
+            Some(cloud_platform_events::StopReason::ClientDisconnect)
         );
         let metrics = metrics_service.get_metrics();
         let estimate_metrics: Vec<_> = metrics
@@ -3327,14 +3662,12 @@ mod tests {
         assert!(!metrics
             .iter()
             .any(|metric| metric.name == METRIC_LATENCY_DECODING_TIME));
-        assert!(requests[0].avg_itl_ms.is_none());
+        assert!(requests[0].payload.itl_ms.is_none());
     }
 
     #[tokio::test]
     async fn stream_with_provider_usage_records_exact_usage() {
-        use crate::test_utils::CapturingUsageService;
-
-        let usage_service = Arc::new(CapturingUsageService::new());
+        let installed = install_sink(3);
         let metrics_service = Arc::new(CapturingMetricsService::new());
         let mut stream = terminal_test_stream(vec![
             Ok(usage_test_chunk(Some("hello"), None, None, None)),
@@ -3345,20 +3678,20 @@ mod tests {
                 Some(FinishReason::Stop),
             )),
         ]);
-        stream.usage_service = usage_service.clone();
+        attach(&mut stream, &installed);
         stream.metrics_service = metrics_service.clone();
         let _ = stream.by_ref().collect::<Vec<_>>().await;
         assert_eq!(stream.observed_chunk_count, 2);
         drop(stream);
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let requests = usage_service.get_requests();
+        let requests = installed.usage_records();
         assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].input_tokens, 37);
-        assert_eq!(requests[0].output_tokens, 11);
+        assert_eq!(total_input(&requests[0]), 37);
+        assert_eq!(qty(&requests[0], Meter::OutputTokens), 11);
         assert_eq!(
-            requests[0].stop_reason,
-            Some(crate::usage::StopReason::Stop)
+            requests[0].payload.stop_reason,
+            Some(cloud_platform_events::StopReason::Stop)
         );
         assert!(metrics_service.get_metrics().iter().any(|metric| {
             metric.name == METRIC_TOKENS_INPUT && matches!(metric.value, MetricValue::Count(37))
@@ -3378,9 +3711,7 @@ mod tests {
 
     #[tokio::test]
     async fn stream_usage_after_terminal_choice_records_exact_usage() {
-        use crate::test_utils::CapturingUsageService;
-
-        let usage_service = Arc::new(CapturingUsageService::new());
+        let installed = install_sink(3);
         let mut stream = terminal_test_stream(vec![
             Ok(usage_test_chunk(
                 Some("done"),
@@ -3395,119 +3726,127 @@ mod tests {
                 None,
             )),
         ]);
-        stream.usage_service = usage_service.clone();
+        attach(&mut stream, &installed);
         let _ = stream.collect::<Vec<_>>().await;
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let requests = usage_service.get_requests();
+        let requests = installed.usage_records();
         assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].input_tokens, 37);
-        assert_eq!(requests[0].output_tokens, 11);
+        assert_eq!(total_input(&requests[0]), 37);
+        assert_eq!(qty(&requests[0], Meter::OutputTokens), 11);
         assert_eq!(
-            requests[0].stop_reason,
-            Some(crate::usage::StopReason::Stop)
+            requests[0].payload.stop_reason,
+            Some(cloud_platform_events::StopReason::Stop)
         );
     }
 
     #[tokio::test]
     async fn incomplete_stream_multibyte_output_uses_utf8_bytes() {
-        use crate::test_utils::CapturingUsageService;
-
-        let usage_service = Arc::new(CapturingUsageService::new());
+        let installed = install_sink(3);
         let content = "你好世界";
         let mut stream =
             terminal_test_stream(vec![Ok(usage_test_chunk(Some(content), None, None, None))]);
-        stream.usage_service = usage_service.clone();
+        attach(&mut stream, &installed);
         assert!(stream.next().await.is_some());
         drop(stream);
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let requests = usage_service.get_requests();
+        let requests = installed.usage_records();
         assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].input_tokens, 7);
+        assert_eq!(total_input(&requests[0]), 7);
         assert_eq!(
-            requests[0].output_tokens,
-            estimate_tokens_from_bytes(content.len()) as i32
+            qty(&requests[0], Meter::OutputTokens),
+            estimate_tokens_from_bytes(content.len()) as u64
         );
         assert_eq!(
-            requests[0].stop_reason,
-            Some(crate::usage::StopReason::ClientDisconnect)
+            requests[0].payload.stop_reason,
+            Some(cloud_platform_events::StopReason::ClientDisconnect)
         );
     }
 
     #[tokio::test]
-    async fn stream_provider_error_after_content_records_no_usage() {
-        use crate::test_utils::CapturingUsageService;
-
-        let usage_service = Arc::new(CapturingUsageService::new());
+    async fn stream_provider_error_after_content_bills_the_input_estimate() {
+        let installed = install_sink(3);
         let mut stream = terminal_test_stream(vec![
             Ok(usage_test_chunk(Some("partial output"), None, None, None)),
             Err(inference_providers::CompletionError::CompletionError(
                 "provider failed".to_string(),
             )),
         ]);
-        stream.usage_service = usage_service.clone();
+        attach(&mut stream, &installed);
         assert!(stream.next().await.is_some());
         assert!(stream.next().await.unwrap().is_err());
         drop(stream);
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        assert!(usage_service.get_requests().is_empty());
+        // The provider had answered: the input estimate is billed whatever cut the stream.
+        let requests = installed.usage_records();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(total_input(&requests[0]), 7);
+        assert_eq!(
+            requests[0].payload.stop_reason,
+            Some(cloud_platform_events::StopReason::ProviderError)
+        );
     }
 
     #[tokio::test]
-    async fn incomplete_stream_estimate_kill_switch() {
-        use crate::test_utils::CapturingUsageService;
-
-        let usage_service = Arc::new(CapturingUsageService::new());
+    async fn incomplete_stream_estimate_kill_switch_keeps_the_input_estimate() {
+        let installed = install_sink(3);
         let mut stream =
             terminal_test_stream(vec![Ok(usage_test_chunk(Some("hello"), None, None, None))]);
-        stream.usage_service = usage_service.clone();
+        attach(&mut stream, &installed);
         stream.usage_estimate_incomplete_streams = false;
         assert!(stream.next().await.is_some());
         drop(stream);
         tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(usage_service.get_requests().is_empty());
+        // Only the output estimate is switched off: the input the provider took is billed.
+        let requests = installed.usage_records();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(total_input(&requests[0]), 7);
+        assert_eq!(qty(&requests[0], Meter::OutputTokens), 0);
     }
 
     #[tokio::test]
-    async fn stream_provider_error_after_role_only_chunk_records_no_usage() {
-        use crate::test_utils::CapturingUsageService;
-
-        let usage_service = Arc::new(CapturingUsageService::new());
+    async fn stream_provider_error_after_role_only_chunk_bills_the_input_estimate() {
+        let installed = install_sink(3);
         let mut stream = terminal_test_stream(vec![
             Ok(usage_test_chunk(None, None, None, None)),
             Err(inference_providers::CompletionError::CompletionError(
                 "provider failed".to_string(),
             )),
         ]);
-        stream.usage_service = usage_service.clone();
+        attach(&mut stream, &installed);
         assert!(stream.next().await.is_some());
         assert!(stream.next().await.unwrap().is_err());
         drop(stream);
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        assert!(usage_service.get_requests().is_empty());
+        // The provider had answered: the input estimate is billed whatever cut the stream.
+        let requests = installed.usage_records();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(total_input(&requests[0]), 7);
+        assert_eq!(
+            requests[0].payload.stop_reason,
+            Some(cloud_platform_events::StopReason::ProviderError)
+        );
     }
 
     #[tokio::test]
     async fn incomplete_stream_role_only_chunk_records_zero_output() {
-        use crate::test_utils::CapturingUsageService;
-
-        let usage_service = Arc::new(CapturingUsageService::new());
+        let installed = install_sink(3);
         let mut stream = terminal_test_stream(vec![Ok(usage_test_chunk(None, None, None, None))]);
-        stream.usage_service = usage_service.clone();
+        attach(&mut stream, &installed);
         assert!(stream.next().await.is_some());
         drop(stream);
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let requests = usage_service.get_requests();
+        let requests = installed.usage_records();
         assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].input_tokens, 7);
-        assert_eq!(requests[0].output_tokens, 0);
+        assert_eq!(total_input(&requests[0]), 7);
+        assert_eq!(qty(&requests[0], Meter::OutputTokens), 0);
         assert_eq!(
-            requests[0].stop_reason,
-            Some(crate::usage::StopReason::ClientDisconnect)
+            requests[0].payload.stop_reason,
+            Some(cloud_platform_events::StopReason::ClientDisconnect)
         );
     }
 
@@ -3550,9 +3889,7 @@ mod tests {
 
     #[tokio::test]
     async fn completed_stream_with_partial_start_usage_records_incomplete() {
-        use crate::test_utils::CapturingUsageService;
-
-        let usage_service = Arc::new(CapturingUsageService::new());
+        let installed = install_sink(3);
         let metrics_service = Arc::new(CapturingMetricsService::new());
         let mut stream = terminal_test_stream(vec![
             Ok(usage_test_chunk(
@@ -3563,18 +3900,18 @@ mod tests {
             )),
             Ok(usage_test_chunk(Some("hello world"), None, None, None)),
         ]);
-        stream.usage_service = usage_service.clone();
+        attach(&mut stream, &installed);
         stream.metrics_service = metrics_service.clone();
         let _ = stream.collect::<Vec<_>>().await;
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let requests = usage_service.get_requests();
+        let requests = installed.usage_records();
         assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].input_tokens, 42);
-        assert_eq!(requests[0].output_tokens, 2);
+        assert_eq!(total_input(&requests[0]), 42);
+        assert_eq!(qty(&requests[0], Meter::OutputTokens), 2);
         assert_eq!(
-            requests[0].stop_reason,
-            Some(crate::usage::StopReason::Incomplete)
+            requests[0].payload.stop_reason,
+            Some(cloud_platform_events::StopReason::Incomplete)
         );
         assert_eq!(
             metrics_service
@@ -3588,30 +3925,26 @@ mod tests {
 
     #[tokio::test]
     async fn incomplete_stream_completed_without_usage_records_incomplete() {
-        use crate::test_utils::CapturingUsageService;
-
-        let usage_service = Arc::new(CapturingUsageService::new());
+        let installed = install_sink(3);
         let mut stream =
             terminal_test_stream(vec![Ok(usage_test_chunk(Some("hello"), None, None, None))]);
-        stream.usage_service = usage_service.clone();
+        attach(&mut stream, &installed);
         let _ = stream.collect::<Vec<_>>().await;
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let requests = usage_service.get_requests();
+        let requests = installed.usage_records();
         assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].input_tokens, 7);
-        assert_eq!(requests[0].output_tokens, 1);
+        assert_eq!(total_input(&requests[0]), 7);
+        assert_eq!(qty(&requests[0], Meter::OutputTokens), 1);
         assert_eq!(
-            requests[0].stop_reason,
-            Some(crate::usage::StopReason::Incomplete)
+            requests[0].payload.stop_reason,
+            Some(cloud_platform_events::StopReason::Incomplete)
         );
     }
 
     #[tokio::test]
     async fn stream_tool_call_only_chunk_counts_output() {
-        use crate::test_utils::CapturingUsageService;
-
-        let usage_service = Arc::new(CapturingUsageService::new());
+        let installed = install_sink(3);
         let mut event = usage_test_chunk(None, None, None, None);
         if let Some(StreamChunk::Chat(chunk)) = &mut event.chunk {
             chunk.choices[0].delta.as_mut().unwrap().tool_calls =
@@ -3627,18 +3960,18 @@ mod tests {
                 }]);
         }
         let mut stream = terminal_test_stream(vec![Ok(event)]);
-        stream.usage_service = usage_service.clone();
+        attach(&mut stream, &installed);
         assert!(stream.next().await.is_some());
         drop(stream);
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let requests = usage_service.get_requests();
+        let requests = installed.usage_records();
         assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].input_tokens, 7);
-        assert_eq!(requests[0].output_tokens, 5);
+        assert_eq!(total_input(&requests[0]), 7);
+        assert_eq!(qty(&requests[0], Meter::OutputTokens), 5);
         assert_eq!(
-            requests[0].stop_reason,
-            Some(crate::usage::StopReason::ClientDisconnect)
+            requests[0].payload.stop_reason,
+            Some(cloud_platform_events::StopReason::ClientDisconnect)
         );
     }
 
@@ -3759,14 +4092,17 @@ mod tests {
 
     #[tokio::test]
     async fn stream_without_chat_chunks_records_no_usage() {
-        use crate::test_utils::CapturingUsageService;
-
-        let usage_service = Arc::new(CapturingUsageService::new());
+        let installed = install_sink(3);
         let mut stream = terminal_test_stream(vec![]);
-        stream.usage_service = usage_service.clone();
+        attach(&mut stream, &installed);
         let _ = stream.collect::<Vec<_>>().await;
         tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(usage_service.get_requests().is_empty());
+        // Nothing was billed: the request closes without a charge.
+        assert!(installed
+            .usage_records()
+            .iter()
+            .all(|record| record.payload.status
+                == cloud_platform_events::registry::UsageStatus::NotBilled));
     }
 
     #[test]
@@ -3783,9 +4119,7 @@ mod tests {
 
     #[tokio::test]
     async fn stream_with_partial_start_usage_estimates_output() {
-        use crate::test_utils::CapturingUsageService;
-
-        let usage_service = Arc::new(CapturingUsageService::new());
+        let installed = install_sink(3);
         let metrics_service = Arc::new(CapturingMetricsService::new());
         let mut stream = terminal_test_stream(vec![
             Ok(usage_test_chunk(
@@ -3796,23 +4130,23 @@ mod tests {
             )),
             Ok(usage_test_chunk(Some("hello world"), None, None, None)),
         ]);
-        stream.usage_service = usage_service.clone();
+        attach(&mut stream, &installed);
         stream.metrics_service = metrics_service.clone();
         assert!(stream.next().await.is_some());
         assert!(stream.next().await.is_some());
         drop(stream);
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let requests = usage_service.get_requests();
+        let requests = installed.usage_records();
         assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].input_tokens, 42);
-        assert_eq!(requests[0].output_tokens, 2);
-        assert_eq!(requests[0].cache_read_tokens, 30);
+        assert_eq!(total_input(&requests[0]), 42);
+        assert_eq!(qty(&requests[0], Meter::OutputTokens), 2);
+        assert_eq!(qty(&requests[0], Meter::CachedInputTokens), 30);
         assert_eq!(
-            requests[0].stop_reason,
-            Some(crate::usage::StopReason::ClientDisconnect)
+            requests[0].payload.stop_reason,
+            Some(cloud_platform_events::StopReason::ClientDisconnect)
         );
-        assert!(requests[0].avg_itl_ms.is_none());
+        assert!(requests[0].payload.itl_ms.is_none());
         assert_eq!(
             metrics_service
                 .get_metrics()
@@ -3825,9 +4159,7 @@ mod tests {
 
     #[tokio::test]
     async fn stream_with_partial_start_usage_and_final_usage_records_exact_usage() {
-        use crate::test_utils::CapturingUsageService;
-
-        let usage_service = Arc::new(CapturingUsageService::new());
+        let installed = install_sink(3);
         let metrics_service = Arc::new(CapturingMetricsService::new());
         let mut stream = terminal_test_stream(vec![
             Ok(usage_test_chunk(
@@ -3844,19 +4176,19 @@ mod tests {
                 Some(FinishReason::Stop),
             )),
         ]);
-        stream.usage_service = usage_service.clone();
+        attach(&mut stream, &installed);
         stream.metrics_service = metrics_service.clone();
         let _ = stream.by_ref().collect::<Vec<_>>().await;
         drop(stream);
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let requests = usage_service.get_requests();
+        let requests = installed.usage_records();
         assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].input_tokens, 42);
-        assert_eq!(requests[0].output_tokens, 11);
+        assert_eq!(total_input(&requests[0]), 42);
+        assert_eq!(qty(&requests[0], Meter::OutputTokens), 11);
         assert_eq!(
-            requests[0].stop_reason,
-            Some(crate::usage::StopReason::Stop)
+            requests[0].payload.stop_reason,
+            Some(cloud_platform_events::StopReason::Stop)
         );
         assert!(!metrics_service
             .get_metrics()
@@ -3866,9 +4198,7 @@ mod tests {
 
     #[tokio::test]
     async fn stream_with_partial_start_usage_kill_switch_keeps_provider_usage() {
-        use crate::test_utils::CapturingUsageService;
-
-        let usage_service = Arc::new(CapturingUsageService::new());
+        let installed = install_sink(3);
         let mut stream = terminal_test_stream(vec![
             Ok(usage_test_chunk(
                 None,
@@ -3878,22 +4208,21 @@ mod tests {
             )),
             Ok(usage_test_chunk(Some("hello world"), None, None, None)),
         ]);
-        stream.usage_service = usage_service.clone();
+        attach(&mut stream, &installed);
         stream.usage_estimate_incomplete_streams = false;
         assert!(stream.next().await.is_some());
         assert!(stream.next().await.is_some());
         drop(stream);
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let requests = usage_service.get_requests();
+        let requests = installed.usage_records();
         assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].input_tokens, 42);
-        assert_eq!(requests[0].output_tokens, 0);
+        assert_eq!(total_input(&requests[0]), 42);
+        assert_eq!(qty(&requests[0], Meter::OutputTokens), 0);
     }
 
     #[tokio::test]
     async fn interrupted_stream_bills_observed_usage_against_its_reservation() {
-        use crate::test_utils::CapturingUsageService;
         use crate::usage::StopReason;
 
         for reason in [
@@ -3901,7 +4230,7 @@ mod tests {
             StopReason::ProviderError,
             StopReason::ClientDisconnect,
         ] {
-            let usage = Arc::new(CapturingUsageService::new());
+            let installed = install_sink(3);
             let chunk = serde_json::from_value(serde_json::json!({
                 "id":"chat_partial", "object":"chat.completion.chunk", "created":0,
                 "model":"test-model", "choices":[],
@@ -3920,8 +4249,7 @@ mod tests {
                 )));
             }
             let mut stream = terminal_test_stream(events);
-            stream.usage_service = usage.clone();
-            let budget_id = stream.budget_id;
+            attach(&mut stream, &installed);
             assert!(stream.next().await.unwrap().is_ok());
             if reason != StopReason::ClientDisconnect {
                 while stream.next().await.is_some() {}
@@ -3929,21 +4257,24 @@ mod tests {
             drop(stream);
 
             tokio::time::timeout(Duration::from_secs(2), async {
-                while usage.get_requests().is_empty() {
+                while installed.usage_records().is_empty() {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             })
             .await
             .expect("observed usage must be billed even without a terminal event");
-            let records = usage.get_requests();
+            let records = installed.usage_records();
             assert_eq!(records.len(), 1);
             let recorded = &records[0];
-            assert_eq!(recorded.budget_id, budget_id);
-            assert_eq!(recorded.input_tokens, 10);
-            assert_eq!(recorded.output_tokens, 5);
-            assert_eq!(recorded.cache_read_tokens, 2);
-            assert_eq!(recorded.profiled_cache_write_tokens, 3);
-            assert_eq!(recorded.stop_reason, Some(reason));
+            assert_eq!(total_input(recorded), 10);
+            assert_eq!(qty(recorded, Meter::OutputTokens), 5);
+            assert_eq!(qty(recorded, Meter::CachedInputTokens), 2);
+            let expected = match reason {
+                StopReason::Incomplete => cloud_platform_events::StopReason::Incomplete,
+                StopReason::ProviderError => cloud_platform_events::StopReason::ProviderError,
+                _ => cloud_platform_events::StopReason::ClientDisconnect,
+            };
+            assert_eq!(recorded.payload.stop_reason, Some(expected));
         }
     }
 
@@ -4053,7 +4384,6 @@ mod tests {
     async fn test_intercept_stream_metrics() {
         let metrics_service = Arc::new(CapturingMetricsService::new());
         let attestation_service = Arc::new(MockAttestationService);
-        let usage_service = Arc::new(MockUsageService);
 
         let organization_id = Uuid::new_v4();
         let workspace_id = Uuid::new_v4();
@@ -4075,6 +4405,7 @@ mod tests {
                 prompt_token_ids: None,
                 system_fingerprint: None,
                 modality: None,
+                v4_frame_kind: None,
                 extra: Default::default(),
             })),
         };
@@ -4109,6 +4440,7 @@ mod tests {
                 prompt_token_ids: None,
                 system_fingerprint: None,
                 modality: None,
+                v4_frame_kind: None,
                 extra: Default::default(),
             })),
         };
@@ -4121,10 +4453,8 @@ mod tests {
         let mut intercept_stream = InterceptStream {
             inner: stream,
             attestation_service,
-            usage_service,
             metrics_service: metrics_service.clone(),
             request_id: Uuid::new_v4(),
-            budget_id: Some(Uuid::new_v4()),
             organization_id,
             workspace_id,
             api_key_id,
@@ -4149,7 +4479,12 @@ mod tests {
             last_chat_id: None,
             stream_completed: false,
             saw_upstream_done_marker: false,
+            is_e2ee_v4: false,
+            v4_saw_end: false,
+            v4_saw_abort: false,
             response_id: None,
+            usage_ticket: None,
+            model_name: "test-model".to_string(),
             last_finish_reason: None,
             last_error: None,
             state: StreamState::Streaming,
@@ -4161,6 +4496,7 @@ mod tests {
             provider_service_tier: None,
             latency_reporter: None,
             tracing_context: None,
+            caller_credential: None,
         };
 
         // Consume both provider chunks, then verify the usage dimensions captured
@@ -4259,10 +4595,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_intercept_stream_emits_cache_hit_metrics() {
-        use crate::test_utils::CapturingUsageService;
-
         let metrics_service = Arc::new(CapturingMetricsService::new());
-        let usage_service = Arc::new(CapturingUsageService::new());
+        let installed = install_sink(3);
         let now = Instant::now();
         // prompt=10, of which 7 were prefix-cache hits -> 70% hit rate.
         let usage_chunk = SSEEvent {
@@ -4295,6 +4629,7 @@ mod tests {
                 prompt_token_ids: None,
                 system_fingerprint: None,
                 modality: None,
+                v4_frame_kind: None,
                 extra: Default::default(),
             })),
         };
@@ -4302,11 +4637,9 @@ mod tests {
         let intercept_stream = InterceptStream {
             inner: stream,
             attestation_service: Arc::new(MockAttestationService),
-            usage_service: usage_service.clone(),
             metrics_service: metrics_service.clone(),
             request_id: Uuid::new_v4(),
-            budget_id: Some(Uuid::new_v4()),
-            organization_id: Uuid::new_v4(),
+            organization_id: crate::usage_sink::test_support::ORG,
             workspace_id: Uuid::new_v4(),
             api_key_id: Uuid::new_v4(),
             model_id: Uuid::new_v4(),
@@ -4330,7 +4663,12 @@ mod tests {
             last_chat_id: None,
             stream_completed: false,
             saw_upstream_done_marker: false,
+            is_e2ee_v4: false,
+            v4_saw_end: false,
+            v4_saw_abort: false,
             response_id: None,
+            usage_ticket: Some(crate::usage_sink::test_support::test_ticket(&installed)),
+            model_name: "test-model".to_string(),
             last_finish_reason: None,
             last_error: None,
             state: StreamState::Streaming,
@@ -4342,6 +4680,7 @@ mod tests {
             provider_service_tier: None,
             latency_reporter: None,
             tracing_context: None,
+            caller_credential: None,
         };
         let _ = intercept_stream.collect::<Vec<_>>().await;
         // Wait for the fire-and-forget usage/metrics task spawned in Drop to finish.
@@ -4362,24 +4701,17 @@ mod tests {
             MetricValue::Histogram(v) => assert!((v - 70.0).abs() < 1e-9, "hit rate = {v}"),
             _ => panic!("cache.hit_rate should be a histogram"),
         }
-        let requests = usage_service.get_requests();
+        let requests = installed.usage_records();
         assert_eq!(requests.len(), 1);
-        let cache_write = requests[0]
-            .cache_write
-            .expect("cache write should be billed");
-        assert_eq!(cache_write.tokens, 2);
-        assert_eq!(cache_write.cost_per_token, 125);
+        assert_eq!(qty(&requests[0], Meter::CacheWriteTokens), 2);
     }
 
     #[tokio::test]
     async fn test_intercept_stream_captures_ttft_and_itl() {
-        use crate::test_utils::CapturingUsageService;
-
         let metrics_service = Arc::new(CapturingMetricsService::new());
         let attestation_service = Arc::new(MockAttestationService);
-        let usage_service = Arc::new(CapturingUsageService::new());
+        let installed = install_sink(3);
 
-        let organization_id = Uuid::new_v4();
         let workspace_id = Uuid::new_v4();
         let api_key_id = Uuid::new_v4();
         let model_id = Uuid::new_v4();
@@ -4399,6 +4731,7 @@ mod tests {
                 prompt_token_ids: None,
                 system_fingerprint: None,
                 modality: None,
+                v4_frame_kind: None,
                 extra: Default::default(),
             })),
         };
@@ -4417,6 +4750,7 @@ mod tests {
                 prompt_token_ids: None,
                 system_fingerprint: None,
                 modality: None,
+                v4_frame_kind: None,
                 extra: Default::default(),
             })),
         };
@@ -4447,6 +4781,7 @@ mod tests {
                 service_tier: None,
                 prompt_token_ids: None,
                 modality: None,
+                v4_frame_kind: None,
                 system_fingerprint: None,
                 extra: Default::default(),
             })),
@@ -4464,11 +4799,9 @@ mod tests {
         let intercept_stream = InterceptStream {
             inner: stream,
             attestation_service,
-            usage_service: usage_service.clone(),
             metrics_service: metrics_service.clone(),
             request_id: Uuid::new_v4(),
-            budget_id: Some(Uuid::new_v4()),
-            organization_id,
+            organization_id: crate::usage_sink::test_support::ORG,
             workspace_id,
             api_key_id,
             model_id,
@@ -4492,7 +4825,12 @@ mod tests {
             last_chat_id: None,
             stream_completed: false,
             saw_upstream_done_marker: false,
+            is_e2ee_v4: false,
+            v4_saw_end: false,
+            v4_saw_abort: false,
             response_id: None,
+            usage_ticket: Some(crate::usage_sink::test_support::test_ticket(&installed)),
+            model_name: "test-model".to_string(),
             last_finish_reason: None,
             last_error: None,
             state: StreamState::Streaming,
@@ -4504,6 +4842,7 @@ mod tests {
             provider_service_tier: None,
             latency_reporter: None,
             tracing_context: None,
+            caller_credential: None,
         };
 
         // Consume the stream
@@ -4513,27 +4852,27 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
 
         // Verify usage was recorded with latency metrics
-        let requests = usage_service.get_requests();
+        let requests = installed.usage_records();
         assert_eq!(requests.len(), 1, "Expected exactly one usage request");
 
         let req = &requests[0];
-        assert_eq!(req.input_tokens, 10);
-        assert_eq!(req.output_tokens, 20);
+        assert_eq!(total_input(req), 10);
+        assert_eq!(qty(req, Meter::OutputTokens), 20);
 
         // TTFT should be captured (>= 50ms since we set start_time 50ms in the past)
         assert!(
-            req.ttft_ms.is_some(),
+            req.payload.ttft_ms.is_some(),
             "TTFT should be captured for streaming"
         );
         assert!(
-            req.ttft_ms.unwrap() >= 50,
+            req.payload.ttft_ms.unwrap() >= 50,
             "TTFT should be at least 50ms, got {:?}",
-            req.ttft_ms
+            req.payload.ttft_ms
         );
 
         // ITL should be captured (we had 2 chunks after first token)
         assert!(
-            req.avg_itl_ms.is_some(),
+            req.payload.itl_ms.is_some(),
             "avg_itl_ms should be captured for streaming with multiple chunks"
         );
     }
@@ -4550,13 +4889,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_intercept_stream_single_chunk_no_itl() {
-        use crate::test_utils::CapturingUsageService;
-
         let metrics_service = Arc::new(CapturingMetricsService::new());
         let attestation_service = Arc::new(MockAttestationService);
-        let usage_service = Arc::new(CapturingUsageService::new());
+        let installed = install_sink(3);
 
-        let organization_id = Uuid::new_v4();
         let workspace_id = Uuid::new_v4();
         let api_key_id = Uuid::new_v4();
         let model_id = Uuid::new_v4();
@@ -4588,6 +4924,7 @@ mod tests {
                 service_tier: None,
                 prompt_token_ids: None,
                 modality: None,
+                v4_frame_kind: None,
                 system_fingerprint: None,
                 extra: Default::default(),
             })),
@@ -4600,11 +4937,9 @@ mod tests {
         let intercept_stream = InterceptStream {
             inner: stream,
             attestation_service,
-            usage_service: usage_service.clone(),
             metrics_service: metrics_service.clone(),
             request_id: Uuid::new_v4(),
-            budget_id: Some(Uuid::new_v4()),
-            organization_id,
+            organization_id: crate::usage_sink::test_support::ORG,
             workspace_id,
             api_key_id,
             model_id,
@@ -4628,7 +4963,12 @@ mod tests {
             last_chat_id: None,
             stream_completed: false,
             saw_upstream_done_marker: false,
+            is_e2ee_v4: false,
+            v4_saw_end: false,
+            v4_saw_abort: false,
             response_id: None,
+            usage_ticket: Some(crate::usage_sink::test_support::test_ticket(&installed)),
+            model_name: "test-model".to_string(),
             last_finish_reason: None,
             last_error: None,
             state: StreamState::Streaming,
@@ -4640,164 +4980,23 @@ mod tests {
             provider_service_tier: None,
             latency_reporter: None,
             tracing_context: None,
+            caller_credential: None,
         };
 
         let _ = intercept_stream.collect::<Vec<_>>().await;
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let requests = usage_service.get_requests();
+        let requests = installed.usage_records();
         assert_eq!(requests.len(), 1);
 
         let req = &requests[0];
         // TTFT should still be captured
-        assert!(req.ttft_ms.is_some(), "TTFT should be captured");
+        assert!(req.payload.ttft_ms.is_some(), "TTFT should be captured");
         // ITL should be None since there's only one chunk (no inter-token gaps)
         assert!(
-            req.avg_itl_ms.is_none(),
+            req.payload.itl_ms.is_none(),
             "avg_itl_ms should be None for single chunk, got {:?}",
-            req.avg_itl_ms
-        );
-    }
-
-    #[tokio::test]
-    async fn test_concurrent_limit_state() {
-        let cache: Cache<(Uuid, Uuid), Arc<AtomicU32>> =
-            Cache::builder().max_capacity(1000).build();
-
-        let org_id = Uuid::new_v4();
-        let model_id = Uuid::new_v4();
-        let key = (org_id, model_id);
-        let limit: u32 = 3;
-
-        let mut counters = Vec::new();
-        for i in 0..3 {
-            let counter = cache
-                .get_with(key, async { Arc::new(AtomicU32::new(0)) })
-                .await;
-            loop {
-                let current = counter.load(Ordering::Acquire);
-                assert!(
-                    current < limit,
-                    "Request {} should be under limit, got count {}",
-                    i,
-                    current
-                );
-                if counter
-                    .compare_exchange_weak(
-                        current,
-                        current + 1,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    )
-                    .is_ok()
-                {
-                    break;
-                }
-            }
-            counters.push(counter);
-        }
-
-        // 4th request should be over limit
-        let counter = cache
-            .get_with(key, async { Arc::new(AtomicU32::new(0)) })
-            .await;
-        let current = counter.load(Ordering::Acquire);
-        assert!(
-            current >= limit,
-            "4th request should be over limit, got count {}",
-            current
-        );
-
-        // Release one slot
-        counters[0].fetch_sub(1, Ordering::Release);
-
-        // Now another request should succeed
-        let counter = cache
-            .get_with(key, async { Arc::new(AtomicU32::new(0)) })
-            .await;
-        let current = counter.load(Ordering::Acquire);
-        assert!(
-            current < limit,
-            "Request after release should succeed, got count {}",
-            current
-        );
-    }
-
-    #[tokio::test]
-    async fn test_concurrent_limit_different_orgs_and_models_independent() {
-        let cache: Cache<(Uuid, Uuid), Arc<AtomicU32>> =
-            Cache::builder().max_capacity(1000).build();
-
-        let org1 = Uuid::new_v4();
-        let org2 = Uuid::new_v4();
-        let model_a = Uuid::new_v4();
-        let model_b = Uuid::new_v4();
-
-        // Fill up org1 + model_a's limit
-        let counter1 = cache
-            .get_with((org1, model_a), async { Arc::new(AtomicU32::new(0)) })
-            .await;
-        counter1.fetch_add(64, Ordering::AcqRel);
-
-        // org1 + model_b should still be able to make requests (different model)
-        let counter2 = cache
-            .get_with((org1, model_b), async { Arc::new(AtomicU32::new(0)) })
-            .await;
-        let current = counter2.load(Ordering::Acquire);
-        assert_eq!(
-            current, 0,
-            "org1+model_b should start at 0, got {}",
-            current
-        );
-
-        // org2 + model_a should still be able to make requests (different org)
-        let counter3 = cache
-            .get_with((org2, model_a), async { Arc::new(AtomicU32::new(0)) })
-            .await;
-        let current = counter3.load(Ordering::Acquire);
-        assert_eq!(
-            current, 0,
-            "org2+model_a should start at 0, got {}",
-            current
-        );
-    }
-
-    /// Mirrors the cache shape used by `CompletionServiceImpl::org_concurrent_limits`
-    /// and `get_org_concurrent_limit`: `moka::future::Cache<Uuid, u32>` populated
-    /// via `get_with` (load-on-miss with the closure return becoming the cached
-    /// value). Asserts that `Cache::invalidate(&key)` forces the next `get_with`
-    /// call to re-run its loader — which is exactly the contract
-    /// `invalidate_org_concurrent_limit` relies on for admin PATCHes to take
-    /// effect immediately instead of waiting for the 5-minute TTL.
-    #[tokio::test]
-    async fn test_org_concurrent_limit_cache_invalidates() {
-        let cache: Cache<Uuid, u32> = Cache::builder()
-            .time_to_live(Duration::from_secs(ORG_LIMIT_CACHE_TTL_SECS))
-            .max_capacity(10_000)
-            .build();
-
-        let org_id = Uuid::new_v4();
-
-        // First load: repo returns 64 (default).
-        let v = cache.get_with(org_id, async { 64u32 }).await;
-        assert_eq!(v, 64);
-
-        // Second call with a different loader return — should still hit the
-        // cached 64 because the entry is alive.
-        let v = cache.get_with(org_id, async { 2u32 }).await;
-        assert_eq!(
-            v, 64,
-            "stale cached value should survive without invalidate"
-        );
-
-        // Simulate admin PATCH writing a new limit to the DB and the service
-        // invalidating the cache. After this, the next get_with must re-load.
-        cache.invalidate(&org_id).await;
-
-        let v = cache.get_with(org_id, async { 2u32 }).await;
-        assert_eq!(
-            v, 2,
-            "after invalidate, next get_with should run the loader and pick up the new value"
+            req.payload.itl_ms
         );
     }
 
@@ -4809,7 +5008,6 @@ mod tests {
         {
             let metrics_service = Arc::new(CapturingMetricsService::new());
             let attestation_service = Arc::new(MockAttestationService);
-            let usage_service = Arc::new(MockUsageService);
 
             let stream =
                 stream::iter::<Vec<Result<SSEEvent, inference_providers::CompletionError>>>(vec![]);
@@ -4817,10 +5015,8 @@ mod tests {
             let _intercept_stream = InterceptStream {
                 inner: stream,
                 attestation_service,
-                usage_service,
                 metrics_service,
                 request_id: Uuid::new_v4(),
-                budget_id: Some(Uuid::new_v4()),
                 organization_id: Uuid::new_v4(),
                 workspace_id: Uuid::new_v4(),
                 api_key_id: Uuid::new_v4(),
@@ -4845,7 +5041,12 @@ mod tests {
                 last_chat_id: None,
                 stream_completed: false,
                 saw_upstream_done_marker: false,
+                is_e2ee_v4: false,
+                v4_saw_end: false,
+                v4_saw_abort: false,
                 response_id: None,
+                usage_ticket: None,
+                model_name: "test-model".to_string(),
                 last_finish_reason: None,
                 last_error: None,
                 state: StreamState::Streaming,
@@ -4857,6 +5058,7 @@ mod tests {
                 provider_service_tier: None,
                 latency_reporter: None,
                 tracing_context: None,
+                caller_credential: None,
             };
             // InterceptStream goes out of scope here and Drop is called
         }
@@ -4914,6 +5116,47 @@ mod tests {
     // ============================================
     // vLLM error mapping tests (is_external: false)
     // ============================================
+
+    #[test]
+    fn ephemeral_replica_unavailable_survives_service_error_mapping() {
+        for status_code in [429, 503] {
+            let error = inference_providers::CompletionError::HttpError {
+                status_code,
+                message:
+                    inference_providers::attested::nearai::ephemeral::EPHEMERAL_REPLICA_UNAVAILABLE
+                        .into(),
+                is_external: false,
+            };
+            let mapped = CompletionServiceImpl::map_provider_error(
+                "test-model",
+                &error,
+                "test",
+                Uuid::nil(),
+            );
+            assert!(
+                matches!(mapped, ports::CompletionError::ProviderError {status_code: actual, message}
+                if actual == status_code && message == "ephemeral_replica_unavailable")
+            );
+        }
+    }
+
+    #[test]
+    fn provider_error_mapping_replaces_python_object_reprs() {
+        for status_code in [400, 404, 413, 415, 422] {
+            let error = inference_providers::CompletionError::HttpError {
+                status_code,
+                message: "Invalid data <Buffer object at 0x7f1234567890>".into(),
+                is_external: false,
+            };
+            let result = CompletionServiceImpl::map_provider_error(
+                "test-model",
+                &error,
+                "test",
+                Uuid::nil(),
+            );
+            assert!(result.to_string().ends_with("Invalid data <object>"));
+        }
+    }
 
     #[test]
     fn test_map_provider_error_400_preserves_message() {
@@ -4995,6 +5238,30 @@ mod tests {
                 assert!(
                     !message.contains("10.0.0.1"),
                     "Should not expose internal IPs"
+                );
+            }
+            other => panic!("Expected ProviderError, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_map_provider_error_407_masks_auth_details() {
+        let error = inference_providers::CompletionError::HttpError {
+            status_code: 407,
+            message: "Proxy authentication required for 10.0.0.1".to_string(),
+            is_external: false,
+        };
+        let result =
+            CompletionServiceImpl::map_provider_error("test-model", &error, "test", Uuid::nil());
+        match result {
+            ports::CompletionError::ProviderError {
+                status_code,
+                message,
+            } => {
+                assert_eq!(status_code, 500, "Proxy auth errors should map to 500");
+                assert_eq!(
+                    message,
+                    "The model is currently unavailable. Please try again later."
                 );
             }
             other => panic!("Expected ProviderError, got {:?}", other),
@@ -5216,7 +5483,7 @@ mod tests {
         // that URL-redaction would strip.
         let error = inference_providers::CompletionError::ClientMediaError(
             "HTTP error 500: 404, message='Not Found', url='https://x/y.jpg': \
-             cannot identify image file <_io.BytesIO>"
+             cannot identify image file <Buffer>"
                 .to_string(),
         );
         let result =
@@ -5224,7 +5491,7 @@ mod tests {
         match result {
             ports::CompletionError::InvalidParams(out) => {
                 assert!(
-                    !out.contains("BytesIO") && !out.contains("http") && !out.contains("y.jpg"),
+                    !out.contains("Buffer") && !out.contains("http") && !out.contains("y.jpg"),
                     "must not echo carried provider body, got: {}",
                     out
                 );
@@ -5390,6 +5657,7 @@ mod tests {
             modalities: None,
             original_request: None,
             upstream_cache_salt: None,
+            raw_body: None,
             extra: std::collections::HashMap::new(),
         }
     }
@@ -5441,6 +5709,108 @@ mod tests {
             is_listed: true,
             created_at: jiff::Timestamp::now(),
         }
+    }
+
+    #[test]
+    fn only_complete_unambiguous_tool_results_follow_call_order() {
+        use serde_json::json;
+        let assistant = |ids: &[&str]| {
+            json!({"role":"assistant","tool_calls":ids.iter().map(|id|
+            json!({"id":id,"type":"function","function":{"name":"read","arguments":"{}"}})
+        ).collect::<Vec<_>>()})
+        };
+        let result = |id| json!({"role":"tool","tool_call_id":id,"content":id});
+        let user = json!({"role":"user","content":"continue"});
+        let history = json!([
+            assistant(&["a", "b"]),
+            result("b"),
+            result("a"),
+            assistant(&["a", "b"]),
+            result("b"),
+            result("b"),
+            assistant(&["a", "b"]),
+            result("b"),
+            result("unknown"),
+            assistant(&["a", "a"]),
+            result("a"),
+            result("b"),
+            assistant(&["", "b"]),
+            result("b"),
+            result(""),
+            assistant(&["a", "b"]),
+            result("b"),
+            user,
+            result("a"),
+            assistant(&["b", "a"]),
+            result("a"),
+            result("b")
+        ]);
+        let mut messages: Vec<ChatMessage> = serde_json::from_value(history.clone()).unwrap();
+        let completion_messages: Vec<ports::CompletionMessage> = messages
+            .iter()
+            .map(|msg| ports::CompletionMessage {
+                role: match msg.role {
+                    inference_providers::MessageRole::System => "system",
+                    inference_providers::MessageRole::User => "user",
+                    inference_providers::MessageRole::Assistant => "assistant",
+                    inference_providers::MessageRole::Tool => "tool",
+                }
+                .to_string(),
+                content: msg.content.clone().unwrap_or(serde_json::Value::Null),
+                tool_call_id: msg.tool_call_id.clone(),
+                tool_calls: msg.tool_calls.as_ref().map(|calls| {
+                    calls
+                        .iter()
+                        .map(|tc| ports::CompletionToolCall {
+                            id: tc.id.clone().unwrap_or_default(),
+                            name: tc.function.name.clone().unwrap_or_default(),
+                            arguments: tc.function.arguments.clone().unwrap_or_default(),
+                            thought_signature: tc.thought_signature.clone(),
+                        })
+                        .collect()
+                }),
+                reasoning_content: msg.reasoning_content.clone(),
+            })
+            .collect();
+        assert!(CompletionServiceImpl::will_reorder_tool_results(
+            &completion_messages
+        ));
+        assert!(tool_results::match_call_order(&mut messages));
+        let mut expected = history.as_array().unwrap().clone();
+        expected.swap(1, 2);
+        let last = expected.len() - 1;
+        expected.swap(last - 1, last);
+        assert_eq!(serde_json::to_value(&messages).unwrap(), json!(expected));
+        assert!(!tool_results::match_call_order(&mut messages));
+        let ordered_completion_messages: Vec<ports::CompletionMessage> = messages
+            .iter()
+            .map(|msg| ports::CompletionMessage {
+                role: match msg.role {
+                    inference_providers::MessageRole::System => "system",
+                    inference_providers::MessageRole::User => "user",
+                    inference_providers::MessageRole::Assistant => "assistant",
+                    inference_providers::MessageRole::Tool => "tool",
+                }
+                .to_string(),
+                content: msg.content.clone().unwrap_or(serde_json::Value::Null),
+                tool_call_id: msg.tool_call_id.clone(),
+                tool_calls: msg.tool_calls.as_ref().map(|calls| {
+                    calls
+                        .iter()
+                        .map(|tc| ports::CompletionToolCall {
+                            id: tc.id.clone().unwrap_or_default(),
+                            name: tc.function.name.clone().unwrap_or_default(),
+                            arguments: tc.function.arguments.clone().unwrap_or_default(),
+                            thought_signature: tc.thought_signature.clone(),
+                        })
+                        .collect()
+                }),
+                reasoning_content: msg.reasoning_content.clone(),
+            })
+            .collect();
+        assert!(!CompletionServiceImpl::will_reorder_tool_results(
+            &ordered_completion_messages
+        ));
     }
 
     #[test]
@@ -5884,11 +6254,12 @@ mod tests {
             let mut params = minimal_chat_params();
             insert_legacy_keys(&mut params);
 
-            CompletionServiceImpl::apply_placement_affinity(
+            CompletionServiceImpl::apply_chat_affinity(
                 &mut params,
                 Uuid::new_v4(),
                 None,
                 secret,
+                None,
             );
 
             assert_no_legacy_keys(&params);
@@ -5900,11 +6271,12 @@ mod tests {
         let mut params = minimal_chat_params();
         insert_legacy_keys(&mut params);
 
-        CompletionServiceImpl::apply_placement_affinity(
+        CompletionServiceImpl::apply_chat_affinity(
             &mut params,
             Uuid::new_v4(),
             None,
             Some(APPLY_AFFINITY_SECRET),
+            None,
         );
 
         assert!(
@@ -5929,7 +6301,7 @@ mod tests {
             .extra
             .insert("some_other_field".to_string(), serde_json::json!("kept"));
 
-        CompletionServiceImpl::apply_placement_affinity(&mut params, Uuid::new_v4(), None, None);
+        CompletionServiceImpl::apply_chat_affinity(&mut params, Uuid::new_v4(), None, None, None);
 
         assert_eq!(
             params.extra.get("some_other_field"),
@@ -5958,11 +6330,12 @@ mod tests {
             .unwrap();
         insert_legacy_keys(&mut params);
 
-        CompletionServiceImpl::apply_placement_affinity(
+        CompletionServiceImpl::apply_chat_affinity(
             &mut params,
             Uuid::new_v4(),
             None,
             Some(APPLY_AFFINITY_SECRET),
+            None,
         );
 
         assert!(
@@ -5984,11 +6357,12 @@ mod tests {
             serde_json::json!("some-model-pub-key"),
         );
 
-        CompletionServiceImpl::apply_placement_affinity(
+        CompletionServiceImpl::apply_chat_affinity(
             &mut params,
             Uuid::new_v4(),
             None,
             Some(APPLY_AFFINITY_SECRET),
+            None,
         );
 
         assert!(
@@ -6008,17 +6382,81 @@ mod tests {
             serde_json::json!("some-client-pub-key"),
         );
 
-        CompletionServiceImpl::apply_placement_affinity(
+        CompletionServiceImpl::apply_chat_affinity(
             &mut params,
             Uuid::new_v4(),
             None,
             Some(APPLY_AFFINITY_SECRET),
+            None,
         );
 
         assert!(
             params.placement.affinity.is_none(),
             "client_pub_key alone must be treated as E2EE, suppressing the prefix source"
         );
+    }
+
+    #[test]
+    fn encrypted_chat_derives_legacy_session_affinity_without_placement() {
+        use crate::common::encryption_headers::{
+            CLIENT_PUB_KEY, ENCRYPTION_VERSION, MODEL_PUB_KEY,
+        };
+
+        let organization_id = Uuid::from_u128(1);
+        let legacy_secret = affinity::legacy_session_secret_from(b"test-key-material");
+        let mut expected_route_key = None;
+        for version in [None, Some("1"), Some("2"), Some("3"), Some("4")] {
+            let mut params = minimal_chat_params();
+            if let Some(version) = version {
+                params
+                    .extra
+                    .insert(ENCRYPTION_VERSION.into(), version.into());
+            } else {
+                params
+                    .extra
+                    .insert(CLIENT_PUB_KEY.into(), "test-client-key".into());
+            }
+
+            CompletionServiceImpl::apply_chat_affinity(
+                &mut params,
+                organization_id,
+                Some("test-session"),
+                None,
+                Some(legacy_secret),
+            );
+
+            assert!(params.placement.affinity.is_none());
+            let route_key = params
+                .placement
+                .legacy_session_affinity
+                .unwrap()
+                .legacy_route_key();
+            assert_eq!(route_key, *expected_route_key.get_or_insert(route_key));
+        }
+
+        let mut plaintext = minimal_chat_params();
+        plaintext
+            .extra
+            .insert(MODEL_PUB_KEY.into(), "test-model-key".into());
+        let mut encrypted_without_hint = minimal_chat_params();
+        encrypted_without_hint
+            .extra
+            .insert(ENCRYPTION_VERSION.into(), "4".into());
+
+        for (mut params, hint) in [
+            (plaintext, Some("test-session")),
+            (encrypted_without_hint, None),
+        ] {
+            CompletionServiceImpl::apply_chat_affinity(
+                &mut params,
+                organization_id,
+                hint,
+                None,
+                Some(legacy_secret),
+            );
+
+            assert!(params.placement.legacy_session_affinity.is_none());
+        }
     }
 
     #[test]
@@ -6040,6 +6478,253 @@ mod tests {
 
         let empty = std::collections::HashMap::new();
         assert!(!CompletionServiceImpl::extra_is_e2ee(&empty));
+    }
+
+    struct SpyAttestationService {
+        stored_stream_ids: std::sync::Mutex<Vec<String>>,
+        released_pin_ids: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl SpyAttestationService {
+        fn new() -> Self {
+            Self {
+                stored_stream_ids: std::sync::Mutex::new(Vec::new()),
+                released_pin_ids: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::attestation::ports::AttestationServiceTrait for SpyAttestationService {
+        async fn get_chat_signature(
+            &self,
+            _chat_id: &str,
+            _signing_algo: Option<String>,
+        ) -> Result<crate::attestation::SignatureLookupResult, crate::attestation::AttestationError>
+        {
+            Err(crate::attestation::AttestationError::InternalError(
+                "unused".to_string(),
+            ))
+        }
+
+        async fn store_chat_signature_from_provider(
+            &self,
+            _owner: crate::attestation::SignatureOwner,
+            chat_id: &str,
+        ) -> Result<(), crate::attestation::AttestationError> {
+            self.stored_stream_ids
+                .lock()
+                .unwrap()
+                .push(chat_id.to_string());
+            Ok(())
+        }
+
+        async fn release_chat_signature_pin(&self, chat_id: &str) {
+            self.released_pin_ids
+                .lock()
+                .unwrap()
+                .push(chat_id.to_string());
+        }
+
+        async fn store_chat_signature(
+            &self,
+            _owner: crate::attestation::SignatureOwner,
+            _chat_id: &str,
+            _request_hash: String,
+            _response_hash: String,
+        ) -> Result<(), crate::attestation::AttestationError> {
+            Ok(())
+        }
+
+        async fn store_response_signature(
+            &self,
+            _owner: crate::attestation::SignatureOwner,
+            _response_id: &str,
+            _request_hash: String,
+            _response_hash: String,
+        ) -> Result<(), crate::attestation::AttestationError> {
+            Ok(())
+        }
+
+        async fn get_attestation_report(
+            &self,
+            _model: Option<String>,
+            _signing_algo: Option<String>,
+            _nonce: Option<String>,
+            _signing_address: Option<String>,
+            _include_tls_fingerprint: bool,
+            _provider_filter: Option<inference_providers::ProviderFilter>,
+            _caller: crate::models::ModelCaller,
+        ) -> Result<
+            crate::attestation::models::AttestationReport,
+            crate::attestation::AttestationError,
+        > {
+            Err(crate::attestation::AttestationError::InternalError(
+                "unused".to_string(),
+            ))
+        }
+
+        async fn get_ita_attestation_token(
+            &self,
+            _query: crate::attestation::ita::ItaTokenQuery,
+        ) -> Result<crate::attestation::ita::ItaTokenResponse, crate::attestation::AttestationError>
+        {
+            Err(crate::attestation::AttestationError::InternalError(
+                "unused".to_string(),
+            ))
+        }
+    }
+
+    fn v4_sse_chunk(
+        id: &str,
+        kind: inference_providers::V4SseFrameKind,
+        usage: Option<TokenUsage>,
+    ) -> SSEEvent {
+        let mut extra = std::collections::HashMap::new();
+        let field = match kind {
+            inference_providers::V4SseFrameKind::Event => "encrypted_event",
+            inference_providers::V4SseFrameKind::End => "encrypted_end",
+            inference_providers::V4SseFrameKind::Abort => "encrypted_abort",
+        };
+        extra.insert(field.to_string(), serde_json::json!("aabb"));
+        SSEEvent {
+            raw_bytes: Bytes::from_static(b"data: {}\n"),
+            raw_passthrough: true,
+            chunk: Some(StreamChunk::Chat(ChatCompletionChunk {
+                id: id.to_string(),
+                object: "chat.completion.chunk".to_string(),
+                created: 1,
+                model: "test-model".to_string(),
+                choices: vec![],
+                usage,
+                service_tier: None,
+                prompt_token_ids: None,
+                system_fingerprint: None,
+                modality: None,
+                v4_frame_kind: Some(kind),
+                extra,
+            })),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_intercept_stream_v4_end_stores_signature_and_records_stop() {
+        let installed = install_sink(3);
+        let attestation = Arc::new(SpyAttestationService::new());
+        let mut stream = terminal_test_stream(vec![
+            Ok(v4_sse_chunk(
+                "chat-v4-ok",
+                inference_providers::V4SseFrameKind::Event,
+                None,
+            )),
+            Ok(v4_sse_chunk(
+                "chat-v4-ok",
+                inference_providers::V4SseFrameKind::End,
+                Some(TokenUsage::new(5, 3)),
+            )),
+            Ok(terminal_control_event(b"data: [DONE]\n")),
+            Ok(terminal_control_event(b"\n")),
+        ]);
+        attach(&mut stream, &installed);
+        stream.attestation_service = attestation.clone();
+        stream.attestation_supported = true;
+        stream.is_e2ee_v4 = true;
+
+        let items: Vec<_> = stream.collect().await;
+        assert!(items.iter().all(Result::is_ok));
+
+        let recorded = installed.published().await;
+        assert_eq!(
+            recorded[0].payload.stop_reason,
+            Some(cloud_platform_events::StopReason::Stop)
+        );
+        assert_eq!(
+            attestation.stored_stream_ids.lock().unwrap().as_slice(),
+            &["chat-v4-ok".to_string()]
+        );
+        assert!(attestation.released_pin_ids.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_intercept_stream_v4_abort_skips_signature_and_records_provider_error() {
+        let installed = install_sink(3);
+        let attestation = Arc::new(SpyAttestationService::new());
+        let mut stream = terminal_test_stream(vec![
+            Ok(v4_sse_chunk(
+                "chat-v4-abort",
+                inference_providers::V4SseFrameKind::Event,
+                None,
+            )),
+            Ok(v4_sse_chunk(
+                "chat-v4-abort",
+                inference_providers::V4SseFrameKind::Abort,
+                Some(TokenUsage::new(5, 1)),
+            )),
+            Ok(terminal_control_event(b"data: [DONE]\n")),
+            Ok(terminal_control_event(b"\n")),
+        ]);
+        attach(&mut stream, &installed);
+        stream.attestation_service = attestation.clone();
+        stream.attestation_supported = true;
+        stream.is_e2ee_v4 = true;
+
+        let items: Vec<_> = stream.collect().await;
+        assert!(items.iter().all(Result::is_ok));
+
+        let recorded = installed.published().await;
+        assert_eq!(
+            recorded[0].payload.stop_reason,
+            Some(cloud_platform_events::StopReason::ProviderError)
+        );
+        assert!(
+            attestation.stored_stream_ids.lock().unwrap().is_empty(),
+            "aborted v4 stream must not fetch/store provider signature"
+        );
+        assert_eq!(
+            attestation.released_pin_ids.lock().unwrap().as_slice(),
+            &["chat-v4-abort".to_string()],
+            "aborted v4 stream must release signature routing pin"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_intercept_stream_v4_done_without_encrypted_end_releases_pin_and_keeps_usage() {
+        let installed = install_sink(3);
+        let attestation = Arc::new(SpyAttestationService::new());
+        let mut stream = terminal_test_stream(vec![
+            Ok(v4_sse_chunk(
+                "chat-v4-missing-end",
+                inference_providers::V4SseFrameKind::Event,
+                Some(TokenUsage::new(11, 4)),
+            )),
+            Ok(terminal_control_event(b"data: [DONE]\n")),
+            Ok(terminal_control_event(b"\n")),
+        ]);
+        attach(&mut stream, &installed);
+        stream.attestation_service = attestation.clone();
+        stream.attestation_supported = true;
+        stream.is_e2ee_v4 = true;
+
+        let items: Vec<_> = stream.collect().await;
+        assert!(items.iter().all(Result::is_ok));
+
+        let recorded = installed.published().await;
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(total_input(&recorded[0]), 11);
+        assert_eq!(qty(&recorded[0], Meter::OutputTokens), 4);
+        assert_eq!(
+            recorded[0].payload.stop_reason,
+            Some(cloud_platform_events::StopReason::Incomplete)
+        );
+        assert!(
+            attestation.stored_stream_ids.lock().unwrap().is_empty(),
+            "v4 stream ending with bare [DONE] without encrypted_end must not fetch receipt"
+        );
+        assert_eq!(
+            attestation.released_pin_ids.lock().unwrap().as_slice(),
+            &["chat-v4-missing-end".to_string()],
+            "v4 stream ending without encrypted_end must release signature routing pin"
+        );
     }
 }
 

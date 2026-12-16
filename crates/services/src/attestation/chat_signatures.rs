@@ -35,14 +35,16 @@ impl AttestationService {
     /// it. When there is none and the in-memory serving provider for `chat_id`
     /// is known not to support per-response signatures, the result is
     /// [`SignatureLookupResult::Unavailable`] with [`SIGNATURE_UNSUPPORTED`].
-    /// Otherwise a usage row of `owner` (the caller) for
-    /// `chat_id` that ended with a client disconnect gives
+    /// Otherwise, when the repository reports that the caller's own stream for
+    /// `chat_id` ended with a client disconnect
+    /// ([`AttestationError::StreamDisconnected`], decided by the platform from
+    /// the caller's key), the result is
     /// [`SignatureLookupResult::Unavailable`] with [`STREAM_DISCONNECTED`].
-    /// Another owner's disconnect is not reported: the miss is the same
-    /// `SignatureNotFound`, with no reason attached.
+    /// Any other miss, including another owner's disconnect, is the same
+    /// `SignatureNotFound`, with no reason attached. A repository failure is
+    /// returned as it is, never reported as a miss.
     pub(in crate::attestation) async fn get_chat_signature_impl(
         &self,
-        owner: SignatureOwner,
         chat_id: &str,
         signing_algo: Option<String>,
     ) -> Result<SignatureLookupResult, AttestationError> {
@@ -56,19 +58,22 @@ impl AttestationService {
             .await
         {
             Ok(signature) => Ok(SignatureLookupResult::Found(signature)),
-            Err(not_found @ AttestationError::SignatureNotFound(_)) => {
+            Err(
+                miss @ (AttestationError::SignatureNotFound(_)
+                | AttestationError::StreamDisconnected),
+            ) => {
                 if self.serving_provider_lacks_signatures(chat_id).await {
                     Ok(SignatureLookupResult::Unavailable {
                         error_code: SIGNATURE_UNSUPPORTED.to_string(),
                         message: SIGNATURE_UNSUPPORTED_MESSAGE.to_string(),
                     })
-                } else if self.owner_stream_disconnected(owner, chat_id).await {
+                } else if matches!(miss, AttestationError::StreamDisconnected) {
                     Ok(SignatureLookupResult::Unavailable {
                         error_code: STREAM_DISCONNECTED.to_string(),
                         message: STREAM_DISCONNECTED_MESSAGE.to_string(),
                     })
                 } else {
-                    Err(not_found)
+                    Err(miss)
                 }
             }
             Err(error) => Err(error),
@@ -82,28 +87,6 @@ impl AttestationService {
             .get_provider_by_chat_id(chat_id)
             .await
             .is_some_and(|provider| !provider.supports_chat_signatures())
-    }
-
-    /// Whether `owner` has a usage row for `chat_id` that ended with a client
-    /// disconnect. A lookup failure answers `false`, so the caller reports the
-    /// signature as not found.
-    async fn owner_stream_disconnected(&self, owner: SignatureOwner, chat_id: &str) -> bool {
-        match self
-            .usage_repository
-            .has_client_disconnect_usage(owner.organization_id, owner.workspace_id, chat_id)
-            .await
-        {
-            Ok(disconnected) => disconnected,
-            Err(_) => {
-                tracing::warn!(
-                    organization_id = %owner.organization_id,
-                    workspace_id = %owner.workspace_id,
-                    error_kind = "usage_lookup_failed",
-                    "Failed to check stop reason for a missing signature"
-                );
-                false
-            }
-        }
     }
 
     pub(in crate::attestation) async fn store_chat_signature_from_provider_impl(
@@ -130,6 +113,13 @@ impl AttestationService {
             return Ok(());
         }
 
+        // With no caller deadline the fetch is bounded by the provider client's own
+        // configured timeout (no new number); a stream passes its own deadline.
+        let fetch_deadline = fetch_deadline.or_else(|| {
+            provider
+                .signature_fetch_timeout()
+                .map(|timeout| tokio::time::Instant::now() + timeout)
+        });
         let environment = get_environment();
         let env_tag = format!("{TAG_ENVIRONMENT}:{environment}");
         // Fetch both algorithms independently. A slow or unavailable legacy
@@ -157,11 +147,12 @@ impl AttestationService {
                 (algo, result)
             }
         };
-        let (ecdsa, ed25519) = tokio::join!(fetch_signature("ecdsa"), fetch_signature("ed25519"));
-
-        let mut signatures = Vec::with_capacity(2);
+        let algorithms = provider.chat_signature_algorithms(chat_id);
+        let fetched =
+            futures::future::join_all(algorithms.iter().copied().map(fetch_signature)).await;
+        let mut signatures = Vec::with_capacity(algorithms.len());
         let mut fetch_error = None;
-        for (algo, result) in [ecdsa, ed25519] {
+        for (algo, result) in fetched {
             match result {
                 Ok(provider_signature) => signatures.push(ChatSignature {
                     text: provider_signature.text,

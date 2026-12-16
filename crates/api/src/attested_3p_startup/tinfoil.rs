@@ -1,37 +1,34 @@
-//! Tinfoil attested backup: startup preflight, per-model registration and the
-//! metrics sampler. Shared ordering and reservation live in the parent module.
+//! Tinfoil attested provider: lazy session setup, per-row provider
+//! construction and the metrics sampler. Which models are served comes from
+//! catalog rows (see the parent module).
 
-use super::ensure_attested_3p_catalog_row;
-use config::{AttestedThirdPartyModelEntry, ExternalProvidersConfig};
-use database::repositories::ModelRepository;
+use config::ExternalProvidersConfig;
 use inference_providers::attested::tinfoil::verifier_port::{PinSource, TinfoilVerifyError};
 use inference_providers::attested::tinfoil::{self as tinfoil_provider, TinfoilRouterSession};
 use inference_providers::ProviderSource;
 use services::attestation::tinfoil_pins::TinfoilPins;
 use services::attestation::tinfoil_trust::TinfoilTrustHandle;
-use services::inference_provider_pool::InferenceProviderPool;
 use services::metrics::{consts, MetricsServiceTrait};
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, RwLock};
 
-/// Why Tinfoil registration is skipped before any network work (fail-closed:
-/// the canonical ids stay reserved with no provider, so requests 404/503).
+/// `(canonical id, upstream slug)` pairs the metrics sampler reports on.
+pub(super) type SharedModels = Arc<RwLock<Vec<(String, String)>>>;
+
+/// Why Tinfoil cannot be set up at all (fail-closed: no Tinfoil row is served).
 #[derive(Debug, PartialEq, Eq)]
 enum TinfoilSkip {
-    NoModels,
     NoKey,
     /// The compiled pins failed to parse (reason is a config/parse error, not sensitive).
     PinsInvalid(String),
 }
 
-/// Decide whether Tinfoil can be registered at all. Pure so every skip branch
-/// is unit-testable without a network.
+/// Decide whether Tinfoil can be set up. Pure so every skip branch is
+/// unit-testable without a network.
 fn tinfoil_preflight(
     cfg: &ExternalProvidersConfig,
     pins: Result<TinfoilPins, String>,
 ) -> Result<(String, TinfoilPins), TinfoilSkip> {
-    if cfg.tinfoil_models.is_empty() {
-        return Err(TinfoilSkip::NoModels);
-    }
     let Some(key) = cfg.tinfoil_api_key.clone() else {
         return Err(TinfoilSkip::NoKey);
     };
@@ -43,56 +40,52 @@ fn tinfoil_preflight(
     }
 }
 
-/// Configured entries whose upstream slug has no row in the compiled model pins.
-/// They still register (closed; `model_status` fails closed at runtime), so the
-/// caller only warns.
-fn unpinned_models<'a>(
-    entries: &'a [AttestedThirdPartyModelEntry],
-    pins: &TinfoilPins,
-) -> Vec<&'a AttestedThirdPartyModelEntry> {
-    entries
-        .iter()
-        .filter(|e| !pins.models.contains_key(&e.upstream_id))
-        .collect()
-}
-
-/// `@ctx` is required. The router's published window is only known after the
-/// first (background) verification, so oversize is enforced per request by the
-/// provider (`ctx_exceeds_published`, fail-closed) and warned about by
-/// [`warn_ctx_over_published`], never at startup.
-fn tinfoil_entry_ctx(entry: &AttestedThirdPartyModelEntry) -> Option<u32> {
-    entry.max_context_tokens
-}
-
-/// Declared `@ctx` above the router's published window: `(ctx, published)`.
-fn ctx_over_published(ctx: u32, published: Option<u32>) -> Option<(u32, u32)> {
-    published.filter(|w| ctx > *w).map(|w| (ctx, w))
-}
-
-/// Background first verification: never blocks startup. Providers are already
-/// registered and answer 503 until this (or a later refresh) succeeds.
-fn spawn_initial_verification(
+/// The shared router session and what is needed to build per-model providers.
+pub(super) struct TinfoilRuntime {
     session: Arc<TinfoilRouterSession>,
-    entries: Vec<AttestedThirdPartyModelEntry>,
-) {
+    pcfg: tinfoil_provider::Config,
+    pinned_slugs: HashSet<String>,
+    models: SharedModels,
+}
+
+impl TinfoilRuntime {
+    /// Provider for one catalog row. A slug with no row in the compiled model
+    /// pins is built closed (`model_status` fails closed at runtime), so this
+    /// only warns.
+    pub(super) fn provider(
+        &self,
+        canonical: &str,
+        upstream: &str,
+        ctx: u32,
+    ) -> tinfoil_provider::Provider {
+        if !self.pinned_slugs.contains(upstream) {
+            tracing::warn!(
+                model = %canonical,
+                "Tinfoil row has no entry in the compiled model pins; it serves 503 until the pins include it (add an admin pin via tinfoil_trust or wait for the compiled pins)"
+            );
+        }
+        tinfoil_provider::Provider::new(
+            self.session.clone(),
+            &self.pcfg,
+            upstream.to_string(),
+            canonical.to_string(),
+        )
+        .with_declared_ctx(ctx)
+    }
+
+    /// Replace the model list the metrics sampler reports on.
+    pub(super) fn set_models(&self, models: Vec<(String, String)>) {
+        *self.models.write().unwrap_or_else(|e| e.into_inner()) = models;
+    }
+}
+
+/// Background first verification: never blocks startup. Providers answer 503
+/// until this (or a later refresh) succeeds. Oversized requests fail closed
+/// per request in the provider, against the router's published window.
+fn spawn_initial_verification(session: Arc<TinfoilRouterSession>) {
     tokio::spawn(async move {
         match session.verify_now().await {
-            Ok(()) => {
-                for entry in &entries {
-                    let Some(ctx) = tinfoil_entry_ctx(entry) else { continue };
-                    if let Some((ctx, published)) =
-                        ctx_over_published(ctx, session.published_context_window(&entry.upstream_id))
-                    {
-                        tracing::warn!(
-                            canonical = %entry.canonical_id,
-                            ctx,
-                            published,
-                            "TINFOIL_MODELS @ctx exceeds the router's published context window; requests fail closed"
-                        );
-                    }
-                }
-                tracing::info!(models = entries.len(), "Initial Tinfoil verification succeeded");
-            }
+            Ok(()) => tracing::info!("Initial Tinfoil verification succeeded"),
             Err(e) => tracing::warn!(
                 reason = e.reason(),
                 "Initial Tinfoil verification failed; providers answer 503 until a re-verify succeeds"
@@ -102,35 +95,26 @@ fn spawn_initial_verification(
 }
 
 /// Production entry: compiled pins and the real session constructor.
-pub(super) async fn register_tinfoil(
-    pool: &Arc<InferenceProviderPool>,
-    models_repo: &ModelRepository,
+pub(super) fn init_tinfoil(
     cfg: &ExternalProvidersConfig,
     trust: TinfoilTrustHandle,
     metrics: Arc<dyn MetricsServiceTrait>,
-) {
-    register_tinfoil_with(
-        pool,
-        models_repo,
+) -> Option<TinfoilRuntime> {
+    init_tinfoil_with(
         cfg,
         services::attestation::tinfoil::vetted_tinfoil_pins(),
         trust,
         |pcfg, verifier| TinfoilRouterSession::new(pcfg, verifier),
         metrics,
     )
-    .await;
 }
 
-/// Tinfoil attested backup. Fail-closed at every step: no key, no usable pins,
-/// a session that cannot be built, a missing `@ctx` or a missing catalog row
-/// means that provider is not registered (its id stays reserved). Providers
-/// are registered before the first verification, which runs in the background:
-/// they answer 503 until it (or a later re-verify) succeeds, and an oversized
-/// `@ctx` fails closed per request. Pins and the session constructor are injected so
-/// the branches can be tested without the network.
-pub async fn register_tinfoil_with(
-    pool: &Arc<InferenceProviderPool>,
-    models_repo: &ModelRepository,
+/// Set up the shared Tinfoil session, once, when the first Tinfoil row is
+/// seen. Fail-closed at every step: no key, no usable pins or a session that
+/// cannot be built means no Tinfoil provider. The first verification runs in
+/// the background. Pins and the session constructor are injected so the
+/// branches can be tested without the network.
+pub(super) fn init_tinfoil_with(
     cfg: &ExternalProvidersConfig,
     pins: Result<TinfoilPins, String>,
     trust: TinfoilTrustHandle,
@@ -139,19 +123,18 @@ pub async fn register_tinfoil_with(
         Arc<services::attestation::tinfoil::TinfoilPolicyVerifier>,
     ) -> Result<Arc<TinfoilRouterSession>, String>,
     metrics: Arc<dyn MetricsServiceTrait>,
-) {
+) -> Option<TinfoilRuntime> {
     let (api_key, pins) = match tinfoil_preflight(cfg, pins) {
         Ok(ok) => ok,
-        Err(TinfoilSkip::NoModels) => return,
         Err(TinfoilSkip::NoKey) => {
             tracing::warn!(
-                "TINFOIL_MODELS set but TINFOIL_API_KEY missing; ids stay reserved (fail-closed)"
+                "Tinfoil catalog rows exist but TINFOIL_API_KEY is missing; not serving them"
             );
-            return;
+            return None;
         }
         Err(TinfoilSkip::PinsInvalid(e)) => {
-            tracing::warn!(error = %e, "Tinfoil pins invalid; not registering (fail-closed)");
-            return;
+            tracing::warn!(error = %e, "Tinfoil pins invalid; not serving Tinfoil rows (fail-closed)");
+            return None;
         }
     };
     if pins.router.is_empty() && !trust.load().value.router_sigstore {
@@ -159,87 +142,32 @@ pub async fn register_tinfoil_with(
             "Tinfoil compiled router pins are empty and tinfoil_trust.router_sigstore is off; Tinfoil serves 503 until the switch is turned on or pins are compiled in"
         );
     }
-    for entry in unpinned_models(&cfg.tinfoil_models, &pins) {
-        tracing::warn!(
-            canonical = %entry.canonical_id,
-            slug = %entry.upstream_id,
-            "TINFOIL_MODELS entry has no row in the compiled model pins; it is registered closed and serves 503 until the pins include it; add an admin pin via tinfoil_trust or wait for the compiled pins"
-        );
-    }
+    let pinned_slugs: HashSet<String> = pins.models.keys().cloned().collect();
     let verifier = Arc::new(services::attestation::tinfoil::TinfoilPolicyVerifier::new(
         pins, trust,
     ));
-    let pcfg = tinfoil_provider::Config::new(api_key, cfg.timeout_seconds)
-        .with_served_slugs(cfg.tinfoil_models.iter().map(|e| e.upstream_id.clone()));
+    let pcfg = tinfoil_provider::Config::new(api_key, cfg.timeout_seconds);
     let session = match build_session(pcfg.clone(), verifier) {
         Ok(s) => s,
         Err(e) => {
-            tracing::warn!(error = %e, "Failed to build Tinfoil router session; not registering");
-            return;
+            tracing::warn!(error = %e, "Failed to build Tinfoil router session; not serving Tinfoil rows");
+            return None;
         }
     };
     session.spawn_refresh();
-    // Register first (session starts closed -> 503), verify in the background
-    // so API startup never waits on the network.
-    register_tinfoil_models(pool, models_repo, cfg, &session, &pcfg, metrics).await;
-    spawn_initial_verification(session, cfg.tinfoil_models.clone());
-}
-
-/// Per-entry registration against an existing session. The no-catalog-row skip
-/// is covered end-to-end by
-/// `chutes_catalog::ensure_catalog_row_without_seed_and_without_row_returns_none`.
-pub async fn register_tinfoil_models(
-    pool: &Arc<InferenceProviderPool>,
-    models_repo: &ModelRepository,
-    cfg: &ExternalProvidersConfig,
-    session: &Arc<TinfoilRouterSession>,
-    pcfg: &tinfoil_provider::Config,
-    metrics: Arc<dyn MetricsServiceTrait>,
-) {
-    let mut registered: Vec<(String, String)> = Vec::new();
-    for entry in &cfg.tinfoil_models {
-        let Some(ctx) = tinfoil_entry_ctx(entry) else {
-            tracing::error!(
-                canonical = %entry.canonical_id,
-                "TINFOIL_MODELS entry lacks @ctx; not registered"
-            );
-            continue;
-        };
-        let Some(role) = ensure_attested_3p_catalog_row(
-            models_repo,
-            ProviderSource::Tinfoil,
-            &entry.canonical_id,
-            None,
-        )
-        .await
-        else {
-            continue;
-        };
-        let provider = tinfoil_provider::Provider::new(
-            session.clone(),
-            pcfg,
-            entry.upstream_id.clone(),
-            entry.canonical_id.clone(),
-        )
-        .with_declared_ctx(ctx);
-        pool.register_pinned_provider(
-            entry.canonical_id.clone(),
-            Arc::new(provider),
-            Some(ctx),
-            role,
-        )
-        .await;
-        tracing::info!(
-            canonical = %entry.canonical_id,
-            slug = %entry.upstream_id,
-            role = ?role,
-            "Registered Tinfoil attested provider"
-        );
-        registered.push((entry.canonical_id.clone(), entry.upstream_id.clone()));
-    }
-    if !registered.is_empty() {
-        drop(spawn_tinfoil_metrics(session.clone(), registered, metrics));
-    }
+    spawn_initial_verification(session.clone());
+    let models: SharedModels = Arc::new(RwLock::new(Vec::new()));
+    drop(spawn_tinfoil_metrics(
+        session.clone(),
+        models.clone(),
+        metrics,
+    ));
+    Some(TinfoilRuntime {
+        session,
+        pcfg,
+        pinned_slugs,
+        models,
+    })
 }
 
 /// One metrics sample set from the session's current state. `last_auth` holds
@@ -355,7 +283,7 @@ fn emit_tinfoil_samples(
 
 fn spawn_tinfoil_metrics(
     session: Arc<TinfoilRouterSession>,
-    models: Vec<(String, String)>,
+    models: SharedModels,
     metrics: Arc<dyn MetricsServiceTrait>,
 ) -> tokio::task::JoinHandle<()> {
     let weak = Arc::downgrade(&session);
@@ -371,6 +299,7 @@ fn spawn_tinfoil_metrics(
             // The JoinHandle is dropped, so a panic here would silently end all
             // Tinfoil metrics. Log it (no payload) and keep polling.
             let emitted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let models = models.read().unwrap_or_else(|e| e.into_inner()).clone();
                 emit_tinfoil_metrics(&session, &models, metrics.as_ref(), &mut last_auth);
             }));
             if emitted.is_err() {
@@ -384,14 +313,12 @@ fn spawn_tinfoil_metrics(
 mod tests {
     use super::*;
     use arc_swap::ArcSwap;
-    use config::parse_attested_3p_models;
     use services::admin_settings::Versioned;
     use services::attestation::tinfoil_trust::TinfoilTrust;
 
-    fn tinfoil_cfg(key: Option<&str>, models: &str) -> ExternalProvidersConfig {
+    fn tinfoil_cfg(key: Option<&str>) -> ExternalProvidersConfig {
         ExternalProvidersConfig {
             tinfoil_api_key: key.map(String::from),
-            tinfoil_models: parse_attested_3p_models("TINFOIL_MODELS", models),
             ..Default::default()
         }
     }
@@ -416,59 +343,17 @@ mod tests {
 
     #[test]
     fn tinfoil_preflight_skips_fail_closed() {
-        let models = "m-tf=gpt-oss-120b@131072";
         assert_eq!(
-            tinfoil_preflight(&tinfoil_cfg(Some("k"), ""), Ok(pins_with_router())).unwrap_err(),
-            TinfoilSkip::NoModels
-        );
-        assert_eq!(
-            tinfoil_preflight(&tinfoil_cfg(None, models), Ok(pins_with_router())).unwrap_err(),
+            tinfoil_preflight(&tinfoil_cfg(None), Ok(pins_with_router())).unwrap_err(),
             TinfoilSkip::NoKey
         );
-        // Empty router pins now pass: routers can be admitted via their
-        // Sigstore release attestation. Only a parse failure refuses.
-        assert!(
-            tinfoil_preflight(&tinfoil_cfg(Some("k"), models), Ok(TinfoilPins::default())).is_ok()
-        );
+        // Empty router pins pass: routers can be admitted via their Sigstore
+        // release attestation. Only a parse failure refuses.
+        assert!(tinfoil_preflight(&tinfoil_cfg(Some("k")), Ok(TinfoilPins::default())).is_ok());
         assert_eq!(
-            tinfoil_preflight(&tinfoil_cfg(Some("k"), models), Err("bad".into())).unwrap_err(),
+            tinfoil_preflight(&tinfoil_cfg(Some("k")), Err("bad".into())).unwrap_err(),
             TinfoilSkip::PinsInvalid("bad".to_string())
         );
-        let (key, _) =
-            tinfoil_preflight(&tinfoil_cfg(Some("k"), models), Ok(pins_with_router())).unwrap();
-        assert_eq!(key, "k");
-    }
-
-    #[test]
-    fn unpinned_models_lists_entries_without_a_model_pin_row() {
-        let cfg = tinfoil_cfg(Some("k"), "a-tf=pinned-slug@1000,b-tf=missing-slug@1000");
-        let mut pins = pins_with_router();
-        pins.models.insert("pinned-slug".to_string(), Vec::new());
-        let missing: Vec<_> = unpinned_models(&cfg.tinfoil_models, &pins)
-            .into_iter()
-            .map(|e| e.canonical_id.as_str())
-            .collect();
-        assert_eq!(missing, vec!["b-tf"]);
-    }
-
-    #[test]
-    fn tinfoil_entry_ctx_rules() {
-        let e = |raw: &str| {
-            parse_attested_3p_models("TINFOIL_MODELS", raw)
-                .into_iter()
-                .next()
-                .unwrap()
-        };
-        assert_eq!(tinfoil_entry_ctx(&e("m=slug")), None);
-        assert_eq!(tinfoil_entry_ctx(&e("m=slug@131072")), Some(131072));
-        // Oversize is no longer a startup skip; it is only detected (for a
-        // warning) once a published window is known.
-        assert_eq!(
-            ctx_over_published(200000, Some(131072)),
-            Some((200000, 131072))
-        );
-        assert_eq!(ctx_over_published(131072, Some(131072)), None);
-        assert_eq!(ctx_over_published(200000, None), None);
     }
 
     #[test]
@@ -701,7 +586,10 @@ mod tests {
         let session = unverified_session();
         let handle = spawn_tinfoil_metrics(
             session.clone(),
-            vec![("m-tf".to_string(), "gpt-oss-120b".to_string())],
+            Arc::new(RwLock::new(vec![(
+                "m-tf".to_string(),
+                "gpt-oss-120b".to_string(),
+            )])),
             m.clone(),
         );
         for _ in 0..5 {
@@ -728,7 +616,10 @@ mod tests {
         let session = unverified_session();
         let handle = spawn_tinfoil_metrics(
             session.clone(),
-            vec![("m-tf".to_string(), "gpt-oss-120b".to_string())],
+            Arc::new(RwLock::new(vec![(
+                "m-tf".to_string(),
+                "gpt-oss-120b".to_string(),
+            )])),
             m.clone(),
         );
         let per_poll = |m: &CapturingMetricsService| {

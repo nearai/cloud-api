@@ -1,7 +1,5 @@
-use crate::{middleware::AuthenticatedUser, models::*};
-use inference_providers::{
-    ChatCompletionParams, ChatMessage, FinishReason, MessageRole, StreamOptions,
-};
+use crate::models::*;
+use inference_providers::{ChatCompletionParams, ChatMessage, MessageRole, StreamOptions};
 use services::completions::CompletionError;
 
 impl From<crate::models::Message> for ChatMessage {
@@ -126,6 +124,7 @@ impl From<ChatCompletionRequest> for ChatCompletionParams {
             modalities,
             original_request: None,
             upstream_cache_salt: None,
+            raw_body: None,
             extra,
         }
     }
@@ -177,16 +176,6 @@ impl From<ChatMessage> for crate::models::Message {
     }
 }
 
-#[allow(dead_code)]
-fn finish_reason_to_string(reason: &FinishReason) -> String {
-    match reason {
-        FinishReason::Stop => "stop".to_string(),
-        FinishReason::Length => "length".to_string(),
-        FinishReason::ContentFilter => "content_filter".to_string(),
-        FinishReason::ToolCalls => "tool_calls".to_string(),
-    }
-}
-
 // Note: ChatCompletionResult and CompletionResult types no longer exist
 // since the service only supports streaming. Response construction is handled
 // directly in the route handlers by collecting stream events.
@@ -202,6 +191,11 @@ impl From<CompletionError> for crate::models::ErrorResponse {
             CompletionError::InvalidParams(msg) => {
                 ErrorResponse::new(msg, "invalid_request_error".to_string())
             }
+            CompletionError::E2eeReplay(msg) => ErrorResponse::with_code(
+                msg,
+                "invalid_request_error".to_string(),
+                "e2ee_replay".to_string(),
+            ),
             err @ CompletionError::ContextLengthExceeded { .. } => ErrorResponse {
                 error: crate::models::ErrorDetail {
                     message: err.to_string(),
@@ -222,13 +216,31 @@ impl From<CompletionError> for crate::models::ErrorResponse {
                 status_code,
                 message,
             } => {
-                let kind = services::usage::budget::admission_error_type(status_code, &message);
+                let kind = services::usage::admission_error_type(status_code, &message);
                 ErrorResponse::new(message, kind.into())
             }
             CompletionError::ProviderError {
                 status_code,
                 message,
             } => {
+                if status_code == 409
+                    && message == inference_providers::attested::nearai::ephemeral::STALE_MODEL_KEY
+                {
+                    return ErrorResponse::with_code(
+                        "The model key is no longer available. Retry with another verified key or refresh attestation.".into(),
+                        "invalid_request_error".into(),
+                        message,
+                    );
+                }
+                if matches!(status_code, 429 | 503)
+                    && message == inference_providers::attested::nearai::ephemeral::EPHEMERAL_REPLICA_UNAVAILABLE
+                {
+                    return ErrorResponse::with_code(
+                        "The selected model replica is temporarily unavailable. Retry with another verified key.".into(),
+                        "service_overloaded".into(),
+                        message,
+                    );
+                }
                 let error_type = match status_code {
                     502 => "bad_gateway",
                     503 => "service_overloaded",
@@ -253,271 +265,27 @@ impl From<CompletionError> for crate::models::ErrorResponse {
     }
 }
 
-pub fn generate_completion_id() -> String {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    let mut hasher = DefaultHasher::new();
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_millis()
-        .hash(&mut hasher);
-
-    format!("{:x}", hasher.finish())
-}
-
-pub fn current_unix_timestamp() -> i64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs() as i64
-}
-
-// User-related conversions helper functions
-
-/// The contact email to show for a user: the stored address, but only with its
-/// verification time. The two columns are written together, so this only
-/// matters for a half-written row, which must never be reported as verified.
-pub fn verified_contact_email(
-    contact_email: Option<&str>,
-    contact_email_verified_at: Option<jiff::Timestamp>,
-) -> Option<String> {
-    contact_email
-        .filter(|_| contact_email_verified_at.is_some())
-        .map(str::to_owned)
-}
-
-/// Convert services User to API UserResponse (without organizations and workspaces)
-///
-/// `needs_contact_email` is always false: contact email verification is not served.
-pub fn services_user_to_api_user(user: &services::auth::User) -> crate::models::UserResponse {
-    let contact_email = verified_contact_email(
-        user.contact_email.as_deref(),
-        user.contact_email_verified_at,
-    );
-    crate::models::UserResponse {
-        staking_organization_id: None,
-        id: user.id.0.to_string(),
-        email: user.email.clone(),
-        username: user.username.clone(),
-        display_name: user.display_name.clone(),
-        avatar_url: user.avatar_url.clone(),
-        created_at: user.created_at,
-        updated_at: user.updated_at,
-        last_login_at: user.last_login,
-        is_active: user.is_active,
-        auth_provider: user.auth_provider.clone(),
-        contact_email_verified: contact_email.is_some(),
-        contact_email,
-        needs_contact_email: false,
-        organizations: None,
-        workspaces: None,
-    }
-}
-
-/// Convert services User to API UserResponse with organizations and workspaces
-pub fn services_user_to_api_user_with_relations(
-    user: &services::auth::User,
-    organizations: Vec<crate::models::UserOrganizationResponse>,
-    workspaces: Vec<crate::models::UserWorkspaceResponse>,
-) -> crate::models::UserResponse {
-    crate::models::UserResponse {
-        organizations: Some(organizations),
-        workspaces: Some(workspaces),
-        ..services_user_to_api_user(user)
-    }
-}
-
-// Organization-related conversions helper functions
-
-/// Convert services Organization to API OrganizationResponse
-pub fn services_org_to_api_org(
-    org: services::organization::ports::Organization,
-    role: crate::models::MemberRole,
-) -> crate::models::OrganizationResponse {
-    crate::models::OrganizationResponse {
-        id: org.id.0.to_string(),
-        name: org.name,
-        description: org.description,
-        owner_id: org.owner_id.0.to_string(),
-        settings: org.settings,
-        role,
-        is_active: org.is_active,
-        created_at: org.created_at,
-        updated_at: org.updated_at,
-    }
-}
-
-/// Convert API CreateOrganizationRequest to services request
-pub fn api_create_org_req_to_services(
-    req: crate::models::CreateOrganizationRequest,
-) -> services::organization::ports::CreateOrganizationRequest {
-    services::organization::ports::CreateOrganizationRequest {
-        name: req.name,
-        description: req.description,
-    }
-}
-
-// Legacy DB conversion functions - TODO: Remove once all routes migrated
-pub fn db_create_org_req_to_services(
-    req: database::CreateOrganizationRequest,
-) -> services::organization::ports::CreateOrganizationRequest {
-    services::organization::ports::CreateOrganizationRequest {
-        name: req.name,
-        description: req.description,
-    }
-}
-
-/// Convert services MemberRole to API MemberRole
-pub fn services_role_to_api_role(
-    role: services::organization::ports::MemberRole,
-) -> crate::models::MemberRole {
-    match role {
-        services::organization::ports::MemberRole::Owner => crate::models::MemberRole::Owner,
-        services::organization::ports::MemberRole::Admin => crate::models::MemberRole::Admin,
-        services::organization::ports::MemberRole::Member => crate::models::MemberRole::Member,
-    }
-}
-
-// Legacy DB role conversion functions - TODO: Remove once all routes migrated
-pub fn db_role_to_member_role(
-    role: database::OrganizationRole,
-) -> services::organization::ports::MemberRole {
-    match role {
-        database::OrganizationRole::Owner => services::organization::ports::MemberRole::Owner,
-        database::OrganizationRole::Admin => services::organization::ports::MemberRole::Admin,
-        database::OrganizationRole::Member => services::organization::ports::MemberRole::Member,
-    }
-}
-
-pub fn member_role_to_db_role(
-    role: services::organization::ports::MemberRole,
-) -> database::OrganizationRole {
-    match role {
-        services::organization::ports::MemberRole::Owner => database::OrganizationRole::Owner,
-        services::organization::ports::MemberRole::Admin => database::OrganizationRole::Admin,
-        services::organization::ports::MemberRole::Member => database::OrganizationRole::Member,
-    }
-}
-
-// Legacy DB member conversion functions - TODO: Remove once all routes migrated
-pub fn db_add_member_req_to_services(
-    req: database::AddOrganizationMemberRequest,
-) -> services::organization::ports::AddOrganizationMemberRequest {
-    services::organization::ports::AddOrganizationMemberRequest {
-        user_id: req.user_id,
-        role: db_role_to_member_role(req.role),
-    }
-}
-
-// Legacy DB member conversion function - TODO: Remove once all routes migrated
-pub fn services_member_to_db_member(
-    member: services::organization::ports::OrganizationMember,
-) -> database::OrganizationMember {
-    database::OrganizationMember {
-        id: uuid::Uuid::new_v4(), // Generate new ID for database
-        organization_id: member.organization_id.0,
-        user_id: member.user_id.0,
-        role: member_role_to_db_role(member.role),
-        joined_at: member.joined_at,
-        invited_by: None, // Not available in ports model
-    }
-}
-
-/// Convert AuthenticatedUser to services UserId
-pub fn authenticated_user_to_user_id(user: AuthenticatedUser) -> services::UserId {
-    services::UserId(user.0.id)
-}
-
-/// Convert API key request to workspace services format
-pub fn api_key_req_to_workspace_services(
-    req: crate::models::CreateApiKeyRequest,
-    workspace_id: services::workspace::WorkspaceId,
-    created_by_user_id: services::UserId,
-) -> services::workspace::CreateApiKeyRequest {
-    services::workspace::CreateApiKeyRequest {
-        name: req.name,
-        expires_at: req.expires_at,
-        workspace_id,
-        created_by_user_id,
-        spend_limit: req.spend_limit.map(|limit| limit.amount),
-    }
-}
-
-/// Convert workspace services ApiKey to API response
-pub fn workspace_api_key_to_api_response(
-    api_key: services::workspace::ApiKey,
-) -> crate::models::ApiKeyResponse {
-    let spend_limit = api_key
-        .spend_limit
-        .map(|amount| crate::models::DecimalPrice {
-            amount,
-            scale: 9,
-            currency: "USD".to_string(),
-        });
-
-    let usage_decimal = api_key.usage.map(|amount| crate::models::DecimalPrice {
-        amount,
-        scale: 9,
-        currency: "USD".to_string(),
-    });
-
-    // Format key_prefix with "****" to indicate it's a partial key
-    let formatted_prefix = if api_key.key_prefix.len() > 6 {
-        format!("{}****", &api_key.key_prefix[..6])
-    } else {
-        format!("{}****", api_key.key_prefix)
-    };
-
-    crate::models::ApiKeyResponse {
-        id: api_key.id.0,
-        name: Some(api_key.name.clone()),
-        key: api_key.key,
-        key_prefix: formatted_prefix,
-        workspace_id: api_key.workspace_id.0.to_string(),
-        created_by_user_id: api_key.created_by_user_id.0.to_string(),
-        created_at: api_key.created_at,
-        last_used_at: api_key.last_used_at,
-        expires_at: api_key.expires_at,
-        spend_limit,
-        is_active: api_key.is_active,
-        deleted_at: api_key.deleted_at,
-        usage: usage_decimal,
-    }
-}
-
-// Secure user conversion functions
-/// Convert database::User to PublicUserResponse (safe for all members)
-pub fn db_user_to_public_user(user: &database::User) -> PublicUserResponse {
-    PublicUserResponse {
-        id: user.id.to_string(),
-        username: Some(user.username.clone()),
-        display_name: user.display_name.clone(),
-        avatar_url: user.avatar_url.clone(),
-        created_at: user.created_at,
-    }
-}
-
-/// Convert services::auth::User to PublicUserResponse
-pub fn services_user_to_public_user(user: &services::auth::User) -> PublicUserResponse {
-    PublicUserResponse {
-        id: user.id.0.to_string(),
-        username: Some(user.username.clone()),
-        display_name: user.display_name.clone(),
-        avatar_url: user.avatar_url.clone(),
-        created_at: user.created_at,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
 
     use super::*;
+
+    #[test]
+    fn ephemeral_replica_backpressure_keeps_its_distinct_code() {
+        for status_code in [429, 503] {
+            let error = CompletionError::ProviderError {
+                status_code,
+                message:
+                    inference_providers::attested::nearai::ephemeral::EPHEMERAL_REPLICA_UNAVAILABLE
+                        .into(),
+            };
+            let body = serde_json::to_value(ErrorResponse::from(error)).unwrap();
+            assert_eq!(body["error"]["code"], "ephemeral_replica_unavailable");
+        }
+        let ordinary = ErrorResponse::from(CompletionError::ServiceOverloaded("busy".into()));
+        assert!(serde_json::to_value(ordinary).unwrap()["error"]["code"].is_null());
+    }
 
     #[test]
     fn long_context_limit_maps_to_an_openai_context_length_error() {
@@ -542,68 +310,24 @@ mod tests {
     }
 
     #[test]
-    fn contact_email_is_only_shown_with_its_verification_time() {
-        let verified_at = Some(jiff::Timestamp::now());
-
+    fn e2ee_replay_maps_to_400_with_error_code() {
+        let error = CompletionError::E2eeReplay("Duplicate request nonce".to_string());
         assert_eq!(
-            verified_contact_email(Some("alice@example.com"), verified_at),
-            Some("alice@example.com".to_string())
+            crate::routes::common::map_domain_error_to_status(&error),
+            axum::http::StatusCode::BAD_REQUEST
         );
+        let body = serde_json::to_value(ErrorResponse::from(error)).unwrap();
         assert_eq!(
-            verified_contact_email(Some("alice@example.com"), None),
-            None
+            body,
+            serde_json::json!({
+                "error": {
+                    "message": "Duplicate request nonce",
+                    "type": "invalid_request_error",
+                    "param": null,
+                    "code": "e2ee_replay"
+                }
+            })
         );
-        assert_eq!(verified_contact_email(None, verified_at), None);
-    }
-
-    fn test_user(
-        contact_email: Option<&str>,
-        verified_at: Option<jiff::Timestamp>,
-    ) -> services::auth::User {
-        let now = jiff::Timestamp::now();
-        services::auth::User {
-            id: services::auth::UserId(uuid::Uuid::new_v4()),
-            email: "login@example.com".to_string(),
-            username: "login".to_string(),
-            display_name: None,
-            avatar_url: None,
-            auth_provider: "github".to_string(),
-            provider_user_id: "p-1".to_string(),
-            role: services::auth::UserRole::User,
-            is_active: true,
-            last_login: None,
-            created_at: now,
-            updated_at: now,
-            tokens_revoked_at: None,
-            contact_email: contact_email.map(str::to_owned),
-            contact_email_verified_at: verified_at,
-            email_opt_in_at: verified_at,
-        }
-    }
-
-    #[test]
-    fn user_response_reports_the_contact_email_and_never_asks_for_one() {
-        let with_email = services_user_to_api_user(&test_user(
-            Some("alice@example.com"),
-            Some(jiff::Timestamp::now()),
-        ));
-        assert_eq!(
-            with_email.contact_email.as_deref(),
-            Some("alice@example.com")
-        );
-        assert!(with_email.contact_email_verified);
-        assert!(!with_email.needs_contact_email);
-
-        let without_email = services_user_to_api_user(&test_user(None, None));
-        assert_eq!(without_email.contact_email, None);
-        assert!(!without_email.contact_email_verified);
-        assert!(!without_email.needs_contact_email);
-
-        // A half-written row is neither shown nor reported as verified.
-        let unverified = services_user_to_api_user(&test_user(Some("alice@example.com"), None));
-        assert_eq!(unverified.contact_email, None);
-        assert!(!unverified.contact_email_verified);
-        assert!(!unverified.needs_contact_email);
     }
 
     #[test]

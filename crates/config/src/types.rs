@@ -2,83 +2,9 @@ use crate::ita::ItaAttestationConfig;
 use rustls_pki_types::{pem::PemObject, CertificateDer};
 use std::{collections::HashMap, env};
 
-/// Source of one encryption key. Inline key material is redacted.
-#[derive(Clone)]
-pub enum KeySource {
-    File(std::path::PathBuf),
-    Dstack(String),
-    Hex(String),
-}
-
-impl std::fmt::Debug for KeySource {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::File(path) => f.debug_tuple("File").field(path).finish(),
-            Self::Dstack(path) => f.debug_tuple("Dstack").field(path).finish(),
-            Self::Hex(_) => f.debug_tuple("Hex").field(&"<redacted>").finish(),
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct KeySourceSpec {
-    pub key_id: String,
-    pub source: KeySource,
-}
-
 /// Debug stand-in for an optional secret: shows whether it is set, never its value.
 fn redact_opt(secret: &Option<String>) -> Option<&'static str> {
     secret.as_ref().map(|_| "<redacted>")
-}
-
-/// Parse ordered `<key_id>=file:...|dstack:...|hex:...` entries.
-pub fn parse_key_source_specs(raw: &str) -> Result<Vec<KeySourceSpec>, String> {
-    parse_key_source_specs_for(raw, "DB_ENCRYPTION_KEYS")
-}
-
-fn parse_key_source_specs_for(raw: &str, variable: &str) -> Result<Vec<KeySourceSpec>, String> {
-    let mut ids = std::collections::HashSet::new();
-    raw.split(',')
-        .enumerate()
-        .map(|(index, entry)| {
-            let error = |reason: &str| format!("{variable} entry {index}: {reason}");
-            let (key_id, source) = entry
-                .trim()
-                .split_once('=')
-                .ok_or_else(|| error("expected key_id=source"))?;
-            if key_id.is_empty()
-                || key_id.len() > 64
-                || !key_id
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-            {
-                return Err(error("invalid key id"));
-            }
-            if !ids.insert(key_id.to_string()) {
-                return Err(error("duplicate key id"));
-            }
-            let source =
-                if let Some(path) = source.strip_prefix("file:").filter(|path| !path.is_empty()) {
-                    KeySource::File(path.into())
-                } else if let Some(path) = source
-                    .strip_prefix("dstack:")
-                    .filter(|path| !path.is_empty())
-                {
-                    KeySource::Dstack(path.into())
-                } else if let Some(key) = source.strip_prefix("hex:") {
-                    if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
-                        return Err(error("hex key must contain 64 hexadecimal characters"));
-                    }
-                    KeySource::Hex(key.into())
-                } else {
-                    return Err(error("expected nonempty file:, dstack: or hex: source"));
-                };
-            Ok(KeySourceSpec {
-                key_id: key_id.into(),
-                source,
-            })
-        })
-        .collect()
 }
 
 #[derive(Clone)]
@@ -95,40 +21,20 @@ pub struct ApiConfig {
     pub internal_usage_token: Option<String>,
     /// Ceiling for the `discount_to_user` fraction accepted on
     /// `POST /v1/internal/usage` (`INTERNAL_USAGE_MAX_DISCOUNT`, default
-    /// [`DEFAULT_INTERNAL_USAGE_MAX_DISCOUNT`]). Rows are never recorded
+    /// [`DEFAULT_INTERNAL_USAGE_MAX_DISCOUNT`]). A report is never published
     /// below `(1 - ceiling)` of the list price, however a reporter is
     /// configured; `0` refuses every non-zero discount.
     pub internal_usage_max_discount: f64,
+    /// Minimum E2EE protocol version accepted (`CLOUD_API_MIN_E2EE_VERSION`,
+    /// 1..=3, default [`DEFAULT_MIN_E2EE_VERSION`]).
+    pub min_e2ee_version: u8,
     pub logging: LoggingConfig,
     pub dstack_client: DstackClientConfig,
     pub auth: AuthConfig,
-    pub database: DatabaseConfig,
-    /// Dedicated AES-256 key for confidential database fields. This must not
-    /// reuse the object-storage encryption key.
-    pub database_encryption_key: String,
-    /// Ordered key sources; first writes and all entries read.
-    pub database_encryption_keys: Option<Vec<KeySourceSpec>>,
-    /// Identifier embedded in database envelopes. In ring mode the write id is
-    /// the first entry's id.
-    pub database_encryption_key_id: String,
-    /// Enables encryption for newly written confidential database fields.
-    /// Defaults off so dual-read support can be deployed fleet-wide first.
-    pub database_encryption_write_enabled: bool,
-    pub s3: S3Config,
     pub otlp: OtlpConfig,
-    pub cors: CorsConfig,
     pub external_providers: ExternalProvidersConfig,
-    pub infra: InfraConfig,
-    pub staking_farm: StakingFarmConfig,
-    pub aml: AmlConfig,
-    pub usage_reporting: UsageReportingConfig,
-    pub usage_estimate_incomplete_streams: bool,
-    /// Posting-time credit allocation policy. The order is persisted with
-    /// every attributed usage charge, so changing it never rewrites history.
-    pub credit_allocation: CreditAllocationConfig,
     pub ita: ItaAttestationConfig,
     pub placement: PlacementConfig,
-    pub api_key_spend_cache: ApiKeySpendCacheConfig,
 }
 
 impl std::fmt::Debug for ApiConfig {
@@ -140,60 +46,28 @@ impl std::fmt::Debug for ApiConfig {
             inference_api_key,
             internal_usage_token,
             internal_usage_max_discount,
+            min_e2ee_version,
             logging,
             dstack_client,
             auth,
-            database,
-            database_encryption_key: _,
-            database_encryption_keys,
-            database_encryption_key_id,
-            database_encryption_write_enabled,
-            s3,
             otlp,
-            cors,
             external_providers,
-            infra,
-            staking_farm,
-            aml,
-            usage_reporting,
-            usage_estimate_incomplete_streams,
-            credit_allocation,
             ita,
             placement,
-            api_key_spend_cache,
         } = self;
         f.debug_struct("ApiConfig")
             .field("server", server)
             .field("inference_api_key", &redact_opt(inference_api_key))
             .field("internal_usage_token", &redact_opt(internal_usage_token))
             .field("internal_usage_max_discount", internal_usage_max_discount)
+            .field("min_e2ee_version", min_e2ee_version)
             .field("logging", logging)
             .field("dstack_client", dstack_client)
             .field("auth", auth)
-            .field("database", database)
-            .field("database_encryption_key", &"<redacted>")
-            .field("database_encryption_keys", database_encryption_keys)
-            .field("database_encryption_key_id", database_encryption_key_id)
-            .field(
-                "database_encryption_write_enabled",
-                database_encryption_write_enabled,
-            )
-            .field("s3", s3)
             .field("otlp", otlp)
-            .field("cors", cors)
             .field("external_providers", external_providers)
-            .field("infra", infra)
-            .field("staking_farm", staking_farm)
-            .field("aml", aml)
-            .field("usage_reporting", usage_reporting)
-            .field(
-                "usage_estimate_incomplete_streams",
-                usage_estimate_incomplete_streams,
-            )
-            .field("credit_allocation", credit_allocation)
             .field("ita", ita)
             .field("placement", placement)
-            .field("api_key_spend_cache", api_key_spend_cache)
             .finish()
     }
 }
@@ -202,47 +76,6 @@ impl ApiConfig {
     /// Load configuration from environment variables
     pub fn from_env() -> Result<Self, String> {
         let auth = AuthConfig::from_env()?;
-        let database_encryption_keys = non_empty_env("DB_ENCRYPTION_KEYS")
-            .map(|raw| {
-                let specs = parse_key_source_specs(&raw)?;
-                if env::var("DB_ENCRYPTION_ALLOW_INLINE_KEYS").as_deref() != Ok("true") {
-                    if let Some(index) = specs
-                        .iter()
-                        .position(|spec| matches!(spec.source, KeySource::Hex(_)))
-                    {
-                        return Err(format!("DB_ENCRYPTION_KEYS entry {index}: hex sources require DB_ENCRYPTION_ALLOW_INLINE_KEYS=true (local development and tests only)"));
-                    }
-                }
-                Ok(specs)
-            })
-            .transpose()?;
-        let (database_encryption_key, database_encryption_key_id) = if let Some(specs) =
-            &database_encryption_keys
-        {
-            if [
-                "DB_ENCRYPTION_KEY_FILE",
-                "DB_ENCRYPTION_KEY",
-                "DB_ENCRYPTION_KEY_ID",
-            ]
-            .iter()
-            .any(|name| env::var_os(name).is_some())
-            {
-                eprintln!("WARN: DB_ENCRYPTION_KEY_FILE, DB_ENCRYPTION_KEY and DB_ENCRYPTION_KEY_ID are ignored when DB_ENCRYPTION_KEYS is set; the legacy key must be listed as a read entry if it is still needed");
-            }
-            (
-                String::new(),
-                specs
-                    .first()
-                    .ok_or("DB_ENCRYPTION_KEYS must contain at least one entry")?
-                    .key_id
-                    .clone(),
-            )
-        } else {
-            (
-                read_required_secret_env("DB_ENCRYPTION_KEY_FILE", "DB_ENCRYPTION_KEY")?,
-                non_empty_env("DB_ENCRYPTION_KEY_ID").unwrap_or_else(|| "db-v1".to_string()),
-            )
-        };
         Ok(Self {
             server: ServerConfig::from_env()?,
             inference_api_key: env::var("INFERENCE_API_KEY")
@@ -252,39 +85,22 @@ impl ApiConfig {
             // cloud-api). Operators set both to the same secret string;
             // unsetting either side disables the new reporting path
             // without breaking anything.
-            internal_usage_token: env::var("CLOUD_API_USAGE_TOKEN")
-                .ok()
-                .filter(|s| !s.is_empty()),
+            internal_usage_token: parse_internal_usage_token(
+                env::var("CLOUD_API_USAGE_TOKEN").ok().as_deref(),
+            )?,
             internal_usage_max_discount: parse_internal_usage_max_discount(
                 non_empty_env(INTERNAL_USAGE_MAX_DISCOUNT_ENV).as_deref(),
             )?,
+            min_e2ee_version: parse_min_e2ee_version(
+                non_empty_env(MIN_E2EE_VERSION_ENV).as_deref(),
+            )?,
             logging: LoggingConfig::from_env()?,
             dstack_client: DstackClientConfig::from_env()?,
-            staking_farm: StakingFarmConfig::from_env(&auth.near),
             auth,
-            database: DatabaseConfig::from_env()?,
-            database_encryption_key,
-            database_encryption_keys,
-            database_encryption_key_id,
-            database_encryption_write_enabled: parse_bool_env(
-                "DB_ENCRYPTION_WRITE_ENABLED",
-                false,
-            )?,
-            s3: S3Config::from_env()?,
             otlp: OtlpConfig::from_env()?,
-            cors: CorsConfig::default(),
             external_providers: ExternalProvidersConfig::from_env(),
-            infra: InfraConfig::from_env()?,
-            aml: AmlConfig::from_env()?,
             ita: ItaAttestationConfig::from_env()?,
-            usage_reporting: UsageReportingConfig::from_env()?,
-            usage_estimate_incomplete_streams: parse_bool_env(
-                "USAGE_ESTIMATE_INCOMPLETE_STREAMS",
-                true,
-            )?,
-            credit_allocation: CreditAllocationConfig::from_env()?,
             placement: PlacementConfig::from_env()?,
-            api_key_spend_cache: ApiKeySpendCacheConfig::from_env()?,
         })
     }
 }
@@ -314,450 +130,19 @@ impl Default for CreditAllocationConfig {
     }
 }
 
-impl CreditAllocationConfig {
-    pub fn from_env() -> Result<Self, String> {
-        let defaults = Self::default();
-        // A pinned historical label must not silently acquire a new default
-        // allocation order when the binary is upgraded.
-        if env::var("CREDIT_USAGE_ORDER").is_err()
-            && env::var("CREDIT_ALLOCATION_POLICY_VERSION")
-                .is_ok_and(|version| version.trim() != defaults.policy_version)
-        {
-            return Err(
-                "Set CREDIT_USAGE_ORDER explicitly when pinning a nondefault CREDIT_ALLOCATION_POLICY_VERSION"
-                    .into(),
-            );
-        }
-        let priority = env::var("CREDIT_USAGE_ORDER")
-            .unwrap_or_else(|_| defaults.priority.join(","))
-            .split(',')
-            .map(|value| value.trim().to_ascii_lowercase())
-            .filter(|value| !value.is_empty())
-            .collect::<Vec<_>>();
+/// The shortest `CLOUD_API_USAGE_TOKEN` accepted. The token is a shared secret checked in
+/// constant time, so a short one is the only way to guess it.
+pub const MIN_INTERNAL_USAGE_TOKEN_LEN: usize = 32;
 
-        if priority.len() != SUPPORTED_CREDIT_TYPES.len()
-            || priority
-                .iter()
-                .any(|value| !SUPPORTED_CREDIT_TYPES.contains(&value.as_str()))
-            || SUPPORTED_CREDIT_TYPES
-                .iter()
-                .any(|supported| priority.iter().filter(|value| value == supported).count() != 1)
-        {
-            return Err(format!(
-                "CREDIT_USAGE_ORDER must contain each supported credit type exactly once: {}",
-                SUPPORTED_CREDIT_TYPES.join(",")
-            ));
-        }
-
-        let policy_version = env::var("CREDIT_ALLOCATION_POLICY_VERSION")
-            .unwrap_or(defaults.policy_version)
-            .trim()
-            .to_string();
-        if policy_version.is_empty() || policy_version.len() > 50 {
-            return Err(
-                "CREDIT_ALLOCATION_POLICY_VERSION must be between 1 and 50 characters".into(),
-            );
-        }
-
-        Ok(Self {
-            priority,
-            policy_version,
-        })
-    }
-}
-
-/// Server-side AML/KYT policy for NEAR wallet-gated House-of-Stake flows.
-#[derive(Clone, PartialEq, Eq)]
-pub struct AmlConfig {
-    pub enabled: bool,
-    pub lukka_base_url: String,
-    pub lukka_bearer_token: Option<String>,
-    pub refresh_window_days: i64,
-    pub memory_cache_ttl_seconds: u64,
-    pub unknown_cache_ttl_seconds: u64,
-    pub request_timeout_seconds: u64,
-    pub blocked_risk_levels: Vec<String>,
-    pub score_block_threshold: Option<i32>,
-    pub high_risk_slack_webhook_url: Option<String>,
-    pub high_risk_slack_timeout_ms: u64,
-    pub high_risk_slack_dedupe_seconds: u64,
-}
-
-impl std::fmt::Debug for AmlConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AmlConfig")
-            .field("enabled", &self.enabled)
-            .field("lukka_base_url", &self.lukka_base_url)
-            .field(
-                "lukka_bearer_token",
-                &self.lukka_bearer_token.as_ref().map(|_| "<redacted>"),
-            )
-            .field("refresh_window_days", &self.refresh_window_days)
-            .field("memory_cache_ttl_seconds", &self.memory_cache_ttl_seconds)
-            .field("unknown_cache_ttl_seconds", &self.unknown_cache_ttl_seconds)
-            .field("request_timeout_seconds", &self.request_timeout_seconds)
-            .field("blocked_risk_levels", &self.blocked_risk_levels)
-            .field("score_block_threshold", &self.score_block_threshold)
-            .field(
-                "high_risk_slack_webhook_url",
-                &self
-                    .high_risk_slack_webhook_url
-                    .as_ref()
-                    .map(|_| "<redacted>"),
-            )
-            .field(
-                "high_risk_slack_timeout_ms",
-                &self.high_risk_slack_timeout_ms,
-            )
-            .field(
-                "high_risk_slack_dedupe_seconds",
-                &self.high_risk_slack_dedupe_seconds,
-            )
-            .finish()
-    }
-}
-
-impl Default for AmlConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            lukka_base_url: "https://api.blockchain-analytics.lukka.tech".to_string(),
-            lukka_bearer_token: None,
-            refresh_window_days: 30,
-            memory_cache_ttl_seconds: 300,
-            unknown_cache_ttl_seconds: 60,
-            request_timeout_seconds: 10,
-            blocked_risk_levels: vec!["HIGH".to_string()],
-            score_block_threshold: Some(75),
-            high_risk_slack_webhook_url: None,
-            high_risk_slack_timeout_ms: 3_000,
-            high_risk_slack_dedupe_seconds: 300,
-        }
-    }
-}
-
-impl AmlConfig {
-    pub fn from_env() -> Result<Self, String> {
-        let defaults = Self::default();
-        let token = env::var("LUKKA_AML_BEARER_TOKEN")
-            .ok()
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty());
-        let requested_enabled = parse_bool_env("LUKKA_AML_ENABLED", defaults.enabled)?;
-        if requested_enabled && token.is_none() {
-            return Err(
-                "LUKKA_AML_BEARER_TOKEN must be set when LUKKA_AML_ENABLED=true".to_string(),
-            );
-        }
-        let config = Self {
-            enabled: requested_enabled,
-            lukka_base_url: env::var("LUKKA_AML_BASE_URL")
-                .ok()
-                .filter(|value| !value.is_empty())
-                .unwrap_or(defaults.lukka_base_url),
-            lukka_bearer_token: token,
-            refresh_window_days: parse_i64_env(
-                "LUKKA_AML_REPORT_REFRESH_DAYS",
-                defaults.refresh_window_days,
-            )?,
-            memory_cache_ttl_seconds: parse_u64_env(
-                "LUKKA_AML_MEMORY_CACHE_TTL_SECONDS",
-                defaults.memory_cache_ttl_seconds,
-            )?,
-            unknown_cache_ttl_seconds: parse_u64_env(
-                "LUKKA_AML_UNKNOWN_CACHE_TTL_SECONDS",
-                defaults.unknown_cache_ttl_seconds,
-            )?,
-            request_timeout_seconds: parse_u64_env(
-                "LUKKA_AML_REQUEST_TIMEOUT_SECONDS",
-                defaults.request_timeout_seconds,
-            )?,
-            blocked_risk_levels: parse_aml_blocked_risk_levels(
-                "LUKKA_AML_BLOCKED_RISK_LEVELS",
-                &defaults.blocked_risk_levels,
-            )?,
-            score_block_threshold: parse_optional_i32_env(
-                "LUKKA_AML_SCORE_BLOCK_THRESHOLD",
-                defaults.score_block_threshold,
-            )?,
-            high_risk_slack_webhook_url: env::var("LUKKA_AML_HIGH_RISK_SLACK_WEBHOOK_URL")
-                .ok()
-                .map(|value| value.trim().to_string())
-                .filter(|value| !value.is_empty()),
-            high_risk_slack_timeout_ms: parse_u64_env(
-                "LUKKA_AML_HIGH_RISK_SLACK_TIMEOUT_MS",
-                defaults.high_risk_slack_timeout_ms,
-            )?,
-            high_risk_slack_dedupe_seconds: parse_u64_env(
-                "LUKKA_AML_HIGH_RISK_SLACK_DEDUPE_SECONDS",
-                defaults.high_risk_slack_dedupe_seconds,
-            )?,
-        };
-
-        if config.refresh_window_days <= 0 || config.refresh_window_days > 365 {
-            return Err("LUKKA_AML_REPORT_REFRESH_DAYS must be between 1 and 365".to_string());
-        }
-        if config.memory_cache_ttl_seconds == 0 {
-            return Err("LUKKA_AML_MEMORY_CACHE_TTL_SECONDS must be greater than zero".to_string());
-        }
-        if config.unknown_cache_ttl_seconds == 0 || config.unknown_cache_ttl_seconds > 86_400 {
-            return Err(
-                "LUKKA_AML_UNKNOWN_CACHE_TTL_SECONDS must be between 1 and 86400".to_string(),
-            );
-        }
-        if config.request_timeout_seconds == 0 || config.request_timeout_seconds > 300 {
-            return Err("LUKKA_AML_REQUEST_TIMEOUT_SECONDS must be between 1 and 300".to_string());
-        }
-        if requested_enabled
-            && config.blocked_risk_levels.is_empty()
-            && config.score_block_threshold.is_none()
-        {
-            return Err(
-                "At least one AML risk policy must be configured via LUKKA_AML_BLOCKED_RISK_LEVELS or LUKKA_AML_SCORE_BLOCK_THRESHOLD"
-                    .to_string(),
-            );
-        }
-        if config
-            .score_block_threshold
-            .is_some_and(|threshold| !(1..=100).contains(&threshold))
-        {
-            return Err(
-                "LUKKA_AML_SCORE_BLOCK_THRESHOLD must be between 1 and 100, or disabled"
-                    .to_string(),
-            );
-        }
-        if config.high_risk_slack_timeout_ms == 0 || config.high_risk_slack_timeout_ms > 30_000 {
-            return Err(
-                "LUKKA_AML_HIGH_RISK_SLACK_TIMEOUT_MS must be between 1 and 30000".to_string(),
-            );
-        }
-        if config.high_risk_slack_dedupe_seconds == 0
-            || config.high_risk_slack_dedupe_seconds > 86_400
-        {
-            return Err(
-                "LUKKA_AML_HIGH_RISK_SLACK_DEDUPE_SECONDS must be between 1 and 86400".to_string(),
-            );
-        }
-
-        Ok(config)
-    }
-}
-
-fn parse_aml_blocked_risk_levels(key: &str, default: &[String]) -> Result<Vec<String>, String> {
-    let raw = match env::var(key) {
-        Ok(raw) => raw,
-        Err(_) => return Ok(default.to_vec()),
-    };
-
-    let mut levels = Vec::new();
-    for value in raw
-        .split(',')
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        let level = value.to_ascii_uppercase();
-        match level.as_str() {
-            "LOW" | "MEDIUM" | "HIGH" => {
-                if !levels.contains(&level) {
-                    levels.push(level);
-                }
-            }
-            _ => return Err(format!("{key} contains unsupported risk level '{value}'")),
-        }
-    }
-    Ok(levels)
-}
-
-fn parse_optional_i32_env(key: &str, default: Option<i32>) -> Result<Option<i32>, String> {
-    match env::var(key) {
-        Ok(raw) => {
-            let value = raw.trim();
-            if value.is_empty()
-                || value.eq_ignore_ascii_case("none")
-                || value.eq_ignore_ascii_case("disabled")
-            {
-                return Ok(None);
-            }
-            value
-                .parse::<i32>()
-                .map(Some)
-                .map_err(|_| format!("{key} must be an integer, 'none', or 'disabled'"))
-        }
-        Err(_) => Ok(default),
-    }
-}
-
-/// Time budget for usage queries.
-///
-/// The database statement timeout for usage history and balance queries is derived
-/// from this request timeout, leaving headroom to answer before the HTTP timeout.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UsageReportingConfig {
-    pub request_timeout_seconds: u64,
-}
-
-impl Default for UsageReportingConfig {
-    fn default() -> Self {
-        Self {
-            request_timeout_seconds: 15,
-        }
-    }
-}
-
-impl UsageReportingConfig {
-    pub fn database_statement_timeout(&self) -> std::time::Duration {
-        std::time::Duration::from_millis(self.request_timeout_seconds.saturating_mul(800).max(1))
-    }
-
-    pub fn from_env() -> Result<Self, String> {
-        let defaults = Self::default();
-        let config = Self {
-            request_timeout_seconds: parse_u64_env(
-                "USAGE_REPORTING_REQUEST_TIMEOUT_SECONDS",
-                defaults.request_timeout_seconds,
-            )?,
-        };
-
-        if config.request_timeout_seconds == 0 {
-            return Err(
-                "USAGE_REPORTING_REQUEST_TIMEOUT_SECONDS must be greater than zero".to_string(),
-            );
-        }
-        if config.request_timeout_seconds > 3_600 {
-            return Err("USAGE_REPORTING_REQUEST_TIMEOUT_SECONDS must not exceed 3600".to_string());
-        }
-
-        Ok(config)
-    }
-}
-
-/// Global House of Stake farm configuration used to convert reward units into
-/// NEAR AI Cloud credits. The feature is disabled until contract/product IDs are
-/// supplied by the deployment environment.
-#[derive(Debug, Clone)]
-pub struct StakingFarmConfig {
-    pub enabled: bool,
-    pub network_id: String,
-    pub contract_id: String,
-    pub farm_product_id: String,
-    pub farm_price_id: Option<String>,
-    pub credit_nano_usd_per_reward_unit: i64,
-    pub sync_staleness_seconds: i64,
-}
-
-impl Default for StakingFarmConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            network_id: NEAR_DEFAULT_NETWORK_ID.to_string(),
-            contract_id: String::new(),
-            farm_product_id: String::new(),
-            farm_price_id: None,
-            credit_nano_usd_per_reward_unit: 1_000_000_000,
-            sync_staleness_seconds: 300,
-        }
-    }
-}
-
-impl StakingFarmConfig {
-    pub fn from_env(near: &NearConfig) -> Self {
-        let mut config = Self {
-            enabled: env::var("STAKING_FARM_ENABLED")
-                .ok()
-                .and_then(|value| value.parse::<bool>().ok())
-                .unwrap_or(false),
-            network_id: near.network_id.clone(),
-            contract_id: env::var("NEAR_STAKING_CONTRACT_ID").unwrap_or_default(),
-            farm_product_id: env::var("STAKING_FARM_PRODUCT_ID").unwrap_or_default(),
-            farm_price_id: env::var("STAKING_FARM_PRICE_ID")
-                .ok()
-                .filter(|value| !value.is_empty()),
-            credit_nano_usd_per_reward_unit: env::var(
-                "STAKING_FARM_CREDIT_NANO_USD_PER_REWARD_UNIT",
-            )
-            .ok()
-            .and_then(|value| value.parse::<i64>().ok())
-            .unwrap_or(1_000_000_000),
-            sync_staleness_seconds: env::var("STAKING_FARM_SYNC_STALENESS_SECONDS")
-                .ok()
-                .and_then(|value| value.parse::<i64>().ok())
-                .unwrap_or(300),
-        };
-
-        config.enabled =
-            config.enabled && !config.contract_id.is_empty() && !config.farm_product_id.is_empty();
-        config
-    }
-}
-
-/// Configuration for the executive "Stats" dashboard's infra burn metric.
-///
-/// Values are environment-specific and supplied via deployment env. When a
-/// source is unset, the corresponding infra-summary data is marked stale.
-#[derive(Clone, Default)]
-pub struct InfraConfig {
-    /// Internal host-inventory endpoint. `None` when unset.
-    pub machines_url: Option<String>,
-    /// Flat planning cost per GPU host per month (USD). `0.0` when unset.
-    pub cost_per_host_usd_month: f64,
-    /// Prometheus-compatible base URL used for current GPU allocation.
-    pub prometheus_url: Option<String>,
-    /// Optional bearer token for the Prometheus-compatible endpoint.
-    pub prometheus_bearer_token: Option<String>,
-    /// Environment label selected from DCGM metrics.
-    pub prometheus_environment: String,
-    /// Flat planning cost per allocated physical GPU-hour (USD).
-    pub cost_per_gpu_hour_usd: f64,
-}
-
-impl std::fmt::Debug for InfraConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("InfraConfig")
-            .field("machines_url", &self.machines_url)
-            .field("cost_per_host_usd_month", &self.cost_per_host_usd_month)
-            .field("prometheus_url", &self.prometheus_url)
-            .field(
-                "prometheus_bearer_token",
-                &self.prometheus_bearer_token.as_ref().map(|_| "<redacted>"),
-            )
-            .field("prometheus_environment", &self.prometheus_environment)
-            .field("cost_per_gpu_hour_usd", &self.cost_per_gpu_hour_usd)
-            .finish()
-    }
-}
-
-impl InfraConfig {
-    pub fn from_env() -> Result<Self, String> {
-        let prometheus_url = env::var("INFRA_PROMETHEUS_URL")
-            .ok()
-            .filter(|s| !s.is_empty());
-        let prometheus_environment = env::var("INFRA_PROMETHEUS_ENV")
-            .ok()
-            .filter(|s| !s.is_empty());
-        if prometheus_url.is_some() && prometheus_environment.is_none() {
-            return Err(
-                "INFRA_PROMETHEUS_ENV must be set when INFRA_PROMETHEUS_URL is configured"
-                    .to_string(),
-            );
-        }
-        if let Some(environment) = prometheus_environment.as_deref() {
-            if !matches!(environment, "prod" | "staging") {
-                return Err("INFRA_PROMETHEUS_ENV must be prod or staging".to_string());
-            }
-        }
-
-        Ok(Self {
-            machines_url: env::var("INFRA_MACHINES_URL")
-                .ok()
-                .filter(|s| !s.is_empty()),
-            cost_per_host_usd_month: parse_nonnegative_finite_env("INFRA_COST_PER_HOST_USD_MONTH")?,
-            prometheus_url,
-            prometheus_bearer_token: env::var("INFRA_PROMETHEUS_BEARER_TOKEN")
-                .ok()
-                .filter(|s| !s.is_empty()),
-            prometheus_environment: prometheus_environment.unwrap_or_default(),
-            cost_per_gpu_hour_usd: parse_nonnegative_finite_env("INFRA_COST_PER_GPU_HOUR_USD")?,
-        })
+/// Parse `CLOUD_API_USAGE_TOKEN`: unset or empty disables the endpoint; a set value must be at
+/// least [`MIN_INTERNAL_USAGE_TOKEN_LEN`] bytes. The error never carries the value.
+fn parse_internal_usage_token(raw: Option<&str>) -> Result<Option<String>, String> {
+    match raw {
+        None | Some("") => Ok(None),
+        Some(token) if token.len() >= MIN_INTERNAL_USAGE_TOKEN_LEN => Ok(Some(token.to_string())),
+        Some(_) => Err(format!(
+            "CLOUD_API_USAGE_TOKEN must be at least {MIN_INTERNAL_USAGE_TOKEN_LEN} bytes"
+        )),
     }
 }
 
@@ -766,6 +151,12 @@ pub const INTERNAL_USAGE_MAX_DISCOUNT_ENV: &str = "INTERNAL_USAGE_MAX_DISCOUNT";
 
 /// Default ceiling for reporter-supplied usage discounts (50% off).
 pub const DEFAULT_INTERNAL_USAGE_MAX_DISCOUNT: f64 = 0.5;
+
+/// Environment variable setting the minimum E2EE protocol version accepted.
+pub const MIN_E2EE_VERSION_ENV: &str = "CLOUD_API_MIN_E2EE_VERSION";
+
+/// Default minimum E2EE protocol version accepted.
+pub const DEFAULT_MIN_E2EE_VERSION: u8 = 1;
 
 /// Parse `INTERNAL_USAGE_MAX_DISCOUNT`: unset means the default; a set value
 /// must be a finite number in `[0, 1)`.
@@ -790,15 +181,16 @@ fn parse_internal_usage_max_discount(raw: Option<&str>) -> Result<f64, String> {
     Ok(value)
 }
 
-fn parse_nonnegative_finite_env(key: &str) -> Result<f64, String> {
-    let Some(raw) = env::var(key).ok() else {
-        return Ok(0.0);
+/// Parse `CLOUD_API_MIN_E2EE_VERSION`: unset means the default (1); a set value
+/// must be 1, 2, 3, or 4.
+fn parse_min_e2ee_version(raw: Option<&str>) -> Result<u8, String> {
+    let Some(raw) = raw else {
+        return Ok(DEFAULT_MIN_E2EE_VERSION);
     };
-    let value = raw
-        .parse::<f64>()
-        .map_err(|_| format!("{key} must be a nonnegative finite number"))?;
-    if !value.is_finite() || value < 0.0 {
-        return Err(format!("{key} must be a nonnegative finite number"));
+    let invalid = || format!("{MIN_E2EE_VERSION_ENV} must be 1, 2, 3, or 4");
+    let value = raw.trim().parse::<u8>().map_err(|_| invalid())?;
+    if !matches!(value, 1..=4) {
+        return Err(invalid());
     }
     Ok(value)
 }
@@ -826,16 +218,6 @@ pub(crate) fn parse_u64_env(key: &str, default: u64) -> Result<u64, String> {
     }
 }
 
-pub(crate) fn parse_i64_env(key: &str, default: i64) -> Result<i64, String> {
-    match env::var(key) {
-        Ok(raw) => raw
-            .trim()
-            .parse::<i64>()
-            .map_err(|_| format!("{key} must be an integer")),
-        Err(_) => Ok(default),
-    }
-}
-
 pub(crate) fn parse_u32_env(key: &str, default: u32) -> Result<u32, String> {
     match env::var(key) {
         Ok(raw) => raw
@@ -846,187 +228,10 @@ pub(crate) fn parse_u32_env(key: &str, default: u32) -> Result<u32, String> {
     }
 }
 
-/// Database configuration
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum DatabaseConnectionMode {
-    #[default]
-    Patroni,
-    Direct,
-}
-
-impl std::str::FromStr for DatabaseConnectionMode {
-    type Err = String;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "patroni" => Ok(Self::Patroni),
-            "direct" => Ok(Self::Direct),
-            _ => Err("DATABASE_CONNECTION_MODE must be exactly 'patroni' or 'direct' (lowercase, no surrounding whitespace)".into()),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum DatabaseRecyclingMethod {
-    #[default]
-    Fast,
-    Verified,
-}
-
-impl std::str::FromStr for DatabaseRecyclingMethod {
-    type Err = String;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "fast" => Ok(Self::Fast),
-            "verified" => Ok(Self::Verified),
-            _ => Err("DATABASE_RECYCLING_METHOD must be exactly 'fast' or 'verified' (lowercase, no surrounding whitespace)".into()),
-        }
-    }
-}
-
-#[derive(Clone)]
-pub struct DatabaseConfig {
-    pub connection_mode: DatabaseConnectionMode,
-    pub primary_app_id: String,
-    pub gateway_subdomain: String,
-    pub host: Option<String>,
-    pub port: u16,
-    pub database: String,
-    pub username: String,
-    pub password: String,
-    pub max_connections: usize,
-    pub recycling_method: DatabaseRecyclingMethod,
-    /// Enable TLS. Direct mode requires encryption and verifies certificates/hostname.
-    /// Legacy Patroni/test mode retains its existing native-tls behavior.
-    pub tls_enabled: bool,
-    /// Path to a custom CA certificate file (optional)
-    /// Direct mode uses this PEM bundle as its trust roots instead of platform trust.
-    pub tls_ca_cert_path: Option<String>,
-    /// Interval in seconds for refreshing cluster state
-    pub refresh_interval: u64,
-    /// Use mock database for testing (bypasses Patroni discovery and real database)
-    pub mock: bool,
-}
-
-impl std::fmt::Debug for DatabaseConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Self {
-            connection_mode,
-            primary_app_id,
-            gateway_subdomain,
-            host,
-            port,
-            database,
-            username,
-            password: _,
-            max_connections,
-            recycling_method,
-            tls_enabled,
-            tls_ca_cert_path,
-            refresh_interval,
-            mock,
-        } = self;
-        f.debug_struct("DatabaseConfig")
-            .field("connection_mode", connection_mode)
-            .field("primary_app_id", primary_app_id)
-            .field("gateway_subdomain", gateway_subdomain)
-            .field("host", host)
-            .field("port", port)
-            .field("database", database)
-            .field("username", username)
-            .field("password", &"<redacted>")
-            .field("max_connections", max_connections)
-            .field("recycling_method", recycling_method)
-            .field("tls_enabled", tls_enabled)
-            .field("tls_ca_cert_path", tls_ca_cert_path)
-            .field("refresh_interval", refresh_interval)
-            .field("mock", mock)
-            .finish()
-    }
-}
-
-impl DatabaseConfig {
-    /// Load from environment variables
-    pub fn from_env() -> Result<Self, String> {
-        // Password is read from a file: DATABASE_PASSWORD_FILE.
-        // This file would be mounted as a secret in production deployments.
-        let password = if let Ok(path) = env::var("DATABASE_PASSWORD_FILE") {
-            std::fs::read_to_string(path)
-                .map_err(|e| format!("Failed to read DATABASE_PASSWORD_FILE: {e}"))?
-                .trim()
-                .to_string()
-        } else {
-            env::var("DATABASE_PASSWORD").map_err(|_| "DATABASE_PASSWORD not set".to_string())?
-        };
-        if password.is_empty() {
-            return Err("Database password cannot be empty".to_string());
-        }
-        let connection_mode = env::var("DATABASE_CONNECTION_MODE")
-            .unwrap_or_else(|_| "patroni".into())
-            .parse::<DatabaseConnectionMode>()?;
-        let host = env::var("DATABASE_HOST").ok();
-        if connection_mode == DatabaseConnectionMode::Direct
-            && host.as_deref().is_none_or(|host| host.trim().is_empty())
-        {
-            return Err("DATABASE_HOST is required in direct mode".into());
-        }
-        Ok(Self {
-            connection_mode,
-            primary_app_id: env::var("POSTGRES_PRIMARY_APP_ID").or_else(|_| {
-                if connection_mode == DatabaseConnectionMode::Direct {
-                    Ok(String::new())
-                } else {
-                    Err("POSTGRES_PRIMARY_APP_ID not set".to_string())
-                }
-            })?,
-            gateway_subdomain: env::var("GATEWAY_SUBDOMAIN").or_else(|_| {
-                if connection_mode == DatabaseConnectionMode::Direct {
-                    Ok(String::new())
-                } else {
-                    Err("GATEWAY_SUBDOMAIN not set".to_string())
-                }
-            })?,
-            host,
-            port: env::var("DATABASE_PORT")
-                .unwrap_or_else(|_| "5432".to_string())
-                .parse()
-                .map_err(|_| "DATABASE_PORT must be a valid port number")?,
-            database: env::var("DATABASE_NAME").map_err(|_| "DATABASE_NAME not set")?,
-            username: env::var("DATABASE_USERNAME").map_err(|_| "DATABASE_USERNAME not set")?,
-            max_connections: env::var("DATABASE_MAX_CONNECTIONS")
-                .unwrap_or_else(|_| "16".to_string())
-                .parse()
-                .map_err(|_| "DATABASE_MAX_CONNECTIONS must be a valid number")?,
-            recycling_method: env::var("DATABASE_RECYCLING_METHOD")
-                .unwrap_or_else(|_| "fast".to_string())
-                .parse()?,
-            tls_enabled: env::var("DATABASE_TLS_ENABLED")
-                .unwrap_or_else(|_| "true".to_string())
-                .parse()
-                .map_err(|_| "DATABASE_TLS_ENABLED must be true or false")?,
-            tls_ca_cert_path: env::var("DATABASE_TLS_CA_CERT_PATH").ok(),
-            refresh_interval: env::var("DATABASE_REFRESH_INTERVAL")
-                .unwrap_or_else(|_| "30".to_string())
-                .parse()
-                .map_err(|_| "DATABASE_REFRESH_INTERVAL must be a valid number")?,
-            password,
-            mock: false, // Default to real database in production
-        })
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
     pub host: String,
     pub port: u16,
-    /// Interval in seconds between scheduled-pricing-change apply passes.
-    /// Set to 0 to disable the background scheduler. Default: 60.
-    pub pricing_change_apply_interval_secs: u64,
-    /// Interval in seconds between usage_hourly aggregate ticks. After deploy, ticks catch up
-    /// every 60 s until current. Then 3600 (the default) runs at HH:05 UTC; any other value
-    /// runs on the plain interval with no clock alignment. Set to 0 to disable.
-    pub usage_hourly_interval_secs: u64,
     /// Enable the OHTTP gateway (RFC 9458).  Set OHTTP_ENABLED=true to enable.
     pub ohttp_enabled: bool,
 }
@@ -1040,14 +245,6 @@ impl ServerConfig {
                 .unwrap_or_else(|_| "3000".to_string())
                 .parse()
                 .map_err(|_| "SERVER_PORT must be a valid port number")?,
-            pricing_change_apply_interval_secs: env::var("PRICING_CHANGE_APPLY_INTERVAL_SECS")
-                .unwrap_or_else(|_| "60".to_string())
-                .parse()
-                .map_err(|_| "PRICING_CHANGE_APPLY_INTERVAL_SECS must be a non-negative integer")?,
-            usage_hourly_interval_secs: env::var("USAGE_HOURLY_INTERVAL_SECS")
-                .unwrap_or_else(|_| "3600".to_string())
-                .parse()
-                .map_err(|_| "USAGE_HOURLY_INTERVAL_SECS must be a non-negative integer")?,
             ohttp_enabled: env::var("OHTTP_ENABLED")
                 .map(|v| v == "true" || v == "1")
                 .unwrap_or(false),
@@ -1124,380 +321,64 @@ pub struct DomainConfig {
     pub external_providers: ExternalProvidersConfig,
 }
 
-// Simplified Authentication Configuration
+// Authentication configuration
 #[derive(Clone, Default)]
 pub struct AuthConfig {
-    pub mock: bool,
-    pub encoding_key: String,
-    pub github: Option<GitHubOAuthConfig>,
-    pub google: Option<GoogleOAuthConfig>,
-    pub near: NearConfig,
-    /// Explicit email addresses that are granted platform admin access
-    /// An empty list denies admin access; domain-wide grants are not supported.
-    pub admin_emails: Vec<String>,
-    /// Reject session access tokens that carry no `sid` (session id) claim.
-    ///
-    /// Access tokens minted since session binding was introduced are tied to
-    /// their refresh-token session and die with it on logout. Tokens issued
-    /// before that carry no `sid` and cannot be tied to a live session.
-    ///
-    /// Default `false`: legacy tokens keep validating during the cutover
-    /// window (they age out naturally — access tokens live at most a few
-    /// hours). Set `AUTH_REQUIRE_SESSION_BOUND_ACCESS_TOKENS=true` once all
-    /// outstanding legacy tokens have expired to reject any token that cannot
-    /// be tied to a live session.
-    pub require_session_bound_access_tokens: bool,
-    /// Accept only admin access tokens (`adm_`) on admin routes.
-    ///
-    /// Default `false`: admin routes accept a session token from an allowlisted
-    /// user or an admin access token. Set `AUTH_ADMIN_TOKENS_ONLY=true` to refuse
-    /// session tokens on admin routes with 401. An admin access token is then
-    /// also accepted only while its creator has at least one admin passkey.
-    pub admin_tokens_only: bool,
-    /// `AUTH_LOGIN_EMAIL_DOMAINS`: comma-separated domain names. When set, OAuth sign-in is
-    /// admitted only for an address the provider is authoritative for in one of these domains
-    /// (exact, case-insensitive match), and NEAR wallet sign-in is refused. Empty admits every
-    /// sign-in. Existing sessions and API keys are not affected.
-    pub login_email_domains: Vec<String>,
+    /// The previous gateway's session signing key. Used only to derive the legacy
+    /// session-affinity secret so sessions routed before the move keep their replica.
+    pub legacy_session_affinity_key: String,
 }
 
 impl std::fmt::Debug for AuthConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Self {
-            mock,
-            encoding_key: _,
-            github,
-            google,
-            near,
-            admin_emails,
-            require_session_bound_access_tokens,
-            admin_tokens_only,
-            login_email_domains,
-        } = self;
         f.debug_struct("AuthConfig")
-            .field("mock", mock)
-            .field("encoding_key", &"<redacted>")
-            .field("github", github)
-            .field("google", google)
-            .field("near", near)
-            .field("admin_emails", admin_emails)
-            .field(
-                "require_session_bound_access_tokens",
-                require_session_bound_access_tokens,
-            )
-            .field("admin_tokens_only", admin_tokens_only)
-            .field("login_email_domains", login_email_domains)
+            .field("legacy_session_affinity_key", &"<redacted>")
             .finish()
     }
 }
 
 impl AuthConfig {
-    /// Load from environment variables
+    pub const LEGACY_SESSION_AFFINITY_KEY_FILE: &'static str = "LEGACY_SESSION_AFFINITY_KEY_FILE";
+    pub const LEGACY_SESSION_AFFINITY_KEY: &'static str = "LEGACY_SESSION_AFFINITY_KEY";
+
+    /// Load from environment variables. The legacy session-affinity key is required:
+    /// the file named by `LEGACY_SESSION_AFFINITY_KEY_FILE`, else `LEGACY_SESSION_AFFINITY_KEY`.
+    ///
+    /// The key is kept byte for byte, never trimmed: the derived secret must equal the one
+    /// the previous gateway derived from its raw `AUTH_ENCODING_KEY` value, or sessions lose
+    /// their replica. The env form is taken as set. A file loses exactly one trailing line
+    /// ending (`\n` or `\r\n`), which a written secret file usually ends with and an env
+    /// value never carried; any other byte is kept. A value that is empty or only whitespace
+    /// is treated as missing.
     pub fn from_env() -> Result<Self, String> {
-        let github = if let (Ok(client_id), Ok(client_secret), Ok(redirect_url)) = (
-            env::var("GITHUB_CLIENT_ID"),
-            env::var("GITHUB_CLIENT_SECRET"),
-            env::var("GITHUB_REDIRECT_URL"),
-        ) {
-            Some(GitHubOAuthConfig {
-                client_id,
-                client_secret,
-                redirect_url,
-            })
-        } else {
-            None
-        };
-
-        let google = if let (Ok(client_id), Ok(client_secret), Ok(redirect_url)) = (
-            env::var("GOOGLE_CLIENT_ID"),
-            env::var("GOOGLE_CLIENT_SECRET"),
-            env::var("GOOGLE_REDIRECT_URL"),
-        ) {
-            Some(GoogleOAuthConfig {
-                client_id,
-                client_secret,
-                redirect_url,
-            })
-        } else {
-            None
-        };
-
-        if env::var_os("AUTH_ADMIN_DOMAINS").is_some() {
-            return Err(
-                "AUTH_ADMIN_DOMAINS is retired; remove it and configure AUTH_ADMIN_EMAILS with complete email addresses"
-                    .to_string(),
-            );
-        }
-
-        let admin_emails: Vec<String> = env::var("AUTH_ADMIN_EMAILS")
-            .ok()
-            .map(|emails| {
-                emails
-                    .split(',')
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        for (index, entry) in admin_emails.iter().enumerate() {
-            if admin_email_domain(entry).is_none() || entry.contains('*') {
-                return Err(format!(
-                    "AUTH_ADMIN_EMAILS entry {} is invalid; configure complete email addresses without wildcards",
-                    index + 1,
-                ));
+        let legacy_session_affinity_key =
+            match non_empty_env(Self::LEGACY_SESSION_AFFINITY_KEY_FILE) {
+                Some(path) => {
+                    let raw = std::fs::read_to_string(&path).map_err(|e| {
+                        format!(
+                            "Failed to read {}: {e}",
+                            Self::LEGACY_SESSION_AFFINITY_KEY_FILE
+                        )
+                    })?;
+                    let key = raw
+                        .strip_suffix("\r\n")
+                        .or_else(|| raw.strip_suffix('\n'))
+                        .unwrap_or(&raw);
+                    Some(key.to_string())
+                }
+                None => env::var(Self::LEGACY_SESSION_AFFINITY_KEY).ok(),
             }
-        }
-
-        let login_email_domains =
-            parse_login_email_domains(&env::var("AUTH_LOGIN_EMAIL_DOMAINS").unwrap_or_default())?;
-        // A staging deployment is for its team only: it never starts without a domain list.
-        if login_email_domains.is_empty() && env::var("ENVIRONMENT").as_deref() == Ok("staging") {
-            return Err(
-                "AUTH_LOGIN_EMAIL_DOMAINS is required when ENVIRONMENT=staging".to_string(),
-            );
-        }
-
-        let near = NearConfig::from_env();
-
+            .filter(|key| !key.trim().is_empty())
+            .ok_or_else(|| {
+                format!(
+                    "{} (or {}) is required",
+                    Self::LEGACY_SESSION_AFFINITY_KEY_FILE,
+                    Self::LEGACY_SESSION_AFFINITY_KEY
+                )
+            })?;
         Ok(Self {
-            mock: env::var("AUTH_MOCK")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(false),
-            encoding_key: env::var("AUTH_ENCODING_KEY")
-                .expect("AUTH_ENCODING_KEY environment variable is required"),
-            github,
-            google,
-            near,
-            admin_emails,
-            require_session_bound_access_tokens: parse_bool_env(
-                "AUTH_REQUIRE_SESSION_BOUND_ACCESS_TOKENS",
-                false,
-            )?,
-            admin_tokens_only: parse_bool_env("AUTH_ADMIN_TOKENS_ONLY", false)?,
-            login_email_domains,
+            legacy_session_affinity_key,
         })
-    }
-
-    /// Whether sign-in is limited to `login_email_domains`.
-    pub fn restricts_login(&self) -> bool {
-        !self.login_email_domains.is_empty()
-    }
-
-    /// Whether an OAuth identity may sign in: always without a domain list; with one, only a
-    /// Google account with an authoritative address (verified, in a Workspace hosted domain or
-    /// Gmail) in a listed domain. GitHub is refused because it never re-checks a verified address,
-    /// so a former member, or anyone who could read a group address in the domain, would pass.
-    pub fn admits_login_email(
-        &self,
-        provider: &str,
-        email: &str,
-        email_authoritative: bool,
-    ) -> bool {
-        if self.login_email_domains.is_empty() {
-            return true;
-        }
-        provider == "google"
-            && email_authoritative
-            && admin_email_domain(email.trim()).is_some_and(|domain| {
-                self.login_email_domains
-                    .iter()
-                    .any(|listed| listed.eq_ignore_ascii_case(domain))
-            })
-    }
-
-    /// Check if a complete email address is explicitly allowed admin access
-    pub fn is_admin_email(&self, email: &str) -> bool {
-        email_matches_admin_allowlist(&self.admin_emails, email)
-    }
-}
-
-/// `AUTH_LOGIN_EMAIL_DOMAINS`: comma-separated, trimmed and lowercased, empty entries skipped.
-/// Each entry must be a bare domain name of two or more labels, and a value that is not blank must
-/// list at least one, so a typo never turns the list off. Errors name the setting and the entry's
-/// position, never its value.
-fn parse_login_email_domains(raw: &str) -> Result<Vec<String>, String> {
-    let domains = raw
-        .split(',')
-        .map(str::trim)
-        .filter(|entry| !entry.is_empty())
-        .enumerate()
-        .map(|(index, entry)| {
-            if is_domain_name(entry) {
-                Ok(entry.to_ascii_lowercase())
-            } else {
-                Err(format!(
-                    "AUTH_LOGIN_EMAIL_DOMAINS entry {} is invalid; configure domain names such as example.com",
-                    index + 1,
-                ))
-            }
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    if domains.is_empty() && !raw.trim().is_empty() {
-        return Err(
-            "AUTH_LOGIN_EMAIL_DOMAINS lists no domain name; unset it or configure domain names such as example.com"
-                .to_string(),
-        );
-    }
-    Ok(domains)
-}
-
-/// Two or more labels of ASCII letters, digits and inner hyphens.
-fn is_domain_name(entry: &str) -> bool {
-    let labels: Vec<&str> = entry.split('.').collect();
-    entry.len() <= 253
-        && labels.len() >= 2
-        && labels.iter().all(|label| {
-            (1..=63).contains(&label.len())
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-                && label
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        })
-}
-
-pub fn email_matches_admin_allowlist(admin_emails: &[String], email: &str) -> bool {
-    admin_email_domain(email).is_some()
-        && admin_emails
-            .iter()
-            .any(|admin_email| email.eq_ignore_ascii_case(admin_email))
-}
-
-/// The domain of a well-formed email: exactly one `@`, a non-empty local part and a non-empty
-/// domain with no whitespace or control characters. Anything else is `None`, so an email such
-/// as `x@near.ai@vpc.internal.near.ai` can never pass the admin email allowlist.
-pub fn admin_email_domain(email: &str) -> Option<&str> {
-    let (local_part, domain) = email.split_once('@')?;
-    if local_part.is_empty()
-        || domain.is_empty()
-        || domain.contains('@')
-        || email.chars().any(|c| c.is_whitespace() || c.is_control())
-    {
-        return None;
-    }
-    Some(domain)
-}
-
-#[derive(Clone)]
-pub struct GitHubOAuthConfig {
-    pub client_id: String,
-    pub client_secret: String,
-    pub redirect_url: String,
-}
-
-impl std::fmt::Debug for GitHubOAuthConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Self {
-            client_id,
-            client_secret: _,
-            redirect_url,
-        } = self;
-        f.debug_struct("GitHubOAuthConfig")
-            .field("client_id", client_id)
-            .field("client_secret", &"<redacted>")
-            .field("redirect_url", redirect_url)
-            .finish()
-    }
-}
-
-#[derive(Clone)]
-pub struct GoogleOAuthConfig {
-    pub client_id: String,
-    pub client_secret: String,
-    pub redirect_url: String,
-}
-
-impl std::fmt::Debug for GoogleOAuthConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Self {
-            client_id,
-            client_secret: _,
-            redirect_url,
-        } = self;
-        f.debug_struct("GoogleOAuthConfig")
-            .field("client_id", client_id)
-            .field("client_secret", &"<redacted>")
-            .field("redirect_url", redirect_url)
-            .finish()
-    }
-}
-
-/// NEAR wallet authentication configuration
-#[derive(Debug, Clone)]
-pub struct NearConfig {
-    pub rpc_url: String,
-    pub network_id: String,
-    pub expected_recipient: String,
-}
-
-const NEAR_DEFAULT_NETWORK_ID: &str = "mainnet";
-const NEAR_DEFAULT_RECIPIENT: &str = "cloud.near.ai";
-const NEAR_DEFAULT_RPC_URL: &str = "https://free.rpc.fastnear.com";
-
-impl Default for NearConfig {
-    fn default() -> Self {
-        Self {
-            rpc_url: NEAR_DEFAULT_RPC_URL.to_string(),
-            network_id: NEAR_DEFAULT_NETWORK_ID.to_string(),
-            expected_recipient: NEAR_DEFAULT_RECIPIENT.to_string(),
-        }
-    }
-}
-
-impl NearConfig {
-    pub fn from_env() -> Self {
-        Self {
-            rpc_url: env::var("NEAR_RPC_URL").unwrap_or_else(|_| NEAR_DEFAULT_RPC_URL.to_string()),
-            network_id: env::var("NEAR_NETWORK_ID")
-                .unwrap_or_else(|_| NEAR_DEFAULT_NETWORK_ID.to_string()),
-            expected_recipient: env::var("NEAR_EXPECTED_RECIPIENT")
-                .unwrap_or_else(|_| NEAR_DEFAULT_RECIPIENT.to_string()),
-        }
-    }
-}
-
-// Generic OAuth provider config for unified handling
-#[derive(Clone)]
-pub struct OAuthProviderConfig {
-    pub client_id: String,
-    pub client_secret: String,
-    pub redirect_uri: String,
-}
-
-impl std::fmt::Debug for OAuthProviderConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Self {
-            client_id,
-            client_secret: _,
-            redirect_uri,
-        } = self;
-        f.debug_struct("OAuthProviderConfig")
-            .field("client_id", client_id)
-            .field("client_secret", &"<redacted>")
-            .field("redirect_uri", redirect_uri)
-            .finish()
-    }
-}
-
-impl From<GitHubOAuthConfig> for OAuthProviderConfig {
-    fn from(config: GitHubOAuthConfig) -> Self {
-        Self {
-            client_id: config.client_id,
-            client_secret: config.client_secret,
-            redirect_uri: config.redirect_url,
-        }
-    }
-}
-
-impl From<GoogleOAuthConfig> for OAuthProviderConfig {
-    fn from(config: GoogleOAuthConfig) -> Self {
-        Self {
-            client_id: config.client_id,
-            client_secret: config.client_secret,
-            redirect_uri: config.redirect_url,
-        }
     }
 }
 
@@ -1510,11 +391,6 @@ impl From<ApiConfig> for DomainConfig {
         }
     }
 }
-
-mod api_key_spend_cache;
-pub use api_key_spend_cache::{ApiKeySpendCacheConfig, SpendBudgetMode};
-mod s3;
-pub use s3::S3Config;
 
 /// Smart placement. Its runtime inputs are the placement Valkey endpoint
 /// ([`PlacementEndpoint`]: host, port, TLS and CA, none of them secret) and
@@ -1670,11 +546,6 @@ fn read_optional_secret_env(file_key: &str, value_key: &str) -> Result<Option<St
     read_optional_non_empty_file_env(file_key, Some(value_key))
 }
 
-fn read_required_secret_env(file_key: &str, value_key: &str) -> Result<String, String> {
-    read_optional_secret_env(file_key, value_key)?
-        .ok_or_else(|| format!("Either {file_key} or {value_key} environment variable must be set"))
-}
-
 pub(crate) fn read_optional_secret_env_absent_empty(
     file_key: &str,
     value_key: &str,
@@ -1709,167 +580,56 @@ fn read_optional_non_empty_file_env(
 }
 
 #[cfg(test)]
-#[path = "types/s3_tests.rs"]
-mod s3_tests;
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use serial_test::serial;
     use std::ffi::OsString;
 
     #[test]
-    fn key_source_specs_preserve_order_and_redact_hex() {
-        let raw = format!(
-            " db-v2=dstack:/keys/v2, db-v1=file:/config/v1,db-v0=hex:{} ",
-            "AB".repeat(32)
-        );
-        let specs = parse_key_source_specs(&raw).unwrap();
-        assert_eq!(
-            specs
-                .iter()
-                .map(|spec| spec.key_id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["db-v2", "db-v1", "db-v0"]
-        );
-        assert!(matches!(&specs[0].source, KeySource::Dstack(path) if path == "/keys/v2"));
-        assert!(
-            matches!(&specs[1].source, KeySource::File(path) if path == std::path::Path::new("/config/v1"))
-        );
-        assert_eq!(format!("{:?}", specs[2].source), "Hex(\"<redacted>\")");
-        assert!(!format!("{specs:?}").contains(&"AB".repeat(32)));
-    }
+    fn api_config_debug_redacts_all_secrets() {
+        let config = ApiConfig {
+            server: ServerConfig {
+                host: "127.0.0.1".to_string(),
+                port: 3000,
+                ohttp_enabled: false,
+            },
+            inference_api_key: Some("sentinel-inference-api-key".to_string()),
+            internal_usage_token: Some("sentinel-internal-usage-token".to_string()),
+            internal_usage_max_discount: DEFAULT_INTERNAL_USAGE_MAX_DISCOUNT,
+            min_e2ee_version: DEFAULT_MIN_E2EE_VERSION,
+            logging: LoggingConfig::default(),
+            dstack_client: DstackClientConfig {
+                url: "http://localhost:8000".to_string(),
+            },
+            auth: AuthConfig::default(),
+            otlp: OtlpConfig {
+                endpoint: "http://localhost:4317".to_string(),
+                protocol: "grpc".to_string(),
+                instance_id: None,
+                traces_enabled: false,
+                traces_sample_ratio: 0.01,
+            },
+            external_providers: ExternalProvidersConfig {
+                openai_api_key: Some("sentinel-openai-key".to_string()),
+                ..ExternalProvidersConfig::default()
+            },
+            ita: ItaAttestationConfig::default(),
+            placement: PlacementConfig {
+                redis_password: Some("sentinel-redis-password".to_string()),
+                ..PlacementConfig::default()
+            },
+        };
 
-    #[test]
-    fn key_source_specs_reject_malformed_entries_without_key_values() {
-        for raw in [
-            "",
-            " ",
-            "db-v1",
-            "=file:/key",
-            "bad id=file:/key",
-            "db-v1=unknown:/key",
-            "db-v1=file:",
-            "db-v1=dstack:",
-            "db-v1=hex:1234",
-            "db-v1=hex:zzzz",
-            "db-v1=file:/key,",
-            "db-v1=file:/one,db-v1=file:/two",
+        let debug = format!("{config:?}");
+        for secret in [
+            "sentinel-inference-api-key",
+            "sentinel-internal-usage-token",
+            "sentinel-openai-key",
+            "sentinel-redis-password",
         ] {
-            let error = parse_key_source_specs(raw).unwrap_err();
-            assert!(error.contains("entry "), "{error}");
-            assert!(!error.contains("1234") && !error.contains("zzzz"));
+            assert!(!debug.contains(secret), "Debug output leaked {secret}");
         }
-        assert!(parse_key_source_specs(&format!("{}=file:/key", "a".repeat(65))).is_err());
-        let error = parse_key_source_specs("db-v2=file:/one,db-v1=hex:1234").unwrap_err();
-        assert!(error.contains("entry 1"));
-    }
-
-    #[test]
-    fn database_connection_mode_requires_exact_values() {
-        for value in ["DIRECT", "direct ", " patroni", ""] {
-            let error = value.parse::<DatabaseConnectionMode>().unwrap_err();
-            assert!(error.contains("lowercase, no surrounding whitespace"));
-        }
-        assert_eq!(
-            "direct".parse::<DatabaseConnectionMode>().unwrap(),
-            DatabaseConnectionMode::Direct
-        );
-        assert_eq!(
-            "patroni".parse::<DatabaseConnectionMode>().unwrap(),
-            DatabaseConnectionMode::Patroni
-        );
-    }
-
-    #[test]
-    fn database_recycling_method_requires_exact_values() {
-        assert_eq!(
-            "fast".parse::<DatabaseRecyclingMethod>().unwrap(),
-            DatabaseRecyclingMethod::Fast
-        );
-        assert_eq!(
-            "verified".parse::<DatabaseRecyclingMethod>().unwrap(),
-            DatabaseRecyclingMethod::Verified
-        );
-        for value in ["FAST", "verified ", "", "clean"] {
-            assert!(value
-                .parse::<DatabaseRecyclingMethod>()
-                .unwrap_err()
-                .contains("DATABASE_RECYCLING_METHOD"));
-        }
-    }
-
-    #[test]
-    #[serial]
-    fn database_connection_mode_environment() {
-        let keys = [
-            "DATABASE_CONNECTION_MODE",
-            "DATABASE_HOST",
-            "DATABASE_PORT",
-            "DATABASE_NAME",
-            "DATABASE_USERNAME",
-            "DATABASE_PASSWORD",
-            "DATABASE_PASSWORD_FILE",
-            "DATABASE_MAX_CONNECTIONS",
-            "DATABASE_RECYCLING_METHOD",
-            "DATABASE_TLS_ENABLED",
-            "DATABASE_TLS_CA_CERT_PATH",
-            "DATABASE_REFRESH_INTERVAL",
-            "POSTGRES_PRIMARY_APP_ID",
-            "GATEWAY_SUBDOMAIN",
-        ];
-        struct Restore(Vec<(&'static str, Option<OsString>)>);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                for (key, value) in &self.0 {
-                    match value {
-                        Some(value) => env::set_var(key, value),
-                        None => env::remove_var(key),
-                    }
-                }
-            }
-        }
-        let _restore = Restore(keys.iter().map(|key| (*key, env::var_os(key))).collect());
-        for key in keys {
-            env::remove_var(key);
-        }
-        env::set_var("DATABASE_PASSWORD", "test-only");
-        env::set_var("DATABASE_NAME", "postgres");
-        env::set_var("DATABASE_USERNAME", "app");
-        assert!(DatabaseConfig::from_env()
-            .unwrap_err()
-            .contains("POSTGRES_PRIMARY_APP_ID"));
-        env::set_var("POSTGRES_PRIMARY_APP_ID", "existing-patroni");
-        env::set_var("GATEWAY_SUBDOMAIN", "example.test");
-        assert_eq!(
-            DatabaseConfig::from_env().unwrap().connection_mode,
-            DatabaseConnectionMode::Patroni
-        );
-        env::remove_var("POSTGRES_PRIMARY_APP_ID");
-        env::remove_var("GATEWAY_SUBDOMAIN");
-        env::set_var("DATABASE_CONNECTION_MODE", "direct");
-        assert!(DatabaseConfig::from_env()
-            .unwrap_err()
-            .contains("DATABASE_HOST"));
-        env::set_var("DATABASE_HOST", "example.rds.amazonaws.com");
-        let config = DatabaseConfig::from_env().unwrap();
-        assert_eq!(config.connection_mode, DatabaseConnectionMode::Direct);
-        assert!(config.tls_enabled);
-        assert_eq!(config.recycling_method, DatabaseRecyclingMethod::Fast);
-        env::set_var("DATABASE_RECYCLING_METHOD", "verified");
-        assert_eq!(
-            DatabaseConfig::from_env().unwrap().recycling_method,
-            DatabaseRecyclingMethod::Verified
-        );
-        env::set_var("DATABASE_RECYCLING_METHOD", "VERIFIED");
-        assert!(DatabaseConfig::from_env()
-            .unwrap_err()
-            .contains("DATABASE_RECYCLING_METHOD"));
-        env::remove_var("DATABASE_RECYCLING_METHOD");
-        env::set_var("DATABASE_CONNECTION_MODE", "typo");
-        assert!(DatabaseConfig::from_env()
-            .unwrap_err()
-            .contains("DATABASE_CONNECTION_MODE"));
+        assert!(debug.contains("127.0.0.1"));
     }
 
     struct TelemetryEnvGuard {
@@ -1894,34 +654,6 @@ mod tests {
     }
 
     impl Drop for TelemetryEnvGuard {
-        fn drop(&mut self) {
-            for (key, value) in &mut self.values {
-                match value.take() {
-                    Some(value) => std::env::set_var(*key, value),
-                    None => std::env::remove_var(*key),
-                }
-            }
-        }
-    }
-
-    struct CreditAllocationEnvGuard {
-        values: [(&'static str, Option<OsString>); 2],
-    }
-
-    impl CreditAllocationEnvGuard {
-        fn new() -> Self {
-            const KEYS: [&str; 2] = ["CREDIT_USAGE_ORDER", "CREDIT_ALLOCATION_POLICY_VERSION"];
-            let guard = Self {
-                values: KEYS.map(|key| (key, std::env::var_os(key))),
-            };
-            for key in KEYS {
-                std::env::remove_var(key);
-            }
-            guard
-        }
-    }
-
-    impl Drop for CreditAllocationEnvGuard {
         fn drop(&mut self) {
             for (key, value) in &mut self.values {
                 match value.take() {
@@ -2096,652 +828,6 @@ mod tests {
 
         std::env::set_var("OTEL_SDK_DISABLED", "false");
         assert!(OtlpConfig::from_env().unwrap().traces_enabled);
-    }
-
-    #[test]
-    fn reporting_database_timeout_leaves_headroom_for_http_response() {
-        let config = UsageReportingConfig {
-            request_timeout_seconds: 15,
-        };
-
-        assert_eq!(
-            config.database_statement_timeout(),
-            std::time::Duration::from_secs(12)
-        );
-        assert!(
-            config.database_statement_timeout()
-                < std::time::Duration::from_secs(config.request_timeout_seconds)
-        );
-    }
-
-    #[test]
-    #[serial]
-    fn usage_estimate_incomplete_streams_defaults_on_and_accepts_false() {
-        let key = "USAGE_ESTIMATE_INCOMPLETE_STREAMS";
-        let original = std::env::var_os(key);
-        std::env::remove_var(key);
-        assert!(parse_bool_env(key, true).unwrap());
-        std::env::set_var(key, "false");
-        assert!(!parse_bool_env(key, true).unwrap());
-        std::env::set_var(key, "0");
-        assert!(!parse_bool_env(key, true).unwrap());
-        std::env::set_var(key, "garbage");
-        assert_eq!(
-            parse_bool_env(key, true),
-            Err(format!("{key} must be true or false"))
-        );
-        match original {
-            Some(value) => std::env::set_var(key, value),
-            None => std::env::remove_var(key),
-        }
-    }
-
-    #[test]
-    #[serial]
-    fn credit_allocation_defaults_and_policy_version_boundaries() {
-        let _env = CreditAllocationEnvGuard::new();
-        let defaults = CreditAllocationConfig::from_env().unwrap();
-        assert_eq!(
-            defaults.priority,
-            ["grant", "staking_farm", "transfer", "payment", "postpay"]
-        );
-        assert_eq!(defaults.policy_version, "v2");
-
-        std::env::set_var("CREDIT_ALLOCATION_POLICY_VERSION", "");
-        assert!(CreditAllocationConfig::from_env().is_err());
-        std::env::set_var("CREDIT_ALLOCATION_POLICY_VERSION", "v1");
-        assert!(CreditAllocationConfig::from_env().is_err());
-
-        std::env::set_var("CREDIT_USAGE_ORDER", defaults.priority.join(","));
-        std::env::set_var("CREDIT_ALLOCATION_POLICY_VERSION", "v".repeat(50));
-        assert_eq!(
-            CreditAllocationConfig::from_env()
-                .unwrap()
-                .policy_version
-                .len(),
-            50
-        );
-        std::env::set_var("CREDIT_ALLOCATION_POLICY_VERSION", "v".repeat(51));
-        assert!(CreditAllocationConfig::from_env().is_err());
-    }
-
-    #[test]
-    #[serial]
-    fn credit_allocation_uses_requested_priority_and_version() {
-        let _env = CreditAllocationEnvGuard::new();
-        std::env::set_var(
-            "CREDIT_USAGE_ORDER",
-            "payment, staking_farm, transfer, postpay, grant",
-        );
-        std::env::set_var("CREDIT_ALLOCATION_POLICY_VERSION", "emergency-v2");
-
-        let config = CreditAllocationConfig::from_env().unwrap();
-
-        assert_eq!(
-            config.priority,
-            ["payment", "staking_farm", "transfer", "postpay", "grant"]
-        );
-        assert_eq!(config.policy_version, "emergency-v2");
-    }
-
-    #[test]
-    #[serial]
-    fn credit_allocation_rejects_missing_duplicate_and_unknown_types() {
-        let _env = CreditAllocationEnvGuard::new();
-        for invalid in [
-            "grant,postpay,staking_farm",
-            "grant,postpay,staking_farm,grant",
-            "grant,postpay,staking_farm,cash",
-        ] {
-            std::env::set_var("CREDIT_USAGE_ORDER", invalid);
-            assert!(CreditAllocationConfig::from_env().is_err(), "{invalid}");
-        }
-    }
-
-    #[test]
-    fn login_email_domains_parse_and_admit() {
-        for (raw, expected) in [
-            ("", Some(vec![])),
-            ("   ", Some(vec![])),
-            (" , ,", None),
-            (",", None),
-            (
-                " NEAR.ai , example.org ",
-                Some(vec!["near.ai", "example.org"]),
-            ),
-            ("near", None),
-            ("alice@near.ai", None),
-            ("*.near.ai", None),
-            ("https://near.ai", None),
-            ("near.ai:443", None),
-            ("near..ai", None),
-            ("-near.ai", None),
-            ("near.ai,bad domain", None),
-        ] {
-            let parsed = parse_login_email_domains(raw);
-            match expected {
-                Some(domains) => assert_eq!(parsed.unwrap(), domains, "{raw:?}"),
-                None => {
-                    let error = parsed.unwrap_err();
-                    assert!(error.contains("AUTH_LOGIN_EMAIL_DOMAINS"), "{raw:?}");
-                    if raw.trim().len() > 1 {
-                        assert!(
-                            !error.contains(raw.trim()),
-                            "{raw:?}: error echoes the value"
-                        );
-                    }
-                }
-            }
-        }
-
-        let open = AuthConfig::default();
-        assert!(!open.restricts_login());
-        assert!(open.admits_login_email("near", "alice.near@near", false));
-        assert!(open.admits_login_email("github", "alice@example.org", false));
-
-        let listed = AuthConfig {
-            login_email_domains: vec!["near.ai".to_string()],
-            ..AuthConfig::default()
-        };
-        assert!(listed.restricts_login());
-        for (provider, email, authoritative, expected) in [
-            ("google", "alice@near.ai", true, true),
-            ("google", "Alice@NEAR.AI", true, true),
-            ("google", "alice@near.ai", false, false),
-            ("github", "alice@near.ai", true, false),
-            ("near", "alice@near.ai", true, false),
-            ("google", "alice@example.org", true, false),
-            ("google", "alice@mail.near.ai", true, false),
-            ("google", "alice@evilnear.ai", true, false),
-            ("google", "near.ai@example.org", true, false),
-            ("google", "x@evil.com@near.ai", true, false),
-            ("near", "alice.near@near", false, false),
-            ("google", "@near.ai", true, false),
-        ] {
-            assert_eq!(
-                listed.admits_login_email(provider, email, authoritative),
-                expected,
-                "{provider} {email} {authoritative}"
-            );
-        }
-    }
-
-    #[test]
-    #[serial]
-    fn login_email_domains_come_from_the_environment() {
-        let keys = [
-            "AUTH_LOGIN_EMAIL_DOMAINS",
-            "AUTH_ENCODING_KEY",
-            "ENVIRONMENT",
-        ];
-        let previous = keys.map(|key| (key, env::var_os(key)));
-        struct RestoreEnv([(&'static str, Option<std::ffi::OsString>); 3]);
-        impl Drop for RestoreEnv {
-            fn drop(&mut self) {
-                for (key, value) in &self.0 {
-                    match value {
-                        Some(value) => env::set_var(key, value),
-                        None => env::remove_var(key),
-                    }
-                }
-            }
-        }
-        let _restore = RestoreEnv(previous);
-        env::set_var("AUTH_ENCODING_KEY", "test-encoding-key");
-        env::remove_var("ENVIRONMENT");
-
-        env::remove_var("AUTH_LOGIN_EMAIL_DOMAINS");
-        assert!(AuthConfig::from_env()
-            .unwrap()
-            .login_email_domains
-            .is_empty());
-
-        // Staging never starts without a list; other environments may leave it unset.
-        env::set_var("ENVIRONMENT", "staging");
-        let error = AuthConfig::from_env().unwrap_err();
-        assert!(
-            error.contains("AUTH_LOGIN_EMAIL_DOMAINS is required"),
-            "{error}"
-        );
-        env::set_var("AUTH_LOGIN_EMAIL_DOMAINS", "near.ai");
-        assert_eq!(
-            AuthConfig::from_env().unwrap().login_email_domains,
-            ["near.ai"]
-        );
-        env::set_var("ENVIRONMENT", "prod");
-        env::remove_var("AUTH_LOGIN_EMAIL_DOMAINS");
-        assert!(AuthConfig::from_env()
-            .unwrap()
-            .login_email_domains
-            .is_empty());
-
-        env::set_var("AUTH_LOGIN_EMAIL_DOMAINS", " NEAR.ai ");
-        assert_eq!(
-            AuthConfig::from_env().unwrap().login_email_domains,
-            ["near.ai"]
-        );
-
-        env::set_var("AUTH_LOGIN_EMAIL_DOMAINS", "near.ai,*.example.org");
-        let error = AuthConfig::from_env().unwrap_err();
-        assert!(error.contains("AUTH_LOGIN_EMAIL_DOMAINS entry 2 is invalid"));
-        assert!(!error.contains("example.org"));
-    }
-
-    #[test]
-    #[serial]
-    fn admin_email_environment_has_no_domain_fallback() {
-        let keys = [
-            "AUTH_ADMIN_EMAILS",
-            "AUTH_ADMIN_DOMAINS",
-            "AUTH_ENCODING_KEY",
-        ];
-        let previous = keys.map(|key| (key, env::var_os(key)));
-
-        struct RestoreEnv([(&'static str, Option<std::ffi::OsString>); 3]);
-
-        impl Drop for RestoreEnv {
-            fn drop(&mut self) {
-                for (key, value) in &self.0 {
-                    match value {
-                        Some(value) => env::set_var(key, value),
-                        None => env::remove_var(key),
-                    }
-                }
-            }
-        }
-
-        let _restore = RestoreEnv(previous);
-        env::set_var("AUTH_ENCODING_KEY", "test-encoding-key");
-        env::set_var("AUTH_ADMIN_DOMAINS", "near.ai");
-        env::remove_var("AUTH_ADMIN_EMAILS");
-
-        let error = AuthConfig::from_env().unwrap_err();
-
-        assert!(error.contains("AUTH_ADMIN_DOMAINS is retired"));
-        assert!(error.contains("AUTH_ADMIN_EMAILS"));
-
-        // Even a populated replacement requires removal of the retired setting.
-        env::set_var("AUTH_ADMIN_EMAILS", "alice@near.ai");
-        assert!(AuthConfig::from_env().is_err());
-
-        env::set_var("AUTH_ADMIN_DOMAINS", "");
-        assert!(AuthConfig::from_env().is_err());
-
-        env::remove_var("AUTH_ADMIN_DOMAINS");
-        env::remove_var("AUTH_ADMIN_EMAILS");
-
-        let config = AuthConfig::from_env().unwrap();
-
-        assert!(config.admin_emails.is_empty());
-        assert!(!config.is_admin_email("alice@near.ai"));
-
-        env::set_var("AUTH_ADMIN_EMAILS", " , Alice@near.ai, bob@near.org, , ");
-
-        let config = AuthConfig::from_env().unwrap();
-
-        assert_eq!(config.admin_emails, ["Alice@near.ai", "bob@near.org"]);
-        assert!(config.is_admin_email("ALICE@NEAR.AI"));
-        assert!(!config.is_admin_email("other@near.ai"));
-
-        env::set_var("AUTH_ADMIN_EMAILS", " , , ");
-
-        let config = AuthConfig::from_env().unwrap();
-
-        assert!(config.admin_emails.is_empty());
-        assert!(!config.is_admin_email("alice@near.ai"));
-
-        for invalid in ["near.ai", "*@near.ai", "x y@near.ai", "x@evil.com@near.ai"] {
-            env::set_var("AUTH_ADMIN_EMAILS", format!("alice@near.ai,{invalid}"));
-
-            let error = AuthConfig::from_env().unwrap_err();
-
-            assert!(error.contains("AUTH_ADMIN_EMAILS entry 2 is invalid"));
-            assert!(!error.contains(invalid));
-            assert!(!error.contains("alice@near.ai"));
-        }
-    }
-
-    #[test]
-    fn test_is_admin_email() {
-        let config = AuthConfig {
-            mock: false,
-            encoding_key: "mock_encoding_key".to_string(),
-            github: None,
-            google: None,
-            near: NearConfig::default(),
-            admin_emails: vec!["alice@near.ai".to_string(), "bob@near.org".to_string()],
-            require_session_bound_access_tokens: false,
-            admin_tokens_only: false,
-            login_email_domains: Vec::new(),
-        };
-
-        // Explicitly allowed addresses
-        assert!(config.is_admin_email("alice@near.ai"));
-        assert!(config.is_admin_email("bob@near.org"));
-        assert!(config.is_admin_email("ALICE@NEAR.AI")); // Case insensitive
-
-        // Other addresses, including users in an allowed user's domain
-        assert!(!config.is_admin_email("user@example.com"));
-        assert!(!config.is_admin_email("attacker@near.ai.evil.com"));
-        for email in [
-            "x@near.ai@vpc.internal.near.ai",
-            "x@evil.com@near.ai",
-            "x@near.ai@",
-            "x@near.ai.",
-            "x@nеar.ai",
-            "x@near.ai ",
-            "@near.ai",
-            "x@",
-            "near.ai",
-            "x y@near.ai",
-            "x@near.ai\n",
-        ] {
-            assert!(!config.is_admin_email(email), "{email:?} must not be admin");
-        }
-        assert!(!config.is_admin_email("x@NEAR.AI"));
-        assert!(!config.is_admin_email("x@near.ai"));
-        assert!(!config.is_admin_email("invalid-email"));
-        assert!(!config.is_admin_email(""));
-    }
-
-    #[test]
-    fn test_admin_email_domain() {
-        assert_eq!(admin_email_domain("x@near.ai"), Some("near.ai"));
-        assert_eq!(admin_email_domain("x@NEAR.AI"), Some("NEAR.AI"));
-        assert_eq!(admin_email_domain("x@near.ai."), Some("near.ai."));
-        assert_eq!(admin_email_domain("x@nеar.ai"), Some("nеar.ai"));
-        for email in [
-            "x@near.ai@vpc.internal.near.ai",
-            "x@evil.com@near.ai",
-            "x@near.ai@",
-            "@near.ai",
-            "x@",
-            "near.ai",
-            "x y@near.ai",
-            "x@near.ai\n",
-            "x@near.ai ",
-        ] {
-            assert_eq!(admin_email_domain(email), None, "{email:?}");
-        }
-    }
-
-    #[test]
-    fn test_email_matches_admin_allowlist() {
-        let admin_emails = vec!["alice@near.ai".to_string(), "bob@near.org".to_string()];
-
-        for email in ["alice@near.ai", "bob@near.org", "ALICE@NEAR.AI"] {
-            assert!(
-                email_matches_admin_allowlist(&admin_emails, email),
-                "{email:?}"
-            );
-        }
-        for email in [
-            "other@near.ai",
-            "alice+other@near.ai",
-            "user@example.com",
-            "attacker@near.ai.evil.com",
-            "x@near.ai@vpc.internal.near.ai",
-            "x@evil.com@near.ai",
-            "x@near.ai.",
-            "x@nеar.ai",
-            "x@near.ai ",
-            "invalid-email",
-            "",
-        ] {
-            assert!(
-                !email_matches_admin_allowlist(&admin_emails, email),
-                "{email:?}"
-            );
-        }
-
-        assert!(!email_matches_admin_allowlist(&[], "admin@near.ai"));
-        assert!(!email_matches_admin_allowlist(
-            &["*@near.ai".to_string()],
-            "admin@near.ai"
-        ));
-
-        for entry in ["near.ai", "x@evil.com@near.ai", "x y@near.ai"] {
-            let allowlist = vec![entry.to_string()];
-
-            assert!(!email_matches_admin_allowlist(&allowlist, "admin@near.ai"));
-            assert!(!email_matches_admin_allowlist(&allowlist, entry));
-        }
-    }
-
-    #[test]
-    fn test_is_admin_email_empty_config() {
-        let config = AuthConfig {
-            mock: false,
-            encoding_key: "mock_encoding_key".to_string(),
-            github: None,
-            google: None,
-            near: NearConfig::default(),
-            admin_emails: vec![],
-            require_session_bound_access_tokens: false,
-            admin_tokens_only: false,
-            login_email_domains: Vec::new(),
-        };
-
-        // Should return false when no admin emails configured
-        assert!(!config.is_admin_email("admin@near.ai"));
-    }
-
-    fn clear_staking_farm_env() {
-        for key in [
-            "STAKING_FARM_ENABLED",
-            "NEAR_STAKING_CONTRACT_ID",
-            "STAKING_FARM_PRODUCT_ID",
-            "STAKING_FARM_PRICE_ID",
-            "STAKING_FARM_CREDIT_NANO_USD_PER_REWARD_UNIT",
-            "STAKING_FARM_SYNC_STALENESS_SECONDS",
-            "NEAR_NETWORK_ID",
-            "NEAR_RPC_URL",
-        ] {
-            std::env::remove_var(key);
-        }
-    }
-
-    fn clear_aml_env() {
-        for key in [
-            "LUKKA_AML_ENABLED",
-            "LUKKA_AML_BEARER_TOKEN",
-            "LUKKA_AML_BASE_URL",
-            "LUKKA_AML_REPORT_REFRESH_DAYS",
-            "LUKKA_AML_MEMORY_CACHE_TTL_SECONDS",
-            "LUKKA_AML_UNKNOWN_CACHE_TTL_SECONDS",
-            "LUKKA_AML_REQUEST_TIMEOUT_SECONDS",
-            "LUKKA_AML_BLOCKED_RISK_LEVELS",
-            "LUKKA_AML_SCORE_BLOCK_THRESHOLD",
-            "LUKKA_AML_HIGH_RISK_SLACK_WEBHOOK_URL",
-            "LUKKA_AML_HIGH_RISK_SLACK_TIMEOUT_MS",
-            "LUKKA_AML_HIGH_RISK_SLACK_DEDUPE_SECONDS",
-        ] {
-            std::env::remove_var(key);
-        }
-    }
-
-    fn clear_infra_env() {
-        for key in [
-            "INFRA_MACHINES_URL",
-            "INFRA_COST_PER_HOST_USD_MONTH",
-            "INFRA_PROMETHEUS_URL",
-            "INFRA_PROMETHEUS_BEARER_TOKEN",
-            "INFRA_PROMETHEUS_ENV",
-            "INFRA_COST_PER_GPU_HOUR_USD",
-        ] {
-            std::env::remove_var(key);
-        }
-    }
-
-    #[test]
-    fn infra_config_debug_redacts_prometheus_bearer_token() {
-        let config = InfraConfig {
-            prometheus_bearer_token: Some("grafana-secret-token".to_string()),
-            ..InfraConfig::default()
-        };
-
-        let debug = format!("{config:?}");
-        assert!(debug.contains("<redacted>"));
-        assert!(!debug.contains("grafana-secret-token"));
-    }
-
-    fn sample_database_config() -> DatabaseConfig {
-        DatabaseConfig {
-            connection_mode: DatabaseConnectionMode::Direct,
-            primary_app_id: "app".to_string(),
-            gateway_subdomain: "gateway".to_string(),
-            host: Some("db.internal".to_string()),
-            port: 5432,
-            database: "cloud".to_string(),
-            username: "cloud_user".to_string(),
-            password: "sentinel-db-password".to_string(),
-            max_connections: 4,
-            recycling_method: DatabaseRecyclingMethod::Fast,
-            tls_enabled: true,
-            tls_ca_cert_path: None,
-            refresh_interval: 30,
-            mock: false,
-        }
-    }
-
-    fn sample_auth_config() -> AuthConfig {
-        AuthConfig {
-            encoding_key: "sentinel-jwt-encoding-key".to_string(),
-            github: Some(GitHubOAuthConfig {
-                client_id: "github-client-id".to_string(),
-                client_secret: "sentinel-github-client-secret".to_string(),
-                redirect_url: "https://example.test/github".to_string(),
-            }),
-            google: Some(GoogleOAuthConfig {
-                client_id: "google-client-id".to_string(),
-                client_secret: "sentinel-google-client-secret".to_string(),
-                redirect_url: "https://example.test/google".to_string(),
-            }),
-            admin_emails: vec!["admin@example.test".to_string()],
-            ..AuthConfig::default()
-        }
-    }
-
-    #[test]
-    fn database_config_debug_redacts_password() {
-        let debug = format!("{:?}", sample_database_config());
-        assert!(!debug.contains("sentinel-db-password"));
-        assert!(debug.contains("password: \"<redacted>\""));
-        assert!(debug.contains("cloud_user"));
-        assert!(debug.contains("db.internal"));
-    }
-
-    #[test]
-    fn auth_config_debug_redacts_signing_key_and_client_secrets() {
-        let debug = format!("{:?}", sample_auth_config());
-        assert!(!debug.contains("sentinel-jwt-encoding-key"));
-        assert!(!debug.contains("sentinel-github-client-secret"));
-        assert!(!debug.contains("sentinel-google-client-secret"));
-        assert!(debug.contains("github-client-id"));
-        assert!(debug.contains("google-client-id"));
-        assert!(debug.contains("admin@example.test"));
-    }
-
-    #[test]
-    fn oauth_provider_config_debug_redacts_client_secret() {
-        let config = OAuthProviderConfig {
-            client_id: "provider-client-id".to_string(),
-            client_secret: "sentinel-provider-client-secret".to_string(),
-            redirect_uri: "https://example.test/callback".to_string(),
-        };
-        let debug = format!("{config:?}");
-        assert!(!debug.contains("sentinel-provider-client-secret"));
-        assert!(debug.contains("provider-client-id"));
-        assert!(debug.contains("https://example.test/callback"));
-    }
-
-    #[test]
-    fn api_config_debug_redacts_all_secrets() {
-        let config = ApiConfig {
-            server: ServerConfig {
-                host: "127.0.0.1".to_string(),
-                port: 3000,
-                pricing_change_apply_interval_secs: 60,
-                usage_hourly_interval_secs: 3600,
-                ohttp_enabled: false,
-            },
-            inference_api_key: Some("sentinel-inference-api-key".to_string()),
-            internal_usage_token: Some("sentinel-internal-usage-token".to_string()),
-            internal_usage_max_discount: DEFAULT_INTERNAL_USAGE_MAX_DISCOUNT,
-            logging: LoggingConfig::default(),
-            dstack_client: DstackClientConfig {
-                url: "http://localhost:8000".to_string(),
-            },
-            auth: sample_auth_config(),
-            database: sample_database_config(),
-            database_encryption_key: "sentinel-database-encryption-key".to_string(),
-            database_encryption_keys: None,
-            database_encryption_key_id: "db-key-1".to_string(),
-            database_encryption_write_enabled: false,
-            s3: S3Config {
-                mock: true,
-                bucket: "bucket".to_string(),
-                region: "us-west-2".to_string(),
-                encryption_key: "sentinel-s3-encryption-key".to_string(),
-                encryption_keys: None,
-                object_rewrap_max_bytes: 1024,
-                object_encryption_write_enabled: false,
-            },
-            otlp: OtlpConfig {
-                endpoint: "http://localhost:4317".to_string(),
-                protocol: "grpc".to_string(),
-                instance_id: None,
-                traces_enabled: false,
-                traces_sample_ratio: 0.01,
-            },
-            cors: CorsConfig {
-                exact_matches: Vec::new(),
-                wildcard_suffixes: Vec::new(),
-            },
-            external_providers: ExternalProvidersConfig {
-                openai_api_key: Some("sentinel-openai-key".to_string()),
-                ..ExternalProvidersConfig::default()
-            },
-            infra: InfraConfig {
-                prometheus_bearer_token: Some("sentinel-prometheus-token".to_string()),
-                ..InfraConfig::default()
-            },
-            staking_farm: StakingFarmConfig::default(),
-            aml: AmlConfig {
-                lukka_bearer_token: Some("sentinel-lukka-token".to_string()),
-                ..AmlConfig::default()
-            },
-            usage_reporting: UsageReportingConfig::default(),
-            usage_estimate_incomplete_streams: true,
-            credit_allocation: CreditAllocationConfig::default(),
-            ita: ItaAttestationConfig::default(),
-            placement: PlacementConfig {
-                redis_password: Some("sentinel-redis-password".to_string()),
-                ..PlacementConfig::default()
-            },
-            api_key_spend_cache: ApiKeySpendCacheConfig::default(),
-        };
-
-        let debug = format!("{config:?}");
-        for secret in [
-            "sentinel-inference-api-key",
-            "sentinel-internal-usage-token",
-            "sentinel-jwt-encoding-key",
-            "sentinel-github-client-secret",
-            "sentinel-google-client-secret",
-            "sentinel-db-password",
-            "sentinel-database-encryption-key",
-            "sentinel-s3-encryption-key",
-            "sentinel-openai-key",
-            "sentinel-prometheus-token",
-            "sentinel-lukka-token",
-            "sentinel-redis-password",
-        ] {
-            assert!(!debug.contains(secret), "Debug output leaked {secret}");
-        }
-        assert!(debug.contains("db-key-1"));
-        assert!(debug.contains("cloud_user"));
-        assert!(debug.contains("github-client-id"));
     }
 
     #[test]
@@ -2948,351 +1034,66 @@ mod tests {
 
     #[test]
     #[serial]
-    fn infra_config_rejects_invalid_gpu_rates() {
-        clear_infra_env();
-        for invalid in ["-2", "NaN", "inf", "not-a-number"] {
-            std::env::set_var("INFRA_COST_PER_GPU_HOUR_USD", invalid);
-            let error = InfraConfig::from_env().unwrap_err();
-            assert!(error.contains("INFRA_COST_PER_GPU_HOUR_USD"));
+    fn legacy_session_affinity_key_is_required_and_read_from_file_or_env() {
+        let file_key = AuthConfig::LEGACY_SESSION_AFFINITY_KEY_FILE;
+        let env_key = AuthConfig::LEGACY_SESSION_AFFINITY_KEY;
+        std::env::remove_var(file_key);
+        std::env::remove_var(env_key);
+        let error = AuthConfig::from_env().unwrap_err();
+        assert!(
+            error.contains(file_key) && error.contains(env_key),
+            "{error}"
+        );
+
+        std::env::set_var(env_key, "   ");
+        assert!(AuthConfig::from_env().is_err());
+
+        std::env::set_var(env_key, "from-env");
+        let config = AuthConfig::from_env().unwrap();
+        assert_eq!(config.legacy_session_affinity_key, "from-env");
+        assert!(!format!("{config:?}").contains("from-env"));
+
+        // Kept byte for byte, as the previous gateway read its key.
+        std::env::set_var(env_key, " spaced-key\n");
+        let config = AuthConfig::from_env().unwrap();
+        assert_eq!(config.legacy_session_affinity_key, " spaced-key\n");
+
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        std::io::Write::write_all(&mut file, b"from-file\n").unwrap();
+        std::env::set_var(file_key, file.path());
+        let config = AuthConfig::from_env().unwrap();
+        assert_eq!(config.legacy_session_affinity_key, "from-file");
+
+        // A file loses one trailing line ending, nothing else.
+        for (contents, key) in [
+            (&b" from-file \n\n"[..], " from-file \n"),
+            (b"from-file\r\n", "from-file"),
+            (b"from-file", "from-file"),
+        ] {
+            let mut file = tempfile::NamedTempFile::new().unwrap();
+            std::io::Write::write_all(&mut file, contents).unwrap();
+            std::env::set_var(file_key, file.path());
+            let config = AuthConfig::from_env().unwrap();
+            assert_eq!(config.legacy_session_affinity_key, key);
         }
+        let mut empty = tempfile::NamedTempFile::new().unwrap();
+        std::io::Write::write_all(&mut empty, b"\n").unwrap();
+        std::env::set_var(file_key, empty.path());
+        assert!(AuthConfig::from_env().is_err());
 
-        std::env::set_var("INFRA_COST_PER_GPU_HOUR_USD", "2");
-        let config = InfraConfig::from_env().unwrap();
-        assert_eq!(config.cost_per_gpu_hour_usd, 2.0);
-        clear_infra_env();
+        std::env::set_var(file_key, "/nonexistent/legacy-key");
+        assert!(AuthConfig::from_env().unwrap_err().contains(file_key));
+
+        std::env::remove_var(file_key);
+        std::env::remove_var(env_key);
     }
 
     #[test]
     #[serial]
-    fn infra_config_requires_environment_with_prometheus_url() {
-        clear_infra_env();
-        std::env::set_var("INFRA_PROMETHEUS_URL", "https://prometheus.example");
-        let error = InfraConfig::from_env().unwrap_err();
-        assert!(error.contains("INFRA_PROMETHEUS_ENV"));
-
-        std::env::set_var("INFRA_PROMETHEUS_ENV", "staging");
-        let config = InfraConfig::from_env().unwrap();
-        assert_eq!(config.prometheus_environment, "staging");
-
-        std::env::set_var("INFRA_PROMETHEUS_ENV", "production");
-        let error = InfraConfig::from_env().unwrap_err();
-        assert!(error.contains("prod or staging"));
-        clear_infra_env();
-    }
-
-    #[test]
-    #[serial]
-    fn aml_refresh_window_rejects_out_of_range_values() {
-        clear_aml_env();
-        std::env::set_var("LUKKA_AML_REPORT_REFRESH_DAYS", "366");
-        let error = AmlConfig::from_env().unwrap_err();
-        assert!(error.contains("between 1 and 365"));
-
-        std::env::set_var("LUKKA_AML_REPORT_REFRESH_DAYS", "0");
-        let error = AmlConfig::from_env().unwrap_err();
-        assert!(error.contains("between 1 and 365"));
-        clear_aml_env();
-    }
-
-    #[test]
-    fn aml_config_debug_redacts_lukka_bearer_token() {
-        let config = AmlConfig {
-            enabled: true,
-            lukka_bearer_token: Some("lukka-secret-token".to_string()),
-            high_risk_slack_webhook_url: Some("https://hooks.slack.test/secret".to_string()),
-            ..AmlConfig::default()
-        };
-
-        let debug = format!("{config:?}");
-        assert!(debug.contains("<redacted>"));
-        assert!(!debug.contains("lukka-secret-token"));
-        assert!(!debug.contains("hooks.slack.test/secret"));
-    }
-
-    #[test]
-    #[serial]
-    fn aml_enabled_requires_non_empty_lukka_bearer_token() {
-        clear_aml_env();
-        std::env::set_var("LUKKA_AML_ENABLED", "true");
-        let error = AmlConfig::from_env().unwrap_err();
-        assert!(error.contains("LUKKA_AML_BEARER_TOKEN"));
-
-        std::env::set_var("LUKKA_AML_BEARER_TOKEN", "   ");
-        let error = AmlConfig::from_env().unwrap_err();
-        assert!(error.contains("LUKKA_AML_BEARER_TOKEN"));
-        clear_aml_env();
-    }
-
-    #[test]
-    #[serial]
-    fn aml_disabled_allows_missing_lukka_bearer_token() {
-        clear_aml_env();
-        let config = AmlConfig::from_env().unwrap();
-        assert!(!config.enabled);
-        assert!(config.lukka_bearer_token.is_none());
-    }
-
-    #[test]
-    #[serial]
-    fn aml_risk_policy_env_overrides_defaults() {
-        clear_aml_env();
-        std::env::set_var("LUKKA_AML_BLOCKED_RISK_LEVELS", "medium, high, medium");
-        std::env::set_var("LUKKA_AML_SCORE_BLOCK_THRESHOLD", "82");
-        std::env::set_var(
-            "LUKKA_AML_HIGH_RISK_SLACK_WEBHOOK_URL",
-            " https://hooks.slack.test/token ",
-        );
-        std::env::set_var("LUKKA_AML_HIGH_RISK_SLACK_TIMEOUT_MS", "2500");
-        std::env::set_var("LUKKA_AML_HIGH_RISK_SLACK_DEDUPE_SECONDS", "120");
-        std::env::set_var("LUKKA_AML_UNKNOWN_CACHE_TTL_SECONDS", "45");
-
-        let config = AmlConfig::from_env().unwrap();
-
-        assert_eq!(
-            config.blocked_risk_levels,
-            vec!["MEDIUM".to_string(), "HIGH".to_string()]
-        );
-        assert_eq!(config.score_block_threshold, Some(82));
-        assert_eq!(
-            config.high_risk_slack_webhook_url.as_deref(),
-            Some("https://hooks.slack.test/token")
-        );
-        assert_eq!(config.high_risk_slack_timeout_ms, 2500);
-        assert_eq!(config.high_risk_slack_dedupe_seconds, 120);
-        assert_eq!(config.unknown_cache_ttl_seconds, 45);
-        clear_aml_env();
-    }
-
-    #[test]
-    #[serial]
-    fn aml_risk_policy_rejects_invalid_values() {
-        clear_aml_env();
-        std::env::set_var("LUKKA_AML_BLOCKED_RISK_LEVELS", "SEVERE");
-        let error = AmlConfig::from_env().unwrap_err();
-        assert!(error.contains("LUKKA_AML_BLOCKED_RISK_LEVELS"));
-
-        clear_aml_env();
-        std::env::set_var("LUKKA_AML_BLOCKED_RISK_LEVELS", "UNKNOWN");
-        let error = AmlConfig::from_env().unwrap_err();
-        assert!(error.contains("LUKKA_AML_BLOCKED_RISK_LEVELS"));
-
-        clear_aml_env();
-        std::env::set_var("LUKKA_AML_SCORE_BLOCK_THRESHOLD", "101");
-        let error = AmlConfig::from_env().unwrap_err();
-        assert!(error.contains("LUKKA_AML_SCORE_BLOCK_THRESHOLD"));
-
-        clear_aml_env();
-        std::env::set_var("LUKKA_AML_SCORE_BLOCK_THRESHOLD", "0");
-        let error = AmlConfig::from_env().unwrap_err();
-        assert!(error.contains("LUKKA_AML_SCORE_BLOCK_THRESHOLD"));
-
-        clear_aml_env();
-        std::env::set_var("LUKKA_AML_BLOCKED_RISK_LEVELS", "");
-        std::env::set_var("LUKKA_AML_SCORE_BLOCK_THRESHOLD", "disabled");
-        std::env::set_var("LUKKA_AML_ENABLED", "true");
-        std::env::set_var("LUKKA_AML_BEARER_TOKEN", "token");
-        let error = AmlConfig::from_env().unwrap_err();
-        assert!(error.contains("At least one AML risk policy"));
-
-        clear_aml_env();
-        std::env::set_var("LUKKA_AML_UNKNOWN_CACHE_TTL_SECONDS", "86401");
-        let error = AmlConfig::from_env().unwrap_err();
-        assert!(error.contains("LUKKA_AML_UNKNOWN_CACHE_TTL_SECONDS"));
-
-        clear_aml_env();
-        std::env::set_var("LUKKA_AML_HIGH_RISK_SLACK_TIMEOUT_MS", "30001");
-        let error = AmlConfig::from_env().unwrap_err();
-        assert!(error.contains("LUKKA_AML_HIGH_RISK_SLACK_TIMEOUT_MS"));
-
-        clear_aml_env();
-        std::env::set_var("LUKKA_AML_HIGH_RISK_SLACK_DEDUPE_SECONDS", "86401");
-        let error = AmlConfig::from_env().unwrap_err();
-        assert!(error.contains("LUKKA_AML_HIGH_RISK_SLACK_DEDUPE_SECONDS"));
-        clear_aml_env();
-    }
-
-    #[test]
-    #[serial]
-    fn staking_farm_config_uses_shared_near_network() {
-        clear_staking_farm_env();
-        std::env::set_var("STAKING_FARM_ENABLED", "true");
-        std::env::set_var("NEAR_STAKING_CONTRACT_ID", "stake.testnet");
-        std::env::set_var("STAKING_FARM_PRODUCT_ID", "cloud-credits");
-        std::env::set_var("NEAR_NETWORK_ID", "testnet");
-        std::env::set_var("NEAR_RPC_URL", "https://rpc.testnet.near.org");
-
-        let near = NearConfig::from_env();
-        let config = StakingFarmConfig::from_env(&near);
-
-        assert!(config.enabled);
-        assert_eq!(config.network_id, "testnet");
-        assert_eq!(near.rpc_url, "https://rpc.testnet.near.org");
-        assert_eq!(config.contract_id, "stake.testnet");
-        assert_eq!(config.farm_product_id, "cloud-credits");
-
-        clear_staking_farm_env();
-    }
-
-    #[test]
-    #[serial]
-    fn test_cors_config_parsing_exact_matches() {
-        std::env::set_var(
-            "CORS_ALLOWED_ORIGINS",
-            "https://example.com,http://test.com",
-        );
-        let config = CorsConfig::default();
-        assert!(config
-            .exact_matches
-            .contains(&"https://example.com".to_string()));
-        assert!(config
-            .exact_matches
-            .contains(&"http://test.com".to_string()));
-        assert!(config.wildcard_suffixes.is_empty());
-        std::env::remove_var("CORS_ALLOWED_ORIGINS");
-    }
-
-    #[test]
-    #[serial]
-    fn test_cors_config_parsing_wildcard_with_dot() {
-        std::env::set_var("CORS_ALLOWED_ORIGINS", "*.near.ai");
-        let config = CorsConfig::default();
-        assert_eq!(config.wildcard_suffixes, vec![".near.ai"]);
-        assert!(config.exact_matches.is_empty());
-        std::env::remove_var("CORS_ALLOWED_ORIGINS");
-    }
-
-    #[test]
-    #[serial]
-    fn test_cors_config_parsing_wildcard_without_dot() {
-        std::env::set_var("CORS_ALLOWED_ORIGINS", "*near.ai");
-        let config = CorsConfig::default();
-        assert_eq!(config.wildcard_suffixes, vec![".near.ai"]);
-        std::env::remove_var("CORS_ALLOWED_ORIGINS");
-    }
-
-    #[test]
-    #[serial]
-    fn test_cors_config_parsing_wildcard_with_hyphen() {
-        std::env::set_var("CORS_ALLOWED_ORIGINS", "*-example.com");
-        let config = CorsConfig::default();
-        assert_eq!(config.wildcard_suffixes, vec!["-example.com"]);
-        std::env::remove_var("CORS_ALLOWED_ORIGINS");
-    }
-
-    #[test]
-    #[serial]
-    fn test_cors_config_parsing_mixed() {
-        std::env::set_var(
-            "CORS_ALLOWED_ORIGINS",
-            "https://example.com,*.near.ai,http://test.com",
-        );
-        let config = CorsConfig::default();
-        assert_eq!(config.exact_matches.len(), 2);
-        assert!(config
-            .exact_matches
-            .contains(&"https://example.com".to_string()));
-        assert!(config
-            .exact_matches
-            .contains(&"http://test.com".to_string()));
-        assert_eq!(config.wildcard_suffixes, vec![".near.ai"]);
-        std::env::remove_var("CORS_ALLOWED_ORIGINS");
-    }
-
-    #[test]
-    #[serial]
-    fn test_cors_config_parsing_whitespace() {
-        std::env::set_var("CORS_ALLOWED_ORIGINS", " https://example.com , *.near.ai ");
-        let config = CorsConfig::default();
-        assert!(config
-            .exact_matches
-            .contains(&"https://example.com".to_string()));
-        assert_eq!(config.wildcard_suffixes, vec![".near.ai"]);
-        std::env::remove_var("CORS_ALLOWED_ORIGINS");
-    }
-
-    #[test]
-    #[serial]
-    fn test_cors_config_parsing_empty_entries() {
-        std::env::set_var("CORS_ALLOWED_ORIGINS", "https://example.com,,*.near.ai,");
-        let config = CorsConfig::default();
-        assert_eq!(config.exact_matches.len(), 1);
-        assert_eq!(config.wildcard_suffixes.len(), 1);
-        std::env::remove_var("CORS_ALLOWED_ORIGINS");
-    }
-
-    #[test]
-    #[serial]
-    fn chutes_models_parses_canonical_slug_pairs_and_bare_entries() {
-        // `canonical=upstream_id` pairs; a bare entry means canonical == slug.
-        // Surrounding whitespace is trimmed; empty/half-empty tokens dropped.
-        let parsed = parse_attested_3p_models(
-            "CHUTES_MODELS",
-            "zai-org/GLM-5.1-FP8=zai-org/GLM-5.1-TEE , moonshotai/Kimi-K2.6-TEE ,, =bad, alsobad=",
-        );
-
-        assert_eq!(
-            parsed,
-            vec![
-                AttestedThirdPartyModelEntry {
-                    canonical_id: "zai-org/GLM-5.1-FP8".to_string(),
-                    upstream_id: "zai-org/GLM-5.1-TEE".to_string(),
-                    max_context_tokens: None,
-                },
-                // Bare entry: canonical == slug.
-                AttestedThirdPartyModelEntry {
-                    canonical_id: "moonshotai/Kimi-K2.6-TEE".to_string(),
-                    upstream_id: "moonshotai/Kimi-K2.6-TEE".to_string(),
-                    max_context_tokens: None,
-                },
-            ],
-            "pairs split on '='; bare => canonical==slug; empty/half-empty tokens dropped"
-        );
-    }
-
-    #[test]
-    fn chutes_models_parses_optional_max_context_suffix() {
-        let parsed = parse_attested_3p_models(
-            "CHUTES_MODELS",
-            "z-ai/glm-5.2=zai-org/GLM-5.2-TEE@1048576, bare/model@131072, weird/slug@notanumber",
-        );
-
-        assert_eq!(
-            parsed,
-            vec![
-                AttestedThirdPartyModelEntry {
-                    canonical_id: "z-ai/glm-5.2".to_string(),
-                    upstream_id: "zai-org/GLM-5.2-TEE".to_string(),
-                    max_context_tokens: Some(1_048_576),
-                },
-                // Bare entry: suffix stripped BEFORE canonical == slug.
-                AttestedThirdPartyModelEntry {
-                    canonical_id: "bare/model".to_string(),
-                    upstream_id: "bare/model".to_string(),
-                    max_context_tokens: Some(131_072),
-                },
-                // Unparseable suffix stays part of the slug (fail-open).
-                AttestedThirdPartyModelEntry {
-                    canonical_id: "weird/slug@notanumber".to_string(),
-                    upstream_id: "weird/slug@notanumber".to_string(),
-                    max_context_tokens: None,
-                },
-            ],
-        );
-    }
-
-    #[test]
-    fn chutes_models_empty_input_yields_no_entries() {
-        assert!(parse_attested_3p_models("CHUTES_MODELS", "").is_empty());
-    }
-
-    #[test]
-    #[serial]
-    fn attested_3p_models_and_keys_are_read_from_env() {
+    fn attested_3p_keys_are_read_from_env() {
         let vars = [
-            "CHUTES_MODELS",
             "CHUTES_API_KEY",
             "CHUTES_API_KEY_FILE",
-            "TINFOIL_MODELS",
             "TINFOIL_API_KEY",
             "TINFOIL_API_KEY_FILE",
         ];
@@ -3300,25 +1101,16 @@ mod tests {
         for v in vars {
             std::env::remove_var(v);
         }
-        std::env::set_var("CHUTES_MODELS", "z-ai/glm=zai-org/GLM-TEE@1048576");
         std::env::set_var("CHUTES_API_KEY", "cpk_SECRET");
-        std::env::set_var("TINFOIL_MODELS", "gpt-oss-120b@131072");
         std::env::set_var("TINFOIL_API_KEY", "tin-SECRET");
 
         let cfg = ExternalProvidersConfig::from_env();
-        assert_eq!(cfg.chutes_models.len(), 1);
-        assert_eq!(cfg.chutes_models[0].canonical_id, "z-ai/glm");
         assert_eq!(cfg.chutes_api_key.as_deref(), Some("cpk_SECRET"));
-        assert_eq!(cfg.tinfoil_models.len(), 1);
-        assert_eq!(cfg.tinfoil_models[0].canonical_id, "gpt-oss-120b");
-        assert_eq!(cfg.tinfoil_models[0].max_context_tokens, Some(131_072));
         assert_eq!(cfg.tinfoil_api_key.as_deref(), Some("tin-SECRET"));
 
-        // Unset -> empty (the `unwrap_or_default` wiring) and empty key -> None.
-        std::env::remove_var("TINFOIL_MODELS");
+        // An empty key reads as unset.
         std::env::set_var("TINFOIL_API_KEY", "");
         let cfg = ExternalProvidersConfig::from_env();
-        assert!(cfg.tinfoil_models.is_empty());
         assert_eq!(cfg.tinfoil_api_key, None);
 
         for (v, prev) in vars.iter().zip(previous) {
@@ -3327,51 +1119,6 @@ mod tests {
                 None => std::env::remove_var(v),
             }
         }
-    }
-
-    #[test]
-    fn chutes_models_dedup_duplicate_canonical_ids_first_wins() {
-        // Duplicate canonical id (even with a different slug) is dropped so a
-        // misconfig can't register redundant fallback providers — first wins.
-        let parsed = parse_attested_3p_models(
-            "CHUTES_MODELS",
-            "zai-org/GLM-5.1-FP8=zai-org/GLM-5.1-TEE,zai-org/GLM-5.1-FP8=zai-org/GLM-5-TEE,other/model",
-        );
-
-        assert_eq!(
-            parsed,
-            vec![
-                AttestedThirdPartyModelEntry {
-                    canonical_id: "zai-org/GLM-5.1-FP8".to_string(),
-                    upstream_id: "zai-org/GLM-5.1-TEE".to_string(),
-                    max_context_tokens: None,
-                },
-                AttestedThirdPartyModelEntry {
-                    canonical_id: "other/model".to_string(),
-                    upstream_id: "other/model".to_string(),
-                    max_context_tokens: None,
-                },
-            ],
-            "duplicate canonical id dropped (first wins); the second slug is ignored"
-        );
-    }
-
-    #[test]
-    fn parse_attested_3p_models_reads_ctx_and_bare_entries() {
-        let v = parse_attested_3p_models(
-            "TINFOIL_MODELS",
-            "z-ai/glm-5.3=glm-5-3@1048576, gpt-oss-120b@131072",
-        );
-        assert_eq!(
-            v[0],
-            AttestedThirdPartyModelEntry {
-                canonical_id: "z-ai/glm-5.3".into(),
-                upstream_id: "glm-5-3".into(),
-                max_context_tokens: Some(1_048_576),
-            }
-        );
-        assert_eq!(v[1].canonical_id, "gpt-oss-120b");
-        assert_eq!(v[1].max_context_tokens, Some(131_072));
     }
 
     #[test]
@@ -3505,94 +1252,6 @@ mod tests {
     }
 }
 
-/// One attested third-party model to register, parsed from a single
-/// `CHUTES_MODELS` / `TINFOIL_MODELS` token.
-///
-/// The token is `canonical_id=upstream_id` (e.g. `zai-org/GLM-5.1-FP8=zai-org/GLM-5.1-TEE`),
-/// or a bare `name` meaning `canonical_id == upstream_id`. We deliberately keep
-/// the two ids distinct: the **canonical id** is what we expose in `/v1/models`
-/// and route under (the NEAR-served id when NEAR also serves the model, else the
-/// OpenRouter id) — never the provider's internal id; the **upstream id** is the
-/// internal upstream identity we send to the provider (Chutes: the chute slug,
-/// resolved to a `chute_id`; Tinfoil: the upstream model name).
-///
-/// The upstream side takes an optional `@<max_context_tokens>` suffix (e.g.
-/// `z-ai/glm-5.2=zai-org/GLM-5.2-TEE@1048576`) declaring the upstream model's
-/// context window, so the pool's context-length routing knows whether the
-/// provider can take a long request. Unset means "no declared limit" (today's
-/// behavior: the provider is never filtered by size).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AttestedThirdPartyModelEntry {
-    /// User-facing / catalog model id (e.g. `zai-org/GLM-5.1-FP8`).
-    pub canonical_id: String,
-    /// Upstream id sent to the provider (Chutes: chute slug, e.g.
-    /// `zai-org/GLM-5.1-TEE`; Tinfoil: upstream model name).
-    pub upstream_id: String,
-    /// Declared context window of the upstream model (`@<n>` suffix), if any.
-    pub max_context_tokens: Option<u32>,
-}
-
-/// Parse a comma-separated `canonical_id=upstream_id[@ctx]` model list
-/// (`CHUTES_MODELS` / `TINFOIL_MODELS`); `var` is only used in warnings.
-///
-/// A bare token means `canonical_id == upstream_id`. Drop tokens missing either
-/// side, and dedup by canonical id (first wins) so a misconfig can't register
-/// duplicate fallback providers that every refresh would re-attach.
-pub fn parse_attested_3p_models(var: &str, raw: &str) -> Vec<AttestedThirdPartyModelEntry> {
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut entries: Vec<AttestedThirdPartyModelEntry> = Vec::new();
-    for tok in raw.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
-        // Optional `@<max_context_tokens>` suffix on the upstream side. A
-        // suffix that doesn't parse as a number is treated as part of
-        // the id (fail-open: no declared limit) rather than dropped.
-        let split_ctx = |slug: &str| -> (String, Option<u32>) {
-            match slug.rsplit_once('@') {
-                Some((base, ctx)) => match ctx.trim().parse::<u32>() {
-                    Ok(n) if !base.trim().is_empty() => (base.trim().to_string(), Some(n)),
-                    _ => (slug.to_string(), None),
-                },
-                None => (slug.to_string(), None),
-            }
-        };
-        let entry = match tok.split_once('=') {
-            Some((canonical, slug)) => {
-                let (upstream_id, max_context_tokens) = split_ctx(slug.trim());
-                AttestedThirdPartyModelEntry {
-                    canonical_id: canonical.trim().to_string(),
-                    upstream_id,
-                    max_context_tokens,
-                }
-            }
-            None => {
-                let (upstream_id, max_context_tokens) = split_ctx(tok);
-                AttestedThirdPartyModelEntry {
-                    canonical_id: upstream_id.clone(),
-                    upstream_id,
-                    max_context_tokens,
-                }
-            }
-        };
-        if entry.canonical_id.is_empty() || entry.upstream_id.is_empty() {
-            continue;
-        }
-        if !seen.insert(entry.canonical_id.clone()) {
-            // `eprintln!` (not `tracing::warn!`) on purpose: the `config`
-            // crate has no `tracing` dependency, and `from_env` runs during
-            // startup config parsing — potentially before the tracing
-            // subscriber is installed, where a `tracing::warn!` would be
-            // dropped. stderr is always captured by the container log
-            // pipeline. Consistent with the sibling CHUTES_API_KEY_FILE warn.
-            eprintln!(
-                "WARN: duplicate {var} canonical id '{}' ignored (first wins)",
-                entry.canonical_id
-            );
-            continue;
-        }
-        entries.push(entry);
-    }
-    entries
-}
-
 /// External providers configuration for third-party AI providers
 /// API keys are loaded from environment variables or secret files.
 ///
@@ -3617,22 +1276,15 @@ pub struct ExternalProvidersConfig {
     pub typesafe_api_key: Option<String>,
     /// Default timeout for external provider requests (seconds)
     pub timeout_seconds: i64,
-    /// Interval in seconds for refreshing external providers from the database.
+    /// Interval in seconds for refreshing external providers from the catalog.
     /// Set to 0 to disable periodic refresh. Default: 900 (15 minutes) in production.
     pub refresh_interval_secs: u64,
     /// Chutes attested provider — hard-off by default (`ENABLE_CHUTES`).
     pub enable_chutes: bool,
     /// Chutes API key (`cpk_...`), from `CHUTES_API_KEY[_FILE]`. A secret.
     pub chutes_api_key: Option<String>,
-    /// Chutes models to register, from `CHUTES_MODELS` (comma-separated
-    /// `canonical_id=upstream_id` pairs; a bare entry means the two are equal).
-    /// See [`AttestedThirdPartyModelEntry`].
-    pub chutes_models: Vec<AttestedThirdPartyModelEntry>,
     /// Tinfoil API key, from `TINFOIL_API_KEY[_FILE]`. A secret.
     pub tinfoil_api_key: Option<String>,
-    /// Tinfoil models, from `TINFOIL_MODELS` (same token grammar as
-    /// `CHUTES_MODELS`). Ids are reserved fail-closed whenever non-empty.
-    pub tinfoil_models: Vec<AttestedThirdPartyModelEntry>,
     /// Expose Chutes **streaming** as an attested path (`CHUTES_ENABLE_STREAMING`,
     /// default off). Off because Chutes' stream protocol has no authenticated
     /// frame sequence numbers, so an on-path gateway could drop/reorder frames
@@ -3642,10 +1294,10 @@ pub struct ExternalProvidersConfig {
     /// Intel PCCS URL for DCAP collateral (shared with the NEAR attestation
     /// verifier), from `PCCS_URL`. One source of truth instead of ad-hoc env reads.
     pub pccs_url: Option<String>,
-    /// Load model routes (the named providers of a model, each another
-    /// catalog entry) from the database. Off by default (`MODEL_ROUTES_ENABLED`):
-    /// the routes are then never read and no request is changed.
-    pub model_routes_enabled: bool,
+    /// External provider keys by reference name, from `EXTERNAL_PROVIDER_KEYS`
+    /// (a JSON object `{ref: key}`). A catalog row names its key with
+    /// `provider_config.api_key_ref`. Values are secrets.
+    pub provider_keys: std::collections::HashMap<String, String>,
 }
 
 impl std::fmt::Debug for ExternalProvidersConfig {
@@ -3666,13 +1318,13 @@ impl std::fmt::Debug for ExternalProvidersConfig {
             refresh_interval_secs,
             enable_chutes,
             chutes_api_key,
-            chutes_models,
             tinfoil_api_key,
-            tinfoil_models,
             chutes_enable_streaming,
             pccs_url,
-            model_routes_enabled,
+            provider_keys,
         } = self;
+        let mut key_refs: Vec<&str> = provider_keys.keys().map(String::as_str).collect();
+        key_refs.sort_unstable();
         f.debug_struct("ExternalProvidersConfig")
             .field("openai_api_key", &redact(openai_api_key))
             .field("anthropic_api_key", &redact(anthropic_api_key))
@@ -3684,13 +1336,36 @@ impl std::fmt::Debug for ExternalProvidersConfig {
             .field("refresh_interval_secs", refresh_interval_secs)
             .field("enable_chutes", enable_chutes)
             .field("chutes_api_key", &redact(chutes_api_key))
-            .field("chutes_models", chutes_models)
             .field("tinfoil_api_key", &redact(tinfoil_api_key))
-            .field("tinfoil_models", tinfoil_models)
             .field("chutes_enable_streaming", chutes_enable_streaming)
             .field("pccs_url", pccs_url)
-            .field("model_routes_enabled", model_routes_enabled)
+            .field("provider_keys", &key_refs)
             .finish()
+    }
+}
+
+/// Parse `EXTERNAL_PROVIDER_KEYS`: a JSON object of non-empty string keys by
+/// reference name. Unset is an empty map. A malformed value warns (naming the
+/// variable, never its contents) and yields an empty map, so every row that
+/// names a key is not served rather than served with a wrong one. Empty keys
+/// are dropped.
+fn parse_provider_keys(raw: Option<&str>) -> std::collections::HashMap<String, String> {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Default::default();
+    };
+    match serde_json::from_str::<std::collections::HashMap<String, String>>(raw) {
+        Ok(mut keys) => {
+            keys.retain(|_, key| !key.trim().is_empty());
+            keys.values_mut()
+                .for_each(|key| *key = key.trim().to_string());
+            keys
+        }
+        Err(_) => {
+            eprintln!(
+                "WARN: EXTERNAL_PROVIDER_KEYS is not a JSON object of string keys; ignoring it"
+            );
+            Default::default()
+        }
     }
 }
 
@@ -3800,24 +1475,13 @@ impl ExternalProvidersConfig {
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
         let chutes_api_key = read_secret_env("CHUTES_API_KEY_FILE", "CHUTES_API_KEY");
-        let chutes_models = parse_attested_3p_models(
-            "CHUTES_MODELS",
-            &env::var("CHUTES_MODELS").unwrap_or_default(),
-        );
         let tinfoil_api_key = read_secret_env("TINFOIL_API_KEY_FILE", "TINFOIL_API_KEY");
-        let tinfoil_models = parse_attested_3p_models(
-            "TINFOIL_MODELS",
-            &env::var("TINFOIL_MODELS").unwrap_or_default(),
-        );
         let chutes_enable_streaming = env::var("CHUTES_ENABLE_STREAMING")
             .ok()
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
         let pccs_url = env::var("PCCS_URL").ok().filter(|s| !s.is_empty());
-        let model_routes_enabled = env::var("MODEL_ROUTES_ENABLED")
-            .ok()
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
+        let provider_keys = parse_provider_keys(env::var("EXTERNAL_PROVIDER_KEYS").ok().as_deref());
 
         Self {
             openai_api_key,
@@ -3830,12 +1494,10 @@ impl ExternalProvidersConfig {
             refresh_interval_secs,
             enable_chutes,
             chutes_api_key,
-            chutes_models,
             tinfoil_api_key,
-            tinfoil_models,
             chutes_enable_streaming,
             pccs_url,
-            model_routes_enabled,
+            provider_keys,
         }
     }
 
@@ -3930,43 +1592,59 @@ impl Default for OtlpConfig {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct CorsConfig {
-    pub exact_matches: Vec<String>,
-    pub wildcard_suffixes: Vec<String>,
+#[cfg(test)]
+mod provider_keys_tests {
+    use super::{parse_provider_keys, ExternalProvidersConfig};
+
+    #[test]
+    fn parses_the_map_and_never_prints_a_key() {
+        let keys = parse_provider_keys(Some(r#"{"agg-1": " sk-secret ", "empty": ""}"#));
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys["agg-1"], "sk-secret");
+        let printed = format!(
+            "{:?}",
+            ExternalProvidersConfig {
+                provider_keys: keys,
+                ..Default::default()
+            }
+        );
+        assert!(printed.contains("agg-1") && !printed.contains("sk-secret"));
+        for bad in [
+            None,
+            Some(""),
+            Some("not json"),
+            Some(r#"{"a": 1}"#),
+            Some("[]"),
+        ] {
+            assert!(parse_provider_keys(bad).is_empty(), "{bad:?}");
+        }
+    }
 }
 
-impl Default for CorsConfig {
-    fn default() -> Self {
-        // CORS_ALLOWED_ORIGINS restricts admin HTTP and OAuth callback origins.
-        // Other API routes allow any origin without credentialed browser access.
-        let raw_origins = env::var("CORS_ALLOWED_ORIGINS")
-            .unwrap_or_else(|_| "http://localhost:3000,https://near.ai,*.near.ai".to_string());
+#[cfg(test)]
+mod min_e2ee_version_tests {
+    use super::{parse_min_e2ee_version, DEFAULT_MIN_E2EE_VERSION};
 
-        let mut exact_matches = Vec::new();
-        let mut wildcard_suffixes = Vec::new();
+    #[test]
+    fn unset_uses_the_default() {
+        assert_eq!(
+            parse_min_e2ee_version(None).unwrap(),
+            DEFAULT_MIN_E2EE_VERSION
+        );
+    }
 
-        for origin in raw_origins.split(',') {
-            let s = origin.trim();
-            if s.is_empty() {
-                continue;
-            }
+    #[test]
+    fn accepts_supported_versions() {
+        assert_eq!(parse_min_e2ee_version(Some("1")).unwrap(), 1);
+        assert_eq!(parse_min_e2ee_version(Some(" 2 ")).unwrap(), 2);
+        assert_eq!(parse_min_e2ee_version(Some("3")).unwrap(), 3);
+        assert_eq!(parse_min_e2ee_version(Some("4")).unwrap(), 4);
+    }
 
-            if let Some(suffix) = s.strip_prefix('*') {
-                let safe_suffix = if suffix.starts_with('.') || suffix.starts_with('-') {
-                    suffix.to_string()
-                } else {
-                    format!(".{suffix}")
-                };
-                wildcard_suffixes.push(safe_suffix);
-            } else {
-                exact_matches.push(s.to_string());
-            }
-        }
-
-        Self {
-            exact_matches,
-            wildcard_suffixes,
+    #[test]
+    fn rejects_out_of_range_and_non_numeric() {
+        for bad in ["0", "5", "-1", "v3", "abc", ""] {
+            assert!(parse_min_e2ee_version(Some(bad)).is_err(), "{bad}");
         }
     }
 }
@@ -4006,5 +1684,24 @@ mod internal_usage_max_discount_tests {
                 "{bad}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod internal_usage_token_tests {
+    use super::{parse_internal_usage_token, MIN_INTERNAL_USAGE_TOKEN_LEN};
+
+    #[test]
+    fn unset_or_empty_disables_the_endpoint_and_a_short_token_is_refused() {
+        assert_eq!(parse_internal_usage_token(None), Ok(None));
+        assert_eq!(parse_internal_usage_token(Some("")), Ok(None));
+        let short = "x".repeat(MIN_INTERNAL_USAGE_TOKEN_LEN - 1);
+        let error = parse_internal_usage_token(Some(&short)).unwrap_err();
+        assert!(!error.contains(&short), "the error never carries the value");
+        let enough = "x".repeat(MIN_INTERNAL_USAGE_TOKEN_LEN);
+        assert_eq!(
+            parse_internal_usage_token(Some(&enough)),
+            Ok(Some(enough.clone()))
+        );
     }
 }

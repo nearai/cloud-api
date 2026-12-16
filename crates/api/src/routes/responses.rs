@@ -22,12 +22,12 @@ use services::metrics::{
 };
 use services::responses::billing::ResponseBilling;
 use services::responses::client_tools::{
-    contains_mcp_tool, normalize_request, ClientToolAdapter, MCP_TOOLS_UNSUPPORTED,
+    contains_hosted_search_tool, contains_mcp_tool, normalize_request, ClientToolAdapter,
+    HOSTED_SEARCH_TOOLS_UNSUPPORTED, MCP_TOOLS_UNSUPPORTED,
 };
 use services::responses::errors::ResponseError as ServiceResponseError;
 use services::responses::models::*;
 use services::responses::service::{ResponseEventStream, ResponseServiceImpl};
-use services::usage::UsageServiceTrait;
 use sha2::{Digest, Sha256};
 use std::convert::Infallible;
 use std::pin::Pin;
@@ -46,8 +46,6 @@ const RESPONSE_ATTESTATION_STORE_TIMEOUT: Duration = Duration::from_secs(5);
 /// The completion writer can remain live for 30 seconds. Wait beyond that
 /// hard cap before declaring a completed response unbilled.
 const RESPONSE_USAGE_CONFIRM_TIMEOUT: Duration = Duration::from_secs(35);
-const RESPONSE_USAGE_CONFIRM_FIRST_DELAY: Duration = Duration::from_millis(20);
-const RESPONSE_USAGE_CONFIRM_MAX_DELAY: Duration = Duration::from_millis(250);
 const USAGE_NOT_RECORDED_MESSAGE: &str = "Failed to record usage";
 
 /// Bound the wait for the first inference round's identifier before a
@@ -63,8 +61,8 @@ const HEADER_INFERENCE_IDS: &str = "Inference-Ids";
 /// `invalid_request_error` for them. Both transports normalize omitted or null
 /// `store` to `false`. Canonical `openai/` models use the provider's native
 /// Responses transport, which preserves validated provider-native fields
-/// outside this typed schema. The typed adapter also executes hosted web search
-/// using request-scoped context. Native Responses accepts client-managed tools
+/// outside this typed schema. The typed adapter does not execute search.
+/// Native Responses accepts client-managed tools
 /// and top-level `web_search`, executed upstream, and preserves complete
 /// `web_search_call` replay items and `include` unchanged.
 #[derive(serde::Deserialize, utoipa::ToSchema)]
@@ -109,15 +107,30 @@ pub struct StatelessCreateResponseRequestSchema {
     pub service_tier: Option<inference_providers::ChatServiceTier>,
 }
 
+#[cfg(test)]
 fn validate_legacy_encryption_headers(
     headers: &HeaderMap,
 ) -> Result<crate::routes::common::EncryptionHeaders, (StatusCode, ResponseJson<ErrorResponse>)> {
-    let encryption = crate::routes::common::validate_encryption_headers(headers)?;
-    if encryption.encryption_version.as_deref() == Some("3") {
+    validate_legacy_encryption_headers_with_policy(headers, config::DEFAULT_MIN_E2EE_VERSION, None)
+}
+
+fn validate_legacy_encryption_headers_with_policy(
+    headers: &HeaderMap,
+    min_e2ee_version: u8,
+    metrics: Option<&dyn services::metrics::MetricsServiceTrait>,
+) -> Result<crate::routes::common::EncryptionHeaders, (StatusCode, ResponseJson<ErrorResponse>)> {
+    let encryption = crate::routes::common::validate_encryption_headers_with_policy(
+        headers,
+        min_e2ee_version,
+        metrics,
+    )?;
+    if let Some(version @ ("3" | "4")) = encryption.encryption_version.as_deref() {
         return Err((
             StatusCode::BAD_REQUEST,
             ResponseJson(ErrorResponse::new(
-                "E2EE v3 is supported on /v1/chat/completions. The legacy /v1/responses tool flow does not support it.".to_string(),
+                format!(
+                    "E2EE v{version} is supported on /v1/chat/completions. The legacy /v1/responses tool flow does not support it."
+                ),
                 "unsupported_encryption_version".to_string(),
             )),
         ));
@@ -359,6 +372,7 @@ pub struct ResponseRouteState {
     /// request/response digests, never raw response or item records.
     pub attestation_service: Arc<dyn AttestationServiceTrait>,
     pub metrics_service: Arc<dyn MetricsServiceTrait>,
+    pub min_e2ee_version: u8,
 }
 
 /// Request-local state used to sign the exact SSE bytes returned to a client.
@@ -423,13 +437,16 @@ async fn persist_response_attestation(
     request_hash: String,
     response_hash: String,
 ) {
+    // No usage record carries this response's own id: the platform stores it.
     match tokio::time::timeout(
         RESPONSE_ATTESTATION_STORE_TIMEOUT,
-        attestation_service.store_response_signature(
-            owner,
-            response_id,
-            request_hash,
-            response_hash,
+        services::usage_sink::store_signatures_directly(
+            attestation_service.store_response_signature(
+                owner,
+                response_id,
+                request_hash,
+                response_hash,
+            ),
         ),
     )
     .await
@@ -509,18 +526,17 @@ async fn signed_non_streaming_response(
 #[derive(Debug)]
 struct UsageNotConfirmed;
 
-/// Confirms that the completion layer recorded a usage row for every billed
+/// Confirms that the usage queue published a record for every billed
 /// inference round of one typed response.
 #[derive(Clone)]
 struct UsageConfirmation {
-    usage_service: Arc<dyn UsageServiceTrait + Send + Sync>,
     organization_id: Uuid,
     billing: ResponseBilling,
     metrics_service: Arc<dyn MetricsServiceTrait>,
 }
 
 impl UsageConfirmation {
-    /// Return the billed inference IDs once each has a usage row, and record
+    /// Return the billed inference IDs once each is published, and record
     /// the outcome and time taken. Tags are constants and the environment only.
     async fn confirm(&self) -> Result<Vec<Uuid>, UsageNotConfirmed> {
         let started = tokio::time::Instant::now();
@@ -544,9 +560,8 @@ impl UsageConfirmation {
         outcome.map_err(|_| UsageNotConfirmed)
     }
 
-    /// Rows are written when each round's provider stream ends, so the lookup
-    /// is repeated with backoff until a bounded deadline. A failure returns
-    /// its constant failure kind.
+    /// Waits, until a bounded deadline, for the publish result of every round. A
+    /// failure returns its constant failure kind.
     async fn poll_usage_rows(&self) -> Result<Vec<Uuid>, &'static str> {
         let organization_id = self.organization_id;
         let Ok(inference_ids) = self.billing.billed_inference_ids() else {
@@ -558,44 +573,41 @@ impl UsageConfirmation {
             return Err("unreported_usage");
         };
         let deadline = tokio::time::Instant::now() + RESPONSE_USAGE_CONFIRM_TIMEOUT;
-        let mut delay = RESPONSE_USAGE_CONFIRM_FIRST_DELAY;
-        let mut found = 0usize;
-        let failure_kind = loop {
+        // Rounds published to the usage queue are confirmed by their in-process publish
+        // result.
+        let watches: Vec<_> = self
+            .billing
+            .watches()
+            .into_iter()
+            .filter(|watch| inference_ids.contains(&watch.id()))
+            .collect();
+        let published: Vec<Uuid> = watches.iter().map(|watch| watch.id()).collect();
+        for mut watch in watches {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            let failure_kind = match tokio::time::timeout(
-                remaining,
-                self.usage_service
-                    .get_costs_by_inference_ids(organization_id, inference_ids.clone()),
-            )
-            .await
-            {
-                Ok(Ok(costs)) => {
-                    found = inference_ids
-                        .iter()
-                        .filter(|id| costs.iter().any(|cost| cost.inference_id == **id))
-                        .count();
-                    if found == inference_ids.len() {
-                        return Ok(inference_ids);
-                    }
-                    "missing_rows"
-                }
-                Ok(Err(_)) => "lookup_error",
-                Err(_) => "timeout",
+            let failure_kind = match watch.wait(remaining).await {
+                Ok(()) => continue,
+                Err(services::usage_sink::WatchError::Failed) => "publish_failed",
+                Err(services::usage_sink::WatchError::TimedOut) => "timeout",
             };
-            if tokio::time::Instant::now() + delay >= deadline {
-                break failure_kind;
-            }
-            tokio::time::sleep(delay).await;
-            delay = (delay * 2).min(RESPONSE_USAGE_CONFIRM_MAX_DELAY);
-        };
-        tracing::error!(
-            %organization_id,
-            expected = inference_ids.len(),
-            found,
-            failure_kind,
-            "Responses usage was not confirmed"
-        );
-        Err(failure_kind)
+            tracing::error!(
+                %organization_id,
+                inference_id = %watch.id(),
+                failure_kind,
+                "Responses usage was not confirmed"
+            );
+            return Err(failure_kind);
+        }
+        // Every round is minted and watched; a round without a publish result cannot be
+        // confirmed.
+        if inference_ids.iter().any(|id| !published.contains(id)) {
+            tracing::error!(
+                %organization_id,
+                failure_kind = "unwatched_round",
+                "Responses usage was not confirmed"
+            );
+            return Err("unwatched_round");
+        }
+        Ok(inference_ids)
     }
 }
 
@@ -610,8 +622,9 @@ fn usage_not_recorded_response() -> axum::response::Response {
         .into_response()
 }
 
-/// Keep `Inference-Id` as one UUID for existing clients. A completed
-/// multi-round JSON response also exposes every usage-row ID in order.
+/// Set the usage-row ids of a response. The ingress middleware overwrites
+/// `Inference-Id` with the request id, so only `Inference-Ids` (every usage-row
+/// id of a completed multi-round JSON response, in order) reaches the client.
 fn insert_inference_id_header(headers: &mut HeaderMap, inference_ids: &[Uuid]) {
     let Some(first_id) = inference_ids.first() else {
         return;
@@ -869,9 +882,14 @@ fn signed_response_sse_stream(
         StreamingResponseAttestation::default(),
         false,
     );
+    // The body is polled outside the request's scope; the platform stores the response
+    // signature with the caller's key, so it is taken here.
+    let caller = services::caller_credential::current_caller_credential();
+    let request_id = services::request_id::current_request_id();
     Box::pin(futures::stream::unfold(
         state,
         move |(mut stream, mut adapter, mut signature_state, ended)| {
+            let caller = caller.clone();
             let attestation_service = attestation_service.clone();
             let request_hash = request_hash.clone();
             let usage = usage.clone();
@@ -901,8 +919,6 @@ fn signed_response_sse_stream(
                     if event["type"] == "response.completed" {
                         match usage.confirm().await {
                             Ok(inference_ids) => {
-                                // The first ID is available in the response header;
-                                // later hosted-search rounds are disclosed at completion.
                                 event["inference_ids"] = serde_json::json!(inference_ids);
                             }
                             Err(_) => {
@@ -921,14 +937,14 @@ fn signed_response_sse_stream(
                 let signature = signature_state.record_event(&event, sse_bytes.as_bytes());
 
                 if let Some((response_id, response_hash)) = signature {
-                    persist_response_attestation(
+                    let persist = persist_response_attestation(
                         attestation_service.as_ref(),
                         owner,
                         &response_id,
                         request_hash,
                         response_hash,
-                    )
-                    .await;
+                    );
+                    services::caller_credential::with_carried(caller, request_id, persist).await;
                 }
 
                 Some((
@@ -963,23 +979,23 @@ pub async fn response_history_gone() -> axum::response::Response {
 /// Canonical `openai/` models use one upstream native Responses request, with
 /// top-level `web_search` executed by the provider. Complete `web_search_call`
 /// replay items and `include` are forwarded unchanged.
-/// Other models use the typed adapter, which can execute `web_search` and
-/// `web_context_search` in a bounded, request-scoped inference loop. Both paths
-/// normalize omitted or null `store` to `false` and keep no response/item history.
-/// Client-managed tools are returned to the caller. MCP tools are no longer
-/// supported and return 400.
+/// Other models use the typed adapter, which does not execute search: a request
+/// declaring `web_search` or `web_context_search` returns 400 with `param: tools`.
+/// Both paths normalize omitted or null `store` to `false` and keep no
+/// response/item history. Client-managed tools are returned to the caller. MCP
+/// tools are no longer supported and return 400.
 #[utoipa::path(
     post,
     path = "/v1/responses",
     tag = "Responses",
     request_body(
         content = serde_json::Value,
-        description = "Polymorphic stateless JSON request. After alias resolution, canonical openai/ models accept validated provider-native Responses fields. Other models use the typed StatelessCreateResponseRequestSchema component. Both paths normalize omitted or null store to false and reject store: true. The typed adapter supports hosted web_search and web_context_search with request-scoped context. Native Responses accepts client-managed tools, client-executed tool_search, and top-level web_search, executed upstream in one provider request; tool_search_call and tool_search_output replay items are forwarded unchanged when the loaded tools are client-managed; complete web_search_call replay items and include are forwarded unchanged. File tools are unsupported. MCP tools are no longer supported and return 400 with param tools."
+        description = "Polymorphic stateless JSON request. After alias resolution, canonical openai/ models accept validated provider-native Responses fields. Other models use the typed StatelessCreateResponseRequestSchema component. Both paths normalize omitted or null store to false and reject store: true. The typed adapter does not support hosted web_search or web_context_search and returns 400 with param tools for them. Native Responses accepts client-managed tools, client-executed tool_search, and top-level web_search, executed upstream in one provider request; tool_search_call and tool_search_output replay items are forwarded unchanged when the loaded tools are client-managed; complete web_search_call replay items and include are forwarded unchanged. File tools are unsupported. MCP tools are no longer supported and return 400 with param tools."
     ),
     responses(
         (
             status = 200,
-            description = "Polymorphic success response. For non-OpenAI models, the typed adapter returns ResponseObject metadata with hosted search events/citations, client-managed function/custom call items, and optional namespaces as JSON for non-streaming requests. Canonical openai/ models forward the provider-native response shape, including native reasoning, web_search_call items, and search citations or sources returned by the provider. Streaming requests use text/event-stream on either path. Inference-Id is one UUID for POST /v1/billing/costs. Typed non-streaming responses with multiple rounds also expose their ordered usage IDs in Inference-Ids; streaming responses carry the first round's ID. A response whose usage cannot be confirmed is returned as a server error or ends with response.failed.",
+            description = "Polymorphic success response. For non-OpenAI models, the typed adapter returns ResponseObject metadata with client-managed function/custom call items, and optional namespaces as JSON for non-streaming requests. Canonical openai/ models forward the provider-native response shape, including native reasoning, web_search_call items, and search citations or sources returned by the provider. Streaming requests use text/event-stream on either path. Inference-Id is the request id of the call, the same as x-request-id. A response whose usage cannot be confirmed is returned as a server error or ends with response.failed.",
             content(
                 (serde_json::Value = "application/json"),
                 ("text/event-stream")
@@ -1074,6 +1090,19 @@ pub async fn create_response(
 fn typed_response_request(
     body: serde_json::Value,
 ) -> Result<CreateResponseRequest, Box<axum::response::Response>> {
+    if contains_hosted_search_tool(&body) {
+        return Err(Box::new(
+            (
+                StatusCode::BAD_REQUEST,
+                ResponseJson(ErrorResponse::with_param(
+                    HOSTED_SEARCH_TOOLS_UNSUPPORTED.to_string(),
+                    "invalid_request_error".to_string(),
+                    "tools".to_string(),
+                )),
+            )
+                .into_response(),
+        ));
+    }
     let (body, adapter) = normalize_request(body).map_err(|message| {
         Box::new(
             (
@@ -1127,7 +1156,11 @@ async fn create_legacy_response(
     }
 
     // Extract and validate encryption headers if present
-    let encryption_headers = match validate_legacy_encryption_headers(&headers) {
+    let encryption_headers = match validate_legacy_encryption_headers_with_policy(
+        &headers,
+        state.min_e2ee_version,
+        Some(state.metrics_service.as_ref()),
+    ) {
         Ok(headers) => headers,
         Err(err) => return err.into_response(),
     };
@@ -1178,7 +1211,6 @@ async fn create_legacy_response(
                 correlation.request_id,
                 api_key.organization.id.0,
                 api_key.workspace.id.0,
-                api_key.organization.fallback_enabled(),
                 api_key.organization.request_priority,
                 body_hash.hash.clone(),
                 signing_algo.clone(),
@@ -1191,9 +1223,7 @@ async fn create_legacy_response(
             Ok((stream, billing)) => {
                 tracing::debug!("Successfully created streaming response");
 
-                // Headers carry the identifier known when the stream starts:
-                // the first inference round's. Later hosted-search rounds are
-                // billed under their own identifiers.
+                // Headers carry the identifier known when the stream starts.
                 let mut stream = stream.fuse();
                 let (prelude, inference_id) = peek_first_inference_id(&mut stream, &billing).await;
                 let stream: ResponseEventStream =
@@ -1205,7 +1235,6 @@ async fn create_legacy_response(
                     api_key.signature_owner(),
                     body_hash.hash.clone(),
                     Some(UsageConfirmation {
-                        usage_service: state.native_service.usage_service.clone(),
                         organization_id: api_key.organization.id.0,
                         billing,
                         metrics_service: state.metrics_service.clone(),
@@ -1250,7 +1279,6 @@ async fn create_legacy_response(
                 correlation.request_id,
                 api_key.organization.id.0,
                 api_key.workspace.id.0,
-                api_key.organization.fallback_enabled(),
                 api_key.organization.request_priority,
                 body_hash.hash.clone(),
                 signing_algo.clone(),
@@ -1281,7 +1309,6 @@ async fn create_legacy_response(
                     api_key.signature_owner(),
                     body_hash.hash.clone(),
                     &UsageConfirmation {
-                        usage_service: state.native_service.usage_service.clone(),
                         organization_id: api_key.organization.id.0,
                         billing,
                         metrics_service: state.metrics_service.clone(),
@@ -1315,15 +1342,18 @@ mod tests {
     use std::sync::Mutex;
 
     #[test]
-    fn legacy_responses_rejects_v3_and_preserves_older_versions() {
-        for version in [None, Some("1"), Some("2"), Some("3")] {
+    fn legacy_responses_rejects_v3_and_v4_and_preserves_older_versions() {
+        let pub_key = "11".repeat(32);
+        for version in [None, Some("1"), Some("2"), Some("3"), Some("4")] {
             let mut headers = axum::http::HeaderMap::new();
+            headers.insert("x-signing-algo", "ed25519".parse().unwrap());
+            headers.insert("x-client-pub-key", pub_key.parse().unwrap());
             if let Some(version) = version {
                 headers.insert("x-encryption-version", version.parse().unwrap());
             }
             let result = validate_legacy_encryption_headers(&headers);
-            if version == Some("3") {
-                let (status, _) = result.expect_err("v3 must be rejected at the route");
+            if matches!(version, Some("3" | "4")) {
+                let (status, _) = result.expect_err("v3/v4 must be rejected at the route");
                 assert_eq!(status, StatusCode::BAD_REQUEST);
             } else {
                 assert!(result.is_ok());
@@ -1364,7 +1394,6 @@ mod tests {
     impl AttestationServiceTrait for RecordingAttestationService {
         async fn get_chat_signature(
             &self,
-            _owner: SignatureOwner,
             _chat_id: &str,
             _signing_algo: Option<String>,
         ) -> Result<SignatureLookupResult, AttestationError> {
@@ -1816,172 +1845,11 @@ mod tests {
         );
     }
 
-    /// Serves `/v1/billing/costs` lookups from rows that become visible after a
-    /// number of lookups, as the completion layer's asynchronous writes do.
-    #[derive(Default)]
-    struct CostLookupUsageService {
-        rows: Mutex<Vec<Uuid>>,
-        visible_after_lookups: usize,
-        lookups: Mutex<Vec<(Uuid, Vec<Uuid>)>>,
-    }
-
-    impl CostLookupUsageService {
-        fn with_rows(rows: Vec<Uuid>, visible_after_lookups: usize) -> Arc<Self> {
-            Arc::new(Self {
-                rows: Mutex::new(rows),
-                visible_after_lookups,
-                lookups: Mutex::default(),
-            })
-        }
-
-        fn lookups(&self) -> Vec<(Uuid, Vec<Uuid>)> {
-            self.lookups
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .clone()
-        }
-    }
-
-    #[async_trait]
-    impl UsageServiceTrait for CostLookupUsageService {
-        async fn record_usage(
-            &self,
-            _request: services::usage::RecordUsageServiceRequest,
-        ) -> Result<services::usage::UsageLogEntry, services::usage::UsageError> {
-            unimplemented!()
-        }
-
-        async fn record_usage_from_api(
-            &self,
-            _organization_id: Uuid,
-            _workspace_id: Uuid,
-            _api_key_id: Uuid,
-            _request: services::usage::RecordUsageApiRequest,
-            _discount: Option<services::usage::UsageDiscount>,
-            _admission_id: Option<Uuid>,
-        ) -> Result<services::usage::UsageLogEntry, services::usage::UsageError> {
-            unimplemented!()
-        }
-
-        async fn check_can_use(
-            &self,
-            _organization_id: Uuid,
-        ) -> Result<services::usage::UsageCheckResult, services::usage::UsageError> {
-            unimplemented!()
-        }
-
-        async fn get_balance(
-            &self,
-            _organization_id: Uuid,
-        ) -> Result<Option<services::usage::OrganizationBalanceInfo>, services::usage::UsageError>
-        {
-            unimplemented!()
-        }
-
-        async fn get_usage_history(
-            &self,
-            _organization_id: Uuid,
-            _limit: Option<i64>,
-            _offset: Option<i64>,
-        ) -> Result<(Vec<services::usage::UsageLogEntry>, i64), services::usage::UsageError>
-        {
-            unimplemented!()
-        }
-
-        async fn get_limit(
-            &self,
-            _organization_id: Uuid,
-        ) -> Result<Option<services::usage::OrganizationLimit>, services::usage::UsageError>
-        {
-            unimplemented!()
-        }
-
-        async fn get_credit_limits(
-            &self,
-            _organization_id: Uuid,
-        ) -> Result<Vec<services::usage::OrganizationCreditLimit>, services::usage::UsageError>
-        {
-            unimplemented!()
-        }
-
-        async fn get_usage_history_by_api_key(
-            &self,
-            _api_key_id: Uuid,
-            _credit_type: Option<&str>,
-            _limit: Option<i64>,
-            _offset: Option<i64>,
-        ) -> Result<(Vec<services::usage::UsageLogEntry>, i64), services::usage::UsageError>
-        {
-            unimplemented!()
-        }
-
-        async fn get_api_key_usage_history_with_permissions(
-            &self,
-            _workspace_id: Uuid,
-            _api_key_id: Uuid,
-            _user_id: Uuid,
-            _credit_type: Option<&str>,
-            _limit: Option<i64>,
-            _offset: Option<i64>,
-        ) -> Result<(Vec<services::usage::UsageLogEntry>, i64), services::usage::UsageError>
-        {
-            unimplemented!()
-        }
-
-        async fn get_costs_by_inference_ids(
-            &self,
-            organization_id: Uuid,
-            inference_ids: Vec<Uuid>,
-        ) -> Result<Vec<services::usage::InferenceCost>, services::usage::UsageError> {
-            let lookup_count = {
-                let mut lookups = self
-                    .lookups
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                lookups.push((organization_id, inference_ids.clone()));
-                lookups.len()
-            };
-            if lookup_count <= self.visible_after_lookups {
-                return Ok(vec![]);
-            }
-            let rows = self
-                .rows
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .clone();
-            Ok(inference_ids
-                .into_iter()
-                .filter(|id| rows.contains(id))
-                .map(|inference_id| services::usage::InferenceCost {
-                    inference_id,
-                    cost_nano_usd: 1_000,
-                })
-                .collect())
-        }
-
-        async fn get_usage_by_model(
-            &self,
-            _organization_id: Uuid,
-            _start_date: jiff::Timestamp,
-            _end_date: Option<jiff::Timestamp>,
-        ) -> Result<Vec<services::usage::UsageByModelEntry>, services::usage::UsageError> {
-            unimplemented!()
-        }
-
-        async fn list_inference_usage_history(
-            &self,
-            _query: services::usage::InferenceUsageHistoryQuery,
-        ) -> Result<(Vec<services::usage::InferenceUsageReportRow>, i64), services::usage::UsageError>
-        {
-            unimplemented!()
-        }
-    }
-
     fn inference_id(provider_id: &str) -> Uuid {
-        services::completions::hash_inference_id_to_uuid(provider_id)
+        services::usage::database_row_id(provider_id)
     }
 
-    /// Billing for a hosted-search response: a search round, then an answer.
+    /// Billing for a response served by two inference rounds.
     fn two_round_billing() -> ResponseBilling {
         let billing = ResponseBilling::default();
         billing.begin_round();
@@ -1993,22 +1861,16 @@ mod tests {
         billing
     }
 
-    fn confirmation(
-        usage_service: Arc<CostLookupUsageService>,
-        organization_id: Uuid,
-        billing: ResponseBilling,
-    ) -> UsageConfirmation {
-        confirmation_with_metrics(usage_service, organization_id, billing).0
+    fn confirmation(organization_id: Uuid, billing: ResponseBilling) -> UsageConfirmation {
+        confirmation_with_metrics(organization_id, billing).0
     }
 
     fn confirmation_with_metrics(
-        usage_service: Arc<CostLookupUsageService>,
         organization_id: Uuid,
         billing: ResponseBilling,
     ) -> (UsageConfirmation, Arc<CapturingMetricsService>) {
         let metrics = Arc::new(CapturingMetricsService::new());
         let confirmation = UsageConfirmation {
-            usage_service,
             organization_id,
             billing,
             metrics_service: metrics.clone(),
@@ -2041,67 +1903,11 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn non_streaming_response_waits_for_every_round_row_and_exposes_its_ids() {
-        let ids = vec![
-            inference_id("chatcmpl-search-round"),
-            inference_id("chatcmpl-answer-round"),
-        ];
-        // The rows become visible on the third lookup, after two retries.
-        let usage = CostLookupUsageService::with_rows(ids.clone(), 2);
-        let organization_id = Uuid::new_v4();
-        let attestation = RecordingAttestationService::default();
-        let mut response = sample_response("resp_billed");
-        response.usage = Usage::new(120, 26);
-        let (confirmation, metrics) =
-            confirmation_with_metrics(usage.clone(), organization_id, two_round_billing());
-
-        let http_response = billed_non_streaming_response(
-            response,
-            &ClientToolAdapter::default(),
-            &attestation,
-            test_owner(),
-            "request-digest".to_string(),
-            &confirmation,
-        )
-        .await;
-
-        assert_eq!(http_response.status(), StatusCode::OK);
-        let mut expected = vec![environment_tag(), format!("{TAG_RESULT}:confirmed")];
-        expected.sort();
-        assert_eq!(confirmation_metric_tags(&metrics), expected);
-        assert_eq!(
-            http_response.headers()[HEADER_INFERENCE_ID],
-            ids[0].to_string().as_str()
-        );
-        assert_eq!(
-            http_response.headers()[HEADER_INFERENCE_IDS],
-            format!("{}, {}", ids[0], ids[1]).as_str()
-        );
-        assert_eq!(
-            http_response.headers()[header::ACCESS_CONTROL_EXPOSE_HEADERS],
-            "Inference-Id, Inference-Ids"
-        );
-        let lookups = usage.lookups();
-        assert_eq!(lookups.len(), 3);
-        assert!(lookups
-            .iter()
-            .all(|(org, requested)| *org == organization_id && *requested == ids));
-        assert_eq!(attestation.stored_response_signatures().len(), 1);
-        let body = axum::body::to_bytes(http_response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(body["usage"]["total_tokens"], 146);
-    }
-
-    #[tokio::test(start_paused = true)]
     async fn non_streaming_response_without_a_usage_row_is_not_a_success() {
-        // Only the answer round was recorded; the search round's row is missing.
-        let usage =
-            CostLookupUsageService::with_rows(vec![inference_id("chatcmpl-answer-round")], 0);
+        // No round has a publish result to wait on (no usage queue is installed).
         let attestation = RecordingAttestationService::default();
         let (confirmation, metrics) =
-            confirmation_with_metrics(usage.clone(), Uuid::new_v4(), two_round_billing());
+            confirmation_with_metrics(Uuid::new_v4(), two_round_billing());
 
         let started = tokio::time::Instant::now();
         let http_response = billed_non_streaming_response(
@@ -2118,13 +1924,12 @@ mod tests {
         let mut expected = vec![
             environment_tag(),
             format!("{TAG_RESULT}:failed"),
-            format!("{TAG_REASON}:missing_rows"),
+            format!("{TAG_REASON}:unwatched_round"),
         ];
         expected.sort();
         assert_eq!(confirmation_metric_tags(&metrics), expected);
         assert!(http_response.headers().get(HEADER_INFERENCE_ID).is_none());
         assert!(started.elapsed() <= RESPONSE_USAGE_CONFIRM_TIMEOUT);
-        assert!(usage.lookups().len() > 1, "the lookup must be retried");
         assert!(attestation.stored_response_signatures().is_empty());
         let body = axum::body::to_bytes(http_response.into_body(), usize::MAX)
             .await
@@ -2134,15 +1939,32 @@ mod tests {
         assert_eq!(error.error.r#type, "server_error");
     }
 
+    #[test]
+    fn inference_id_headers_list_every_round() {
+        let ids = vec![
+            inference_id("chatcmpl-search-round"),
+            inference_id("chatcmpl-answer-round"),
+        ];
+        let mut headers = HeaderMap::new();
+        insert_inference_id_header(&mut headers, &ids);
+        assert_eq!(headers[HEADER_INFERENCE_ID], ids[0].to_string().as_str());
+        assert_eq!(
+            headers[HEADER_INFERENCE_IDS],
+            format!("{}, {}", ids[0], ids[1]).as_str()
+        );
+        assert_eq!(
+            headers[header::ACCESS_CONTROL_EXPOSE_HEADERS],
+            "Inference-Id, Inference-Ids"
+        );
+    }
+
     #[tokio::test]
-    async fn round_without_final_usage_fails_before_any_lookup() {
+    async fn round_without_final_usage_is_not_confirmed() {
         let billing = ResponseBilling::default();
         billing.begin_round();
         billing.record_provider_id("chatcmpl-no-usage");
-        let usage = CostLookupUsageService::with_rows(vec![inference_id("chatcmpl-no-usage")], 0);
         let attestation = RecordingAttestationService::default();
-        let (confirmation, metrics) =
-            confirmation_with_metrics(usage.clone(), Uuid::new_v4(), billing);
+        let (confirmation, metrics) = confirmation_with_metrics(Uuid::new_v4(), billing);
 
         let http_response = billed_non_streaming_response(
             sample_response("resp_no_usage"),
@@ -2162,64 +1984,26 @@ mod tests {
         ];
         expected.sort();
         assert_eq!(confirmation_metric_tags(&metrics), expected);
-        assert!(usage.lookups().is_empty());
         assert!(attestation.stored_response_signatures().is_empty());
     }
 
     #[tokio::test]
     async fn response_without_billable_rounds_is_not_a_success() {
-        let usage = CostLookupUsageService::with_rows(vec![], 0);
         let http_response = billed_non_streaming_response(
             sample_response("resp_empty"),
             &ClientToolAdapter::default(),
             &RecordingAttestationService::default(),
             test_owner(),
             "request-digest".to_string(),
-            &confirmation(usage.clone(), Uuid::new_v4(), ResponseBilling::default()),
+            &confirmation(Uuid::new_v4(), ResponseBilling::default()),
         )
         .await;
         assert_eq!(http_response.status(), StatusCode::INTERNAL_SERVER_ERROR);
         assert!(http_response.headers().get(HEADER_INFERENCE_ID).is_none());
-        assert!(usage.lookups().is_empty());
-    }
-
-    #[tokio::test]
-    async fn streaming_completed_frame_is_released_after_usage_is_confirmed() {
-        let ids = vec![
-            inference_id("chatcmpl-search-round"),
-            inference_id("chatcmpl-answer-round"),
-        ];
-        let usage = CostLookupUsageService::with_rows(ids.clone(), 0);
-        let attestation = Arc::new(RecordingAttestationService::default());
-        let mut stream = signed_response_sse_stream(
-            Box::pin(futures::stream::iter([
-                stream_event("response.created", Some(sample_response("resp_stream"))),
-                stream_event("response.completed", Some(sample_response("resp_stream"))),
-            ])),
-            ClientToolAdapter::default(),
-            attestation.clone(),
-            test_owner(),
-            "request-digest".to_string(),
-            Some(confirmation(
-                usage.clone(),
-                Uuid::new_v4(),
-                two_round_billing(),
-            )),
-        );
-
-        stream.next().await.unwrap().unwrap();
-        assert!(usage.lookups().is_empty(), "only completion is confirmed");
-        let completed = frame_json(&stream.next().await.unwrap().unwrap());
-        assert_eq!(completed["type"], "response.completed");
-        assert_eq!(completed["inference_ids"], serde_json::json!(ids));
-        assert_eq!(usage.lookups().len(), 1);
-        assert_eq!(attestation.stored_response_signatures().len(), 1);
-        assert!(stream.next().await.is_none());
     }
 
     #[tokio::test(start_paused = true)]
     async fn streaming_completion_without_usage_rows_becomes_a_failed_frame() {
-        let usage = CostLookupUsageService::with_rows(vec![], 0);
         let attestation = Arc::new(RecordingAttestationService::default());
         let mut completed = sample_response("resp_stream_unbilled");
         completed.usage = Usage::new(120, 26);
@@ -2237,11 +2021,7 @@ mod tests {
             attestation.clone(),
             test_owner(),
             "request-digest".to_string(),
-            Some(confirmation(
-                usage.clone(),
-                Uuid::new_v4(),
-                two_round_billing(),
-            )),
+            Some(confirmation(Uuid::new_v4(), two_round_billing())),
         );
 
         stream.next().await.unwrap().unwrap();

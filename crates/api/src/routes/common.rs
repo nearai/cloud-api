@@ -1,9 +1,7 @@
 use crate::models::ErrorResponse;
 use axum::{http::HeaderMap, http::StatusCode, response::Json as ResponseJson};
 use services::completions::CompletionError;
-use services::organization::OrganizationError;
 use std::time::Duration;
-use uuid::Uuid;
 
 /// Bound gateway receipt storage before returning a response or SSE terminator.
 pub(super) const SIGNATURE_STORE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -22,11 +20,20 @@ pub fn status_overloaded() -> StatusCode {
     StatusCode::TOO_MANY_REQUESTS
 }
 
+/// Serialize a stored `deprecation_date` into the OpenRouter-compatible
+/// UTC-hour form `YYYY-MM-DDTHH:00:00Z` (matching the spec's examples, e.g.
+/// `2025-06-01T15:00:00Z`). The stored value is always normalized to a whole
+/// UTC hour, so this is a faithful round-trip.
+pub(crate) fn format_deprecation_date(dt: &jiff::Timestamp) -> String {
+    dt.strftime("%Y-%m-%dT%H:00:00Z").to_string()
+}
+
 /// Map domain errors to HTTP status codes
 pub fn map_domain_error_to_status(error: &CompletionError) -> StatusCode {
     match error {
         CompletionError::InvalidModel(_)
         | CompletionError::InvalidParams(_)
+        | CompletionError::E2eeReplay(_)
         | CompletionError::ContextLengthExceeded { .. } => StatusCode::BAD_REQUEST,
         CompletionError::RateLimitExceeded(_) => StatusCode::TOO_MANY_REQUESTS,
         CompletionError::Admission { status_code, .. }
@@ -155,205 +162,6 @@ pub fn mirror_reasoning_usage(body: &mut serde_json::Value) {
     }
 }
 
-/// Validate pagination parameters (limit/offset pattern)
-///
-/// Ensures:
-/// - limit is positive (> 0)
-/// - limit does not exceed 1000
-/// - offset is non-negative (>= 0)
-pub fn validate_limit_offset(
-    limit: i64,
-    offset: i64,
-) -> Result<(), (StatusCode, ResponseJson<ErrorResponse>)> {
-    if limit <= 0 {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            ResponseJson(ErrorResponse::new(
-                "Limit must be positive".to_string(),
-                "invalid_parameter".to_string(),
-            )),
-        ));
-    }
-    if limit > 1000 {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            ResponseJson(ErrorResponse::new(
-                "Limit cannot exceed 1000".to_string(),
-                "invalid_parameter".to_string(),
-            )),
-        ));
-    }
-    if offset < 0 {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            ResponseJson(ErrorResponse::new(
-                "Offset must be non-negative".to_string(),
-                "invalid_parameter".to_string(),
-            )),
-        ));
-    }
-    Ok(())
-}
-
-pub fn default_limit() -> i64 {
-    100
-}
-
-/// Parse + validate an analytics `start`/`end` window.
-///
-/// Unlike the old "parse-or-default" behavior, a malformed `start`/`end` is a
-/// hard error (a typo must not silently return a polished but wrong chart):
-/// - missing `end` defaults to now; missing `start` defaults to `end - 30d`
-/// - a present-but-unparseable value → 400
-/// - `start >= end` → 400
-/// - per-granularity absolute caps prevent unbounded full-table scans:
-///   - `hour`  → max `max_hour_days` days (caller-specified)
-///   - `day`   → max `max_day_days` days
-///   - `week`  → max 3 years (1096 days)
-///   - `month` → max 5 years (1826 days)
-///   - `None`  → max `max_day_days` days (non-timeseries endpoints)
-#[allow(clippy::type_complexity)]
-pub fn parse_metrics_range(
-    start: Option<&str>,
-    end: Option<&str>,
-    granularity: Option<&str>,
-    max_hour_days: i64,
-    max_day_days: i64,
-) -> Result<(jiff::Timestamp, jiff::Timestamp), (StatusCode, ResponseJson<ErrorResponse>)> {
-    let bad = |field: &str| {
-        (
-            StatusCode::BAD_REQUEST,
-            ResponseJson(ErrorResponse::new(
-                format!("Invalid '{field}': expected an ISO 8601 / RFC 3339 timestamp"),
-                "invalid_parameter".to_string(),
-            )),
-        )
-    };
-    let range_err = |msg: String| {
-        (
-            StatusCode::BAD_REQUEST,
-            ResponseJson(ErrorResponse::new(msg, "invalid_parameter".to_string())),
-        )
-    };
-
-    let end = match end {
-        Some(s) => services::timestamps::parse_timestamp(s).ok_or_else(|| bad("end"))?,
-        None => jiff::Timestamp::now(),
-    };
-    let start = match start {
-        Some(s) => services::timestamps::parse_timestamp(s).ok_or_else(|| bad("start"))?,
-        None => end
-            .checked_sub(jiff::SignedDuration::from_hours(30 * 24))
-            .map_err(|_| {
-                range_err("Default start is outside the supported timestamp range.".to_string())
-            })?,
-    };
-
-    if start >= end {
-        return Err(range_err("'start' must be before 'end'".to_string()));
-    }
-
-    let window = end.duration_since(start);
-    match granularity {
-        Some("hour") => {
-            if window > jiff::SignedDuration::from_hours(max_hour_days * 24) {
-                return Err(range_err(format!(
-                    "'hour' granularity is limited to {max_hour_days} days; use a coarser granularity or a shorter range"
-                )));
-            }
-        }
-        Some("week") => {
-            if window > jiff::SignedDuration::from_hours(1096 * 24) {
-                return Err(range_err(
-                    "'week' granularity is limited to 3 years".to_string(),
-                ));
-            }
-        }
-        Some("month") => {
-            if window > jiff::SignedDuration::from_hours(1826 * 24) {
-                return Err(range_err(
-                    "'month' granularity is limited to 5 years".to_string(),
-                ));
-            }
-        }
-        // "day" or None: caller-configured cap for non-hour ranges.
-        _ => {
-            if window > jiff::SignedDuration::from_hours(max_day_days * 24) {
-                return Err(range_err(format!(
-                    "'day' granularity is limited to {max_day_days} days"
-                )));
-            }
-        }
-    }
-
-    Ok((start, end))
-}
-
-/// Basic non-empty string validation helper
-pub fn validate_non_empty_field(value: &str, field: &str) -> Result<(), String> {
-    if value.is_empty() {
-        return Err(format!("{field} cannot be empty"));
-    }
-    Ok(())
-}
-
-/// Basic max-length string validation helper
-pub fn validate_max_length(value: &str, field: &str, max: usize) -> Result<(), String> {
-    if value.len() > max {
-        return Err(format!("{field} is too long (max {max} bytes)"));
-    }
-    Ok(())
-}
-
-/// Validates and parses a file ID reference from legacy text format.
-///
-/// Legacy format: "[File: file-{uuid}]" or "[File: {uuid}]"
-///
-/// Returns:
-/// - Ok(Some(file_id)) if valid file reference with proper UUID format
-/// - Ok(None) if text doesn't match the file reference pattern
-/// - Err(msg) if pattern matches but UUID validation fails
-///
-/// This allows the caller to distinguish between:
-/// - Regular text that should be treated as-is (Ok(None))
-/// - Malformed file references that might indicate data issues (Err)
-pub fn parse_legacy_file_reference(text: &str) -> Result<Option<String>, String> {
-    // Check if text matches the legacy file reference pattern
-    let file_id = match text
-        .strip_prefix("[File: ")
-        .and_then(|s| s.strip_suffix("]"))
-    {
-        Some(id) => id,
-        None => return Ok(None),
-    };
-
-    // Extract UUID string (with or without "file-" prefix for backward compatibility)
-    let uuid_str = file_id.strip_prefix("file-").unwrap_or(file_id);
-
-    // Validate UUID format - if invalid, return error
-    Uuid::parse_str(uuid_str).map_err(|_| format!("Invalid UUID in file reference: {uuid_str}"))?;
-
-    // Return the full file ID (preserving original format with or without prefix)
-    Ok(Some(file_id.to_string()))
-}
-
-/// Helper function to format amount (fixed scale 9 = nano-dollars, USD)
-pub fn format_amount(amount: i64) -> String {
-    const SCALE: i64 = 9;
-    let divisor = 10_i64.pow(SCALE as u32);
-    let whole = amount / divisor;
-    let frac = amount % divisor;
-
-    if frac == 0 {
-        format!("${whole}.00")
-    } else {
-        // Remove trailing zeros from fractional part
-        let frac_str = format!("{:0>9}", frac.abs());
-        let trimmed = frac_str.trim_end_matches('0');
-        format!("${whole}.{trimmed}")
-    }
-}
-
 /// Validated encryption headers extracted from HTTP request
 #[derive(Debug, Clone)]
 pub struct EncryptionHeaders {
@@ -361,7 +169,132 @@ pub struct EncryptionHeaders {
     pub client_pub_key: Option<String>,
     pub model_pub_key: Option<String>,
     pub encryption_version: Option<String>,
+    pub key_mode: Option<String>,
     pub encrypt_all_fields: Option<String>,
+}
+
+impl EncryptionHeaders {
+    /// True when the client requested E2EE v4 (`X-Encryption-Version: 4`).
+    pub fn is_e2ee_v4(&self) -> bool {
+        self.encryption_version.as_deref() == Some("4")
+    }
+}
+
+/// Validate the strict outer JSON allowlist for an E2EE v4 request envelope.
+///
+/// Allowed outer top-level keys:
+/// - `model` (required non-empty string)
+/// - `encrypted_request` (required non-empty even-length hex string)
+/// - `stream` (optional boolean, only when `allow_stream` is true)
+pub fn validate_e2ee_v4_outer_envelope(
+    raw_body: &[u8],
+    allow_stream: bool,
+) -> Result<(), (StatusCode, ResponseJson<ErrorResponse>)> {
+    let bad = |msg: String| {
+        (
+            StatusCode::BAD_REQUEST,
+            ResponseJson(ErrorResponse::new(msg, "invalid_request_error".to_string())),
+        )
+    };
+    let parsed: serde_json::Value = serde_json::from_slice(raw_body)
+        .map_err(|_| bad("Invalid JSON request body".to_string()))?;
+    let Some(obj) = parsed.as_object() else {
+        return Err(bad("E2EE v4 request body must be a JSON object".to_string()));
+    };
+    for key in obj.keys() {
+        let allowed = match key.as_str() {
+            "model" | "encrypted_request" => true,
+            "stream" if allow_stream => true,
+            _ => false,
+        };
+        if !allowed {
+            return Err(bad(format!(
+                "E2EE v4 does not allow outer request field '{key}'; place request parameters inside encrypted_request"
+            )));
+        }
+    }
+    match obj.get("model").and_then(|v| v.as_str()) {
+        Some(m) if !m.trim().is_empty() => {}
+        _ => return Err(bad("model is required".to_string())),
+    }
+    if allow_stream {
+        if let Some(stream) = obj.get("stream") {
+            if !stream.is_boolean() {
+                return Err(bad("stream must be a boolean".to_string()));
+            }
+        }
+    }
+    match obj.get("encrypted_request").and_then(|v| v.as_str()) {
+        Some(hex_ct)
+            if !hex_ct.is_empty()
+                && hex_ct.len().is_multiple_of(2)
+                && hex_ct.bytes().all(|b| b.is_ascii_hexdigit()) => {}
+        _ => {
+            return Err(bad(
+                "E2EE v4 requires a non-empty hex-encoded 'encrypted_request' string".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Reject `X-Auto-Redact` when combined with E2EE v4 across any gateway endpoint.
+pub fn reject_auto_redact_for_v4(
+    headers: &HeaderMap,
+) -> Result<(), (StatusCode, ResponseJson<ErrorResponse>)> {
+    let auto_redact_headers: Vec<&str> = headers
+        .get_all(services::auto_redact::AUTO_REDACT_HEADER)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .collect();
+    if services::auto_redact::is_enabled(auto_redact_headers.iter().copied(), None) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            ResponseJson(ErrorResponse::new(
+                "Auto-redact is not supported with E2EE v4".to_string(),
+                "unsupported_parameter".to_string(),
+            )),
+        ));
+    }
+    Ok(())
+}
+
+/// Fail closed if a gateway v4 request targets a model without TEE attestation.
+pub fn require_attestation_for_v4(
+    attestation_supported: bool,
+    model_name: &str,
+) -> Result<(), (StatusCode, ResponseJson<ErrorResponse>)> {
+    if !attestation_supported {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            ResponseJson(ErrorResponse::new(
+                format!(
+                    "Model '{}' does not support E2EE v4. External providers run outside of our Trusted Execution Environment.",
+                    model_name
+                ),
+                "invalid_request_error".to_string(),
+            )),
+        ));
+    }
+    Ok(())
+}
+
+/// Verify that a non-streaming E2EE v4 provider JSON response conforms to the
+/// outer allowlist and carries a non-empty hex `encrypted_response` before
+/// billing or returning it.
+pub fn require_v4_encrypted_response_bytes(
+    raw_bytes: &[u8],
+) -> Result<(), (StatusCode, ResponseJson<ErrorResponse>)> {
+    if inference_providers::validate_v4_json_envelope(raw_bytes).is_err() {
+        return Err((
+            StatusCode::BAD_GATEWAY,
+            ResponseJson(ErrorResponse::new(
+                "Upstream did not return an E2EE v4 encrypted_response envelope".to_string(),
+                "server_error".to_string(),
+            )),
+        ));
+    }
+    Ok(())
 }
 
 /// Validate and extract encryption headers from HTTP request
@@ -373,13 +306,46 @@ pub struct EncryptionHeaders {
 ///   - ECDSA: 128 hex characters (64 bytes) or 130 hex characters (65 bytes with 0x04 prefix)
 /// - `x-model-pub-key`: NEAR hex key (64-130 characters) or Chutes standard
 ///   base64 ML-KEM-768 key (1184 decoded bytes); routing alone needs no client key
-/// - `x-encryption-version`: Must be "1", "2" or "3" (v3 binds the reply key and requires all-field encryption)
+/// - `x-encryption-version`: Must be "1", "2", "3", or "4" (v3 binds the reply key and
+///   requires all-field encryption; v4 uses a whole-body Padme-padded authenticated envelope)
 ///
 /// Returns:
 /// - `Ok(EncryptionHeaders)` if all provided headers are valid
 /// - `Err((StatusCode, ResponseJson<ErrorResponse>))` if validation fails
 pub fn validate_encryption_headers(
     headers: &HeaderMap,
+) -> Result<EncryptionHeaders, (StatusCode, ResponseJson<ErrorResponse>)> {
+    validate_encryption_headers_with_policy(headers, config::DEFAULT_MIN_E2EE_VERSION, None)
+}
+
+/// Validate E2EE headers, enforce `min_e2ee_version` for active encryption
+/// requests, and record a closed-cardinality E2EE version metric.
+///
+/// `X-Model-Pub-Key` alone selects plaintext routing without enabling E2EE and
+/// is not subject to `min_e2ee_version`.
+pub fn validate_encryption_headers_with_policy(
+    headers: &HeaderMap,
+    min_e2ee_version: u8,
+    metrics: Option<&dyn services::metrics::MetricsServiceTrait>,
+) -> Result<EncryptionHeaders, (StatusCode, ResponseJson<ErrorResponse>)> {
+    if headers.contains_key("x-key-mode") {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            ResponseJson(ErrorResponse::with_param(
+                "Ephemeral model keys are available only on Chat Completions".to_string(),
+                "invalid_parameter".to_string(),
+                "X-Key-Mode".to_string(),
+            )),
+        ));
+    }
+
+    validate_chat_encryption_headers(headers, min_e2ee_version, metrics)
+}
+
+pub(super) fn validate_chat_encryption_headers(
+    headers: &HeaderMap,
+    min_e2ee_version: u8,
+    metrics: Option<&dyn services::metrics::MetricsServiceTrait>,
 ) -> Result<EncryptionHeaders, (StatusCode, ResponseJson<ErrorResponse>)> {
     // Extract headers (case-insensitive)
     let signing_algo = headers
@@ -414,19 +380,37 @@ pub fn validate_encryption_headers(
         .map(|s| s.to_string());
 
     // Validate encryption version if provided
-    if let Some(ref version) = encryption_version {
-        if !matches!(version.as_str(), "1" | "2" | "3") {
+    let parsed_version: u8 = match encryption_version.as_deref() {
+        None => 1,
+        Some("1") => 1,
+        Some("2") => 2,
+        Some("3") => 3,
+        Some("4") => 4,
+        Some(version) => {
             return Err((
                 StatusCode::BAD_REQUEST,
                 ResponseJson(ErrorResponse::new(
                     format!(
-                        "Invalid X-Encryption-Version: '{}'. Must be '1', '2' or '3'",
+                        "Invalid X-Encryption-Version: '{}'. Must be '1', '2', '3' or '4'",
                         version
                     ),
                     "invalid_parameter".to_string(),
                 )),
             ));
         }
+    };
+
+    if parsed_version == 4
+        && (signing_algo.is_none() || client_pub_key.is_none() || model_pub_key.is_none())
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            ResponseJson(ErrorResponse::new(
+                "X-Encryption-Version: 4 requires X-Signing-Algo, X-Client-Pub-Key, and X-Model-Pub-Key headers"
+                    .to_string(),
+                "invalid_parameter".to_string(),
+            )),
+        ));
     }
 
     // Validate signing algorithm if provided
@@ -534,11 +518,93 @@ pub fn validate_encryption_headers(
         }
     }
 
+    let mode_headers = headers.get_all("x-key-mode");
+    let mut modes = mode_headers.iter();
+    let key_mode = match modes.next() {
+        None => None,
+        Some(value)
+            if value == "ephemeral"
+                && modes.next().is_none()
+                && parsed_version == 4
+                && headers.get_all("x-model-pub-key").iter().count() == 1
+                && model_pub_key.as_deref().is_some_and(|key| {
+                    let length = match signing_algo.as_deref() {
+                        Some(algo) if algo.eq_ignore_ascii_case("ed25519") => 64,
+                        Some(algo) if algo.eq_ignore_ascii_case("ecdsa") => 128,
+                        _ => return false,
+                    };
+                    key.len() == length && key.bytes().all(|b| b.is_ascii_hexdigit())
+                }) =>
+        {
+            Some("ephemeral".to_string())
+        }
+        Some(_) => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                ResponseJson(ErrorResponse::with_param(
+                    "X-Key-Mode: ephemeral requires E2EE v4 and one model key matching the signing algorithm"
+                        .to_string(),
+                    "invalid_parameter".to_string(),
+                    "X-Key-Mode".to_string(),
+                )),
+            ));
+        }
+    };
+
+    let encryption_active = signing_algo.is_some()
+        || client_pub_key.is_some()
+        || encryption_version.is_some()
+        || encrypt_all_fields.is_some();
+    if encryption_active {
+        let version_tag = match parsed_version {
+            1 => "version:1",
+            2 => "version:2",
+            3 => "version:3",
+            4 => "version:4",
+            _ => "version:other",
+        };
+        let algo_tag = match signing_algo
+            .as_deref()
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("ecdsa") => "algo:ecdsa",
+            Some("ed25519") => "algo:ed25519",
+            _ => "algo:unknown",
+        };
+        if parsed_version < min_e2ee_version {
+            if let Some(metrics) = metrics {
+                metrics.record_count(
+                    services::metrics::consts::METRIC_E2EE_REQUESTS,
+                    1,
+                    &[version_tag, algo_tag, "outcome:rejected_min_version"],
+                );
+            }
+            return Err((
+                StatusCode::BAD_REQUEST,
+                ResponseJson(ErrorResponse::new(
+                    format!(
+                        "E2EE version {parsed_version} is below minimum supported version {min_e2ee_version}; upgrade to E2EE v{min_e2ee_version} or higher"
+                    ),
+                    "invalid_parameter".to_string(),
+                )),
+            ));
+        }
+        if let Some(metrics) = metrics {
+            metrics.record_count(
+                services::metrics::consts::METRIC_E2EE_REQUESTS,
+                1,
+                &[version_tag, algo_tag, "outcome:accepted"],
+            );
+        }
+    }
+
     Ok(EncryptionHeaders {
         signing_algo,
         client_pub_key,
         model_pub_key,
         encryption_version,
+        key_mode,
         encrypt_all_fields,
     })
 }
@@ -554,7 +620,7 @@ pub fn redact_provider_config(config: Option<serde_json::Value>) -> Option<serde
             if obj.get("api_key").is_some_and(|key| !key.is_null()) {
                 obj.insert(
                     "api_key".to_string(),
-                    serde_json::Value::String(services::admin::REDACTED_API_KEY.to_string()),
+                    serde_json::Value::String(services::common::REDACTED_API_KEY.to_string()),
                 );
             }
         }
@@ -562,152 +628,81 @@ pub fn redact_provider_config(config: Option<serde_json::Value>) -> Option<serde
     })
 }
 
-/// Map OrganizationError to HTTP response
-pub fn map_organization_error(
-    error: OrganizationError,
-) -> (StatusCode, ResponseJson<ErrorResponse>) {
-    match error {
-        OrganizationError::NotFound => (
-            StatusCode::NOT_FOUND,
-            ResponseJson(ErrorResponse::new(
-                "Organization not found".to_string(),
-                "not_found".to_string(),
-            )),
-        ),
-        OrganizationError::UserNotFound => (
-            StatusCode::NOT_FOUND,
-            ResponseJson(ErrorResponse::new(
-                "User not found".to_string(),
-                "not_found".to_string(),
-            )),
-        ),
-        OrganizationError::Unauthorized(msg) => (
-            StatusCode::FORBIDDEN,
-            ResponseJson(ErrorResponse::new(msg, "forbidden".to_string())),
-        ),
-        OrganizationError::InvalidParams(msg) => (
-            StatusCode::BAD_REQUEST,
-            ResponseJson(ErrorResponse::new(msg, "bad_request".to_string())),
-        ),
-        OrganizationError::AlreadyExists => (
-            StatusCode::CONFLICT,
-            ResponseJson(ErrorResponse::new(
-                "This organization name is already taken. Please choose a different name."
-                    .to_string(),
-                "conflict".to_string(),
-            )),
-        ),
-        OrganizationError::DefaultOrganization => (
-            StatusCode::CONFLICT,
-            ResponseJson(ErrorResponse::new(
-                "Organization cannot be deleted because it is a member's default organization"
-                    .to_string(),
-                "default_organization".to_string(),
-            )),
-        ),
-        OrganizationError::StakingWalletBound => (
-            StatusCode::CONFLICT,
-            ResponseJson(ErrorResponse::new(
-                "Organization cannot be deleted because it is bound to a NEAR staking wallet"
-                    .to_string(),
-                "staking_wallet_bound".to_string(),
-            )),
-        ),
-        OrganizationError::AlreadyMember => (
-            StatusCode::CONFLICT,
-            ResponseJson(ErrorResponse::new(
-                "User is already a member".to_string(),
-                "conflict".to_string(),
-            )),
-        ),
-        OrganizationError::InternalError(msg) => {
-            tracing::error!("Organization internal error: {}", msg);
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                ResponseJson(ErrorResponse::new(
-                    "Internal server error".to_string(),
-                    "internal_server_error".to_string(),
-                )),
-            )
-        }
-    }
-}
+/// Keys of a client's JSON body that would choose an engine's scheduling priority or its
+/// request id. Both come from the platform's admission and the engine; a client's are dropped.
+const CLIENT_ENGINE_CONTROL_KEYS: [&str; 4] = ["priority", "request_priority", "rid", "request_id"];
 
-/// Maps an analytics service error to its HTTP response (spec §6.3). A statement-budget
-/// cancellation is a 504 with a structured body, like `reporting_request_timeout`. Every
-/// other error is a 500: admins see the internal error text, customers see only `failure`.
-pub fn analytics_error_response(
-    error: services::admin::AdminError,
-    failure: &str,
-    include_detail: bool,
-) -> (StatusCode, ResponseJson<ErrorResponse>) {
-    tracing::error!(error = %error, "{failure}");
-    match error {
-        services::admin::AdminError::Timeout => (
-            StatusCode::GATEWAY_TIMEOUT,
-            ResponseJson(ErrorResponse::new(
-                "Analytics request timed out".to_string(),
-                "analytics_request_timeout".to_string(),
-            )),
-        ),
-        other => {
-            let message = if include_detail {
-                format!("{failure}: {other}")
-            } else {
-                failure.to_string()
-            };
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                ResponseJson(ErrorResponse::new(
-                    message,
-                    "internal_server_error".to_string(),
-                )),
-            )
-        }
+/// A body that goes upstream as the client sent it, without those keys. A body that has none of
+/// them, or is not a JSON object, is returned byte for byte; routes whose body is rebuilt from
+/// typed fields never carry them and need no call.
+pub(crate) fn strip_client_engine_control(body: bytes::Bytes) -> bytes::Bytes {
+    let Ok(serde_json::Value::Object(mut fields)) = serde_json::from_slice(&body) else {
+        return body;
+    };
+    let mut removed = false;
+    for key in CLIENT_ENGINE_CONTROL_KEYS {
+        removed |= fields.remove(key).is_some();
     }
-}
-
-/// Build request-local admission state without changing provider parameters.
-pub(crate) fn usage_execution(
-    state: &crate::routes::api::AppState,
-    key: &crate::middleware::auth::AuthenticatedApiKey,
-    model_id: uuid::Uuid,
-    features: services::usage::budget::UsageFeatures,
-) -> Result<
-    services::usage::budget::BudgetExecution,
-    (StatusCode, axum::Json<crate::models::ErrorResponse>),
-> {
-    let api_key_id = uuid::Uuid::parse_str(&key.api_key.id.0).map_err(|_| {
-        (
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            axum::Json(crate::models::ErrorResponse::new(
-                "Invalid billing identity".into(),
-                "server_error".into(),
-            )),
-        )
-    })?;
-    Ok(services::usage::budget::BudgetExecution::new(
-        state.usage_service.clone(),
-        services::usage::BillingIdentity {
-            organization_id: key.organization.id.0,
-            workspace_id: key.workspace.id.0,
-            api_key_id,
-            model_id,
-        },
-        features,
-    ))
+    if !removed {
+        return body;
+    }
+    serde_json::to_vec(&fields).map_or(body, bytes::Bytes::from)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
 
     #[test]
-    fn metrics_default_range_at_timestamp_boundary() {
-        let end = jiff::Timestamp::MIN.to_string();
-        let err = parse_metrics_range(None, Some(&end), None, 30, 30).unwrap_err();
-        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+    fn ephemeral_mode_requires_chat_v4_and_a_pin_for_the_signing_algorithm() {
+        use axum::http::{HeaderMap, HeaderValue, StatusCode};
+
+        let mut headers = HeaderMap::new();
+        headers.insert("x-key-mode", HeaderValue::from_static("ephemeral"));
+        headers.insert("x-encryption-version", HeaderValue::from_static("4"));
+        headers.insert("x-signing-algo", HeaderValue::from_static("ed25519"));
+        headers.insert(
+            "x-model-pub-key",
+            HeaderValue::from_str(&"ab".repeat(32)).unwrap(),
+        );
+        headers.insert(
+            "x-client-pub-key",
+            HeaderValue::from_str(&"cd".repeat(32)).unwrap(),
+        );
+
+        let parsed = super::validate_chat_encryption_headers(&headers, 1, None).unwrap();
+        assert_eq!(parsed.key_mode.as_deref(), Some("ephemeral"));
+        assert_eq!(
+            super::validate_encryption_headers(&headers).unwrap_err().0,
+            StatusCode::BAD_REQUEST
+        );
+
+        let mut missing = headers.clone();
+        missing.remove("x-model-pub-key");
+        assert!(super::validate_chat_encryption_headers(&missing, 1, None).is_err());
+        let mut legacy = headers.clone();
+        legacy.insert("x-encryption-version", HeaderValue::from_static("3"));
+        assert!(super::validate_chat_encryption_headers(&legacy, 1, None).is_err());
+
+        let mut ecdsa = headers.clone();
+        ecdsa.insert("x-signing-algo", HeaderValue::from_static("ecdsa"));
+        ecdsa.insert(
+            "x-client-pub-key",
+            HeaderValue::from_str(&"cd".repeat(64)).unwrap(),
+        );
+        assert!(super::validate_chat_encryption_headers(&ecdsa, 1, None).is_err());
+
+        ecdsa.insert(
+            "x-model-pub-key",
+            HeaderValue::from_str(&"ab".repeat(64)).unwrap(),
+        );
+        let parsed = super::validate_chat_encryption_headers(&ecdsa, 1, None).unwrap();
+        assert_eq!(parsed.key_mode.as_deref(), Some("ephemeral"));
+
+        headers.append("x-key-mode", HeaderValue::from_static("ephemeral"));
+        assert!(super::validate_chat_encryption_headers(&headers, 1, None).is_err());
     }
+
+    use super::*;
 
     #[test]
     fn redact_provider_config_hides_every_present_key() {
@@ -728,123 +723,6 @@ mod tests {
             redact_provider_config(Some(serde_json::json!({"base_url": "https://x"}))),
             Some(serde_json::json!({"base_url": "https://x"}))
         );
-    }
-
-    #[test]
-    fn map_organization_error_staking_wallet_bound_returns_conflict() {
-        let (status, body) = map_organization_error(OrganizationError::StakingWalletBound);
-
-        assert_eq!(status, StatusCode::CONFLICT);
-        assert_eq!(body.0.error.r#type, "staking_wallet_bound");
-        assert!(body.0.error.message.contains("NEAR staking wallet"));
-    }
-
-    #[test]
-    fn test_parse_legacy_file_reference_valid_with_prefix() {
-        let result =
-            parse_legacy_file_reference("[File: file-32af7670-f5b9-47a0-a952-20d5d3831e67]");
-        assert_eq!(
-            result.unwrap(),
-            Some("file-32af7670-f5b9-47a0-a952-20d5d3831e67".to_string())
-        );
-    }
-
-    #[test]
-    fn test_parse_legacy_file_reference_valid_no_prefix() {
-        // Backward compatibility: accept UUID without "file-" prefix
-        let result = parse_legacy_file_reference("[File: 32af7670-f5b9-47a0-a952-20d5d3831e67]");
-        assert_eq!(
-            result.unwrap(),
-            Some("32af7670-f5b9-47a0-a952-20d5d3831e67".to_string())
-        );
-    }
-
-    #[test]
-    fn test_parse_legacy_file_reference_invalid_uuid() {
-        // Invalid UUID should return Err
-        let result = parse_legacy_file_reference("[File: file-invalid]");
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("Invalid UUID"));
-    }
-
-    #[test]
-    fn test_parse_legacy_file_reference_not_file() {
-        let result = parse_legacy_file_reference("Just some text");
-        assert_eq!(result.unwrap(), None);
-    }
-
-    #[test]
-    fn test_parse_legacy_file_reference_looks_like_file() {
-        // Doesn't match exact pattern (missing space or brackets)
-        let result = parse_legacy_file_reference(
-            "Discussion about [file-32af7670f5b947a0a95220d5d3831e67] in text",
-        );
-        assert_eq!(result.unwrap(), None);
-    }
-
-    #[test]
-    fn test_parse_legacy_file_reference_missing_brackets() {
-        let result = parse_legacy_file_reference("file-32af7670-f5b9-47a0-a952-20d5d3831e67");
-        assert_eq!(result.unwrap(), None);
-    }
-
-    #[test]
-    fn test_parse_legacy_file_reference_malformed_uuid() {
-        // UUID without hyphens is actually accepted by Uuid::parse_str (simple format)
-        let result = parse_legacy_file_reference("[File: 32af7670f5b947a0a95220d5d3831e67]");
-        assert_eq!(
-            result.unwrap(),
-            Some("32af7670f5b947a0a95220d5d3831e67".to_string())
-        );
-    }
-
-    #[test]
-    fn test_parse_legacy_file_reference_truly_invalid_uuid() {
-        // Truly invalid UUID should fail
-        let result = parse_legacy_file_reference("[File: not-a-uuid-at-all]");
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("Invalid UUID"));
-    }
-
-    #[test]
-    fn test_validate_limit_offset() {
-        // Valid cases
-        assert!(validate_limit_offset(10, 0).is_ok());
-        assert!(validate_limit_offset(1000, 100).is_ok());
-
-        // Invalid limit <= 0
-        let err = validate_limit_offset(0, 0).unwrap_err();
-        assert_eq!(err.0, StatusCode::BAD_REQUEST);
-        assert_eq!(err.1 .0.error.message, "Limit must be positive");
-        assert_eq!(err.1 .0.error.r#type, "invalid_parameter");
-
-        let err = validate_limit_offset(-1, 0).unwrap_err();
-        assert_eq!(err.0, StatusCode::BAD_REQUEST);
-        assert_eq!(err.1 .0.error.message, "Limit must be positive");
-
-        // Invalid limit > 1000
-        let err = validate_limit_offset(1001, 0).unwrap_err();
-        assert_eq!(err.0, StatusCode::BAD_REQUEST);
-        assert_eq!(err.1 .0.error.message, "Limit cannot exceed 1000");
-        assert_eq!(err.1 .0.error.r#type, "invalid_parameter");
-
-        // Invalid offset < 0
-        let err = validate_limit_offset(10, -1).unwrap_err();
-        assert_eq!(err.0, StatusCode::BAD_REQUEST);
-        assert_eq!(err.1 .0.error.message, "Offset must be non-negative");
-        assert_eq!(err.1 .0.error.r#type, "invalid_parameter");
-    }
-
-    #[test]
-    fn test_format_amount() {
-        // Test with scale 9 (nano-dollars, USD)
-        assert_eq!(format_amount(1000000000), "$1.00");
-        assert_eq!(format_amount(1500000000), "$1.5");
-        assert_eq!(format_amount(1230000000), "$1.23");
-        assert_eq!(format_amount(100000), "$0.0001");
-        assert_eq!(format_amount(100), "$0.0000001");
-        assert_eq!(format_amount(1), "$0.000000001");
-        assert_eq!(format_amount(0), "$0.00");
     }
 
     #[test]
@@ -980,12 +858,54 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_encryption_version_invalid() {
+    fn test_validate_encryption_version_v4() {
         let mut headers = HeaderMap::new();
         headers.insert("x-encryption-version", "4".parse().unwrap());
+        // Missing signing_algo / client_pub_key / model_pub_key is rejected.
+        assert_eq!(
+            validate_encryption_headers(&headers).unwrap_err().0,
+            StatusCode::BAD_REQUEST
+        );
+
+        headers.insert("x-signing-algo", "ed25519".parse().unwrap());
+        headers.insert("x-client-pub-key", "11".repeat(32).parse().unwrap());
+        // Missing X-Model-Pub-Key is also rejected on v4.
+        assert_eq!(
+            validate_encryption_headers(&headers).unwrap_err().0,
+            StatusCode::BAD_REQUEST
+        );
+
+        headers.insert("x-model-pub-key", "22".repeat(32).parse().unwrap());
+        let result = validate_encryption_headers(&headers).unwrap();
+        assert!(result.is_e2ee_v4());
+    }
+
+    #[test]
+    fn test_validate_encryption_version_invalid() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-encryption-version", "5".parse().unwrap());
         let err = validate_encryption_headers(&headers).unwrap_err();
         assert_eq!(err.0, StatusCode::BAD_REQUEST);
         assert!(err.1 .0.error.message.contains("X-Encryption-Version"));
+    }
+
+    #[test]
+    fn test_validate_e2ee_v4_outer_envelope() {
+        let ok_chat = br#"{"model":"m","stream":true,"encrypted_request":"deadbeef"}"#;
+        assert!(validate_e2ee_v4_outer_envelope(ok_chat, true).is_ok());
+        // Stream disallowed on non-stream endpoints.
+        assert!(validate_e2ee_v4_outer_envelope(ok_chat, false).is_err());
+
+        let ok_emb = br#"{"model":"m","encrypted_request":"deadbeef"}"#;
+        assert!(validate_e2ee_v4_outer_envelope(ok_emb, false).is_ok());
+
+        // Extra keys rejected.
+        let extra = br#"{"model":"m","encrypted_request":"deadbeef","messages":[]}"#;
+        assert!(validate_e2ee_v4_outer_envelope(extra, true).is_err());
+
+        // Non-hex rejected.
+        let bad_hex = br#"{"model":"m","encrypted_request":"zzzz"}"#;
+        assert!(validate_e2ee_v4_outer_envelope(bad_hex, true).is_err());
     }
 
     #[test]
@@ -993,6 +913,85 @@ mod tests {
         let headers = HeaderMap::new();
         let result = validate_encryption_headers(&headers).unwrap();
         assert_eq!(result.encryption_version, None);
+    }
+
+    #[test]
+    fn test_validate_encryption_headers_enforces_min_version_and_records_metrics() {
+        let metrics = services::metrics::capturing::CapturingMetricsService::new();
+        let pub_key = "11".repeat(32);
+
+        // Plaintext routing with X-Model-Pub-Key alone is unaffected by min_e2ee_version.
+        let mut routing_only = HeaderMap::new();
+        routing_only.insert("x-model-pub-key", pub_key.parse().unwrap());
+        assert!(validate_encryption_headers_with_policy(&routing_only, 3, Some(&metrics)).is_ok());
+
+        // Unversioned E2EE (defaults to v1) is allowed at min=1, rejected at min=3.
+        let mut unversioned = HeaderMap::new();
+        unversioned.insert("x-signing-algo", "ed25519".parse().unwrap());
+        unversioned.insert("x-client-pub-key", pub_key.parse().unwrap());
+        assert!(validate_encryption_headers_with_policy(&unversioned, 1, Some(&metrics)).is_ok());
+        let err =
+            validate_encryption_headers_with_policy(&unversioned, 3, Some(&metrics)).unwrap_err();
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+        assert!(err
+            .1
+             .0
+            .error
+            .message
+            .contains("below minimum supported version 3"));
+
+        // Explicit v3 is accepted at min=3, rejected at min=4; v4 is accepted at min=4.
+        let mut v3 = unversioned.clone();
+        v3.insert("x-encryption-version", "3".parse().unwrap());
+        assert!(validate_encryption_headers_with_policy(&v3, 3, Some(&metrics)).is_ok());
+        assert_eq!(
+            validate_encryption_headers_with_policy(&v3, 4, Some(&metrics))
+                .unwrap_err()
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+
+        let mut v4_missing_model = unversioned.clone();
+        v4_missing_model.insert("x-encryption-version", "4".parse().unwrap());
+        assert_eq!(
+            validate_encryption_headers_with_policy(&v4_missing_model, 4, Some(&metrics))
+                .unwrap_err()
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+
+        let mut v4 = v4_missing_model;
+        v4.insert("x-model-pub-key", "22".repeat(32).parse().unwrap());
+        assert!(validate_encryption_headers_with_policy(&v4, 4, Some(&metrics)).is_ok());
+
+        let recorded = metrics.get_metrics();
+        assert_eq!(recorded.len(), 5);
+        assert!(
+            recorded[0].tags.iter().any(|t| t == "version:1")
+                && recorded[0].tags.iter().any(|t| t == "outcome:accepted")
+        );
+        assert!(
+            recorded[1].tags.iter().any(|t| t == "version:1")
+                && recorded[1]
+                    .tags
+                    .iter()
+                    .any(|t| t == "outcome:rejected_min_version")
+        );
+        assert!(
+            recorded[2].tags.iter().any(|t| t == "version:3")
+                && recorded[2].tags.iter().any(|t| t == "outcome:accepted")
+        );
+        assert!(
+            recorded[3].tags.iter().any(|t| t == "version:3")
+                && recorded[3]
+                    .tags
+                    .iter()
+                    .any(|t| t == "outcome:rejected_min_version")
+        );
+        assert!(
+            recorded[4].tags.iter().any(|t| t == "version:4")
+                && recorded[4].tags.iter().any(|t| t == "outcome:accepted")
+        );
     }
 
     #[test]
@@ -1117,30 +1116,23 @@ mod tests {
     }
 
     #[test]
-    fn analytics_timeout_maps_to_gateway_timeout() {
-        let (status, body) = analytics_error_response(
-            services::admin::AdminError::Timeout,
-            "Failed to retrieve platform metrics",
-            true,
+    fn client_engine_control_keys_are_dropped_and_other_bytes_are_left_alone() {
+        let stripped = strip_client_engine_control(bytes::Bytes::from_static(
+            br#"{"model":"m","input":["a"],"rid":"x","request_id":"y","priority":1,"request_priority":2,"threshold":0.5}"#,
+        ));
+        let value: serde_json::Value = serde_json::from_slice(&stripped).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({"model": "m", "input": ["a"], "threshold": 0.5})
         );
-        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
-        assert_eq!(body.0.error.r#type, "analytics_request_timeout");
-    }
 
-    #[test]
-    fn analytics_internal_errors_hide_detail_from_customers() {
-        let failure = || services::admin::AdminError::InternalError("db down".to_string());
-        let (status, customer) =
-            analytics_error_response(failure(), "Failed to retrieve organization metrics", false);
-        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-        assert_eq!(
-            customer.0.error.message,
-            "Failed to retrieve organization metrics"
-        );
-        let (_, admin) = analytics_error_response(failure(), "Failed to retrieve metrics", true);
-        assert_eq!(
-            admin.0.error.message,
-            "Failed to retrieve metrics: Internal error: db down"
-        );
+        for untouched in [
+            br#"{"model":"m",  "input":"a"}"#.as_slice(),
+            b"not json",
+            b"[1, 2]",
+        ] {
+            let body = bytes::Bytes::copy_from_slice(untouched);
+            assert_eq!(strip_client_engine_control(body.clone()), body);
+        }
     }
 }

@@ -70,6 +70,7 @@ async fn image_generation_body_omits_internal_keys_on_the_wire() {
         quality: None,
         style: None,
         extra: extra_with_internal_keys(),
+        raw_body: None,
     };
 
     let context = crate::tracing_context::TracingContext {
@@ -209,6 +210,7 @@ async fn json_operations_hand_backends_extra_without_internal_keys() {
                 text_1: "a".into(),
                 text_2: "b".into(),
                 extra: extra_with_internal_keys(),
+                raw_body: None,
             },
             String::new(),
         )
@@ -219,6 +221,7 @@ async fn json_operations_hand_backends_extra_without_internal_keys() {
             query: "q".into(),
             documents: vec!["d".into()],
             extra: extra_with_internal_keys(),
+            raw_body: None,
         })
         .await;
     let _ = provider

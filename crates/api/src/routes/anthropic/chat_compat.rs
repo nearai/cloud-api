@@ -20,7 +20,7 @@ use inference_providers::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use services::completions::{hash_inference_id_to_uuid, CompletionError};
+use services::completions::CompletionError;
 use uuid::Uuid;
 
 mod request;
@@ -84,7 +84,8 @@ pub(super) async fn respond(
             body.pointer("/thinking/type").and_then(Value::as_str),
             Some("enabled" | "adaptive")
         ),
-        Some(Some("omitted")) => false,
+        // Chat models expose reasoning text without a separate progress-update field.
+        Some(Some("omitted" | "updates")) => false,
         _ => return Err(invalid("Unsupported thinking display")),
     };
     drop(body);
@@ -94,7 +95,6 @@ pub(super) async fn respond(
         key.api_key.id.0.clone(),
         key.organization.id.0,
         key.workspace.id.0,
-        key.organization.fallback_enabled(),
         key.organization.request_priority,
         signing.request_hash.clone(),
         None,
@@ -108,8 +108,10 @@ pub(super) async fn respond(
     drop(request);
     completion.skip_provider_chat_signature = true;
     completion.session_hint = session_hint_from_headers(headers);
+    // The id the usage is recorded under, and the `Inference-Id` of the response.
+    let request_usage_id = completion.usage.as_ref().map(|ticket| ticket.request_id());
 
-    let (mut response, id, serving) = if streaming {
+    let (mut response, _, serving) = if streaming {
         let source = state
             .completion_service
             .create_chat_completion_stream(completion)
@@ -137,17 +139,26 @@ pub(super) async fn respond(
             .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
         (response, id, serving)
     } else {
-        let result = state
-            .completion_service
-            .create_chat_completion(completion)
-            .await
-            .map_err(service_error)?;
+        // The usage record is held until the receipt is being written.
+        let (result, usage_deferral) = services::usage_sink::defer_usage(
+            state.completion_service.create_chat_completion(completion),
+        )
+        .await;
+        let result = result.map_err(service_error)?;
         let message = from_chat(&result.response, model, show_thinking, &stop_sequences)?;
         let bytes = serde_json::to_vec(&message).map_err(|_| upstream("Invalid chat response"))?;
         let id = result.response.id;
         signing
             .store(id.clone(), signatures::body_hash(&bytes))
             .await;
+        usage_deferral
+            .send_unless_signing()
+            .await
+            .map_err(|error| {
+                service_error(CompletionError::InternalError(format!(
+                    "Failed to record usage: {error}"
+                )))
+            })?;
         let mut response = Response::new(Body::from(bytes));
         response.headers_mut().insert(
             header::CONTENT_TYPE,
@@ -161,11 +172,7 @@ pub(super) async fn respond(
             HeaderValue::from_static(serving.label()),
         );
     }
-    add_model_headers(
-        &mut response,
-        alias,
-        id.as_deref().map(hash_inference_id_to_uuid),
-    );
+    add_model_headers(&mut response, alias, request_usage_id);
     Ok(response)
 }
 
@@ -248,7 +255,12 @@ fn read_tool_signature(data: &str) -> RouteResult<ToolSignature> {
 }
 
 fn legacy_tool_id(message_id: &str) -> String {
-    format!("call_{}", hash_inference_id_to_uuid(message_id).simple())
+    // A stable id from the message id, as earlier releases derived it (UUIDv5 under the DNS
+    // namespace), so a replayed conversation keeps its tool call ids.
+    format!(
+        "call_{}",
+        Uuid::new_v5(&Uuid::NAMESPACE_DNS, message_id.as_bytes()).simple()
+    )
 }
 
 fn from_chat(

@@ -3,11 +3,11 @@ use std::sync::Arc;
 use config::ItaAttestationConfig;
 
 use super::{
-    environment::{load_tls_cert_fingerprint, load_vpc_info},
+    environment::load_vpc_info,
     ita::{ita_client_error_class, ItaClient, ProviderPoolModelAttestationCollector},
     AttestationError, AttestationRepository, AttestationService, DstackGatewayQuoteCollector,
     InferenceProviderPool, MetricsServiceTrait, ModelResolveCache, ModelsRepository,
-    UsageRepository,
+    TlsCertTracker,
 };
 
 /// Default TTL (seconds) for the no-nonce attestation-report cache. Reports for
@@ -23,7 +23,6 @@ impl AttestationService {
         models_repository: Arc<dyn ModelsRepository>,
         model_resolve_cache: ModelResolveCache,
         metrics_service: Arc<dyn MetricsServiceTrait>,
-        usage_repository: Arc<dyn UsageRepository>,
         ita_config: ItaAttestationConfig,
     ) -> Result<Self, AttestationError> {
         #[cfg(not(debug_assertions))]
@@ -36,7 +35,7 @@ impl AttestationService {
         }
 
         let vpc_info = load_vpc_info();
-        let tls_cert_fingerprint = load_tls_cert_fingerprint();
+        let tls_cert_fingerprint = TlsCertTracker::new(std::env::var("TLS_CERT_PATH").ok());
 
         let (ed25519_signing_key, ed25519_verifying_key, ecdsa_signing_key, ecdsa_verifying_key) =
             match Self::derive_signing_keys_from_dstack().await {
@@ -126,7 +125,6 @@ impl AttestationService {
             models_repository,
             model_resolve_cache,
             metrics_service,
-            usage_repository,
             vpc_info,
             tls_cert_fingerprint,
             ed25519_signing_key: Arc::new(ed25519_signing_key),
@@ -138,7 +136,6 @@ impl AttestationService {
             gateway_quote_collector: Arc::new(DstackGatewayQuoteCollector),
             model_attestation_collector,
             report_cache,
-            long_context_access: None,
         })
     }
 }

@@ -61,7 +61,7 @@ async fn pool_with_chutes(
         )
         .unwrap(),
     );
-    pool.register_pinned_secondary_provider(MODEL.into(), chutes.clone(), None)
+    pool.register_pinned_provider(MODEL.into(), chutes.clone(), None)
         .await;
     (pool, near, chutes)
 }
@@ -168,7 +168,7 @@ async fn pinned_chat(pool: &InferenceProviderPool, streaming: bool) -> Result<()
         encryption_headers::MODEL_PUB_KEY.into(),
         json!(chutes_key(0)),
     );
-    crate::test_utils::with_test_budget(async {
+    async {
         if streaming {
             pool.chat_completion_stream(params, "test".into(), ChatRoutingHints::default())
                 .await
@@ -178,7 +178,7 @@ async fn pinned_chat(pool: &InferenceProviderPool, streaming: bool) -> Result<()
                 .await
                 .map(|_| ())
         }
-    })
+    }
     .await
 }
 

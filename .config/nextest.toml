@@ -2,19 +2,8 @@
 # See https://nexte.st/book/configuration.html
 
 nextest-version = "0.9.98"
-experimental = ["setup-scripts"]
-
-[scripts.setup.e2e-db-bootstrap]
-command = ["cargo", "test", "--test", "e2e_all", "--", "--ignored", "--exact", "bootstrap_e2e_database", "--nocapture"]
-# The binary is already built by nextest, but leave enough headroom for database
-# creation and the schema apply (scripts/apply-schema.sh) on a busy self-hosted runner
-# while retaining a hard cap.
-slow-timeout = { period = "60s", terminate-after = 5 }
-capture-stdout = true
-capture-stderr = true
 
 [profile.default]
-# Tests share one database and isolate mutable rows with UUID-scoped fixtures.
 test-threads = "num-cpus"
 
 # The default 100 ms handle-drain window is too short for this multi-process E2E
@@ -24,33 +13,3 @@ leak-timeout = { period = "500ms", result = "pass" }
 
 # Longer timeout for e2e tests
 slow-timeout = { period = "60s", terminate-after = 2 }
-
-# Keep enough PostgreSQL headroom for the service connection, migrations, and
-# other jobs that may share a self-hosted runner. Each test pool is capped at 4.
-[test-groups.e2e-db]
-max-threads = 4
-
-# These tests intentionally touch database-wide state (DDL, broad encryption
-# scans, ACCESS EXCLUSIVE locks, the global usage_hourly advisory lock, global
-# usage_hourly progress, or global admin settings such as the attested_3p kill
-# switch), or the shared object encryption scope/lease, so they must not overlap
-# any other test.
-[[profile.default.overrides]]
-filter = 'package(api) & binary(e2e_all) & (test(/^database_encryption::/) | test(/^object_encryption::/) | test(/^systemone::systemone_finalization_survives_client_disconnect$/) | test(/^usage_history_bounds::/) | test(/^usage_hourly::/) | test(/^organization_usage_discount::/) | test(/^tinfoil_provider::serial_/))'
-test-group = "e2e-db"
-threads-required = "num-test-threads"
-
-# The scheduler claims from a database-global due queue rather than one batch,
-# so producers of due rows and scheduler passes cannot safely overlap.
-[[profile.default.overrides]]
-filter = 'package(api) & binary(e2e_all) & test(/^model_pricing_notices::serial_/)'
-test-group = "e2e-db"
-threads-required = "num-test-threads"
-
-[[profile.default.overrides]]
-filter = "package(api) & binary(e2e_all)"
-test-group = "e2e-db"
-
-[[profile.default.scripts]]
-filter = "package(api) & binary(e2e_all)"
-setup = "e2e-db-bootstrap"

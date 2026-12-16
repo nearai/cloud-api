@@ -108,6 +108,10 @@ pub(super) const AUTO_REDACT_BILL_TIMEOUT: std::time::Duration = std::time::Dura
 /// model, one record per request (a fresh v4 id, matching the explicit
 /// privacy endpoints).
 ///
+/// With a usage destination the charge is the request's companion record (its own key from
+/// the request id, at the admitted attempt, priced by the platform at the classify model), so
+/// it never takes the completion's own record.
+///
 /// Best-effort: a model-lookup or record failure is logged and swallowed so
 /// it never fails the user's completion (which bills separately via
 /// `InterceptStream`). The classify already happened and cost GPU time, so
@@ -116,6 +120,7 @@ pub(super) async fn bill_auto_redact_classify(
     app_state: &AppState,
     api_key: &crate::middleware::auth::AuthenticatedApiKey,
     classify_tokens: i64,
+    usage_ticket: Option<services::usage_sink::UsageTicket>,
 ) {
     if classify_tokens <= 0 {
         return; // nothing to bill
@@ -157,6 +162,29 @@ pub(super) async fn bill_auto_redact_classify(
         }
     };
 
+    if services::usage_sink::installed().is_some() {
+        let Some(ticket) = usage_ticket else {
+            tracing::error!(
+                organization_id = %api_key.organization.id.0,
+                error_kind = "usage_not_admitted",
+                "auto_redact: classify usage has no admitted request"
+            );
+            return;
+        };
+        let tokens = u64::try_from(input_tokens).unwrap_or(0);
+        if services::usage_sink::record_classify_companion(&ticket, &model.model_name, tokens)
+            .await
+            .is_err()
+        {
+            tracing::error!(
+                organization_id = %api_key.organization.id.0,
+                error_kind = "usage_publish_failed",
+                "auto_redact: classify usage was not published"
+            );
+        }
+        return;
+    }
+
     let api_key_id = match Uuid::parse_str(&api_key.api_key.id.0) {
         Ok(id) => id,
         Err(e) => {
@@ -180,7 +208,7 @@ pub(super) async fn bill_auto_redact_classify(
         )
     };
 
-    if let Err(e) = app_state.usage_service.record_usage(usage_request).await {
+    if let Err(e) = services::usage_sink::record(usage_request, None, &model.model_name).await {
         tracing::error!(error = %e, "auto_redact: failed to record classify usage");
     }
 }
@@ -518,6 +546,7 @@ pub(super) fn build_flush_chunks(
             service_tier: None,
             prompt_token_ids: None,
             modality: None,
+            v4_frame_kind: None,
             extra: Default::default(),
         };
         if let Ok(s) = serde_json::to_string(&chunk) {
@@ -582,6 +611,7 @@ pub(super) fn build_flush_chunks(
             service_tier: None,
             prompt_token_ids: None,
             modality: None,
+            v4_frame_kind: None,
             extra: Default::default(),
         };
         if let Ok(s) = serde_json::to_string(&chunk) {

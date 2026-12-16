@@ -1,4 +1,5 @@
 use super::*;
+use services::inference_provider_pool::scrub_python_object_reprs;
 
 /// Text embeddings endpoint (passthrough)
 ///
@@ -58,27 +59,51 @@ pub(super) fn classify_provider_error_with(
     upstream_message: String,
     failure_message: &'static str,
 ) -> (StatusCode, &'static str, String) {
-    let generic = || {
-        (
+    if !(400..=499).contains(&upstream_status) || matches!(upstream_status, 401 | 403 | 407) {
+        return (
             StatusCode::INTERNAL_SERVER_ERROR,
             "server_error",
             failure_message.to_string(),
-        )
-    };
-    match upstream_status {
-        401 | 403 | 407 => generic(),
-        404 => (StatusCode::NOT_FOUND, "not_found_error", upstream_message),
-        429 => (
-            StatusCode::TOO_MANY_REQUESTS,
-            "rate_limit_error",
-            upstream_message,
-        ),
-        s if (400..=499).contains(&s) => {
-            let http_status = StatusCode::from_u16(s).unwrap_or(StatusCode::BAD_REQUEST);
-            (http_status, "invalid_request_error", upstream_message)
-        }
-        _ => generic(),
+        );
     }
+    let error_type = match upstream_status {
+        404 => "not_found_error",
+        429 => "rate_limit_error",
+        _ => "invalid_request_error",
+    };
+    (
+        StatusCode::from_u16(upstream_status).unwrap_or(StatusCode::BAD_REQUEST),
+        error_type,
+        scrub_python_object_reprs(&upstream_message),
+    )
+}
+
+/// Classify a provider error for `/v1/rerank` and `/v1/score`.
+///
+/// Pre-v4 requests preserve the legacy contract (generic `server_error`
+/// keeping `status_code`, e.g. HTTP 502 when all providers fail, without
+/// exposing upstream provider text), except HTTP 421 for stale `X-Model-Pub-Key`
+/// pinning. E2EE v4 requests surface sanitized 4xx client errors while keeping
+/// generic 502/500 responses for upstream server failures.
+pub(super) fn classify_rerank_or_score_provider_error(
+    is_e2ee_v4: bool,
+    upstream_status: u16,
+    upstream_message: String,
+    failure_message: &'static str,
+) -> (StatusCode, &'static str, String) {
+    if !is_e2ee_v4 && upstream_status != StatusCode::MISDIRECTED_REQUEST.as_u16() {
+        let http_status =
+            StatusCode::from_u16(upstream_status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        return (http_status, "server_error", failure_message.to_string());
+    }
+    if upstream_status == StatusCode::BAD_GATEWAY.as_u16() {
+        return (
+            StatusCode::BAD_GATEWAY,
+            "server_error",
+            failure_message.to_string(),
+        );
+    }
+    classify_provider_error_with(upstream_status, upstream_message, failure_message)
 }
 
 #[utoipa::path(
@@ -87,7 +112,7 @@ pub(super) fn classify_provider_error_with(
     tag = "Embeddings",
     request_body = EmbeddingsRequestDoc,
     responses(
-        (status = 200, description = "Embeddings generated successfully", body = EmbeddingsResponseDoc, headers(("Inference-Id" = String, description = "Billing UUID of the request, usable with /v1/billing/costs"))),
+        (status = 200, description = "Embeddings generated successfully", body = EmbeddingsResponseDoc, headers(("Inference-Id" = String, description = "Request id of the call, the same value as x-request-id"))),
         (status = 400, description = "Invalid request", body = ErrorResponse),
         (status = 401, description = "Unauthorized", body = ErrorResponse),
         (status = 404, description = "Model not found", body = ErrorResponse),
@@ -112,18 +137,19 @@ pub async fn embeddings(
         model: String,
     }
 
+    let invalid_body = |e: serde_json::Error| {
+        (
+            StatusCode::BAD_REQUEST,
+            ResponseJson(ErrorResponse::new(
+                format!("Invalid request body: {e}"),
+                "invalid_request_error".to_string(),
+            )),
+        )
+            .into_response()
+    };
     let model_name = match serde_json::from_slice::<ModelExtract>(&body) {
         Ok(extract) => extract.model,
-        Err(e) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                ResponseJson(ErrorResponse::new(
-                    format!("Invalid request body: {e}"),
-                    "invalid_request_error".to_string(),
-                )),
-            )
-                .into_response();
-        }
+        Err(e) => return invalid_body(e),
     };
     requested_model.set(&model_name);
 
@@ -168,19 +194,89 @@ pub async fn embeddings(
     let organization_id = api_key.organization.id.0;
 
     // Extract and validate encryption headers if present
-    let encryption_headers = match crate::routes::common::validate_encryption_headers(&headers) {
+    let encryption_headers = match crate::routes::common::validate_encryption_headers_with_policy(
+        &headers,
+        app_state.config.min_e2ee_version,
+        Some(app_state.metrics_service.as_ref()),
+    ) {
         Ok(headers) => headers,
         Err(err) => return err.into_response(),
     };
+    if encryption_headers.is_e2ee_v4() {
+        if let Err(err) = crate::routes::common::reject_auto_redact_for_v4(&headers) {
+            return err.into_response();
+        }
+        if let Err(err) = crate::routes::common::require_attestation_for_v4(
+            model.attestation_supported,
+            &model_name,
+        ) {
+            return err.into_response();
+        }
+        if let Err(err) = crate::routes::common::validate_e2ee_v4_outer_envelope(&body, false) {
+            return err.into_response();
+        }
+    } else if let Some(declared) = model.input_modalities.as_deref().filter(|m| !m.is_empty()) {
+        #[derive(serde::Deserialize)]
+        struct EmbeddingModalityExtract {
+            #[serde(default)]
+            input: Option<serde_json::Value>,
+            #[serde(default)]
+            messages: Option<serde_json::Value>,
+        }
+
+        let extract = match serde_json::from_slice::<EmbeddingModalityExtract>(&body) {
+            Ok(extract) => extract,
+            Err(e) => return invalid_body(e),
+        };
+        for (param, value) in [("input", extract.input), ("messages", extract.messages)] {
+            let Some(value) = value else { continue };
+            let invalid_input = |message| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    ResponseJson(ErrorResponse::with_param(
+                        message,
+                        "invalid_request_error".into(),
+                        param.into(),
+                    )),
+                )
+                    .into_response()
+            };
+            let requested = match crate::models::requested_embedding_input_modalities(&value) {
+                Ok(requested) => requested,
+                Err(message) => return invalid_input(message.into()),
+            };
+            if let Some(unsupported) =
+                crate::models::unsupported_input_modality(&requested, Some(declared))
+            {
+                return invalid_input(format!(
+                    "Model '{model_name}' does not support {unsupported} input. Supported input modalities: {}.",
+                    declared.join(", ")
+                ));
+            }
+        }
+    }
     let mut extra = std::collections::HashMap::new();
     insert_encryption_headers(&encryption_headers, &mut extra);
 
     match app_state
         .completion_service
-        .try_embeddings(organization_id, model_id, &model_name, body, extra)
+        .try_embeddings(
+            organization_id,
+            model_id,
+            &model_name,
+            crate::routes::common::strip_client_engine_control(body),
+            extra,
+        )
         .await
     {
         Ok(response_bytes) => {
+            if encryption_headers.is_e2ee_v4() {
+                if let Err(err) =
+                    crate::routes::common::require_v4_encrypted_response_bytes(&response_bytes)
+                {
+                    return err.into_response();
+                }
+            }
             // Minimal deserialization: extract only usage for billing
             #[derive(serde::Deserialize)]
             struct UsageExtract {
@@ -222,7 +318,10 @@ pub async fn embeddings(
                 Err(response) => return *response,
             };
 
-            let inference_id = uuid::Uuid::new_v4();
+            let usage_ticket = services::usage_sink::ticket();
+            let inference_id = usage_ticket
+                .as_ref()
+                .map_or_else(uuid::Uuid::new_v4, |ticket| ticket.request_id());
             let usage_request = services::usage::RecordUsageServiceRequest {
                 input_tokens: token_count,
                 inference_id: Some(inference_id),
@@ -238,9 +337,7 @@ pub async fn embeddings(
                 )
             };
 
-            if app_state
-                .usage_service
-                .record_usage(usage_request)
+            if services::usage_sink::record(usage_request, usage_ticket, &model.model_name)
                 .await
                 .is_err()
             {
@@ -256,14 +353,25 @@ pub async fn embeddings(
             }
 
             // Return raw response bytes
-            let response = Response::builder()
+            Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(response_bytes))
-                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
-            with_billing_inference_id(response, inference_id)
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
         }
         Err(e) => {
+            if let services::completions::ports::CompletionError::E2eeReplay(msg) = e {
+                tracing::warn!(model = %model_name, "Embeddings E2EE replay rejected");
+                return (
+                    StatusCode::BAD_REQUEST,
+                    ResponseJson(ErrorResponse::with_code(
+                        msg,
+                        "invalid_request_error".to_string(),
+                        "e2ee_replay".to_string(),
+                    )),
+                )
+                    .into_response();
+            }
             let (status_code, error_type, message) = match e {
                 services::completions::ports::CompletionError::RateLimitExceeded(msg) => {
                     tracing::warn!("Concurrent request limit exceeded for embeddings");

@@ -56,7 +56,8 @@ usage; SSE `message_start`, text content, final `message_delta` usage and
 `message_stop` with no error or unfinished content block; and positive token
 counting. Error checks require the expected JSON category and reason, plus the
 presence of `request-id` for an upstream rejection and its absence for a router
-rejection. Messages must also expose `inference-id`.
+rejection. Every response, errors included, must also expose `inference-id`, the
+gateway's request id.
 
 These checks validate response semantics and usage fields, not persisted billing
 records. Run a real client smoke test as an additional rollout check. The old

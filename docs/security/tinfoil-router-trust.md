@@ -11,17 +11,17 @@ In both cases the SNP report chain, the debug policy, the minimum TCB, the bindi
 
 ## Kill switch
 
-Operators can turn the Sigstore path off without a deploy. Routers are then trusted only through the compiled pins. In the commands below, `$ADMIN_API` is the base URL of the admin API and `$ADMIN_TOKEN` an admin token for it:
+Cloud API does not store `tinfoil_trust`: the platform serves it as the `tinfoil_trust` entry of `settings` in the runtime configuration (`GET /v1/internal/runtime-config`) that Cloud API polls. Changes are made in the platform's settings, not through Cloud API.
 
-```bash
-curl -X PATCH "$ADMIN_API/v1/admin/settings/tinfoil_trust" \
-  -H "Authorization: Bearer $ADMIN_TOKEN" -H 'Content-Type: application/json' \
-  --data '{"router_sigstore": false}'
+Operators can turn the Sigstore path off without a deploy. Routers are then trusted only through the compiled pins. Set the entry to:
+
+```json
+{"router_sigstore": false}
 ```
 
-The change takes effect immediately on the instance that handles the PATCH, and within 10 minutes on the others. Each Tinfoil session then re-verifies on its next 60-second tick, and a router admitted via `sigstore_atc` is dropped. To return to the default (on), send `{"router_sigstore": null}`.
+The change takes effect on each Cloud API instance at its next poll of the runtime configuration (30 seconds unless the configuration sets another interval). Each Tinfoil session then re-verifies on its next 60-second tick, and a router admitted via `sigstore_atc` is dropped. To return to the default (on), set `"router_sigstore": true`.
 
-After a restart, the Sigstore path stays off (compiled pins only) until the stored value has loaded; a failed read is retried every 30 seconds, so a store outage cannot re-enable a router an operator disabled.
+After a restart, the Sigstore path stays off (compiled pins only) until the runtime configuration has loaded, and the instance reports not ready until then; a failed load is retried every few seconds, so an outage of cloud-platform cannot re-enable a router an operator disabled. Once loaded, a failed poll keeps the last good value.
 
 ## Verifying a `sigstore_atc` router yourself
 
@@ -33,17 +33,11 @@ The model attestation report (`GET /v1/attestation/report?model=<tinfoil-backed 
 
 ## Model pins added by an admin
 
-A model release that is not yet in the compiled pins can be trusted without a deploy. An admin adds its Sigstore release bundle to the `tinfoil_trust` setting:
-
-```bash
-curl -X PATCH "$ADMIN_API/v1/admin/settings/tinfoil_trust" \
-  -H "Authorization: Bearer $ADMIN_TOKEN" -H 'Content-Type: application/json' \
-  --data @tinfoil-admin-pins.json
-```
+A model release that is not yet in the compiled pins can be trusted without a deploy. Its Sigstore release bundle is added to the `model_pins` list of the `tinfoil_trust` entry of the runtime configuration:
 
 - **The bundle file.** The daily Tinfoil sync job attaches `tinfoil-admin-pins.json` to every run (`{"model_pins": [...]}`), dry runs included. You can also run the job on demand with `workflow_dispatch` and `dry_run=true`.
-- **The PATCH replaces the whole `model_pins` list.** Merge with the current value from `GET /v1/admin/settings/tinfoil_trust` first.
-- **What the PATCH checks.** The admin API verifies every bundle before storing it, and Cloud API verifies it again when it loads the setting. It must be a valid Sigstore attestation, signed by that `tinfoilsh/*` repository's release workflow at that tag.
+- **The setting holds the whole `model_pins` list.** Merge the new rows with the list currently in the platform's settings first.
+- **What is checked.** Cloud API verifies every bundle when it loads the setting. It must be a valid Sigstore attestation, signed by that `tinfoilsh/*` repository's release workflow at that tag.
 - **What admission checks.** A model is then admitted only when the router's attested proxy document lists it with the same repository, tag and measurement registers as the signed release.
 - **Limits.** At most 32 pins, and at most 1 MiB in all.
 - **Switch.** `{"admin_model_pins": false}` turns admin pins off without removing them.

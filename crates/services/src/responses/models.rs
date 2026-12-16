@@ -215,38 +215,6 @@ impl ResponseInputItem {
             ResponseInputItem::FunctionCallOutput { .. } => None,
         }
     }
-
-    pub fn is_mcp_approval(&self) -> bool {
-        matches!(self, ResponseInputItem::McpApprovalResponse { .. })
-    }
-
-    pub fn as_mcp_approval(&self) -> Option<(&str, bool)> {
-        match self {
-            ResponseInputItem::McpApprovalResponse {
-                approval_request_id,
-                approve,
-                ..
-            } => Some((approval_request_id, *approve)),
-            ResponseInputItem::Message { .. } => None,
-            ResponseInputItem::Reasoning { .. } => None,
-            ResponseInputItem::McpListTools { .. } => None,
-            ResponseInputItem::FunctionCall { .. } => None,
-            ResponseInputItem::FunctionCallOutput { .. } => None,
-        }
-    }
-
-    pub fn is_function_call_output(&self) -> bool {
-        matches!(self, ResponseInputItem::FunctionCallOutput { .. })
-    }
-
-    pub fn as_function_call_output(&self) -> Option<(&str, &str)> {
-        match self {
-            ResponseInputItem::FunctionCallOutput {
-                call_id, output, ..
-            } => Some((call_id, output)),
-            _ => None,
-        }
-    }
 }
 
 /// Type marker for a client-replayed function call input item.
@@ -329,21 +297,6 @@ pub enum ResponseTool {
         #[serde(skip_serializing_if = "Option::is_none")]
         parameters: Option<serde_json::Value>,
     },
-    #[serde(rename = "web_search")]
-    WebSearch {
-        /// Maximum results per search (0–20); zero disables searches. Overrides the model's count when set.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        #[schema(minimum = 0, maximum = 20)]
-        count: Option<u32>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        filters: Option<serde_json::Value>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        search_context_size: Option<String>, // "small", "medium", "large"
-        #[serde(skip_serializing_if = "Option::is_none")]
-        user_location: Option<UserLocation>,
-    },
-    #[serde(rename = "web_context_search")]
-    WebContextSearch {},
     #[serde(rename = "file_search")]
     FileSearch {},
     #[serde(rename = "code_interpreter")]
@@ -355,8 +308,8 @@ pub enum ResponseTool {
 /// Tool shapes accepted by the typed stateless Responses adapter.
 ///
 /// Client custom/namespace tools are normalized to functions before parsing.
-/// Cloud search executes within the request; other legacy tool variants remain
-/// unavailable even though internal code still uses `ResponseTool`.
+/// Other legacy tool variants remain unavailable even though internal code
+/// still uses `ResponseTool`.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(tag = "type")]
 pub enum StatelessResponseTool {
@@ -368,21 +321,6 @@ pub enum StatelessResponseTool {
         #[serde(skip_serializing_if = "Option::is_none")]
         parameters: Option<serde_json::Value>,
     },
-    #[serde(rename = "web_search")]
-    WebSearch {
-        /// Maximum results per search (0–20); zero skips the search provider. Overrides the model's count when set.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        #[schema(minimum = 0, maximum = 20)]
-        count: Option<u32>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        filters: Option<serde_json::Value>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        search_context_size: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        user_location: Option<UserLocation>,
-    },
-    #[serde(rename = "web_context_search")]
-    WebContextSearch {},
 }
 
 impl From<StatelessResponseTool> for ResponseTool {
@@ -397,18 +335,6 @@ impl From<StatelessResponseTool> for ResponseTool {
                 description,
                 parameters,
             },
-            StatelessResponseTool::WebSearch {
-                count,
-                filters,
-                search_context_size,
-                user_location,
-            } => Self::WebSearch {
-                count,
-                filters,
-                search_context_size,
-                user_location,
-            },
-            StatelessResponseTool::WebContextSearch {} => Self::WebContextSearch {},
         }
     }
 }
@@ -421,21 +347,6 @@ where
 {
     Option::<Vec<StatelessResponseTool>>::deserialize(deserializer)
         .map(|tools| tools.map(|tools| tools.into_iter().map(ResponseTool::from).collect()))
-}
-
-/// User location for web search
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct UserLocation {
-    #[serde(rename = "type")]
-    pub type_: String, // "approximate", "exact"
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub city: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub country: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub region: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub timezone: Option<String>,
 }
 
 // ============================================
@@ -917,21 +828,6 @@ pub enum ResponseItemStatus {
     Cancelled,
 }
 
-/// Registry to track web search sources during response generation (request-scoped)
-/// Stores WebSearchResult from provider.search() for citation resolution
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SourceRegistry {
-    pub web_sources: Vec<crate::responses::tools::WebSearchResult>,
-}
-
-impl SourceRegistry {
-    pub fn with_results(results: Vec<crate::responses::tools::WebSearchResult>) -> Self {
-        Self {
-            web_sources: results,
-        }
-    }
-}
-
 /// Annotation for output text (citations, etc.)
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(tag = "type")]
@@ -1035,41 +931,6 @@ pub enum ResponseToolChoiceOutput {
     },
 }
 
-// ============================================
-// ResponseContentItem Implementations
-// ============================================
-
-impl ResponseContentItem {
-    /// Check if this content item is an input (from user)
-    pub fn is_input(&self) -> bool {
-        matches!(
-            self,
-            ResponseContentItem::InputText { .. }
-                | ResponseContentItem::InputImage { .. }
-                | ResponseContentItem::InputFile { .. }
-        )
-    }
-
-    /// Check if this content item is an output (from assistant)
-    pub fn is_output(&self) -> bool {
-        matches!(
-            self,
-            ResponseContentItem::OutputText { .. }
-                | ResponseContentItem::ToolCalls { .. }
-                | ResponseContentItem::OutputImage { .. }
-        )
-    }
-
-    /// Get text content if available
-    pub fn as_text(&self) -> Option<&str> {
-        match self {
-            ResponseContentItem::InputText { text } => Some(text),
-            ResponseContentItem::OutputText { text, .. } => Some(text),
-            _ => None,
-        }
-    }
-}
-
 /// Output content from assistant (output-only variants).
 ///
 /// This type is used for type-safe operations on assistant outputs only.
@@ -1166,103 +1027,6 @@ pub struct ResponseInputItemList {
 // Conversation Domain Models
 // ============================================
 
-/// Request to create a conversation
-#[derive(Debug, Clone, Deserialize, ToSchema)]
-pub struct CreateConversationRequest {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub metadata: Option<serde_json::Value>,
-}
-
-/// Request to update a conversation
-#[derive(Debug, Clone, Deserialize, ToSchema)]
-pub struct UpdateConversationRequest {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub metadata: Option<serde_json::Value>,
-}
-
-/// Conversation object
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct ConversationObject {
-    pub id: String,
-    pub object: String, // "conversation"
-    pub created_at: i64,
-    pub metadata: serde_json::Value,
-}
-
-/// Deleted conversation result
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct ConversationDeleteResult {
-    pub id: String,
-    pub object: String, // "conversation.deleted"
-    pub deleted: bool,
-}
-
-/// Input item for conversations
-#[derive(Debug, Clone, Deserialize, ToSchema)]
-#[serde(tag = "type")]
-pub enum ConversationInputItem {
-    #[serde(rename = "message")]
-    Message {
-        role: String,
-        content: ConversationContent,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        metadata: Option<serde_json::Value>,
-    },
-}
-
-/// Content for conversation items
-#[derive(Debug, Clone, Deserialize, ToSchema)]
-#[serde(untagged)]
-pub enum ConversationContent {
-    Text(String),
-    Parts(Vec<ConversationContentPart>),
-}
-
-/// Content part for conversations
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-#[serde(tag = "type")]
-pub enum ConversationContentPart {
-    #[serde(rename = "input_text")]
-    InputText { text: String },
-    #[serde(rename = "input_image")]
-    InputImage {
-        image_url: ResponseImageUrl,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        detail: Option<String>,
-    },
-    #[serde(rename = "output_text")]
-    OutputText {
-        text: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        annotations: Option<Vec<TextAnnotation>>,
-    },
-}
-
-/// Conversation item (for responses)
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-#[serde(tag = "type")]
-pub enum ConversationItem {
-    #[serde(rename = "message")]
-    Message {
-        id: String,
-        status: ResponseItemStatus,
-        role: String,
-        content: Vec<ConversationContentPart>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        metadata: Option<serde_json::Value>,
-    },
-}
-
-/// List of conversation items
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct ConversationItemList {
-    pub object: String, // "list"
-    pub data: Vec<ConversationItem>,
-    pub first_id: String,
-    pub last_id: String,
-    pub has_more: bool,
-}
-
 // ============================================
 // Usage Models
 // ============================================
@@ -1302,35 +1066,11 @@ pub const DEFAULT_MAX_HOSTED_TOOL_CALLS: usize = 10;
 pub const MAX_HOSTED_TOOL_CALLS: usize = 20;
 
 impl CreateResponseRequest {
-    /// Number of Cloud-executed hosted tool calls (`web_search`,
-    /// `web_context_search`) this response may start, across all inference
-    /// rounds. Client-managed function calls are returned to the caller and
-    /// are not counted.
-    pub fn hosted_tool_call_budget(&self) -> usize {
-        match self.max_tool_calls {
-            None => DEFAULT_MAX_HOSTED_TOOL_CALLS,
-            Some(requested) => usize::try_from(requested)
-                .unwrap_or(0)
-                .min(MAX_HOSTED_TOOL_CALLS),
-        }
-    }
-
     pub fn validate(&self) -> Result<(), String> {
         use crate::common::MAX_METADATA_SIZE_BYTES;
 
         if self.model.trim().is_empty() {
             return Err("Model cannot be empty".to_string());
-        }
-
-        for tool in self.tools.iter().flatten() {
-            if let ResponseTool::WebSearch {
-                count: Some(count), ..
-            } = tool
-            {
-                if *count > crate::web_search::WEB_SEARCH_MAX_COUNT {
-                    return Err("web_search count must be between 0 and 20".to_string());
-                }
-            }
         }
 
         if let Some(max_tokens) = self.max_output_tokens {
@@ -1513,19 +1253,9 @@ impl CreateResponseRequest {
         // this defense for programmatic callers that construct the legacy
         // internal `ResponseTool` enum directly.
         if let Some(tools) = &self.tools {
-            let mut function_names = HashSet::new();
-            let mut search_names = HashSet::new();
             for tool in tools {
                 match tool {
-                    ResponseTool::Function { name, .. } => {
-                        function_names.insert(name.as_str());
-                    }
-                    ResponseTool::WebSearch { .. } => {
-                        search_names.insert(crate::responses::tools::WEB_SEARCH_TOOL_NAME);
-                    }
-                    ResponseTool::WebContextSearch {} => {
-                        search_names.insert(crate::responses::tools::WEB_CONTEXT_SEARCH_TOOL_NAME);
-                    }
+                    ResponseTool::Function { .. } => {}
                     ResponseTool::FileSearch { .. } => {
                         return Err(
                             "The stateless Responses API does not support file_search.".to_string()
@@ -1545,24 +1275,8 @@ impl CreateResponseRequest {
                     }
                 }
             }
-            if function_names
-                .iter()
-                .any(|name| search_names.contains(name))
-            {
-                return Err(
-                    "A client function conflicts with a configured Cloud search tool of the same name."
-                        .to_string(),
-                );
-            }
         }
 
-        Ok(())
-    }
-}
-
-impl CreateConversationRequest {
-    pub fn validate(&self) -> Result<(), String> {
-        // Basic validation - can be extended if needed
         Ok(())
     }
 }
@@ -1578,14 +1292,6 @@ impl Usage {
             }),
             total_tokens: input_tokens + output_tokens,
         }
-    }
-
-    pub fn new_with_reasoning(
-        input_tokens: i32,
-        output_tokens: i32,
-        reasoning_tokens: i32,
-    ) -> Self {
-        Self::new_with_reasoning_and_cache(input_tokens, output_tokens, reasoning_tokens, 0)
     }
 
     pub fn new_with_reasoning_and_cache(
@@ -1666,37 +1372,6 @@ mod tests {
         let mut request = stateless_request();
         request.input = Some(ResponseInput::Items(items));
         request
-    }
-
-    #[test]
-    fn test_web_search_count_validation_and_round_trip() {
-        for count in [None, Some(1), Some(5), Some(20), Some(0), Some(21)] {
-            let mut tool = serde_json::json!({"type": "web_search"});
-            if let Some(count) = count {
-                tool["count"] = serde_json::json!(count);
-            }
-            let request: CreateResponseRequest = serde_json::from_value(json!({
-                "model": "test", "input": "Search the web", "tools": [tool.clone()]
-            }))
-            .unwrap();
-            assert_eq!(
-                request.validate().is_ok(),
-                count.is_none_or(|n| (0..=20).contains(&n))
-            );
-            let serialized = serde_json::to_value(&request.tools).unwrap();
-            assert_eq!(serialized[0], tool);
-        }
-        for count in [
-            serde_json::json!(-1),
-            serde_json::json!(1.5),
-            serde_json::json!("5"),
-            serde_json::json!(4294967296u64),
-        ] {
-            assert!(serde_json::from_value::<CreateResponseRequest>(json!({
-                "model": "test", "tools": [{"type": "web_search", "count": count}]
-            }))
-            .is_err());
-        }
     }
 
     #[test]
@@ -2035,7 +1710,7 @@ mod tests {
     }
 
     #[test]
-    fn max_tool_calls_rejects_non_positive_values_and_clamps_the_budget() {
+    fn max_tool_calls_rejects_non_positive_values() {
         let request = |max_tool_calls: Option<i64>| {
             let mut value = serde_json::json!({"model": "test", "store": false});
             if let Some(max) = max_tool_calls {
@@ -2051,21 +1726,8 @@ mod tests {
             );
         }
 
-        let cases = [
-            (None, DEFAULT_MAX_HOSTED_TOOL_CALLS),
-            (Some(1), 1),
-            (Some(3), 3),
-            (Some(MAX_HOSTED_TOOL_CALLS as i64), MAX_HOSTED_TOOL_CALLS),
-            (
-                Some(MAX_HOSTED_TOOL_CALLS as i64 + 1),
-                MAX_HOSTED_TOOL_CALLS,
-            ),
-            (Some(i64::MAX), MAX_HOSTED_TOOL_CALLS),
-        ];
-        for (requested, budget) in cases {
-            let request = request(requested);
-            assert!(request.validate().is_ok());
-            assert_eq!(request.hosted_tool_call_budget(), budget);
+        for accepted in [None, Some(1), Some(3), Some(i64::MAX)] {
+            assert!(request(accepted).validate().is_ok());
         }
     }
 
@@ -2619,30 +2281,7 @@ mod tests {
     }
 
     #[test]
-    fn stateless_requests_reject_client_function_names_colliding_with_search() {
-        let mut request = stateless_request();
-        request.tools = Some(vec![
-            ResponseTool::Function {
-                name: "web_search".to_string(),
-                description: None,
-                parameters: None,
-            },
-            ResponseTool::WebSearch {
-                filters: None,
-                search_context_size: None,
-                user_location: None,
-                count: None,
-            },
-        ]);
-
-        assert!(request
-            .validate_stateless()
-            .unwrap_err()
-            .contains("conflicts with a configured Cloud search tool"));
-    }
-
-    #[test]
-    fn response_request_deserialization_accepts_functions_and_cloud_search() {
+    fn response_request_deserialization_accepts_functions_and_rejects_removed_tools() {
         let request: CreateResponseRequest = serde_json::from_value(json!({
             "model": "gpt-4",
             "tools": [{
@@ -2657,16 +2296,14 @@ mod tests {
             Some([ResponseTool::Function { name, .. }]) if name == "web_search"
         ));
 
-        for search_type in ["web_search", "web_context_search"] {
-            let request: CreateResponseRequest = serde_json::from_value(json!({
-                "model": "test", "tools": [{"type": search_type}]
-            }))
-            .unwrap();
-            assert!(request.validate().is_ok());
-            assert!(request.validate_stateless().is_ok());
-        }
-
-        for unsupported_type in ["file_search", "code_interpreter", "computer", "mcp"] {
+        for unsupported_type in [
+            "file_search",
+            "code_interpreter",
+            "computer",
+            "mcp",
+            "web_search",
+            "web_context_search",
+        ] {
             let error = serde_json::from_value::<CreateResponseRequest>(json!({
                 "model": "gpt-4",
                 "tools": [{"type": unsupported_type}]

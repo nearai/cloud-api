@@ -56,6 +56,7 @@ mod rerank_response_options_tests {
                 "Berlin".to_string(),
                 "Tokyo".to_string(),
             ],
+            encrypted_request: None,
             top_n,
             return_documents,
         }
@@ -86,6 +87,8 @@ mod rerank_response_options_tests {
                 prompt_tokens: Some(10),
                 total_tokens: Some(15),
             }),
+            encrypted_response: None,
+            raw_bytes: None,
         }
     }
 
@@ -167,7 +170,7 @@ mod rerank_response_options_tests {
     tag = "Rerank",
     request_body = crate::models::RerankRequest,
     responses(
-        (status = 200, description = "Successful rerank", body = crate::models::RerankResponse, headers(("Inference-Id" = String, description = "Billing UUID of the request, usable with /v1/billing/costs"))),
+        (status = 200, description = "Successful rerank", body = crate::models::RerankResponse, headers(("Inference-Id" = String, description = "Request id of the call, the same value as x-request-id"))),
         (status = 400, description = "Invalid request (empty documents, invalid model, etc.)", body = ErrorResponse),
         (status = 401, description = "Unauthorized (missing or invalid API key)", body = ErrorResponse),
         (status = 404, description = "Model not found", body = ErrorResponse),
@@ -179,19 +182,38 @@ mod rerank_response_options_tests {
 pub async fn rerank(
     State(app_state): State<AppState>,
     Extension(api_key): Extension<AuthenticatedApiKey>,
-    Extension(_body_hash): Extension<RequestBodyHash>,
+    Extension(body_hash): Extension<RequestBodyHash>,
     headers: header::HeaderMap,
     requested_model: RequestedModel,
     OpenAiJson(request): OpenAiJson<crate::models::RerankRequest>,
 ) -> axum::response::Response {
     requested_model.set(&request.model);
     debug!(
-        "Rerank request: model={}, org={}, workspace={}",
-        request.model, api_key.organization.id, api_key.workspace.id.0
+        "Rerank request: org={}, workspace={}",
+        api_key.organization.id, api_key.workspace.id.0
     );
 
-    // Validate the request
-    if let Err(error) = request.validate() {
+    // Extract and validate encryption headers before body validation so E2EE v4
+    // outer envelopes without plaintext query/documents are validated strictly.
+    let encryption_headers = match crate::routes::common::validate_encryption_headers_with_policy(
+        &headers,
+        app_state.config.min_e2ee_version,
+        Some(app_state.metrics_service.as_ref()),
+    ) {
+        Ok(headers) => headers,
+        Err(err) => return err.into_response(),
+    };
+
+    if encryption_headers.is_e2ee_v4() {
+        if let Err(err) = crate::routes::common::reject_auto_redact_for_v4(&headers) {
+            return err.into_response();
+        }
+        if let Err(err) =
+            crate::routes::common::validate_e2ee_v4_outer_envelope(&body_hash.body_bytes, false)
+        {
+            return err.into_response();
+        }
+    } else if let Err(error) = request.validate() {
         return (
             StatusCode::BAD_REQUEST,
             ResponseJson(ErrorResponse::new(
@@ -236,13 +258,15 @@ pub async fn rerank(
         }
     };
     let model_id = model.id;
+    if encryption_headers.is_e2ee_v4() {
+        if let Err(err) = crate::routes::common::require_attestation_for_v4(
+            model.attestation_supported,
+            &request.model,
+        ) {
+            return err.into_response();
+        }
+    }
     let organization_id = api_key.organization.id.0;
-
-    // Extract and validate encryption headers if present
-    let encryption_headers = match crate::routes::common::validate_encryption_headers(&headers) {
-        Ok(headers) => headers,
-        Err(err) => return err.into_response(),
-    };
 
     // Convert API request to provider params
     let mut extra = std::collections::HashMap::new();
@@ -253,6 +277,9 @@ pub async fn rerank(
         query: request.query.clone(),
         documents: request.documents.clone(),
         extra,
+        raw_body: encryption_headers
+            .is_e2ee_v4()
+            .then(|| body_hash.body_bytes.clone()),
     };
 
     // Call completion service which handles concurrent request limiting
@@ -264,7 +291,25 @@ pub async fn rerank(
         .await
     {
         Ok(mut response) => {
-            apply_rerank_response_options(&request, &mut response);
+            if encryption_headers.is_e2ee_v4() {
+                let Some(raw_bytes) = response.raw_bytes.as_deref() else {
+                    return (
+                        StatusCode::BAD_GATEWAY,
+                        ResponseJson(ErrorResponse::new(
+                            "Upstream did not return raw bytes for E2EE v4 response".to_string(),
+                            "server_error".to_string(),
+                        )),
+                    )
+                        .into_response();
+                };
+                if let Err(err) =
+                    crate::routes::common::require_v4_encrypted_response_bytes(raw_bytes)
+                {
+                    return err.into_response();
+                }
+            } else if response.encrypted_response.is_none() {
+                apply_rerank_response_options(&request, &mut response);
+            }
 
             // Record usage for rerank SYNCHRONOUSLY to ensure billing accuracy
             // This is critical for revenue tracking and must complete before returning response
@@ -299,7 +344,10 @@ pub async fn rerank(
                 Err(response) => return *response,
             };
 
-            let inference_id = uuid::Uuid::new_v4();
+            let usage_ticket = services::usage_sink::ticket();
+            let inference_id = usage_ticket
+                .as_ref()
+                .map_or_else(uuid::Uuid::new_v4, |ticket| ticket.request_id());
             let usage_request = services::usage::RecordUsageServiceRequest {
                 input_tokens: token_count,
                 inference_id: Some(inference_id),
@@ -317,9 +365,7 @@ pub async fn rerank(
 
             // Record usage synchronously - this is billing-critical and must succeed
             // If usage recording fails, we must fail the request to prevent revenue loss
-            if app_state
-                .usage_service
-                .record_usage(usage_request)
+            if services::usage_sink::record(usage_request, usage_ticket, &model.model_name)
                 .await
                 .is_err()
             {
@@ -336,12 +382,33 @@ pub async fn rerank(
                     .into_response();
             }
 
-            with_billing_inference_id(
-                (StatusCode::OK, ResponseJson(response)).into_response(),
-                inference_id,
-            )
+            if response.encrypted_response.is_some() {
+                if let Some(raw_bytes) = response.raw_bytes {
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(raw_bytes))
+                        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+                } else {
+                    (StatusCode::OK, ResponseJson(response)).into_response()
+                }
+            } else {
+                (StatusCode::OK, ResponseJson(response)).into_response()
+            }
         }
         Err(e) => {
+            if let services::completions::ports::CompletionError::E2eeReplay(msg) = e {
+                tracing::warn!(model = %request.model, "Rerank E2EE replay rejected");
+                return (
+                    StatusCode::BAD_REQUEST,
+                    ResponseJson(ErrorResponse::with_code(
+                        msg,
+                        "invalid_request_error".to_string(),
+                        "e2ee_replay".to_string(),
+                    )),
+                )
+                    .into_response();
+            }
             let (status_code, error_type, message) = match e {
                 services::completions::ports::CompletionError::RateLimitExceeded(msg) => {
                     tracing::warn!("Concurrent request limit exceeded for rerank");
@@ -351,19 +418,28 @@ pub async fn rerank(
                     status_code,
                     message,
                 } => {
-                    tracing::error!(
-                        model = %request.model,
-                        upstream_status = status_code,
-                        error_message_len = message.len(),
-                        "Rerank provider error"
+                    let classified = super::embeddings::classify_rerank_or_score_provider_error(
+                        encryption_headers.is_e2ee_v4(),
+                        status_code,
+                        message.clone(),
+                        "Reranking failed. Please try again later.",
                     );
-                    let http_status = StatusCode::from_u16(status_code)
-                        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-                    (
-                        http_status,
-                        "server_error",
-                        "Reranking failed. Please try again later.".to_string(),
-                    )
+                    if classified.0.is_client_error() {
+                        tracing::warn!(
+                            model = %request.model,
+                            upstream_status = status_code,
+                            error_message_len = message.len(),
+                            "Rerank rejected by upstream with client error"
+                        );
+                    } else {
+                        tracing::error!(
+                            model = %request.model,
+                            upstream_status = status_code,
+                            error_message_len = message.len(),
+                            "Rerank provider error"
+                        );
+                    }
+                    classified
                 }
                 services::completions::ports::CompletionError::InvalidModel(msg) => {
                     tracing::warn!("Rerank model not found");

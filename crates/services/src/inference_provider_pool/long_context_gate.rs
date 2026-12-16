@@ -53,7 +53,7 @@ impl InferenceProviderPool {
     /// declare two or more capacities, otherwise none. The load calls this
     /// while holding the `provider_mappings` write lock that publishes the
     /// same models' providers.
-    pub(crate) fn record_long_context_boundaries(&self, models: &[(String, String, Option<u32>)]) {
+    pub fn record_long_context_boundaries(&self, models: &[(String, String, Option<u32>)]) {
         let mut capacities: HashMap<&str, Vec<Option<u32>>> = HashMap::new();
         for (model, _, capacity) in models {
             capacities

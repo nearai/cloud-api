@@ -128,6 +128,9 @@ impl MetricsServiceTrait for OtlpMetricsService {
                 }
                 consts::METRIC_VERIFICATION_SUCCESS => "Successful verification operations",
                 consts::METRIC_VERIFICATION_FAILURE => "Failed verification operations",
+                consts::METRIC_E2EE_REQUESTS => {
+                    "E2EE requests by protocol version, signing algorithm, and enforcement outcome"
+                }
                 consts::METRIC_SIGNATURE_CREATION_SUCCESS => {
                     "Successful gateway signature creation operations"
                 }
@@ -188,11 +191,6 @@ impl MetricsServiceTrait for OtlpMetricsService {
                     "Per-request prefix-cache hit rate (cache-read / prompt tokens)",
                     "percent",
                 ),
-                crate::usage::budget::metrics::DURATION => ("Admission stage duration", "s"),
-                consts::METRIC_USAGE_HOURLY_LAG_SECONDS => (
-                    "Seconds from the oldest raw hour not yet in usage_hourly to the scheduler tick",
-                    "s",
-                ),
                 _ => ("Value distribution", ""),
             };
 
@@ -207,13 +205,7 @@ impl MetricsServiceTrait for OtlpMetricsService {
                 builder
             };
 
-            if name == crate::usage::budget::metrics::DURATION {
-                builder
-                    .with_boundaries(vec![0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0])
-                    .build()
-            } else {
-                builder.build()
-            }
+            builder.build()
         });
 
         let kv_tags = Self::parse_tags(tags);

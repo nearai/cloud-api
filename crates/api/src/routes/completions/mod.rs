@@ -21,7 +21,6 @@ use futures::stream::StreamExt;
 use services::auto_redact::{self, AutoRedactError, RedactionMap, StreamUnredact};
 use services::common::encryption_headers as service_encryption_headers;
 use services::completions::{
-    hash_inference_id_to_uuid,
     ports::{CompletionMessage, CompletionRequest as ServiceCompletionRequest},
     MAX_PROVIDER_DONE_EVENT_BYTES,
 };
@@ -38,14 +37,12 @@ mod chat;
 mod chat_auto_redact;
 mod chat_stream;
 mod models;
-mod provider_choice;
 mod text;
 
 pub use chat::*;
 use chat_auto_redact::*;
 use chat_stream::*;
 pub use models::*;
-use provider_choice::*;
 pub use text::*;
 
 mod audio;
@@ -66,27 +63,11 @@ pub use score::*;
 // Timeout for synchronous usage recording before response is returned
 const USAGE_RECORDING_TIMEOUT_SECS: u64 = 5;
 
-/// Expose the exact identifier recorded with this completed inference so
-/// callers can retrieve its cost without changing the provider's body.
-fn with_billing_inference_id(mut response: Response, inference_id: Uuid) -> Response {
-    if response.status() != StatusCode::OK {
-        return response;
-    }
-    if let Ok(value) = axum::http::HeaderValue::from_str(&inference_id.to_string()) {
-        response.headers_mut().insert(HEADER_INFERENCE_ID, value);
-        response.headers_mut().insert(
-            header::ACCESS_CONTROL_EXPOSE_HEADERS,
-            axum::http::HeaderValue::from_static(HEADER_INFERENCE_ID),
-        );
-    }
-    response
-}
-
 // Upper bound on leading SSE control events (keepalive comments, blank
 // lines) consumed while peeking for the first parsed chunk. Real upstreams
 // emit zero before the first data chunk; the cap stops a misbehaving or
 // malicious upstream from stalling response start or growing the stash
-// unbounded. Past the cap we proceed without an Inference-Id header and let
+// unbounded. Past the cap we proceed without the peeked chat id and let
 // the remaining stream (including the buffered control events) flow through.
 const MAX_LEADING_CONTROL_EVENTS: usize = 32;
 
@@ -94,11 +75,31 @@ const MAX_LEADING_CONTROL_EVENTS: usize = 32;
 // lossless parser emits it separately, its blank SSE separator.
 const MAX_HELD_PROVIDER_TERMINAL_BYTES: usize = MAX_PROVIDER_DONE_EVENT_BYTES;
 
+/// Remove internal E2EE marker keys from a provider `extra` HashMap so
+/// client-supplied JSON fields can never enable encryption or bypass
+/// `CLOUD_API_MIN_E2EE_VERSION`.
+pub(super) fn strip_encryption_headers(
+    extra: &mut std::collections::HashMap<String, serde_json::Value>,
+) {
+    for key in [
+        service_encryption_headers::SIGNING_ALGO,
+        service_encryption_headers::CLIENT_PUB_KEY,
+        service_encryption_headers::MODEL_PUB_KEY,
+        service_encryption_headers::ENCRYPTION_VERSION,
+        service_encryption_headers::KEY_MODE,
+        service_encryption_headers::ENCRYPT_ALL_FIELDS,
+    ] {
+        extra.remove(key);
+    }
+}
+
 /// Insert validated E2EE headers into a provider `extra` HashMap.
 fn insert_encryption_headers(
     encryption_headers: &crate::routes::common::EncryptionHeaders,
     extra: &mut std::collections::HashMap<String, serde_json::Value>,
 ) {
+    strip_encryption_headers(extra);
+
     if let Some(ref signing_algo) = encryption_headers.signing_algo {
         extra.insert(
             service_encryption_headers::SIGNING_ALGO.to_string(),
@@ -123,6 +124,12 @@ fn insert_encryption_headers(
             serde_json::Value::String(encryption_version.clone()),
         );
     }
+    if let Some(ref mode) = encryption_headers.key_mode {
+        extra.insert(
+            service_encryption_headers::KEY_MODE.to_string(),
+            serde_json::Value::String(mode.clone()),
+        );
+    }
     if let Some(ref encrypt_all_fields) = encryption_headers.encrypt_all_fields {
         extra.insert(
             service_encryption_headers::ENCRYPT_ALL_FIELDS.to_string(),
@@ -131,9 +138,9 @@ fn insert_encryption_headers(
     }
 }
 
-// Custom header for exposing the inference ID as a UUID. Shared with the
-// native Anthropic Messages plane so /v1/billing/costs lookups work the same
-// way against both.
+// Header name for the inference id. The ingress middleware overwrites the value
+// with the request id on every response, so a route-set value never reaches the
+// client.
 pub(crate) const HEADER_INFERENCE_ID: &str = "Inference-Id";
 
 // Custom header surfacing which trust tier served a completion.
@@ -168,25 +175,42 @@ async fn reject_if_aliased(
     headers: &header::HeaderMap,
     requested_model: &str,
 ) -> Result<(), Response> {
-    if !no_aliasing_requested(headers) {
+    reject_if_aliased_with_force(models_service, caller, headers, requested_model, false).await
+}
+
+async fn reject_if_aliased_with_force(
+    models_service: &Arc<dyn services::models::ModelsServiceTrait>,
+    caller: ModelCaller,
+    headers: &header::HeaderMap,
+    requested_model: &str,
+    force_for_e2ee_v4: bool,
+) -> Result<(), Response> {
+    if !force_for_e2ee_v4 && !no_aliasing_requested(headers) {
         return Ok(());
     }
     match models_service
         .resolve_and_get_model(requested_model, caller)
         .await
     {
-        Ok(m) if m.model_name != requested_model => Err((
-            StatusCode::BAD_REQUEST,
-            ResponseJson(ErrorResponse::new(
+        Ok(m) if m.model_name != requested_model => {
+            let msg = if force_for_e2ee_v4 && !no_aliasing_requested(headers) {
+                format!(
+                    "Model '{requested_model}' is an alias of '{}'. Model aliases are not supported with E2EE v4; use the canonical model name '{}'.",
+                    m.model_name, m.model_name
+                )
+            } else {
                 format!(
                     "Model '{requested_model}' is an alias of '{}' and the request set \
                      {HEADER_NO_ALIASING}. Use the canonical model name '{}'.",
                     m.model_name, m.model_name
-                ),
-                "model_alias_rejected".to_string(),
-            )),
-        )
-            .into_response()),
+                )
+            };
+            Err((
+                StatusCode::BAD_REQUEST,
+                ResponseJson(ErrorResponse::new(msg, "model_alias_rejected".to_string())),
+            )
+                .into_response())
+        }
         Ok(_) => Ok(()),
         Err(services::models::ModelsError::NotFound(_)) => Ok(()),
         Err(_) => {
@@ -195,7 +219,7 @@ async fn reject_if_aliased(
             Err((
                 StatusCode::INTERNAL_SERVER_ERROR,
                 ResponseJson(ErrorResponse::new(
-                    "Failed to resolve model for x-no-aliasing check".to_string(),
+                    "Failed to resolve model for alias check".to_string(),
                     "internal_server_error".to_string(),
                 )),
             )
@@ -220,7 +244,7 @@ fn build_image_usage_request(
     record: ImageUsageRecord<'_>,
 ) -> services::usage::RecordUsageServiceRequest {
     services::usage::RecordUsageServiceRequest {
-        inference_id: Some(hash_inference_id_to_uuid(record.provider_request_id)),
+        inference_id: Some(services::usage::database_row_id(record.provider_request_id)),
         provider_request_id: Some(record.provider_request_id.to_string()),
         stop_reason: Some(services::usage::StopReason::Completed),
         image_count: Some(record.image_count),
@@ -245,16 +269,12 @@ fn build_image_usage_request(
     reason = "Shared route helper returns a complete HTTP error response"
 )]
 pub(super) async fn record_usage_before_response(
-    usage_service: Arc<dyn services::usage::UsageServiceTrait + Send + Sync>,
     request: services::usage::RecordUsageServiceRequest,
     operation_label: &str,
+    usage_ticket: Option<services::usage_sink::UsageTicket>,
+    model_name: &str,
 ) -> Result<(), Response> {
     let organization_id = request.organization_id;
-    let mut outcome = services::usage::budget::OutcomeGuard::new(
-        usage_service.clone(),
-        organization_id,
-        request.budget_id,
-    );
     let Some(inference_id) = request.inference_id.filter(|_| request.dedupe_on_conflict) else {
         tracing::error!(
             operation = operation_label,
@@ -264,19 +284,48 @@ pub(super) async fn record_usage_before_response(
         return Err(usage_recording_error());
     };
 
+    // Decided and built once: both attempts send the same bytes.
+    let planned = tokio::time::timeout(
+        Duration::from_secs(USAGE_RECORDING_TIMEOUT_SECS),
+        services::usage_sink::plan(request.clone(), usage_ticket, model_name),
+    )
+    .await;
+    let plan = match planned {
+        Ok(Ok(plan)) => plan,
+        _ => {
+            services::usage_sink::count_unpublished("plan_failed");
+            tracing::error!(
+                operation = operation_label,
+                %organization_id,
+                %inference_id,
+                failure_kind = "plan_failed",
+                "Usage write failed before response"
+            );
+            return Err(usage_recording_error());
+        }
+    };
+
     for attempt in 1..=2 {
         let failure_kind = match tokio::time::timeout(
             Duration::from_secs(USAGE_RECORDING_TIMEOUT_SECS),
-            usage_service.record_usage(request.clone()),
+            // The publish runs on its own task with its whole budget (topic retries, then the
+            // spill queue, about 55 s); this limit bounds only how long the route waits. A
+            // publish that fails outright inside the limit gets one more try.
+            services::usage_sink::execute(&plan),
         )
         .await
         {
             Ok(Ok(_)) => {
-                outcome.disarm();
                 return Ok(());
             }
             Ok(Err(_)) => "write_error",
-            Err(_) => "timeout",
+            // A published record keeps going on its own task past this limit (topic retries,
+            // then the spill queue), so the response is delivered and its charge lands when
+            // that publish ends; sending the same bytes again would only add a copy.
+            Err(_) => {
+                services::usage_sink::count_still_publishing();
+                return Ok(());
+            }
         };
         if attempt == 1 {
             tracing::warn!(

@@ -10,7 +10,6 @@
 //! - Any other OpenAI-compatible provider
 
 use super::backend::{BackendConfig, ExternalBackend};
-use crate::retry_admission::RequestAdmissionExt;
 use crate::{
     sse_parser::new_external_sse_parser, AudioTranscriptionError, AudioTranscriptionParams,
     AudioTranscriptionResponse, ChatCompletionParams, ChatCompletionResponse,
@@ -254,7 +253,7 @@ impl ExternalBackend for OpenAiCompatibleBackend {
                 config.timeout_seconds as u64,
             ))
             .json(&body)
-            .send_with_admission()
+            .send()
             .await
             .map_err(|e| CompletionError::CompletionError(e.to_string()))?;
         Ok(crate::responses_raw::ResponsesRawResponse {
@@ -322,7 +321,7 @@ impl ExternalBackend for OpenAiCompatibleBackend {
             .headers(headers)
             .timeout(timeout)
             .json(&streaming_params)
-            .send_with_admission()
+            .send()
             .await
             .map_err(|e| CompletionError::CompletionError(e.to_string()))?;
 
@@ -401,7 +400,7 @@ impl ExternalBackend for OpenAiCompatibleBackend {
             .headers(headers)
             .timeout(timeout)
             .json(&non_streaming_params)
-            .send_with_admission()
+            .send()
             .await
             .map_err(|e| CompletionError::CompletionError(e.to_string()))?;
 
@@ -468,7 +467,7 @@ impl ExternalBackend for OpenAiCompatibleBackend {
             .headers(headers)
             .timeout(timeout)
             .json(&generation_params)
-            .send_with_admission()
+            .send()
             .await
             .map_err(|e| ImageGenerationError::GenerationError(e.to_string()))?;
 
@@ -563,7 +562,7 @@ impl ExternalBackend for OpenAiCompatibleBackend {
             .headers(headers)
             .multipart(form)
             .timeout(timeout)
-            .send_with_admission()
+            .send()
             .await
             .map_err(|e| AudioTranscriptionError::TranscriptionError(e.to_string()))?;
 
@@ -902,6 +901,7 @@ mod tests {
             quality: Some("hd".to_string()),
             style: Some("vivid".to_string()),
             extra: std::collections::HashMap::new(),
+            raw_body: None,
         };
 
         let json = serde_json::to_string(&params).unwrap();
@@ -955,6 +955,7 @@ mod tests {
             modalities: None,
             original_request: None,
             upstream_cache_salt: None,
+            raw_body: None,
             extra,
         }
     }

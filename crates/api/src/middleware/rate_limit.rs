@@ -5,7 +5,7 @@
 //!
 //! The inference routes share one bucket per key: the OpenAI-compatible and
 //! Responses routes through [`api_key_rate_limit_middleware`], native
-//! Anthropic Messages and MCP tool calls through
+//! Anthropic Messages calls through
 //! [`check_rate_limit_for_api_key`]. Anthropic token counting has its own
 //! scoped bucket. `/v1/check_api_key` has no per-key limit: a gateway calls it
 //! once per request it receives, so a limit there turns caller bursts into

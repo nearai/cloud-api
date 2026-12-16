@@ -105,7 +105,8 @@ pub const ADMIN_PINS_BYTE_BUDGET: usize = services::attestation::tinfoil_trust::
 /// merged PATCH keeps room for pins already stored, like the byte budget.
 pub const ADMIN_PINS_MAX_ROWS: usize = MAX_MODEL_PINS / 2;
 
-/// The rows of the `PATCH /v1/admin/settings/tinfoil_trust` body that trusts
+/// The rows of the `tinfoil_trust` setting body (the platform serves the setting to
+/// cloud-api in its runtime configuration; the exact way to set it is being settled) that trusts
 /// the model releases seen live and Sigstore-verified but not yet in the
 /// compiled pins, each with the release's raw Sigstore bundle. The rows stay
 /// within what one PATCH accepts (at most [`ADMIN_PINS_MAX_ROWS`] rows and

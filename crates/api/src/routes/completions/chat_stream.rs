@@ -1,4 +1,5 @@
 use super::*;
+use services::completions::public_provider_error_message;
 
 /// Returns a safe-to-log category string for a stream-level completion error.
 pub(super) fn completion_stream_error_category(
@@ -10,6 +11,7 @@ pub(super) fn completion_stream_error_category(
         inference_providers::CompletionError::HttpError { .. } => "http_error",
         inference_providers::CompletionError::InvalidResponse(_) => "invalid_response",
         inference_providers::CompletionError::NoPubKeyProvider(_) => "stale_pubkey",
+        inference_providers::CompletionError::E2eeReplay(_) => "e2ee_replay",
         inference_providers::CompletionError::Unknown(_) => "unknown",
         inference_providers::CompletionError::ClientMediaError(_) => "client_media_error",
         inference_providers::CompletionError::Timeout { .. } => "timeout",
@@ -26,6 +28,15 @@ pub(super) fn completion_stream_error_openai_type(
     e: &inference_providers::CompletionError,
 ) -> &'static str {
     match e {
+        inference_providers::CompletionError::HttpError {
+            status_code,
+            is_external,
+            ..
+        } if matches!(status_code, 401 | 403 | 407 | 408)
+            || (*is_external && !matches!(status_code, 400 | 413 | 422 | 429)) =>
+        {
+            "server_error"
+        }
         inference_providers::CompletionError::Admission { status_code, .. }
         | inference_providers::CompletionError::HttpError { status_code, .. } => match *status_code
         {
@@ -36,7 +47,8 @@ pub(super) fn completion_stream_error_openai_type(
         // Client supplied an unfetchable/undecodable image or video: a 400-class
         // bad-input error, surfaced to the client as invalid_request_error to
         // match the non-stream path (map_provider_error -> InvalidParams -> 400).
-        inference_providers::CompletionError::ClientMediaError(_) => "invalid_request_error",
+        inference_providers::CompletionError::ClientMediaError(_)
+        | inference_providers::CompletionError::E2eeReplay(_) => "invalid_request_error",
         inference_providers::CompletionError::CompletionError(_)
         | inference_providers::CompletionError::InvalidResponse(_)
         | inference_providers::CompletionError::Unknown(_)
@@ -53,7 +65,7 @@ pub(super) fn completion_stream_error_openai_type(
 pub(super) fn sse_error_frame(e: &inference_providers::CompletionError) -> Bytes {
     let payload = serde_json::json!({
         "error": {
-            "message": e.to_string(),
+            "message": public_provider_error_message(e, None),
             "type": completion_stream_error_openai_type(e),
         }
     });
@@ -303,20 +315,10 @@ pub(super) fn build_final_usage_chunk_bytes(
             service_tier: None,
             prompt_token_ids: None,
             modality: None,
+            v4_frame_kind: None,
             extra: std::collections::HashMap::new(),
         });
 
     serde_json::to_string(&final_usage_chunk)
         .map(|json_data| Some(Bytes::from(format!("data: {json_data}\n\n"))))
-}
-
-// Helper function to extract inference ID from a parsed stream chunk
-pub(super) fn extract_inference_id_from_chunk(
-    chunk: &inference_providers::StreamChunk,
-) -> Option<Uuid> {
-    let id = match chunk {
-        inference_providers::StreamChunk::Chat(c) => &c.id,
-        inference_providers::StreamChunk::Text(c) => &c.id,
-    };
-    (!id.is_empty()).then(|| hash_inference_id_to_uuid(id))
 }

@@ -251,7 +251,7 @@ fn each_code_gives_todays_exact_response() {
             ErrorCode::InsufficientBudget,
             402,
             "insufficient_credits",
-            "This request could cost more than your remaining credit balance allows. Lower the maximum output tokens, wait for in-flight requests and pending usage to settle, or add credits.",
+            "This request could cost more than your remaining credit balance allows. Wait for in-flight requests and pending usage to settle, or add credits.",
             None,
         ),
         (

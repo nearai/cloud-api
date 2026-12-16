@@ -485,7 +485,7 @@ fn refusal(denial: &AdmitDenied, input: &AdmitInput, request_id: Uuid) -> AuthRe
         ),
         ErrorCode::InsufficientBudget => AuthRejection::new(
             StatusCode::PAYMENT_REQUIRED,
-            "This request could cost more than your remaining credit balance allows. Lower the maximum output tokens, wait for in-flight requests and pending usage to settle, or add credits.",
+            "This request could cost more than your remaining credit balance allows. Wait for in-flight requests and pending usage to settle, or add credits.",
             "insufficient_credits",
         ),
         ErrorCode::LimitZero => AuthRejection::new(

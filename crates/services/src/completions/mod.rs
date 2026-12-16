@@ -2919,6 +2919,12 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
             inference_providers::RerankError::HttpError {
                 status_code,
                 message,
+            } if is_ephemeral_replica_unavailable(status_code, &message) => {
+                ports::CompletionError::ProviderError { status_code, message }
+            }
+            inference_providers::RerankError::HttpError {
+                status_code,
+                message,
             } => match status_code {
                 401 | 403 => ports::CompletionError::ProviderError {
                     status_code: 500,
@@ -2966,6 +2972,15 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
                 }
                 inference_providers::EmbeddingError::E2eeReplay(msg) => {
                     ports::CompletionError::E2eeReplay(msg)
+                }
+                inference_providers::EmbeddingError::HttpError {
+                    status_code,
+                    message,
+                } if is_ephemeral_replica_unavailable(status_code, &message) => {
+                    ports::CompletionError::ProviderError {
+                        status_code,
+                        message,
+                    }
                 }
                 inference_providers::EmbeddingError::HttpError {
                     status_code,
@@ -3083,6 +3098,12 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
             }
             inference_providers::ScoreError::E2eeReplay(msg) => {
                 ports::CompletionError::E2eeReplay(msg)
+            }
+            inference_providers::ScoreError::HttpError {
+                status_code,
+                message,
+            } if is_ephemeral_replica_unavailable(status_code, &message) => {
+                ports::CompletionError::ProviderError { status_code, message }
             }
             inference_providers::ScoreError::HttpError {
                 status_code,

@@ -438,6 +438,7 @@ async fn the_long_context_permission_is_read_from_the_body_and_defaults_to_allow
         let AdmitOutcome::Allowed {
             allowed,
             long_context_allowed,
+            ..
         } = outcome
         else {
             panic!("allowed");

@@ -382,8 +382,6 @@ fn select(
     chat_id: &str,
     signatures: Vec<ChatSignature>,
 ) -> (Vec<ChatSignature>, Vec<&'static str>) {
-    const MAX_SIGNATURES: usize = 2;
-
     let mut kept: Vec<ChatSignature> = Vec::new();
     let mut dropped = Vec::new();
 
@@ -396,7 +394,7 @@ fn select(
             .any(|s| s.signing_algo == signature.signing_algo)
         {
             dropped.push("duplicate");
-        } else if kept.len() >= MAX_SIGNATURES {
+        } else if kept.len() >= cloud_platform_events::receipt::MAX_RECEIPTS {
             dropped.push("limit");
         } else {
             kept.push(signature);

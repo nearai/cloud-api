@@ -104,17 +104,21 @@ async fn store_provider_signature_before_response(
     owner: services::attestation::SignatureOwner,
     id: String,
     operation: &'static str,
-) {
+) -> bool {
+    if id.trim().is_empty() {
+        return false;
+    }
+
     let ticket = services::usage_sink::expect_signature(owner.organization_id, &id);
     let store = async move {
         let _ticket = ticket;
-        match tokio::time::timeout(
+        let outcome = tokio::time::timeout(
             SIGNATURE_STORE_TIMEOUT,
             attestation_service.store_stream_chat_signature_from_provider(owner, &id),
         )
-        .await
-        {
-            Ok(Ok(())) => tracing::debug!(operation, "Stored chat signature"),
+        .await;
+        match outcome {
+            Ok(Ok(())) => return true,
             Ok(Err(error)) => tracing::warn!(
                 operation,
                 error_kind = error.kind(),
@@ -130,6 +134,7 @@ async fn store_provider_signature_before_response(
                 attestation_service.release_chat_signature_pin(&id).await;
             }
         }
+        false
     };
     let stored = inference_providers::tracing_context::spawn_with_tracing_context(
         services::caller_credential::with_carried(
@@ -138,8 +143,26 @@ async fn store_provider_signature_before_response(
             store,
         ),
     );
-    if stored.await.is_err() {
+    stored.await.unwrap_or_else(|_| {
         tracing::error!(operation, "Provider signature task failed");
+        false
+    })
+}
+
+fn receipt_response(
+    headers: &crate::routes::common::EncryptionHeaders,
+    stored: bool,
+) -> axum::http::response::Builder {
+    let response = Response::builder();
+    if !stored
+        && matches!(
+            headers.signing_algo.as_deref(),
+            Some("ml-dsa-65" | "ml-dsa-87")
+        )
+    {
+        response.header("x-receipt-status", "unavailable")
+    } else {
+        response
     }
 }
 

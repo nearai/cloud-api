@@ -1244,6 +1244,9 @@ impl Fleet {
             return Ok(());
         }
         if id.trim().is_empty() {
+            if ephemeral::pq_requested(headers) {
+                return Ok(());
+            }
             return Err(CompletionError::InvalidResponse(
                 "Missing v4 receipt identifier".into(),
             ));
@@ -3306,7 +3309,11 @@ impl InferenceProvider for Fleet {
 
         // Parse the response from the raw bytes
         let image_response: ImageGenerationResponse = if is_v4 {
-            crate::parse_v4_image_generation_response(&raw_bytes).map_err(to_image_gen_error)?
+            crate::models::parse_v4_image_generation_with_receipt(
+                &raw_bytes,
+                ephemeral::pq_requested(&headers),
+            )
+            .map_err(to_image_gen_error)?
         } else {
             serde_json::from_slice(&raw_bytes).map_err(to_image_gen_error)?
         };
@@ -3584,7 +3591,11 @@ impl InferenceProvider for Fleet {
 
         let raw_bytes = response.bytes().await.map_err(to_score_error)?.to_vec();
         let mut score_response: ScoreResponse = if is_v4 {
-            crate::parse_v4_score_response(&raw_bytes).map_err(to_score_error)?
+            crate::models::parse_v4_score_with_receipt(
+                &raw_bytes,
+                ephemeral::pq_requested(&headers),
+            )
+            .map_err(to_score_error)?
         } else {
             serde_json::from_slice(&raw_bytes).map_err(to_score_error)?
         };
@@ -3679,7 +3690,11 @@ impl InferenceProvider for Fleet {
             crate::validate_v4_json_envelope(&raw_bytes).map_err(to_embedding_error)?;
         }
         if ephemeral::requested(&headers) {
-            let id = crate::v4_receipt_id(&raw_bytes).map_err(to_embedding_error)?;
+            let id = match crate::v4_receipt_id(&raw_bytes) {
+                Ok(id) => id,
+                Err(_) if ephemeral::pq_requested(&headers) => return Ok(raw_bytes),
+                Err(error) => return Err(to_embedding_error(error)),
+            };
             self.track_ephemeral_receipt(&headers, &id, served_index)
                 .map_err(to_embedding_error)?;
         }

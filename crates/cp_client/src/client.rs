@@ -158,6 +158,7 @@ impl CpError {
 
 /// A cloud-platform answer that reached us: any status below 500.
 pub struct CpResponse {
+    pub contract_version: Option<u32>,
     pub status: StatusCode,
     pub body: Bytes,
     /// The `ETag` response header, when it is present and readable.
@@ -597,6 +598,11 @@ impl CpClient {
         let outcome = async {
             let response = request.send().await.map_err(classify)?;
             let status = response.status();
+            let contract_version = response
+                .headers()
+                .get("x-contract-version")
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse().ok());
             let etag = response
                 .headers()
                 .get(reqwest::header::ETAG)
@@ -614,6 +620,7 @@ impl CpClient {
                 return Err(CpError::Status(status));
             }
             Ok(CpResponse {
+                contract_version,
                 status,
                 body,
                 etag,

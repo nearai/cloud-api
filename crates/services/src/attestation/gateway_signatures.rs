@@ -24,7 +24,7 @@ impl AttestationService {
         let env_tag = format!("{TAG_ENVIRONMENT}:{environment}");
         if let Some(profile) = owner.gateway_profile {
             let receipt =
-                self.gateway_pq
+                self.gateway_keys()?
                     .sign(profile, signature_id, &request_hash, &response_hash)?;
             return self
                 .repository

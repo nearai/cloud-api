@@ -29,6 +29,14 @@ pub(super) enum ReceiptAlgorithm {
     MlDsa87,
 }
 
+pub(super) fn pq_requested(headers: &HeaderMap) -> bool {
+    requested(headers)
+        && matches!(
+            ReceiptAlgorithm::from_headers(headers),
+            Ok(ReceiptAlgorithm::MlDsa65 | ReceiptAlgorithm::MlDsa87)
+        )
+}
+
 impl ReceiptAlgorithm {
     pub(super) fn from_headers(headers: &HeaderMap) -> Result<Self, CompletionError> {
         match headers
@@ -875,9 +883,12 @@ mod tests {
             headers.insert("x-key-mode", HeaderValue::from_static("ephemeral"));
             headers.insert("x-signing-algo", HeaderValue::from_static(algorithm));
 
-            assert!(fleet
+            // A missing lookup ID must not discard completed inference output.
+            fleet
                 .track_ephemeral_receipt(&headers, "", Some(1))
-                .is_err());
+                .unwrap();
+            assert!(!fleet.signature_rotation.lock().unwrap().contains_key(""));
+
             fleet
                 .track_ephemeral_receipt(&headers, "result", Some(1))
                 .unwrap();

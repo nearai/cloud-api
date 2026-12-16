@@ -688,3 +688,62 @@ async fn gateway_profile_selects_one_attested_signer() {
         .await;
     assert_eq!(invalid.status_code(), 400);
 }
+
+#[tokio::test]
+async fn unsupported_gateway_signing_is_refused_before_admission() {
+    let stack = Stack::start().await;
+    let (key, _) = stack.tenant("unsupported").await;
+
+    for algorithm in ["ml-dsa-65", "ml-dsa-87"] {
+        for path in [
+            "/v1/embeddings",
+            "/v1/score",
+            "/v1/rerank",
+            "/v1/images/generations",
+        ] {
+            let response = stack
+                .post(&key, path, chat())
+                .add_header("x-gateway-signing-algo", algorithm)
+                .await;
+
+            assert_eq!(response.status_code(), 400, "{path}");
+        }
+    }
+
+    assert!(stack.cp.admit_requests_since(0).await.is_empty());
+}
+
+#[tokio::test]
+async fn pq_receipts_require_a_compatible_contract_before_inference() {
+    use crate::admit::AdmitAnswer;
+    use crate::cp::{key, GrantFixture};
+
+    let stack = Stack::start().await;
+
+    for version in [None, Some(9)] {
+        let credential = key(&format!("contract-{version:?}"));
+        let grant = GrantFixture::tenant();
+        stack
+            .cp
+            .grant_answered(
+                &credential,
+                &grant,
+                AdmitAnswer::AllowWithVersion(Box::new(grant.admitted()), version),
+            )
+            .await;
+
+        for name in ["x-gateway-signing-algo", "x-signing-algo"] {
+            let response = stack
+                .chat(&credential, chat())
+                .add_header(name, "ml-dsa-65")
+                .await;
+
+            assert_eq!(response.status_code(), 503);
+            assert!(response.text().contains("receipt_unavailable"));
+        }
+
+        let classical = stack.chat(&credential, chat()).await;
+
+        assert_eq!(classical.status_code(), 200);
+    }
+}

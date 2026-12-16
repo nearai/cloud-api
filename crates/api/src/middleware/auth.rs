@@ -263,6 +263,47 @@ async fn run_in_scope(
     response
 }
 
+fn checked_gateway_profile(
+    request: &Request,
+    state: &AuthState,
+) -> Result<Option<services::attestation::GatewayProfile>, AuthRejection> {
+    let profile = gateway_profile(request.headers())?;
+    if profile.is_none() {
+        return Ok(None);
+    }
+
+    let path = request
+        .extensions()
+        .get::<axum::extract::OriginalUri>()
+        .map_or_else(|| request.uri().path(), |uri| uri.0.path());
+    if state.mode != AuthMode::Admit
+        || !matches!(
+            RouteFamily::of_path(path),
+            Some(
+                RouteFamily::Chat
+                    | RouteFamily::Text
+                    | RouteFamily::Messages
+                    | RouteFamily::Responses
+            )
+        )
+    {
+        return Err(AuthRejection::new(
+            StatusCode::BAD_REQUEST,
+            "Gateway signing is unsupported on this route",
+            "invalid_request_error",
+        ));
+    }
+    if !state.gateway_pq_available {
+        return Err(AuthRejection::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Gateway signing is unavailable",
+            "gateway_signing_unavailable",
+        ));
+    }
+
+    Ok(profile)
+}
+
 fn gateway_profile(
     headers: &axum::http::HeaderMap,
 ) -> Result<Option<services::attestation::GatewayProfile>, AuthRejection> {
@@ -307,7 +348,7 @@ pub async fn auth_middleware_with_workspace_context(
     request: Request,
     next: Next,
 ) -> Result<Response, AuthRejection> {
-    let profile = gateway_profile(request.headers())?;
+    let profile = checked_gateway_profile(&request, &state)?;
     let auth_header = request
         .headers()
         .get("authorization")
@@ -434,7 +475,7 @@ pub async fn anthropic_auth_middleware_with_workspace_context(
         .to_owned();
     let token = token.as_str();
 
-    let profile = gateway_profile(request.headers()).map_err(anthropic_from)?;
+    let profile = checked_gateway_profile(&request, &state).map_err(anthropic_from)?;
     let (mut authenticated, admission) =
         authenticate_api_key_with_context(&state, token, admit_source(&request))
             .await
@@ -504,6 +545,17 @@ async fn authenticate_api_key_with_context(
         .platform
         .admit(api_key, source.request_id, &input)
         .await?;
+    if source.pq_receipt
+        && admission
+            .contract_version
+            .is_none_or(|version| version < 10)
+    {
+        return Err(AuthRejection::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Post-quantum receipts unavailable",
+            "receipt_unavailable",
+        ));
+    }
     Ok((authenticated, Some(admission)))
 }
 
@@ -562,6 +614,7 @@ async fn messages_model(
 /// What a metered request's admission is read from, copied out of the request before any
 /// await: its id, route family, content type and buffered body.
 struct AdmitSource {
+    pq_receipt: bool,
     request_id: uuid::Uuid,
     family: RouteFamily,
     content_type: Option<String>,
@@ -590,7 +643,14 @@ fn admit_source(request: &Request) -> Result<AdmitSource, &'static str> {
         .get(axum::http::header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
+    let pq_receipt = request.headers().contains_key("x-gateway-signing-algo")
+        || request
+            .headers()
+            .get("x-signing-algo")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|algo| matches!(algo, "ml-dsa-65" | "ml-dsa-87"));
     Ok(AdmitSource {
+        pq_receipt,
         request_id,
         family,
         content_type,
@@ -610,6 +670,7 @@ pub enum AuthMode {
 /// State for authentication middleware
 #[derive(Clone)]
 pub struct AuthState {
+    pub gateway_pq_available: bool,
     /// The platform API: API keys are authenticated by it alone.
     pub platform: Arc<super::authorize::Admission>,
     /// How the routes this state guards are decided.
@@ -642,6 +703,7 @@ impl AuthState {
     ) -> Self {
         Self {
             platform,
+            gateway_pq_available: false,
             mode: AuthMode::Admit,
             models,
             body_parses: Arc::new(tokio::sync::Semaphore::new(permits.max(1))),

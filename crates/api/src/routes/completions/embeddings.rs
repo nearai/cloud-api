@@ -270,6 +270,7 @@ pub async fn embeddings(
         .await
     {
         Ok(response_bytes) => {
+            let mut stored = true;
             if encryption_headers.is_e2ee_v4() {
                 if let Err(err) =
                     crate::routes::common::require_v4_encrypted_response_bytes(&response_bytes)
@@ -277,10 +278,9 @@ pub async fn embeddings(
                     return err.into_response();
                 }
                 if encryption_headers.key_mode.is_some() {
-                    let Ok(id) = inference_providers::v4_receipt_id(&response_bytes) else {
-                        return StatusCode::BAD_GATEWAY.into_response();
-                    };
-                    store_provider_signature_before_response(
+                    let id =
+                        inference_providers::v4_receipt_id(&response_bytes).unwrap_or_default();
+                    stored = store_provider_signature_before_response(
                         app_state.attestation_service.clone(),
                         api_key.signature_owner(),
                         id,
@@ -365,7 +365,7 @@ pub async fn embeddings(
             }
 
             // Return raw response bytes
-            Response::builder()
+            receipt_response(&encryption_headers, stored)
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(response_bytes))

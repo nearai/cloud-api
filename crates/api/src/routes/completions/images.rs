@@ -236,7 +236,7 @@ pub async fn image_generations(
             // Store attestation signature for image generation (same pattern as chat
             // completions), with the usage record kept first so a client that leaves
             // during the write does not lose it.
-            if let Err(response) = sign_and_record_usage(
+            let stored = match sign_and_record_usage(
                 app_state.attestation_service.clone(),
                 api_key.signature_owner(),
                 provider_request_id.clone(),
@@ -248,12 +248,13 @@ pub async fn image_generations(
             )
             .await
             {
-                return response;
-            }
+                Ok(stored) => stored,
+                Err(response) => return response,
+            };
 
             // Return the exact bytes from the provider for hash verification
             // This ensures clients can hash the response and compare with attestation endpoints
-            Response::builder()
+            receipt_response(&encryption_headers, stored)
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(response_with_bytes.raw_bytes))
@@ -808,11 +809,15 @@ async fn sign_and_record_usage(
     operation_label: &'static str,
     usage_ticket: Option<services::usage_sink::UsageTicket>,
     model_name: &str,
-) -> Result<(), Response> {
+) -> Result<bool, Response> {
     let model_name = model_name.to_string();
     let work = async move {
-        store_provider_signature_before_response(attestation_service, owner, id, operation).await;
-        record_usage_before_response(request, operation_label, usage_ticket, &model_name).await
+        let stored =
+            store_provider_signature_before_response(attestation_service, owner, id, operation)
+                .await;
+
+        record_usage_before_response(request, operation_label, usage_ticket, &model_name).await?;
+        Ok(stored)
     };
     let work = services::caller_credential::with_carried(
         services::caller_credential::current_caller_credential(),

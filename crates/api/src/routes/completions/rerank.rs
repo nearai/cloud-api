@@ -291,6 +291,7 @@ pub async fn rerank(
         .await
     {
         Ok(mut response) => {
+            let mut stored = true;
             if encryption_headers.is_e2ee_v4() {
                 let Some(raw_bytes) = response.raw_bytes.as_deref() else {
                     return (
@@ -308,7 +309,7 @@ pub async fn rerank(
                     return err.into_response();
                 }
                 if encryption_headers.key_mode.is_some() {
-                    store_provider_signature_before_response(
+                    stored = store_provider_signature_before_response(
                         app_state.attestation_service.clone(),
                         api_key.signature_owner(),
                         response.id.clone(),
@@ -393,7 +394,7 @@ pub async fn rerank(
 
             if response.encrypted_response.is_some() {
                 if let Some(raw_bytes) = response.raw_bytes {
-                    Response::builder()
+                    receipt_response(&encryption_headers, stored)
                         .status(StatusCode::OK)
                         .header(header::CONTENT_TYPE, "application/json")
                         .body(Body::from(raw_bytes))

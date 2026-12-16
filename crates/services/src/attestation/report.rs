@@ -248,7 +248,7 @@ impl AttestationService {
                 .transpose()
                 .map_err(|_| AttestationError::InternalError("Invalid TLS fingerprint".into()))?;
             let (report_data, signing_public_key) = if let Some(profile) = profile {
-                let public = self.gateway_pq.public(profile);
+                let public = self.gateway_keys()?.public(profile);
                 let data = profile.report_data(&public, &nonce_bytes, fp.as_deref());
                 (data, Some(hex::encode(public)))
             } else {

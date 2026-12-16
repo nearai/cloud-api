@@ -17,7 +17,7 @@ type GatewaySigningKeys = (
     VerifyingKey,
     EcdsaSigningKey,
     EcdsaVerifyingKey,
-    super::gateway_pq::GatewayKeys,
+    Option<super::gateway_pq::GatewayKeys>,
 );
 
 impl AttestationService {
@@ -52,13 +52,19 @@ impl AttestationService {
             ed25519_verifying_key,
             ecdsa_signing_key,
             ecdsa_verifying_key,
-            super::gateway_pq::GatewayKeys::generate(),
+            Some(super::gateway_pq::GatewayKeys::generate()),
         ))
     }
 
     pub(in crate::attestation) async fn derive_signing_keys_from_dstack(
     ) -> Result<GatewaySigningKeys, AttestationError> {
         let client = dstack_client::DstackClient::new(None);
+        Self::derive_keys(&client).await
+    }
+
+    async fn derive_keys(
+        client: &dstack_client::DstackClient,
+    ) -> Result<GatewaySigningKeys, AttestationError> {
         let ed25519_key_resp = client
             .get_key(Some(GATEWAY_KEY_PATH_ED25519.into()), None)
             .await
@@ -130,7 +136,10 @@ impl AttestationService {
             ed25519_verifying_key,
             ecdsa_signing_key,
             ecdsa_verifying_key,
-            super::gateway_pq::GatewayKeys::derive(&client).await?,
+            super::gateway_pq::GatewayKeys::derive(client)
+                .await
+                .inspect_err(|_| tracing::warn!("Gateway ML-DSA keys unavailable"))
+                .ok(),
         ))
     }
 
@@ -153,9 +162,19 @@ impl AttestationService {
         (signature, signing_key_hex)
     }
 
+    pub fn gateway_pq_available(&self) -> bool {
+        self.gateway_pq.is_some()
+    }
+
+    pub(super) fn gateway_keys(&self) -> Result<&super::gateway_pq::GatewayKeys, AttestationError> {
+        self.gateway_pq.as_ref().ok_or_else(|| {
+            AttestationError::InternalError("Gateway ML-DSA keys unavailable".into())
+        })
+    }
+
     pub fn get_signing_address(&self, algo: &str) -> Result<Vec<u8>, AttestationError> {
         if let Some(profile) = super::GatewayProfile::parse(&algo.to_ascii_lowercase()) {
-            return Ok(self.gateway_pq.address(profile).to_vec());
+            return Ok(self.gateway_keys()?.address(profile).to_vec());
         }
         match algo.to_lowercase().as_str() {
             "ed25519" => Ok(self.ed25519_verifying_key.as_bytes().to_vec()),
@@ -216,5 +235,35 @@ mod tests {
             .verifying_key()
             .verify_strict(b"", &signature)
             .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod key_availability_tests {
+    use super::*;
+    use wiremock::{
+        matchers::{body_partial_json, path},
+        Mock, MockServer, ResponseTemplate,
+    };
+
+    #[tokio::test]
+    async fn classical_keys_remain_usable_without_pq_keys() {
+        let server = MockServer::start().await;
+        for name in [GATEWAY_KEY_PATH_ED25519, GATEWAY_KEY_PATH_ECDSA] {
+            Mock::given(path("/GetKey"))
+                .and(body_partial_json(serde_json::json!({"path": name})))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "key": "01".repeat(32),
+                    "signature_chain": []
+                })))
+                .mount(&server)
+                .await;
+        }
+        let client = dstack_client::DstackClient::new(Some(&server.uri()));
+        let (key, public, _, _, pq) = AttestationService::derive_keys(&client).await.unwrap();
+
+        assert!(pq.is_none());
+        let signature = key.sign(b"receipt");
+        public.verify_strict(b"receipt", &signature).unwrap();
     }
 }

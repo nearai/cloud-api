@@ -258,6 +258,104 @@ async fn provider_overload_is_429_and_records_no_usage() {
 }
 
 #[tokio::test]
+async fn pq_overload_preserves_the_replica_status_without_replaying_inference() {
+    use crate::cp::{key, GrantFixture};
+    use inference_providers::attested::nearai::{Config, Provider};
+    use wiremock::matchers::{method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[derive(serde::Deserialize)]
+    struct Profile {
+        algorithm: String,
+        model: String,
+        pin: String,
+        signing_size: usize,
+        tls: bool,
+    }
+
+    let profiles: Vec<Profile> =
+        serde_json::from_str(include_str!("../../../../test-fixtures/pq-v4.json")).unwrap();
+    let model = &profiles[0].model;
+    let stack = Stack::start_with(StackOptions {
+        models: vec![CatalogModelFixture::listed(
+            model,
+            QWEN_INPUT_COST,
+            QWEN_OUTPUT_COST,
+        )],
+        ..Default::default()
+    })
+    .await;
+
+    let backend = MockServer::start().await;
+    let provider = Provider::new(Config::new(backend.uri(), None, None));
+    stack
+        .pool
+        .register_provider(model.clone(), Arc::new(provider))
+        .await;
+
+    let key = key("overload");
+    let grant = GrantFixture::tenant();
+    let mut admitted = grant.admitted();
+    admitted.route.truncate(1);
+    let candidate = &mut admitted.route[0];
+    candidate.provider_type = cp_client::admit::ServedProviderType::Vllm;
+    candidate.attested = true;
+    candidate.upstream_model = model.clone();
+    stack.cp.grant_admitted(&key, &grant, admitted).await;
+
+    for algorithm in ["ml-dsa-65", "ml-dsa-87"] {
+        let profile = profiles
+            .iter()
+            .find(|p| !p.tls && p.algorithm == algorithm)
+            .expect("a v4 fixture for each signing algorithm");
+        let report = json!({
+            "model_name": model,
+            "key_mode": "ephemeral",
+            "signing_algo": algorithm,
+            "encryption_public_key": "11".repeat(1216),
+            "signing_public_key": "22".repeat(profile.signing_size),
+        });
+        Mock::given(method("GET"))
+            .and(path("/v1/attestation/report"))
+            .and(query_param("signing_algo", algorithm))
+            .respond_with(ResponseTemplate::new(200).set_body_json(report))
+            .mount(&backend)
+            .await;
+
+        for route in ["/v1/embeddings", "/v1/rerank", "/v1/score"] {
+            for status in [429, 503] {
+                let _one_dispatch = Mock::given(method("POST"))
+                    .and(path(route))
+                    .respond_with(ResponseTemplate::new(status))
+                    .expect(1)
+                    .mount_as_scoped(&backend)
+                    .await;
+
+                let body = json!({
+                    "model": model,
+                    "encrypted_request": hex::encode([0u8; 16]),
+                });
+
+                let response = stack
+                    .post(&key, route, body)
+                    .add_header("x-encryption-version", "4")
+                    .add_header("x-key-mode", "ephemeral")
+                    .add_header("x-signing-algo", algorithm)
+                    .add_header("x-model-pub-key", profile.pin.as_str())
+                    .await;
+
+                assert_eq!(response.status_code(), status, "{route} {algorithm}");
+                assert_eq!(response.header("x-should-retry"), "false");
+                assert_eq!(
+                    response.json::<Value>()["error"]["code"],
+                    "ephemeral_replica_unavailable"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_malformed_body_is_400_after_admission_and_before_the_provider() {
     let stack = Stack::start().await;
     let (key, _) = stack.tenant("badbody").await;

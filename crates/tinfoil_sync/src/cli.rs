@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use services::attestation::tinfoil_pins::TinfoilPins;
 
-use crate::classify::{classify_with_earlier, rejections};
+use crate::classify::{evaluate, merge_verified, unpinned_projects};
 use crate::probe::{self, ProbeConfig};
 use crate::report::render_markdown;
 use crate::{admin_pin_rows, admin_pins_json, audit_json, load_evidence};
@@ -81,14 +81,12 @@ pub async fn run_sync(
         .await
         .map_err(|e| (1, e.to_string()))?;
 
-    let (pins, added) = classify_with_earlier(&base, &earlier, &out.observations, &out.sigstore);
-    // Disagreements between a live row and its verified Sigstore predicate are
-    // reported with the other not-pinned notes.
+    let (mut verified, rejected) = evaluate(&out.observations, &out.sigstore);
+    verified.merge_never_remove(&crate::registry::verified_projects(&base, &out).await);
+    let (pins, added) = merge_verified(&base, &earlier, &verified, &out.observations.observed_at);
     let mut notes = out.notes.clone();
-    notes.extend(crate::classify::unpinned_projects(&base, &out.observations));
-    notes.extend(rejections(&out.observations, &out.sigstore));
-    let (verified, _) =
-        crate::classify::classify(&TinfoilPins::default(), &out.observations, &out.sigstore);
+    notes.extend(unpinned_projects(&pins, &out.observations));
+    notes.extend(rejected);
     let (admin_rows, left_out) =
         admin_pin_rows(&base, &out.observations, &out.sigstore, &out.model_bundles);
     notes.extend(left_out.into_iter().map(|c| {

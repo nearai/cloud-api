@@ -49,20 +49,16 @@ pub fn render_markdown(
     let mut out = format!("# Tinfoil measurement sync, {date}\n\n");
     if added.is_empty() {
         out.push_str(
-            "No new rows: every live measurement that Sigstore confirms is already pinned. \
+            "No new rows. \
              Anything observed but not pinned is listed under \"Not pinned\".\n",
         );
     } else {
         out.push_str(
-            "Each row below was seen in a live Tinfoil attestation or proxy document and \
-             equals the measurement in the release's Sigstore attestation (Fulcio chain, \
-             Rekor inclusion, signer `tinfoil-release-publish.yml` in the same repo at the \
-             same tag). Router rows additionally passed full SEV-SNP verification \
-             (VCEK chain, TCB floor, debug bit, TLS key binding). Model rows are checked \
-             against the Sigstore predicate; the model enclaves' own attestations are not \
-             verified by this job.\n\n",
+            "Each proposed row was observed live. Router and repository rows matched verified \
+             release attestations. Project rows matched a fresh enclave quote for the listed \
+             project, revision, runtime tag and registers. Review new revisions before merging.\n\n",
         );
-        out.push_str("| Kind | Slug | Repo | Tag | Measurement | Source | Observed |\n");
+        out.push_str("| Kind | Slug | Repo or project / revision | Tag | Measurement | Source | Observed |\n");
         out.push_str("|---|---|---|---|---|---|---|\n");
         let mut omitted = 0usize;
         for a in added {

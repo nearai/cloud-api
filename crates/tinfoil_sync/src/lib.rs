@@ -7,7 +7,7 @@
 //! release is then checked against its Sigstore attestation
 //! ([`tinfoil_provenance`]). The classifier ([`classify`]) adds a row to the
 //! compiled pins file (`services::attestation::tinfoil_pins`) only if the row
-//! was seen live and equals the measurement in the Sigstore predicate. Rows are
+//! was seen live and matches the signed release or a verified project quote. Rows are
 //! never removed. A person reviews and merges the resulting PR. This crate is
 //! CI tooling, never a dependency of `api` or `services`, and is not part of
 //! the API image. The runtime verifies the ATC `sigstore_bundle` through
@@ -17,6 +17,7 @@
 pub mod classify;
 pub mod cli;
 pub mod probe;
+mod registry;
 pub mod report;
 
 use classify::{Earlier, Observations};

@@ -1,10 +1,12 @@
 use dstack_sdk::dstack_client::DstackClient;
 use hkdf::Hkdf;
-use ml_dsa::{Keypair, MlDsa65, MlDsa87, Seed, Signer, SigningKey};
+use ml_dsa::{Keypair, MlDsa65, MlDsa87, MlDsaParams, Seed, SigningKey};
+use rand::rngs::SysRng;
 use sha2::{Digest, Sha512};
 use zeroize::Zeroizing;
 
 use super::{AttestationError, ChatSignature, SignatureKind};
+use crate::common::lower_hex;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GatewayProfile {
@@ -71,9 +73,29 @@ fn invalid_key() -> AttestationError {
     AttestationError::InternalError("Unable to derive gateway signing key".into())
 }
 
+struct GatewaySigner<P: MlDsaParams> {
+    key: SigningKey<P>,
+    address: [u8; 64],
+}
+
+impl<P: MlDsaParams> GatewaySigner<P> {
+    fn new(key: SigningKey<P>) -> Self {
+        let address = Sha512::digest(key.verifying_key().encode()).into();
+        Self { key, address }
+    }
+
+    fn sign_hex(&self, text: &[u8]) -> Result<String, ml_dsa::Error> {
+        let signature = self
+            .key
+            .expanded_key()
+            .sign_randomized(text, &[], &mut SysRng)?;
+        Ok(hex::encode(signature.encode()))
+    }
+}
+
 pub(super) struct GatewayKeys {
-    key65: SigningKey<MlDsa65>,
-    key87: SigningKey<MlDsa87>,
+    signer65: GatewaySigner<MlDsa65>,
+    signer87: GatewaySigner<MlDsa87>,
 }
 
 impl GatewayKeys {
@@ -81,24 +103,31 @@ impl GatewayKeys {
         let seed65 = GatewayProfile::MlDsa65.seed(client).await?;
         let seed87 = GatewayProfile::MlDsa87.seed(client).await?;
         Ok(Self {
-            key65: SigningKey::from_seed(&seed65),
-            key87: SigningKey::from_seed(&seed87),
+            signer65: GatewaySigner::new(SigningKey::from_seed(&seed65)),
+            signer87: GatewaySigner::new(SigningKey::from_seed(&seed87)),
         })
     }
 
-    #[cfg(debug_assertions)]
+    #[cfg(any(test, debug_assertions))]
     pub(super) fn generate() -> Self {
         use ml_dsa::Generate;
         Self {
-            key65: SigningKey::generate(),
-            key87: SigningKey::generate(),
+            signer65: GatewaySigner::new(SigningKey::generate()),
+            signer87: GatewaySigner::new(SigningKey::generate()),
         }
     }
 
     pub(super) fn public(&self, profile: GatewayProfile) -> Vec<u8> {
         match profile {
-            GatewayProfile::MlDsa65 => self.key65.verifying_key().encode().to_vec(),
-            GatewayProfile::MlDsa87 => self.key87.verifying_key().encode().to_vec(),
+            GatewayProfile::MlDsa65 => self.signer65.key.verifying_key().encode().to_vec(),
+            GatewayProfile::MlDsa87 => self.signer87.key.verifying_key().encode().to_vec(),
+        }
+    }
+
+    pub(super) fn address(&self, profile: GatewayProfile) -> &[u8; 64] {
+        match profile {
+            GatewayProfile::MlDsa65 => &self.signer65.address,
+            GatewayProfile::MlDsa87 => &self.signer87.address,
         }
     }
 
@@ -109,7 +138,13 @@ impl GatewayKeys {
         request: &str,
         response: &str,
     ) -> Result<ChatSignature, AttestationError> {
-        let address = hex::encode(Sha512::digest(self.public(profile)));
+        if !lower_hex(request, 32) || !lower_hex(response, 32) {
+            return Err(AttestationError::InvalidParameter(
+                "Gateway receipt requires lowercase hex SHA-256 digests".into(),
+            ));
+        }
+
+        let address = hex::encode(self.address(profile));
         let text = serde_json::to_string(&(
             "nearai-gateway-receipt-v1",
             profile.name(),
@@ -119,17 +154,13 @@ impl GatewayKeys {
             response,
         ))
         .map_err(|_| invalid_key())?;
+
         let signature = match profile {
-            GatewayProfile::MlDsa65 => self
-                .key65
-                .try_sign(text.as_bytes())
-                .map(|s| hex::encode(s.encode())),
-            GatewayProfile::MlDsa87 => self
-                .key87
-                .try_sign(text.as_bytes())
-                .map(|s| hex::encode(s.encode())),
+            GatewayProfile::MlDsa65 => self.signer65.sign_hex(text.as_bytes()),
+            GatewayProfile::MlDsa87 => self.signer87.sign_hex(text.as_bytes()),
         }
         .map_err(|_| AttestationError::InternalError("Gateway signing failed".into()))?;
+
         Ok(ChatSignature {
             text,
             signature,
@@ -143,7 +174,7 @@ impl GatewayKeys {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ml_dsa::Verifier;
+    use ml_dsa::{Signature, Verifier, VerifyingKey};
 
     #[tokio::test]
     async fn reloading_an_app_recovers_both_keys_from_separate_paths() {
@@ -177,6 +208,30 @@ mod tests {
     }
 
     #[test]
+    fn rejects_malformed_digests_before_signing() {
+        let keys = GatewayKeys::generate();
+        let valid = "ab".repeat(32);
+        let invalid = [
+            String::new(),
+            "a".repeat(63),
+            "b".repeat(65),
+            "g".repeat(64),
+            valid.to_uppercase(),
+        ];
+
+        for profile in [GatewayProfile::MlDsa65, GatewayProfile::MlDsa87] {
+            for bad in &invalid {
+                for (request, response) in [(bad, &valid), (&valid, bad)] {
+                    assert!(matches!(
+                        keys.sign(profile, "id", request, response),
+                        Err(AttestationError::InvalidParameter(_))
+                    ));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn independent_signers_and_tls_bound_quotes() {
         let seed = |profile: GatewayProfile| profile.expand(&[42; 32]).unwrap();
         let a = GatewayProfile::MlDsa65;
@@ -184,8 +239,8 @@ mod tests {
         assert_ne!(&*seed(a), &*seed(b));
         assert!(a.expand(&[0; 31]).is_err());
         let keys = GatewayKeys {
-            key65: SigningKey::from_seed(&seed(a)),
-            key87: SigningKey::from_seed(&seed(b)),
+            signer65: GatewaySigner::new(SigningKey::from_seed(&seed(a))),
+            signer87: GatewaySigner::new(SigningKey::from_seed(&seed(b))),
         };
 
         for profile in [a, b] {
@@ -195,23 +250,40 @@ mod tests {
             assert_eq!(data.len(), 64);
             assert_ne!(data, profile.report_data(&public, &[8; 32], None));
             assert_ne!(data, profile.report_data(&public, &nonce, Some(&[0; 32])));
+        }
+    }
 
-            let receipt = keys
-                .sign(profile, "id", &"a".repeat(64), &"b".repeat(64))
-                .unwrap();
-            let sig = hex::decode(receipt.signature).unwrap();
-            let msg = receipt.text.as_bytes();
-            match profile {
-                GatewayProfile::MlDsa65 => keys
-                    .key65
-                    .verifying_key()
-                    .verify(msg, &sig.as_slice().try_into().unwrap())
-                    .unwrap(),
-                GatewayProfile::MlDsa87 => keys
-                    .key87
-                    .verifying_key()
-                    .verify(msg, &sig.as_slice().try_into().unwrap())
-                    .unwrap(),
+    #[test]
+    fn repeated_signing_preserves_the_address_and_randomizes_the_signature() {
+        fn verify<P: MlDsaParams>(public: &[u8], receipt: &ChatSignature) {
+            let key = VerifyingKey::<P>::decode(public.try_into().unwrap());
+            let bytes = hex::decode(&receipt.signature).unwrap();
+            let signature = Signature::<P>::try_from(bytes.as_slice()).unwrap();
+
+            key.verify(receipt.text.as_bytes(), &signature).unwrap();
+            assert!(key.verify(b"changed", &signature).is_err());
+        }
+
+        let keys = GatewayKeys::generate();
+        let request = "a".repeat(64);
+        let response = "b".repeat(64);
+
+        for profile in [GatewayProfile::MlDsa65, GatewayProfile::MlDsa87] {
+            let public = keys.public(profile);
+            let address = hex::encode(Sha512::digest(&public));
+
+            let first = keys.sign(profile, "id", &request, &response).unwrap();
+            let second = keys.sign(profile, "id", &request, &response).unwrap();
+
+            assert_eq!(first.text, second.text);
+            assert_ne!(first.signature, second.signature);
+
+            for receipt in [first, second] {
+                assert_eq!(receipt.signing_address, address);
+                match profile {
+                    GatewayProfile::MlDsa65 => verify::<MlDsa65>(&public, &receipt),
+                    GatewayProfile::MlDsa87 => verify::<MlDsa87>(&public, &receipt),
+                }
             }
         }
     }

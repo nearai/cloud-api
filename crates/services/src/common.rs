@@ -25,6 +25,13 @@ pub mod encryption_headers {
     pub const ENCRYPT_ALL_FIELDS: &str = "x_encrypt_all_fields";
 }
 
+pub(crate) fn lower_hex(value: &str, bytes: usize) -> bool {
+    value.len() == 2 * bytes
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 pub fn generate_api_key() -> String {
     format!(
         "{}{}",

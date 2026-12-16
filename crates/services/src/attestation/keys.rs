@@ -155,7 +155,7 @@ impl AttestationService {
 
     pub fn get_signing_address(&self, algo: &str) -> Result<Vec<u8>, AttestationError> {
         if let Some(profile) = super::GatewayProfile::parse(&algo.to_ascii_lowercase()) {
-            return Ok(sha2::Sha512::digest(self.gateway_pq.public(profile)).to_vec());
+            return Ok(self.gateway_pq.address(profile).to_vec());
         }
         match algo.to_lowercase().as_str() {
             "ed25519" => Ok(self.ed25519_verifying_key.as_bytes().to_vec()),

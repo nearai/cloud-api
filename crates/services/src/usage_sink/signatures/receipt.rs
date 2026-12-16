@@ -1,6 +1,7 @@
 //! Structural validation before persistence. Clients verify the signature
 //! with the original attested key.
 use crate::attestation::{ChatSignature, SignatureKind};
+use crate::common::lower_hex;
 
 pub(super) fn validate(chat_id: &str, receipt: &ChatSignature) -> Result<(), &'static str> {
     if !graphic(chat_id, 255) || !graphic(&receipt.signing_address, 255) {
@@ -129,11 +130,4 @@ fn valid_pq_receipt(
         && receipt.status == "success"
         && lower_hex(receipt.request, 64)
         && lower_hex(receipt.response, 64)
-}
-
-fn lower_hex(value: &str, bytes: usize) -> bool {
-    value.len() == 2 * bytes
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }

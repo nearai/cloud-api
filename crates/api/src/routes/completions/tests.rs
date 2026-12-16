@@ -1108,6 +1108,134 @@ fn finish_chunk_with_empty_delta_drains_tool_call_arguments_in_place() {
 }
 
 #[test]
+fn provider_client_errors_replace_python_object_reprs() {
+    let message = "Invalid data <Buffer object at 0x7f1234567890>";
+    for status in [400, 404, 422, 429] {
+        let (code, _, detail) =
+            super::embeddings::classify_provider_error_with(status, message.into(), "Failed");
+        assert_eq!(code.as_u16(), status);
+        assert_eq!(detail, "Invalid data <object>");
+    }
+    let (_, _, detail) = super::embeddings::classify_rerank_or_score_provider_error(
+        false,
+        421,
+        message.into(),
+        "Failed",
+    );
+    assert_eq!(detail, "Invalid data <object>");
+}
+
+#[test]
+fn sse_error_frame_sanitizes_provider_details() {
+    for (status_code, is_external) in [
+        (400, false),
+        (400, true),
+        (404, false),
+        (413, true),
+        (422, true),
+    ] {
+        let frame = sse_error_frame(&inference_providers::CompletionError::HttpError {
+            status_code,
+            message: "Invalid input <function <lambda> at 0x7f1234567890> from https://example.test/clip at 192.0.2.1:8000".into(),
+            is_external,
+        });
+        let payload: serde_json::Value = serde_json::from_slice(&frame[b"data: ".len()..]).unwrap();
+        assert_eq!(payload["error"]["type"], "invalid_request_error");
+        assert_eq!(
+            payload["error"]["message"],
+            "Invalid input <object> from [URL_REDACTED] at [IP_REDACTED]"
+        );
+    }
+}
+
+#[test]
+fn sse_error_frame_uses_public_messages_for_provider_failures() {
+    let unavailable = "The model is currently unavailable. Please try again later.";
+    let overloaded =
+        "The service is temporarily overloaded. Please retry with exponential backoff.";
+    let model_timeout = "The request timed out waiting for the model to respond. Please try again.";
+    for (status_code, is_external, expected) in [
+        (401, false, unavailable),
+        (403, false, unavailable),
+        (407, false, unavailable),
+        (408, false, "The request timed out. Please try again."),
+        (404, true, unavailable),
+        (418, true, unavailable),
+        (500, false, unavailable),
+        (502, false, unavailable),
+        (503, false, overloaded),
+        (504, false, model_timeout),
+        (504, true, unavailable),
+    ] {
+        let frame = sse_error_frame(&inference_providers::CompletionError::HttpError {
+            status_code,
+            message: "provider diagnostic".into(),
+            is_external,
+        });
+        let payload: serde_json::Value = serde_json::from_slice(&frame[b"data: ".len()..]).unwrap();
+        assert_eq!(
+            payload["error"],
+            serde_json::json!({"message": expected, "type": "server_error"}),
+            "status {status_code}, external {is_external}"
+        );
+    }
+
+    let rate_limited =
+        "Rate limit exceeded by upstream provider. Please retry with exponential backoff.";
+    let client_media = "One or more image or video inputs could not be fetched or decoded. \
+                        Ensure each URL is reachable and resolves to a valid image or video.";
+    for (error, expected_type, expected_message) in [
+        (
+            inference_providers::CompletionError::HttpError {
+                status_code: 429,
+                message: "provider diagnostic".into(),
+                is_external: false,
+            },
+            "rate_limit_exceeded",
+            rate_limited,
+        ),
+        (
+            inference_providers::CompletionError::CompletionError("provider diagnostic".into()),
+            "server_error",
+            unavailable,
+        ),
+        (
+            inference_providers::CompletionError::InvalidResponse("provider diagnostic".into()),
+            "server_error",
+            unavailable,
+        ),
+        (
+            inference_providers::CompletionError::Unknown("provider diagnostic".into()),
+            "server_error",
+            unavailable,
+        ),
+        (
+            inference_providers::CompletionError::Timeout {
+                operation: "chat_completion_stream".into(),
+                timeout_seconds: 30,
+            },
+            "server_error",
+            model_timeout,
+        ),
+        (
+            inference_providers::CompletionError::ClientMediaError(
+                "https://example.test/clip.png".into(),
+            ),
+            "invalid_request_error",
+            client_media,
+        ),
+    ] {
+        let frame = sse_error_frame(&error);
+        let payload: serde_json::Value = serde_json::from_slice(&frame[b"data: ".len()..]).unwrap();
+        assert_eq!(
+            payload["error"],
+            serde_json::json!({"message": expected_message, "type": expected_type}),
+            "error {error:?}"
+        );
+    }
+}
+
+#[test]
 fn test_classify_provider_error_404_surfaces_message() {
     let (status, error_type, message) =
         classify_provider_error(404, "model 'foo' not found".to_string());

@@ -110,7 +110,7 @@ async fn missing_fingerprint_preserves_existing_error_on_both_report_paths() -> 
         Err(error) => error,
     };
     let ita_error = service
-        .collect_ita_gateway_quote(&verifier_nonce(), "ed25519", &"00".repeat(32), true)
+        .collect_ita_gateway_quote(&verifier_nonce(), "ed25519", &"00".repeat(32), true, None)
         .await
         .expect_err("missing fingerprint must fail the ITA gateway quote");
 
@@ -263,7 +263,10 @@ async fn rotated_certificate_is_bound_by_ita_without_report_request() -> TestRes
         .to_str()
         .ok_or("certificate path is not UTF-8")?;
     service.tls_cert_fingerprint = crate::attestation::TlsCertTracker::new(Some(path.into()));
-    let fingerprint_a = service.tls_cert_fingerprint.current();
+    let fingerprint_a = service
+        .tls_cert_fingerprint
+        .snapshot()
+        .map(|snapshot| snapshot.fingerprint.clone());
     write_cert_at(cert.path(), CERT_B, mtime + Duration::from_secs(1))?;
     let fingerprint_b = compute_spki_hash(path)?;
     assert_ne!(fingerprint_a.as_deref(), Some(fingerprint_b.as_str()));

@@ -1,4 +1,5 @@
 use super::*;
+use services::completions::public_provider_error_message;
 
 /// Returns a safe-to-log category string for a stream-level completion error.
 pub(super) fn completion_stream_error_category(
@@ -27,6 +28,15 @@ pub(super) fn completion_stream_error_openai_type(
     e: &inference_providers::CompletionError,
 ) -> &'static str {
     match e {
+        inference_providers::CompletionError::HttpError {
+            status_code,
+            is_external,
+            ..
+        } if matches!(status_code, 401 | 403 | 407 | 408)
+            || (*is_external && !matches!(status_code, 400 | 413 | 422 | 429)) =>
+        {
+            "server_error"
+        }
         inference_providers::CompletionError::Admission { status_code, .. }
         | inference_providers::CompletionError::HttpError { status_code, .. } => match *status_code
         {
@@ -55,7 +65,7 @@ pub(super) fn completion_stream_error_openai_type(
 pub(super) fn sse_error_frame(e: &inference_providers::CompletionError) -> Bytes {
     let payload = serde_json::json!({
         "error": {
-            "message": e.to_string(),
+            "message": public_provider_error_message(e, None),
             "type": completion_stream_error_openai_type(e),
         }
     });

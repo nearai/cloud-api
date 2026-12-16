@@ -1,4 +1,5 @@
 use super::*;
+use services::inference_provider_pool::scrub_python_object_reprs;
 
 /// Text embeddings endpoint (passthrough)
 ///
@@ -58,27 +59,23 @@ pub(super) fn classify_provider_error_with(
     upstream_message: String,
     failure_message: &'static str,
 ) -> (StatusCode, &'static str, String) {
-    let generic = || {
-        (
+    if !(400..=499).contains(&upstream_status) || matches!(upstream_status, 401 | 403 | 407) {
+        return (
             StatusCode::INTERNAL_SERVER_ERROR,
             "server_error",
             failure_message.to_string(),
-        )
-    };
-    match upstream_status {
-        401 | 403 | 407 => generic(),
-        404 => (StatusCode::NOT_FOUND, "not_found_error", upstream_message),
-        429 => (
-            StatusCode::TOO_MANY_REQUESTS,
-            "rate_limit_error",
-            upstream_message,
-        ),
-        s if (400..=499).contains(&s) => {
-            let http_status = StatusCode::from_u16(s).unwrap_or(StatusCode::BAD_REQUEST);
-            (http_status, "invalid_request_error", upstream_message)
-        }
-        _ => generic(),
+        );
     }
+    let error_type = match upstream_status {
+        404 => "not_found_error",
+        429 => "rate_limit_error",
+        _ => "invalid_request_error",
+    };
+    (
+        StatusCode::from_u16(upstream_status).unwrap_or(StatusCode::BAD_REQUEST),
+        error_type,
+        scrub_python_object_reprs(&upstream_message),
+    )
 }
 
 /// Classify a provider error for `/v1/rerank` and `/v1/score`.
@@ -94,14 +91,7 @@ pub(super) fn classify_rerank_or_score_provider_error(
     upstream_message: String,
     failure_message: &'static str,
 ) -> (StatusCode, &'static str, String) {
-    if !is_e2ee_v4 {
-        if upstream_status == StatusCode::MISDIRECTED_REQUEST.as_u16() {
-            return (
-                StatusCode::MISDIRECTED_REQUEST,
-                "invalid_request_error",
-                upstream_message,
-            );
-        }
+    if !is_e2ee_v4 && upstream_status != StatusCode::MISDIRECTED_REQUEST.as_u16() {
         let http_status =
             StatusCode::from_u16(upstream_status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
         return (http_status, "server_error", failure_message.to_string());
@@ -147,18 +137,19 @@ pub async fn embeddings(
         model: String,
     }
 
+    let invalid_body = |e: serde_json::Error| {
+        (
+            StatusCode::BAD_REQUEST,
+            ResponseJson(ErrorResponse::new(
+                format!("Invalid request body: {e}"),
+                "invalid_request_error".to_string(),
+            )),
+        )
+            .into_response()
+    };
     let model_name = match serde_json::from_slice::<ModelExtract>(&body) {
         Ok(extract) => extract.model,
-        Err(e) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                ResponseJson(ErrorResponse::new(
-                    format!("Invalid request body: {e}"),
-                    "invalid_request_error".to_string(),
-                )),
-            )
-                .into_response();
-        }
+        Err(e) => return invalid_body(e),
     };
     requested_model.set(&model_name);
 
@@ -223,6 +214,45 @@ pub async fn embeddings(
         }
         if let Err(err) = crate::routes::common::validate_e2ee_v4_outer_envelope(&body, false) {
             return err.into_response();
+        }
+    } else if let Some(declared) = model.input_modalities.as_deref().filter(|m| !m.is_empty()) {
+        #[derive(serde::Deserialize)]
+        struct EmbeddingModalityExtract {
+            #[serde(default)]
+            input: Option<serde_json::Value>,
+            #[serde(default)]
+            messages: Option<serde_json::Value>,
+        }
+
+        let extract = match serde_json::from_slice::<EmbeddingModalityExtract>(&body) {
+            Ok(extract) => extract,
+            Err(e) => return invalid_body(e),
+        };
+        for (param, value) in [("input", extract.input), ("messages", extract.messages)] {
+            let Some(value) = value else { continue };
+            let invalid_input = |message| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    ResponseJson(ErrorResponse::with_param(
+                        message,
+                        "invalid_request_error".into(),
+                        param.into(),
+                    )),
+                )
+                    .into_response()
+            };
+            let requested = match crate::models::requested_embedding_input_modalities(&value) {
+                Ok(requested) => requested,
+                Err(message) => return invalid_input(message.into()),
+            };
+            if let Some(unsupported) =
+                crate::models::unsupported_input_modality(&requested, Some(declared))
+            {
+                return invalid_input(format!(
+                    "Model '{model_name}' does not support {unsupported} input. Supported input modalities: {}.",
+                    declared.join(", ")
+                ));
+            }
         }
     }
     let mut extra = std::collections::HashMap::new();

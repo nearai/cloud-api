@@ -22,37 +22,16 @@ pub fn load_vpc_info() -> Option<VpcInfo> {
     }
 }
 
-pub fn load_tls_cert_fingerprint() -> Option<String> {
-    let path = std::env::var("TLS_CERT_PATH").ok()?;
-    load_tls_cert_fingerprint_from_path(&path)
-}
-
-pub(in crate::attestation) fn load_tls_cert_fingerprint_from_path(path: &str) -> Option<String> {
-    match compute_spki_hash(path) {
-        Ok(hash) => {
-            tracing::info!(
-                tls_cert_path = %path,
-                fingerprint = %hash,
-                "TLS certificate SPKI hash computed"
-            );
-            Some(hash)
-        }
-        Err(e) => {
-            tracing::warn!(
-                tls_cert_path = %path,
-                error = %e,
-                "Failed to compute TLS cert fingerprint (TLS_CERT_PATH)"
-            );
-            None
-        }
-    }
-}
-
 pub fn compute_spki_hash(cert_path: &str) -> Result<String, String> {
-    use sha2::Digest;
     let pem_data =
         std::fs::read(cert_path).map_err(|e| format!("failed to read cert {cert_path}: {e}"))?;
-    let (_, pem) = x509_parser::pem::parse_x509_pem(&pem_data)
+    spki_hash_from_pem(&pem_data)
+}
+
+/// SHA-256 of the SPKI of the first certificate in `pem_data`, hex-encoded.
+pub(in crate::attestation) fn spki_hash_from_pem(pem_data: &[u8]) -> Result<String, String> {
+    use sha2::Digest;
+    let (_, pem) = x509_parser::pem::parse_x509_pem(pem_data)
         .map_err(|e| format!("failed to parse PEM: {e}"))?;
     let (_, cert) = x509_parser::parse_x509_certificate(&pem.contents)
         .map_err(|e| format!("failed to parse X.509: {e}"))?;

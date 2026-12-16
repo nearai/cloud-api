@@ -4,6 +4,10 @@
 [advisories]
 # Advisories to ignore (with justification)
 ignore = [
+    # Only the offline verifier handles 0.5.5, with public attestation inputs.
+    # check_dep_guards.sh rejects other paths and requires removing this on upgrade.
+    "RUSTSEC-2026-0387",
+
     # rsa timing side-channel (Marvin Attack) - no fix available.
     # We only use HS256 (HMAC) for JWT, not RSA algorithms, so this doesn't affect us.
     # https://rustsec.org/advisories/RUSTSEC-2023-0071

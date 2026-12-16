@@ -7,6 +7,7 @@
 # 2. The CI tooling crates `tinfoil_sync` and `chutes_sync` must never appear in
 #    the normal dependency tree of `api` or `services`. Guard 2 reads the normal
 #    (runtime) tree only, because dev-dependencies never ship.
+# 3. Only the sync verifier may pull in the older crypto-bigint release.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -59,6 +60,29 @@ for guarded in "${GUARDED_CRATES[@]}"; do
     fi
   done
 done
+
+# Both audit tools ignore advisories by ID across the lockfile. Restrict
+# RUSTSEC-2026-0387 to the public-input verifier and require removing the
+# exception as soon as the verifier upgrades.
+if ! cargo metadata --locked --format-version 1 --all-features | jq -e '
+  . as $meta |
+  INDEX(.packages[]; .id) as $pkg |
+  def parents($id): [$meta.resolve.nodes[] | select(.dependencies | index($id)) | .id];
+  def only_verifier($id):
+    parents($id) as $users |
+    ($users | length > 0) and all($users[]; . as $user |
+      if $pkg[$user].name == "tinfoil-verifier" then
+        parents($user) | map($pkg[.].name) == ["tinfoil_sync"]
+      else
+        ($meta.workspace_members | index($user)) == null and only_verifier($user)
+      end);
+  [.packages[] | select(.name == "crypto-bigint" and
+    ((.version | split(".") | map(tonumber)) < [0,7,6]))] as $old |
+  ($old | length == 1) and $old[0].version == "0.5.5" and only_verifier($old[0].id)
+' >/dev/null; then
+  echo "ERROR: review the crypto-bigint exception in both audit configurations" >&2
+  fail=1
+fi
 
 if [[ $fail -ne 0 ]]; then
   echo "Dependency guards FAILED." >&2

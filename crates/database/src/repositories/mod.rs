@@ -7,14 +7,8 @@
 // Elsewhere keep plain `query*` and do not spread this style without a measured
 // round-trip cost. Each parameter type must match the column type in the migrations.
 
-pub mod credit_allocation;
-pub mod inference_costs;
 pub mod model;
-pub mod organization_limits;
 pub mod retry;
 pub mod utils;
 
-pub use credit_allocation::CreditAllocationPolicy;
-pub use inference_costs::InferenceCostsRepository;
 pub use model::ModelRepository;
-pub use organization_limits::OrganizationLimitsRepository;

@@ -81,7 +81,6 @@ pub struct DomainServices {
     pub models_service: Arc<services::models::ModelsServiceImpl>,
     pub inference_provider_pool: Arc<services::inference_provider_pool::InferenceProviderPool>,
     pub attestation_service: Arc<services::attestation::AttestationService>,
-    pub usage_service: Arc<dyn services::usage::UsageServiceTrait + Send + Sync>,
     pub metrics_service: Arc<dyn services::metrics::MetricsServiceTrait>,
     pub admin_settings_service: Arc<services::admin_settings::AdminSettingsService>,
     /// The runtime configuration served by cloud-platform: the process is not ready
@@ -153,7 +152,6 @@ pub async fn init_domain_services(
     )
     .await;
     init_domain_services_with_cloud_platform(
-        database,
         config,
         inference_provider_pool,
         metrics_service,
@@ -193,7 +191,6 @@ fn cloud_platform_from_env(
 /// harnesses, which have no such consumers) registers and loads an equivalent set here
 /// against the pool's handles.
 pub async fn init_domain_services_with_pool(
-    database: Arc<Database>,
     config: &ApiConfig,
     inference_provider_pool: Arc<services::inference_provider_pool::InferenceProviderPool>,
     metrics_service: Arc<dyn services::metrics::MetricsServiceTrait>,
@@ -201,7 +198,6 @@ pub async fn init_domain_services_with_pool(
 ) -> DomainServices {
     let (cloud_platform, authorize_config) = cloud_platform_from_env(metrics_service.clone());
     init_domain_services_with_cloud_platform(
-        database,
         config,
         inference_provider_pool,
         metrics_service,
@@ -217,7 +213,6 @@ pub async fn init_domain_services_with_pool(
 /// process-wide variables.
 #[allow(clippy::too_many_arguments)]
 pub async fn init_domain_services_with_cloud_platform(
-    database: Arc<Database>,
     config: &ApiConfig,
     inference_provider_pool: Arc<services::inference_provider_pool::InferenceProviderPool>,
     metrics_service: Arc<dyn services::metrics::MetricsServiceTrait>,
@@ -304,11 +299,6 @@ pub async fn init_domain_services_with_cloud_platform(
         metrics_service.clone(),
     );
 
-    // Create the usage service
-    let usage_service = Arc::new(services::usage::UsageServiceImpl::new(Arc::new(
-        database::repositories::InferenceCostsRepository::new(database.pool().clone()),
-    ))) as Arc<dyn services::usage::UsageServiceTrait + Send + Sync>;
-
     // Create completion service with usage tracking The platform's
     // answer carries the organization's concurrency limit: no database source.
     let mut completion_service = services::CompletionServiceImpl::new(
@@ -335,7 +325,6 @@ pub async fn init_domain_services_with_cloud_platform(
         models_service,
         inference_provider_pool,
         attestation_service,
-        usage_service,
         metrics_service,
         admin_settings_service,
         runtime_config,
@@ -600,7 +589,6 @@ pub fn build_app_with_config(domain_services: DomainServices, config: Arc<ApiCon
         completion_service: domain_services.completion_service.clone(),
         models_service: domain_services.models_service.clone(),
         attestation_service: domain_services.attestation_service.clone(),
-        usage_service: domain_services.usage_service.clone(),
         inference_provider_pool: domain_services.inference_provider_pool.clone(),
         metrics_service: domain_services.metrics_service.clone(),
         config: config.clone(),
@@ -920,7 +908,6 @@ pub fn build_response_routes(
             models_service: native_app_state.models_service,
             completion_service: native_app_state.completion_service,
             inference_provider_pool: native_app_state.inference_provider_pool,
-            usage_service: native_app_state.usage_service,
             attestation_service: native_app_state.attestation_service,
         },
         response_service: response_service.clone(),

@@ -128,8 +128,7 @@ async fn start_server(
     let server = axum::serve(listener, app).with_graceful_shutdown(shutdown_signal());
 
     let result = server.await;
-    // Requests are done: wait for the usage messages still being published. Nothing is
-    // waited for with the default database sink.
+    // Requests are done: wait for the usage messages still being published.
     // Bounded: the container's stop grace must exceed USAGE_EVENTS_DRAIN_SECONDS.
     if let Some(router) = services::usage_sink::installed() {
         if tokio::time::timeout(router.drain_timeout(), services::detached::join())

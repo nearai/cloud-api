@@ -109,31 +109,6 @@ impl ApiConfig {
     }
 }
 
-/// Credit funding priority used when a usage charge is posted.
-///
-/// API/database credit type names are used deliberately so the configured
-/// values can be passed to the accounting repository without translation.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CreditAllocationConfig {
-    pub priority: Vec<String>,
-    pub policy_version: String,
-}
-
-pub const SUPPORTED_CREDIT_TYPES: [&str; 5] =
-    ["grant", "staking_farm", "transfer", "payment", "postpay"];
-
-impl Default for CreditAllocationConfig {
-    fn default() -> Self {
-        Self {
-            priority: SUPPORTED_CREDIT_TYPES
-                .into_iter()
-                .map(str::to_string)
-                .collect(),
-            policy_version: "v2".to_string(),
-        }
-    }
-}
-
 /// The shortest `CLOUD_API_USAGE_TOKEN` accepted. The token is a shared secret checked in
 /// constant time, so a short one is the only way to guess it.
 pub const MIN_INTERNAL_USAGE_TOKEN_LEN: usize = 32;

@@ -10,6 +10,8 @@ pub mod openapi_deprecation;
 pub mod routes;
 pub mod runtime_settings;
 pub mod telemetry;
+#[cfg(test)]
+pub(crate) mod usage_test_support;
 
 use runtime_settings::new_tinfoil_trust_handle;
 pub use runtime_settings::RuntimeSettings;

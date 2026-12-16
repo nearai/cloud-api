@@ -1850,6 +1850,38 @@ mod tests {
         );
     }
 
+    /// Starts a billed round whose usage record goes to the installed usage queue, and
+    /// returns the minted id with the publisher that completes the round's publish.
+    async fn minted_round(
+        billing: &ResponseBilling,
+        input_tokens: i32,
+        output_tokens: i32,
+    ) -> (Uuid, impl std::future::Future<Output = ()>) {
+        let (ticket, organization_id) = crate::usage_test_support::admitted_ticket().await;
+        let minted = ticket.request_id();
+        billing.begin_round_minted(Some(minted));
+        billing.record_usage(input_tokens, output_tokens);
+        let mut request = services::usage::RecordUsageServiceRequest::base(
+            services::usage::BillingIdentity {
+                organization_id,
+                workspace_id: Uuid::new_v4(),
+                api_key_id: Uuid::new_v4(),
+                model_id: Uuid::new_v4(),
+            },
+            services::usage::InferenceType::ChatCompletionStream,
+        );
+        request.input_tokens = input_tokens;
+        request.output_tokens = output_tokens;
+        request.inference_id = Some(minted);
+        request.stop_reason = Some(services::usage::StopReason::Completed);
+        let publish = async move {
+            services::usage_sink::record(request, Some(ticket), "test-model")
+                .await
+                .unwrap();
+        };
+        (minted, publish)
+    }
+
     fn inference_id(provider_id: &str) -> Uuid {
         services::usage::database_row_id(provider_id)
     }
@@ -1905,6 +1937,87 @@ mod tests {
 
     fn environment_tag() -> String {
         format!("{TAG_ENVIRONMENT}:{}", get_environment())
+    }
+
+    #[tokio::test]
+    async fn non_streaming_response_is_confirmed_by_every_round_publish_and_exposes_its_ids() {
+        let _usage = crate::usage_test_support::RecordingUsageService::new();
+        let billing = ResponseBilling::default();
+        let (search_id, publish_search) = minted_round(&billing, 30, 6).await;
+        let (answer_id, publish_answer) = minted_round(&billing, 90, 20).await;
+        let ids = [search_id, answer_id];
+        let attestation = RecordingAttestationService::default();
+        let mut response = sample_response("resp_billed");
+        response.usage = Usage::new(120, 26);
+        let (confirmation, metrics) = confirmation_with_metrics(Uuid::new_v4(), billing);
+
+        publish_search.await;
+        publish_answer.await;
+
+        let http_response = billed_non_streaming_response(
+            response,
+            &ClientToolAdapter::default(),
+            &attestation,
+            test_owner(),
+            "request-digest".to_string(),
+            &confirmation,
+        )
+        .await;
+
+        assert_eq!(http_response.status(), StatusCode::OK);
+        let mut expected = vec![environment_tag(), format!("{TAG_RESULT}:confirmed")];
+        expected.sort();
+        assert_eq!(confirmation_metric_tags(&metrics), expected);
+        assert_eq!(
+            http_response.headers()[HEADER_INFERENCE_ID],
+            ids[0].to_string().as_str()
+        );
+        assert_eq!(
+            http_response.headers()[HEADER_INFERENCE_IDS],
+            format!("{}, {}", ids[0], ids[1]).as_str()
+        );
+        assert_eq!(
+            http_response.headers()[header::ACCESS_CONTROL_EXPOSE_HEADERS],
+            "Inference-Id, Inference-Ids"
+        );
+        assert_eq!(attestation.stored_response_signatures().len(), 1);
+        let body = axum::body::to_bytes(http_response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["usage"]["total_tokens"], 146);
+    }
+
+    #[tokio::test]
+    async fn streaming_completed_frame_is_released_after_usage_is_confirmed() {
+        let _usage = crate::usage_test_support::RecordingUsageService::new();
+        let billing = ResponseBilling::default();
+        let (search_id, publish_search) = minted_round(&billing, 30, 6).await;
+        let (answer_id, publish_answer) = minted_round(&billing, 90, 20).await;
+        let attestation = Arc::new(RecordingAttestationService::default());
+        let mut stream = signed_response_sse_stream(
+            Box::pin(futures::stream::iter([
+                stream_event("response.created", Some(sample_response("resp_stream"))),
+                stream_event("response.completed", Some(sample_response("resp_stream"))),
+            ])),
+            ClientToolAdapter::default(),
+            attestation.clone(),
+            test_owner(),
+            "request-digest".to_string(),
+            Some(confirmation(Uuid::new_v4(), billing)),
+        );
+
+        stream.next().await.unwrap().unwrap();
+        publish_search.await;
+        publish_answer.await;
+        let completed = frame_json(&stream.next().await.unwrap().unwrap());
+        assert_eq!(completed["type"], "response.completed");
+        assert_eq!(
+            completed["inference_ids"],
+            serde_json::json!([search_id, answer_id])
+        );
+        assert_eq!(attestation.stored_response_signatures().len(), 1);
+        assert!(stream.next().await.is_none());
     }
 
     #[tokio::test(start_paused = true)]

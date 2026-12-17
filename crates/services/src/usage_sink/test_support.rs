@@ -286,6 +286,14 @@ pub(crate) fn telemetry_of(body: &str) -> cloud_platform_events::v3::TelemetryRe
     }
 }
 
+/// The `bi_request` record `body` holds.
+pub(crate) fn bi_request_of(body: &str) -> cloud_platform_events::v3::BiRequest {
+    match validate(body) {
+        cloud_platform_events::manifest::Record::BiRequest(record) => *record,
+        _ => panic!("not a bi_request record"),
+    }
+}
+
 /// The ticket of a fresh admitted chat request of [`ORG`] (request id [`REQUEST`]), recording
 /// to `installed`.
 pub(crate) fn test_ticket(installed: &Installed) -> UsageTicket {

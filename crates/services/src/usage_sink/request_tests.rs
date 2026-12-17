@@ -7,7 +7,8 @@ use cloud_platform_events::v3::UsageRecord;
 
 use super::*;
 use crate::usage_sink::test_support::{
-    candidate_type, chat_usage, facts, install_sink, telemetry_of, usage_of, ESTIMATE,
+    bi_request_of, candidate_type, chat_usage, facts, install_sink, telemetry_of, usage_of,
+    ESTIMATE,
 };
 use crate::usage_sink::{
     Destination, MemorySink, METRIC_ATTEMPT_MISMATCH, METRIC_SERVED_CANDIDATE_FALLBACK,
@@ -28,9 +29,18 @@ async fn usage_records(sink: &MemorySink, count: usize) -> Vec<UsageRecord> {
     panic!("expected {count} usage records");
 }
 
+/// The `bi_request` bodies sent to the telemetry destination.
+fn is_bi_request(body: &str) -> bool {
+    body.contains("\"event_type\":\"bi_request\"")
+}
+
 async fn telemetry_count(sink: &MemorySink, count: usize) -> Vec<String> {
     for _ in 0..200 {
-        let sent = sink.sent_to(Destination::Telemetry);
+        let sent: Vec<String> = sink
+            .sent_to(Destination::Telemetry)
+            .into_iter()
+            .filter(|body| !is_bi_request(body))
+            .collect();
         if sent.len() >= count {
             return sent;
         }
@@ -71,9 +81,32 @@ async fn a_request_no_loop_reports_is_one_attempt_whose_usage_is_its_final() {
     let telemetry = telemetry_of(&telemetry[0]);
     assert_eq!(telemetry.payload.http_status, 200);
     assert_eq!(telemetry.payload.attempt, Some(0));
-    // Nothing else was published.
+    // One bi_request per admitted request, with the telemetry record's values.
     crate::detached::join().await;
-    assert_eq!(installed.sink.sent().len(), 2);
+    let sent = installed.sink.sent_to(Destination::Telemetry);
+    let flat: Vec<&String> = sent.iter().filter(|body| is_bi_request(body)).collect();
+    assert_eq!(flat.len(), 1);
+    let flat = bi_request_of(flat[0]);
+    let payload = &telemetry.payload;
+    assert_eq!(flat.org_id, telemetry.header.org_id);
+    assert_eq!(flat.env, telemetry.header.env);
+    assert_eq!(flat.request_id, payload.request_id);
+    assert_eq!(flat.attempt, payload.attempt);
+    assert_eq!(flat.dp, payload.dp);
+    assert_eq!(flat.api_key_id, payload.api_key_id);
+    assert_eq!(flat.workspace_id, payload.workspace_id);
+    assert_eq!(flat.product, payload.product);
+    assert_eq!(flat.model_id, payload.model_id);
+    assert_eq!(flat.admit_status, payload.admit_status);
+    assert_eq!(flat.http_status, payload.http_status);
+    assert_eq!(flat.error_type, payload.error_type);
+    assert_eq!(flat.tier, payload.tier);
+    assert_eq!(flat.ttft_ms, payload.ttft_ms);
+    assert_eq!(flat.queue_ms, payload.queue_ms);
+    assert_eq!(flat.meters, payload.meters);
+    assert_eq!(flat.cache, payload.cache);
+    // Nothing else was published: usage, telemetry and bi_request.
+    assert_eq!(installed.sink.sent().len(), 3);
 }
 
 /// The usage of a request no dispatch loop reports, served by the provider type `served`,

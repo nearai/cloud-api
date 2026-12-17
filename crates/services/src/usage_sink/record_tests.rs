@@ -9,7 +9,7 @@ use cloud_platform_events::v3::{MeterLine, ScopeRef};
 
 use super::*;
 use crate::usage_sink::test_support::{
-    chat_usage, facts, telemetry_of, test_producer, usage_of, KEY, ORG, REQUEST,
+    bi_request_of, chat_usage, facts, telemetry_of, test_producer, usage_of, KEY, ORG, REQUEST,
 };
 
 fn final_of(
@@ -504,6 +504,74 @@ fn no_provider_text_or_id_reaches_a_record() {
     let record = usage_of(&built.built.body);
     let telemetry = telemetry_record(&test_producer(), &facts, 0, 200, &record).unwrap();
     assert!(!telemetry.body.contains(MARKER));
+    let flat = bi_request_record(&test_producer(), &facts, 0, 200, &record).unwrap();
+    assert!(!flat.body.contains(MARKER));
+}
+
+/// Every field of a `bi_request` is an id, an enum, a number, a timestamp or a catalog name:
+/// no free text (the manifest charsets bound it), and the record has no header or payload.
+#[test]
+fn bi_request_is_flat_and_carries_only_ids_enums_and_numbers() {
+    let facts = facts(2, 0, Tier::Near);
+    let usage = chat_usage(10, 20);
+    let last = final_of(&facts, 1, Some(&usage), &[1]);
+    let built = bi_request_record(&test_producer(), &facts, 1, 200, &last).unwrap();
+    assert_eq!(built.destination, Destination::Telemetry);
+    assert!(!built.usage);
+    let value: serde_json::Value = serde_json::from_str(&built.body).unwrap();
+    let object = value.as_object().unwrap();
+    assert!(!object.contains_key("header") && !object.contains_key("payload"));
+    let allowed = [
+        "event_type",
+        "schema_version",
+        "event_id",
+        "occurred_at",
+        "org_id",
+        "env",
+        "producer",
+        "request_id",
+        "attempt",
+        "dp",
+        "api_key_id",
+        "workspace_id",
+        "product",
+        "model_id",
+        "admit_status",
+        "http_status",
+        "error_type",
+        "tier",
+        "ttft_ms",
+        "duration_ms",
+        "queue_ms",
+        "meters",
+        "cache",
+    ];
+    for key in object.keys() {
+        assert!(allowed.contains(&key.as_str()), "unexpected field {key}");
+    }
+    let flat = bi_request_of(&built.body);
+    assert_eq!(flat.org_id.0, ORG);
+    assert_eq!(flat.request_id.0, REQUEST);
+    // The same request and attempt give the same event id.
+    let again = bi_request_record(&test_producer(), &facts, 1, 200, &last).unwrap();
+    assert_eq!(bi_request_of(&again.body).event_id, flat.event_id);
+}
+
+/// A usage record carries top-level `occurred_at` and `org_id` equal to its header's, on
+/// every path that builds one.
+#[test]
+fn usage_records_carry_top_level_keys_equal_to_the_header() {
+    let facts = facts(1, 0, Tier::Headroom);
+    let usage = chat_usage(1, 1);
+    let built = usage_record(&test_producer(), &facts, 0, Some(&usage), true, &[0]).unwrap();
+    let value: serde_json::Value = serde_json::from_str(&built.built.body).unwrap();
+    assert_eq!(value["org_id"], value["header"]["org_id"]);
+    assert_eq!(value["occurred_at"], value["header"]["occurred_at"]);
+    assert!(usage_of(&built.built.body).keys_match());
+    let unbilled = usage_record(&test_producer(), &facts, 0, None, true, &[]).unwrap();
+    let value: serde_json::Value = serde_json::from_str(&unbilled.built.body).unwrap();
+    assert_eq!(value["org_id"], value["header"]["org_id"]);
+    assert_eq!(value["occurred_at"], value["header"]["occurred_at"]);
 }
 
 #[test]

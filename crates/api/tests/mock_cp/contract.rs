@@ -317,8 +317,13 @@ async fn a_published_record_survives_the_queue_delivery_envelope_and_the_spill_q
     assert_eq!(stack.chat_once(&api_key, hello()).await.status_code(), 200);
     stack.published_exactly(1).await;
     stack.telemetry(1).await;
+    stack.bi_request(1).await;
     let sent = stack.usage.sent.lock().unwrap().clone();
-    assert_eq!(sent.len(), 2, "one usage and one telemetry record");
+    assert_eq!(
+        sent.len(),
+        3,
+        "one usage, one telemetry and one bi_request record"
+    );
     for (destination, bare) in &sent {
         let direct = manifest::decode(bare.as_bytes()).expect("the published record decodes");
         let delivery = queue_delivery(destination.label(), bare);
@@ -353,7 +358,7 @@ async fn a_published_record_survives_the_queue_delivery_envelope_and_the_spill_q
     for bare in &spilled {
         assert!(matches!(
             manifest::decode(bare.as_bytes()),
-            Ok(Record::Usage(_) | Record::Telemetry(_))
+            Ok(Record::Usage(_) | Record::Telemetry(_) | Record::BiRequest(_))
         ));
     }
 }

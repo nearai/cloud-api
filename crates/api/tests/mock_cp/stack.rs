@@ -310,17 +310,45 @@ impl Stack {
     }
 
     /// The telemetry records published so far, once at least `count` have arrived (one per
-    /// admitted request, after its response), each checked like a usage record.
+    /// admitted request, after its response), each checked like a usage record. The flat
+    /// `bi_request` records share the telemetry destination and are not counted here.
     pub async fn telemetry(&self, count: usize) -> Vec<serde_json::Value> {
+        self.telemetry_destination(count, false, "telemetry").await
+    }
+
+    /// The flat `bi_request` records published so far, once at least `count` have arrived (one
+    /// per admitted request), each checked like a usage record.
+    pub async fn bi_request(&self, count: usize) -> Vec<serde_json::Value> {
+        self.telemetry_destination(count, true, "bi_request").await
+    }
+
+    async fn telemetry_destination(
+        &self,
+        count: usize,
+        flat: bool,
+        what: &str,
+    ) -> Vec<serde_json::Value> {
         for _ in 0..200 {
-            let sent = self.usage.sent_to(Destination::Telemetry);
+            let sent: Vec<String> = self
+                .usage
+                .sent_to(Destination::Telemetry)
+                .into_iter()
+                .filter(|body| is_bi_request(body) == flat)
+                .collect();
             if sent.len() >= count {
                 return sent.iter().map(|b| crate::records::checked(b)).collect();
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        panic!("expected {count} telemetry records");
+        panic!("expected {count} {what} records");
     }
+}
+
+/// Whether a record sent to the telemetry destination is a flat `bi_request`.
+fn is_bi_request(body: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(body)
+        .map(|value| value["event_type"] == "bi_request")
+        .unwrap_or(false)
 }
 
 /// The usage records among `sent`: those sent to either usage topic.

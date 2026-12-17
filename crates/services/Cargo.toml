@@ -50,7 +50,7 @@ aws-config = { version = "1.8", features = ["behavior-version-latest"] }
 aws-sdk-sqs = { version = "=1.97.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
 # Usage and telemetry records published to SNS topics (the spill queue stays on SQS).
 aws-sdk-sns = { version = "=1.100.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
-cloud-platform-events = { git = "https://github.com/nearai/cloud-platform-events", tag = "v3.3.1" }
+cloud-platform-events = { git = "https://github.com/nearai/cloud-platform-events", rev = "e08eca6463af99073b24912d2276c9aca3890f80" }
 # HMAC for session token signing and affinity keys
 hmac = "0.13"
 # HKDF for deriving the placement affinity/pin secrets

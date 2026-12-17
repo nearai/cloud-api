@@ -723,7 +723,7 @@ pub fn usage_record_floored(
     header.emitted_at = now();
     let destination = Destination::of_topic(topic_for(&payload.admission));
     let payload_bills = payload.status != UsageStatus::NotBilled;
-    let record = UsageRecord { header, payload };
+    let record = UsageRecord::new(header, payload);
     let body = encode(RecordKind::Usage, &record)?;
     Ok(BuiltUsage {
         built: Built {
@@ -827,7 +827,7 @@ pub fn companion_record(
     let mut header = producer.header(EventType::Usage, org_id, partition_key, occurred_at);
     header.emitted_at = now();
     let destination = Destination::of_topic(topic_for(&payload.admission));
-    let body = encode(RecordKind::Usage, &UsageRecord { header, payload })?;
+    let body = encode(RecordKind::Usage, &UsageRecord::new(header, payload))?;
     Ok(Built {
         destination,
         body,
@@ -908,7 +908,7 @@ pub fn external_report_record(
     let mut header = producer.header(EventType::Usage, report.org_id, partition_key, occurred_at);
     header.emitted_at = now();
     let destination = Destination::of_topic(topic_for(&payload.admission));
-    let body = encode(RecordKind::Usage, &UsageRecord { header, payload })?;
+    let body = encode(RecordKind::Usage, &UsageRecord::new(header, payload))?;
     Ok(Built {
         destination,
         body,

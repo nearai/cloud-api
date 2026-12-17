@@ -546,9 +546,10 @@ async fn authenticate_api_key_with_context(
         .admit(api_key, source.request_id, &input)
         .await?;
     if source.pq_receipt
-        && admission
-            .contract_version
-            .is_none_or(|version| version < 10)
+        && (!state.pq_access.permits(authenticated.organization.id.0)
+            || admission
+                .contract_version
+                .is_none_or(|version| version < 10))
     {
         return Err(AuthRejection::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -648,7 +649,12 @@ fn admit_source(request: &Request) -> Result<AdmitSource, &'static str> {
             .headers()
             .get("x-signing-algo")
             .and_then(|value| value.to_str().ok())
-            .is_some_and(|algo| matches!(algo, "ml-dsa-65" | "ml-dsa-87"));
+            .is_some_and(|algo| {
+                matches!(
+                    algo.trim().to_ascii_lowercase().as_str(),
+                    "ml-dsa-65" | "ml-dsa-87"
+                )
+            });
     Ok(AdmitSource {
         pq_receipt,
         request_id,
@@ -671,6 +677,7 @@ pub enum AuthMode {
 #[derive(Clone)]
 pub struct AuthState {
     pub gateway_pq_available: bool,
+    pub pq_access: config::PqAccess,
     /// The platform API: API keys are authenticated by it alone.
     pub platform: Arc<super::authorize::Admission>,
     /// How the routes this state guards are decided.
@@ -704,6 +711,7 @@ impl AuthState {
         Self {
             platform,
             gateway_pq_available: false,
+            pq_access: config::PqAccess::default(),
             mode: AuthMode::Admit,
             models,
             body_parses: Arc::new(tokio::sync::Semaphore::new(permits.max(1))),

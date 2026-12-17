@@ -729,7 +729,7 @@ where
                                 Some(inference_providers::V4SseFrameKind::Event) | None => {}
                             }
                             // Track chat_id for attestation (updated on each chunk).
-                            if !chat_chunk.id.is_empty() {
+                            if !chat_chunk.id.trim().is_empty() {
                                 self.last_chat_id = Some(chat_chunk.id.clone());
                             }
 

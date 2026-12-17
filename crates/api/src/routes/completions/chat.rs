@@ -625,7 +625,7 @@ pub(super) async fn chat_completions_inner(
                                     inference_providers::StreamChunk::Chat(c) => c.id.clone(),
                                     inference_providers::StreamChunk::Text(c) => c.id.clone(),
                                 })
-                                .filter(|id| !id.is_empty());
+                                .filter(|id| !id.trim().is_empty());
                                 break Some(());
                             }
                             true
@@ -881,7 +881,7 @@ pub(super) async fn chat_completions_inner(
                                                 };
                                                 let mut chat_id =
                                                     public_signature_chat_id.lock().await;
-                                                if chat_id.is_none() && !candidate.is_empty() {
+                                                if chat_id.is_none() && !candidate.trim().is_empty() {
                                                     *chat_id = Some(candidate);
                                                 }
                                             }
@@ -954,7 +954,7 @@ pub(super) async fn chat_completions_inner(
                                             }
                                         };
                                         let mut chat_id = public_signature_chat_id.lock().await;
-                                        if chat_id.is_none() && !candidate.is_empty() {
+                                        if chat_id.is_none() && !candidate.trim().is_empty() {
                                             // The stream tail may sign the public bytes: the
                                             // usage record of this chat waits for it.
                                             if hash_client_visible_stream {

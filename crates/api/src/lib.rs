@@ -514,6 +514,7 @@ pub fn build_app_with_config(domain_services: DomainServices, config: Arc<ApiCon
         domain_services.admission.clone(),
         domain_services.models_service.clone(),
     );
+    auth_state.pq_access = config.pq_access.clone();
     auth_state.gateway_pq_available = domain_services.attestation_service.gateway_pq_available();
     // Initialize OHTTP gateway (RFC 9458) if OHTTP_ENABLED=true.
     // The gateway key is deterministically derived from the same dstack KMS Ed25519 seed

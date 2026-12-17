@@ -5115,10 +5115,9 @@ impl InferenceProviderPool {
             state.ttft_samples = state.ttft_samples.saturating_add(1);
         });
 
-        // Store chat_id mapping for sticky routing by peeking at the first event
-        // Must be synchronous to ensure attestation service can find the provider
+        let pending = route_limits::UnclaimedStream::new(provider, request_hash);
+        let stream = pending.track(stream, self.clone());
         let mut peekable = StreamingResultExt::peekable(stream);
-        let mut pinned = false;
 
         // Control events (blank lines, comments — no parsed chunk) may
         // precede the first data chunk. Consume and stash them so the peek
@@ -5126,7 +5125,7 @@ impl InferenceProviderPool {
         // since their raw bytes are part of the signed stream (issue #701).
         // Bounded by MAX_LEADING_CONTROL_EVENTS so a keepalive-only upstream
         // can't stall stream return or grow the stash unbounded — past the
-        // cap we return the stream without pinning a sticky-routing mapping.
+        // cap the routing wrapper can still discover the ID during consumption.
         let mut leading_control: Vec<Result<inference_providers::SSEEvent, CompletionError>> =
             Vec::new();
         {
@@ -5140,33 +5139,10 @@ impl InferenceProviderPool {
             }
         }
 
-        let first_error = match peekable.peek().await {
-            Some(Ok(event)) => {
-                if let Some(inference_providers::StreamChunk::Chat(chat_chunk)) = &event.chunk {
-                    let chat_id = chat_chunk.id.clone();
-                    tracing::info!(
-                        chat_id = %chat_id,
-                        "Storing chat_id mapping for streaming completion"
-                    );
-                    // Pin the dedicated TLS connection so signature fetches
-                    // reuse the same connection that served this completion.
-                    provider.pin_chat_connection(&request_hash, &chat_id);
-                    pinned = true;
-                    self.store_chat_id_mapping(chat_id, provider.clone()).await;
-                }
-                None
-            }
-            Some(Err(error)) => Some(error.clone()),
-            None => None,
-        };
-        if !pinned {
-            // Clean up orphaned pending client when peek fails or yields no chat_id
-            provider.pin_chat_connection(&request_hash, "");
-            provider.unpin_chat_connection("");
+        if let Some(Err(error)) = peekable.peek().await {
+            return Err(error.clone());
         }
-        if let Some(error) = first_error {
-            return Err(error);
-        }
+
         let stream: StreamingResult = if leading_control.is_empty() {
             Box::pin(peekable)
         } else {
@@ -5949,9 +5925,23 @@ impl InferenceProviderPool {
             {
                 Ok(response) => {
                     if ephemeral {
-                        let id = inference_providers::v4_receipt_id(&response)
-                            .map_err(inference_providers::EmbeddingError::RequestFailed)?;
-                        self.store_chat_id_mapping(id, provider.clone()).await;
+                        let pq = is_e2ee_v4
+                            && matches!(
+                                extra
+                                    .get(encryption_headers::SIGNING_ALGO)
+                                    .and_then(|v| v.as_str()),
+                                Some("ml-dsa-65" | "ml-dsa-87")
+                            );
+                        match inference_providers::v4_receipt_id(&response) {
+                            Ok(id) => self.store_chat_id_mapping(id, provider.clone()).await,
+                            // A completed PQ response is still billable without a receipt.
+                            Err(_) if pq => {}
+                            Err(error) => {
+                                return Err(inference_providers::EmbeddingError::RequestFailed(
+                                    error,
+                                ))
+                            }
+                        }
                     }
 
                     tracing::info!(model = %model, "Embeddings completed successfully");
@@ -9746,7 +9736,9 @@ mod tests {
             Err(other) => panic!("Expected HttpError, got {other:?}"),
             Ok(_) => panic!("Expected the pool to return the first stream error"),
         }
-        assert_eq!(mock_provider.unpinned_chat_ids(), vec![String::new()]);
+        // No chat ID was promoted, so release only the pending request.
+        assert_eq!(mock_provider.pinned_chat_ids(), vec![String::new()]);
+        assert!(mock_provider.unpinned_chat_ids().is_empty());
     }
 
     // ==================== Provider Tests ====================

@@ -257,8 +257,15 @@ async fn provider_overload_is_429_and_records_no_usage() {
     );
 }
 
-#[tokio::test]
-async fn pq_overload_preserves_the_replica_status_without_replaying_inference() {
+struct PqBackend {
+    stack: Stack,
+    backend: wiremock::MockServer,
+    model: String,
+    key: String,
+    pins: Vec<(&'static str, String)>,
+}
+
+async fn pq_backend(metered: bool) -> PqBackend {
     use crate::cp::{key, GrantFixture};
     use inference_providers::attested::nearai::{Config, Provider};
     use wiremock::matchers::{method, path, query_param};
@@ -275,7 +282,13 @@ async fn pq_overload_preserves_the_replica_status_without_replaying_inference() 
 
     let profiles: Vec<Profile> =
         serde_json::from_str(include_str!("../../../../test-fixtures/pq-v4.json")).unwrap();
-    let model = &profiles[0].model;
+    // The metering contract requires an ASCII catalog identifier.
+    let billing_model = String::from("test-model");
+    let model = if metered {
+        &billing_model
+    } else {
+        &profiles[0].model
+    };
     let stack = Stack::start_with(StackOptions {
         models: vec![CatalogModelFixture::listed(
             model,
@@ -293,7 +306,7 @@ async fn pq_overload_preserves_the_replica_status_without_replaying_inference() 
         .register_provider(model.clone(), Arc::new(provider))
         .await;
 
-    let key = key("overload");
+    let key = key("pq");
     let grant = GrantFixture::tenant();
     let mut admitted = grant.admitted();
     admitted.route.truncate(1);
@@ -303,6 +316,7 @@ async fn pq_overload_preserves_the_replica_status_without_replaying_inference() 
     candidate.upstream_model = model.clone();
     stack.cp.grant_admitted(&key, &grant, admitted).await;
 
+    let mut pins = Vec::new();
     for algorithm in ["ml-dsa-65", "ml-dsa-87"] {
         let profile = profiles
             .iter()
@@ -322,6 +336,45 @@ async fn pq_overload_preserves_the_replica_status_without_replaying_inference() 
             .mount(&backend)
             .await;
 
+        let pin = if metered {
+            use sha2::{Digest, Sha512};
+
+            let mut hash = Sha512::new_with_prefix(b"nearai-e2ee-bundle-v1\0");
+            hash.update(format!("nearai-ephemeral-xwing-{algorithm}-model-key-v1\0"));
+            hash.update([0x11; 1216]);
+            hash.update(vec![0x22; profile.signing_size]);
+            hash.update((model.len() as u32).to_be_bytes());
+            hash.update(model.as_bytes());
+            format!("{}{}", &profile.pin[..2], hex::encode(hash.finalize()))
+        } else {
+            profile.pin.clone()
+        };
+        pins.push((algorithm, pin));
+    }
+
+    PqBackend {
+        stack,
+        backend,
+        model: model.clone(),
+        key,
+        pins,
+    }
+}
+
+#[tokio::test]
+async fn pq_overload_preserves_the_replica_status_without_replaying_inference() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, ResponseTemplate};
+
+    let PqBackend {
+        stack,
+        backend,
+        model,
+        key,
+        pins,
+    } = pq_backend(false).await;
+
+    for (algorithm, pin) in pins {
         for route in ["/v1/embeddings", "/v1/rerank", "/v1/score"] {
             for status in [429, 503] {
                 let _one_dispatch = Mock::given(method("POST"))
@@ -341,7 +394,7 @@ async fn pq_overload_preserves_the_replica_status_without_replaying_inference() 
                     .add_header("x-encryption-version", "4")
                     .add_header("x-key-mode", "ephemeral")
                     .add_header("x-signing-algo", algorithm)
-                    .add_header("x-model-pub-key", profile.pin.as_str())
+                    .add_header("x-model-pub-key", pin.as_str())
                     .await;
 
                 assert_eq!(response.status_code(), status, "{route} {algorithm}");
@@ -351,6 +404,132 @@ async fn pq_overload_preserves_the_replica_status_without_replaying_inference() 
                     "ephemeral_replica_unavailable"
                 );
             }
+        }
+    }
+}
+
+#[tokio::test]
+async fn pq_embeddings_without_a_receipt_id_are_returned_and_billed_once() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, ResponseTemplate};
+
+    let PqBackend {
+        stack,
+        backend,
+        model,
+        key,
+        pins,
+    } = pq_backend(true).await;
+
+    for (algorithm, pin) in pins {
+        for id in [None, Some(""), Some("   ")] {
+            let mut envelope = json!({
+                "encrypted_response": "00",
+                "usage": { "prompt_tokens": 3, "total_tokens": 3 },
+            });
+            if let Some(id) = id {
+                envelope["id"] = json!(id);
+            }
+            let bytes = serde_json::to_vec_pretty(&envelope).unwrap();
+            let _one_dispatch = Mock::given(method("POST"))
+                .and(path("/v1/embeddings"))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(bytes.clone()))
+                .expect(1)
+                .mount_as_scoped(&backend)
+                .await;
+            let body = json!({
+                "model": model,
+                "encrypted_request": hex::encode([0u8; 16]),
+            });
+
+            let response = stack
+                .post(&key, "/v1/embeddings", body)
+                .add_header("x-encryption-version", "4")
+                .add_header("x-key-mode", "ephemeral")
+                .add_header("x-signing-algo", algorithm)
+                .add_header("x-model-pub-key", pin.as_str())
+                .await;
+
+            assert_eq!(response.status_code(), 200, "{}", response.text());
+            assert_eq!(response.header("x-receipt-status"), "unavailable");
+            assert_eq!(response.as_bytes().as_ref(), bytes.as_slice());
+            assert!(stack
+                .pool
+                .get_provider_by_chat_id(id.unwrap_or_default())
+                .await
+                .is_none());
+        }
+    }
+
+    let events = stack.published_exactly(6).await;
+    for record in events {
+        assert_eq!(crate::records::qty(&record, "input_tokens"), Some(3));
+    }
+}
+
+#[tokio::test]
+async fn pq_stream_promotes_the_first_nonblank_id_without_changing_bytes() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, ResponseTemplate};
+
+    let PqBackend {
+        stack,
+        backend,
+        model,
+        key,
+        pins,
+    } = pq_backend(true).await;
+
+    for (algorithm, pin) in pins {
+        for (index, placeholder) in [None, Some(""), Some("   ")].into_iter().enumerate() {
+            let id = format!("chat-{algorithm}-{index}");
+            let mut first = json!({"encrypted_event": "aa"});
+            if let Some(value) = placeholder {
+                first["id"] = json!(value);
+            }
+            let next = json!({
+                "id": id,
+                "encrypted_event": "bb",
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            });
+            let end = json!({"id": id, "encrypted_end": "cc"});
+            let wire = format!("data: {first}\n\ndata: {next}\n\ndata: {end}\n\ndata: [DONE]\n\n");
+            let _dispatch = Mock::given(method("POST"))
+                .and(path("/v1/chat/completions"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("content-type", "text/event-stream")
+                        .set_body_bytes(wire.clone()),
+                )
+                .expect(1)
+                .mount_as_scoped(&backend)
+                .await;
+            let mut receipt = crate::cp::signature_fixture("provider_tee")["signature"].clone();
+            receipt["signing_algo"] = json!(algorithm);
+            let _lookup = Mock::given(method("GET"))
+                .and(path(format!("/v1/signature/{id}")))
+                .and(wiremock::matchers::query_param("signing_algo", algorithm))
+                .respond_with(ResponseTemplate::new(200).set_body_json(receipt))
+                .expect(1)
+                .mount_as_scoped(&backend)
+                .await;
+            let body = json!({
+                "model": model,
+                "stream": true,
+                "encrypted_request": hex::encode([0u8; 16]),
+            });
+
+            let response = stack
+                .chat(&key, body)
+                .add_header("x-encryption-version", "4")
+                .add_header("x-key-mode", "ephemeral")
+                .add_header("x-signing-algo", algorithm)
+                .add_header("x-model-pub-key", pin.as_str())
+                .await;
+
+            assert_eq!(response.status_code(), 200, "{}", response.text());
+            assert_eq!(response.text(), wire);
+            stack.settled().await;
         }
     }
 }

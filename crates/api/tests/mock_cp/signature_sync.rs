@@ -747,3 +747,76 @@ async fn pq_receipts_require_a_compatible_contract_before_inference() {
         assert_eq!(classical.status_code(), 200);
     }
 }
+
+async fn assert_pq_denied(stack: &Stack, credential: &str) {
+    for header in ["x-signing-algo", "x-gateway-signing-algo"] {
+        for profile in ["ml-dsa-65", "ml-dsa-87"] {
+            let response = stack
+                .chat(credential, chat())
+                .add_header(header, profile)
+                .await;
+
+            assert_eq!(response.status_code(), 503);
+            assert!(response.text().contains("receipt_unavailable"));
+        }
+    }
+
+    assert_eq!(stack.provider.chat_completion_call_count(), 0);
+    assert_eq!(stack.chat(credential, chat()).await.status_code(), 200);
+}
+
+#[tokio::test]
+async fn pq_disabled_leaves_classical_inference_available() {
+    let stack = Stack::start_with(StackOptions {
+        pq_access: config::PqAccess::default(),
+        ..Default::default()
+    })
+    .await;
+    let (credential, _) = stack.tenant("disabled").await;
+
+    assert_pq_denied(&stack, &credential).await;
+
+    for algorithm in ["ml-dsa-65", "ml-dsa-87"] {
+        let id = format!("existing-{algorithm}");
+        let mut receipt = crate::cp::signature_fixture("gateway")["signature"].clone();
+        receipt["chat_id"] = json!(id);
+        receipt["signing_algo"] = json!(algorithm);
+        stack.cp.stored_signatures().put_rows(&[receipt]);
+
+        let stored = read_signature(&stack, &credential, &id, algorithm).await;
+
+        assert_eq!(stored["signing_algo"], algorithm);
+        assert_eq!(stored["signature_kind"], "gateway");
+    }
+}
+
+#[tokio::test]
+async fn pq_access_uses_the_authenticated_organization() {
+    let grant = crate::cp::GrantFixture::tenant();
+    let stack = Stack::start_with(StackOptions {
+        pq_access: config::PqAccess {
+            enabled: true,
+            organizations: Some([grant.organization_id].into()),
+        },
+        ..Default::default()
+    })
+    .await;
+    let (other, _) = stack.tenant("other").await;
+    let credential = crate::cp::key("listed");
+    stack.cp.grant(&credential, &grant).await;
+
+    assert_pq_denied(&stack, &other).await;
+    let response = stack
+        .chat(&credential, chat())
+        .add_header("x-gateway-signing-algo", "ml-dsa-87")
+        .await;
+
+    assert_eq!(response.status_code(), 200);
+    read_signature(
+        &stack,
+        &credential,
+        &first_id(&response.text()),
+        "ml-dsa-87",
+    )
+    .await;
+}

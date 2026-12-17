@@ -7,6 +7,64 @@ fn redact_opt(secret: &Option<String>) -> Option<&'static str> {
     secret.as_ref().map(|_| "<redacted>")
 }
 
+/// Controls new PQ inference requests. Verification of prior receipts remains available.
+#[derive(Clone, Default)]
+pub struct PqAccess {
+    pub enabled: bool,
+    /// Absent allows all organizations when enabled. An empty set permits none.
+    pub organizations: Option<std::collections::HashSet<uuid::Uuid>>,
+}
+
+impl PqAccess {
+    fn from_env() -> Result<Self, String> {
+        let read = |name: &str| match env::var(name) {
+            Ok(value) => Ok(Some(value)),
+            Err(env::VarError::NotPresent) => Ok(None),
+            Err(env::VarError::NotUnicode(_)) => Err(format!("{name} must be valid UTF-8")),
+        };
+        let enabled = read("CLOUD_API_PQ_ENABLED")?;
+        let organizations = read("CLOUD_API_PQ_ORGANIZATIONS")?;
+
+        Self::parse(enabled.as_deref(), organizations.as_deref())
+    }
+
+    fn parse(enabled: Option<&str>, organizations: Option<&str>) -> Result<Self, String> {
+        let enabled = enabled
+            .unwrap_or("false")
+            .trim()
+            .parse::<bool>()
+            .map_err(|_| "CLOUD_API_PQ_ENABLED must be true or false")?;
+        let organizations = organizations
+            .map(|list| {
+                if list.trim().is_empty() {
+                    return Ok(std::collections::HashSet::new());
+                }
+
+                list.split(',')
+                    .map(|entry| {
+                        entry.trim().parse::<uuid::Uuid>().map_err(|_| {
+                            "CLOUD_API_PQ_ORGANIZATIONS must contain organization UUIDs"
+                        })
+                    })
+                    .collect::<Result<_, _>>()
+            })
+            .transpose()?;
+
+        Ok(Self {
+            enabled,
+            organizations,
+        })
+    }
+
+    pub fn permits(&self, organization: uuid::Uuid) -> bool {
+        self.enabled
+            && self
+                .organizations
+                .as_ref()
+                .is_none_or(|ids| ids.contains(&organization))
+    }
+}
+
 #[derive(Clone)]
 pub struct ApiConfig {
     pub server: ServerConfig,
@@ -28,6 +86,7 @@ pub struct ApiConfig {
     /// Minimum E2EE protocol version accepted (`CLOUD_API_MIN_E2EE_VERSION`,
     /// 1..=3, default [`DEFAULT_MIN_E2EE_VERSION`]).
     pub min_e2ee_version: u8,
+    pub pq_access: PqAccess,
     pub logging: LoggingConfig,
     pub dstack_client: DstackClientConfig,
     pub auth: AuthConfig,
@@ -47,6 +106,7 @@ impl std::fmt::Debug for ApiConfig {
             internal_usage_token,
             internal_usage_max_discount,
             min_e2ee_version,
+            pq_access,
             logging,
             dstack_client,
             auth,
@@ -61,6 +121,7 @@ impl std::fmt::Debug for ApiConfig {
             .field("internal_usage_token", &redact_opt(internal_usage_token))
             .field("internal_usage_max_discount", internal_usage_max_discount)
             .field("min_e2ee_version", min_e2ee_version)
+            .field("pq_enabled", &pq_access.enabled)
             .field("logging", logging)
             .field("dstack_client", dstack_client)
             .field("auth", auth)
@@ -91,6 +152,7 @@ impl ApiConfig {
             internal_usage_max_discount: parse_internal_usage_max_discount(
                 non_empty_env(INTERNAL_USAGE_MAX_DISCOUNT_ENV).as_deref(),
             )?,
+            pq_access: PqAccess::from_env()?,
             min_e2ee_version: parse_min_e2ee_version(
                 non_empty_env(MIN_E2EE_VERSION_ENV).as_deref(),
             )?,
@@ -572,6 +634,7 @@ mod tests {
             internal_usage_token: Some("sentinel-internal-usage-token".to_string()),
             internal_usage_max_discount: DEFAULT_INTERNAL_USAGE_MAX_DISCOUNT,
             min_e2ee_version: DEFAULT_MIN_E2EE_VERSION,
+            pq_access: PqAccess::default(),
             logging: LoggingConfig::default(),
             dstack_client: DstackClientConfig {
                 url: "http://localhost:8000".to_string(),
@@ -1660,6 +1723,23 @@ mod internal_usage_max_discount_tests {
             );
         }
     }
+}
+
+#[test]
+fn pq_access_requires_explicit_enablement_and_valid_organizations() {
+    let org = uuid::Uuid::nil();
+    let listed = org.to_string();
+
+    assert!(!PqAccess::parse(None, Some(&listed)).unwrap().permits(org));
+    assert!(PqAccess::parse(Some("true"), None).unwrap().permits(org));
+    assert!(!PqAccess::parse(Some("true"), Some(""))
+        .unwrap()
+        .permits(org));
+    assert!(PqAccess::parse(Some("true"), Some(&listed))
+        .unwrap()
+        .permits(org));
+    assert!(PqAccess::parse(Some("true"), Some("invalid")).is_err());
+    assert!(PqAccess::parse(Some("yes"), None).is_err());
 }
 
 #[cfg(test)]

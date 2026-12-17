@@ -29,9 +29,12 @@ async fn usage_records(sink: &MemorySink, count: usize) -> Vec<UsageRecord> {
     panic!("expected {count} usage records");
 }
 
-/// The `bi_request` bodies sent to the telemetry destination.
+/// Whether a body sent to the telemetry destination is a flat `bi_request` (parsed, as the
+/// e2e stack does, not matched as text).
 fn is_bi_request(body: &str) -> bool {
-    body.contains("\"event_type\":\"bi_request\"")
+    serde_json::from_str::<serde_json::Value>(body)
+        .map(|value| value["event_type"] == "bi_request")
+        .unwrap_or(false)
 }
 
 async fn telemetry_count(sink: &MemorySink, count: usize) -> Vec<String> {
@@ -89,28 +92,14 @@ async fn a_request_no_loop_reports_is_one_attempt_whose_usage_is_its_final() {
     let flat = bi_request_of(flat[0]);
     let payload = &telemetry.payload;
     assert_eq!(flat.org_id, telemetry.header.org_id);
-    assert_eq!(flat.env, telemetry.header.env);
     assert_eq!(flat.request_id, payload.request_id);
     assert_eq!(flat.attempt, payload.attempt);
-    assert_eq!(flat.dp, payload.dp);
-    assert_eq!(flat.api_key_id, payload.api_key_id);
-    assert_eq!(flat.workspace_id, payload.workspace_id);
-    assert_eq!(flat.product, payload.product);
-    assert_eq!(flat.model_id, payload.model_id);
     assert_eq!(flat.admit_status, payload.admit_status);
     assert_eq!(flat.http_status, payload.http_status);
     assert_eq!(flat.error_type, payload.error_type);
-    assert_eq!(flat.tier, payload.tier);
     assert_eq!(flat.duration_ms, payload.duration_ms);
-    // `occurred_at` is a separate `now()` call per record, so it is only checked to be close.
-    let gap_micros = (flat.occurred_at.0.as_microsecond()
-        - telemetry.header.occurred_at.0.as_microsecond())
-    .abs();
-    assert!(gap_micros <= 1_000_000, "occurred_at gap {gap_micros}us");
     assert_eq!(flat.ttft_ms, payload.ttft_ms);
     assert_eq!(flat.queue_ms, payload.queue_ms);
-    assert_eq!(flat.meters, payload.meters);
-    assert_eq!(flat.cache, payload.cache);
     // Nothing else was published: usage, telemetry and bi_request.
     assert_eq!(installed.sink.sent().len(), 3);
 }

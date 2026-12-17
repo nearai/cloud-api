@@ -19,8 +19,9 @@ use ev::registry::{
     MeterUnit, Outcome, Product, Service, UsageStatus,
 };
 use ev::v3::{
-    topic_for, usage_partition_key, Admission, Header, MeterLine, ProducerInfo, TelemetryPayload,
-    TelemetryRecord, Ts, UsagePayload, UsageRecord, MAX_RECORD_BYTES,
+    topic_for, usage_partition_key, Admission, BiRequest, FlatProducer, Header, MeterLine,
+    ProducerInfo, TelemetryPayload, TelemetryRecord, Ts, UsagePayload, UsageRecord,
+    MAX_RECORD_BYTES,
 };
 use uuid::Uuid;
 
@@ -940,15 +941,14 @@ fn error_type(http_status: u16, final_status: UsageStatus) -> ErrorType {
     }
 }
 
-/// The telemetry record of an admitted request: its last attempt, the answer's status and
-/// the final's meters and timings.
-pub fn telemetry_record(
-    producer: &Producer,
+/// The request fields shared by the telemetry record and the `bi_request` record of an
+/// admitted request: its last attempt, the answer's status and the final's meters and timings.
+fn request_fields(
     facts: &AdmissionFacts,
     last_attempt: u16,
     http_status: u16,
     last: &UsageRecord,
-) -> Result<Built, BuildError> {
+) -> TelemetryPayload {
     let allowed = &facts.allowed;
     let admit_status = match (allowed.decision, allowed.status) {
         (Decision::DegradedAllow, _) => AdmitStatus::Degraded,
@@ -960,8 +960,7 @@ pub fn telemetry_record(
     } else {
         500
     };
-    let org_id = allowed.org_id.0;
-    let payload = TelemetryPayload {
+    TelemetryPayload {
         request_id: facts.request_id.into(),
         attempt: Some(last_attempt),
         dp: allowed.admission.dp.clone(),
@@ -978,7 +977,20 @@ pub fn telemetry_record(
         queue_ms: None,
         meters: (!last.payload.meters.is_empty()).then(|| last.payload.meters.clone()),
         cache: CacheState::None,
-    };
+    }
+}
+
+/// The telemetry record of an admitted request: its last attempt, the answer's status and
+/// the final's meters and timings.
+pub fn telemetry_record(
+    producer: &Producer,
+    facts: &AdmissionFacts,
+    last_attempt: u16,
+    http_status: u16,
+    last: &UsageRecord,
+) -> Result<Built, BuildError> {
+    let payload = request_fields(facts, last_attempt, http_status, last);
+    let org_id = facts.allowed.org_id.0;
     let header = producer.header(
         EventType::Telemetry,
         org_id,
@@ -986,6 +998,66 @@ pub fn telemetry_record(
         now(),
     );
     let body = encode(RecordKind::Telemetry, &TelemetryRecord { header, payload })?;
+    Ok(Built {
+        destination: Destination::Telemetry,
+        body,
+        request_id: facts.request_id,
+        attempt: Some(last_attempt),
+        org_id,
+        usage: false,
+        is_final: false,
+        bills: false,
+    })
+}
+
+/// Namespace of a `bi_request` record's `event_id`: the same request and attempt always give
+/// the same id, so a redelivered record is recognisable.
+const NS_BI_REQUEST: Uuid = Uuid::from_u128(0x6b1d_52a4_93c7_4e08_8f2a_c5d7_19e3_40b6);
+
+/// The flat `bi_request` record of an admitted request: the same values as its telemetry
+/// record, as top-level fields.
+pub fn bi_request_record(
+    producer: &Producer,
+    facts: &AdmissionFacts,
+    last_attempt: u16,
+    http_status: u16,
+    last: &UsageRecord,
+) -> Result<Built, BuildError> {
+    let fields = request_fields(facts, last_attempt, http_status, last);
+    let org_id = facts.allowed.org_id.0;
+    let record = BiRequest {
+        event_type: EventType::BiRequest,
+        schema_version: EventType::BiRequest.schema_version(),
+        event_id: Uuid::new_v5(
+            &NS_BI_REQUEST,
+            format!("{}:{last_attempt}", facts.request_id.hyphenated()).as_bytes(),
+        )
+        .into(),
+        occurred_at: now(),
+        org_id: org_id.into(),
+        env: producer.env,
+        producer: FlatProducer {
+            service: producer.info.service,
+            build: producer.info.build.clone(),
+        },
+        request_id: fields.request_id,
+        attempt: fields.attempt,
+        dp: fields.dp,
+        api_key_id: fields.api_key_id,
+        workspace_id: fields.workspace_id,
+        product: fields.product,
+        model_id: fields.model_id,
+        admit_status: fields.admit_status,
+        http_status: fields.http_status,
+        error_type: fields.error_type,
+        tier: fields.tier,
+        ttft_ms: fields.ttft_ms,
+        duration_ms: fields.duration_ms,
+        queue_ms: fields.queue_ms,
+        meters: fields.meters,
+        cache: fields.cache,
+    };
+    let body = encode(RecordKind::BiRequest, &record)?;
     Ok(Built {
         destination: Destination::Telemetry,
         body,

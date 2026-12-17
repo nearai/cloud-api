@@ -513,12 +513,26 @@ impl Drop for RequestUsage {
             return;
         };
         let status = state.http_status.unwrap_or(500);
-        match record::telemetry_record(&self.router.producer, &self.facts, *attempt, status, last) {
-            Ok(built) => self.router.spawn_publish(vec![built]),
-            Err(error) => {
-                self.router
-                    .count_build_failure(&self.facts, *attempt, "telemetry", &error)
+        let router = &self.router;
+        let built = [
+            (
+                "telemetry",
+                record::telemetry_record(&router.producer, &self.facts, *attempt, status, last),
+            ),
+            (
+                "bi_request",
+                record::bi_request_record(&router.producer, &self.facts, *attempt, status, last),
+            ),
+        ];
+        let mut ready = Vec::new();
+        for (kind, result) in built {
+            match result {
+                Ok(built) => ready.push(built),
+                Err(error) => router.count_build_failure(&self.facts, *attempt, kind, &error),
             }
+        }
+        if !ready.is_empty() {
+            router.spawn_publish(ready);
         }
     }
 }

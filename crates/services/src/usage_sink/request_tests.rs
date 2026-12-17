@@ -101,6 +101,12 @@ async fn a_request_no_loop_reports_is_one_attempt_whose_usage_is_its_final() {
     assert_eq!(flat.http_status, payload.http_status);
     assert_eq!(flat.error_type, payload.error_type);
     assert_eq!(flat.tier, payload.tier);
+    assert_eq!(flat.duration_ms, payload.duration_ms);
+    // `occurred_at` is a separate `now()` call per record, so it is only checked to be close.
+    let gap_micros = (flat.occurred_at.0.as_microsecond()
+        - telemetry.header.occurred_at.0.as_microsecond())
+    .abs();
+    assert!(gap_micros <= 1_000_000, "occurred_at gap {gap_micros}us");
     assert_eq!(flat.ttft_ms, payload.ttft_ms);
     assert_eq!(flat.queue_ms, payload.queue_ms);
     assert_eq!(flat.meters, payload.meters);

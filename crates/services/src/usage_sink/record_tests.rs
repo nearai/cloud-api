@@ -557,8 +557,34 @@ fn bi_request_is_flat_and_carries_only_ids_enums_and_numbers() {
     assert_eq!(bi_request_of(&again.body).event_id, flat.event_id);
 }
 
+/// An external report's record also has top-level keys equal to its header's.
+#[test]
+fn an_external_report_record_has_top_level_keys_equal_to_the_header() {
+    let producer = test_producer().with_report_dp("report").unwrap();
+    let built = external_report_record(
+        &producer,
+        ExternalReport {
+            org_id: Uuid::new_v4(),
+            workspace_id: Uuid::new_v4(),
+            api_key_id: Uuid::new_v4(),
+            request_id: Uuid::new_v4(),
+            product: facts(1, 0, Tier::Headroom).product,
+            model_id: "model".to_string(),
+            meters: vec![MeterLine {
+                meter: Meter::InputTokens,
+                qty: 1,
+                unit: MeterUnit::Token,
+            }],
+            provider_discount_bp: None,
+        },
+    )
+    .unwrap();
+    assert!(usage_of(&built.body).keys_match());
+}
+
 /// A usage record carries top-level `occurred_at` and `org_id` equal to its header's, on
-/// every path that builds one.
+/// every path that builds one. `usage_record` is `usage_record_floored` with the default
+/// floor, so the floored builder is covered through it.
 #[test]
 fn usage_records_carry_top_level_keys_equal_to_the_header() {
     let facts = facts(1, 0, Tier::Headroom);
@@ -619,6 +645,7 @@ fn a_companion_is_at_the_admitted_attempt_and_never_touches_the_reservation() {
     )
     .unwrap();
     let record = usage_of(&built.body);
+    assert!(record.keys_match());
     let payload = &record.payload;
     assert_eq!(
         payload.request_id.0,

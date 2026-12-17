@@ -28,7 +28,6 @@ use services::responses::client_tools::{
 use services::responses::errors::ResponseError as ServiceResponseError;
 use services::responses::models::*;
 use services::responses::service::{ResponseEventStream, ResponseServiceImpl};
-use services::usage::UsageServiceTrait;
 use sha2::{Digest, Sha256};
 use std::convert::Infallible;
 use std::pin::Pin;
@@ -47,8 +46,6 @@ const RESPONSE_ATTESTATION_STORE_TIMEOUT: Duration = Duration::from_secs(5);
 /// The completion writer can remain live for 30 seconds. Wait beyond that
 /// hard cap before declaring a completed response unbilled.
 const RESPONSE_USAGE_CONFIRM_TIMEOUT: Duration = Duration::from_secs(35);
-const RESPONSE_USAGE_CONFIRM_FIRST_DELAY: Duration = Duration::from_millis(20);
-const RESPONSE_USAGE_CONFIRM_MAX_DELAY: Duration = Duration::from_millis(250);
 const USAGE_NOT_RECORDED_MESSAGE: &str = "Failed to record usage";
 
 /// Bound the wait for the first inference round's identifier before a
@@ -529,18 +526,17 @@ async fn signed_non_streaming_response(
 #[derive(Debug)]
 struct UsageNotConfirmed;
 
-/// Confirms that the completion layer recorded a usage row for every billed
+/// Confirms that the usage queue published a record for every billed
 /// inference round of one typed response.
 #[derive(Clone)]
 struct UsageConfirmation {
-    usage_service: Arc<dyn UsageServiceTrait + Send + Sync>,
     organization_id: Uuid,
     billing: ResponseBilling,
     metrics_service: Arc<dyn MetricsServiceTrait>,
 }
 
 impl UsageConfirmation {
-    /// Return the billed inference IDs once each has a usage row, and record
+    /// Return the billed inference IDs once each is published, and record
     /// the outcome and time taken. Tags are constants and the environment only.
     async fn confirm(&self) -> Result<Vec<Uuid>, UsageNotConfirmed> {
         let started = tokio::time::Instant::now();
@@ -564,9 +560,8 @@ impl UsageConfirmation {
         outcome.map_err(|_| UsageNotConfirmed)
     }
 
-    /// Rows are written when each round's provider stream ends, so the lookup
-    /// is repeated with backoff until a bounded deadline. A failure returns
-    /// its constant failure kind.
+    /// Waits, until a bounded deadline, for the publish result of every round. A
+    /// failure returns its constant failure kind.
     async fn poll_usage_rows(&self) -> Result<Vec<Uuid>, &'static str> {
         let organization_id = self.organization_id;
         let Ok(inference_ids) = self.billing.billed_inference_ids() else {
@@ -579,8 +574,7 @@ impl UsageConfirmation {
         };
         let deadline = tokio::time::Instant::now() + RESPONSE_USAGE_CONFIRM_TIMEOUT;
         // Rounds published to the usage queue are confirmed by their in-process publish
-        // result. Only a process with no queue installed (tests) looks rounds up in the
-        // database.
+        // result.
         let watches: Vec<_> = self
             .billing
             .watches()
@@ -603,17 +597,9 @@ impl UsageConfirmation {
             );
             return Err(failure_kind);
         }
-        let db_ids: Vec<Uuid> = inference_ids
-            .iter()
-            .filter(|id| !published.contains(id))
-            .copied()
-            .collect();
-        if db_ids.is_empty() {
-            return Ok(inference_ids);
-        }
-        if services::usage_sink::installed().is_some() {
-            // With the usage queue installed every round is minted and watched; a round
-            // without a publish result cannot be confirmed.
+        // Every round is minted and watched; a round without a publish result cannot be
+        // confirmed.
+        if inference_ids.iter().any(|id| !published.contains(id)) {
             tracing::error!(
                 %organization_id,
                 failure_kind = "unwatched_round",
@@ -621,44 +607,7 @@ impl UsageConfirmation {
             );
             return Err("unwatched_round");
         }
-        let mut delay = RESPONSE_USAGE_CONFIRM_FIRST_DELAY;
-        let mut found = 0usize;
-        let failure_kind = loop {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            let failure_kind = match tokio::time::timeout(
-                remaining,
-                self.usage_service
-                    .get_costs_by_inference_ids(organization_id, db_ids.clone()),
-            )
-            .await
-            {
-                Ok(Ok(costs)) => {
-                    found = db_ids
-                        .iter()
-                        .filter(|id| costs.iter().any(|cost| cost.inference_id == **id))
-                        .count();
-                    if found == db_ids.len() {
-                        return Ok(inference_ids);
-                    }
-                    "missing_rows"
-                }
-                Ok(Err(_)) => "lookup_error",
-                Err(_) => "timeout",
-            };
-            if tokio::time::Instant::now() + delay >= deadline {
-                break failure_kind;
-            }
-            tokio::time::sleep(delay).await;
-            delay = (delay * 2).min(RESPONSE_USAGE_CONFIRM_MAX_DELAY);
-        };
-        tracing::error!(
-            %organization_id,
-            expected = db_ids.len(),
-            found,
-            failure_kind,
-            "Responses usage was not confirmed"
-        );
-        Err(failure_kind)
+        Ok(inference_ids)
     }
 }
 
@@ -1286,7 +1235,6 @@ async fn create_legacy_response(
                     api_key.signature_owner(),
                     body_hash.hash.clone(),
                     Some(UsageConfirmation {
-                        usage_service: state.native_service.usage_service.clone(),
                         organization_id: api_key.organization.id.0,
                         billing,
                         metrics_service: state.metrics_service.clone(),
@@ -1361,7 +1309,6 @@ async fn create_legacy_response(
                     api_key.signature_owner(),
                     body_hash.hash.clone(),
                     &UsageConfirmation {
-                        usage_service: state.native_service.usage_service.clone(),
                         organization_id: api_key.organization.id.0,
                         billing,
                         metrics_service: state.metrics_service.clone(),
@@ -1899,66 +1846,6 @@ mod tests {
         );
     }
 
-    /// Serves `/v1/billing/costs` lookups from rows that become visible after a
-    /// number of lookups, as the completion layer's asynchronous writes do.
-    #[derive(Default)]
-    struct CostLookupUsageService {
-        rows: Mutex<Vec<Uuid>>,
-        visible_after_lookups: usize,
-        lookups: Mutex<Vec<(Uuid, Vec<Uuid>)>>,
-    }
-
-    impl CostLookupUsageService {
-        fn with_rows(rows: Vec<Uuid>, visible_after_lookups: usize) -> Arc<Self> {
-            Arc::new(Self {
-                rows: Mutex::new(rows),
-                visible_after_lookups,
-                lookups: Mutex::default(),
-            })
-        }
-
-        fn lookups(&self) -> Vec<(Uuid, Vec<Uuid>)> {
-            self.lookups
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .clone()
-        }
-    }
-
-    #[async_trait]
-    impl UsageServiceTrait for CostLookupUsageService {
-        async fn get_costs_by_inference_ids(
-            &self,
-            organization_id: Uuid,
-            inference_ids: Vec<Uuid>,
-        ) -> Result<Vec<services::usage::InferenceCost>, services::usage::UsageError> {
-            let lookup_count = {
-                let mut lookups = self
-                    .lookups
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                lookups.push((organization_id, inference_ids.clone()));
-                lookups.len()
-            };
-            if lookup_count <= self.visible_after_lookups {
-                return Ok(vec![]);
-            }
-            let rows = self
-                .rows
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .clone();
-            Ok(inference_ids
-                .into_iter()
-                .filter(|id| rows.contains(id))
-                .map(|inference_id| services::usage::InferenceCost {
-                    inference_id,
-                    cost_nano_usd: 1_000,
-                })
-                .collect())
-        }
-    }
-
     fn inference_id(provider_id: &str) -> Uuid {
         services::usage::database_row_id(provider_id)
     }
@@ -1975,22 +1862,16 @@ mod tests {
         billing
     }
 
-    fn confirmation(
-        usage_service: Arc<CostLookupUsageService>,
-        organization_id: Uuid,
-        billing: ResponseBilling,
-    ) -> UsageConfirmation {
-        confirmation_with_metrics(usage_service, organization_id, billing).0
+    fn confirmation(organization_id: Uuid, billing: ResponseBilling) -> UsageConfirmation {
+        confirmation_with_metrics(organization_id, billing).0
     }
 
     fn confirmation_with_metrics(
-        usage_service: Arc<CostLookupUsageService>,
         organization_id: Uuid,
         billing: ResponseBilling,
     ) -> (UsageConfirmation, Arc<CapturingMetricsService>) {
         let metrics = Arc::new(CapturingMetricsService::new());
         let confirmation = UsageConfirmation {
-            usage_service,
             organization_id,
             billing,
             metrics_service: metrics.clone(),
@@ -2023,67 +1904,11 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn non_streaming_response_waits_for_every_round_row_and_exposes_its_ids() {
-        let ids = vec![
-            inference_id("chatcmpl-search-round"),
-            inference_id("chatcmpl-answer-round"),
-        ];
-        // The rows become visible on the third lookup, after two retries.
-        let usage = CostLookupUsageService::with_rows(ids.clone(), 2);
-        let organization_id = Uuid::new_v4();
-        let attestation = RecordingAttestationService::default();
-        let mut response = sample_response("resp_billed");
-        response.usage = Usage::new(120, 26);
-        let (confirmation, metrics) =
-            confirmation_with_metrics(usage.clone(), organization_id, two_round_billing());
-
-        let http_response = billed_non_streaming_response(
-            response,
-            &ClientToolAdapter::default(),
-            &attestation,
-            test_owner(),
-            "request-digest".to_string(),
-            &confirmation,
-        )
-        .await;
-
-        assert_eq!(http_response.status(), StatusCode::OK);
-        let mut expected = vec![environment_tag(), format!("{TAG_RESULT}:confirmed")];
-        expected.sort();
-        assert_eq!(confirmation_metric_tags(&metrics), expected);
-        assert_eq!(
-            http_response.headers()[HEADER_INFERENCE_ID],
-            ids[0].to_string().as_str()
-        );
-        assert_eq!(
-            http_response.headers()[HEADER_INFERENCE_IDS],
-            format!("{}, {}", ids[0], ids[1]).as_str()
-        );
-        assert_eq!(
-            http_response.headers()[header::ACCESS_CONTROL_EXPOSE_HEADERS],
-            "Inference-Id, Inference-Ids"
-        );
-        let lookups = usage.lookups();
-        assert_eq!(lookups.len(), 3);
-        assert!(lookups
-            .iter()
-            .all(|(org, requested)| *org == organization_id && *requested == ids));
-        assert_eq!(attestation.stored_response_signatures().len(), 1);
-        let body = axum::body::to_bytes(http_response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(body["usage"]["total_tokens"], 146);
-    }
-
-    #[tokio::test(start_paused = true)]
     async fn non_streaming_response_without_a_usage_row_is_not_a_success() {
-        // Only the answer round was recorded; the search round's row is missing.
-        let usage =
-            CostLookupUsageService::with_rows(vec![inference_id("chatcmpl-answer-round")], 0);
+        // No round has a publish result to wait on (no usage queue is installed).
         let attestation = RecordingAttestationService::default();
         let (confirmation, metrics) =
-            confirmation_with_metrics(usage.clone(), Uuid::new_v4(), two_round_billing());
+            confirmation_with_metrics(Uuid::new_v4(), two_round_billing());
 
         let started = tokio::time::Instant::now();
         let http_response = billed_non_streaming_response(
@@ -2100,13 +1925,12 @@ mod tests {
         let mut expected = vec![
             environment_tag(),
             format!("{TAG_RESULT}:failed"),
-            format!("{TAG_REASON}:missing_rows"),
+            format!("{TAG_REASON}:unwatched_round"),
         ];
         expected.sort();
         assert_eq!(confirmation_metric_tags(&metrics), expected);
         assert!(http_response.headers().get(HEADER_INFERENCE_ID).is_none());
         assert!(started.elapsed() <= RESPONSE_USAGE_CONFIRM_TIMEOUT);
-        assert!(usage.lookups().len() > 1, "the lookup must be retried");
         assert!(attestation.stored_response_signatures().is_empty());
         let body = axum::body::to_bytes(http_response.into_body(), usize::MAX)
             .await
@@ -2116,15 +1940,32 @@ mod tests {
         assert_eq!(error.error.r#type, "server_error");
     }
 
+    #[test]
+    fn inference_id_headers_list_every_round() {
+        let ids = vec![
+            inference_id("chatcmpl-search-round"),
+            inference_id("chatcmpl-answer-round"),
+        ];
+        let mut headers = HeaderMap::new();
+        insert_inference_id_header(&mut headers, &ids);
+        assert_eq!(headers[HEADER_INFERENCE_ID], ids[0].to_string().as_str());
+        assert_eq!(
+            headers[HEADER_INFERENCE_IDS],
+            format!("{}, {}", ids[0], ids[1]).as_str()
+        );
+        assert_eq!(
+            headers[header::ACCESS_CONTROL_EXPOSE_HEADERS],
+            "Inference-Id, Inference-Ids"
+        );
+    }
+
     #[tokio::test]
-    async fn round_without_final_usage_fails_before_any_lookup() {
+    async fn round_without_final_usage_is_not_confirmed() {
         let billing = ResponseBilling::default();
         billing.begin_round();
         billing.record_provider_id("chatcmpl-no-usage");
-        let usage = CostLookupUsageService::with_rows(vec![inference_id("chatcmpl-no-usage")], 0);
         let attestation = RecordingAttestationService::default();
-        let (confirmation, metrics) =
-            confirmation_with_metrics(usage.clone(), Uuid::new_v4(), billing);
+        let (confirmation, metrics) = confirmation_with_metrics(Uuid::new_v4(), billing);
 
         let http_response = billed_non_streaming_response(
             sample_response("resp_no_usage"),
@@ -2144,64 +1985,26 @@ mod tests {
         ];
         expected.sort();
         assert_eq!(confirmation_metric_tags(&metrics), expected);
-        assert!(usage.lookups().is_empty());
         assert!(attestation.stored_response_signatures().is_empty());
     }
 
     #[tokio::test]
     async fn response_without_billable_rounds_is_not_a_success() {
-        let usage = CostLookupUsageService::with_rows(vec![], 0);
         let http_response = billed_non_streaming_response(
             sample_response("resp_empty"),
             &ClientToolAdapter::default(),
             &RecordingAttestationService::default(),
             test_owner(),
             "request-digest".to_string(),
-            &confirmation(usage.clone(), Uuid::new_v4(), ResponseBilling::default()),
+            &confirmation(Uuid::new_v4(), ResponseBilling::default()),
         )
         .await;
         assert_eq!(http_response.status(), StatusCode::INTERNAL_SERVER_ERROR);
         assert!(http_response.headers().get(HEADER_INFERENCE_ID).is_none());
-        assert!(usage.lookups().is_empty());
-    }
-
-    #[tokio::test]
-    async fn streaming_completed_frame_is_released_after_usage_is_confirmed() {
-        let ids = vec![
-            inference_id("chatcmpl-search-round"),
-            inference_id("chatcmpl-answer-round"),
-        ];
-        let usage = CostLookupUsageService::with_rows(ids.clone(), 0);
-        let attestation = Arc::new(RecordingAttestationService::default());
-        let mut stream = signed_response_sse_stream(
-            Box::pin(futures::stream::iter([
-                stream_event("response.created", Some(sample_response("resp_stream"))),
-                stream_event("response.completed", Some(sample_response("resp_stream"))),
-            ])),
-            ClientToolAdapter::default(),
-            attestation.clone(),
-            test_owner(),
-            "request-digest".to_string(),
-            Some(confirmation(
-                usage.clone(),
-                Uuid::new_v4(),
-                two_round_billing(),
-            )),
-        );
-
-        stream.next().await.unwrap().unwrap();
-        assert!(usage.lookups().is_empty(), "only completion is confirmed");
-        let completed = frame_json(&stream.next().await.unwrap().unwrap());
-        assert_eq!(completed["type"], "response.completed");
-        assert_eq!(completed["inference_ids"], serde_json::json!(ids));
-        assert_eq!(usage.lookups().len(), 1);
-        assert_eq!(attestation.stored_response_signatures().len(), 1);
-        assert!(stream.next().await.is_none());
     }
 
     #[tokio::test(start_paused = true)]
     async fn streaming_completion_without_usage_rows_becomes_a_failed_frame() {
-        let usage = CostLookupUsageService::with_rows(vec![], 0);
         let attestation = Arc::new(RecordingAttestationService::default());
         let mut completed = sample_response("resp_stream_unbilled");
         completed.usage = Usage::new(120, 26);
@@ -2219,11 +2022,7 @@ mod tests {
             attestation.clone(),
             test_owner(),
             "request-digest".to_string(),
-            Some(confirmation(
-                usage.clone(),
-                Uuid::new_v4(),
-                two_round_billing(),
-            )),
+            Some(confirmation(Uuid::new_v4(), two_round_billing())),
         );
 
         stream.next().await.unwrap().unwrap();

@@ -404,6 +404,68 @@ impl ModelsRepository for CatalogModels {
     }
 }
 
+/// The provider pool's model source: every active catalog row, split the way the
+/// pool loads them. A failed read is an `Err` only when no copy was ever loaded;
+/// after that the last good list is served, so the pool keeps its providers
+/// through an outage. `provider_config.api_key` arrives redacted, so an external
+/// row names its key with `api_key_ref` (resolved by the pool).
+#[async_trait]
+impl services::inference_provider_pool::ExternalModelsSource for CatalogModels {
+    async fn fetch_external_models(&self) -> Result<Vec<(String, serde_json::Value)>, String> {
+        let models = self
+            .remote_models()
+            .await
+            .map_err(|e| format!("catalog read failed: {}", e.kind()))?;
+        Ok(models
+            .into_iter()
+            .filter(|m| m.provider_type == "external")
+            .filter_map(|m| m.provider_config.map(|config| (m.model_name, config)))
+            .collect())
+    }
+
+    async fn fetch_inference_url_models(
+        &self,
+    ) -> Result<Vec<(String, String, Option<u32>)>, String> {
+        let models = self
+            .remote_models()
+            .await
+            .map_err(|e| format!("catalog read failed: {}", e.kind()))?;
+        Ok(models
+            .iter()
+            .filter(|m| m.provider_type != "external")
+            .flat_map(|m| {
+                m.inference_url.as_deref().map_or_else(Vec::new, |url| {
+                    services::inference_provider_pool::expand_inference_endpoints(
+                        &m.model_name,
+                        url,
+                        u32::try_from(m.context_length).ok(),
+                        m.provider_config.as_ref(),
+                    )
+                })
+            })
+            .collect())
+    }
+
+    async fn fetch_attested_3p_models(
+        &self,
+    ) -> Result<Vec<services::inference_provider_pool::Attested3pRow>, String> {
+        let models = self
+            .remote_models()
+            .await
+            .map_err(|e| format!("catalog read failed: {}", e.kind()))?;
+        Ok(models
+            .into_iter()
+            .filter(|m| matches!(m.provider_type.as_str(), "chutes" | "tinfoil"))
+            .map(|m| services::inference_provider_pool::Attested3pRow {
+                model_name: m.model_name,
+                provider_type: m.provider_type,
+                provider_config: m.provider_config,
+                context_length: m.context_length,
+            })
+            .collect())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::client::tests::client;
@@ -566,6 +628,67 @@ mod tests {
             .get_metrics()
             .iter()
             .any(|metric| metric.name == METRIC_CP_STALE));
+    }
+
+    /// The pool source splits one catalog list by provider type and, after a
+    /// good read, keeps serving it through an outage (the pool keeps its
+    /// providers); with no copy at all a read is an error, never an empty list.
+    #[tokio::test]
+    async fn pool_source_splits_rows_and_keeps_the_last_list_through_an_outage() {
+        use services::inference_provider_pool::ExternalModelsSource;
+        let mut vllm = remote_json("own", 100);
+        vllm["inference_url"] = json!("http://own.internal:8000");
+        let mut ext = remote_json("ext", 100);
+        ext["provider_type"] = json!("external");
+        ext["provider_config"] = json!({"backend": "openai_compatible",
+            "base_url": "https://example.com/v1", "api_key_ref": "k1"});
+        let mut chutes = remote_json("3p", 100);
+        chutes["provider_type"] = json!("chutes");
+        chutes["provider_config"] = json!({"upstream_model": "up/3p"});
+        let rows = json!([vllm, ext, chutes, remote_json("no-url", 100)]);
+
+        let server = MockServer::start().await;
+        let catalog = adapter(&server, Duration::from_millis(20), None);
+        Mock::given(method("GET"))
+            .and(path("/v1/internal/catalog/models"))
+            .respond_with(ResponseTemplate::new(503))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        assert!(catalog.fetch_external_models().await.is_err());
+        Mock::given(method("GET"))
+            .and(path("/v1/internal/catalog/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(rows))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/internal/catalog/models"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+
+        let check = || async {
+            let urls = catalog.fetch_inference_url_models().await.unwrap();
+            assert_eq!(
+                urls,
+                vec![(
+                    "own".to_string(),
+                    "http://own.internal:8000".to_string(),
+                    Some(100)
+                )]
+            );
+            let ext = catalog.fetch_external_models().await.unwrap();
+            assert_eq!(ext.len(), 1);
+            assert_eq!(ext[0].0, "ext");
+            assert_eq!(ext[0].1["api_key_ref"], "k1");
+            let attested = catalog.fetch_attested_3p_models().await.unwrap();
+            assert_eq!(attested.len(), 1);
+            assert_eq!(attested[0].model_name, "3p");
+        };
+        check().await;
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        check().await;
     }
 
     #[tokio::test]

@@ -50,7 +50,7 @@ aws-config = { version = "1.8", features = ["behavior-version-latest"] }
 aws-sdk-sqs = { version = "=1.97.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
 # Usage and telemetry records published to SNS topics (the spill queue stays on SQS).
 aws-sdk-sns = { version = "=1.100.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
-cloud-platform-events = { git = "https://github.com/nearai/cloud-platform-events", rev = "d8e3dcdc260770cec39eea4c8f9d484901d998f0" }
+cloud-platform-events = { git = "https://github.com/nearai/cloud-platform-events", tag = "v3.4.1" }
 # HMAC for session token signing and affinity keys
 hmac = "0.13"
 # HKDF for deriving the placement affinity/pin secrets
@@ -81,6 +81,7 @@ test-mocks = ["mockall"]
 
 [dev-dependencies]
 tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt"] }
+uuid = { version = "1.23", features = ["v7"] }
 tokio-test = "0.4"
 async-trait = "0.1"
 # Validates published v3 records against the JSON Schema the events crate generates.

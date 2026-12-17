@@ -8,7 +8,6 @@ pub use features::admission_error_type;
 pub use ports::*;
 pub use provider_attribution::*;
 pub use reporting::*;
-use std::sync::Arc;
 pub use text_pricing::*;
 use uuid::Uuid;
 
@@ -41,53 +40,6 @@ pub fn five_minute_cache_write_rate(input_cost_per_token: i64) -> Option<i64> {
         .checked_mul(5)?
         .checked_add(2)?
         .checked_div(4)
-}
-
-pub struct UsageServiceImpl {
-    cost_repository: Arc<dyn InferenceCostRepository>,
-}
-
-impl UsageServiceImpl {
-    pub fn new(cost_repository: Arc<dyn InferenceCostRepository>) -> Self {
-        Self { cost_repository }
-    }
-}
-
-#[async_trait::async_trait]
-impl UsageServiceTrait for UsageServiceImpl {
-    /// Get costs by inference IDs (for HuggingFace billing integration).
-    /// Returns entries for the found inference IDs only.
-    async fn get_costs_by_inference_ids(
-        &self,
-        organization_id: Uuid,
-        inference_ids: Vec<Uuid>,
-    ) -> Result<Vec<InferenceCost>, UsageError> {
-        let requested = inference_ids.clone();
-        let results = self
-            .cost_repository
-            .get_costs_by_inference_ids(organization_id, inference_ids)
-            .await
-            .map_err(|e| {
-                UsageError::InternalError(format!("Failed to get costs by inference IDs: {e}"))
-            })?;
-
-        // Callers routinely probe with IDs that may not exist (wrong header,
-        // recent request not yet recorded), so a miss is expected traffic,
-        // not a server error. Count by membership: the repository returns one
-        // entry per distinct found ID, so a length comparison would report
-        // phantom misses for duplicated request IDs.
-        let found: std::collections::HashSet<Uuid> =
-            results.iter().map(|cost| cost.inference_id).collect();
-        let not_found_count = requested.iter().filter(|id| !found.contains(id)).count();
-        if not_found_count > 0 {
-            tracing::debug!(
-                "Inference IDs not found in usage log: count={}",
-                not_found_count
-            );
-        }
-
-        Ok(results)
-    }
 }
 
 #[cfg(test)]

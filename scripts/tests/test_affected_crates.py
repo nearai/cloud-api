@@ -66,7 +66,7 @@ class Select(unittest.TestCase):
     def test_leaf_crate_change_reaches_its_dependents(self):
         result = packages("crates/placement/src/lib.rs")
         self.assertFalse(result["full"])
-        self.assertTrue({"placement", "inference_providers", "services", "database", "api"} <= result["packages"])
+        self.assertTrue({"placement", "inference_providers", "services", "api"} <= result["packages"])
         self.assertNotIn("config", result["packages"])
 
     def test_top_crate_change_stays_local(self):
@@ -103,7 +103,7 @@ class Select(unittest.TestCase):
         # Only `.rs`/manifests used to count as Rust-relevant; data a crate embeds or reads
         # at test time must also run its tests.
         for path in [
-            "crates/database/src/migrations/001_x.sql",
+            "crates/services/src/prompts/001_x.sql",
             "crates/api/testdata/case.json",
             "crates/api/tests/fixtures/body.txt",
             "crates/services/src/prompts/system.md",

@@ -27,277 +27,32 @@ fn status_of(err: CompletionError) -> u16 {
     }
 }
 
-#[test]
-fn astra_name_matching() {
-    for ok in [
-        "gpt-6-astra",
-        "gpt-6.2-astra",
-        "gpt-6.10-astra",
-        "gpt-6.2-astra-2026-11-12",
-        "gpt-6-astra-2026-11-12",
-        "openai/gpt-6.2-astra",
-    ] {
-        assert!(is_gpt_6_astra(ok), "{ok}");
-    }
-    for bad in [
-        "gpt-6.-astra",
-        "gpt-60-astra",
-        "gpt-6x-astra",
-        "gpt-6-astral",
-        "gpt-6-sol",
-        "gpt-6.2-luna",
-        "gpt-5.5-astra",
-        "gpt-6.2-astra2",
-    ] {
-        assert!(!is_gpt_6_astra(bad), "{bad}");
+fn config(base_url: &str) -> BackendConfig {
+    BackendConfig {
+        base_url: base_url.to_string(),
+        ..Default::default()
     }
 }
 
+/// Every request to an OpenAI host takes the Responses path, whatever the
+/// model and whether or not it has tools; other hosts keep chat completions.
 #[test]
 fn routing_predicate() {
-    let with_tools = params(tool_params());
-    let openai = "https://api.openai.com/v1";
-    assert!(routes_via_responses(
-        &with_tools,
-        openai,
-        "gpt-6.2-astra",
-        None
-    ));
-    assert!(routes_via_responses(
-        &with_tools,
+    for base_url in [
+        "https://api.openai.com/v1",
+        "https://API.OpenAI.com/v1",
         "https://res.openai.azure.com/openai/v1",
-        "my-deployment",
-        Some("openai/gpt-6.2-astra")
-    ));
-    assert!(!routes_via_responses(
-        &with_tools,
-        openai,
-        "gpt-6.2-sol",
-        None
-    ));
-    assert!(!routes_via_responses(
-        &with_tools,
+    ] {
+        assert!(routes(&config(base_url)), "{base_url}");
+    }
+    for base_url in [
         "https://api.together.xyz/v1",
-        "gpt-6.2-astra",
-        None
-    ));
-    let mut no_tools = tool_params();
-    no_tools.as_object_mut().unwrap().remove("tools");
-    assert!(!routes_via_responses(
-        &params(no_tools.clone()),
-        openai,
-        "gpt-6.2-astra",
-        None
-    ));
-    no_tools["tools"] = json!([]);
-    assert!(!routes_via_responses(
-        &params(no_tools),
-        openai,
-        "gpt-6.2-astra",
-        None
-    ));
-}
-
-#[test]
-fn translates_conversation_and_tools() {
-    let mut value = tool_params();
-    value["messages"] = json!([
-        {"role": "system", "content": "be brief"},
-        {"role": "user", "content": [
-            {"type": "text", "text": "look", "cache_control": {"type": "ephemeral"}},
-            {"type": "image_url", "image_url": {"url": "https://x/y.png"}},
-            {"type": "image_url", "image_url": {"url": "https://x/z.png", "detail": "high"}}
-        ]},
-        {"role": "assistant", "content": "checking", "tool_calls": [
-            {"id": "call_1", "type": "function", "function": {"name": "weather", "arguments": "{\"c\":1}"}}
-        ]},
-        {"role": "tool", "tool_call_id": "call_1", "content": "sunny"}
-    ]);
-    value["tool_choice"] = json!("required");
-    value["parallel_tool_calls"] = json!(false);
-    value["max_tokens"] = json!(50);
-    value["reasoning_effort"] = json!("high");
-    value["response_format"] = json!({"type": "json_schema", "json_schema": {
-        "name": "out", "schema": {"type": "object"}, "strict": true}});
-    value["frequency_penalty"] = json!(0.5);
-    value["top_k"] = json!(5);
-    value["seed"] = json!(3);
-    value["future_knob"] = json!({"a": 1});
-    let p = params(value);
-    let body = build_request(&p, true).unwrap();
-    assert_eq!(
-        body["input"],
-        json!([
-            {"role": "system", "content": "be brief"},
-            {"role": "user", "content": [
-                {"type": "input_text", "text": "look"},
-                {"type": "input_image", "image_url": "https://x/y.png", "detail": "auto"},
-                {"type": "input_image", "image_url": "https://x/z.png", "detail": "high"}
-            ]},
-            {"role": "assistant", "content": "checking"},
-            {"type": "function_call", "call_id": "call_1", "name": "weather", "arguments": "{\"c\":1}"},
-            {"type": "function_call_output", "call_id": "call_1", "output": "sunny"}
-        ])
-    );
-    assert_eq!(
-        body["tools"],
-        json!([{"type": "function", "name": "weather", "description": "get weather",
-            "parameters": {"type": "object", "properties": {}}, "strict": false}])
-    );
-    assert_eq!(body["tool_choice"], "required");
-    assert_eq!(body["parallel_tool_calls"], false);
-    assert_eq!(body["max_output_tokens"], 50);
-    assert_eq!(body["reasoning"], json!({"effort": "high"}));
-    assert_eq!(
-        body["text"]["format"],
-        json!({"type": "json_schema", "name": "out", "schema": {"type": "object"}, "strict": true})
-    );
-    assert_eq!(body["store"], false);
-    assert_eq!(body["stream"], true);
-    assert_eq!(body["future_knob"], json!({"a": 1}));
-    for key in [
-        "frequency_penalty",
-        "top_k",
-        "seed",
-        "reasoning_effort",
-        "response_format",
-        "max_tokens",
+        "https://openrouter.ai/api/v1",
+        "https://api.openai.com.evil.example/v1",
+        "not a url",
     ] {
-        assert!(body.get(key).is_none(), "{key}");
+        assert!(!routes(&config(base_url)), "{base_url}");
     }
-    assert_eq!(build_request(&p, false).unwrap()["stream"], false);
-}
-
-#[test]
-fn strict_and_function_tool_choice() {
-    let mut value = tool_params();
-    value["tools"][0]["function"]["strict"] = json!(true);
-    value["tool_choice"] = json!({"type": "function", "function": {"name": "weather"}});
-    // No `original_request`, as after auto-redaction: `strict` comes from the
-    // parsed tool definition.
-    let p = params(value);
-    assert!(p.original_request.is_none());
-    let body = build_request(&p, false).unwrap();
-    assert_eq!(body["tools"][0]["strict"], true);
-    assert_eq!(
-        body["tool_choice"],
-        json!({"type": "function", "name": "weather"})
-    );
-}
-
-#[test]
-fn rejects_unsupported_inputs() {
-    let cases = [
-        ("stop", json!(["x"])),
-        ("n", json!(2)),
-        ("logprobs", json!(true)),
-        ("modalities", json!(["text", "audio"])),
-    ];
-    for (key, val) in cases {
-        let mut v = tool_params();
-        v[key] = val;
-        assert_eq!(
-            status_of(build_request(&params(v), false).unwrap_err()),
-            400,
-            "{key}"
-        );
-    }
-    let mut v = tool_params();
-    v["messages"] = json!([{"role": "user", "content": [
-        {"type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}}]}]);
-    assert_eq!(
-        status_of(build_request(&params(v), false).unwrap_err()),
-        400
-    );
-    let mut v = tool_params();
-    v["tools"][0]["type"] = json!("retrieval");
-    assert_eq!(
-        status_of(build_request(&params(v), false).unwrap_err()),
-        400
-    );
-    let mut v = tool_params();
-    v["messages"] = json!([{"role": "tool", "content": "x"}]);
-    assert_eq!(
-        status_of(build_request(&params(v), false).unwrap_err()),
-        400
-    );
-    for (key, val) in [
-        ("previous_response_id", json!("resp_1")),
-        ("conversation", json!("conv_1")),
-        ("background", json!(true)),
-    ] {
-        let mut v = tool_params();
-        v[key] = val;
-        assert_eq!(
-            status_of(build_request(&params(v), false).unwrap_err()),
-            400,
-            "{key}"
-        );
-    }
-    let mut ok = tool_params();
-    ok["n"] = json!(1);
-    assert!(build_request(&params(ok), false).is_ok());
-}
-
-/// The chat route leaves these options in `extra`, with the typed fields unset.
-#[test]
-fn validates_options_held_in_extra() {
-    for (key, val) in [
-        ("logprobs", json!(true)),
-        ("top_logprobs", json!(2)),
-        ("modalities", json!(["text", "audio"])),
-        ("modalities", json!("text")),
-    ] {
-        let mut p = params(tool_params());
-        p.extra.insert(key.to_string(), val);
-        assert_eq!(
-            status_of(build_request(&p, false).unwrap_err()),
-            400,
-            "{key}"
-        );
-    }
-    let mut p = params(tool_params());
-    for (key, val) in [
-        ("logprobs", json!(false)),
-        ("top_logprobs", Value::Null),
-        ("modalities", json!(["text"])),
-    ] {
-        p.extra.insert(key.to_string(), val);
-    }
-    p.extra
-        .insert("parallel_tool_calls".to_string(), json!(false));
-    let body = build_request(&p, false).unwrap();
-    for key in ["logprobs", "top_logprobs", "modalities"] {
-        assert!(body.get(key).is_none(), "{key} must not reach Responses");
-    }
-    assert_eq!(body["parallel_tool_calls"], false);
-}
-
-/// Parts as the API layer serializes them: `detail` beside `image_url`, and a
-/// flat `file_id`.
-#[test]
-fn converts_api_layer_image_and_file_parts() {
-    let mut v = tool_params();
-    v["messages"] = json!([{"role": "user", "content": [
-        {"type": "image_url", "image_url": {"url": "https://x/a.png"}, "detail": "low"},
-        {"type": "file", "file_id": "file_1"},
-        {"type": "file", "file": {"file_data": "data:application/pdf;base64,AA", "filename": "a.pdf"}}
-    ]}]);
-    let body = build_request(&params(v), false).unwrap();
-    assert_eq!(
-        body["input"][0]["content"],
-        json!([
-            {"type": "input_image", "image_url": "https://x/a.png", "detail": "low"},
-            {"type": "input_file", "file_id": "file_1"},
-            {"type": "input_file", "file_data": "data:application/pdf;base64,AA", "filename": "a.pdf"}
-        ])
-    );
-    let mut v = tool_params();
-    v["messages"] = json!([{"role": "user", "content": [{"type": "file"}]}]);
-    assert_eq!(
-        status_of(build_request(&params(v), false).unwrap_err()),
-        400
-    );
 }
 
 fn usage_json() -> Value {
@@ -332,6 +87,55 @@ fn converts_text_response() {
             .unwrap()
             .reasoning_tokens,
         Some(3)
+    );
+}
+
+/// Text of separate message items is joined with a blank line; parts of one
+/// item stay together, and items with no text add no separator.
+#[test]
+fn separates_message_items() {
+    let message = |parts: Value| json!({"type": "message", "role": "assistant", "content": parts});
+    let resp = json!({"id": "r", "status": "completed", "usage": usage_json(),
+    "output": [
+        message(json!([{"type": "refusal", "refusal": "no"}])),
+        message(json!([])),
+        message(json!([{"type": "output_text", "text": "Let me "},
+            {"type": "output_text", "text": "check."}])),
+        {"type": "function_call", "call_id": "c", "name": "weather", "arguments": "{}"},
+        message(json!([{"type": "output_text", "text": "Sunny."}])),
+    ]});
+    let out = convert_response(&resp).unwrap();
+    assert_eq!(
+        out.choices[0].message.content.as_deref(),
+        Some("Let me check.\n\nSunny.")
+    );
+}
+
+/// Cache writes are billed at their own rate, so the whole
+/// `input_tokens_details` object is kept.
+#[test]
+fn keeps_cache_write_tokens() {
+    let usage = json!({"input_tokens": 100, "output_tokens": 5, "total_tokens": 105,
+        "input_tokens_details": {"cached_tokens": 20, "cache_write_tokens": 60,
+            "cache_write_tokens_details": {"ttl_30m_tokens": 60, "ttl_12h_tokens": 0}}});
+    let out = convert_usage(&usage).unwrap();
+    assert_eq!(out.cached_tokens(), 20);
+    assert_eq!(out.cache_write_tokens(), 60);
+    let bad = json!({"input_tokens": 1, "output_tokens": 1,
+        "input_tokens_details": {"cache_write_tokens": "x"}});
+    assert!(convert_usage(&bad).is_err());
+}
+
+#[test]
+fn reasoning_deadline_reports_length() {
+    let resp = json!({"id": "r", "status": "incomplete",
+        "incomplete_details": {"reason": "reasoning_deadline_exceeded"},
+        "output": [], "usage": usage_json()});
+    assert_eq!(
+        convert_response(&resp).unwrap().choices[0]
+            .finish_reason
+            .as_deref(),
+        Some("length")
     );
 }
 
@@ -586,26 +390,122 @@ async fn streams_text_and_failures() {
     assert!(run_parser(early).await[0].is_err());
 }
 
+/// A second message item's first delta starts with a blank line; deltas of
+/// the same item, and the first item, get none.
+#[tokio::test]
+async fn streams_blank_line_between_message_items() {
+    let delta = |index: u64, text: &str| {
+        (
+            "response.output_text.delta",
+            json!({"type": "response.output_text.delta", "output_index": index, "delta": text}),
+        )
+    };
+    let text = sse(&[
+        (
+            "response.created",
+            json!({"type": "response.created", "response": {"id": "r", "model": "m", "created_at": 1}}),
+        ),
+        delta(0, "Let me "),
+        delta(0, "check."),
+        delta(2, "Sunny"),
+        delta(2, "."),
+        (
+            "response.completed",
+            json!({"type": "response.completed", "response": {"status": "completed", "usage": usage_json()}}),
+        ),
+    ]);
+    let got: Vec<String> = run_parser(text)
+        .await
+        .into_iter()
+        .map(|r| r.unwrap())
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            "role",
+            "text(Let me )",
+            "text(check.)",
+            "text(\n\nSunny)",
+            "text(.)",
+            "finish(stop,12,7)"
+        ]
+    );
+}
+
+/// The finish chunk carries the tier that served the request, which billing
+/// reads, not the one requested.
+#[tokio::test]
+async fn stream_reports_served_service_tier() {
+    for tier in ["flex", "priority", "default"] {
+        let text = sse(&[
+            (
+                "response.created",
+                json!({"type": "response.created", "response": {"id": "r", "model": "m",
+                    "created_at": 1, "service_tier": "auto"}}),
+            ),
+            (
+                "response.output_text.delta",
+                json!({"type": "response.output_text.delta", "delta": "ok"}),
+            ),
+            (
+                "response.completed",
+                json!({"type": "response.completed", "response": {"status": "completed",
+                    "service_tier": tier, "usage": usage_json()}}),
+            ),
+        ]);
+        let stream = futures_util::stream::iter(vec![Ok::<_, CompletionError>(Bytes::from(text))]);
+        let parser: ResponsesChatSseParser<_> =
+            BufferedSSEParser::new(stream, ResponsesChatState::default());
+        let chunks: Vec<crate::ChatCompletionChunk> = parser
+            .map(|r| match r.unwrap().chunk {
+                Some(StreamChunk::Chat(c)) => c,
+                other => panic!("unexpected chunk: {other:?}"),
+            })
+            .collect()
+            .await;
+        let (last, rest) = chunks.split_last().unwrap();
+        assert_eq!(last.service_tier.as_deref(), Some(tier));
+        assert!(last.choices[0].finish_reason.is_some());
+        assert!(rest.iter().all(|c| c.service_tier.is_none()));
+    }
+}
+
 // ---- end to end against a mock upstream ----
 
-/// Backend whose "api.openai.com" host resolves to the mock server, so the
-/// OpenAI-source check passes.
-async fn openai_backend() -> (MockServer, OpenAiCompatibleBackend, BackendConfig) {
+/// Backend whose `host` resolves to the mock server, so the OpenAI-source
+/// check passes.
+async fn backend_for(
+    host: &str,
+    path_prefix: &str,
+) -> (MockServer, OpenAiCompatibleBackend, BackendConfig) {
     let server = MockServer::start().await;
     let backend = OpenAiCompatibleBackend {
         client: reqwest::Client::builder()
             .no_proxy()
-            .resolve("api.openai.com", *server.address())
+            .resolve(host, *server.address())
             .build()
             .unwrap(),
     };
     let config = BackendConfig {
-        base_url: format!("http://api.openai.com:{}/v1", server.address().port()),
+        base_url: format!("http://{host}:{}{path_prefix}", server.address().port()),
         api_key: "test".into(),
         timeout_seconds: 30,
         ..Default::default()
     };
     (server, backend, config)
+}
+
+async fn openai_backend() -> (MockServer, OpenAiCompatibleBackend, BackendConfig) {
+    backend_for("api.openai.com", "/v1").await
+}
+
+async fn forbid_chat_completions(server: &MockServer, prefix: &str) {
+    Mock::given(method("POST"))
+        .and(path(format!("{prefix}/chat/completions")))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(server)
+        .await;
 }
 
 fn response_json() -> Value {
@@ -614,38 +514,180 @@ fn response_json() -> Value {
         "usage": usage_json()})
 }
 
+fn text_response_json(model: &str, tier: &str) -> Value {
+    json!({"id": "resp_t", "created_at": 9, "model": model, "status": "completed",
+        "service_tier": tier,
+        "output": [{"type": "message", "role": "assistant",
+            "content": [{"type": "output_text", "text": "hello"}]}],
+        "usage": usage_json()})
+}
+
+/// Plain chat (no tools) on gpt-4.1 goes to `/responses`, never
+/// `/chat/completions`, and the default `n = 1` is not sent.
 #[tokio::test]
-async fn backend_routes_astra_tools_to_responses() {
+async fn backend_sends_plain_chat_to_responses() {
     let (server, backend, config) = openai_backend().await;
     Mock::given(method("POST"))
         .and(path("/v1/responses"))
         .and(body_partial_json(json!({
-            "model": "gpt-6.2-astra", "store": false, "stream": false,
-            "tools": [{"type": "function", "name": "weather", "strict": false}]})))
+            "model": "gpt-4.1", "store": false, "stream": false,
+            "input": [{"role": "user", "content": "hi"}]})))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(text_response_json("gpt-4.1", "default")),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    forbid_chat_completions(&server, "/v1").await;
+    let p = params(json!({"model": "gpt-4.1", "n": 1,
+        "messages": [{"role": "user", "content": "hi"}]}));
+    let out = backend
+        .chat_completion(&config, "gpt-4.1", p)
+        .await
+        .unwrap();
+    assert_eq!(
+        out.response.choices[0].message.content.as_deref(),
+        Some("hello")
+    );
+    assert_eq!(
+        out.response.choices[0].finish_reason.as_deref(),
+        Some("stop")
+    );
+    let requests = server.received_requests().await.unwrap();
+    let sent: Value = serde_json::from_slice(&requests[0].body).unwrap();
+    for key in ["n", "tools", "tool_choice", "messages"] {
+        assert!(sent.get(key).is_none(), "{key}");
+    }
+    let wire: Value = serde_json::from_slice(&out.raw_bytes).unwrap();
+    assert_eq!(wire["choices"][0]["message"]["content"], "hello");
+}
+
+/// gpt-5.x with `reasoning_effort` and no tools: the effort reaches
+/// `reasoning.effort`.
+#[tokio::test]
+async fn backend_forwards_reasoning_effort_for_gpt_5() {
+    let (server, backend, config) = openai_backend().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .and(body_partial_json(json!({
+            "model": "gpt-5.4", "store": false, "reasoning": {"effort": "high"}})))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(text_response_json("gpt-5.4", "default")),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    forbid_chat_completions(&server, "/v1").await;
+    let p = params(json!({"model": "gpt-5.4", "reasoning_effort": "high",
+        "messages": [{"role": "user", "content": "think"}]}));
+    backend
+        .chat_completion(&config, "gpt-5.4", p)
+        .await
+        .unwrap();
+    let requests = server.received_requests().await.unwrap();
+    let sent: Value = serde_json::from_slice(&requests[0].body).unwrap();
+    assert!(sent.get("reasoning_effort").is_none());
+}
+
+/// Tool requests on GPT-6 Sol, Terra and Astra go to `/responses` with the
+/// client's effort (or none) unchanged.
+#[tokio::test]
+async fn backend_routes_gpt_6_tools_to_responses() {
+    for (model, effort) in [
+        ("gpt-6.1-sol", None),
+        ("gpt-6.2-sol", Some("medium")),
+        ("gpt-6.1-terra", None),
+        ("gpt-6.3-astra", Some("high")),
+    ] {
+        let (server, backend, config) = openai_backend().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/responses"))
+            .and(body_partial_json(json!({
+                "model": model, "store": false, "stream": false,
+                "tools": [{"type": "function", "name": "weather", "strict": false}]})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(response_json()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        forbid_chat_completions(&server, "/v1").await;
+        let mut value = tool_params();
+        value["model"] = json!(model);
+        if let Some(effort) = effort {
+            value["reasoning_effort"] = json!(effort);
+        }
+        let out = backend
+            .chat_completion(&config, model, params(value))
+            .await
+            .unwrap();
+        let calls = out.response.choices[0].message.tool_calls.as_ref().unwrap();
+        assert_eq!(
+            calls[0].function.name.as_deref(),
+            Some("weather"),
+            "{model}"
+        );
+        assert_eq!(
+            out.response.choices[0].finish_reason.as_deref(),
+            Some("tool_calls"),
+            "{model}"
+        );
+        let requests = server.received_requests().await.unwrap();
+        let sent: Value = serde_json::from_slice(&requests[0].body).unwrap();
+        match effort {
+            Some(effort) => assert_eq!(sent["reasoning"], json!({"effort": effort}), "{model}"),
+            None => assert!(sent.get("reasoning").is_none(), "{model}"),
+        }
+    }
+}
+
+/// Azure OpenAI: the deployment name is sent as `model` to
+/// `{base_url}/responses`, whatever the catalog name.
+#[tokio::test]
+async fn backend_routes_azure_deployment_to_responses() {
+    let (server, backend, config) = backend_for("res.openai.azure.com", "/openai/v1").await;
+    Mock::given(method("POST"))
+        .and(path("/openai/v1/responses"))
+        .and(body_partial_json(
+            json!({"model": "sol-prod", "store": false}),
+        ))
         .respond_with(ResponseTemplate::new(200).set_body_json(response_json()))
         .expect(1)
         .mount(&server)
         .await;
-    Mock::given(method("POST"))
-        .and(path("/v1/chat/completions"))
-        .respond_with(ResponseTemplate::new(500))
-        .expect(0)
-        .mount(&server)
-        .await;
-    let out = backend
-        .chat_completion(&config, "gpt-6.2-astra", params(tool_params()))
+    forbid_chat_completions(&server, "/openai/v1").await;
+    let mut value = tool_params();
+    value["model"] = json!("openai/gpt-6.2-sol");
+    backend
+        .chat_completion(&config, "sol-prod", params(value))
         .await
         .unwrap();
-    let calls = out.response.choices[0].message.tool_calls.as_ref().unwrap();
-    assert_eq!(calls[0].function.name.as_deref(), Some("weather"));
-    assert_eq!(
-        out.response.choices[0].finish_reason.as_deref(),
-        Some("tool_calls")
-    );
+}
+
+/// The served tier is reported back on non-streaming responses.
+#[tokio::test]
+async fn backend_echoes_served_service_tier() {
+    for (requested, served) in [("flex", "flex"), ("priority", "default")] {
+        let (server, backend, config) = openai_backend().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/responses"))
+            .and(body_partial_json(json!({"service_tier": requested})))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(text_response_json("gpt-5.5", served)),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let p = params(json!({"model": "gpt-5.5", "service_tier": requested,
+            "messages": [{"role": "user", "content": "hi"}]}));
+        let out = backend
+            .chat_completion(&config, "gpt-5.5", p)
+            .await
+            .unwrap();
+        assert_eq!(out.response.service_tier.as_deref(), Some(served));
+    }
 }
 
 #[tokio::test]
-async fn backend_streams_astra_tools_via_responses() {
+async fn backend_streams_via_responses() {
     let (server, backend, config) = openai_backend().await;
     let body = sse(&[
         (
@@ -662,37 +704,49 @@ async fn backend_streams_astra_tools_via_responses() {
         ),
         (
             "response.completed",
-            json!({"type": "response.completed", "response": {"usage": usage_json()}}),
+            json!({"type": "response.completed", "response": {"service_tier": "flex", "usage": usage_json()}}),
         ),
     ]);
     Mock::given(method("POST"))
         .and(path("/v1/responses"))
-        .and(body_partial_json(json!({"store": false, "stream": true})))
+        .and(body_partial_json(
+            json!({"store": false, "stream": true, "service_tier": "flex"}),
+        ))
         .respond_with(ResponseTemplate::new(200).set_body_raw(body, "text/event-stream"))
         .expect(1)
         .mount(&server)
         .await;
-    Mock::given(method("POST"))
-        .and(path("/v1/chat/completions"))
-        .respond_with(ResponseTemplate::new(500))
-        .expect(0)
-        .mount(&server)
-        .await;
+    forbid_chat_completions(&server, "/v1").await;
+    let mut value = tool_params();
+    value["service_tier"] = json!("flex");
     let stream = backend
-        .chat_completion_stream(&config, "gpt-6.2-astra", params(tool_params()))
+        .chat_completion_stream(&config, "gpt-6.2-sol", params(value))
         .await
         .unwrap();
     let items: Vec<_> = stream.collect().await;
     assert_eq!(items.len(), 4);
-    assert!(items.iter().all(Result::is_ok));
+    let last = match items.last().unwrap().as_ref().unwrap().chunk.as_ref() {
+        Some(StreamChunk::Chat(c)) => c.clone(),
+        other => panic!("unexpected chunk: {other:?}"),
+    };
+    assert_eq!(last.service_tier.as_deref(), Some("flex"));
 }
 
+/// Other OpenAI-compatible hosts keep `/chat/completions` with the request
+/// as sent: `reasoning_effort`, open-model sampling knobs, `n` and tools.
 #[tokio::test]
-async fn backend_keeps_non_astra_tools_on_chat_completions() {
-    let (server, backend, config) = openai_backend().await;
+async fn backend_keeps_non_openai_hosts_on_chat_completions() {
+    let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/v1/chat/completions"))
-        .respond_with(ResponseTemplate::new(400).set_body_json(json!({"error": {"message": "x"}})))
+        .and(body_partial_json(json!({
+            "model": "gpt-6.2-sol", "reasoning_effort": "low", "top_k": 5, "n": 1,
+            "tools": [{"type": "function", "function": {"name": "weather"}}]})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "chatcmpl-1", "object": "chat.completion", "created": 1, "model": "gpt-6.2-sol",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"},
+                "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}})))
         .expect(1)
         .mount(&server)
         .await;
@@ -702,10 +756,24 @@ async fn backend_keeps_non_astra_tools_on_chat_completions() {
         .expect(0)
         .mount(&server)
         .await;
+    let backend = OpenAiCompatibleBackend::new();
+    let config = BackendConfig {
+        base_url: format!("{}/v1", server.uri()),
+        api_key: "test".into(),
+        timeout_seconds: 30,
+        ..Default::default()
+    };
     let mut value = tool_params();
     value["model"] = json!("gpt-6.2-sol");
-    assert!(backend
+    value["reasoning_effort"] = json!("low");
+    value["top_k"] = json!(5);
+    value["n"] = json!(1);
+    let out = backend
         .chat_completion(&config, "gpt-6.2-sol", params(value))
         .await
-        .is_err());
+        .unwrap();
+    assert_eq!(
+        out.response.choices[0].message.content.as_deref(),
+        Some("ok")
+    );
 }

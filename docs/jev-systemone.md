@@ -117,14 +117,43 @@ Content-Type: application/json
 }
 ```
 
-`state` and question instructions accept text, objects, or arrays. Every question
-requires `instructions`; missing or null instructions return 400 before inference.
-`noul` criteria are optional, choice criteria have 1–255 entries,
-and score criteria have 1–10 levels. A `box` question requires `instructions`
-and has no `criteria`. Score's lower bound follows the official
-OpenAPI (the prose guide recommends at least two). Unknown request fields,
-including `stream`, are rejected. The gateway validates answer types, keys,
-numeric ranges, and nonnegative token counts before recording usage.
+`state` and question instructions accept text, objects, or arrays. Question and
+choice names keep their input order. Hosted Jev requires `instructions` for
+every question and accepts 1–10 score levels. For other decision models,
+`choice` and `score` can use criteria alone, and `noul` can use `true` or
+`false` criteria in place of instructions. A `box` always requires instructions.
+The gateway allows 1–255 choices and up to 26 score levels. A provider can
+require at least two choices or levels.
+
+### Optional decision controls
+
+For models that support them, supply these controls at the top level or
+under `provider.options` keyed by `near-ai` or the canonical model namespace.
+The gateway rejects unknown fields, conflicting values, routing directives,
+grounding and streaming. Hosted Jev retains its original request format.
+
+- `reasoning` accepts `off`, `auto` or `on`. `latency_mode` accepts `fast` or `quality`.
+- `tags` groups distinct `noul` questions by name. Each group has a `questions`
+  array and optional text `instructions`.
+- `sort` names a ranking alongside the questions. Its `items` selects a key in
+  `state` or defaults to the whole state. The collection has 2–120 entries.
+  Include at most 64 questions and sorts together when using this option.
+
+For example, a decision request can include a full ranking.
+
+```json
+{
+  "model": "example/decision",
+  "state": {"items": ["blue", "red", "green"]},
+  "questions": {"primary": {"type": "noul", "instructions": "Are all colors primary?"}},
+  "sort": {"rank": {"items": "items", "instructions": "Sort alphabetically."}}
+}
+```
+
+The `rank` answer's `sorted` array contains each original item ID once.
+For this array the alphabetical order is `["0", "2", "1"]`. Object entries use
+their keys as IDs. The gateway checks the complete ranking, question answers
+and usage before returning the provider's original response bytes.
 
 ### Images and Box through OpenRouter
 

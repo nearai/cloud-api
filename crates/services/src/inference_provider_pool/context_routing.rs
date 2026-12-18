@@ -247,11 +247,16 @@ pub(super) fn serialized_len(value: &impl serde::Serialize) -> usize {
 }
 
 /// The size estimate of a System One request, whose body is opaque to
-/// routing: bytes/4 of its serialized state and questions (every byte of
+/// routing: bytes/4 of its serialized state, questions and options (every byte of
 /// text counts), times the safety factor, plus the flat media cost per image
 /// asset. Same formula as [`requirement`].
 pub(crate) fn systemone_requirement(request: &inference_providers::SystemOneRequest) -> u64 {
-    let bytes = serialized_len(&request.state) + serialized_len(&request.questions);
+    let bytes = serialized_len(&request.state)
+        + serialized_len(&request.questions)
+        + request.tags.as_ref().map_or(0, serialized_len)
+        + request.sort.as_ref().map_or(0, serialized_len)
+        + request.reasoning.as_ref().map_or(0, serialized_len)
+        + request.latency_mode.as_ref().map_or(0, serialized_len);
     let assets = request.assets.as_ref().map_or(0, |assets| assets.len()) as u64;
     requirement(&InputEstimate {
         countable_tokens: (bytes / 4) as u64,
@@ -605,6 +610,15 @@ mod tests {
             large >= (10_000.0 * safety_factor()) as u64,
             "text is scaled by the safety factor"
         );
+
+        let mut with_tags = request("s", serde_json::Value::Null);
+        with_tags.tags = Some(
+            serde_json::from_value(serde_json::json!({
+                "group":{"questions":["q"],"instructions":"x".repeat(40_000)}
+            }))
+            .unwrap(),
+        );
+        assert!(systemone_requirement(&with_tags) >= small + 10_000);
 
         // An image asset costs the flat media amount, not its base64 bytes.
         let with_image = systemone_requirement(&request(

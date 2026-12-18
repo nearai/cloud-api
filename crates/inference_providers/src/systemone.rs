@@ -1,8 +1,9 @@
 //! TypeSafe-compatible System One protocol. Capability ("decisions") is
 //! independent of whether the serving provider is external or attested.
 use crate::CompletionError;
+use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 pub const OUTPUT_MODALITY: &str = "decisions";
 
@@ -24,15 +25,87 @@ pub enum Content {
 #[cfg_attr(feature = "openapi", schema(as = SystemOneChoiceCriterion))]
 pub struct ChoiceCriterion(pub Option<Content>);
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct SystemOneRequest {
     pub model: String,
     pub state: Content,
-    pub questions: BTreeMap<String, Question>,
+    /// Order affects inference, including the order of options within a choice.
+    pub questions: IndexMap<String, Question>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<DecisionReasoning>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_mode: Option<DecisionLatency>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tags: Option<IndexMap<String, DecisionTags>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sort: Option<IndexMap<String, DecisionSort>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<DecisionProvider>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assets: Option<BTreeMap<String, ImageAsset>>,
+}
+
+impl std::fmt::Debug for SystemOneRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SystemOneRequest")
+            .field("question_count", &self.questions.len())
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum DecisionReasoning {
+    Off,
+    Auto,
+    On,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum DecisionLatency {
+    Quality,
+    Fast,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct DecisionTags {
+    questions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    instructions: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct DecisionSort {
+    /// Name of a collection in state. Omit to sort the entire state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    items: Option<String>,
+    instructions: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct DecisionProvider {
+    options: BTreeMap<String, DecisionOptions>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct DecisionOptions {
+    reasoning: Option<DecisionReasoning>,
+    latency_mode: Option<DecisionLatency>,
+    tags: Option<IndexMap<String, DecisionTags>>,
+    sort: Option<IndexMap<String, DecisionSort>>,
 }
 
 /// JSON image data keyed by reference; reference resolution belongs to the provider.
@@ -71,16 +144,19 @@ pub enum ImageFormat {
 #[cfg_attr(feature = "openapi", schema(as = SystemOneQuestion))]
 pub enum Question {
     Noul {
-        instructions: Content,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        instructions: Option<Content>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         criteria: Option<NoulCriteria>,
     },
     Choice {
-        instructions: Content,
-        criteria: BTreeMap<String, ChoiceCriterion>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        instructions: Option<Content>,
+        criteria: IndexMap<String, ChoiceCriterion>,
     },
     Score {
-        instructions: Content,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        instructions: Option<Content>,
         criteria: Vec<Content>,
     },
     Box {
@@ -100,6 +176,117 @@ pub struct NoulCriteria {
 }
 
 impl SystemOneRequest {
+    /// Resolve typed options against the canonical model after alias resolution.
+    /// Never pass routing controls or arbitrary provider settings downstream.
+    pub fn prepare_for_inference(&mut self) -> Result<(), &'static str> {
+        fn merge<T: PartialEq>(
+            target: &mut Option<T>,
+            incoming: Option<T>,
+        ) -> Result<(), &'static str> {
+            if let Some(value) = incoming {
+                if target.as_ref().is_some_and(|old| old != &value) {
+                    return Err("conflicting System One options");
+                }
+                *target = Some(value);
+            }
+            Ok(())
+        }
+        if let Some(provider) = self.provider.take() {
+            let namespace = self.model.split_once('/').map(|(owner, _)| owner);
+            for (name, options) in provider.options {
+                if name != "near-ai" && namespace != Some(name.as_str()) {
+                    return Err("expected provider.options for near-ai or the model namespace");
+                }
+                merge(&mut self.reasoning, options.reasoning)?;
+                merge(&mut self.latency_mode, options.latency_mode)?;
+                merge(&mut self.tags, options.tags)?;
+                merge(&mut self.sort, options.sort)?;
+            }
+        }
+        self.validate()
+    }
+
+    // Some providers accept a single criterion or a larger batch. Preserve
+    // those requests and offer local guidance only after a validation refusal.
+    pub fn validation_hint(&self) -> Option<&'static str> {
+        if self.questions.len() + self.sort.as_ref().map_or(0, IndexMap::len) > 64 {
+            return Some("Try at most 64 questions and sorts in one request");
+        }
+        for question in self.questions.values() {
+            match question {
+                Question::Choice { criteria, .. } if criteria.len() == 1 => {
+                    return Some("Try at least two choice options");
+                }
+                Question::Score { criteria, .. } if criteria.len() == 1 => {
+                    return Some("Try at least two score levels");
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn sort_ids(&self, spec: &DecisionSort) -> Option<HashSet<std::borrow::Cow<'_, str>>> {
+        use serde_json::Value;
+        use std::borrow::Cow;
+        let array_ids = |len: usize| {
+            (2..=120)
+                .contains(&len)
+                .then(|| (0..len).map(|i| Cow::Owned(i.to_string())).collect())
+        };
+        let object = match (&self.state, spec.items.as_deref()) {
+            (Content::Array(a), None) => return array_ids(a.len()),
+            (Content::Object(o), None) => o,
+            (Content::Object(o), Some(key)) => match o.get(key)? {
+                Value::Array(a) => return array_ids(a.len()),
+                Value::Object(o) => o,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        (2..=120).contains(&object.len()).then(|| {
+            object
+                .keys()
+                .map(|key| Cow::Borrowed(key.as_str()))
+                .collect()
+        })
+    }
+
+    fn validate_options(&self) -> Result<(), &'static str> {
+        if let Some(groups) = &self.tags {
+            if groups.is_empty() {
+                return Err("tags must contain at least one group");
+            }
+            let mut seen = HashSet::new();
+            for group in groups.values() {
+                if group.questions.is_empty()
+                    || group.questions.iter().any(|key| {
+                        !matches!(self.questions.get(key), Some(Question::Noul { .. }))
+                            || !seen.insert(key)
+                    })
+                {
+                    return Err("tags must refer to distinct noul questions");
+                }
+            }
+        }
+        if let Some(sorts) = &self.sort {
+            if sorts.is_empty() || self.questions.len() + sorts.len() > 64 {
+                return Err(
+                    "sort requires at least one entry and at most 64 questions and sorts combined",
+                );
+            }
+            for (key, spec) in sorts {
+                if self.questions.contains_key(key) || spec.instructions.trim().is_empty() {
+                    return Err("each sort requires a distinct name and nonempty instructions");
+                }
+                if self.sort_ids(spec).is_none() {
+                    return Err("sort items must select an array or object with 2 to 120 entries");
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.model.trim().is_empty() {
             return Err("model must not be empty");
@@ -107,15 +294,50 @@ impl SystemOneRequest {
         if self.questions.is_empty() {
             return Err("questions must contain at least one question");
         }
+        // Hosted Jev requires instructions and a shorter score scale, even
+        // when the request used an alias. Keep these checks before dispatch.
+        let jev = self.model.starts_with("typesafe/jev-");
+        if jev
+            && (self.reasoning.is_some()
+                || self.latency_mode.is_some()
+                || self.tags.is_some()
+                || self.sort.is_some())
+        {
+            return Err("this model does not support decision options");
+        }
+        self.validate_options()?;
         for question in self.questions.values() {
             match question {
+                Question::Noul {
+                    instructions: None, ..
+                }
+                | Question::Score {
+                    instructions: None, ..
+                }
+                | Question::Choice {
+                    instructions: None, ..
+                } if jev => {
+                    return Err("this model requires instructions for every question");
+                }
+                Question::Score { criteria, .. } if jev && criteria.len() > 10 => {
+                    return Err("this model supports at most 10 score levels");
+                }
+                Question::Noul {
+                    instructions: None,
+                    criteria,
+                } if criteria
+                    .as_ref()
+                    .is_none_or(|c| c.yes.is_none() && c.no.is_none()) =>
+                {
+                    return Err("noul requires instructions or true/false criteria");
+                }
                 Question::Choice { criteria, .. } if !(1..=255).contains(&criteria.len()) => {
                     return Err("choice criteria must contain between 1 and 255 options");
                 }
                 // The published OpenAPI accepts one level; the prose guide
                 // recommends two. Preserve the wire protocol's lower bound.
-                Question::Score { criteria, .. } if !(1..=10).contains(&criteria.len()) => {
-                    return Err("score criteria must contain between 1 and 10 levels");
+                Question::Score { criteria, .. } if !(1..=26).contains(&criteria.len()) => {
+                    return Err("score criteria must contain between 1 and 26 levels");
                 }
                 _ => {}
             }
@@ -154,6 +376,11 @@ pub enum Answer {
         confidence: f64,
         probabilities: BTreeMap<String, f64>,
         legend: BTreeMap<String, Content>,
+    },
+    Sort {
+        sorted: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confidence: Option<f64>,
     },
     Box {
         #[serde(rename = "box")]
@@ -214,7 +441,8 @@ impl SystemOneResponseWithBytes {
                 .input_tokens
                 .checked_add(usage.output_tokens)
                 .is_none()
-            || response.answers.len() != request.questions.len()
+            || response.answers.len()
+                != request.questions.len() + request.sort.as_ref().map_or(0, IndexMap::len)
         {
             return Err(invalid());
         }
@@ -231,7 +459,8 @@ impl SystemOneResponseWithBytes {
                     }),
                 ) => {
                     criteria.contains_key(choice)
-                        && criteria.keys().eq(probabilities.keys())
+                        && criteria.len() == probabilities.len()
+                        && criteria.keys().all(|key| probabilities.contains_key(key))
                         && probability(confidence)
                         && probabilities.values().all(probability)
                 }
@@ -268,6 +497,20 @@ impl SystemOneResponseWithBytes {
             };
             if !valid {
                 return Err(invalid());
+            }
+        }
+        if let Some(sorts) = &request.sort {
+            for (name, spec) in sorts {
+                let Some(Answer::Sort { sorted, confidence }) = response.answers.get(name) else {
+                    return Err(invalid());
+                };
+                let mut expected = request.sort_ids(spec).ok_or_else(invalid)?;
+                if sorted.len() != expected.len()
+                    || !sorted.iter().all(|id| expected.remove(id.as_str()))
+                    || !confidence.as_ref().is_none_or(probability)
+                {
+                    return Err(invalid());
+                }
             }
         }
         let decision_id = response.id.as_deref().map(parse_decision_id).transpose()?;

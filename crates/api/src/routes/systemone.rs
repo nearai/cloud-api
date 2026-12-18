@@ -55,8 +55,8 @@ pub async fn systemone(
     OpenAiJson(mut request): OpenAiJson<SystemOneRequest>,
 ) -> Response {
     requested_model.set(&request.model);
-    if let Err(message) = request.validate() {
-        return error(StatusCode::BAD_REQUEST, message);
+    if request.model.trim().is_empty() {
+        return error(StatusCode::BAD_REQUEST, "model must not be empty");
     }
     let encryption = match common::validate_encryption_headers(&headers) {
         Ok(value) => value,
@@ -106,6 +106,9 @@ pub async fn systemone(
         None
     };
     request.model = model.model_name.clone();
+    if let Err(message) = request.prepare_for_inference() {
+        return error(StatusCode::BAD_REQUEST, message);
+    }
     let long_context_allowed = match state
         .completion_service
         .try_long_context_allowed(api_key.organization.id.0, &model.model_name)
@@ -162,6 +165,7 @@ pub async fn systemone(
     };
     // System One backends receive no tenant ids: the inference call and the
     // signature fetch in `finalize` both run with the tracing context cleared.
+    let validation_hint = request.validation_hint();
     let served =
         match without_tracing_context(state.inference_provider_pool.systemone_with_attribution(
             request,
@@ -174,7 +178,7 @@ pub async fn systemone(
             Ok(response) => response,
             Err(err) => {
                 tracing::warn!(model = %model.model_name, "System One inference failed");
-                return provider_error(err);
+                return provider_error(err, validation_hint);
             }
         };
     // Once inference succeeds, finalize billing and signature pins even if the
@@ -300,7 +304,7 @@ fn error(status: StatusCode, message: &str) -> Response {
         .into_response()
 }
 
-fn provider_error(err: CompletionError) -> Response {
+fn provider_error(err: CompletionError, validation_hint: Option<&'static str>) -> Response {
     if let CompletionError::Admission {
         status_code,
         message,
@@ -346,6 +350,15 @@ fn provider_error(err: CompletionError) -> Response {
         CompletionError::Timeout { .. } => StatusCode::GATEWAY_TIMEOUT,
         _ => StatusCode::BAD_GATEWAY,
     };
+    if matches!(
+        status,
+        StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY
+    ) {
+        return error(
+            status,
+            validation_hint.unwrap_or("Check System One questions, criteria and options"),
+        );
+    }
     error(status, "System One provider could not complete the request")
 }
 
@@ -414,11 +427,14 @@ mod tests {
 
     #[tokio::test]
     async fn systemone_upstream_rate_limit_is_distinct_from_gateway_limit() {
-        let response = super::provider_error(inference_providers::CompletionError::HttpError {
-            status_code: 429,
-            message: "private upstream body".into(),
-            is_external: true,
-        });
+        let response = super::provider_error(
+            inference_providers::CompletionError::HttpError {
+                status_code: 429,
+                message: "private upstream body".into(),
+                is_external: true,
+            },
+            None,
+        );
         assert_eq!(response.status(), axum::http::StatusCode::TOO_MANY_REQUESTS);
         let body = axum::body::to_bytes(response.into_body(), 1024)
             .await
@@ -449,10 +465,16 @@ mod tests {
             .get("part")
             .is_none());
         for question in schemas["SystemOneQuestion"]["oneOf"].as_array().unwrap() {
-            assert!(question["required"]
-                .as_array()
-                .unwrap()
-                .contains(&serde_json::json!("instructions")));
+            let required = question["required"].as_array().unwrap();
+            assert_eq!(
+                required.contains(&serde_json::json!("instructions")),
+                question["properties"]["type"]["enum"] == serde_json::json!(["box"])
+            );
+        }
+        for option in ["provider", "sort", "tags", "reasoning", "latency_mode"] {
+            assert!(schemas["SystemOneRequest"]["properties"]
+                .get(option)
+                .is_some());
         }
         let box_answer = schemas["SystemOneAnswer"]["oneOf"]
             .as_array()
@@ -495,59 +517,56 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn systemone_requires_instructions_at_the_json_boundary() {
+    async fn systemone_accepts_criteria_only_and_still_requires_box_instructions() {
         use axum::extract::FromRequest;
-        use serde_json::{json, Value};
+        use serde_json::json;
 
-        for question in [
-            json!({"type":"noul"}),
-            json!({"type":"choice","criteria":{"billing":null,"other":null}}),
-            json!({"type":"score","criteria":["low","high"]}),
-            json!({"type":"box"}),
+        for (question, accepted) in [
+            (json!({"type":"noul"}), false),
+            (json!({"type":"noul","criteria":{}}), false),
+            (json!({"type":"noul","criteria":{"true":"yes"}}), true),
+            (
+                json!({"type":"choice","criteria":{"a":null,"b":null}}),
+                true,
+            ),
+            (json!({"type":"score","criteria":["low","high"]}), true),
+            (json!({"type":"box"}), false),
         ] {
-            for (case, instructions) in [("missing", None), ("null", Some(Value::Null))] {
+            for explicit_null in [false, true] {
                 let mut question = question.clone();
-                let missing = instructions.is_none();
-                if let Some(value) = instructions {
-                    question["instructions"] = value;
+                if explicit_null {
+                    question["instructions"] = json!(null);
                 }
                 let request = axum::http::Request::builder()
                     .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(
-                        json!({"model":"jev","state":"Refund please","questions":{"q":question}})
-                            .to_string(),
-                    ))
+                    .body(Body::from(json!({"model":"example/decision","state":"test","questions":{"q":question}}).to_string()))
                     .unwrap();
-                let rejection = match OpenAiJson::<SystemOneRequest>::from_request(request, &())
+                let valid = OpenAiJson::<SystemOneRequest>::from_request(request, &())
                     .await
-                {
-                    Ok(_) => panic!("{case} instructions must be rejected; question: {question}"),
-                    Err(rejection) => rejection,
-                };
-                let response = rejection.into_response();
-                let status = response.status();
-                let bytes = axum::body::to_bytes(response.into_body(), 4096)
-                    .await
-                    .unwrap();
-                let error: Value = serde_json::from_slice(&bytes).unwrap();
-                assert_eq!(
-                    status,
-                    StatusCode::BAD_REQUEST,
-                    "{case} instructions; question: {question}; error: {error}"
-                );
-                assert_eq!(
-                    error["error"]["type"], "invalid_request_error",
-                    "{case} instructions; question: {question}; error: {error}"
-                );
-                if missing {
-                    assert!(
-                        error["error"]["message"]
-                            .as_str()
-                            .is_some_and(|message| message.contains("missing field `instructions`")),
-                        "{case} instructions; question: {question}; error: {error}"
-                    );
-                }
+                    .is_ok_and(|request| request.0.validate().is_ok());
+                assert_eq!(valid, accepted);
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_validation_hints_are_local_and_only_for_validation_statuses() {
+        for status_code in [400, 422, 500] {
+            let response = super::provider_error(
+                inference_providers::CompletionError::HttpError {
+                    status_code,
+                    message: "upstream-sentinel".into(),
+                    is_external: true,
+                },
+                Some("Try at least two choice options"),
+            );
+            assert_eq!(response.status().as_u16(), status_code);
+            let bytes = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            let body = String::from_utf8(bytes.to_vec()).unwrap();
+            assert_eq!(body.contains("two choice options"), status_code != 500);
+            assert!(!body.contains("upstream-sentinel"));
         }
     }
 }

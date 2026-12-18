@@ -80,12 +80,6 @@ async fn each_request_publishes_one_final_record_under_its_inference_id() {
     assert!(!records
         .iter()
         .any(|r| r.to_string().contains("signing_algo")));
-    // Each admitted request also sends one telemetry record, keyed the same way.
-    let telemetry = stack.telemetry(2).await;
-    assert!(telemetry
-        .iter()
-        .any(|t| t["payload"]["request_id"] == inference_id.as_str()
-            && t["payload"]["http_status"] == 200));
 }
 
 #[tokio::test]

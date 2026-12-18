@@ -165,8 +165,7 @@ async fn with_inference_scope(
     admission: Option<&RequestAdmission>,
     request: impl std::future::Future<Output = Response> + Send + 'static,
 ) -> Response {
-    // The request's usage is in scope for the work that records it, and learns the status
-    // the request was answered with for its telemetry.
+    // The request's usage is in scope for the work that records it.
     let usage = admission.and_then(|admission| admission.usage.clone());
     let Some(usage) = usage else {
         return run_in_scope(token, policy, tracing, None, request).await;
@@ -247,8 +246,8 @@ async fn run_in_scope(
     usage: Option<Arc<services::usage_sink::RequestUsage>>,
     request: impl std::future::Future<Output = Response>,
 ) -> Response {
-    let request = services::usage_sink::with_request_usage(usage.clone(), request);
-    let response = match tracing {
+    let request = services::usage_sink::with_request_usage(usage, request);
+    match tracing {
         Some(context) => {
             inference_providers::tracing_context::with_tracing_context(
                 context,
@@ -257,11 +256,7 @@ async fn run_in_scope(
             .await
         }
         None => with_caller_key(token, policy, request).await,
-    };
-    if let Some(usage) = usage {
-        usage.set_http_status(response.status().as_u16());
     }
-    response
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

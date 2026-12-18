@@ -28,7 +28,6 @@ fn settings() -> Vec<(&'static str, String)> {
             "USAGE_EVENTS_USAGE_PRIORITY_TOPIC_ARN",
             "priority-topic".into(),
         ),
-        ("USAGE_EVENTS_TELEMETRY_TOPIC_ARN", "telemetry-topic".into()),
         ("USAGE_EVENTS_SPILL_QUEUE_URL", "spill-location".into()),
         (
             "USAGE_EVENTS_CREDENTIALS_URL",
@@ -150,7 +149,6 @@ fn usage_built(body: &str) -> Built {
         request_id: Uuid::nil(),
         attempt: Some(0),
         org_id: Uuid::nil(),
-        usage: true,
         is_final: true,
         bills: true,
     }
@@ -226,22 +224,6 @@ async fn a_publish_fails_only_when_the_topic_and_the_spill_queue_both_refuse() {
         ),
         1
     );
-}
-
-#[tokio::test]
-async fn telemetry_is_never_spilled_and_never_fails_its_request() {
-    let installed = install_sink(2);
-    installed.sink.down.store(true, Ordering::SeqCst);
-    let telemetry = Built {
-        destination: Destination::Telemetry,
-        usage: false,
-        is_final: false,
-        bills: false,
-        ..usage_built("telemetry-bytes")
-    };
-    assert!(installed.router.publish(&telemetry).await.is_err());
-    assert!(installed.sink.spilled().is_empty());
-    assert!(installed.router.publish_all(&[telemetry]).await.is_ok());
 }
 
 #[tokio::test(start_paused = true)]

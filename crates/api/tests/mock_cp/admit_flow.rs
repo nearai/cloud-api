@@ -434,9 +434,6 @@ async fn a_degraded_allow_is_served() {
         grant.organization_id.to_string()
     );
     assert_eq!(record["payload"]["admission"]["path"], "admitted");
-    // The telemetry record says the admission was degraded.
-    let telemetry = stack.telemetry(1).await;
-    assert_eq!(telemetry[0]["payload"]["admit_status"], "degraded");
     let degraded: Vec<_> = stack
         .metrics
         .get_metrics()

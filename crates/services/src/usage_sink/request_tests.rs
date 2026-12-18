@@ -7,7 +7,7 @@ use cloud_platform_events::v3::UsageRecord;
 
 use super::*;
 use crate::usage_sink::test_support::{
-    candidate_type, chat_usage, facts, install_sink, telemetry_of, usage_of, ESTIMATE,
+    candidate_type, chat_usage, facts, install_sink, usage_of, ESTIMATE,
 };
 use crate::usage_sink::{
     Destination, MemorySink, METRIC_ATTEMPT_MISMATCH, METRIC_SERVED_CANDIDATE_FALLBACK,
@@ -26,17 +26,6 @@ async fn usage_records(sink: &MemorySink, count: usize) -> Vec<UsageRecord> {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     panic!("expected {count} usage records");
-}
-
-async fn telemetry_count(sink: &MemorySink, count: usize) -> Vec<String> {
-    for _ in 0..200 {
-        let sent = sink.sent_to(Destination::Telemetry);
-        if sent.len() >= count {
-            return sent;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("expected {count} telemetry records");
 }
 
 /// Publishes what `record` returned, as the recorder does.
@@ -59,7 +48,6 @@ async fn a_request_no_loop_reports_is_one_attempt_whose_usage_is_its_final() {
         usage.record(chat_usage(1, 1), None),
         Err(RecordError::Closed)
     ));
-    usage.set_http_status(200);
     drop(usage);
     let published = usage_records(&installed.sink, 1).await;
     assert_eq!(published.len(), 1);
@@ -67,13 +55,9 @@ async fn a_request_no_loop_reports_is_one_attempt_whose_usage_is_its_final() {
     assert_eq!(published[0].payload.attempt, 0);
     assert!(admission.is_final);
     assert_eq!(admission.billed_attempts, Some(vec![0]));
-    let telemetry = telemetry_count(&installed.sink, 1).await;
-    let telemetry = telemetry_of(&telemetry[0]);
-    assert_eq!(telemetry.payload.http_status, 200);
-    assert_eq!(telemetry.payload.attempt, Some(0));
     // Nothing else was published.
     crate::detached::join().await;
-    assert_eq!(installed.sink.sent().len(), 2);
+    assert_eq!(installed.sink.sent().len(), 1);
 }
 
 /// The usage of a request no dispatch loop reports, served by the provider type `served`,
@@ -147,7 +131,6 @@ async fn usage_whose_serving_candidate_is_unknown_is_billed_at_candidate_0_and_c
 async fn a_request_that_ends_with_no_usage_emits_a_not_billed_final() {
     let installed = install_sink(1);
     let usage = RequestUsage::new(installed.router.clone(), facts(2, 0, Tier::Headroom));
-    usage.set_http_status(502);
     drop(usage);
     let published = usage_records(&installed.sink, 1).await;
     assert_eq!(published.len(), 1);
@@ -157,8 +140,6 @@ async fn a_request_that_ends_with_no_usage_emits_a_not_billed_final() {
     assert!(payload.meters.is_empty());
     assert_eq!(payload.admission.billed_attempts, Some(vec![]));
     assert_eq!(payload.admission.est_micro, 2_000);
-    let telemetry = telemetry_of(&telemetry_count(&installed.sink, 1).await[0]);
-    assert_eq!(telemetry.payload.http_status, 502);
 }
 
 #[tokio::test]
@@ -191,7 +172,6 @@ async fn failover_bills_only_the_attempt_the_upstream_billed() {
     // Ending the request again, or dropping it, publishes nothing more.
     usage.request_finished();
     drop(usage);
-    telemetry_count(&installed.sink, 1).await;
     crate::detached::join().await;
     assert_eq!(installed.sink.sent_to(Destination::Usage).len(), 1);
 }
@@ -427,7 +407,6 @@ async fn a_cancelled_request_with_no_usage_is_billed_the_admission_estimate() {
     use cloud_platform_events::registry::{BillingBasis, Meter, Outcome};
     let installed = install_sink(1);
     let usage = RequestUsage::new(installed.router.clone(), facts(1, 0, Tier::Headroom));
-    usage.set_http_status(502);
     usage.mark_dispatched();
     usage.owe_estimate(CancelKind::PreFirstByte, "catalog-model", ESTIMATE);
     // The first mark wins: a later one (the dropped stream) does not change the kind.
@@ -504,7 +483,6 @@ async fn a_cancel_estimate_with_no_input_price_is_not_floored_at_the_reservation
     let mut facts = facts(1, 0, Tier::Headroom);
     facts.allowed.admission.prices[0].retain(|price| price.meter != Meter::InputTokens);
     let usage = RequestUsage::new(installed.router.clone(), facts);
-    usage.set_http_status(502);
     usage.mark_dispatched();
     usage.owe_estimate(CancelKind::PreFirstByte, "catalog-model", ESTIMATE);
     drop(usage);
@@ -568,7 +546,6 @@ async fn a_cancel_and_a_completion_never_bill_twice() {
 async fn a_cancel_is_not_inferred_for_a_request_that_failed() {
     let installed = install_sink(1);
     let usage = RequestUsage::new(installed.router.clone(), facts(1, 0, Tier::Headroom));
-    usage.set_http_status(502);
     drop(usage);
     let published = usage_records(&installed.sink, 1).await;
     assert_eq!(published[0].payload.status, UsageStatus::NotBilled);

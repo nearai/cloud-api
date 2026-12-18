@@ -3,13 +3,13 @@
 
 use cloud_platform_events::money;
 use cloud_platform_events::registry::{
-    AdmissionPath, AdmitStatus, ErrorType, Meter, MeterUnit, Outcome, Tier, UsageStatus,
+    AdmissionPath, Meter, MeterUnit, Outcome, Tier, UsageStatus,
 };
 use cloud_platform_events::v3::{MeterLine, ScopeRef};
 
 use super::*;
 use crate::usage_sink::test_support::{
-    chat_usage, facts, telemetry_of, test_producer, usage_of, KEY, ORG, REQUEST,
+    chat_usage, facts, test_producer, usage_of, KEY, ORG, REQUEST,
 };
 
 fn final_of(
@@ -352,39 +352,6 @@ fn a_record_outside_the_manifest_is_not_built() {
 }
 
 #[test]
-fn telemetry_conforms_and_carries_the_answer_and_the_final() {
-    let mut facts = facts(2, 0, Tier::Near);
-    let usage = chat_usage(10, 20);
-    let last = final_of(&facts, 1, Some(&usage), &[1]);
-    let built = telemetry_record(&test_producer(), &facts, 1, 200, &last).unwrap();
-    assert_eq!(built.destination, Destination::Telemetry);
-    assert!(!built.usage);
-    let record = telemetry_of(&built.body);
-    assert_eq!(record.header.partition_key, REQUEST.to_string());
-    assert_eq!(record.header.org_id.0, ORG);
-    let payload = &record.payload;
-    assert_eq!(payload.request_id.0, REQUEST);
-    assert_eq!(payload.attempt, Some(1));
-    assert_eq!(payload.http_status, 200);
-    assert_eq!(payload.error_type, ErrorType::None);
-    assert_eq!(payload.admit_status, AdmitStatus::Ok);
-    assert_eq!(payload.tier, Some(Tier::Near));
-    assert_eq!(payload.ttft_ms, Some(120));
-    assert_eq!(payload.meters.as_deref(), Some(usage.meters.as_slice()));
-
-    facts.allowed.decision = cloud_platform_events::admit::Decision::DegradedAllow;
-    let orphan = final_of(&facts, 0, None, &[]);
-    let record = telemetry_of(
-        &telemetry_record(&test_producer(), &facts, 0, 502, &orphan)
-            .unwrap()
-            .body,
-    );
-    assert_eq!(record.payload.admit_status, AdmitStatus::Degraded);
-    assert_eq!(record.payload.error_type, ErrorType::UpstreamError);
-    assert_eq!(record.payload.meters, None);
-}
-
-#[test]
 fn meters_follow_the_ledger_reading_of_each_kind_of_work() {
     use crate::usage::{
         BillingIdentity, CacheWriteBilling, InferenceType, RecordUsageServiceRequest,
@@ -501,9 +468,6 @@ fn no_provider_text_or_id_reaches_a_record() {
     let facts = facts(1, 0, Tier::Headroom);
     let built = usage_record(&test_producer(), &facts, 0, Some(&usage), true, &[0]).unwrap();
     assert!(!built.built.body.contains(MARKER));
-    let record = usage_of(&built.built.body);
-    let telemetry = telemetry_record(&test_producer(), &facts, 0, 200, &record).unwrap();
-    assert!(!telemetry.body.contains(MARKER));
 }
 
 #[test]

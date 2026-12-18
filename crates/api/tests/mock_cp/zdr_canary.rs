@@ -1,8 +1,8 @@
 //! Zero-retention canary. A unique token is placed in every content field of the inference
 //! request bodies, in the provider's response and error text, in the API key, in user-supplied
 //! headers and in the request URL query, then every place the service can leak it is searched:
-//! all tracing output (every level and target, `log` records included), the usage and
-//! telemetry records (offered and spilled), the metrics, and everything each outbound mock received (cloud-platform requests
+//! all tracing output (every level and target, `log` records included), the usage records
+//! (offered and spilled), the metrics, and everything each outbound mock received (cloud-platform requests
 //! with headers, query and body). The content may reach the inference provider and the client
 //! response, and nothing else; the API key may also reach cloud-platform in the
 //! `key_credential` field of the admission call's body, which is how it is checked, and in the
@@ -654,8 +654,8 @@ async fn request_and_response_content_never_leaves_through_logs_or_outbound_call
     records.extend(stack.usage.spilled());
     let sink = records.join("\n");
     assert!(
-        sink.contains("\"type\":\"usage\"") && sink.contains("\"type\":\"telemetry\""),
-        "positive control: usage and telemetry records were published"
+        sink.contains("\"type\":\"usage\""),
+        "positive control: usage records were published"
     );
     assert!(
         sink.contains("\"status\":\"not_billed\""),
@@ -664,7 +664,7 @@ async fn request_and_response_content_never_leaves_through_logs_or_outbound_call
     assert_eq!(
         t.found_in(&sink),
         Vec::<String>::new(),
-        "usage and telemetry records carry no content"
+        "usage records carry no content"
     );
     assert_eq!(
         t.found_in(&cp_traffic(&stack.cp, &marked_model).await),

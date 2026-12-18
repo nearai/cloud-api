@@ -272,9 +272,13 @@ fn options_can_be_top_level_or_scoped_to_the_gateway_or_model_namespace() {
             serde_json::to_value(request).unwrap(),
             with_options(options.clone())
         );
+        let null_scope =
+            prepare(with_options(json!({"provider":{"options":{(scope):null}}}))).unwrap();
+        assert!(null_scope.reasoning.is_none());
     }
     for invalid in [
         json!({"provider":{"options":{"other":options}}}),
+        json!({"provider":{"options":{"other":null}}}),
         json!({"provider":{"options":{"example":{"reasoning":"typo"}}}}),
         json!({"provider":{"options":{"near-ai":{"unknown":true}}}}),
         json!({"provider":{"order":["x"],"options":{}}}),
@@ -358,6 +362,47 @@ fn criteria_bounds_and_provider_specific_hints() {
             .collect();
         let request = prepare(with_options(json!({"questions":questions}))).unwrap();
         assert_eq!(request.validation_hint().is_some(), n > 64);
+    }
+    for (patch, expected) in [
+        (
+            json!({"questions":{"q":{"type":"box","instructions":"locate"}}}),
+            Some("This model may not support box questions"),
+        ),
+        (
+            json!({"questions":{"q":{"type":"choice","criteria":{"":null,"b":null}}}}),
+            Some("Choice option names must not be empty"),
+        ),
+        (
+            json!({"state":{"items":["ok","  "]},"sort":{"s":{"items":"items","instructions":"a"}}}),
+            Some("Sort items must not be empty"),
+        ),
+        (
+            json!({"state":{"items":{"a":"ok","b":null}},"sort":{"s":{"items":"items","instructions":"a"}}}),
+            Some("Sort items must not be empty"),
+        ),
+        // Two single-choice questions share one cause, so the hint stays specific.
+        (
+            json!({"questions":{
+                "a":{"type":"choice","criteria":{"only":null}},
+                "b":{"type":"choice","criteria":{"only":null}}
+            }}),
+            Some("Try at least two choice options"),
+        ),
+        // Competing causes return None rather than guessing the wrong field.
+        (
+            json!({"questions":{
+                "a":{"type":"choice","criteria":{"only":null}},
+                "b":{"type":"box","instructions":"locate"}
+            }}),
+            None,
+        ),
+        (
+            json!({"questions":{"q":{"type":"choice","criteria":{"":null}}}}),
+            None,
+        ),
+    ] {
+        let request = prepare(with_options(patch)).unwrap();
+        assert_eq!(request.validation_hint(), expected);
     }
 }
 

@@ -1,7 +1,7 @@
 //! Tinfoil router/model policy: SEV-SNP verification of the router attestation
 //! (ATC bundle) against compiled pins, binding the report to the router's TLS key.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use std::sync::{Arc, Mutex};
 
@@ -10,6 +10,7 @@ use inference_providers::attested::tinfoil::verifier_port::{
     AtcBundle, PinSource, PinnedModel, ProxyModelEntry, RouterTcb, TinfoilVerifier,
     TinfoilVerifyError, VerifiedRouter,
 };
+use serde::{Serialize, Serializer};
 use sha2::{Digest, Sha256};
 use tinfoil_provenance::Provenance;
 
@@ -153,6 +154,29 @@ type VerifiedAdminPins = Arc<Vec<(AdminModelPin, Provenance)>>;
 /// reason, which never contains bundle content.
 type AdminSigstoreCache = HashMap<[u8; 32], Result<Provenance, String>>;
 
+/// Serialize a JSON value with recursively sorted object keys so cache keys
+/// stay invariant to input key order even when `serde_json/preserve_order` is
+/// enabled elsewhere in the workspace.
+struct CanonicalJson<'a>(&'a serde_json::Value);
+
+impl Serialize for CanonicalJson<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.0 {
+            serde_json::Value::Array(items) => {
+                serializer.collect_seq(items.iter().map(CanonicalJson))
+            }
+            serde_json::Value::Object(map) => {
+                let sorted: BTreeMap<&str, CanonicalJson<'_>> = map
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), CanonicalJson(v)))
+                    .collect();
+                sorted.serialize(serializer)
+            }
+            other => other.serialize(serializer),
+        }
+    }
+}
+
 /// Cache key of one admin pin's check result: its slug, repo, tag and bundle
 /// content. The slug is included because a cached error reason names it.
 fn admin_pin_cache_key(pin: &AdminModelPin) -> Option<[u8; 32]> {
@@ -163,7 +187,7 @@ fn admin_pin_cache_key(pin: &AdminModelPin) -> Option<[u8; 32]> {
     hasher.update([0]);
     hasher.update(pin.tag.as_bytes());
     hasher.update([0]);
-    hasher.update(serde_json::to_vec(&pin.sigstore_bundle).ok()?);
+    hasher.update(serde_json::to_vec(&CanonicalJson(&pin.sigstore_bundle)).ok()?);
     Some(hasher.finalize().into())
 }
 
@@ -297,7 +321,7 @@ fn sigstore_cache_key(
     measurement_hex: &str,
 ) -> Result<(String, [u8; 32]), TinfoilVerifyError> {
     let bundle_hash: [u8; 32] = Sha256::digest(
-        serde_json::to_vec(&bundle.sigstore_bundle)
+        serde_json::to_vec(&CanonicalJson(&bundle.sigstore_bundle))
             .map_err(|_| TinfoilVerifyError::RouterSigstoreRejected { stage: "verify" })?,
     )
     .into();
@@ -1239,6 +1263,44 @@ mod tests {
         assert_eq!(
             v.check_model(ADMIN_SLUG, &e).unwrap_err(),
             TinfoilVerifyError::UnknownModelMeasurement
+        );
+    }
+
+    #[test]
+    fn sigstore_cache_keys_ignore_json_object_key_order() {
+        let a: serde_json::Value =
+            serde_json::from_str(r#"{"b":1,"a":{"y":[2,{"d":4,"c":3}],"x":"ok"}}"#).unwrap();
+        let b: serde_json::Value =
+            serde_json::from_str(r#"{"a":{"x":"ok","y":[2,{"c":3,"d":4}]},"b":1}"#).unwrap();
+        let mut pin_a = recorded_model_pin(ADMIN_SLUG);
+        let mut pin_b = recorded_model_pin(ADMIN_SLUG);
+        pin_a.sigstore_bundle = a.clone();
+        pin_b.sigstore_bundle = b.clone();
+        assert_eq!(admin_pin_cache_key(&pin_a), admin_pin_cache_key(&pin_b));
+
+        let mut atc_a = AtcBundle {
+            domain: "router.example".into(),
+            report: inference_providers::attested::tinfoil::verifier_port::AttestationDoc {
+                format: String::new(),
+                body: String::new(),
+            },
+            vcek: String::new(),
+            enclave_cert: String::new(),
+            digest: String::new(),
+            sigstore_bundle: a,
+        };
+        let atc_b = AtcBundle {
+            sigstore_bundle: b,
+            ..atc_a.clone()
+        };
+        assert_eq!(
+            sigstore_cache_key(&atc_a, "AB").unwrap(),
+            sigstore_cache_key(&atc_b, "ab").unwrap()
+        );
+        atc_a.sigstore_bundle = serde_json::json!({"b": 2});
+        assert_ne!(
+            sigstore_cache_key(&atc_a, "AB").unwrap(),
+            sigstore_cache_key(&atc_b, "ab").unwrap()
         );
     }
 }

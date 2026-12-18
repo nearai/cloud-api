@@ -273,9 +273,6 @@ fn invalid_signing(message: &'static str) -> AuthRejection {
 /// header to the encryption parser and ultimately to the provider.
 fn pq_signer(request: &Request, state: &AuthState) -> Result<Option<PqSigner>, AuthRejection> {
     let headers = request.headers();
-    if headers.contains_key("x-gateway-signing-algo") {
-        return Err(invalid_signing("Use X-Signing-Algo to request a signature"));
-    }
     let mut values = headers.get_all("x-signing-algo").iter();
     let Some(value) = values.next() else {
         return Ok(None);

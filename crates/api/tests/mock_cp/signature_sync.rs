@@ -833,7 +833,6 @@ async fn incomplete_pq_encryption_never_selects_a_gateway_receipt() {
         ("x-client-pub-key", "ab"),
         ("x-encrypt-all-fields", "true"),
         ("x-signing-algo", "ml-dsa-87"),
-        ("x-gateway-signing-algo", "ml-dsa-65"),
     ] {
         let response = stack
             .chat(&key, chat())
@@ -852,11 +851,6 @@ async fn incomplete_pq_encryption_never_selects_a_gateway_receipt() {
         .await;
     assert_eq!(response.status_code(), 400);
 
-    let retired = stack
-        .chat(&key, chat())
-        .add_header("x-gateway-signing-algo", "ml-dsa-87")
-        .await;
-    assert_eq!(retired.status_code(), 400);
     assert!(stack.cp.admit_requests_since(0).await.is_empty());
 }
 

@@ -3697,6 +3697,13 @@ impl InferenceProvider for Fleet {
             };
             self.track_ephemeral_receipt(&headers, &id, served_index)
                 .map_err(to_embedding_error)?;
+        } else if let Some(index) = served_index {
+            if let Some(id) = crate::extract_json_response_id(&raw_bytes) {
+                self.signature_rotation
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(id, index as u64);
+            }
         }
         Ok(raw_bytes)
     }

@@ -516,6 +516,47 @@ pub fn validate_v4_json_envelope(
     Ok(obj.clone())
 }
 
+/// Extract a non-blank top-level string `id` field from a JSON object response body.
+/// Returns `None` when the body is not a JSON object, omits `id`, repeats `id`, or
+/// holds a non-string or whitespace-only `id`.
+pub fn extract_json_response_id(raw_bytes: &[u8]) -> Option<String> {
+    struct Visitor;
+    impl<'de> serde::de::Visitor<'de> for Visitor {
+        type Value = Option<String>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a JSON object")
+        }
+
+        fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            let mut found = None;
+            while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                if key == "id" {
+                    if found.is_some() {
+                        return Err(serde::de::Error::duplicate_field("id"));
+                    }
+                    let value: serde_json::Value = map.next_value()?;
+                    found = Some(match value {
+                        serde_json::Value::String(id) if !id.trim().is_empty() => Some(id),
+                        _ => None,
+                    });
+                } else {
+                    let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                }
+            }
+            Ok(found.flatten())
+        }
+    }
+
+    let mut de = serde_json::Deserializer::from_slice(raw_bytes);
+    let id = serde::Deserializer::deserialize_map(&mut de, Visitor).ok()??;
+    de.end().ok()?;
+    Some(id)
+}
+
 /// Validate an E2EE v4 SSE JSON event against the outer field allowlist,
 /// requiring exactly one non-empty hex ciphertext marker (`encrypted_event`,
 /// `encrypted_end`, or `encrypted_abort`).

@@ -5942,8 +5942,11 @@ impl InferenceProviderPool {
                                 ))
                             }
                         }
+                    } else if let Some(embedding_id) =
+                        inference_providers::extract_json_response_id(&response)
+                    {
+                        self.store_chat_id_mapping(embedding_id, provider).await;
                     }
-
                     tracing::info!(model = %model, "Embeddings completed successfully");
                     return Ok(response);
                 }

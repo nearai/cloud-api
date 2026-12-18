@@ -763,6 +763,7 @@ type AnthropicRawHandler = Arc<
         + Send
         + Sync,
 >;
+type EmbeddingsRawHandler = Arc<dyn Fn(bytes::Bytes) -> serde_json::Value + Send + Sync>;
 type ResponsesHandler =
     Arc<dyn Fn(serde_json::Value) -> crate::responses_raw::ResponsesRawResponse + Send + Sync>;
 type AttestationReportsHandler = Arc<
@@ -793,6 +794,7 @@ type SystemOneHandler = Arc<
 pub struct MockProvider {
     responses_handler: Option<ResponsesHandler>,
     anthropic_raw_handler: Option<AnthropicRawHandler>,
+    embeddings_raw_handler: Option<EmbeddingsRawHandler>,
     attestation_reports_handler: Option<AttestationReportsHandler>,
     systemone_handler: Option<SystemOneHandler>,
     privacy_classify_handler: Option<PrivacyClassifyHandler>,
@@ -920,6 +922,15 @@ impl MockProvider {
         self
     }
 
+    /// Install a custom raw embeddings JSON fixture without affecting chat fixtures.
+    pub fn with_embeddings_raw_handler(
+        mut self,
+        handler: impl Fn(bytes::Bytes) -> serde_json::Value + Send + Sync + 'static,
+    ) -> Self {
+        self.embeddings_raw_handler = Some(Arc::new(handler));
+        self
+    }
+
     /// Hold every call that is not chat completion (embeddings, rerank, score, images,
     /// privacy classify, native Responses and Anthropic) on `gate` until it has a permit.
     /// Pass `None` to release them.
@@ -1024,6 +1035,7 @@ impl MockProvider {
             request_bodies: Arc::new(std::sync::Mutex::new(Vec::new())),
             responses_handler: None,
             anthropic_raw_handler: None,
+            embeddings_raw_handler: None,
             attestation_reports_handler: None,
             systemone_handler: None,
             privacy_classify_handler: None,
@@ -1069,6 +1081,7 @@ impl MockProvider {
             request_bodies: Arc::new(std::sync::Mutex::new(Vec::new())),
             responses_handler: None,
             anthropic_raw_handler: None,
+            embeddings_raw_handler: None,
             attestation_reports_handler: None,
             systemone_handler: None,
             privacy_classify_handler: None,
@@ -1112,6 +1125,7 @@ impl MockProvider {
             request_bodies: Arc::new(std::sync::Mutex::new(Vec::new())),
             responses_handler: None,
             anthropic_raw_handler: None,
+            embeddings_raw_handler: None,
             attestation_reports_handler: None,
             systemone_handler: None,
             privacy_classify_handler: None,
@@ -2021,20 +2035,25 @@ impl crate::InferenceProvider for MockProvider {
                 10
             }
         };
-        let embedding: Vec<f64> = vec![0.0; 384];
-        let response_json = serde_json::json!({
-            "object": "list",
-            "data": [{
-                "object": "embedding",
-                "embedding": embedding,
-                "index": 0
-            }],
-            "model": "mock-embedding-model",
-            "usage": {
-                "prompt_tokens": tokens,
-                "total_tokens": tokens
-            }
-        });
+        let response_json = if let Some(ref handler) = self.embeddings_raw_handler {
+            handler(body)
+        } else {
+            let embedding: Vec<f64> = vec![0.0; 384];
+            serde_json::json!({
+                "id": format!("emb-{}", self.generate_id()),
+                "object": "list",
+                "data": [{
+                    "object": "embedding",
+                    "embedding": embedding,
+                    "index": 0
+                }],
+                "model": "mock-embedding-model",
+                "usage": {
+                    "prompt_tokens": tokens,
+                    "total_tokens": tokens
+                }
+            })
+        };
         let bytes = serde_json::to_vec(&response_json)
             .map_err(|e| EmbeddingError::RequestFailed(e.to_string()))?;
         Ok(bytes::Bytes::from(bytes))

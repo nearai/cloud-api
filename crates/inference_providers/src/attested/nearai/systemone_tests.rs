@@ -216,3 +216,75 @@ async fn fleet_case(status: u16, malformed: bool, timeout: bool) {
     assert!(provider.fleet.signature_rotation.lock().unwrap().is_empty());
     assert_eq!(provider.fleet.active_prefix_loads(), 0);
 }
+
+#[tokio::test]
+async fn embeddings_raw_pins_signature_rotation_to_serving_backend_when_id_present() {
+    let server = MockServer::start().await;
+    let port = server.address().port();
+    let provider = fleet_provider(&server);
+    provider
+        .fleet
+        .set_backend_keys(HashMap::from([("selected-key".into(), vec![1])]));
+
+    for (path_body, resp_body) in [
+        (
+            r#"{"model":"emb","input":"signed"}"#,
+            json!({"id": "emb-pin-1", "object": "list", "data": [], "usage": {"prompt_tokens": 2, "total_tokens": 2}}),
+        ),
+        (
+            r#"{"model":"emb","input":"unsigned"}"#,
+            json!({"object": "list", "data": [], "usage": {"prompt_tokens": 2, "total_tokens": 2}}),
+        ),
+    ] {
+        Mock::given(method("POST"))
+            .and(path("/v1/embeddings"))
+            .and(header("host", format!("jev-i1.fleet.test:{port}")))
+            .and(wiremock::matchers::body_string(path_body))
+            .respond_with(ResponseTemplate::new(200).set_body_json(resp_body))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut extra = HashMap::new();
+        extra.insert("x_model_pub_key".into(), json!("selected-key"));
+        let _ = provider
+            .embeddings_raw(bytes::Bytes::from(path_body), extra)
+            .await
+            .unwrap();
+    }
+
+    assert_eq!(
+        provider
+            .fleet
+            .signature_rotation
+            .lock()
+            .unwrap()
+            .get("emb-pin-1"),
+        Some(&1)
+    );
+    assert_eq!(provider.fleet.signature_rotation.lock().unwrap().len(), 1);
+    provider.unpin_chat_connection("emb-pin-1");
+    assert!(provider.fleet.signature_rotation.lock().unwrap().is_empty());
+
+    assert_eq!(
+        crate::extract_json_response_id(br#"{"data":[],"id":"emb-2"}"#).as_deref(),
+        Some("emb-2")
+    );
+    for raw in [
+        br#"["not-an-object"]"#.as_slice(),
+        br#""emb-string""#,
+        br#"{}"#,
+        br#"{"id":"   "}"#,
+        br#"{"id":123}"#,
+        br#"{"id":"a","id":"b"}"#,
+        br#"{"id":123,"id":"b"}"#,
+        br#"{"id":"a"} trailing"#,
+    ] {
+        assert_eq!(
+            crate::extract_json_response_id(raw),
+            None,
+            "{}",
+            String::from_utf8_lossy(raw)
+        );
+    }
+}

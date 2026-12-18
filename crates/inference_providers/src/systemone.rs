@@ -95,16 +95,27 @@ pub struct DecisionSort {
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct DecisionProvider {
-    options: BTreeMap<String, DecisionOptions>,
+    options: BTreeMap<String, NullableDecisionOptions>,
 }
+
+/// Transparent wrapper so `utoipa` accepts nullable `provider.options` entries,
+/// matching `ChoiceCriterion`.
+#[derive(Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(transparent)]
+pub struct NullableDecisionOptions(Option<DecisionOptions>);
 
 #[derive(Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct DecisionOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     reasoning: Option<DecisionReasoning>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     latency_mode: Option<DecisionLatency>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     tags: Option<IndexMap<String, DecisionTags>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     sort: Option<IndexMap<String, DecisionSort>>,
 }
 
@@ -193,10 +204,13 @@ impl SystemOneRequest {
         }
         if let Some(provider) = self.provider.take() {
             let namespace = self.model.split_once('/').map(|(owner, _)| owner);
-            for (name, options) in provider.options {
+            for (name, NullableDecisionOptions(options)) in provider.options {
                 if name != "near-ai" && namespace != Some(name.as_str()) {
                     return Err("expected provider.options for near-ai or the model namespace");
                 }
+                let Some(options) = options else {
+                    continue;
+                };
                 merge(&mut self.reasoning, options.reasoning)?;
                 merge(&mut self.latency_mode, options.latency_mode)?;
                 merge(&mut self.tags, options.tags)?;
@@ -206,24 +220,99 @@ impl SystemOneRequest {
         self.validate()
     }
 
-    // Some providers accept a single criterion or a larger batch. Preserve
-    // those requests and offer local guidance only after a validation refusal.
+    /// Move any normalized top-level decision options under
+    /// `provider.options.<scope>` for upstreams that ignore top-level options.
+    pub(crate) fn scope_options_under_provider(&mut self, scope: &str) {
+        if self.reasoning.is_none()
+            && self.latency_mode.is_none()
+            && self.tags.is_none()
+            && self.sort.is_none()
+        {
+            return;
+        }
+        let scoped = DecisionOptions {
+            reasoning: self.reasoning.take(),
+            latency_mode: self.latency_mode.take(),
+            tags: self.tags.take(),
+            sort: self.sort.take(),
+        };
+        let mut options = BTreeMap::new();
+        options.insert(scope.to_owned(), NullableDecisionOptions(Some(scoped)));
+        self.provider = Some(DecisionProvider { options });
+    }
+
+    // Some providers accept a single criterion, a larger batch, or box
+    // questions. Preserve those requests and offer local guidance only after a
+    // validation refusal — and only when a single local cause stands out so we
+    // do not point a caller at the wrong field.
     pub fn validation_hint(&self) -> Option<&'static str> {
-        if self.questions.len() + self.sort.as_ref().map_or(0, IndexMap::len) > 64 {
-            return Some("Try at most 64 questions and sorts in one request");
+        let mut hint: Option<&'static str> = None;
+        let mut record = |candidate: &'static str| -> bool {
+            match hint {
+                None => {
+                    hint = Some(candidate);
+                    true
+                }
+                Some(prev) => prev == candidate,
+            }
+        };
+        if self.questions.len() + self.sort.as_ref().map_or(0, IndexMap::len) > 64
+            && !record("Try at most 64 questions and sorts in one request")
+        {
+            return None;
         }
         for question in self.questions.values() {
             match question {
-                Question::Choice { criteria, .. } if criteria.len() == 1 => {
-                    return Some("Try at least two choice options");
+                Question::Choice { criteria, .. } => {
+                    if criteria.len() == 1 && !record("Try at least two choice options") {
+                        return None;
+                    }
+                    if criteria.keys().any(|key| key.trim().is_empty())
+                        && !record("Choice option names must not be empty")
+                    {
+                        return None;
+                    }
                 }
                 Question::Score { criteria, .. } if criteria.len() == 1 => {
-                    return Some("Try at least two score levels");
+                    if !record("Try at least two score levels") {
+                        return None;
+                    }
+                }
+                Question::Box { .. } => {
+                    if !record("This model may not support box questions") {
+                        return None;
+                    }
                 }
                 _ => {}
             }
         }
-        None
+        if let Some(sorts) = &self.sort {
+            if sorts.values().any(|spec| self.sort_has_empty_item(spec))
+                && !record("Sort items must not be empty")
+            {
+                return None;
+            }
+        }
+        hint
+    }
+
+    fn sort_has_empty_item(&self, spec: &DecisionSort) -> bool {
+        use serde_json::Value;
+        let is_empty = |value: &Value| match value {
+            Value::Null => true,
+            Value::String(s) => s.trim().is_empty(),
+            _ => false,
+        };
+        match (&self.state, spec.items.as_deref()) {
+            (Content::Array(a), None) => a.iter().any(is_empty),
+            (Content::Object(o), None) => o.values().any(is_empty),
+            (Content::Object(o), Some(key)) => match o.get(key) {
+                Some(Value::Array(a)) => a.iter().any(is_empty),
+                Some(Value::Object(o)) => o.values().any(is_empty),
+                _ => false,
+            },
+            _ => false,
+        }
     }
 
     fn sort_ids(&self, spec: &DecisionSort) -> Option<HashSet<std::borrow::Cow<'_, str>>> {

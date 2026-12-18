@@ -21,6 +21,9 @@ uuid = { version = "1", features = ["v4"] }
 futures-core = "0.3"
 http = "1"
 serde = { version = "1.0", features = ["derive", "rc"] }
+# `preserve_order` keeps caller key order on System One requests and applies
+# workspace-wide to `serde_json::Map` (hash keys requiring order independence
+# must sort keys explicitly).
 serde_json = { version = "1.0", features = ["raw_value", "preserve_order"] }
 indexmap = { version = "2", features = ["serde"] }
 tokio-stream = "0.1"

@@ -158,15 +158,14 @@ fn router_with(
     (router, metrics)
 }
 
-/// A telemetry record with `body` as its bytes: published, never spilled.
+/// A usage record with `body` as its bytes.
 fn built(body: &str) -> Built {
     Built {
-        destination: Destination::Telemetry,
+        destination: Destination::Usage,
         body: Arc::from(body),
         request_id: uuid::Uuid::nil(),
         attempt: None,
         org_id: uuid::Uuid::nil(),
-        usage: false,
         is_final: false,
         bills: false,
     }
@@ -354,7 +353,8 @@ async fn attempts_are_still_capped_by_count() {
     let sink = FakeSink::open();
     sink.fail_message.lock().unwrap().insert("a".into(), 100);
     let (router, _) = router_with(sink.clone(), 3);
-    assert!(router.publish_body("a").await.is_err());
+    // The topic is tried three times, then the record is spilled.
+    router.publish_body("a").await.unwrap();
     assert_eq!(sink.times_sent("a"), 3);
 }
 
@@ -573,10 +573,10 @@ async fn a_batch_carries_one_destination_only() {
     let mut waiting = Vec::new();
     for (index, destination) in [
         Destination::Usage,
-        Destination::Telemetry,
+        Destination::UsagePriority,
         Destination::Usage,
         Destination::UsagePriority,
-        Destination::Telemetry,
+        Destination::Usage,
     ]
     .into_iter()
     .enumerate()

@@ -42,6 +42,7 @@ pub enum CallType {
     SignatureRead,
     /// Stores the signatures of a response for the caller (`PUT /v1/internal/chat-signatures`).
     SignatureWrite,
+    OhttpClaim,
     CheckApiKey,
     /// The per-request key and credit decision. Its own breaker, so a slow or
     /// failing decision call never opens the breaker of the key-check route.
@@ -56,11 +57,12 @@ pub enum CallType {
 }
 
 impl CallType {
-    const ALL: [CallType; 8] = [
+    const ALL: [CallType; 9] = [
         CallType::CatalogRead,
         CallType::ModelAccessRead,
         CallType::SignatureRead,
         CallType::SignatureWrite,
+        CallType::OhttpClaim,
         CallType::CheckApiKey,
         CallType::Authorize,
         CallType::RuntimeConfig,
@@ -73,6 +75,7 @@ impl CallType {
             Self::ModelAccessRead => "model_access_read",
             Self::SignatureRead => "signature_read",
             Self::SignatureWrite => "signature_write",
+            Self::OhttpClaim => "ohttp_claim",
             Self::CheckApiKey => "check_api_key",
             Self::Authorize => "authorize",
             Self::RuntimeConfig => "runtime_config",
@@ -94,6 +97,7 @@ impl CallType {
             Self::ModelAccessRead
             | Self::SignatureRead
             | Self::SignatureWrite
+            | Self::OhttpClaim
             | Self::CheckApiKey
             | Self::Authorize
             | Self::Admit => 1024 * 1024,
@@ -101,7 +105,7 @@ impl CallType {
     }
 
     fn is_write(self) -> bool {
-        matches!(self, Self::SignatureWrite)
+        matches!(self, Self::SignatureWrite | Self::OhttpClaim)
     }
 }
 

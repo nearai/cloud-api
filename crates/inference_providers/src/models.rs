@@ -2815,12 +2815,27 @@ pub fn parse_v4_chat_completion_response(
 pub fn parse_v4_image_generation_response(
     raw_bytes: &[u8],
 ) -> Result<ImageGenerationResponse, String> {
+    parse_v4_image_generation_with_receipt(raw_bytes, false)
+}
+
+pub(crate) fn parse_v4_image_generation_with_receipt(
+    raw_bytes: &[u8],
+    allow_missing_id: bool,
+) -> Result<ImageGenerationResponse, String> {
     let mut obj = crate::validate_v4_json_envelope(raw_bytes)?;
     let encrypted_response = obj
         .remove("encrypted_response")
         .and_then(|v| v.as_str().map(str::to_string))
         .ok_or_else(|| "Missing encrypted_response".to_string())?;
-    let id = require_non_empty_v4_id(&mut obj, "image")?;
+    let id = if allow_missing_id
+        && obj
+            .get("id")
+            .is_none_or(|v| v.as_str().is_some_and(|id| id.trim().is_empty()))
+    {
+        String::new()
+    } else {
+        require_non_empty_v4_id(&mut obj, "image")?
+    };
     let created = obj.remove("created").and_then(|v| v.as_i64()).unwrap_or(0);
     let usage = match obj.remove("usage") {
         Some(v) if !v.is_null() => Some(
@@ -2872,12 +2887,27 @@ pub fn parse_v4_rerank_response(raw_bytes: &[u8]) -> Result<RerankResponse, Stri
 
 /// Parse an E2EE v4 score envelope into `ScoreResponse`.
 pub fn parse_v4_score_response(raw_bytes: &[u8]) -> Result<ScoreResponse, String> {
+    parse_v4_score_with_receipt(raw_bytes, false)
+}
+
+pub(crate) fn parse_v4_score_with_receipt(
+    raw_bytes: &[u8],
+    allow_missing_id: bool,
+) -> Result<ScoreResponse, String> {
     let mut obj = crate::validate_v4_json_envelope(raw_bytes)?;
     let encrypted_response = obj
         .remove("encrypted_response")
         .and_then(|v| v.as_str().map(str::to_string))
         .ok_or_else(|| "Missing encrypted_response".to_string())?;
-    let id = require_non_empty_v4_id(&mut obj, "score")?;
+    let id = if allow_missing_id
+        && obj
+            .get("id")
+            .is_none_or(|v| v.as_str().is_some_and(|id| id.trim().is_empty()))
+    {
+        String::new()
+    } else {
+        require_non_empty_v4_id(&mut obj, "score")?
+    };
     let object = obj
         .remove("object")
         .and_then(|v| v.as_str().map(str::to_string))

@@ -48,6 +48,7 @@ pub fn allowed_fixture(name: &str) -> AdmitAllowed {
 pub enum AdmitAnswer {
     /// 200 with this body (its `request_id` is replaced by the request's).
     Allow(Box<AdmitAllowed>),
+    AllowWithVersion(Box<AdmitAllowed>, Option<u32>),
     /// 200 with this body and the top-level `long_context_allowed` flag set to this value.
     AllowWithLongContext(Box<AdmitAllowed>, bool),
     /// The denial of this code, with the status the contract gives it.
@@ -188,19 +189,36 @@ impl Respond for AdmitResponder {
             AdmitAnswer::Allow(body) => {
                 let mut body = (**body).clone();
                 body.request_id = admitted.request_id;
-                ResponseTemplate::new(200).set_body_json(&body)
+                ResponseTemplate::new(200)
+                    .insert_header("x-contract-version", "10")
+                    .set_body_json(&body)
+            }
+            AdmitAnswer::AllowWithVersion(body, version) => {
+                let mut body = (**body).clone();
+                body.request_id = admitted.request_id;
+                let response = ResponseTemplate::new(200).set_body_json(&body);
+
+                match version {
+                    Some(version) => {
+                        response.insert_header("x-contract-version", version.to_string())
+                    }
+                    None => response,
+                }
             }
             AdmitAnswer::AllowWithLongContext(body, long_context_allowed) => {
                 let mut body = (**body).clone();
                 body.request_id = admitted.request_id;
                 let mut value = serde_json::to_value(&body).expect("the allow serializes");
                 value["long_context_allowed"] = json!(long_context_allowed);
-                ResponseTemplate::new(200).set_body_json(value)
+                ResponseTemplate::new(200)
+                    .insert_header("x-contract-version", "10")
+                    .set_body_json(value)
             }
             AdmitAnswer::AllowAfter(delay, body) => {
                 let mut body = (**body).clone();
                 body.request_id = admitted.request_id;
                 ResponseTemplate::new(200)
+                    .insert_header("x-contract-version", "10")
                     .set_body_json(&body)
                     .set_delay(*delay)
             }
@@ -212,6 +230,7 @@ impl Respond for AdmitResponder {
                 let mut body = allowed(route(1));
                 body.request_id = admitted.request_id;
                 ResponseTemplate::new(200)
+                    .insert_header("x-contract-version", "10")
                     .set_body_json(&body)
                     .set_delay(*delay)
             }

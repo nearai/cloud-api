@@ -68,8 +68,13 @@ pub(super) fn service_with_collectors(
     gateway_collector: RecordingGatewayQuoteCollector,
     model_collector: RecordingModelCollector,
 ) -> AttestationService {
-    let (ed25519_signing_key, ed25519_verifying_key, ecdsa_signing_key, ecdsa_verifying_key) =
-        AttestationService::generate_ephemeral_signing_keys().expect("ephemeral test keys");
+    let (
+        ed25519_signing_key,
+        ed25519_verifying_key,
+        ecdsa_signing_key,
+        ecdsa_verifying_key,
+        gateway_pq,
+    ) = AttestationService::generate_ephemeral_signing_keys().expect("ephemeral test keys");
     AttestationService {
         repository: Arc::new(NoopAttestationRepository),
         inference_provider_pool: Arc::new(InferenceProviderPool::new(
@@ -81,6 +86,7 @@ pub(super) fn service_with_collectors(
         metrics_service: Arc::new(NoopMetricsService),
         vpc_info: None,
         tls_cert_fingerprint: TlsCertTracker::new(None),
+        gateway_pq,
         ed25519_signing_key: Arc::new(ed25519_signing_key),
         ed25519_verifying_key: Arc::new(ed25519_verifying_key),
         ecdsa_signing_key: Arc::new(ecdsa_signing_key),
@@ -136,6 +142,7 @@ impl GatewayQuoteCollector for RecordingGatewayQuoteCollector {
                 report_data: input.report_data.clone(),
             });
         Ok(DstackCpuQuote {
+            signing_public_key: None,
             signing_address: input.signing_address,
             signing_algo: input.signing_algo,
             intel_quote: "0x01020304".to_string(),

@@ -19,6 +19,7 @@ pub use services::usage_sink::{AttemptOutcome, AttemptSink, NoAttemptSink};
 pub struct RequestAdmission {
     /// The platform's 200 body, as decoded (its route is consistent).
     pub allowed: AdmitAllowed,
+    pub contract_version: Option<u32>,
     /// The attempt number the admission was made at (`a0`); route candidate `k` is attempt
     /// `a0 + k`.
     pub first_attempt: u16,
@@ -62,6 +63,7 @@ impl RequestAdmission {
             None => Arc::new(NoAttemptSink),
         };
         Self {
+            contract_version: None,
             allowed,
             first_attempt,
             request_id,

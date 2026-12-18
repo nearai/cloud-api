@@ -33,6 +33,7 @@ impl GatewayQuoteCollector for DstackGatewayQuoteCollector {
         {
             if std::env::var("DEV").is_ok() {
                 return Ok(DstackCpuQuote {
+                    signing_public_key: None,
                     signing_address: input.signing_address,
                     signing_algo: input.signing_algo,
                     intel_quote: "0x1234567890abcdef".to_string(),

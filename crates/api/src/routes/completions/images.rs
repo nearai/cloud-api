@@ -39,7 +39,7 @@ pub async fn image_generations(
 
     // Extract and validate encryption headers before body validation so E2EE v4
     // outer envelopes without plaintext prompt are validated strictly.
-    let encryption_headers = match crate::routes::common::validate_encryption_headers_with_policy(
+    let encryption_headers = match crate::routes::common::validate_non_chat_v4_encryption_headers(
         &headers,
         app_state.config.min_e2ee_version,
         Some(app_state.metrics_service.as_ref()),
@@ -233,10 +233,37 @@ pub async fn image_generations(
                 inference_type: services::usage::InferenceType::ImageGeneration,
             });
             usage_request.inference_id = Some(inference_id);
+
+            if api_key.gateway_profile.is_some() {
+                let usage = record_usage_before_response(
+                    usage_request,
+                    "Image generation",
+                    usage_ticket,
+                    &model.model_name,
+                )
+                .await;
+
+                app_state
+                    .attestation_service
+                    .release_chat_signature_pin(&provider_request_id)
+                    .await;
+                if let Err(response) = usage {
+                    return response;
+                }
+
+                return gateway_json_response(
+                    &app_state,
+                    &api_key,
+                    body_hash.hash,
+                    response_with_bytes.raw_bytes.into(),
+                )
+                .await;
+            }
+
             // Store attestation signature for image generation (same pattern as chat
             // completions), with the usage record kept first so a client that leaves
             // during the write does not lose it.
-            if let Err(response) = sign_and_record_usage(
+            let stored = match sign_and_record_usage(
                 app_state.attestation_service.clone(),
                 api_key.signature_owner(),
                 provider_request_id.clone(),
@@ -248,12 +275,13 @@ pub async fn image_generations(
             )
             .await
             {
-                return response;
-            }
+                Ok(stored) => stored,
+                Err(response) => return response,
+            };
 
             // Return the exact bytes from the provider for hash verification
             // This ensures clients can hash the response and compare with attestation endpoints
-            Response::builder()
+            receipt_response(&encryption_headers, stored)
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(response_with_bytes.raw_bytes))
@@ -301,6 +329,14 @@ pub async fn image_generations(
                     status_code,
                     message,
                 } => {
+                    if let Some(response) = super::chat::ephemeral_recovery_response(
+                        *status_code,
+                        message,
+                        &encryption_headers,
+                    ) {
+                        return response;
+                    }
+
                     // Map HTTP status codes appropriately
                     let code = StatusCode::from_u16(*status_code)
                         .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
@@ -800,11 +836,15 @@ async fn sign_and_record_usage(
     operation_label: &'static str,
     usage_ticket: Option<services::usage_sink::UsageTicket>,
     model_name: &str,
-) -> Result<(), Response> {
+) -> Result<bool, Response> {
     let model_name = model_name.to_string();
     let work = async move {
-        store_provider_signature_before_response(attestation_service, owner, id, operation).await;
-        record_usage_before_response(request, operation_label, usage_ticket, &model_name).await
+        let stored =
+            store_provider_signature_before_response(attestation_service, owner, id, operation)
+                .await;
+
+        record_usage_before_response(request, operation_label, usage_ticket, &model_name).await?;
+        Ok(stored)
     };
     let work = services::caller_credential::with_carried(
         services::caller_credential::current_caller_credential(),
@@ -822,54 +862,4 @@ async fn sign_and_record_usage(
             );
             Err(usage_recording_error())
         })
-}
-
-/// Stores the provider's signature of `id` before the response is returned, so a client
-/// that fetches it as soon as it has the response finds it. The usage record of the image
-/// waits for it. The store runs as its own task, with the caller's key and the request's
-/// ids, and is awaited: it finishes if the client leaves first. The provider fetch is
-/// bounded like the end of a stream, and a store that runs out of time releases the
-/// routing pin it had taken.
-async fn store_provider_signature_before_response(
-    attestation_service: Arc<dyn services::attestation::ports::AttestationServiceTrait>,
-    owner: services::attestation::SignatureOwner,
-    id: String,
-    operation: &'static str,
-) {
-    let ticket = services::usage_sink::expect_signature(owner.organization_id, &id);
-    let store = async move {
-        let _ticket = ticket;
-        match tokio::time::timeout(
-            SIGNATURE_STORE_TIMEOUT,
-            attestation_service.store_stream_chat_signature_from_provider(owner, &id),
-        )
-        .await
-        {
-            Ok(Ok(())) => tracing::debug!(operation, "Stored chat signature"),
-            Ok(Err(error)) => tracing::warn!(
-                operation,
-                error_kind = error.kind(),
-                "Image signature storage failed"
-            ),
-            Err(_elapsed) => {
-                tracing::warn!(
-                    operation,
-                    error_kind = "signature_store_timeout",
-                    "Image signature storage failed"
-                );
-                // A timeout cancels the store before it releases the routing pin.
-                attestation_service.release_chat_signature_pin(&id).await;
-            }
-        }
-    };
-    let stored = inference_providers::tracing_context::spawn_with_tracing_context(
-        services::caller_credential::with_carried(
-            services::caller_credential::current_caller_credential(),
-            services::request_id::current_request_id(),
-            store,
-        ),
-    );
-    if stored.await.is_err() {
-        tracing::error!(operation, "Image signature task failed");
-    }
 }

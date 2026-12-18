@@ -650,6 +650,7 @@ async fn a_signature_write_names_the_request_and_attempt_of_the_usage_record_of_
         signature_kind: Some(SignatureKind::Gateway),
     };
     let owner = SignatureOwner {
+        gateway_profile: None,
         organization_id: ORG,
         workspace_id: uuid::Uuid::new_v4(),
     };

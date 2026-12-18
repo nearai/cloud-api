@@ -63,6 +63,7 @@ pub enum AdmitOutcome {
     /// 200: `allow` or `degraded_allow`, with a usable route.
     Allowed {
         allowed: Box<AdmitAllowed>,
+        contract_version: Option<u32>,
         /// Whether the request may be served from a long-context tier ([`AdmitExtras`]).
         long_context_allowed: bool,
     },
@@ -291,6 +292,7 @@ fn classify(response: &CpResponse, request_id: Uuid) -> Attempt {
         };
         return Attempt::Decided(AdmitOutcome::Allowed {
             allowed: Box::new(allowed),
+            contract_version: response.contract_version,
             long_context_allowed: extras.long_context_allowed.unwrap_or(true),
         });
     }

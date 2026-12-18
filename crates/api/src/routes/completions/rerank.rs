@@ -195,7 +195,7 @@ pub async fn rerank(
 
     // Extract and validate encryption headers before body validation so E2EE v4
     // outer envelopes without plaintext query/documents are validated strictly.
-    let encryption_headers = match crate::routes::common::validate_encryption_headers_with_policy(
+    let encryption_headers = match crate::routes::common::validate_non_chat_v4_encryption_headers(
         &headers,
         app_state.config.min_e2ee_version,
         Some(app_state.metrics_service.as_ref()),
@@ -291,6 +291,7 @@ pub async fn rerank(
         .await
     {
         Ok(mut response) => {
+            let mut stored = true;
             if encryption_headers.is_e2ee_v4() {
                 let Some(raw_bytes) = response.raw_bytes.as_deref() else {
                     return (
@@ -306,6 +307,15 @@ pub async fn rerank(
                     crate::routes::common::require_v4_encrypted_response_bytes(raw_bytes)
                 {
                     return err.into_response();
+                }
+                if encryption_headers.key_mode.is_some() {
+                    stored = store_provider_signature_before_response(
+                        app_state.attestation_service.clone(),
+                        api_key.signature_owner(),
+                        response.id.clone(),
+                        "rerank",
+                    )
+                    .await;
                 }
             } else if response.encrypted_response.is_none() {
                 apply_rerank_response_options(&request, &mut response);
@@ -382,9 +392,19 @@ pub async fn rerank(
                     .into_response();
             }
 
+            if api_key.gateway_profile.is_some() {
+                return gateway_serialized_response(
+                    &app_state,
+                    &api_key,
+                    body_hash.hash,
+                    &response,
+                )
+                .await;
+            }
+
             if response.encrypted_response.is_some() {
                 if let Some(raw_bytes) = response.raw_bytes {
-                    Response::builder()
+                    receipt_response(&encryption_headers, stored)
                         .status(StatusCode::OK)
                         .header(header::CONTENT_TYPE, "application/json")
                         .body(Body::from(raw_bytes))
@@ -418,6 +438,14 @@ pub async fn rerank(
                     status_code,
                     message,
                 } => {
+                    if let Some(response) = super::chat::ephemeral_recovery_response(
+                        status_code,
+                        &message,
+                        &encryption_headers,
+                    ) {
+                        return response;
+                    }
+
                     let classified = super::embeddings::classify_rerank_or_score_provider_error(
                         encryption_headers.is_e2ee_v4(),
                         status_code,

@@ -29,6 +29,7 @@ enum FetchBehavior {
     StallSecond,
     StallFirst,
     SlowSecond,
+    WrongProfile,
 }
 
 struct ControlledProvider {
@@ -38,12 +39,24 @@ struct ControlledProvider {
 
 #[async_trait]
 impl InferenceProvider for ControlledProvider {
+    fn chat_signature_algorithms(&self, chat_id: &str) -> &'static [&'static str] {
+        match self.behavior {
+            FetchBehavior::WrongProfile => &["ml-dsa-87"],
+            _ => self.inner.chat_signature_algorithms(chat_id),
+        }
+    }
+
     async fn get_signature(
         &self,
         chat_id: &str,
         signing_algo: Option<String>,
     ) -> Result<ip::ChatSignature, ip::CompletionError> {
         match (signing_algo.as_deref(), self.behavior) {
+            (_, FetchBehavior::WrongProfile) => {
+                self.inner
+                    .get_signature(chat_id, Some("ecdsa".into()))
+                    .await
+            }
             (Some("ecdsa"), FetchBehavior::StallFirst)
             | (Some("ed25519"), FetchBehavior::StallSecond) => std::future::pending().await,
             (Some("ed25519"), FetchBehavior::FailSecond) => Err(
@@ -209,6 +222,30 @@ fn assert_failure_metric(metrics: &CapturingMetricsService, reason: &str) {
         .get_metrics()
         .iter()
         .any(|metric| metric.name == METRIC_VERIFICATION_SUCCESS));
+}
+
+#[tokio::test]
+async fn provider_signature_for_a_different_profile_is_not_stored() {
+    let chat_id = "chat-mismatched-profile";
+    let repository = RecordingRepository::default();
+    let (service, provider, metrics) = provider_service(
+        chat_id,
+        FetchBehavior::WrongProfile,
+        Arc::new(repository.clone()),
+    )
+    .await;
+
+    let result = service
+        .store_stream_chat_signature_from_provider(owner(), chat_id)
+        .await;
+
+    assert!(result.is_err());
+    assert!(repository.stored().is_empty());
+    assert_eq!(
+        provider.inner.unpinned_chat_ids(),
+        vec![chat_id.to_string()]
+    );
+    assert_failure_metric(&metrics, REASON_INFERENCE_ERROR);
 }
 
 #[tokio::test]

@@ -93,6 +93,130 @@ pub(super) fn strip_encryption_headers(
     }
 }
 
+/// Stores the provider's signature of `id` before the response is returned, so a client
+/// that fetches it as soon as it has the response finds it. The usage record
+/// waits for it. The store runs as its own task, with the caller's key and the request's
+/// ids, and is awaited: it finishes if the client leaves first. The provider fetch is
+/// bounded like the end of a stream, and a store that runs out of time releases the
+/// routing pin it had taken.
+async fn store_provider_signature_before_response(
+    attestation_service: Arc<dyn services::attestation::ports::AttestationServiceTrait>,
+    owner: services::attestation::SignatureOwner,
+    id: String,
+    operation: &'static str,
+) -> bool {
+    if id.trim().is_empty() {
+        return false;
+    }
+
+    let ticket = services::usage_sink::expect_signature(owner.organization_id, &id);
+    let store = async move {
+        let _ticket = ticket;
+        let outcome = tokio::time::timeout(
+            SIGNATURE_STORE_TIMEOUT,
+            attestation_service.store_stream_chat_signature_from_provider(owner, &id),
+        )
+        .await;
+        match outcome {
+            Ok(Ok(())) => return true,
+            Ok(Err(error)) => tracing::warn!(
+                operation,
+                error_kind = error.kind(),
+                "Provider signature storage failed"
+            ),
+            Err(_elapsed) => {
+                tracing::warn!(
+                    operation,
+                    error_kind = "signature_store_timeout",
+                    "Provider signature storage failed"
+                );
+                // A timeout cancels the store before it releases the routing pin.
+                attestation_service.release_chat_signature_pin(&id).await;
+            }
+        }
+        false
+    };
+    let stored = inference_providers::tracing_context::spawn_with_tracing_context(
+        services::caller_credential::with_carried(
+            services::caller_credential::current_caller_credential(),
+            services::request_id::current_request_id(),
+            store,
+        ),
+    );
+    stored.await.unwrap_or_else(|_| {
+        tracing::error!(operation, "Provider signature task failed");
+        false
+    })
+}
+
+/// Plaintext non-chat responses need not carry a provider id. Sign the
+/// exact bytes returned to the caller under the server-issued Inference-Id.
+async fn gateway_json_response(
+    state: &AppState,
+    api_key: &AuthenticatedApiKey,
+    request_hash: String,
+    bytes: Bytes,
+) -> Response {
+    let stored = if let Some(id) = services::request_id::current_request_id() {
+        let response_hash = hex::encode(Sha256::digest(&bytes));
+        let id = id.to_string();
+
+        // The Gateway receipt uses Inference-Id even when the provider returned its own ID.
+        services::usage_sink::note_served_chat(&id);
+        let write = state.attestation_service.store_response_signature(
+            api_key.signature_owner(),
+            &id,
+            request_hash,
+            response_hash,
+        );
+        matches!(
+            tokio::time::timeout(SIGNATURE_STORE_TIMEOUT, write).await,
+            Ok(Ok(()))
+        )
+    } else {
+        false
+    };
+
+    let mut response = ([(header::CONTENT_TYPE, "application/json")], bytes).into_response();
+    if !stored {
+        tracing::warn!("Gateway receipt unavailable");
+        response.headers_mut().insert(
+            "x-receipt-status",
+            header::HeaderValue::from_static("unavailable"),
+        );
+    }
+    response
+}
+
+async fn gateway_serialized_response(
+    state: &AppState,
+    api_key: &AuthenticatedApiKey,
+    request_hash: String,
+    response: &impl serde::Serialize,
+) -> Response {
+    match serde_json::to_vec(response) {
+        Ok(bytes) => gateway_json_response(state, api_key, request_hash, bytes.into()).await,
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+fn receipt_response(
+    headers: &crate::routes::common::EncryptionHeaders,
+    stored: bool,
+) -> axum::http::response::Builder {
+    let response = Response::builder();
+    if !stored
+        && matches!(
+            headers.signing_algo.as_deref(),
+            Some("ml-dsa-65" | "ml-dsa-87")
+        )
+    {
+        response.header("x-receipt-status", "unavailable")
+    } else {
+        response
+    }
+}
+
 /// Insert validated E2EE headers into a provider `extra` HashMap.
 fn insert_encryption_headers(
     encryption_headers: &crate::routes::common::EncryptionHeaders,

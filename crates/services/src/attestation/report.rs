@@ -2,7 +2,10 @@ use std::sync::Arc;
 
 use rand_core::{OsRng, RngCore};
 
-use super::{models::AttestationReport, AttestationError, AttestationService, GatewayQuoteInput};
+use super::{
+    models::AttestationReport, AttestationError, AttestationService, GatewayProfile,
+    GatewayQuoteInput,
+};
 use crate::metrics::consts::{
     get_environment, METRIC_ATTESTATION_REPORT_CACHE, TAG_ENVIRONMENT, TAG_RESULT,
 };
@@ -99,9 +102,12 @@ fn normalize_signing_algo(signing_algo: Option<&str>) -> Result<Option<String>, 
     };
     let algo = algo.to_lowercase();
 
-    if algo != "ecdsa" && algo != "ed25519" {
+    if !matches!(
+        algo.as_str(),
+        "ecdsa" | "ed25519" | "ml-dsa-65" | "ml-dsa-87"
+    ) {
         return Err(AttestationError::InvalidParameter(format!(
-            "Invalid signing algorithm: {algo}, must be 'ecdsa' or 'ed25519'"
+            "Invalid signing algorithm: {algo}"
         )));
     }
 
@@ -131,9 +137,15 @@ impl AttestationService {
         };
         let env_tag = format!("{TAG_ENVIRONMENT}:{}", get_environment());
         let signing_algo = normalize_signing_algo(signing_algo.as_deref())?;
-        if ephemeral && nonce.is_none() {
+        let profile = signing_algo.as_deref().and_then(GatewayProfile::parse);
+        if profile.is_some() && model.is_some() && !ephemeral {
             return Err(AttestationError::InvalidParameter(
-                "Ephemeral attestation requires a caller nonce".to_string(),
+                "ML-DSA requires ephemeral model attestation".to_string(),
+            ));
+        }
+        if (ephemeral || profile.is_some()) && nonce.is_none() {
+            return Err(AttestationError::InvalidParameter(
+                "Ephemeral and ML-DSA attestation require a caller nonce".to_string(),
             ));
         }
 
@@ -203,21 +215,18 @@ impl AttestationService {
             let algo = signing_algo
                 .as_deref()
                 .unwrap_or(DEFAULT_GATEWAY_SIGNING_ALGO)
-                .to_string();
-
+                .to_owned();
             let signing_address_to_use = self.get_signing_address_hex(&algo)?;
-            let signing_address_clean = signing_address_to_use
-                .strip_prefix("0x")
-                .unwrap_or(&signing_address_to_use);
-            let signing_address_bytes = hex::decode(signing_address_clean).map_err(|e| {
-                tracing::error!("Failed to decode signing address hex string: {}", e);
-                AttestationError::InvalidParameter(format!("Invalid signing address format: {e}"))
-            })?;
-            let signing_address_for_report = if signing_address_bytes.len() > 32 {
-                signing_address_bytes[..32].to_vec()
-            } else {
-                signing_address_bytes
-            };
+            if model.is_none()
+                && profile.is_some()
+                && signing_address
+                    .as_deref()
+                    .is_some_and(|a| a != signing_address_to_use)
+            {
+                return Err(AttestationError::InvalidParameter(
+                    "Gateway signing address mismatch".into(),
+                ));
+            }
 
             let (tls_fingerprint, tls_certificate) = if include_tls_fingerprint {
                 let snapshot = tls_snapshot.ok_or_else(|| {
@@ -233,21 +242,29 @@ impl AttestationService {
                 (None, None)
             };
 
-            let mut report_data = vec![0u8; 64];
-            if let Some(ref fp_hex) = tls_fingerprint {
-                use sha2::Digest;
-                let fp_bytes = hex::decode(fp_hex).map_err(|e| {
-                    AttestationError::InternalError(format!("bad cert fingerprint hex: {e}"))
-                })?;
-                let mut hasher = sha2::Sha256::new();
-                hasher.update(&signing_address_for_report);
-                hasher.update(&fp_bytes);
-                report_data[..32].copy_from_slice(&hasher.finalize());
+            let fp = tls_fingerprint
+                .as_deref()
+                .map(hex::decode)
+                .transpose()
+                .map_err(|_| AttestationError::InternalError("Invalid TLS fingerprint".into()))?;
+            let (report_data, signing_public_key) = if let Some(profile) = profile {
+                let public = self.gateway_keys()?.public(profile);
+                let data = profile.report_data(&public, &nonce_bytes, fp.as_deref());
+                (data, Some(hex::encode(public)))
             } else {
-                report_data[..signing_address_for_report.len()]
-                    .copy_from_slice(&signing_address_for_report);
-            }
-            report_data[32..64].copy_from_slice(&nonce_bytes);
+                use sha2::{Digest, Sha256};
+                let address = self.get_signing_address(&algo)?;
+                let mut data = vec![0u8; 64];
+                if let Some(fp) = fp {
+                    data[..32].copy_from_slice(
+                        &Sha256::new_with_prefix(address).chain_update(fp).finalize(),
+                    );
+                } else {
+                    data[..address.len()].copy_from_slice(&address);
+                }
+                data[32..].copy_from_slice(&nonce_bytes);
+                (data, None)
+            };
 
             // Run model-attestation fetch and gateway TDX-quote generation concurrently.
             // These are independent: the model fetch is an outbound HTTP call to the
@@ -264,7 +281,7 @@ impl AttestationService {
                                     signing_algo.unwrap_or_else(|| "ecdsa".to_string()),
                                     nonce_for_ephemeral.ok_or_else(|| {
                                         AttestationError::InvalidParameter(
-                                            "Ephemeral attestation requires a caller nonce"
+                                            "Ephemeral and ML-DSA attestation require a caller nonce"
                                                 .to_string(),
                                         )
                                     })?,
@@ -306,8 +323,9 @@ impl AttestationService {
                         tls_cert_fingerprint: tls_fingerprint.clone(),
                     });
 
-            let (model_attestations, gateway_attestation) =
+            let (model_attestations, mut gateway_attestation) =
                 tokio::try_join!(model_fut, gateway_fut)?;
+            gateway_attestation.signing_public_key = signing_public_key;
 
             Ok(AttestationReport {
                 gateway_attestation,

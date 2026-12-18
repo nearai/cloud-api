@@ -53,8 +53,20 @@ impl ReportQuery {
         }
     }
 
-    pub(super) fn ephemeral_lookup(model: String, key: &str) -> Self {
-        let mut query = if key.len() == 128 {
+    pub(super) fn ephemeral_lookup(model: String, key: &str) -> Result<Self, AttestationError> {
+        let mut query = if key.len() == 130 {
+            // A PQ pin identifies both keys. Compare the digest locally after discovery.
+            let algorithm = match key.get(..2) {
+                Some("03") => "ml-dsa-65",
+                Some("04") => "ml-dsa-87",
+                _ => {
+                    return Err(AttestationError::FetchError(
+                        "Unsupported bundle prefix".into(),
+                    ))
+                }
+            };
+            Self::new(model, Some(algorithm.into()), None, None, false)
+        } else if key.len() == 128 {
             let mut query = Self::new(model, Some("ecdsa".into()), None, None, false);
             query.signing_public_key = Some(key.to_owned());
             query
@@ -69,7 +81,7 @@ impl ReportQuery {
         };
         query.key_mode = Some("ephemeral");
 
-        query
+        Ok(query)
     }
 
     pub(super) fn ephemeral(
@@ -180,7 +192,7 @@ impl Fleet {
         key: &str,
     ) -> Result<(), AttestationError> {
         self.collect_reports(
-            ReportQuery::ephemeral_lookup(model.to_owned(), key),
+            ReportQuery::ephemeral_lookup(model.to_owned(), key)?,
             Some(key),
         )
         .await

@@ -398,6 +398,7 @@ fn billing(usage: &std::rc::Rc<ScriptedUsage>, inference_type: InferenceType) ->
         attestation_service: Arc::new(crate::test_utils::MockAttestationService),
         inference_id: ticket.request_id(),
         ticket: Some(ticket),
+        gateway_profile: None,
         request_hash: "synthetic-request-hash".into(),
         organization_id: crate::usage_sink::test_support::ORG,
         workspace_id: Uuid::new_v4(),

@@ -305,6 +305,17 @@ pub(super) async fn completions_inner(
             }
         };
 
+    if api_key.gateway_profile.is_some() && !legacy_gateway_signature_enabled {
+        return (
+            StatusCode::BAD_REQUEST,
+            ResponseJson(ErrorResponse::new(
+                "Gateway signing is unsupported for this model".into(),
+                "invalid_request_error".into(),
+            )),
+        )
+            .into_response();
+    }
+
     let mut service_request = convert_text_request_to_service(
         &request,
         prompt,

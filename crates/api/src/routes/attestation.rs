@@ -7,7 +7,7 @@
 //! | Route                           | Auth    | Rationale |
 //! |---------------------------------|---------|-----------|
 //! | `GET /v1/attestation/report`    | Optional API key | Public so a client can verify the gateway before it sends a credential. Anonymous callers see listed models only; a key that is sent is validated, and its organization decides whether an unlisted model resolves. Anonymous requests can collect fresh evidence (a nonce or a report-cache miss), so only `ANONYMOUS_REPORT_CONCURRENCY` of them run at once per instance (429 beyond that). Retrieval is not billed and never creates usage records. |
-//! | `GET /v1/signature/{chat_id}`   | API key | Requires a valid API key, then looks up the response ID among all stored signatures, whichever organization or workspace created them (including signatures stored before owners were recorded), so any key holder can verify a response. Only the `STREAM_DISCONNECTED` answer for a missing signature is scoped to the key's organization and workspace; cloud-platform decides it from the key, and a cloud-platform failure is a 5xx, not 404. |
+//! | `GET /v1/signature/{chat_id}`   | API key | Stored signatures are visible across workspaces in the calling organization. A disconnect is visible only in the calling workspace. |
 //! | `GET /v1/attestation/ita-token` | Public  | Deliberate exception — see `build_public_attestation_routes`. Listed models only. |
 //! | `GET /v1/attestation/pins` | Public | Deliberate exception — see `build_public_attestation_routes`. |
 
@@ -161,15 +161,19 @@ mod tests {
     }
 
     #[test]
+    fn allow_pq_receipt_lookup() {
+        for algo in ["ml-dsa-65", "ml-dsa-87"] {
+            assert!(validate_signing_algo(Some(algo)).is_ok());
+        }
+    }
+
+    #[test]
     fn invalid_signature_algorithm_is_rejected_before_lookup() {
         let (status, ResponseJson(body)) =
             validate_signing_algo(Some("rsa")).expect_err("rsa must be rejected");
 
         assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(
-            body.error.message,
-            "Invalid signing algorithm: rsa, must be 'ecdsa' or 'ed25519'"
-        );
+        assert_eq!(body.error.message, "Invalid signing algorithm: rsa");
         assert_eq!(body.error.r#type, "invalid_request_error");
         assert_eq!(body.error.param.as_deref(), Some("signing_algo"));
         assert_eq!(body.error.code, None);

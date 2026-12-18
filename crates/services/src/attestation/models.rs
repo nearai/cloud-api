@@ -89,11 +89,10 @@ pub enum SignatureLookupResult {
 /// Which key produced a stored chat signature.
 ///
 /// The two kinds sign different payloads:
-/// - [`SignatureKind::ProviderTee`]: signed inside the model-serving TEE over
-///   `"{model_id}:{request_hash}:{response_hash}"` (the provider's canonical
-///   text), covering the exact bytes the model backend emitted.
+/// - [`SignatureKind::ProviderTee`]: the model signs a classical hash pair
+///   with the model ID or a versioned ML-DSA receipt covering the encrypted bodies.
 /// - [`SignatureKind::Gateway`]: signed by the cloud-api gateway TEE over
-///   `"{request_hash}:{response_hash}"`, covering the exact bytes the client
+///   the body digest pair (also bound to the response ID for ML-DSA), covering the exact bytes the client
 ///   received. Used when the gateway rewrites the stream (usage accounting or
 ///   stripping, redaction), so the provider's byte-exact signature can no
 ///   longer match, and for attested providers without per-response signatures.
@@ -130,12 +129,12 @@ impl SignatureKind {
 /// The organization and workspace of the API key that created a signature.
 ///
 /// Taken only from the authenticated API key, never from request content.
-/// Every signature write stores it, and only that owner may replace a stored
-/// signature. Reads are not restricted to it: any API key can verify a stored
-/// signature, including rows stored before the owner was recorded. It is kept
-/// separate from [`ChatSignature`], which is returned to customers.
+/// Stored signatures are read within the caller's organization. Ownership
+/// stays separate from [`ChatSignature`], which is returned to customers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SignatureOwner {
+    /// Explicit selection for gateway receipts only. Provider receipts keep their own signer.
+    pub gateway_profile: Option<super::GatewayProfile>,
     pub organization_id: uuid::Uuid,
     pub workspace_id: uuid::Uuid,
 }
@@ -183,7 +182,10 @@ pub struct VpcInfo {
 pub struct DstackCpuQuote {
     /// The signing address used for the attestation
     pub signing_address: String,
-    /// The signing algorithm used for the attestation (ecdsa or ed25519)
+    /// Encoded ML-DSA verification key, present only for PQ gateway quotes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signing_public_key: Option<String>,
+    /// Algorithm used for the gateway attestation.
     pub signing_algo: String,
     /// The attestation quote in hexadecimal format
     pub intel_quote: String,
@@ -200,7 +202,7 @@ pub struct DstackCpuQuote {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vpc: Option<VpcInfo>,
     /// SHA-256 hash of the TLS certificate's SPKI, if requested.
-    /// When present, report_data[..32] = SHA256(signing_address_bytes || cert_fingerprint_bytes).
+    /// Classical quotes bind this in the first half. ML-DSA binds it in the full digest.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tls_cert_fingerprint: Option<String>,
 }
@@ -217,6 +219,7 @@ impl DstackCpuQuote {
     ) -> Self {
         Self {
             signing_address,
+            signing_public_key: None,
             signing_algo,
             intel_quote: quote.quote,
             event_log: quote.event_log,

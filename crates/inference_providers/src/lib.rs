@@ -473,6 +473,20 @@ fn validate_v4_outer_metadata_field(key: &str, value: &serde_json::Value) -> Res
     }
 }
 
+/// Extract the lookup identifier without reserializing the encrypted body.
+pub fn v4_receipt_id(raw: &[u8]) -> Result<String, String> {
+    #[derive(serde::Deserialize)]
+    struct ReceiptId {
+        id: String,
+    }
+
+    serde_json::from_slice::<ReceiptId>(raw)
+        .ok()
+        .map(|receipt| receipt.id)
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(|| "Missing v4 receipt identifier".to_string())
+}
+
 /// Validate an E2EE v4 non-streaming JSON response envelope against the outer
 /// field allowlist and require a non-empty hex `encrypted_response`.
 pub fn validate_v4_json_envelope(

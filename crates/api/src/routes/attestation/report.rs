@@ -32,13 +32,14 @@ const ANONYMOUS_REPORT_RETRY_AFTER_SECS: u32 = 1;
 #[derive(Debug, Serialize, Deserialize, ToSchema, IntoParams)]
 pub struct AttestationQuery {
     pub model: Option<String>,
+    /// Select ml-dsa-65 or ml-dsa-87 for the gateway alone or with ephemeral model keys.
     pub signing_algo: Option<String>,
     pub nonce: Option<String>,
     pub signing_address: Option<String>,
-    /// Request a process-scoped model key (NEAR Ed25519 or ECDSA).
+    /// Request a process-scoped model key.
     pub key_mode: Option<String>,
     /// Include the TLS certificate SPKI fingerprint in the report-data binding.
-    /// Defaults to false; when true, report_data[..32] = SHA256(signing_address || tls_cert_fingerprint).
+    /// Include the verified TLS fingerprint in the gateway binding. Defaults to false.
     pub include_tls_fingerprint: Option<bool>,
     /// Restrict the report to a specific provider.
     /// Accepted values: `near` (NEAR AI's own TEE fleet), `chutes`, or `tinfoil` (attested third-party sources).
@@ -74,14 +75,18 @@ pub struct VpcInfo {
 pub struct DstackCpuQuote {
     /// The signing address used for the attestation
     pub signing_address: String,
-    /// The signing algorithm used for the attestation (ecdsa or ed25519)
+    /// Encoded ML-DSA verification key, present only for PQ gateway quotes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signing_public_key: Option<String>,
+    /// Algorithm used for the gateway attestation.
     pub signing_algo: String,
     /// The attestation quote in hexadecimal format
     pub intel_quote: String,
     /// The event log associated with the quote
     pub event_log: String,
-    /// Value bound into the quote. Its final 32 bytes contain the request nonce.
-    /// With `include_tls_fingerprint=true`, its first 32 bytes are
+    /// ML-DSA binds the entire key, TLS flag, optional fingerprint and nonce with SHA-512.
+    /// Classical quotes store the nonce in the final 32 bytes.
+    /// For classical quotes with TLS binding, the first 32 bytes are
     /// SHA-256(signing_address || tls_cert_fingerprint).
     pub report_data: String,
     /// The nonce used in the attestation request
@@ -100,6 +105,7 @@ impl From<services::attestation::models::DstackCpuQuote> for DstackCpuQuote {
     fn from(quote: services::attestation::models::DstackCpuQuote) -> Self {
         Self {
             signing_address: quote.signing_address,
+            signing_public_key: quote.signing_public_key,
             signing_algo: quote.signing_algo,
             intel_quote: quote.intel_quote,
             event_log: quote.event_log,
@@ -244,13 +250,13 @@ pub async fn get_attestation_report(
             .unwrap_or("ecdsa")
             .to_ascii_lowercase();
         let valid = mode == "ephemeral"
-            && matches!(signing_algo.as_str(), "ed25519" | "ecdsa")
+            && matches!(signing_algo.as_str(), "ed25519" | "ecdsa" | "ml-dsa-65" | "ml-dsa-87")
             && matches!(provider_filter, None | Some(ProviderFilter::Near))
             && !params.include_tls_fingerprint.unwrap_or(false);
         let (Some(model), Some(nonce), true) = (params.model, params.nonce, valid) else {
             return Err(error_response(
                 StatusCode::BAD_REQUEST,
-                "Ephemeral attestation requires a model, caller nonce, ed25519 or ecdsa, provider near, and no TLS fingerprint"
+                "Ephemeral attestation requires a model, caller nonce, supported signing algorithm, provider near, and no TLS fingerprint"
                     .to_string(),
                 "invalid_request_error",
                 Some("key_mode"),

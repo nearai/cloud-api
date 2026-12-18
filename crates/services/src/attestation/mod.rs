@@ -7,6 +7,8 @@ pub mod chutes_pins;
 pub mod chutes_pins_view;
 pub(crate) mod dstack_snp;
 mod environment;
+mod gateway_pq;
+pub use gateway_pq::GatewayProfile;
 mod gateway_quote;
 mod gateway_signatures;
 pub mod ita;
@@ -77,6 +79,7 @@ pub struct AttestationService {
     pub metrics_service: Arc<dyn MetricsServiceTrait>,
     pub vpc_info: Option<VpcInfo>,
     pub tls_cert_fingerprint: TlsCertTracker,
+    gateway_pq: Option<gateway_pq::GatewayKeys>,
     ed25519_signing_key: Arc<SigningKey>,
     ed25519_verifying_key: Arc<VerifyingKey>,
     ecdsa_signing_key: Arc<EcdsaSigningKey>,

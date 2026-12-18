@@ -262,6 +262,7 @@ where
         }
 
         let owner = crate::attestation::SignatureOwner {
+            gateway_profile: None,
             organization_id,
             workspace_id: self.workspace_id,
         };
@@ -727,8 +728,8 @@ where
                                 }
                                 Some(inference_providers::V4SseFrameKind::Event) | None => {}
                             }
-                            // Track chat_id for attestation (updated on each chunk).
-                            if !chat_chunk.id.is_empty() {
+                            // Finalize and release the same ID that owns the routing pin.
+                            if self.last_chat_id.is_none() && !chat_chunk.id.trim().is_empty() {
                                 self.last_chat_id = Some(chat_chunk.id.clone());
                             }
 
@@ -2735,6 +2736,7 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
             let chat_id = response_with_bytes.response.id.clone();
             let model_name = model.model_name.clone();
             let owner = crate::attestation::SignatureOwner {
+                gateway_profile: None,
                 organization_id,
                 workspace_id: request.workspace_id,
             };
@@ -2917,6 +2919,12 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
             inference_providers::RerankError::HttpError {
                 status_code,
                 message,
+            } if is_ephemeral_replica_unavailable(status_code, &message) => {
+                ports::CompletionError::ProviderError { status_code, message }
+            }
+            inference_providers::RerankError::HttpError {
+                status_code,
+                message,
             } => match status_code {
                 401 | 403 => ports::CompletionError::ProviderError {
                     status_code: 500,
@@ -2964,6 +2972,15 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
                 }
                 inference_providers::EmbeddingError::E2eeReplay(msg) => {
                     ports::CompletionError::E2eeReplay(msg)
+                }
+                inference_providers::EmbeddingError::HttpError {
+                    status_code,
+                    message,
+                } if is_ephemeral_replica_unavailable(status_code, &message) => {
+                    ports::CompletionError::ProviderError {
+                        status_code,
+                        message,
+                    }
                 }
                 inference_providers::EmbeddingError::HttpError {
                     status_code,
@@ -3081,6 +3098,12 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
             }
             inference_providers::ScoreError::E2eeReplay(msg) => {
                 ports::CompletionError::E2eeReplay(msg)
+            }
+            inference_providers::ScoreError::HttpError {
+                status_code,
+                message,
+            } if is_ephemeral_replica_unavailable(status_code, &message) => {
+                ports::CompletionError::ProviderError { status_code, message }
             }
             inference_providers::ScoreError::HttpError {
                 status_code,
@@ -6613,12 +6636,17 @@ mod tests {
         let attestation = Arc::new(SpyAttestationService::new());
         let mut stream = terminal_test_stream(vec![
             Ok(v4_sse_chunk(
-                "chat-v4-ok",
+                "  ",
                 inference_providers::V4SseFrameKind::Event,
                 None,
             )),
             Ok(v4_sse_chunk(
                 "chat-v4-ok",
+                inference_providers::V4SseFrameKind::Event,
+                None,
+            )),
+            Ok(v4_sse_chunk(
+                "later-id",
                 inference_providers::V4SseFrameKind::End,
                 Some(TokenUsage::new(5, 3)),
             )),

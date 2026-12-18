@@ -1,11 +1,8 @@
 //! Chat-signature reads, served by cloud-platform's
 //! `GET /v1/internal/chat-signatures/{chat_id}` when the client is configured.
 //!
-//! A stored signature can be read by any API key, whichever workspace stored
-//! it, so that a response can be verified cryptographically by anyone holding
-//! its id. Signatures stored before owners were recorded are readable too.
-//! cloud-platform returns stored signatures the same way, and the local
-//! repository read is not filtered by owner either.
+//! The caller's API key scopes stored signature lookups to its organization.
+//! A key from another workspace in the same organization can read the signature.
 //!
 //! The read is sent with the caller's own key ([`with_caller_credential`]),
 //! never the service key, and fails when no caller key is in scope.
@@ -387,9 +384,8 @@ mod tests {
         assert!(matches!(error, AttestationError::SignatureNotFound(_)));
     }
 
-    /// A found answer is used whatever else the body says, including an
-    /// `owner_scoped` flag of either value: stored signatures are readable by
-    /// any caller, so the flag gates nothing.
+    /// The lookup already applied the caller's access scope. An optional
+    /// `owner_scoped` field does not change how the client decodes the answer.
     #[tokio::test]
     async fn a_found_answer_is_used_whatever_its_scope_flag() {
         for owner_scoped in [None, Some(false), Some(true)] {
@@ -428,6 +424,7 @@ mod tests {
 
     fn owner() -> SignatureOwner {
         SignatureOwner {
+            gateway_profile: None,
             organization_id: uuid::Uuid::new_v4(),
             workspace_id: uuid::Uuid::new_v4(),
         }

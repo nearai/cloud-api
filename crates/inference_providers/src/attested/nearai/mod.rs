@@ -321,8 +321,7 @@ pub(crate) mod encryption_headers {
     /// Key for client public key (x-client-pub-key header)
     pub const CLIENT_PUB_KEY: &str = "x_client_pub_key";
     /// Key for model public key (x-model-pub-key header)
-    /// Note: This is not forwarded to vllm-proxy (vllm-proxy doesn't accept it),
-    /// but kept here for consistency with other encryption header constants
+    /// Forward this pin only when the model must verify an ephemeral key.
     pub const MODEL_PUB_KEY: &str = "x_model_pub_key";
     /// Key for encryption version (x-encryption-version header)
     pub const ENCRYPTION_VERSION: &str = "x_encryption_version";
@@ -1235,6 +1234,39 @@ impl Provider {
 /// Network/IO helpers (rotation-SNI fallback + request header prep), owned by
 /// Fleet. Moved off Provider in step 4c.
 impl Fleet {
+    fn track_ephemeral_receipt(
+        &self,
+        headers: &reqwest::header::HeaderMap,
+        id: &str,
+        index: Option<usize>,
+    ) -> Result<(), CompletionError> {
+        if !ephemeral::requested(headers) {
+            return Ok(());
+        }
+        if id.trim().is_empty() {
+            if ephemeral::pq_requested(headers) {
+                return Ok(());
+            }
+            return Err(CompletionError::InvalidResponse(
+                "Missing v4 receipt identifier".into(),
+            ));
+        }
+
+        let algorithm = ephemeral::ReceiptAlgorithm::from_headers(headers)?;
+        self.ephemeral_receipts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.to_owned(), algorithm);
+        if let Some(index) = index {
+            self.signature_rotation
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(id.to_owned(), index as u64);
+        }
+
+        Ok(())
+    }
+
     /// Dispatch a non-chat request (images, score, rerank, embeddings) with
     /// model-key pinning, stale TLS client eviction + single re-verify retry,
     /// and pre-execution 429/503 sibling failover.
@@ -1470,8 +1502,7 @@ impl Fleet {
             }
         }
 
-        // Capture x_model_pub_key for backend affinity, but do not forward it
-        // to vllm-proxy or leave it in the serialized request body.
+        // Retain the routing pin for affinity and ephemeral header forwarding.
         let pinned_pub_key = extra
             .remove(encryption_headers::MODEL_PUB_KEY)
             .and_then(|value| value.as_str().map(str::to_string));
@@ -3278,14 +3309,19 @@ impl InferenceProvider for Fleet {
 
         // Parse the response from the raw bytes
         let image_response: ImageGenerationResponse = if is_v4 {
-            crate::parse_v4_image_generation_response(&raw_bytes).map_err(to_image_gen_error)?
+            crate::models::parse_v4_image_generation_with_receipt(
+                &raw_bytes,
+                ephemeral::pq_requested(&headers),
+            )
+            .map_err(to_image_gen_error)?
         } else {
             serde_json::from_slice(&raw_bytes).map_err(to_image_gen_error)?
         };
 
-        // Record the serving backend index so signature lookup hits the exact
-        // replica that signed this image response.
-        if let Some(index) = served_index {
+        if ephemeral::requested(&headers) {
+            self.track_ephemeral_receipt(&headers, &image_response.id, served_index)
+                .map_err(to_image_gen_error)?;
+        } else if let Some(index) = served_index {
             if !image_response.id.is_empty() {
                 self.signature_rotation
                     .lock()
@@ -3531,7 +3567,7 @@ impl InferenceProvider for Fleet {
             Some(raw) => raw,
             None => bytes::Bytes::from(serde_json::to_vec(&params).map_err(to_score_error)?),
         };
-        let (response, _) = self
+        let (response, served_index) = self
             .send_non_chat_pinned(
                 "/v1/score",
                 &headers,
@@ -3555,10 +3591,16 @@ impl InferenceProvider for Fleet {
 
         let raw_bytes = response.bytes().await.map_err(to_score_error)?.to_vec();
         let mut score_response: ScoreResponse = if is_v4 {
-            crate::parse_v4_score_response(&raw_bytes).map_err(to_score_error)?
+            crate::models::parse_v4_score_with_receipt(
+                &raw_bytes,
+                ephemeral::pq_requested(&headers),
+            )
+            .map_err(to_score_error)?
         } else {
             serde_json::from_slice(&raw_bytes).map_err(to_score_error)?
         };
+        self.track_ephemeral_receipt(&headers, &score_response.id, served_index)
+            .map_err(to_score_error)?;
         score_response.raw_bytes = Some(raw_bytes);
         Ok(score_response)
     }
@@ -3577,7 +3619,7 @@ impl InferenceProvider for Fleet {
             Some(raw) => raw,
             None => bytes::Bytes::from(serde_json::to_vec(&params).map_err(to_rerank_error)?),
         };
-        let (response, _) = self
+        let (response, served_index) = self
             .send_non_chat_pinned(
                 "/v1/rerank",
                 &headers,
@@ -3605,6 +3647,8 @@ impl InferenceProvider for Fleet {
         } else {
             serde_json::from_slice(&raw_bytes).map_err(to_rerank_error)?
         };
+        self.track_ephemeral_receipt(&headers, &rerank_response.id, served_index)
+            .map_err(to_rerank_error)?;
         rerank_response.raw_bytes = Some(raw_bytes);
         Ok(rerank_response)
     }
@@ -3619,7 +3663,7 @@ impl InferenceProvider for Fleet {
         let pinned_pub_key = self.prepare_encryption_headers(&mut headers, &mut extra);
         let is_v4 = headers_are_e2ee_v4(&headers);
         let routing_seed = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&body));
-        let (response, _) = self
+        let (response, served_index) = self
             .send_non_chat_pinned(
                 "/v1/embeddings",
                 &headers,
@@ -3644,6 +3688,15 @@ impl InferenceProvider for Fleet {
         let raw_bytes = response.bytes().await.map_err(to_embedding_error)?;
         if is_v4 {
             crate::validate_v4_json_envelope(&raw_bytes).map_err(to_embedding_error)?;
+        }
+        if ephemeral::requested(&headers) {
+            let id = match crate::v4_receipt_id(&raw_bytes) {
+                Ok(id) => id,
+                Err(_) if ephemeral::pq_requested(&headers) => return Ok(raw_bytes),
+                Err(error) => return Err(to_embedding_error(error)),
+            };
+            self.track_ephemeral_receipt(&headers, &id, served_index)
+                .map_err(to_embedding_error)?;
         }
         Ok(raw_bytes)
     }

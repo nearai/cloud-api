@@ -230,6 +230,7 @@ impl Admission {
             Ok(AdmitOutcome::Allowed {
                 allowed,
                 long_context_allowed,
+                contract_version,
             }) => {
                 self.count_admit("allowed", None);
                 // A degraded allow holds no concurrency slot: the platform gives it only to
@@ -247,15 +248,10 @@ impl Admission {
                     );
                 }
                 let authenticated = authenticated_from_admit(&allowed, long_context_allowed);
-                Ok((
-                    authenticated,
-                    Arc::new(request_admission(
-                        *allowed,
-                        request_id,
-                        input.family,
-                        input.stream,
-                    )),
-                ))
+                let mut admission =
+                    request_admission(*allowed, request_id, input.family, input.stream);
+                admission.contract_version = contract_version;
+                Ok((authenticated, Arc::new(admission)))
             }
             Ok(AdmitOutcome::Denied { denial, .. }) => {
                 self.count_admit("denied", Some(denial.code));
@@ -613,6 +609,7 @@ fn authenticated_from_admit(
     let mut policy = RequestPolicy::default();
     policy.long_context.disabled_all = !long_context_allowed;
     AuthenticatedApiKey {
+        gateway_profile: None,
         api_key: ApiKey {
             id: ApiKeyId(allowed.api_key_id.0.to_string()),
             key: None,
@@ -697,6 +694,7 @@ fn authenticated_from(grant: Grant) -> Option<Result<AuthenticatedApiKey, AuthRe
         },
     };
     Some(Ok(AuthenticatedApiKey {
+        gateway_profile: None,
         api_key: ApiKey {
             id: ApiKeyId(api_key_id.to_string()),
             key: None,

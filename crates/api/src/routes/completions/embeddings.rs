@@ -126,7 +126,7 @@ pub(super) fn classify_rerank_or_score_provider_error(
 pub async fn embeddings(
     State(app_state): State<AppState>,
     Extension(api_key): Extension<AuthenticatedApiKey>,
-    Extension(_body_hash): Extension<RequestBodyHash>,
+    Extension(body_hash): Extension<RequestBodyHash>,
     headers: header::HeaderMap,
     requested_model: RequestedModel,
     body: Bytes,
@@ -194,7 +194,7 @@ pub async fn embeddings(
     let organization_id = api_key.organization.id.0;
 
     // Extract and validate encryption headers if present
-    let encryption_headers = match crate::routes::common::validate_encryption_headers_with_policy(
+    let encryption_headers = match crate::routes::common::validate_non_chat_v4_encryption_headers(
         &headers,
         app_state.config.min_e2ee_version,
         Some(app_state.metrics_service.as_ref()),
@@ -270,11 +270,23 @@ pub async fn embeddings(
         .await
     {
         Ok(response_bytes) => {
+            let mut stored = true;
             if encryption_headers.is_e2ee_v4() {
                 if let Err(err) =
                     crate::routes::common::require_v4_encrypted_response_bytes(&response_bytes)
                 {
                     return err.into_response();
+                }
+                if encryption_headers.key_mode.is_some() {
+                    let id =
+                        inference_providers::v4_receipt_id(&response_bytes).unwrap_or_default();
+                    stored = store_provider_signature_before_response(
+                        app_state.attestation_service.clone(),
+                        api_key.signature_owner(),
+                        id,
+                        "embeddings",
+                    )
+                    .await;
                 }
             }
             // Minimal deserialization: extract only usage for billing
@@ -352,8 +364,13 @@ pub async fn embeddings(
                     .into_response();
             }
 
+            if api_key.gateway_profile.is_some() {
+                return gateway_json_response(&app_state, &api_key, body_hash.hash, response_bytes)
+                    .await;
+            }
+
             // Return raw response bytes
-            Response::builder()
+            receipt_response(&encryption_headers, stored)
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(response_bytes))
@@ -381,6 +398,14 @@ pub async fn embeddings(
                     status_code,
                     message,
                 } => {
+                    if let Some(response) = super::chat::ephemeral_recovery_response(
+                        status_code,
+                        &message,
+                        &encryption_headers,
+                    ) {
+                        return response;
+                    }
+
                     let classified = classify_provider_error(status_code, message.clone());
                     if classified.0.is_client_error() {
                         tracing::warn!(

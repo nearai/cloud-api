@@ -38,6 +38,7 @@ impl GatewayQuoteCollector for EchoGatewayQuoteCollector {
         input: GatewayQuoteInput,
     ) -> Result<DstackCpuQuote, AttestationError> {
         Ok(DstackCpuQuote {
+            signing_public_key: None,
             signing_address: input.signing_address,
             signing_algo: input.signing_algo,
             intel_quote: "00".to_string(),

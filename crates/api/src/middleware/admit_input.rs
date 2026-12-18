@@ -126,6 +126,8 @@ pub struct AdmitInput {
     /// Whether the body asked for a streamed response (`"stream": true`). Read only to say
     /// where a cancelled request was; it changes nothing the request does.
     pub stream: bool,
+    /// Track the field even in mixed envelopes so they cannot select plaintext signing.
+    pub has_encrypted_request: bool,
 }
 
 /// The fields read from a JSON body: the model, the output cap, the stream flag and what the
@@ -138,6 +140,7 @@ struct ModelHead {
     max_output_tokens: Limit,
     n: Limit,
     stream: bool,
+    has_encrypted_request: bool,
     /// The estimate of the counted fields (`body_requirement`'s rules); `None` for an E2EE v4
     /// envelope.
     tokens: Option<u64>,
@@ -198,6 +201,7 @@ impl<'de> Deserialize<'de> for ModelHead {
                 let mut max_output_tokens = None;
                 let mut n = None;
                 let mut stream = None;
+                let mut has_encrypted_request = false;
                 let mut counter = RequirementCounter::default();
                 while let Some(key) = map.next_key::<HeadKey>()? {
                     match key {
@@ -222,6 +226,8 @@ impl<'de> Deserialize<'de> for ModelHead {
                             once(&mut stream, "stream", map.next_value::<StreamFlag>()?.0)?
                         }
                         HeadKey::Counted(field) => {
+                            has_encrypted_request |=
+                                matches!(field, CountedField::EncryptedRequest);
                             map.next_value_seed(counter.field_seed(field))?
                         }
                         HeadKey::Other => {
@@ -236,6 +242,7 @@ impl<'de> Deserialize<'de> for ModelHead {
                     max_output_tokens: max_output_tokens.unwrap_or(Limit::Absent),
                     n: n.unwrap_or(Limit::Absent),
                     stream: stream.unwrap_or(false),
+                    has_encrypted_request,
                     // Accepted gap: the gateway cannot see the plaintext size of an E2EE v4
                     // request, so it sends no input estimate and admission does not apply
                     // context-length limits to it.
@@ -479,7 +486,7 @@ pub async fn read(
             .to_ascii_lowercase()
             .starts_with("multipart/form-data")
     });
-    let (model, max_tokens, input_tokens_est, stream) = match multipart {
+    let (model, max_tokens, input_tokens_est, stream, has_encrypted_request) = match multipart {
         Some(content_type) => {
             let (model, prompt) = multipart_model(content_type, body).await?;
             // The prompt of an image edit is the form's only text the estimate counts.
@@ -491,7 +498,7 @@ pub async fn read(
                     services::inference_provider_pool::body_requirement(&serde_json::Value::Null)
                 }
             };
-            (model, None, Some(est), false)
+            (model, None, Some(est), false, false)
         }
         None => {
             // The JSON extractor's own wording, in the envelope the routes give it. A
@@ -514,7 +521,13 @@ pub async fn read(
                 Unreadable::new("malformed_body", message)
             })?;
             let max_tokens = head.output_cap(family);
-            (head.model, max_tokens, head.tokens, head.stream)
+            (
+                head.model,
+                max_tokens,
+                head.tokens,
+                head.stream,
+                head.has_encrypted_request,
+            )
         }
     };
     Ok(AdmitInput {
@@ -524,6 +537,7 @@ pub async fn read(
         max_tokens,
         input_tokens_est,
         stream,
+        has_encrypted_request,
     })
 }
 
@@ -815,6 +829,7 @@ mod tests {
             n: _,
             stream: _,
             tokens: _,
+            has_encrypted_request: _,
         } = head;
         let estimate = |body: String| async move {
             read(

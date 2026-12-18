@@ -9,11 +9,9 @@ use inference_providers::ProviderFilter;
 
 #[async_trait]
 pub trait AttestationServiceTrait: Send + Sync {
-    /// Get a stored chat signature by id, whichever workspace stored it, so
-    /// any API key can verify it. When none is stored, the caller's own
-    /// client disconnect (decided by the platform from the caller's key) is
-    /// reported as `STREAM_DISCONNECTED`.
-    /// signing_algo: Optional signing algorithm ("ed25519" or "ecdsa"), defaults to "ecdsa" if None.
+    /// Look up a signature for the caller's organization. A missing signature
+    /// can return `STREAM_DISCONNECTED` only for the caller's own workspace.
+    /// Omitting `signing_algo` selects ECDSA.
     async fn get_chat_signature(
         &self,
         chat_id: &str,
@@ -170,8 +168,7 @@ pub trait AttestationRepository: Send + Sync {
         self.add_chat_signatures(owner, chat_id, signatures).await
     }
 
-    /// The signature stored for `chat_id`, whatever its owner, including rows
-    /// stored before owners were recorded.
+    /// Look up the signature for `chat_id` in the caller's scope.
     async fn get_chat_signature(
         &self,
         chat_id: &str,

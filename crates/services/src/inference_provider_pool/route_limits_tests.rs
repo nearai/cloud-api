@@ -103,3 +103,65 @@ async fn a_native_attempt_past_the_candidates_timeout_ends() {
     );
     drop(installed);
 }
+
+#[tokio::test]
+async fn delayed_stream_id_promotes_once_and_keeps_the_wire_bytes() {
+    use futures::StreamExt;
+    use inference_providers::{SSEEvent, StreamChunk};
+
+    for ids in [vec!["", "  ", "first", "later"], vec!["", "  "]] {
+        let pool = InferenceProviderPool::new(None, Default::default());
+        let provider = Arc::new(MockProvider::new());
+        let pending = UnclaimedStream::new(provider.clone(), "hash".to_owned());
+        let events = ids
+            .iter()
+            .map(|id| {
+                let chunk = json!({
+                    "id": id,
+                    "model": "model",
+                    "object": "chat.completion.chunk",
+                    "choices": [],
+                    "created": 0,
+                });
+
+                Ok(SSEEvent {
+                    raw_bytes: format!("data: {chunk}\n\n").into(),
+                    raw_passthrough: true,
+                    chunk: Some(StreamChunk::Chat(serde_json::from_value(chunk).unwrap())),
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut stream = pending.track(
+            Box::pin(futures::stream::iter(events.clone())),
+            pool.clone(),
+        );
+
+        for event in events {
+            let next = stream.next().await.unwrap().unwrap();
+            assert_eq!(next.raw_bytes, event.unwrap().raw_bytes);
+            assert!(pool.get_provider_by_chat_id("").await.is_none());
+            assert!(pool.get_provider_by_chat_id("  ").await.is_none());
+        }
+
+        assert!(stream.next().await.is_none());
+        if ids.contains(&"first") {
+            assert_eq!(provider.pinned_chat_ids(), vec!["first"]);
+            assert!(pool.get_provider_by_chat_id("first").await.is_some());
+            assert!(pool.get_provider_by_chat_id("later").await.is_none());
+        } else {
+            assert_eq!(provider.pinned_chat_ids(), vec![""]);
+        }
+    }
+}
+
+#[test]
+fn dropping_a_stream_before_an_id_releases_the_pending_request() {
+    let pool = InferenceProviderPool::new(None, Default::default());
+    let provider = Arc::new(MockProvider::new());
+    let pending = UnclaimedStream::new(provider.clone(), "hash".to_owned());
+
+    let stream = pending.track(Box::pin(futures::stream::pending()), pool);
+    drop(stream);
+
+    assert_eq!(provider.pinned_chat_ids(), vec![""]);
+}

@@ -199,7 +199,7 @@ async fn ephemeral_routing_uses_a_matching_report_despite_an_unrelated_failure()
         .mount(&server)
         .await;
     let (provider, client, parts) = harness(&server);
-    let lookup = ReportQuery::ephemeral_lookup("test/model".into(), &key);
+    let lookup = ReportQuery::ephemeral_lookup("test/model".into(), &key).unwrap();
 
     let reports = provider
         .fleet
@@ -210,7 +210,7 @@ async fn ephemeral_routing_uses_a_matching_report_despite_an_unrelated_failure()
     assert_eq!(reports[0]["signing_public_key"], key);
 
     let other_key = "cd".repeat(32);
-    let other_lookup = ReportQuery::ephemeral_lookup("test/model".into(), &other_key);
+    let other_lookup = ReportQuery::ephemeral_lookup("test/model".into(), &other_key).unwrap();
     let result = provider
         .fleet
         .collect_indexed_reports(&parts, &client, &client, &other_lookup, Some(&other_key))

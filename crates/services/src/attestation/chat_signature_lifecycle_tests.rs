@@ -36,6 +36,7 @@ pub(super) type StoredRow = (Option<SignatureOwner>, String, ChatSignature);
 /// The workspace the tests sign for.
 pub(super) fn owner() -> SignatureOwner {
     SignatureOwner {
+        gateway_profile: None,
         organization_id: Uuid::from_u128(1),
         workspace_id: Uuid::from_u128(2),
     }
@@ -44,6 +45,7 @@ pub(super) fn owner() -> SignatureOwner {
 /// A workspace that did not produce the signature.
 fn other_owner() -> SignatureOwner {
     SignatureOwner {
+        gateway_profile: None,
         organization_id: Uuid::from_u128(3),
         workspace_id: Uuid::from_u128(4),
     }
@@ -244,8 +246,13 @@ pub(super) fn lifecycle_service(
     repository: Arc<dyn AttestationRepository + Send + Sync>,
     pool: Arc<InferenceProviderPool>,
 ) -> AttestationService {
-    let (ed25519_signing_key, ed25519_verifying_key, ecdsa_signing_key, ecdsa_verifying_key) =
-        AttestationService::generate_ephemeral_signing_keys().expect("ephemeral test keys");
+    let (
+        ed25519_signing_key,
+        ed25519_verifying_key,
+        ecdsa_signing_key,
+        ecdsa_verifying_key,
+        gateway_pq,
+    ) = AttestationService::generate_ephemeral_signing_keys().expect("ephemeral test keys");
     AttestationService {
         repository,
         inference_provider_pool: pool.clone(),
@@ -254,6 +261,7 @@ pub(super) fn lifecycle_service(
         metrics_service: Arc::new(NoopMetricsService),
         vpc_info: None,
         tls_cert_fingerprint: TlsCertTracker::new(None),
+        gateway_pq,
         ed25519_signing_key: Arc::new(ed25519_signing_key),
         ed25519_verifying_key: Arc::new(ed25519_verifying_key),
         ecdsa_signing_key: Arc::new(ecdsa_signing_key),

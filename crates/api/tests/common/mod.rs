@@ -26,6 +26,7 @@ pub fn test_config() -> ApiConfig {
         internal_usage_token: None,
         internal_usage_max_discount: config::DEFAULT_INTERNAL_USAGE_MAX_DISCOUNT,
         min_e2ee_version: config::DEFAULT_MIN_E2EE_VERSION,
+        pq_access: config::PqAccess::default(),
         logging: config::LoggingConfig {
             level: "debug".to_string(),
             format: "compact".to_string(),

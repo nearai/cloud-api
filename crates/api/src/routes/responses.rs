@@ -1363,6 +1363,7 @@ mod tests {
 
     fn test_owner() -> SignatureOwner {
         SignatureOwner {
+            gateway_profile: None,
             organization_id: uuid::Uuid::from_u128(1),
             workspace_id: uuid::Uuid::from_u128(2),
         }

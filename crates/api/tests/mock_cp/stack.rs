@@ -22,6 +22,7 @@ pub const QWEN_OUTPUT_COST: i64 = 2_000_000;
 
 /// How the stack is built; the defaults suit most tests.
 pub struct StackOptions {
+    pub pq_access: config::PqAccess,
     pub client: CpClientConfig,
     pub authorize_timeout: Duration,
     pub models: Vec<CatalogModelFixture>,
@@ -36,6 +37,10 @@ pub struct StackOptions {
 impl Default for StackOptions {
     fn default() -> Self {
         Self {
+            pq_access: config::PqAccess {
+                enabled: true,
+                organizations: None,
+            },
             client: CpClientConfig {
                 // A loopback mock answers in microseconds; a slow answer is injected on purpose.
                 read_timeout: Duration::from_millis(500),
@@ -97,6 +102,7 @@ impl Stack {
         // Attestation signs with in-process keys instead of the TEE guest agent.
         std::env::set_var("DEV", "1");
         let mut config = test_config();
+        config.pq_access = options.pq_access;
         config.external_providers.enable_anthropic_messages = options.enable_anthropic_messages;
         config.internal_usage_token = options.internal_usage_token.clone();
         let metrics = Arc::new(CapturingMetricsService::new());

@@ -62,6 +62,51 @@ impl UnclaimedStream {
         }
     }
 
+    /// Keep pending replica routing until the first usable ID, without buffering
+    /// events. Dropping or exhausting the stream before that releases the guard.
+    pub(super) fn track(
+        self,
+        stream: inference_providers::StreamingResult,
+        pool: super::InferenceProviderPool,
+    ) -> inference_providers::StreamingResult {
+        use futures::StreamExt;
+        use inference_providers::StreamChunk;
+
+        // A delayed ID can arrive after the handler's task-local scope has ended.
+        let usage = crate::usage_sink::current_request_usage();
+        Box::pin(futures::stream::unfold(
+            (stream, Some((self, pool, usage))),
+            |(mut stream, mut pending)| async move {
+                let event = stream.next().await?;
+                let id = match &event {
+                    Ok(event) => match &event.chunk {
+                        Some(StreamChunk::Chat(chunk)) if !chunk.id.trim().is_empty() => {
+                            Some(&chunk.id)
+                        }
+                        _ => None,
+                    },
+                    Err(_) => {
+                        pending = None;
+                        None
+                    }
+                };
+
+                if let Some(id) = id {
+                    if let Some((guard, pool, usage)) = pending.take() {
+                        let mapping =
+                            pool.store_chat_id_mapping(id.clone(), guard.provider.clone());
+                        crate::usage_sink::with_request_usage(usage, mapping).await;
+
+                        guard.provider.pin_chat_connection(&guard.request_hash, id);
+                        guard.disarm();
+                    }
+                }
+
+                Some((event, (stream, pending)))
+            },
+        ))
+    }
+
     pub(super) fn disarm(mut self) {
         self.armed = false;
     }

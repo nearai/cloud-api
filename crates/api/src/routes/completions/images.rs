@@ -235,18 +235,19 @@ pub async fn image_generations(
             usage_request.inference_id = Some(inference_id);
 
             if api_key.gateway_profile.is_some() {
-                app_state
-                    .attestation_service
-                    .release_chat_signature_pin(&provider_request_id)
-                    .await;
-                if let Err(response) = record_usage_before_response(
+                let usage = record_usage_before_response(
                     usage_request,
                     "Image generation",
                     usage_ticket,
                     &model.model_name,
                 )
-                .await
-                {
+                .await;
+
+                app_state
+                    .attestation_service
+                    .release_chat_signature_pin(&provider_request_id)
+                    .await;
+                if let Err(response) = usage {
                     return response;
                 }
 

@@ -717,6 +717,7 @@ async fn plaintext_pq_receipts_cover_the_public_bytes_on_every_supported_route()
 
     let stack = crate::usage_routes::stack().await;
     let (key, _) = stack.tenant("plaintext").await;
+    let mut count = 0;
 
     for algo in ["ml-dsa-65", "ml-dsa-87"] {
         let mut cases = routes();
@@ -761,6 +762,22 @@ async fn plaintext_pq_receipts_cover_the_public_bytes_on_every_supported_route()
                 first_id(&response.text())
             };
             let receipt = read_signature(&stack, &key, &id, algo).await;
+            count += 1;
+
+            if use_inference_id {
+                let events = stack.published_exactly(count).await;
+                let usage = &events.last().unwrap()["payload"];
+                let stored = stack
+                    .cp
+                    .stored_signatures()
+                    .get(&id, algo)
+                    .expect("the Gateway receipt was stored under Inference-Id");
+
+                assert!(usage["request_id"].is_string());
+                assert!(usage["attempt"].is_u64());
+                assert_eq!(stored["request_id"], usage["request_id"], "{}", case.name);
+                assert_eq!(stored["attempt"], usage["attempt"], "{}", case.name);
+            }
 
             assert_eq!(receipt["signature_kind"], "gateway", "{}", case.name);
             assert_eq!(receipt["signing_algo"], algo);

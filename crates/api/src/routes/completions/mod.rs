@@ -160,6 +160,9 @@ async fn gateway_json_response(
     let stored = if let Some(id) = services::request_id::current_request_id() {
         let response_hash = hex::encode(Sha256::digest(&bytes));
         let id = id.to_string();
+
+        // The Gateway receipt uses Inference-Id even when the provider returned its own ID.
+        services::usage_sink::note_served_chat(&id);
         let write = state.attestation_service.store_response_signature(
             api_key.signature_owner(),
             &id,

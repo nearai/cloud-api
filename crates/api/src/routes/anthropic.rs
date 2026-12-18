@@ -2042,7 +2042,6 @@ redact-thinking-2026-02-12";
                     topics: services::usage_sink::TopicArns {
                         usage: "usage-topic".into(),
                         usage_priority: "usage-priority-topic".into(),
-                        telemetry: "telemetry-topic".into(),
                     },
                     spill_queue_url: "spill-location".into(),
                     credentials_url: "http://127.0.0.1:9912".into(),

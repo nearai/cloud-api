@@ -1,4 +1,4 @@
-//! The usage of one admitted request: its attempts, its one `final` record and its telemetry.
+//! The usage of one admitted request: its attempts, and its one `final` record.
 //!
 //! The API layer creates a [`RequestUsage`] from the platform's admit answer and keeps it in
 //! scope for the request ([`with_request_usage`]); work that records usage takes a
@@ -22,9 +22,6 @@
 //! otherwise from the provider pool, which notes on the request in scope the source of each
 //! provider it sends the request to ([`sent_to`]): the last one sent to is the one that
 //! answered.
-//!
-//! The telemetry record of the request is published when its last handle is dropped, after
-//! the response status is known.
 //!
 //! A cancelled request (the client went away: [`CancelKind`]) is billed for what its provider
 //! charges. Usage the route measured is its final as always; a cancelled request that ends
@@ -123,9 +120,8 @@ struct State {
     finished: BTreeMap<u16, bool>,
     /// The final has been built.
     closed: bool,
-    /// The final record and its attempt, for the telemetry record.
+    /// The final record and its attempt.
     last: Option<(u16, UsageRecord)>,
-    http_status: Option<u16>,
     /// The client went away, and where. The first mark wins.
     cancel: Option<CancelKind>,
     /// The cancel was counted (`cancelled_billed`): once per request.
@@ -178,11 +174,6 @@ impl RequestUsage {
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
         // The guarded data is plain bookkeeping that stays valid after a panic.
         self.state.lock().unwrap_or_else(|p| p.into_inner())
-    }
-
-    /// The status the request was answered with, for its telemetry record.
-    pub fn set_http_status(&self, status: u16) {
-        self.state().http_status = Some(status);
     }
 
     /// The attempt usage recorded now belongs to: the one a dispatch loop started last, else
@@ -508,18 +499,6 @@ impl AttemptSink for RequestUsage {
 impl Drop for RequestUsage {
     fn drop(&mut self) {
         self.close_and_publish();
-        let state = self.state();
-        let Some((attempt, last)) = state.last.as_ref() else {
-            return;
-        };
-        let status = state.http_status.unwrap_or(500);
-        match record::telemetry_record(&self.router.producer, &self.facts, *attempt, status, last) {
-            Ok(built) => self.router.spawn_publish(vec![built]),
-            Err(error) => {
-                self.router
-                    .count_build_failure(&self.facts, *attempt, "telemetry", &error)
-            }
-        }
     }
 }
 

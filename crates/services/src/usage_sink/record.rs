@@ -1,5 +1,5 @@
 //! The version 3 records cloud-api produces: one usage record per billed attempt, the one
-//! `final` record of a request, and its telemetry record.
+//! `final` record of a request.
 //!
 //! Every wire type, the topic, the partition key and the cost come from the events crate;
 //! nothing here prices or rounds on its own. A record's facts come from two places only: the
@@ -11,16 +11,16 @@
 use std::sync::Arc;
 
 use cloud_platform_events as ev;
-use ev::admit::{AdmitAllowed, Decision, Status as AdmitAnswerStatus};
+use ev::admit::AdmitAllowed;
 use ev::manifest::{self, RecordKind};
 use ev::money;
 use ev::registry::{
-    AdmissionPath, AdmitStatus, BillingBasis, CacheState, Env, ErrorType, EventType, Meter,
-    MeterUnit, Outcome, Product, Service, UsageStatus,
+    AdmissionPath, BillingBasis, Env, EventType, Meter, MeterUnit, Outcome, Product, Service,
+    UsageStatus,
 };
 use ev::v3::{
-    topic_for, usage_partition_key, Admission, Header, MeterLine, ProducerInfo, TelemetryPayload,
-    TelemetryRecord, Ts, UsagePayload, UsageRecord, MAX_RECORD_BYTES,
+    topic_for, usage_partition_key, Admission, Header, MeterLine, ProducerInfo, Ts, UsagePayload,
+    UsageRecord, MAX_RECORD_BYTES,
 };
 use uuid::Uuid;
 
@@ -68,16 +68,24 @@ impl Producer {
             },
             report_dp: None,
         };
-        // A telemetry record with these values must conform; the error path names the field.
-        let probe = producer.header(EventType::Telemetry, Uuid::nil(), String::new(), now());
+        // A usage record with these values must conform; the error path names the field.
+        let probe = producer.header(EventType::Usage, Uuid::nil(), String::new(), now());
         let mut value = serde_json::to_value(&probe).map_err(|_| "producer".to_string())?;
         if let Some(header) = value.as_object_mut() {
             header.insert("partition_key".into(), Uuid::nil().to_string().into());
         }
         let record = serde_json::json!({"header": value, "payload": {
-            "request_id": Uuid::nil().to_string(), "dp": "dp", "admit_status": "ok",
-            "http_status": 200, "error_type": "none", "cache": "none"}});
-        manifest::conforms(RecordKind::Telemetry, &record).map_err(|path| {
+            "request_id": Uuid::nil().to_string(), "attempt": 0, "dp": "dp",
+            "api_key_id": Uuid::nil().to_string(), "workspace_id": null, "product": "chat",
+            "model_id": "m", "provider_id": null, "provider_service_tier": null,
+            "requested_service_tier": null, "stop_reason": "stop", "status": "ok",
+            "outcome": "completed", "billing_basis": "actual", "parts": 1, "meters": [],
+            "catalog_version": 1, "gross_nano": 0, "provider_discount_bp": 0,
+            "admission": {"path": "admitted", "tier": "headroom", "final": true,
+                "billed_attempts": [0], "est_micro": 0, "cost_micro": 0, "scopes": [],
+                "holder": null, "reserved_attempt": null},
+            "receipt": null, "ttft_ms": null, "duration_ms": null, "itl_ms": null}});
+        manifest::conforms(RecordKind::Usage, &record).map_err(|path| {
             let setting = match path.as_str() {
                 p if p.starts_with("header.producer_host_id") => "USAGE_EVENTS_HOST_ID",
                 p if p.starts_with("header.producer.instance_id")
@@ -477,8 +485,6 @@ pub struct Built {
     pub request_id: Uuid,
     pub attempt: Option<u16>,
     pub org_id: Uuid,
-    /// Whether this is a usage record (money) rather than telemetry.
-    pub usage: bool,
     /// Whether this is the request's `final` usage record.
     pub is_final: bool,
     /// Whether this record bills something (a usage record whose status is not `not_billed`).
@@ -732,7 +738,6 @@ pub fn usage_record_floored(
             request_id: facts.request_id,
             attempt: Some(attempt),
             org_id,
-            usage: true,
             is_final,
             bills: payload_bills,
         },
@@ -834,7 +839,6 @@ pub fn companion_record(
         request_id,
         attempt: Some(facts.first_attempt),
         org_id,
-        usage: true,
         is_final: true,
         bills: true,
     })
@@ -915,86 +919,8 @@ pub fn external_report_record(
         request_id: report.request_id,
         attempt: Some(0),
         org_id: report.org_id,
-        usage: true,
         is_final: true,
         bills: true,
-    })
-}
-
-/// The error class of a request's answer, from its status and the final's status. Never
-/// upstream text.
-fn error_type(http_status: u16, final_status: UsageStatus) -> ErrorType {
-    if final_status == UsageStatus::ClientCancelled {
-        return ErrorType::ClientCancelled;
-    }
-    match http_status {
-        100..=399 => ErrorType::None,
-        401 | 403 => ErrorType::Auth,
-        402 => ErrorType::Budget,
-        429 => ErrorType::RateLimited,
-        504 => ErrorType::UpstreamTimeout,
-        502 | 503 => ErrorType::UpstreamError,
-        400..=499 => ErrorType::InvalidRequest,
-        500..=599 => ErrorType::Internal,
-        _ => ErrorType::Other,
-    }
-}
-
-/// The telemetry record of an admitted request: its last attempt, the answer's status and
-/// the final's meters and timings.
-pub fn telemetry_record(
-    producer: &Producer,
-    facts: &AdmissionFacts,
-    last_attempt: u16,
-    http_status: u16,
-    last: &UsageRecord,
-) -> Result<Built, BuildError> {
-    let allowed = &facts.allowed;
-    let admit_status = match (allowed.decision, allowed.status) {
-        (Decision::DegradedAllow, _) => AdmitStatus::Degraded,
-        (_, AdmitAnswerStatus::Dup) => AdmitStatus::Dup,
-        _ => AdmitStatus::Ok,
-    };
-    let http_status = if (100..=599).contains(&http_status) {
-        http_status
-    } else {
-        500
-    };
-    let org_id = allowed.org_id.0;
-    let payload = TelemetryPayload {
-        request_id: facts.request_id.into(),
-        attempt: Some(last_attempt),
-        dp: allowed.admission.dp.clone(),
-        api_key_id: Some(allowed.api_key_id),
-        workspace_id: Some(allowed.identity.workspace_id),
-        product: Some(facts.product),
-        model_id: Some(last.payload.model_id.clone()),
-        admit_status,
-        http_status,
-        error_type: error_type(http_status, last.payload.status),
-        tier: Some(allowed.tier),
-        ttft_ms: last.payload.ttft_ms,
-        duration_ms: last.payload.duration_ms,
-        queue_ms: None,
-        meters: (!last.payload.meters.is_empty()).then(|| last.payload.meters.clone()),
-        cache: CacheState::None,
-    };
-    let header = producer.header(
-        EventType::Telemetry,
-        org_id,
-        facts.request_id.to_string(),
-        now(),
-    );
-    let body = encode(RecordKind::Telemetry, &TelemetryRecord { header, payload })?;
-    Ok(Built {
-        destination: Destination::Telemetry,
-        body,
-        request_id: facts.request_id,
-        attempt: Some(last_attempt),
-        org_id,
-        usage: false,
-        is_final: false,
-        bills: false,
     })
 }
 

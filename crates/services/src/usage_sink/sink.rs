@@ -14,12 +14,11 @@ pub(super) const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_s
 pub struct SinkError;
 
 /// The topic a record is published to. A usage record's topic is the one the events crate's
-/// `topic_for` names; telemetry has its own.
+/// `topic_for` names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Destination {
     Usage,
     UsagePriority,
-    Telemetry,
 }
 
 impl Destination {
@@ -38,7 +37,6 @@ impl Destination {
         match self {
             Self::Usage => "usage",
             Self::UsagePriority => "usage_priority",
-            Self::Telemetry => "telemetry",
         }
     }
 }
@@ -66,7 +64,6 @@ pub trait SpillSink: Send + Sync {
 pub struct TopicArns {
     pub usage: String,
     pub usage_priority: String,
-    pub telemetry: String,
 }
 
 impl std::fmt::Debug for TopicArns {
@@ -80,7 +77,6 @@ impl TopicArns {
         match destination {
             Destination::Usage => &self.usage,
             Destination::UsagePriority => &self.usage_priority,
-            Destination::Telemetry => &self.telemetry,
         }
     }
 }
@@ -306,7 +302,7 @@ pub struct MemorySink {
     pub delay_ms: std::sync::atomic::AtomicU64,
     /// Every topic send fails while this is set.
     pub down: std::sync::atomic::AtomicBool,
-    /// The next this many sends of a usage record fail (telemetry sends are not counted).
+    /// The next this many sends of a usage record fail.
     pub fail_next_usage: std::sync::atomic::AtomicU64,
     /// Records the spill queue accepted.
     pub spilled: std::sync::Mutex<Vec<String>>,

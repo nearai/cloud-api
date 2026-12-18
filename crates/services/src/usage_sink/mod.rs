@@ -1,5 +1,5 @@
 //! Where usage goes: every admitted request's usage is published as version 3 records (the
-//! events crate's `UsageRecord` and `TelemetryRecord`) to SNS topics.
+//! events crate's `UsageRecord`) to SNS topics.
 //!
 //! The record identity is `(org_id, request_id, attempt)`: `request_id` is the id minted at
 //! ingress (the `Inference-Id` the response carries), and `attempt` the admitted attempt plus
@@ -59,7 +59,7 @@ pub const METRIC_PUBLISHED: &str = "cloud_api.usage_sink.published";
 const METRIC_DIRECT_FALLBACK: &str = "cloud_api_usage_sqs_direct_fallback";
 pub const METRIC_PUBLISH_EXHAUSTED: &str = "cloud_api.usage_sink.publish_exhausted";
 /// A record that could not be built and was not sent, by `kind` (a [`BuildError`] kind) and
-/// `record` (`usage_final`, `usage`, `telemetry`). Alert on any count.
+/// `record` (`usage_final`, `usage`). Alert on any count.
 pub const METRIC_RECORD_INVALID: &str = "cloud_api.usage_sink.record_invalid";
 /// A meter with a quantity that the attempt's admitted price list does not price, by
 /// `meter` and `model`. The record is sent with the line, which its producer gross leaves
@@ -114,10 +114,9 @@ pub struct UsageSinkConfig {
     pub drain: Duration,
 }
 
-const REQUIRED: [&str; 11] = [
+const REQUIRED: [&str; 10] = [
     "USAGE_EVENTS_USAGE_TOPIC_ARN",
     "USAGE_EVENTS_USAGE_PRIORITY_TOPIC_ARN",
-    "USAGE_EVENTS_TELEMETRY_TOPIC_ARN",
     "USAGE_EVENTS_SPILL_QUEUE_URL",
     "USAGE_EVENTS_CREDENTIALS_URL",
     "USAGE_EVENTS_REGION",
@@ -201,7 +200,6 @@ impl UsageSinkConfig {
             topics: TopicArns {
                 usage: value("USAGE_EVENTS_USAGE_TOPIC_ARN"),
                 usage_priority: value("USAGE_EVENTS_USAGE_PRIORITY_TOPIC_ARN"),
-                telemetry: value("USAGE_EVENTS_TELEMETRY_TOPIC_ARN"),
             },
             spill_queue_url: value("USAGE_EVENTS_SPILL_QUEUE_URL"),
             credentials_url,
@@ -334,20 +332,17 @@ impl UsageSinkRouter {
             );
             return Ok(());
         }
-        if built.usage {
-            for _ in 0..attempts {
-                let spilled =
-                    tokio::time::timeout(sink::SEND_TIMEOUT, self.spill.spill(&built.body))
-                        .await
-                        .is_ok_and(|result| result.is_ok());
-                if spilled {
-                    self.metrics.record_count(
-                        METRIC_PUBLISHED,
-                        1,
-                        &["result:spilled", destination.as_str()],
-                    );
-                    return Ok(());
-                }
+        for _ in 0..attempts {
+            let spilled = tokio::time::timeout(sink::SEND_TIMEOUT, self.spill.spill(&built.body))
+                .await
+                .is_ok_and(|result| result.is_ok());
+            if spilled {
+                self.metrics.record_count(
+                    METRIC_PUBLISHED,
+                    1,
+                    &["result:spilled", destination.as_str()],
+                );
+                return Ok(());
             }
         }
         self.metrics.record_count(
@@ -392,7 +387,7 @@ impl UsageSinkRouter {
     }
 
     /// Publishes `records` together, each with its whole budget. `Err` when a usage record was
-    /// neither published nor spilled; a telemetry record never fails the caller.
+    /// neither published nor spilled.
     async fn publish_all(&self, records: &[Built]) -> Result<(), SinkError> {
         self.record_in_flight();
         let results = futures::future::join_all(records.iter().map(|built| async move {
@@ -404,14 +399,11 @@ impl UsageSinkRouter {
                 self.outcomes
                     .report(built.request_id, result.is_ok() && built.bills);
             }
-            (built.usage, result)
+            result
         }))
         .await;
         self.record_in_flight();
-        if results
-            .iter()
-            .any(|(usage, result)| *usage && result.is_err())
-        {
+        if results.iter().any(|result| result.is_err()) {
             return Err(SinkError);
         }
         Ok(())
@@ -459,7 +451,7 @@ impl UsageSinkRouter {
     }
 
     /// Counts a record that could not be built, by `kind` and `record` (`usage_final`,
-    /// `usage`, `telemetry`). `record:usage_final` must page: that request's own final was
+    /// `usage`). `record:usage_final` must page: that request's own final was
     /// replaced by a `not_billed` one, so its last attempt is not billed.
     fn count_build_failure(
         &self,

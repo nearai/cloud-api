@@ -82,7 +82,6 @@ pub(crate) fn test_config(max_attempts: u32) -> UsageSinkConfig {
         topics: TopicArns {
             usage: "usage-topic".into(),
             usage_priority: "usage-priority-topic".into(),
-            telemetry: "telemetry-topic".into(),
         },
         spill_queue_url: "spill-location".into(),
         credentials_url: "http://127.0.0.1:9912".into(),
@@ -275,14 +274,6 @@ pub(crate) fn usage_of(body: &str) -> cloud_platform_events::v3::UsageRecord {
     match validate(body) {
         cloud_platform_events::manifest::Record::Usage(record) => *record,
         _ => panic!("not a usage record"),
-    }
-}
-
-/// The telemetry record `body` holds.
-pub(crate) fn telemetry_of(body: &str) -> cloud_platform_events::v3::TelemetryRecord {
-    match validate(body) {
-        cloud_platform_events::manifest::Record::Telemetry(record) => *record,
-        _ => panic!("not a telemetry record"),
     }
 }
 

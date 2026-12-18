@@ -4,6 +4,7 @@ use axum::{
     middleware::Next,
     response::Response,
 };
+use services::attestation::GatewayProfile;
 use services::models::ModelsServiceTrait;
 use std::sync::Arc;
 use tracing::debug;
@@ -263,35 +264,84 @@ async fn run_in_scope(
     response
 }
 
-fn checked_gateway_profile(
-    request: &Request,
-    state: &AuthState,
-) -> Result<Option<services::attestation::GatewayProfile>, AuthRejection> {
-    let profile = gateway_profile(request.headers())?;
-    if profile.is_none() {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PqSigner {
+    Model,
+    Gateway(GatewayProfile),
+}
+
+fn invalid_signing(message: &'static str) -> AuthRejection {
+    AuthRejection::new(StatusCode::BAD_REQUEST, message, "invalid_request_error")
+}
+
+/// Resolve signing before admission. Only the model path forwards the ML-DSA
+/// header to the encryption parser and ultimately to the provider.
+fn pq_signer(request: &Request, state: &AuthState) -> Result<Option<PqSigner>, AuthRejection> {
+    let headers = request.headers();
+    if headers.contains_key("x-gateway-signing-algo") {
+        return Err(invalid_signing("Use X-Signing-Algo to request a signature"));
+    }
+    let mut values = headers.get_all("x-signing-algo").iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    let algorithm = value
+        .to_str()
+        .map_err(|_| invalid_signing("Invalid signing algorithm"))?;
+    if values.next().is_some() {
+        return Err(invalid_signing("Expected a single X-Signing-Algo"));
+    }
+    if algorithm.eq_ignore_ascii_case("ecdsa") || algorithm.eq_ignore_ascii_case("ed25519") {
         return Ok(None);
     }
+    let profile = GatewayProfile::parse(algorithm)
+        .ok_or_else(|| invalid_signing("Invalid signing algorithm"))?;
 
     let path = request
         .extensions()
         .get::<axum::extract::OriginalUri>()
         .map_or_else(|| request.uri().path(), |uri| uri.0.path());
-    if state.mode != AuthMode::Admit
-        || !matches!(
-            RouteFamily::of_path(path),
-            Some(
-                RouteFamily::Chat
-                    | RouteFamily::Text
-                    | RouteFamily::Messages
-                    | RouteFamily::Responses
-            )
+    let family = RouteFamily::of_path(path);
+    let supports_model = matches!(
+        family,
+        Some(
+            RouteFamily::Chat
+                | RouteFamily::Embeddings
+                | RouteFamily::Score
+                | RouteFamily::Rerank
+                | RouteFamily::ImageGeneration
         )
+    );
+    if state.mode != AuthMode::Admit
+        || !(supports_model
+            || matches!(
+                family,
+                Some(RouteFamily::Text | RouteFamily::Messages | RouteFamily::Responses)
+            ))
     {
-        return Err(AuthRejection::new(
-            StatusCode::BAD_REQUEST,
-            "Gateway signing is unsupported on this route",
-            "invalid_request_error",
+        return Err(invalid_signing(
+            "ML-DSA signing is unsupported on this route",
         ));
+    }
+
+    if headers.contains_key("x-encryption-version") {
+        // The route validates the complete v4 key bundle and encrypted envelope.
+        if !supports_model || headers.get("x-encryption-version").is_none_or(|v| v != "4") {
+            return Err(invalid_signing("ML-DSA model signing requires E2EE v4"));
+        }
+        return Ok(Some(PqSigner::Model));
+    }
+
+    // A plaintext routing pin is allowed. A 65-byte PQ bundle without
+    // its encryption headers is ambiguous, even if the body looks plaintext.
+    let mut pins = headers.get_all("x-model-pub-key").iter();
+    let ambiguous_pin = pins.next().is_some_and(|pin| pin.len() == 130) || pins.next().is_some();
+    if headers.contains_key("x-key-mode")
+        || headers.contains_key("x-client-pub-key")
+        || headers.contains_key("x-encrypt-all-fields")
+        || ambiguous_pin
+    {
+        return Err(invalid_signing("Incomplete E2EE headers for ML-DSA"));
     }
     if !state.gateway_pq_available {
         return Err(AuthRejection::new(
@@ -300,46 +350,13 @@ fn checked_gateway_profile(
             "gateway_signing_unavailable",
         ));
     }
-
-    Ok(profile)
+    Ok(Some(PqSigner::Gateway(profile)))
 }
 
-fn gateway_profile(
-    headers: &axum::http::HeaderMap,
-) -> Result<Option<services::attestation::GatewayProfile>, AuthRejection> {
-    let mut values = headers.get_all("x-gateway-signing-algo").iter();
-    let Some(value) = values.next() else {
-        return Ok(None);
-    };
-    if [
-        "x-signing-algo",
-        "x-encryption-version",
-        "x-client-pub-key",
-        "x-key-mode",
-    ]
-    .iter()
-    .any(|name| headers.contains_key(*name))
-    {
-        return Err(AuthRejection::new(
-            StatusCode::BAD_REQUEST,
-            "Gateway signing cannot replace an encrypted model receipt",
-            "invalid_request_error",
-        ));
+fn consume_gateway_header(request: &mut Request, authenticated: &AuthenticatedApiKey) {
+    if authenticated.gateway_profile.is_some() {
+        request.headers_mut().remove("x-signing-algo");
     }
-    if values.next().is_none() {
-        if let Some(profile) = value
-            .to_str()
-            .ok()
-            .and_then(services::attestation::GatewayProfile::parse)
-        {
-            return Ok(Some(profile));
-        }
-    }
-    Err(AuthRejection::new(
-        StatusCode::BAD_REQUEST,
-        "Expected one gateway signing algorithm, ml-dsa-65 or ml-dsa-87",
-        "invalid_request_error",
-    ))
 }
 
 /// API Key middleware with workspace/organization context resolution
@@ -348,7 +365,7 @@ pub async fn auth_middleware_with_workspace_context(
     request: Request,
     next: Next,
 ) -> Result<Response, AuthRejection> {
-    let profile = checked_gateway_profile(&request, &state)?;
+    let signer = pq_signer(&request, &state)?;
     let auth_header = request
         .headers()
         .get("authorization")
@@ -362,7 +379,7 @@ pub async fn auth_middleware_with_workspace_context(
     let auth_result = if let Some(auth_value) = auth_header {
         debug!("Found Authorization header");
         if let Some(token) = auth_value.strip_prefix("Bearer ") {
-            authenticate_api_key_with_context(&state, token, admit_source(&request)).await
+            authenticate_api_key_with_context(&state, token, admit_source(&request, signer)).await
         } else {
             debug!("Authorization header uses unsupported scheme");
             Err(AuthRejection::new(
@@ -380,14 +397,14 @@ pub async fn auth_middleware_with_workspace_context(
     };
 
     match auth_result {
-        Ok((mut authenticated_api_key, admission)) => {
-            authenticated_api_key.gateway_profile = profile;
+        Ok((authenticated_api_key, admission)) => {
             debug!("Adding authenticated API key with workspace context to request");
             let caller_token = caller_key(bearer(auth_header));
             let tracing = tracing_context_for(&request, &authenticated_api_key);
             record_tenant_on_span(&authenticated_api_key);
             let policy = authenticated_api_key.policy.clone();
             let mut request = request;
+            consume_gateway_header(&mut request, &authenticated_api_key);
             if let Some(admission) = admission.clone() {
                 request.extensions_mut().insert(admission);
             }
@@ -475,18 +492,18 @@ pub async fn anthropic_auth_middleware_with_workspace_context(
         .to_owned();
     let token = token.as_str();
 
-    let profile = checked_gateway_profile(&request, &state).map_err(anthropic_from)?;
-    let (mut authenticated, admission) =
-        authenticate_api_key_with_context(&state, token, admit_source(&request))
+    let signer = pq_signer(&request, &state).map_err(anthropic_from)?;
+    let (authenticated, admission) =
+        authenticate_api_key_with_context(&state, token, admit_source(&request, signer))
             .await
             .map_err(anthropic_from)?;
 
-    authenticated.gateway_profile = profile;
     let caller_token = caller_key(Some(token));
     let tracing = tracing_context_for(&request, &authenticated);
     record_tenant_on_span(&authenticated);
     let policy = authenticated.policy.clone();
     let mut request = request;
+    consume_gateway_header(&mut request, &authenticated);
     if let Some(admission) = admission.clone() {
         request.extensions_mut().insert(admission);
     }
@@ -538,14 +555,19 @@ async fn authenticate_api_key_with_context(
         state.platform.count_unadmitted(refused.reason);
         AuthRejection::of(refused.status, refused.body)
     })?;
+    if matches!(source.signer, Some(PqSigner::Gateway(_))) && input.has_encrypted_request {
+        return Err(invalid_signing(
+            "An encrypted request requires E2EE v4 headers",
+        ));
+    }
     if source.family == RouteFamily::Messages {
         input.model = messages_model(state.models.as_ref(), &input.model).await?;
     }
-    let (authenticated, admission) = state
+    let (mut authenticated, admission) = state
         .platform
         .admit(api_key, source.request_id, &input)
         .await?;
-    if source.pq_receipt
+    if source.signer.is_some()
         && (!state.pq_access.permits(authenticated.organization.id.0)
             || admission
                 .contract_version
@@ -556,6 +578,9 @@ async fn authenticate_api_key_with_context(
             "Post-quantum receipts unavailable",
             "receipt_unavailable",
         ));
+    }
+    if let Some(PqSigner::Gateway(profile)) = source.signer {
+        authenticated.gateway_profile = Some(profile);
     }
     Ok((authenticated, Some(admission)))
 }
@@ -615,7 +640,7 @@ async fn messages_model(
 /// What a metered request's admission is read from, copied out of the request before any
 /// await: its id, route family, content type and buffered body.
 struct AdmitSource {
-    pq_receipt: bool,
+    signer: Option<PqSigner>,
     request_id: uuid::Uuid,
     family: RouteFamily,
     content_type: Option<String>,
@@ -624,7 +649,7 @@ struct AdmitSource {
 
 /// Why a request on a metered route has nothing to admit from: a fixed label
 /// (`no_request_id`, `unmatched_path`, `no_body`), each a wiring fault.
-fn admit_source(request: &Request) -> Result<AdmitSource, &'static str> {
+fn admit_source(request: &Request, signer: Option<PqSigner>) -> Result<AdmitSource, &'static str> {
     let extensions = request.extensions();
     let request_id = extensions
         .get::<super::request_correlation::RequestCorrelation>()
@@ -644,19 +669,8 @@ fn admit_source(request: &Request) -> Result<AdmitSource, &'static str> {
         .get(axum::http::header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
-    let pq_receipt = request.headers().contains_key("x-gateway-signing-algo")
-        || request
-            .headers()
-            .get("x-signing-algo")
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|algo| {
-                matches!(
-                    algo.trim().to_ascii_lowercase().as_str(),
-                    "ml-dsa-65" | "ml-dsa-87"
-                )
-            });
     Ok(AdmitSource {
-        pq_receipt,
+        signer,
         request_id,
         family,
         content_type,
@@ -732,30 +746,6 @@ impl AuthState {
 mod tests {
     use super::*;
     use axum::http::{HeaderMap, HeaderValue};
-
-    #[test]
-    fn gateway_signatures_allow_a_plaintext_routing_pin_only() {
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            "x-gateway-signing-algo",
-            HeaderValue::from_static("ml-dsa-65"),
-        );
-        headers.insert("x-model-pub-key", "ab".repeat(32).parse().unwrap());
-
-        assert!(matches!(gateway_profile(&headers), Ok(Some(_))));
-
-        for name in [
-            "x-encryption-version",
-            "x-key-mode",
-            "x-client-pub-key",
-            "x-signing-algo",
-        ] {
-            let mut mixed = headers.clone();
-            mixed.insert(name, HeaderValue::from_static("4"));
-
-            assert!(gateway_profile(&mixed).is_err());
-        }
-    }
 
     /// A credit or spend refusal from the platform reads on `/v1/messages` exactly as the
     /// local usage check read it: same status, same error type and message.

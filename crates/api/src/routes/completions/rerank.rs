@@ -392,6 +392,16 @@ pub async fn rerank(
                     .into_response();
             }
 
+            if api_key.gateway_profile.is_some() {
+                return gateway_serialized_response(
+                    &app_state,
+                    &api_key,
+                    body_hash.hash,
+                    &response,
+                )
+                .await;
+            }
+
             if response.encrypted_response.is_some() {
                 if let Some(raw_bytes) = response.raw_bytes {
                     receipt_response(&encryption_headers, stored)

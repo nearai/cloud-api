@@ -149,6 +149,54 @@ async fn store_provider_signature_before_response(
     })
 }
 
+/// Plaintext non-chat responses need not carry a provider id. Sign the
+/// exact bytes returned to the caller under the server-issued Inference-Id.
+async fn gateway_json_response(
+    state: &AppState,
+    api_key: &AuthenticatedApiKey,
+    request_hash: String,
+    bytes: Bytes,
+) -> Response {
+    let stored = if let Some(id) = services::request_id::current_request_id() {
+        let response_hash = hex::encode(Sha256::digest(&bytes));
+        let id = id.to_string();
+        let write = state.attestation_service.store_response_signature(
+            api_key.signature_owner(),
+            &id,
+            request_hash,
+            response_hash,
+        );
+        matches!(
+            tokio::time::timeout(SIGNATURE_STORE_TIMEOUT, write).await,
+            Ok(Ok(()))
+        )
+    } else {
+        false
+    };
+
+    let mut response = ([(header::CONTENT_TYPE, "application/json")], bytes).into_response();
+    if !stored {
+        tracing::warn!("Gateway receipt unavailable");
+        response.headers_mut().insert(
+            "x-receipt-status",
+            header::HeaderValue::from_static("unavailable"),
+        );
+    }
+    response
+}
+
+async fn gateway_serialized_response(
+    state: &AppState,
+    api_key: &AuthenticatedApiKey,
+    request_hash: String,
+    response: &impl serde::Serialize,
+) -> Response {
+    match serde_json::to_vec(response) {
+        Ok(bytes) => gateway_json_response(state, api_key, request_hash, bytes.into()).await,
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
 fn receipt_response(
     headers: &crate::routes::common::EncryptionHeaders,
     stored: bool,

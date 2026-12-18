@@ -300,7 +300,8 @@ pub fn require_v4_encrypted_response_bytes(
 /// Validate and extract encryption headers from HTTP request
 ///
 /// Validates:
-/// - `x-signing-algo`: Must be "ecdsa" or "ed25519" (case-insensitive)
+/// - `x-signing-algo`: ECDSA or Ed25519. The v4 routes also accept ML-DSA with
+///   ephemeral keys. Admission consumes plaintext ML-DSA before this parser.
 /// - `x-client-pub-key`: Must be a valid hex string with correct length based on algorithm
 ///   - Ed25519: 64 hex characters (32 bytes)
 ///   - ECDSA: 128 hex characters (64 bytes) or 130 hex characters (65 bytes with 0x04 prefix)

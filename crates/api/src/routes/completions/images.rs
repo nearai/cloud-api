@@ -233,6 +233,32 @@ pub async fn image_generations(
                 inference_type: services::usage::InferenceType::ImageGeneration,
             });
             usage_request.inference_id = Some(inference_id);
+
+            if api_key.gateway_profile.is_some() {
+                app_state
+                    .attestation_service
+                    .release_chat_signature_pin(&provider_request_id)
+                    .await;
+                if let Err(response) = record_usage_before_response(
+                    usage_request,
+                    "Image generation",
+                    usage_ticket,
+                    &model.model_name,
+                )
+                .await
+                {
+                    return response;
+                }
+
+                return gateway_json_response(
+                    &app_state,
+                    &api_key,
+                    body_hash.hash,
+                    response_with_bytes.raw_bytes.into(),
+                )
+                .await;
+            }
+
             // Store attestation signature for image generation (same pattern as chat
             // completions), with the usage record kept first so a client that leaves
             // during the write does not lose it.

@@ -126,7 +126,7 @@ pub(super) fn classify_rerank_or_score_provider_error(
 pub async fn embeddings(
     State(app_state): State<AppState>,
     Extension(api_key): Extension<AuthenticatedApiKey>,
-    Extension(_body_hash): Extension<RequestBodyHash>,
+    Extension(body_hash): Extension<RequestBodyHash>,
     headers: header::HeaderMap,
     requested_model: RequestedModel,
     body: Bytes,
@@ -362,6 +362,11 @@ pub async fn embeddings(
                     )),
                 )
                     .into_response();
+            }
+
+            if api_key.gateway_profile.is_some() {
+                return gateway_json_response(&app_state, &api_key, body_hash.hash, response_bytes)
+                    .await;
             }
 
             // Return raw response bytes

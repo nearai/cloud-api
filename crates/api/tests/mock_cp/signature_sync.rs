@@ -646,7 +646,7 @@ async fn gateway_profile_selects_one_attested_signer() {
             body["stream"] = json!(stream);
             let response = stack
                 .chat(&key, body.clone())
-                .add_header("x-gateway-signing-algo", algo)
+                .add_header("x-signing-algo", algo)
                 .await;
             assert_eq!(response.status_code(), 200);
             let id = first_id(&response.text());
@@ -677,16 +677,170 @@ async fn gateway_profile_selects_one_attested_signer() {
 
     let conflict = stack
         .chat(&key, chat())
-        .add_header("x-gateway-signing-algo", "ml-dsa-65")
+        .add_header("x-signing-algo", "ml-dsa-65")
         .add_header("x-encryption-version", "4")
         .await;
     assert_eq!(conflict.status_code(), 400);
 
     let invalid = stack
         .chat(&key, chat())
-        .add_header("x-gateway-signing-algo", "invalid")
+        .add_header("x-signing-algo", "invalid")
         .await;
     assert_eq!(invalid.status_code(), 400);
+}
+
+async fn pq_chat(stack: &Stack, key: &str, algo: &str, encrypted: bool) -> axum_test::TestResponse {
+    if !encrypted {
+        return stack
+            .chat(key, chat())
+            .add_header("x-signing-algo", algo.to_owned())
+            .await;
+    }
+
+    let prefix = if algo == "ml-dsa-65" { "03" } else { "04" };
+    let body = json!({
+        "model": MODEL,
+        "encrypted_request": "ab".repeat(32),
+    });
+    stack
+        .chat(key, body)
+        .add_header("x-signing-algo", algo.to_owned())
+        .add_header("x-encryption-version", "4")
+        .add_header("x-key-mode", "ephemeral")
+        .add_header("x-model-pub-key", format!("{prefix}{}", "ab".repeat(64)))
+        .await
+}
+
+#[tokio::test]
+async fn plaintext_pq_receipts_cover_the_public_bytes_on_every_supported_route() {
+    use sha2::{Digest, Sha256};
+
+    let stack = crate::usage_routes::stack().await;
+    let (key, _) = stack.tenant("plaintext").await;
+
+    for algo in ["ml-dsa-65", "ml-dsa-87"] {
+        let mut cases = routes();
+        cases.retain(|route| route.name != "systemone");
+        for case in crate::usage_routes::cases() {
+            if matches!(case.name, "score" | "rerank" | "embeddings") {
+                cases.push(Route {
+                    name: case.name,
+                    path: case.path,
+                    body: case.body,
+                    writes: 1,
+                });
+            }
+        }
+
+        for case in cases {
+            let use_inference_id =
+                matches!(case.name, "score" | "rerank" | "embeddings" | "images");
+            let request = serde_json::to_vec(&case.body).unwrap();
+            let response = stack
+                .post(&key, case.path, case.body)
+                .add_header("x-api-key", &key)
+                .add_header("anthropic-version", "2023-06-01")
+                .add_header("x-signing-algo", algo)
+                .await;
+
+            assert_eq!(
+                response.status_code(),
+                200,
+                "{}: {}",
+                case.name,
+                response.text()
+            );
+            assert!(response.maybe_header("x-receipt-status").is_none());
+            let id = if use_inference_id {
+                response
+                    .header("inference-id")
+                    .to_str()
+                    .unwrap()
+                    .to_string()
+            } else {
+                first_id(&response.text())
+            };
+            let receipt = read_signature(&stack, &key, &id, algo).await;
+
+            assert_eq!(receipt["signature_kind"], "gateway", "{}", case.name);
+            assert_eq!(receipt["signing_algo"], algo);
+            assert_eq!(
+                receipt["text"],
+                json!([
+                    "nearai-gateway-receipt-v1",
+                    algo,
+                    receipt["signing_address"],
+                    id,
+                    hex::encode(Sha256::digest(&request)),
+                    hex::encode(Sha256::digest(response.as_bytes())),
+                ])
+                .to_string(),
+                "{}",
+                case.name
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn plaintext_pq_receipt_failure_preserves_the_result_and_billing() {
+    let stack = crate::usage_routes::stack().await;
+    let (key, _) = stack.tenant("unavailable").await;
+    stack.cp.signature_writes_fail(503).await;
+
+    for case in crate::usage_routes::cases() {
+        if !matches!(case.name, "score" | "rerank" | "embeddings" | "images") {
+            continue;
+        }
+        let response = stack
+            .post(&key, case.path, case.body)
+            .add_header("x-signing-algo", "ml-dsa-87")
+            .await;
+
+        assert_eq!(response.status_code(), 200, "{}", case.name);
+        assert_eq!(response.header("x-receipt-status"), "unavailable");
+    }
+
+    stack.published_exactly(4).await;
+}
+
+#[tokio::test]
+async fn incomplete_pq_encryption_never_selects_a_gateway_receipt() {
+    let stack = Stack::start().await;
+    let (key, _) = stack.tenant("incomplete").await;
+    let bundle = format!("03{}", "ab".repeat(64));
+
+    for (name, value) in [
+        ("x-model-pub-key", bundle.as_str()),
+        ("x-key-mode", "ephemeral"),
+        ("x-client-pub-key", "ab"),
+        ("x-encrypt-all-fields", "true"),
+        ("x-signing-algo", "ml-dsa-87"),
+        ("x-gateway-signing-algo", "ml-dsa-65"),
+    ] {
+        let response = stack
+            .chat(&key, chat())
+            .add_header("x-signing-algo", "ml-dsa-65")
+            .add_header(name, value.to_owned())
+            .await;
+
+        assert_eq!(response.status_code(), 400, "{name}");
+    }
+
+    let mut mixed = chat();
+    mixed["encrypted_request"] = json!("ab");
+    let response = stack
+        .chat(&key, mixed)
+        .add_header("x-signing-algo", "ml-dsa-65")
+        .await;
+    assert_eq!(response.status_code(), 400);
+
+    let retired = stack
+        .chat(&key, chat())
+        .add_header("x-gateway-signing-algo", "ml-dsa-87")
+        .await;
+    assert_eq!(retired.status_code(), 400);
+    assert!(stack.cp.admit_requests_since(0).await.is_empty());
 }
 
 #[tokio::test]
@@ -696,14 +850,13 @@ async fn unsupported_gateway_signing_is_refused_before_admission() {
 
     for algorithm in ["ml-dsa-65", "ml-dsa-87"] {
         for path in [
-            "/v1/embeddings",
-            "/v1/score",
-            "/v1/rerank",
-            "/v1/images/generations",
+            "/v1/images/edits",
+            "/v1/audio/transcriptions",
+            "/v1/systemone",
         ] {
             let response = stack
                 .post(&key, path, chat())
-                .add_header("x-gateway-signing-algo", algorithm)
+                .add_header("x-signing-algo", algorithm)
                 .await;
 
             assert_eq!(response.status_code(), 400, "{path}");
@@ -732,11 +885,8 @@ async fn pq_receipts_require_a_compatible_contract_before_inference() {
             )
             .await;
 
-        for name in ["x-gateway-signing-algo", "x-signing-algo"] {
-            let response = stack
-                .chat(&credential, chat())
-                .add_header(name, "ml-dsa-65")
-                .await;
+        for encrypted in [false, true] {
+            let response = pq_chat(&stack, &credential, "ml-dsa-65", encrypted).await;
 
             assert_eq!(response.status_code(), 503);
             assert!(response.text().contains("receipt_unavailable"));
@@ -749,12 +899,9 @@ async fn pq_receipts_require_a_compatible_contract_before_inference() {
 }
 
 async fn assert_pq_denied(stack: &Stack, credential: &str) {
-    for header in ["x-signing-algo", "x-gateway-signing-algo"] {
+    for encrypted in [false, true] {
         for profile in ["ml-dsa-65", "ml-dsa-87"] {
-            let response = stack
-                .chat(credential, chat())
-                .add_header(header, profile)
-                .await;
+            let response = pq_chat(stack, credential, profile, encrypted).await;
 
             assert_eq!(response.status_code(), 503);
             assert!(response.text().contains("receipt_unavailable"));
@@ -808,7 +955,7 @@ async fn pq_access_uses_the_authenticated_organization() {
     assert_pq_denied(&stack, &other).await;
     let response = stack
         .chat(&credential, chat())
-        .add_header("x-gateway-signing-algo", "ml-dsa-87")
+        .add_header("x-signing-algo", "ml-dsa-87")
         .await;
 
     assert_eq!(response.status_code(), 200);

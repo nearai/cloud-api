@@ -6,18 +6,18 @@ use super::*;
 
 #[test]
 fn status_mapping_matches_spec() {
-    assert_eq!(map_upstream_status(503), UpstreamDisposition::Retryable503);
-    assert_eq!(map_upstream_status(500), UpstreamDisposition::Retryable503);
+    assert_eq!(map_upstream_status(503), UpstreamDisposition::Retryable502);
+    assert_eq!(map_upstream_status(500), UpstreamDisposition::Retryable502);
     assert_eq!(
         map_upstream_status(429),
         UpstreamDisposition::Passthrough429
     );
     for s in [401, 402, 403] {
-        assert_eq!(map_upstream_status(s), UpstreamDisposition::Retryable503);
+        assert_eq!(map_upstream_status(s), UpstreamDisposition::Retryable502);
     }
     // Not the caller's fault: fall through to the next provider.
     for st in [404, 408, 425] {
-        assert_eq!(map_upstream_status(st), UpstreamDisposition::Retryable503);
+        assert_eq!(map_upstream_status(st), UpstreamDisposition::Retryable502);
     }
     assert_eq!(
         map_upstream_status(400),
@@ -32,20 +32,20 @@ fn status_mapping_matches_spec() {
         UpstreamDisposition::ReturnAs4xx(422)
     );
     // A redirect is never followed or trusted: unavailable.
-    assert_eq!(map_upstream_status(302), UpstreamDisposition::Retryable503);
+    assert_eq!(map_upstream_status(302), UpstreamDisposition::Retryable502);
 }
 
 #[test]
-fn unavailable_is_external_503() {
-    match super::super::availability::unavailable("not_verified") {
+fn unavailable_is_external_502() {
+    match super::super::availability::unavailable("transport") {
         CompletionError::HttpError {
             status_code,
             is_external,
             message,
         } => {
-            assert_eq!(status_code, 503);
+            assert_eq!(status_code, 502);
             assert!(is_external);
-            assert!(message.contains("not_verified"));
+            assert!(message.contains("transport"));
         }
         other => panic!("{other:?}"),
     }

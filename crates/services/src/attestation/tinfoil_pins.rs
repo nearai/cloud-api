@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 
+use inference_providers::attested::tinfoil::verifier_port::TinfoilVerifyError;
 use serde::{Deserialize, Serialize};
 
 pub const COMPILED_PINS_JSON: &str = include_str!("tinfoil_golden_measurements.json");
@@ -31,9 +32,62 @@ pub struct ModelPin {
     pub registers: Vec<String>,
     pub repo: String,
     pub tag: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+}
+
+/// Borrowed fields shared by directory entries and sync observations.
+pub struct ModelEvidence<'a> {
+    pub repo: &'a str,
+    pub tag: &'a str,
+    pub project: Option<&'a str>,
+    pub revision: Option<&'a str>,
+    pub kind: &'a str,
+    pub registers: &'a [String],
+}
+
+/// Register order is significant. Hex letter case is not.
+pub fn registers_eq(a: &[String], b: &[String]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.eq_ignore_ascii_case(y))
+}
+
+impl ModelPin {
+    fn matches(&self, model: &ModelEvidence<'_>) -> bool {
+        self.repo == model.repo
+            && self.tag == model.tag
+            && self.project.as_deref() == model.project
+            && self.revision.as_deref() == model.revision
+            && registers_eq(&self.registers, model.registers)
+    }
 }
 
 impl TinfoilPins {
+    /// Match the entire release identity and measurement against a single row.
+    pub fn matches_model(
+        &self,
+        slug: &str,
+        model: ModelEvidence<'_>,
+    ) -> Result<bool, TinfoilVerifyError> {
+        if (model.project.is_some() || model.revision.is_some())
+            && (model.project.is_none_or(str::is_empty)
+                || model.revision.is_none_or(str::is_empty)
+                || !matches!(
+                    (model.kind, model.registers.len()),
+                    ("sev-snp", 1) | ("tdx", 5)
+                ))
+        {
+            return Err(TinfoilVerifyError::Malformed {
+                stage: "project_measurement",
+            });
+        }
+        Ok(self
+            .models
+            .get(slug)
+            .is_some_and(|pins| pins.iter().any(|p| p.matches(&model))))
+    }
+
     fn canonicalise(&mut self) {
         self.router.sort();
         self.router.dedup();
@@ -85,6 +139,8 @@ mod tests {
     }
     fn mp(r: &str) -> ModelPin {
         ModelPin {
+            project: None,
+            revision: None,
             registers: vec![r.into()],
             repo: "r".into(),
             tag: "t".into(),

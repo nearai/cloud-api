@@ -171,6 +171,8 @@ mod tests {
             let (slug, repo) = (format!("m{i:03}"), format!("tinfoilsh/m{i:03}"));
             observed.models.push(classify::ModelObservation {
                 slug: slug.clone(),
+                project: None,
+                revision: None,
                 repo: repo.clone(),
                 tag: "v1".into(),
                 kind: "p".into(),

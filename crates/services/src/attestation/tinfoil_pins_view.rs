@@ -27,6 +27,10 @@ pub struct CompiledModelView {
     pub repo: String,
     pub tag: String,
     pub registers: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -109,6 +113,8 @@ pub fn tinfoil_pins_view(pins: &TinfoilPins, trust: &TinfoilTrust) -> TinfoilPin
                         ps.iter()
                             .map(
                                 |ModelPin {
+                                     project,
+                                     revision,
                                      registers,
                                      repo,
                                      tag,
@@ -116,6 +122,8 @@ pub fn tinfoil_pins_view(pins: &TinfoilPins, trust: &TinfoilTrust) -> TinfoilPin
                                     repo: repo.clone(),
                                     tag: tag.clone(),
                                     registers: registers.clone(),
+                                    project: project.clone(),
+                                    revision: revision.clone(),
                                 },
                             )
                             .collect(),

@@ -88,7 +88,7 @@ fn spawn_initial_verification(session: Arc<TinfoilRouterSession>) {
             Ok(()) => tracing::info!("Initial Tinfoil verification succeeded"),
             Err(e) => tracing::warn!(
                 reason = e.reason(),
-                "Initial Tinfoil verification failed; providers answer 503 until a re-verify succeeds"
+                "Initial Tinfoil verification failed; providers stay closed until a re-verify succeeds"
             ),
         }
     });
@@ -139,7 +139,7 @@ pub(super) fn init_tinfoil_with(
     };
     if pins.router.is_empty() && !trust.load().value.router_sigstore {
         tracing::warn!(
-            "Tinfoil compiled router pins are empty and tinfoil_trust.router_sigstore is off; Tinfoil serves 503 until the switch is turned on or pins are compiled in"
+            "Tinfoil compiled router pins are empty and tinfoil_trust.router_sigstore is off; Tinfoil stays closed until the switch is turned on or pins are compiled in"
         );
     }
     let pinned_slugs: HashSet<String> = pins.models.keys().cloned().collect();

@@ -3,6 +3,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::attested::registers::is_register_hex;
+
 /// The ATC (`atc.tinfoil.sh/attestation`) bundle for the router.
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct AtcBundle {
@@ -71,15 +73,78 @@ impl<'de> serde::Deserialize<'de> for ProxyDoc {
 pub struct ProxyModelEntry {
     pub repo: String,
     pub tag: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
     pub measurement: ProxyMeasurement,
     pub enclaves: BTreeMap<String, ProxyEnclave>,
 }
 
+impl ProxyModelEntry {
+    pub(super) fn trust_key(&self, slug: &str) -> String {
+        match (&self.project, &self.revision) {
+            (None, None) => format!("{slug}@{}", self.tag),
+            (project, revision) => format!("{slug:?}@{:?}:{project:?}:{revision:?}", self.tag),
+        }
+    }
+}
+
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+#[serde(try_from = "WireMeasurement")]
 pub struct ProxyMeasurement {
     #[serde(rename = "type")]
     pub kind: String,
     pub registers: Vec<String>,
+}
+
+// A measurement has exactly one wire shape. In particular, never ignore a
+// conflicting named register or silently take the last duplicate field.
+#[derive(serde::Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum WireMeasurement {
+    Legacy {
+        #[serde(rename = "type")]
+        kind: String,
+        registers: Vec<String>,
+    },
+    Snp {
+        #[serde(rename = "Launch")]
+        launch: String,
+    },
+    #[serde(rename_all = "UPPERCASE")]
+    Tdx {
+        mrtd: String,
+        rtmr0: String,
+        rtmr1: String,
+        rtmr2: String,
+        rtmr3: String,
+    },
+}
+
+impl TryFrom<WireMeasurement> for ProxyMeasurement {
+    type Error = &'static str;
+
+    fn try_from(wire: WireMeasurement) -> Result<Self, Self::Error> {
+        let (kind, registers) = match wire {
+            WireMeasurement::Legacy { kind, registers } => return Ok(Self { kind, registers }),
+            WireMeasurement::Snp { launch } => ("sev-snp", vec![launch]),
+            WireMeasurement::Tdx {
+                mrtd,
+                rtmr0,
+                rtmr1,
+                rtmr2,
+                rtmr3,
+            } => ("tdx", vec![mrtd, rtmr0, rtmr1, rtmr2, rtmr3]),
+        };
+        if !registers.iter().all(|r| is_register_hex(r)) {
+            return Err("expected a 48-byte hex register");
+        }
+        Ok(Self {
+            kind: kind.into(),
+            registers,
+        })
+    }
 }
 
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
@@ -135,9 +200,7 @@ pub struct RouterTcb {
     pub microcode: u8,
 }
 
-/// A proxy model entry whose registers, repo and tag all matched one pin
-/// (compiled, or admin-added and Sigstore-verified) for `slug`. `entry.repo`
-/// and `entry.tag` are therefore the pinned provenance.
+/// A model whose release identity and registers matched a single pin for `slug`.
 #[derive(Debug, Clone)]
 pub struct PinnedModel {
     pub slug: String,
@@ -240,8 +303,8 @@ pub trait TinfoilVerifier: Send + Sync {
         0
     }
     fn verify_router(&self, bundle: &AtcBundle) -> Result<VerifiedRouter, TinfoilVerifyError>;
-    /// Verifies that `entry` matches a pin (compiled or admin-added) for `slug`: the measurement
-    /// registers, `repo` and `tag` must all equal one pinned row. Enclave
+    /// Match the registers, repository, tag and any project and revision
+    /// against a single pin for `slug`. Enclave
     /// metadata (`enclaves`) is passed through unverified. `entry` is
     /// caller-supplied, so callers must obtain it from a source whose
     /// integrity is established separately (the router's attested TLS
@@ -256,6 +319,37 @@ pub trait TinfoilVerifier: Send + Sync {
 #[cfg(test)]
 mod proxy_doc_tests {
     use super::*;
+
+    #[test]
+    fn named_registers_are_ordered_and_bad_shapes_are_isolated() {
+        let reg = |n: u8| format!("{n:02x}").repeat(48);
+        let entry = |measurement: serde_json::Value| {
+            serde_json::json!({
+                "repo": "", "project": "org/model", "revision": "v2", "tag": "v1",
+                "measurement": measurement, "enclaves": {}
+            })
+        };
+        let doc: ProxyDoc = serde_json::from_value(serde_json::json!({"models": {
+            "snp": entry(serde_json::json!({"Launch": reg(1)})),
+            "tdx": entry(serde_json::json!({
+                "RTMR3": reg(4), "RTMR1": reg(2), "MRTD": reg(0),
+                "RTMR2": reg(3), "RTMR0": reg(1)
+            })),
+            "partial": entry(serde_json::json!({"MRTD": reg(0)})),
+            "short": entry(serde_json::json!({"Launch": "00"})),
+            "nonhex": entry(serde_json::json!({"Launch": "zz".repeat(48)})),
+            "mixed": entry(serde_json::json!({"Launch": reg(0), "type": "t", "registers": [reg(1)]})),
+        }})).unwrap();
+        assert_eq!(doc.models["snp"].measurement.registers, [reg(1)]);
+        assert_eq!(
+            doc.models["tdx"].measurement.registers,
+            [reg(0), reg(1), reg(2), reg(3), reg(4)]
+        );
+        assert_eq!(
+            doc.malformed.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["mixed", "nonhex", "partial", "short"]
+        );
+    }
 
     #[test]
     fn a_malformed_entry_is_isolated() {

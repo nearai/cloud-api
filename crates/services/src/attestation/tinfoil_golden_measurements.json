@@ -1,6 +1,11 @@
 {
   "router": [
     {
+      "measurement": "20311ea83553d4c04ad1c4e546da4134253c4b250eae002300e0c4d55a0702df90daa14e8735a46c91a6531a8806f4a8",
+      "repo": "tinfoilsh/confidential-model-router",
+      "tag": "v0.0.184"
+    },
+    {
       "measurement": "38d78f2dc338d57bb25ebdcf47be52e6e98da59ebc205bda6d82c60101ef8d2d893f6b0092e3b6bd7a6c683942a067e3",
       "repo": "tinfoilsh/confidential-model-router",
       "tag": "v0.0.156"
@@ -29,6 +34,11 @@
       "measurement": "b3be62c7199d8e4d24f130e5651bdc8a62a2532f72c7e87c986bec54bf5f90bab703ad4dbfc5e45bfd385f8972dfc66c",
       "repo": "tinfoilsh/confidential-model-router",
       "tag": "v0.0.155"
+    },
+    {
+      "measurement": "baa27c58adc1ae38cb8c940e6a74637b9e261df70279df74a422f6505b4f36c1458ffacc4634cc28bb1ffa5738a45507",
+      "repo": "tinfoilsh/confidential-model-router",
+      "tag": "v0.0.190"
     },
     {
       "measurement": "dd2bc29f91f1bd68b5c946257ab6c89cf801d234ad99bc714ba5521337860b52fc47a48816f5c66ab6775c8b7a7fd0bb",
@@ -226,12 +236,34 @@
       },
       {
         "registers": [
+          "12d98a61423b818fe31df99ebc4b952a235e087e0c0d8bf3febb7a0aaa9b37b722589f7ac060b9d140236963553680a4"
+        ],
+        "repo": "",
+        "tag": "v0.15.9",
+        "project": "tinfoil-inference/glm-5-3",
+        "revision": "v0.0.17"
+      },
+      {
+        "registers": [
           "29717ea101027e824b19fbf94da1b7a6404287016368de32c4aae13f5732566b8683f08211f1ade53ecc191e7909ad6c",
           "a787299fe2e84295a406dde367abac5b40128c1e13aa81dfde4a5c2e39682e45cde7bb84cefc7f33f25ac645fc265030",
           "024d442593b797df275b0a229df8f9cc3c3333345d59a0b95e7b0242a30a9d82b0a965ef4b0039ef0423e870c6828845"
         ],
         "repo": "tinfoilsh/confidential-glm5-3-nvfp4",
         "tag": "v0.0.3"
+      },
+      {
+        "registers": [
+          "89a4e091673ecaf6f270c3778e28716a306b78f0bbd452f601dc4c83c9dcaae4f65916d641c6d034ed2a4b2ca0cb1b0f",
+          "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+          "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+          "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+          "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+        ],
+        "repo": "",
+        "tag": "v0.15.9",
+        "project": "tinfoil-inference/glm-5-3",
+        "revision": "v0.0.17"
       },
       {
         "registers": [
@@ -244,12 +276,34 @@
       },
       {
         "registers": [
+          "b558c26b4b2909e86a39e9c035052e19c55e24b2bef73963eb041f27196a96e6eccd26771bd92d9ac13567a30f17b981"
+        ],
+        "repo": "",
+        "tag": "v0.15.8",
+        "project": "tinfoil-inference/glm-5-3",
+        "revision": "v0.0.16"
+      },
+      {
+        "registers": [
           "b64eb23f1441a8f25e29d901782fbb82f894f434db70cb1658dd37c398715bfff070f3b732f2e623bf151e56d2699188",
           "7e57f9877b4533e7dcb8dd7419dfaf422f3c7cef6fd337a4eaf27ae90a751ff04945ef0d4fb6c3753285cb1f09ce048e",
           "affb1973ecb2abb9edfe87939de38030f1a38ce4de08966e3580721b41436409d6bc9ab8c6dbdbe7a4476d360b639721"
         ],
         "repo": "tinfoilsh/confidential-glm5-3-nvfp4",
         "tag": "v0.0.7"
+      },
+      {
+        "registers": [
+          "c811bc64e2007ce48ea4c34fd8f92e3a6e7498e5906be4e2270cb96ff01c84ceab057ea1ca7edbe39c6b74c916b52b2e",
+          "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+          "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+          "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+          "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+        ],
+        "repo": "",
+        "tag": "v0.15.8",
+        "project": "tinfoil-inference/glm-5-3",
+        "revision": "v0.0.16"
       }
     ],
     "glm-5-3-flash": [

@@ -5479,6 +5479,20 @@ mod tests {
     }
 
     #[test]
+    fn test_map_provider_error_unverified_model_becomes_502() {
+        let error = inference_providers::attested::tinfoil::unavailable("malformed_evidence");
+        let result =
+            CompletionServiceImpl::map_provider_error("test-model", &error, "test", Uuid::nil());
+        assert!(matches!(
+            result,
+            ports::CompletionError::ProviderError {
+                status_code: 502,
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn test_map_provider_error_external_500_becomes_502() {
         let error = inference_providers::CompletionError::HttpError {
             status_code: 500,

@@ -357,6 +357,7 @@ pub async fn run(client: &reqwest::Client, cfg: &ProbeConfig) -> Result<ProbeOut
                         let distinct = p
                             .models
                             .values()
+                            .filter(|m| m.project.is_none() && m.revision.is_none())
                             .map(|m| (&m.repo, &m.tag))
                             .collect::<std::collections::BTreeSet<_>>()
                             .len();
@@ -387,13 +388,17 @@ pub async fn run(client: &reqwest::Client, cfg: &ProbeConfig) -> Result<ProbeOut
     let mut releases: BTreeMap<(String, String), ()> = BTreeMap::new();
     for (slug, m) in &proxy.models {
         observations.models.push(ModelObservation {
+            project: m.project.clone(),
+            revision: m.revision.clone(),
             slug: slug.clone(),
             repo: m.repo.clone(),
             tag: m.tag.clone(),
             kind: m.measurement.kind.clone(),
             registers: m.measurement.registers.clone(),
         });
-        releases.insert((m.repo.clone(), m.tag.clone()), ());
+        if m.project.is_none() && m.revision.is_none() {
+            releases.insert((m.repo.clone(), m.tag.clone()), ());
+        }
     }
     for (repo, tag) in releases.into_keys() {
         match fetch_release_attestation(client, cfg, &repo, &tag).await {
@@ -1002,6 +1007,32 @@ mod tests {
             let text = text.clone();
             Box::pin(async move { Ok(text) })
         })
+    }
+
+    #[tokio::test]
+    async fn registry_projects_do_not_trigger_repository_lookups() {
+        let (server, mut cfg) = server().await;
+        cfg.proxy_fetcher = Some(fixed_proxy(
+            serde_json::json!({"models": {
+                "m": {"repo": "", "project": "org/model", "revision": "v2", "tag": "v1",
+                      "measurement": {"Launch": "ab".repeat(48)}, "enclaves": {}}
+            }})
+            .to_string(),
+        ));
+        let out = run(&reqwest::Client::new(), &cfg).await.unwrap();
+        assert!(out.complete);
+        assert_eq!(
+            out.observations.models[0].project.as_deref(),
+            Some("org/model")
+        );
+        assert_eq!(out.observations.models[0].revision.as_deref(), Some("v2"));
+        assert!(out.sigstore.models.is_empty());
+        assert!(server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .all(|req| !req.url.path().contains("/releases/")));
     }
 
     #[tokio::test]

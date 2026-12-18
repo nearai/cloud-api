@@ -1,7 +1,7 @@
 //! Time from a measurement's first `unknown_*` rejection to its first
 //! admission (the `cloud_api.attested_3p.time_to_trust_seconds` (`provider:tinfoil`) metric).
 //!
-//! Keys are router release digests and `slug@tag` strings, never customer data.
+//! Keys identify router releases or model versions, including project revisions when present.
 
 use std::sync::Mutex;
 use std::time::Duration;

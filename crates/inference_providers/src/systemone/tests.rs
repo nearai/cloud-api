@@ -43,16 +43,9 @@ fn mixed_questions_preserve_exact_response_bytes_and_extensions() {
 }
 
 #[test]
-fn question_instructions_are_required_and_preserve_structured_content() {
+fn question_instructions_preserve_structured_content() {
     for question in request().questions.values() {
         let mut value = serde_json::to_value(question).unwrap();
-        value.as_object_mut().unwrap().remove("instructions");
-        let error = serde_json::from_value::<Question>(value.clone()).unwrap_err();
-        assert!(error.to_string().contains("missing field `instructions`"));
-
-        value["instructions"] = json!(null);
-        assert!(serde_json::from_value::<Question>(value.clone()).is_err());
-
         for instructions in [
             json!("Evaluate the request."),
             json!({"task":"Evaluate the request."}),
@@ -114,7 +107,7 @@ fn rejects_invalid_question_shapes_and_bounds() {
         json!({"type":"unknown"}),
         json!({"type":"choice","instructions":"Choose a team.","criteria":{}}),
         json!({"type":"score","instructions":"Rate urgency.","criteria":[]}),
-        json!({"type":"score","instructions":"Rate urgency.","criteria":vec!["level";11]}),
+        json!({"type":"score","instructions":"Rate urgency.","criteria":vec!["level";27]}),
         json!({"type":"noul","instructions":"Is this urgent?","extra":"ignored?"}),
         json!({"type":"box","instructions":"Locate the receipt.","criteria":[]}),
     ] {
@@ -226,4 +219,163 @@ fn generation_ids_fit_receipt_and_usage_database_columns() {
             SystemOneResponseWithBytes::parse(serde_json::to_vec(&value).unwrap(), &request());
         assert_eq!(parsed.is_ok(), valid, "length {length}");
     }
+}
+
+#[test]
+fn named_questions_and_choice_criteria_keep_wire_order() {
+    let input = r#"{"model":"example/decision","state":{"z":"last","a":"first"},"questions":{
+        "z":{"type":"choice","criteria":{"third":null,"first":null,"second":null}},
+        "a":{"type":"noul","criteria":{"false":"no"}}}}"#;
+    let request: SystemOneRequest = serde_json::from_str(input).unwrap();
+    request.validate().unwrap();
+    let wire = serde_json::to_string(&request).unwrap();
+    assert!(wire.contains(r#""state":{"z":"last","a":"first"}"#));
+    assert!(wire.contains(r#""questions":{"z":{"type":"choice","criteria":{"third":null,"first":null,"second":null}},"a":"#));
+    let answer = json!({"model":"example/decision","usage":{"input_tokens":8,"output_tokens":2},
+        "answers":{"z":{"type":"choice","choice":"third","confidence":0.7,
+            "probabilities":{"first":0.2,"second":0.1,"third":0.7}},"a":{"type":"noul","noul":0.8}}});
+    SystemOneResponseWithBytes::parse(serde_json::to_vec(&answer).unwrap(), &request).unwrap();
+    let mut wrong = answer;
+    wrong["answers"]["z"]["probabilities"] = json!({"first":0.2, "x":0.1, "third":0.7});
+    assert!(
+        SystemOneResponseWithBytes::parse(serde_json::to_vec(&wrong).unwrap(), &request).is_err()
+    );
+}
+
+fn prepare(input: serde_json::Value) -> Result<SystemOneRequest, &'static str> {
+    let mut request: SystemOneRequest =
+        serde_json::from_value(input).map_err(|_| "invalid shape")?;
+    request.prepare_for_inference()?;
+    Ok(request)
+}
+
+fn with_options(options: serde_json::Value) -> serde_json::Value {
+    let mut input = json!({"model":"example/decision", "state":{"items":["x","y","z"]},
+        "questions":{"q":{"type":"noul","criteria":{"true":"yes"}}}});
+    input
+        .as_object_mut()
+        .unwrap()
+        .extend(options.as_object().unwrap().clone());
+    input
+}
+
+#[test]
+fn options_can_be_top_level_or_scoped_to_the_gateway_or_model_namespace() {
+    let options = json!({"reasoning":"on","latency_mode":"quality",
+        "tags":{"t":{"questions":["q"]}},"sort":{"s":{"items":"items","instructions":"alphabetical"}}});
+    for scope in ["near-ai", "example"] {
+        let request = prepare(with_options(
+            json!({"reasoning":"on","provider":{"options":{(scope):options}}}),
+        ))
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(request).unwrap(),
+            with_options(options.clone())
+        );
+    }
+    for invalid in [
+        json!({"provider":{"options":{"other":options}}}),
+        json!({"provider":{"options":{"example":{"reasoning":"typo"}}}}),
+        json!({"provider":{"options":{"near-ai":{"unknown":true}}}}),
+        json!({"provider":{"order":["x"],"options":{}}}),
+        json!({"provider":{"options":{"example":{"reasoning":"on"},"near-ai":{"reasoning":"off"}}}}),
+        json!({"latency_mode":"fast","provider":{"options":{"near-ai":{"latency_mode":"quality"}}}}),
+        json!({"grounding":{}}),
+        json!({"provider":{"options":{"near-ai":{"grounding":{}}}}}),
+        json!({"tags":{"t":{"questions":["q","q"]}}}),
+        json!({"tags":{"t":{"questions":["unknown"]}}}),
+        json!({"sort":{"q":{"items":"items","instructions":"a"}}}),
+        json!({"sort":{"s":{"items":"missing","instructions":"a"}}}),
+        json!({"sort":{"s":{"items":"items","instructions":"  "}}}),
+        json!({"sort":{"s":{"items":"items","instructions":"a","extra":1}}}),
+    ] {
+        assert!(prepare(with_options(invalid)).is_err());
+    }
+}
+
+#[test]
+fn sorts_require_a_complete_permutation_and_preserve_signed_bytes() {
+    for (state, ids) in [
+        (json!(["x", "y", "z"]), json!(["2", "0", "1"])),
+        (
+            json!({"red":3,"blue":4,"green":5}),
+            json!(["green", "red", "blue"]),
+        ),
+    ] {
+        let request = prepare(with_options(
+            json!({"state":state, "sort":{"rank":{"instructions":"ascending"}}}),
+        ))
+        .unwrap();
+        let mut answer = json!({"id":"generation-1","model":"example/decision",
+            "answers":{"q":{"type":"noul","noul":0.8,"confidence":0.8},
+                       "rank":{"type":"sort","sorted":ids,"confidence":0.7}},
+            "usage":{"input_tokens":11,"output_tokens":7}});
+        let raw = serde_json::to_vec_pretty(&answer).unwrap();
+        let verified = SystemOneResponseWithBytes::parse(raw.clone(), &request).unwrap();
+        assert_eq!(verified.raw_bytes, raw);
+        for bad in [
+            json!({"type":"choice","choice":ids[0],"confidence":0.7,"probabilities":{}}),
+            json!({"type":"sort","sorted":[ids[0]]}),
+            json!({"type":"sort","sorted":[ids[0],ids[1],ids[1]]}),
+            json!({"type":"sort","sorted":[ids[0],ids[1],"unknown"]}),
+            json!({"type":"sort","sorted":ids,"confidence":1.1}),
+        ] {
+            answer["answers"]["rank"] = bad;
+            assert!(SystemOneResponseWithBytes::parse(
+                serde_json::to_vec(&answer).unwrap(),
+                &request
+            )
+            .is_err());
+        }
+        answer["answers"].as_object_mut().unwrap().remove("rank");
+        assert!(
+            SystemOneResponseWithBytes::parse(serde_json::to_vec(&answer).unwrap(), &request)
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn criteria_bounds_and_provider_specific_hints() {
+    for n in [10, 11, 26, 27] {
+        let input =
+            with_options(json!({"questions":{"q":{"type":"score","criteria":vec!["level";n]}}}));
+        assert_eq!(prepare(input).is_ok(), n <= 26);
+    }
+    for n in [1, 255, 256] {
+        let choices: serde_json::Map<_, _> = (0..n).map(|i| (i.to_string(), json!(null))).collect();
+        let result = prepare(with_options(
+            json!({"questions":{"q":{"type":"choice","criteria":choices}}}),
+        ));
+        assert_eq!(result.is_ok(), n <= 255);
+        if let Ok(request) = result {
+            assert_eq!(request.validation_hint().is_some(), n == 1);
+        }
+    }
+    for n in [64, 65] {
+        let questions: serde_json::Map<_, _> = (0..n)
+            .map(|i| (i.to_string(), json!({"type":"noul","instructions":"check"})))
+            .collect();
+        let request = prepare(with_options(json!({"questions":questions}))).unwrap();
+        assert_eq!(request.validation_hint().is_some(), n > 64);
+    }
+}
+
+#[test]
+fn hosted_jev_still_requires_instructions_and_its_original_score_limit() {
+    for q in [
+        json!({"type":"noul","criteria":{"true":"yes"}}),
+        json!({"type":"choice","criteria":{"one":null,"two":null}}),
+        json!({"type":"score","criteria":["low","high"]}),
+        json!({"type":"score","instructions":"rate","criteria":vec!["level";11]}),
+    ] {
+        let mut request = prepare(with_options(json!({"questions":{"q":q}}))).unwrap();
+        request.model = "typesafe/jev-1.13".into();
+        assert!(request.prepare_for_inference().is_err());
+    }
+    let mut request = request();
+    request.model = "typesafe/jev-1.13".into();
+    request.prepare_for_inference().unwrap();
+    request.reasoning = Some(DecisionReasoning::Auto);
+    assert!(request.prepare_for_inference().is_err());
 }

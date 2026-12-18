@@ -52,7 +52,7 @@
 use crate::cp::CatalogModelFixture;
 use crate::cp::MockCp;
 use crate::stack::{Stack, StackOptions, MOCK_USER_AGENT};
-use inference_providers::mock::{ResponseTemplate, ToolCall};
+use inference_providers::mock::{MockProvider, ResponseTemplate, ToolCall};
 use inference_providers::{CompletionError, RerankError};
 use serde_json::{json, Value};
 use std::io::Write;
@@ -273,6 +273,7 @@ async fn pinned(
     response
 }
 
+const DECISIONS: &str = "example/decisions";
 const RERANKER: &str = "Qwen/Qwen3-Reranker-0.6B";
 
 /// A successful admission and nothing else: the catalog is cached by then.
@@ -313,6 +314,7 @@ async fn request_and_response_content_never_leaves_through_logs_or_outbound_call
                 crate::stack::QWEN_OUTPUT_COST,
             ),
             CatalogModelFixture::listed(RERANKER, 1_000, 0),
+            CatalogModelFixture::listed(DECISIONS, 3, 2).output_modalities(&["decisions"]),
         ],
         // The reporter's service token carries a token too.
         internal_usage_token: Some(t.tok("usagetoken")),
@@ -353,6 +355,57 @@ async fn request_and_response_content_never_leaves_through_logs_or_outbound_call
         response.header("x-request-id").to_str().unwrap(),
         t.client_request_id
     );
+    // Decision options must reach the provider, including the ordered identifiers.
+    let question = t.tok("decision");
+    let group = t.tok("tagname");
+    let order = t.tok("sortname");
+    let items = t.tok("itemkey");
+    let expected = json!({
+        "tags":{(group):{"questions":[question],"instructions":t.tok("tagtext")}},
+        "sort":{(order.clone()):{"items":items,"instructions":t.tok("sorttext")}},
+        "reasoning":"auto","latency_mode":"fast"
+    });
+    let options = expected.clone();
+    let decision = json!({
+        "model":DECISIONS,
+        "state":{(items):[t.tok("item1"),t.tok("item2"),t.tok("item3")]},
+        "questions":{(question.clone()):{"type":"noul","criteria":{"true":t.tok("criterion")}}},
+        "provider":{"options":{"near-ai":options}}
+    });
+    let answers = json!({
+        (question):{"type":"noul","noul":0.75,"confidence":0.75},
+        (order.clone()):{"type":"sort","sorted":["2","0","1"],"confidence":0.8}
+    });
+    let provider = MockProvider::new_accept_all().with_systemone_handler(move |request, _| {
+        let wire = serde_json::to_value(&request).unwrap();
+        for field in ["tags", "sort", "reasoning", "latency_mode"] {
+            assert!(wire[field] == expected[field], "provider receives {field}");
+        }
+        let raw = serde_json::to_vec(&json!({
+            "id":format!("decision-{}", Uuid::new_v4()), "model":DECISIONS,
+            "answers": answers, "usage":{"input_tokens":23,"output_tokens":4}
+        }))
+        .unwrap();
+        inference_providers::SystemOneResponseWithBytes::parse(raw, &request)
+    });
+    stack
+        .pool
+        .register_provider(DECISIONS.to_string(), Arc::new(provider))
+        .await;
+    let response = pinned(
+        &stack,
+        FIRST_DECISION,
+        post(&stack, "/v1/systemone", &t)
+            .add_header("Authorization", format!("Bearer {key}"))
+            .json(&decision),
+    )
+    .await;
+    assert_eq!(response.status_code(), 200);
+    assert_eq!(
+        response.json::<Value>()["answers"][&order]["sorted"],
+        json!(["2", "0", "1"])
+    );
+
     let mut streamed = content_fields(&t);
     streamed["stream"] = json!(true);
     streamed["stream_options"] = json!({"include_usage": true});
@@ -688,6 +741,11 @@ async fn request_and_response_content_never_leaves_through_logs_or_outbound_call
     );
 }
 
+const FIRST_DECISION: &[&str] = &[
+    "POST /v1/admission/admit",
+    "GET /v1/internal/catalog/model-lookup",
+    "PUT /v1/internal/chat-signatures",
+];
 const FIRST_CHAT: &[&str] = &[
     "POST /v1/admission/admit",
     "GET /v1/internal/catalog/model-lookup",
@@ -701,8 +759,8 @@ const FIRST_RERANK: &[&str] = &[
     "GET /v1/internal/catalog/model-lookup",
 ];
 const MESSAGES_QUERY_REFUSED: &[&str] = ADMISSION;
-/// One final per admitted request: eight billed, and the not_billed finals of the admitted
+/// One final per admitted request: nine billed, and the not_billed finals of the admitted
 /// requests that failed.
-const PUBLISHED_EVENTS: usize = 14;
+const PUBLISHED_EVENTS: usize = 15;
 const NOT_BILLED_EVENTS: usize = 5;
-const FINISHED_LINES: usize = 13;
+const FINISHED_LINES: usize = 14;

@@ -728,8 +728,8 @@ where
                                 }
                                 Some(inference_providers::V4SseFrameKind::Event) | None => {}
                             }
-                            // Track chat_id for attestation (updated on each chunk).
-                            if !chat_chunk.id.trim().is_empty() {
+                            // Finalize and release the same ID that owns the routing pin.
+                            if self.last_chat_id.is_none() && !chat_chunk.id.trim().is_empty() {
                                 self.last_chat_id = Some(chat_chunk.id.clone());
                             }
 
@@ -6636,12 +6636,17 @@ mod tests {
         let attestation = Arc::new(SpyAttestationService::new());
         let mut stream = terminal_test_stream(vec![
             Ok(v4_sse_chunk(
-                "chat-v4-ok",
+                "  ",
                 inference_providers::V4SseFrameKind::Event,
                 None,
             )),
             Ok(v4_sse_chunk(
                 "chat-v4-ok",
+                inference_providers::V4SseFrameKind::Event,
+                None,
+            )),
+            Ok(v4_sse_chunk(
+                "later-id",
                 inference_providers::V4SseFrameKind::End,
                 Some(TokenUsage::new(5, 3)),
             )),

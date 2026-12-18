@@ -72,8 +72,10 @@ impl UnclaimedStream {
         use futures::StreamExt;
         use inference_providers::StreamChunk;
 
+        // A delayed ID can arrive after the handler's task-local scope has ended.
+        let usage = crate::usage_sink::current_request_usage();
         Box::pin(futures::stream::unfold(
-            (stream, Some((self, pool))),
+            (stream, Some((self, pool, usage))),
             |(mut stream, mut pending)| async move {
                 let event = stream.next().await?;
                 let id = match &event {
@@ -89,12 +91,15 @@ impl UnclaimedStream {
                     }
                 };
 
-                if let Some((id, (guard, pool))) = id.zip(pending.as_mut()) {
-                    pool.store_chat_id_mapping(id.clone(), guard.provider.clone())
-                        .await;
-                    guard.provider.pin_chat_connection(&guard.request_hash, id);
-                    guard.armed = false;
-                    pending = None;
+                if let Some(id) = id {
+                    if let Some((guard, pool, usage)) = pending.take() {
+                        let mapping =
+                            pool.store_chat_id_mapping(id.clone(), guard.provider.clone());
+                        crate::usage_sink::with_request_usage(usage, mapping).await;
+
+                        guard.provider.pin_chat_connection(&guard.request_hash, id);
+                        guard.disarm();
+                    }
                 }
 
                 Some((event, (stream, pending)))

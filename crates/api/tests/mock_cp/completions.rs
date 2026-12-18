@@ -467,6 +467,37 @@ async fn pq_embeddings_without_a_receipt_id_are_returned_and_billed_once() {
     }
 }
 
+fn stream_receipt(algorithm: &str, model: &str) -> Value {
+    let size = match algorithm {
+        "ml-dsa-65" => 3309,
+        "ml-dsa-87" => 4627,
+        _ => panic!("unexpected signing algorithm"),
+    };
+    let address = "a".repeat(128);
+    let text = serde_json::to_string(&(
+        "nearai-e2ee-receipt-v1",
+        algorithm,
+        &address,
+        "b".repeat(128),
+        "c".repeat(32),
+        "/v1/chat/completions",
+        model,
+        true,
+        "success",
+        "d".repeat(128),
+        "e".repeat(128),
+    ))
+    .unwrap();
+
+    json!({
+        "text": text,
+        "signature": "ab".repeat(size),
+        "signing_address": address,
+        "signing_algo": algorithm,
+        "signature_kind": "provider_tee",
+    })
+}
+
 #[tokio::test]
 async fn pq_stream_promotes_the_first_nonblank_id_without_changing_bytes() {
     use wiremock::matchers::{method, path};
@@ -480,6 +511,7 @@ async fn pq_stream_promotes_the_first_nonblank_id_without_changing_bytes() {
         pins,
     } = pq_backend(true).await;
 
+    let mut count = 0;
     for (algorithm, pin) in pins {
         for (index, placeholder) in [None, Some(""), Some("   ")].into_iter().enumerate() {
             let id = format!("chat-{algorithm}-{index}");
@@ -504,8 +536,7 @@ async fn pq_stream_promotes_the_first_nonblank_id_without_changing_bytes() {
                 .expect(1)
                 .mount_as_scoped(&backend)
                 .await;
-            let mut receipt = crate::cp::signature_fixture("provider_tee")["signature"].clone();
-            receipt["signing_algo"] = json!(algorithm);
+            let receipt = stream_receipt(algorithm, &model);
             let _lookup = Mock::given(method("GET"))
                 .and(path(format!("/v1/signature/{id}")))
                 .and(wiremock::matchers::query_param("signing_algo", algorithm))
@@ -529,7 +560,20 @@ async fn pq_stream_promotes_the_first_nonblank_id_without_changing_bytes() {
 
             assert_eq!(response.status_code(), 200, "{}", response.text());
             assert_eq!(response.text(), wire);
-            stack.settled().await;
+
+            count += 1;
+            let events = stack.published_exactly(count).await;
+            let usage = &events.last().unwrap()["payload"];
+            let stored = stack
+                .cp
+                .stored_signatures()
+                .get(&id, algorithm)
+                .expect("the stream receipt was stored");
+
+            assert!(usage["request_id"].is_string());
+            assert!(usage["attempt"].is_u64());
+            assert_eq!(stored["request_id"], usage["request_id"]);
+            assert_eq!(stored["attempt"], usage["attempt"]);
         }
     }
 }

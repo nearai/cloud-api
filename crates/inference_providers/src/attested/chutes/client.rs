@@ -54,6 +54,10 @@ pub struct E2eInstance {
     pub instance_id: String,
     /// Base64-encoded ML-KEM-768 public key (1184 raw bytes).
     pub e2e_pubkey: String,
+    /// The launch config of this instance; compared with the quote's
+    /// `workload.config_id` on VM image 1.6.0 and later.
+    #[serde(default)]
+    pub config_id: Option<String>,
     /// Single-use nonce tokens bound to this instance (consumed by `/e2e/invoke`).
     #[serde(default)]
     pub nonces: Vec<String>,

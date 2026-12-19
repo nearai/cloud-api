@@ -59,7 +59,12 @@ impl ChutesObserver {
             body,
             signature,
         )?;
-        verify_gpu(&self.inner, instance, &hex::encode(&q.report_data[..32])).await?;
+        verify_gpu(
+            &self.inner,
+            &instance.gpu_evidence,
+            &hex::encode(&q.report_data[..32]),
+        )
+        .await?;
         Ok(Registers {
             mrtd: hex::encode(q.mrtd),
             rtmr0: hex::encode(q.rtmr0),
@@ -82,6 +87,7 @@ mod tests {
                 gpu_evidence: vec![],
                 instance_id: "inst-1".to_string(),
                 certificate: "Y2VydA==".to_string(),
+                ..Default::default()
             },
             signature: signed.then(|| "c2ln".to_string()),
             attested_body: signed.then(|| "Ym9keQ==".to_string()),

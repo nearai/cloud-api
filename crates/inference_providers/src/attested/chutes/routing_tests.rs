@@ -24,6 +24,8 @@ impl ChutesInstanceVerifier for RecordingVerifier {
         evidence: &InstanceEvidence,
         boot_nonce: &str,
         e2e_pubkey: &str,
+        _chute_id: &str,
+        _config_id: Option<&str>,
     ) -> Result<VerifiedInstanceInfo, String> {
         assert_eq!(boot_nonce.len(), 64);
         let call_count = {
@@ -326,6 +328,7 @@ async fn discovery_refreshes_when_only_other_keys_have_cached_nonces() {
                 instance_id: "other".into(),
                 e2e_pubkey: b64(&[42; 1184]),
                 nonces: vec!["unused".into()],
+                config_id: None,
             }],
             expires_at: std::time::Instant::now() + std::time::Duration::from_secs(60),
             generation: 1,
@@ -402,6 +405,7 @@ async fn nonce_consumption_rechecks_key_after_concurrent_cache_rotation() {
             instance_id: "same-id".into(),
             e2e_pubkey: "new-key".into(),
             nonces: vec!["new-nonce".into()],
+            config_id: None,
         }],
         expires_at: std::time::Instant::now() + std::time::Duration::from_secs(60),
         generation: 1,

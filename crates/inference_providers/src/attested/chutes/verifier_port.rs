@@ -47,5 +47,7 @@ pub trait ChutesInstanceVerifier: Send + Sync {
         evidence: &InstanceEvidence,
         boot_nonce: &str,
         e2e_pubkey: &str,
+        chute_id: &str,
+        config_id: Option<&str>,
     ) -> Result<VerifiedInstanceInfo, String>;
 }

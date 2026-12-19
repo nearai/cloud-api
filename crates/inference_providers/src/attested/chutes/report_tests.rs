@@ -16,6 +16,8 @@ impl ChutesInstanceVerifier for ReportVerifier {
         evidence: &InstanceEvidence,
         boot_nonce: &str,
         e2e_pubkey: &str,
+        _chute_id: &str,
+        _config_id: Option<&str>,
     ) -> Result<VerifiedInstanceInfo, String> {
         self.calls.lock().unwrap().push((
             evidence.instance_id.clone(),

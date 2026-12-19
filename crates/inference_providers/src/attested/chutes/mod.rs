@@ -672,7 +672,13 @@ impl Provider {
                 };
                 match self
                     .verifier
-                    .attest_instance(evidence, boot_nonce, e2e_pubkey)
+                    .attest_instance(
+                        evidence,
+                        boot_nonce,
+                        e2e_pubkey,
+                        &chute_id,
+                        inst.config_id.as_deref(),
+                    )
                     .await
                 {
                     Ok(info) => {
@@ -1738,7 +1744,13 @@ impl InferenceProvider for Provider {
             let e2e_pubkey = inst.e2e_pubkey.trim();
             let info = match self
                 .verifier
-                .attest_instance(evidence, &boot_nonce, e2e_pubkey)
+                .attest_instance(
+                    evidence,
+                    &boot_nonce,
+                    e2e_pubkey,
+                    &chute_id,
+                    inst.config_id.as_deref(),
+                )
                 .await
             {
                 Ok(info) => info,
@@ -2010,6 +2022,7 @@ mod tests {
                     instance_id: (*id).to_string(),
                     e2e_pubkey: "cGs=".to_string(), // non-empty (base64 "pk")
                     nonces: nonces.iter().map(|n| (*n).to_string()).collect(),
+                    config_id: None,
                 })
                 .collect(),
             expires_at: std::time::Instant::now() + std::time::Duration::from_secs(3600),
@@ -2143,6 +2156,8 @@ mod tests {
             _evidence: &InstanceEvidence,
             _boot_nonce: &str,
             e2e_pubkey: &str,
+            _chute_id: &str,
+            _config_id: Option<&str>,
         ) -> Result<VerifiedInstanceInfo, String> {
             if self.ok {
                 Ok(VerifiedInstanceInfo {

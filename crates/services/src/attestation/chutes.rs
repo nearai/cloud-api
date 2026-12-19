@@ -6,17 +6,20 @@
 //!
 //! 1. **DCAP quote** — `AttestationVerifier::verify_tdx_quote` (Intel signature
 //!    chain, TCB floor, debug bit). Shared verbatim with NEAR.
-//! 2. **`report_data` bindings** — Chutes-specific: `report_data[0:32] =
-//!    SHA256(nonce ‖ e2e_pubkey)` (freshness + E2EE-key binding) and
-//!    `report_data[32:64] = SHA256(SPKI(cert))`.
-//! 3. **Measurement** — register-pin MRTD + RTMR0-2 (boot chain) **and the
+//! 2. **Measurement** — register-pin MRTD + RTMR0-2 (boot chain) **and the
 //!    runtime RTMR3** (running app/IMA layer) against a vetted snapshot of
 //!    Chutes' published golden values (`runtime_rtmrs.RTMR3`). This replaces
 //!    NEAR's event-log replay + image-hash path and authenticates the full
-//!    software identity, not just the boot chain.
-//! 4. **GPU** — NVIDIA NRAS, with the *Chutes-derived* nonce
-//!    (`SHA256(nonce ‖ e2e_pubkey)`, the same value sealed in `report_data[0:32]`
-//!    and bound into the GPU SPDM evidence), not the raw caller nonce.
+//!    software identity, not just the boot chain. The matched pin's version
+//!    decides the `report_data` layout of the next stage.
+//! 3. **`report_data` bindings** — Chutes-specific: `report_data[32:64] =
+//!    SHA256(SPKI(cert))`, and `report_data[0:32]` is `n = SHA256(nonce ‖
+//!    e2e_pubkey)` (freshness + E2EE-key binding) before VM image 1.6.0 and
+//!    `SHA256(n ‖ d ‖ c ‖ k ‖ g ‖ s)` from it (the workload and the GPU and
+//!    NVSwitch evidence; see `report_data`).
+//! 4. **GPU** — NVIDIA NRAS, with the *Chutes-derived* nonce `n` (bound into
+//!    the GPU SPDM evidence in both layouts), not the raw caller nonce. From
+//!    1.6.0 the evidence sent is the parsed `gpu_evidence_raw` the quote covers.
 //!
 //! On success the caller can open an ML-KEM-768 E2EE channel to the verified
 //! `e2e_pubkey` (see `inference_providers::attested::chutes::e2ee`) knowing it is
@@ -27,12 +30,13 @@
 use std::collections::HashSet;
 
 use inference_providers::attested::chutes::attestation as transform;
+use inference_providers::attested::chutes::evidence::GpuEvidence;
 use inference_providers::attested::chutes::evidence::InstanceEvidence;
 use inference_providers::attested::chutes::measurements::{
     ChutesMeasurementPolicy, MeasurementError,
 };
 use inference_providers::attested::chutes::report_data::{
-    freshness_digest, ChutesReportDataVerifier, ReportDataError,
+    freshness_digest, ChutesReportDataVerifier, ReportDataError, WorkloadCheck,
 };
 
 use inference_providers::attested::chutes::verifier_port::{
@@ -128,19 +132,24 @@ impl ChutesBackendVerifier {
     ///   anchor sealed into `report_data[0:32]`).
     /// - `e2e_pubkey` — the base64 ML-KEM-768 key from `/e2e/instances` for this
     ///   instance.
+    /// - `chute_id`, `config_id` — the chute asked about and the launch config
+    ///   `/e2e/instances` lists for the instance; compared with the quote's
+    ///   workload on VM image 1.6.0 and later.
     pub async fn verify_instance(
         &self,
         evidence: &InstanceEvidence,
         boot_nonce: &str,
         e2e_pubkey: &str,
+        chute_id: &str,
+        config_id: Option<&str>,
     ) -> Result<ChutesVerifiedInstance, ChutesVerifyError> {
         // Fail-closed up front: refuse if no golden measurements are configured.
         self.measurement_policy.assert_enforceable()?;
 
-        // 1 + 2. DCAP quote, then report_data bindings.
-        let q = verify_quote_and_bindings(&self.inner, evidence, boot_nonce, e2e_pubkey).await?;
+        // 1. DCAP quote.
+        let q = verify_quote(&self.inner, evidence).await?;
 
-        // 3. Register-pin the full chain — MRTD + RTMR0-2 (boot: firmware/kernel/
+        // 2. Register-pin the full chain — MRTD + RTMR0-2 (boot: firmware/kernel/
         //    cmdline) AND the runtime RTMR3 (running app/IMA layer) — to a vetted
         //    config (Chutes publishes the runtime RTMR3 in `runtime_rtmrs`).
         let matched = self
@@ -148,9 +157,22 @@ impl ChutesBackendVerifier {
             .verify(&q.mrtd, &q.rtmr0, &q.rtmr1, &q.rtmr2, &q.rtmr3)?;
         let measurement_config = format!("{} v{}", matched.name, matched.version);
 
-        // 4. GPU via NRAS, bound to the Chutes-derived nonce.
+        // 3. report_data bindings, in the layout of the matched pin's version.
+        let workload = WorkloadCheck::for_pin(&matched.version, evidence, chute_id, config_id)?;
+        let cert_der = transform::certificate_der(evidence)?;
+        ChutesReportDataVerifier.verify(
+            &q.report_data,
+            boot_nonce,
+            e2e_pubkey,
+            &cert_der,
+            workload.as_ref(),
+        )?;
+
+        // 4. GPU via NRAS, bound to the Chutes-derived nonce `n`. On the
+        //    workload layout the evidence is the one the quote covers.
         let gpu_nonce = hex::encode(freshness_digest(boot_nonce, e2e_pubkey));
-        let gpu_verdict = verify_gpu(&self.inner, evidence, &gpu_nonce).await?;
+        let gpu = gpu_for_nvidia(evidence, workload.as_ref())?;
+        let gpu_verdict = verify_gpu(&self.inner, &gpu, &gpu_nonce).await?;
 
         Ok(ChutesVerifiedInstance {
             instance_id: evidence.instance_id.clone(),
@@ -172,8 +194,7 @@ pub(super) fn shared_stage_verifier(pccs_url: Option<String>) -> AttestationVeri
     AttestationVerifier::with_policy(MeasurementPolicy::attested3p(HashSet::new()), pccs_url)
 }
 
-/// Stages 1 + 2 passed: the quote is genuine, fresh, and bound to this
-/// instance's E2EE key and certificate.
+/// A DCAP-verified quote: genuine, within the TCB floor, not debug.
 pub(super) struct BoundQuote {
     pub(super) report_data: [u8; 64],
     pub(super) mrtd: [u8; REGISTER_LEN],
@@ -207,18 +228,16 @@ pub(super) async fn verify_quote(
     })
 }
 
-/// 1 + 2. DCAP quote, then the serving bindings: freshness + e2e-key [0:32],
-/// cert SPKI [32:64].
-async fn verify_quote_and_bindings(
-    inner: &AttestationVerifier,
+/// The GPU evidence that goes to NVIDIA: on the workload layout the parsed
+/// `gpu_evidence_raw` the quote covers, never the separate `gpu_evidence`.
+fn gpu_for_nvidia(
     evidence: &InstanceEvidence,
-    boot_nonce: &str,
-    e2e_pubkey: &str,
-) -> Result<BoundQuote, ChutesVerifyError> {
-    let q = verify_quote(inner, evidence).await?;
-    let cert_der = transform::certificate_der(evidence)?;
-    ChutesReportDataVerifier.verify(&q.report_data, boot_nonce, e2e_pubkey, &cert_der)?;
-    Ok(q)
+    workload: Option<&WorkloadCheck<'_>>,
+) -> Result<Vec<GpuEvidence>, transform::TransformError> {
+    match workload {
+        Some(w) => transform::gpu_evidence_from_raw(w.gpu_evidence_raw()),
+        None => Ok(evidence.gpu_evidence.clone()),
+    }
 }
 
 /// 4. GPU: the SPDM evidence is bound to the Chutes-derived nonce
@@ -226,11 +245,11 @@ async fn verify_quote_and_bindings(
 ///    nonce. Inject it and verify via NRAS.
 pub(super) async fn verify_gpu(
     inner: &AttestationVerifier,
-    evidence: &InstanceEvidence,
+    gpu_evidence: &[GpuEvidence],
     gpu_nonce: &str,
 ) -> Result<String, ChutesVerifyError> {
     let gpu_nonce = gpu_nonce.to_string();
-    let mut nvidia_payload = transform::nvidia_payload(evidence)?;
+    let mut nvidia_payload = transform::nvidia_payload_of(gpu_evidence)?;
     // Fatal if the payload isn't an object: proceeding without injecting the
     // nonce would submit GPU evidence unbound to our freshness anchor.
     nvidia_payload
@@ -263,9 +282,11 @@ impl ChutesInstanceVerifier for ChutesBackendVerifier {
         evidence: &InstanceEvidence,
         boot_nonce: &str,
         e2e_pubkey: &str,
+        chute_id: &str,
+        config_id: Option<&str>,
     ) -> Result<VerifiedInstanceInfo, String> {
         // Inherent `verify_instance` (not the trait method) does the work.
-        self.verify_instance(evidence, boot_nonce, e2e_pubkey)
+        self.verify_instance(evidence, boot_nonce, e2e_pubkey, chute_id, config_id)
             .await
             .map(|v| VerifiedInstanceInfo {
                 instance_id: v.instance_id,
@@ -318,6 +339,7 @@ mod tests {
             gpu_evidence: vec![],
             instance_id: "inst-1".to_string(),
             certificate: "Y2VydA==".to_string(),
+            ..Default::default()
         }
     }
 
@@ -339,7 +361,13 @@ mod tests {
         // No golden values configured -> reject immediately, never touching DCAP.
         let v = ChutesBackendVerifier::new(ChutesMeasurementPolicy::new(vec![]), None);
         let err = v
-            .verify_instance(&dummy_evidence("BAACAIE="), &"a".repeat(64), "pk")
+            .verify_instance(
+                &dummy_evidence("BAACAIE="),
+                &"a".repeat(64),
+                "pk",
+                "chute",
+                None,
+            )
             .await
             .unwrap_err();
         assert!(matches!(err, ChutesVerifyError::Measurement(_)));
@@ -355,6 +383,8 @@ mod tests {
             &dummy_evidence("BAACAIE="),
             &"a".repeat(64),
             "pk",
+            "chute",
+            None,
         )
         .await
         .unwrap_err();
@@ -382,7 +412,13 @@ mod tests {
     async fn verify_instance_still_rejects_empty_policy_first() {
         let v = ChutesBackendVerifier::new(ChutesMeasurementPolicy::new(vec![]), None);
         let err = v
-            .verify_instance(&dummy_evidence("!!! not base64 !!!"), &"a".repeat(64), "pk")
+            .verify_instance(
+                &dummy_evidence("!!! not base64 !!!"),
+                &"a".repeat(64),
+                "pk",
+                "chute",
+                None,
+            )
             .await
             .unwrap_err();
         assert!(matches!(err, ChutesVerifyError::Measurement(_)));
@@ -395,7 +431,13 @@ mod tests {
         // (still before any DCAP network call).
         let v = ChutesBackendVerifier::new(glm_policy(), None);
         let err = v
-            .verify_instance(&dummy_evidence("!!! not base64 !!!"), &"a".repeat(64), "pk")
+            .verify_instance(
+                &dummy_evidence("!!! not base64 !!!"),
+                &"a".repeat(64),
+                "pk",
+                "chute",
+                None,
+            )
             .await
             .unwrap_err();
         assert!(matches!(err, ChutesVerifyError::Transform(_)));

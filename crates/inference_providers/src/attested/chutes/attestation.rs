@@ -16,9 +16,11 @@
 //! from NEAR's and must be checked by the Chutes-specific verifier (next PR), not
 //! NEAR's default verifier:
 //!
-//! - **`report_data[0:32]` freshness** = `SHA256(nonce ‖ instance_e2e_pubkey)`,
-//!   where the ML-KEM-768 `e2e_pubkey` comes from `GET /e2e/instances/{chute}`
-//!   (not in `/evidence`). The verifier fetches it and checks the binding.
+//! - **`report_data[0:32]` freshness** = `SHA256(nonce ‖ instance_e2e_pubkey)`
+//!   (from VM image 1.6.0 that value is further hashed with the workload and
+//!   the GPU evidence; see `report_data`), where the ML-KEM-768 `e2e_pubkey`
+//!   comes from `GET /e2e/instances/{chute}` (not in `/evidence`). The
+//!   verifier fetches it and checks the binding.
 //! - **`signing_address`** — Chutes has no separate signing address; identity is
 //!   the cert SPKI bound in `report_data[32:64]` (above) and the attested
 //!   ML-KEM key. NEAR's `StrictBoundReportDataVerifier` is therefore *not* the
@@ -33,7 +35,7 @@
 
 use serde_json::{json, Map, Value};
 
-use super::evidence::InstanceEvidence;
+use super::evidence::{GpuEvidence, InstanceEvidence};
 use crate::spki_verifier::compute_spki_fingerprint_from_der;
 
 /// Errors from transforming Chutes evidence into NEAR's report shape.
@@ -51,6 +53,8 @@ pub enum TransformError {
     InvalidCertificate(String),
     #[error("instance has no GPU evidence (a confidential-GPU provider must present it)")]
     NoGpuEvidence,
+    #[error("gpu_evidence_raw is not a JSON list of GPU evidence")]
+    InvalidGpuEvidenceRaw,
     #[error("GPU evidence has an empty 'arch'")]
     EmptyGpuArch,
     #[error("GPU evidence mixes architectures ('{first}' vs '{other}')")]
@@ -94,17 +98,28 @@ pub fn certificate_der(instance: &InstanceEvidence) -> Result<Vec<u8>, Transform
 /// supplies/checks it. This produces the `arch` + `evidence_list` shape NRAS
 /// expects.
 pub fn nvidia_payload(instance: &InstanceEvidence) -> Result<Value, TransformError> {
-    if instance.gpu_evidence.is_empty() {
+    nvidia_payload_of(&instance.gpu_evidence)
+}
+
+/// The per-GPU evidence a VM image 1.6.0 quote covers: `gpu_evidence_raw`
+/// parsed, which is what must reach NVIDIA, not the separate `gpu_evidence`.
+pub fn gpu_evidence_from_raw(raw: &str) -> Result<Vec<GpuEvidence>, TransformError> {
+    serde_json::from_str(raw).map_err(|_| TransformError::InvalidGpuEvidenceRaw)
+}
+
+/// [`nvidia_payload`] over an explicit evidence list.
+pub fn nvidia_payload_of(gpu_evidence: &[GpuEvidence]) -> Result<Value, TransformError> {
+    if gpu_evidence.is_empty() {
         return Err(TransformError::NoGpuEvidence);
     }
     // The single `arch` describes the whole evidence list, so all GPUs must
     // agree and it must be non-empty — fail closed otherwise rather than
     // silently labelling the payload with the first GPU's arch.
-    let arch = instance.gpu_evidence[0].arch.trim();
+    let arch = gpu_evidence[0].arch.trim();
     if arch.is_empty() {
         return Err(TransformError::EmptyGpuArch);
     }
-    if let Some(g) = instance.gpu_evidence.iter().find(|g| g.arch.trim() != arch) {
+    if let Some(g) = gpu_evidence.iter().find(|g| g.arch.trim() != arch) {
         return Err(TransformError::InconsistentGpuArch {
             first: arch.to_string(),
             other: g.arch.trim().to_string(),
@@ -114,8 +129,8 @@ pub fn nvidia_payload(instance: &InstanceEvidence) -> Result<Value, TransformErr
     // bytes we validated — otherwise whitespace-padded base64 would pass local
     // validation but NRAS would receive different bytes, failing far from the
     // root cause.
-    let mut evidence_list = Vec::with_capacity(instance.gpu_evidence.len());
-    for g in &instance.gpu_evidence {
+    let mut evidence_list = Vec::with_capacity(gpu_evidence.len());
+    for g in gpu_evidence {
         let certificate = g.certificate.trim();
         let evidence = g.evidence.trim();
         decode_b64("gpu_evidence.certificate", certificate)?;
@@ -192,6 +207,7 @@ mod tests {
             gpu_evidence: vec![gpu()],
             instance_id: "i1".into(),
             certificate: TEST_CERT_B64.trim().into(),
+            ..Default::default()
         };
         assert_eq!(intel_quote_hex(&inst).unwrap(), "0400020081");
     }
@@ -203,6 +219,7 @@ mod tests {
             gpu_evidence: vec![gpu()],
             instance_id: "i1".into(),
             certificate: TEST_CERT_B64.trim().into(),
+            ..Default::default()
         };
         let fp = tls_cert_fingerprint(&inst).expect("synthetic cert SPKI fingerprint");
         // Pin the exact value: a length-only check would miss a regression in
@@ -222,6 +239,7 @@ mod tests {
             gpu_evidence: vec![gpu(), gpu()],
             instance_id: "i1".into(),
             certificate: TEST_CERT_B64.trim().into(),
+            ..Default::default()
         };
         let p = nvidia_payload(&inst).unwrap();
         assert_eq!(p["arch"], "HOPPER");
@@ -239,6 +257,7 @@ mod tests {
             gpu_evidence: vec![gpu(), g2],
             instance_id: "i1".into(),
             certificate: TEST_CERT_B64.trim().into(),
+            ..Default::default()
         };
         assert!(matches!(
             nvidia_payload(&inst),
@@ -255,6 +274,7 @@ mod tests {
             gpu_evidence: vec![g],
             instance_id: "i1".into(),
             certificate: TEST_CERT_B64.trim().into(),
+            ..Default::default()
         };
         assert!(matches!(
             nvidia_payload(&inst),
@@ -269,6 +289,7 @@ mod tests {
             gpu_evidence: vec![gpu()],
             instance_id: "i1".into(),
             certificate: TEST_CERT_B64.trim().into(),
+            ..Default::default()
         };
         assert_eq!(intel_quote_hex(&inst).unwrap(), "0400020081");
     }
@@ -280,6 +301,7 @@ mod tests {
             gpu_evidence: vec![gpu()],
             instance_id: "inst-7f3a".into(),
             certificate: TEST_CERT_B64.trim().into(),
+            ..Default::default()
         };
         let m = to_near_report(&inst, "deadbeef").unwrap();
         assert_eq!(m["intel_quote"], "0400020081");
@@ -299,6 +321,7 @@ mod tests {
             gpu_evidence: vec![gpu()],
             instance_id: "i1".into(),
             certificate: TEST_CERT_B64.trim().into(),
+            ..Default::default()
         };
         assert!(matches!(
             intel_quote_hex(&inst),
@@ -313,6 +336,7 @@ mod tests {
             gpu_evidence: vec![],
             instance_id: "i1".into(),
             certificate: TEST_CERT_B64.trim().into(),
+            ..Default::default()
         };
         assert!(matches!(
             nvidia_payload(&inst),
@@ -327,6 +351,7 @@ mod tests {
             gpu_evidence: vec![gpu()],
             instance_id: "i1".into(),
             certificate: TEST_CERT_B64.trim().into(),
+            ..Default::default()
         };
         assert!(matches!(
             intel_quote_hex(&inst),

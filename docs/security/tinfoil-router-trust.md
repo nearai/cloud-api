@@ -1,29 +1,24 @@
 # Tinfoil router trust
 
-Cloud API sends Tinfoil-backed requests only to a router whose SEV-SNP attestation verifies and whose measurement Cloud API trusts. A router measurement is trusted in one of two ways:
+Cloud API sends Tinfoil-backed requests only to a router whose SEV-SNP attestation verifies and whose Sigstore release attestation vouches for it. The router report shows `pin_source: "sigstore_atc"`: the ATC bundle for the router carried a release attestation that met three conditions. (1) It verifies offline against the Sigstore public-good root. (2) It was signed by GitHub Actions running `.github/workflows/tinfoil-release-publish.yml` in `tinfoilsh/confidential-model-router` at a tag. (3) Its signed `snp_measurement` equals the router's live, AMD-verified measurement, and its subject digest equals the ATC `digest`.
 
-| `pin_source` | Meaning |
-|---|---|
-| `compiled` | The measurement is in the compiled pins (`crates/services/src/attestation/tinfoil_golden_measurements.json`). |
-| `sigstore_atc` | The measurement is not compiled. The ATC bundle for the router carried a Sigstore release attestation that met three conditions. (1) It verifies offline against the Sigstore public-good root. (2) It was signed by GitHub Actions running `.github/workflows/tinfoil-release-publish.yml` in `tinfoilsh/confidential-model-router` at a tag. (3) Its signed `snp_measurement` equals the router's live, AMD-verified measurement, and its subject digest equals the ATC `digest`. |
-
-In both cases the SNP report chain, the debug policy, the minimum TCB, the binding of the report to the router's TLS key, and the router's domain checks run first.
+The SNP report chain, the debug policy, the minimum TCB, the binding of the report to the router's TLS key, and the router's domain checks run first. There are no served or compiled router measurements.
 
 ## Kill switch
 
 Cloud API does not store `tinfoil_trust`: the platform serves it as the `tinfoil_trust` entry of `settings` in the runtime configuration (`GET /v1/internal/runtime-config`) that Cloud API polls. Changes are made in the platform's settings, not through Cloud API.
 
-Operators can turn the Sigstore path off without a deploy. Routers are then trusted only through the compiled pins. Set the entry to:
+Operators can turn the Sigstore path off without a deploy. No router is then admitted, so Tinfoil is refused. Set the entry to:
 
 ```json
 {"router_sigstore": false}
 ```
 
-The change takes effect on each Cloud API instance at its next poll of the runtime configuration (30 seconds unless the configuration sets another interval). Each Tinfoil session then re-verifies on its next 60-second tick, and a router admitted via `sigstore_atc` is dropped. To return to the default (on), set `"router_sigstore": true`.
+The change takes effect on each Cloud API instance at its next poll of the runtime configuration (30 seconds unless the configuration sets another interval). Each Tinfoil session then re-verifies on its next 60-second tick, and the router is dropped. To return to the default (on), set `"router_sigstore": true`.
 
-After a restart, the Sigstore path stays off (compiled pins only) until the runtime configuration has loaded, and the instance reports not ready until then; a failed load is retried every few seconds, so an outage of cloud-platform cannot re-enable a router an operator disabled. Once loaded, a failed poll keeps the last good value.
+After a restart, the Sigstore path stays off (Tinfoil refused) until the runtime configuration has loaded, and the instance reports not ready until then; a failed load is retried every few seconds, so an outage of cloud-platform cannot re-enable a router an operator disabled. Once loaded, a failed poll keeps the last good value.
 
-## Verifying a `sigstore_atc` router yourself
+## Verifying the router yourself
 
 The model attestation report (`GET /v1/attestation/report?model=<tinfoil-backed model>`) lists the router under the Tinfoil section, with `measurement`, `pin_source`, `tag` and `rekor_log_index`.
 
@@ -31,27 +26,29 @@ The model attestation report (`GET /v1/attestation/report?model=<tinfoil-backed 
 2. **Check the release attestation.** Fetch it from `https://github.com/tinfoilsh/confidential-model-router/releases/tag/<tag>`, or with `gh attestation verify --repo tinfoilsh/confidential-model-router`. Its `snp_measurement` predicate field must equal the report's router `measurement`.
 3. **Check the router's attestation.** Verify the router's SEV-SNP report independently, either with Tinfoil's verifier or by checking the AMD VCEK chain. Its measurement must be the same value.
 
-## Model pins added by an admin
+## Models
 
-A model release that is not yet in the compiled pins can be trusted without a deploy. Its Sigstore release bundle is added to the `model_pins` list of the `tinfoil_trust` entry of the runtime configuration:
+Cloud API does not check a Tinfoil model's measurement. Each Tinfoil model's catalog row names its registry project beside `upstream_model`:
 
-- **The bundle file.** The daily Tinfoil sync job attaches `tinfoil-admin-pins.json` to every run (`{"model_pins": [...]}`), dry runs included. You can also run the job on demand with `workflow_dispatch` and `dry_run=true`.
-- **The setting holds the whole `model_pins` list.** Merge the new rows with the list currently in the platform's settings first.
-- **What is checked.** Cloud API verifies every bundle when it loads the setting. It must be a valid Sigstore attestation, signed by that `tinfoilsh/*` repository's release workflow at that tag.
-- **What admission checks.** A model is then admitted only when the router's attested proxy document lists it with the same repository, tag and measurement registers as the signed release.
-- **Limits.** At most 32 pins, and at most 1 MiB in all.
-- **Switch.** `{"admin_model_pins": false}` turns admin pins off without removing them.
+```json
+{"upstream_model": "glm-5-3", "project": "tinfoil-inference/glm-5-3"}
+```
 
-The model's attestation report shows `pin_source: "admin"` and the release's `rekor_log_index`.
+After the router is verified, a model is served only when the router's directory entry for its slug names exactly that project. A row with no `project`, an entry with no or a different `project`, or an entry that does not parse refuses that model only. Any revision, tag, measurement or platform the verified router lists is accepted. A change to a row's `project` applies at the next catalog refresh, without a restart. The revision a slug publishes is logged when a session first sees it or it changes; nothing gates on it.
+
+This means Tinfoil, through its verified router, decides which revision of a project serves a model. Cloud API does not approve revisions.
+
+The model's attestation report (`model_entry`) carries the `project` and `revision` the router published, `project_checked: true` and `measurement_checked: false`, the router's other statements for that entry unchanged under `published`, and the replicas. Those statements were not checked by Cloud API.
+
+The `tinfoil_trust` entry only carries the `router_sigstore` switch; other fields in it (including retired model-pin fields) are ignored.
 
 ## Public pins listing
 
-`GET /v1/attestation/pins` needs no authentication. It is provider-neutral: the body is keyed by provider, and the `tinfoil` section returns three things:
+`GET /v1/attestation/pins` needs no authentication. It is provider-neutral: the body is keyed by provider, and the `tinfoil` section returns:
 
-- every compiled router and model pin;
-- both switches;
-- each admin model pin with its verified provenance: tag, Rekor log index, integrated time and measurements.
+- `runtime.router_sigstore`: whether a router is admitted through its Sigstore release attestation (off: Tinfoil is refused);
+- `models`: `check: "registry_project"` and `measurement_checked: false`.
 
-The `chutes` section lists Chutes' compiled pins (`compiled`) and has `runtime: null`. Raw bundles are not served.
+The `chutes` section lists Chutes' served pins (`compiled`) and has `runtime: null`.
 
 This is the Tinfoil instance of a general pattern; see [Attested provider runtime trust](attested-provider-runtime-trust.md).

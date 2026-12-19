@@ -1,26 +1,23 @@
-//! Tinfoil router/model policy: SEV-SNP verification of the router attestation
-//! (ATC bundle) against compiled pins, binding the report to the router's TLS key.
+//! Tinfoil router policy: SEV-SNP verification of the router attestation (ATC
+//! bundle), admitted through its Sigstore release attestation and bound to the
+//! router's TLS key. Models are not measured here: each is accepted by the
+//! registry project its catalog row names (see the provider).
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 use base64::Engine;
 use inference_providers::attested::tinfoil::verifier_port::{
-    AtcBundle, PinSource, PinnedModel, ProxyModelEntry, RouterTcb, TinfoilVerifier,
-    TinfoilVerifyError, VerifiedRouter,
+    AtcBundle, PinSource, RouterTcb, TinfoilVerifier, TinfoilVerifyError, VerifiedRouter,
 };
 use serde::{Serialize, Serializer};
 use sha2::{Digest, Sha256};
 use tinfoil_provenance::Provenance;
 
-use super::tinfoil_trust::{
-    verify_admin_pin_bundle, AdminModelPin, TinfoilTrust, TinfoilTrustHandle,
-};
+use super::tinfoil_trust::TinfoilTrustHandle;
 
 use super::snp::{self, SnpError, SnpEvidence, SnpPolicy, Tcb, VerifiedSnpReport};
-use super::tinfoil_pins::{TinfoilPins, COMPILED_PINS_JSON};
-use crate::admin_settings::Versioned;
 
 /// The repository whose Sigstore-signed releases may vouch for a router.
 const ROUTER_REPO: &str = "tinfoilsh/confidential-model-router";
@@ -38,18 +35,6 @@ const MIN_TCB: Tcb = Tcb {
     snp: 23,
     microcode: 84,
 };
-
-/// Parse the compiled pins file.
-pub fn vetted_tinfoil_pins() -> Result<TinfoilPins, String> {
-    serde_json::from_str(COMPILED_PINS_JSON).map_err(|e| format!("tinfoil pins: {e}"))
-}
-
-/// The compiled pins, parsed once per process.
-pub fn compiled_tinfoil_pins() -> Result<&'static TinfoilPins, &'static str> {
-    static PINS: std::sync::LazyLock<Result<TinfoilPins, String>> =
-        std::sync::LazyLock::new(vetted_tinfoil_pins);
-    PINS.as_ref().map_err(String::as_str)
-}
 
 /// SHA-256 of the DER SubjectPublicKeyInfo of a PEM certificate.
 pub fn spki_sha256_of_pem_cert(pem: &str) -> Result<[u8; 32], TinfoilVerifyError> {
@@ -92,7 +77,7 @@ fn map_snp(e: SnpError) -> TinfoilVerifyError {
     }
 }
 
-/// Verify the SNP report chain/signature/policy without consulting any pins.
+/// Verify the SNP report chain/signature/policy.
 /// This does NOT check that the report is bound to the router's TLS key; use
 /// [`observe_bound_router`] for that.
 pub fn observe_router(bundle: &AtcBundle) -> Result<VerifiedSnpReport, TinfoilVerifyError> {
@@ -129,7 +114,7 @@ pub fn observe_router(bundle: &AtcBundle) -> Result<VerifiedSnpReport, TinfoilVe
 
 /// [`observe_router`] plus the binding of the report to the router's TLS key:
 /// `report_data[0..32]` must equal the SHA-256 of the enclave certificate's
-/// SPKI. Pin-free; shared by the live verifier and the sync observer.
+/// SPKI.
 pub fn observe_bound_router(
     bundle: &AtcBundle,
 ) -> Result<(VerifiedSnpReport, [u8; 32]), TinfoilVerifyError> {
@@ -141,18 +126,7 @@ pub fn observe_bound_router(
     Ok((report, spki_sha256))
 }
 
-fn registers_eq(a: &[String], b: &[String]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.eq_ignore_ascii_case(y))
-}
-
 type SigstoreCache = HashMap<(String, [u8; 32]), Result<Provenance, TinfoilVerifyError>>;
-
-/// Admin pins whose Sigstore bundle verified here, with the verified provenance.
-type VerifiedAdminPins = Arc<Vec<(AdminModelPin, Provenance)>>;
-
-/// Per (slug, repo, tag, bundle hash) Sigstore result for admin pins; the error is the
-/// reason, which never contains bundle content.
-type AdminSigstoreCache = HashMap<[u8; 32], Result<Provenance, String>>;
 
 /// Serialize a JSON value with recursively sorted object keys so cache keys
 /// stay invariant to input key order even when `serde_json/preserve_order` is
@@ -177,104 +151,26 @@ impl Serialize for CanonicalJson<'_> {
     }
 }
 
-/// Cache key of one admin pin's check result: its slug, repo, tag and bundle
-/// content. The slug is included because a cached error reason names it.
-fn admin_pin_cache_key(pin: &AdminModelPin) -> Option<[u8; 32]> {
-    let mut hasher = Sha256::new();
-    hasher.update(pin.slug.as_bytes());
-    hasher.update([0]);
-    hasher.update(pin.repo.as_bytes());
-    hasher.update([0]);
-    hasher.update(pin.tag.as_bytes());
-    hasher.update([0]);
-    hasher.update(serde_json::to_vec(&CanonicalJson(&pin.sigstore_bundle)).ok()?);
-    Some(hasher.finalize().into())
-}
-
 pub struct TinfoilPolicyVerifier {
-    pins: TinfoilPins,
     trust: TinfoilTrustHandle,
     /// Sigstore verification results per (measurement, bundle hash). Only the
     /// verification itself is cached: the runtime switch and the binding
     /// checks run on every `verify_router`.
     sigstore_cache: Mutex<SigstoreCache>,
     router_repo: String,
-    /// The admin pins that verified for the `tinfoil_trust` version they were
-    /// computed at (`None`: not computed yet). `check_model` admits only from
-    /// this set, so a stored row is never trusted on its own say-so.
-    admin_pins: Mutex<(Option<u64>, VerifiedAdminPins)>,
-    admin_sigstore_cache: Mutex<AdminSigstoreCache>,
     #[cfg(test)]
     sigstore_calls: std::sync::atomic::AtomicUsize,
-    #[cfg(test)]
-    admin_sigstore_calls: std::sync::atomic::AtomicUsize,
 }
 
 impl TinfoilPolicyVerifier {
-    pub fn new(pins: TinfoilPins, trust: TinfoilTrustHandle) -> Self {
+    pub fn new(trust: TinfoilTrustHandle) -> Self {
         Self {
-            pins,
             trust,
             sigstore_cache: Mutex::new(HashMap::new()),
             router_repo: ROUTER_REPO.to_string(),
-            admin_pins: Mutex::new((None, Arc::new(Vec::new()))),
-            admin_sigstore_cache: Mutex::new(HashMap::new()),
             #[cfg(test)]
             sigstore_calls: std::sync::atomic::AtomicUsize::new(0),
-            #[cfg(test)]
-            admin_sigstore_calls: std::sync::atomic::AtomicUsize::new(0),
         }
-    }
-
-    /// Verify one stored admin pin with the shared check (cached per slug,
-    /// repo, tag and bundle content).
-    fn verify_admin_pin(
-        &self,
-        cache: &mut AdminSigstoreCache,
-        pin: &AdminModelPin,
-    ) -> Result<Provenance, String> {
-        let key = admin_pin_cache_key(pin).ok_or("bundle shape")?;
-        if let Some(hit) = cache.get(&key) {
-            return hit.clone();
-        }
-        #[cfg(test)]
-        self.admin_sigstore_calls
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let result = verify_admin_pin_bundle(pin);
-        if cache.len() >= SIGSTORE_CACHE_MAX {
-            cache.clear();
-        }
-        cache.insert(key, result.clone());
-        result
-    }
-
-    /// The verified admin pins for the current `tinfoil_trust` version,
-    /// recomputed (with a warning per dropped pin) only when the version
-    /// changed since the last call.
-    fn verified_admin_pins(&self, trust: &Versioned<TinfoilTrust>) -> VerifiedAdminPins {
-        let mut state = self.admin_pins.lock().unwrap_or_else(|e| e.into_inner());
-        if state.0 == Some(trust.version) {
-            return state.1.clone();
-        }
-        let mut cache = self
-            .admin_sigstore_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let mut verified = Vec::new();
-        for pin in &trust.value.model_pins {
-            match self.verify_admin_pin(&mut cache, pin) {
-                Ok(prov) => verified.push((pin.clone(), prov)),
-                Err(reason) => tracing::warn!(
-                    slug = %pin.slug,
-                    repo = %pin.repo,
-                    tag = %pin.tag,
-                    reason = %reason,
-                    "Tinfoil admin model pin failed verification; ignoring it"
-                ),
-            }
-        }
-        *state = (Some(trust.version), Arc::new(verified));
-        state.1.clone()
     }
 
     /// Verify the ATC bundle's Sigstore release attestation (cached per
@@ -345,6 +241,7 @@ fn bind_router_provenance(
 }
 
 impl TinfoilVerifier for TinfoilPolicyVerifier {
+    /// Changes when the trust switch changes (the version only goes up).
     fn trust_generation(&self) -> u64 {
         self.trust.load().version
     }
@@ -368,23 +265,8 @@ impl TinfoilVerifier for TinfoilPolicyVerifier {
             snp: report.reported_tcb.snp,
             microcode: report.reported_tcb.microcode,
         };
-        if let Some(pin) = self
-            .pins
-            .router
-            .iter()
-            .find(|p| p.measurement.eq_ignore_ascii_case(&measurement_hex))
-        {
-            return Ok(VerifiedRouter {
-                spki_sha256,
-                measurement_hex,
-                tag: pin.tag.clone(),
-                source: PinSource::Compiled,
-                rekor_log_index: None,
-                tcb,
-            });
-        }
-        // Not compiled: admit it on Tinfoil's signed release attestation, if
-        // that path is enabled and the ATC served a bundle.
+        // The Sigstore release attestation is the only way a router is
+        // admitted: with the switch off, or no bundle served, Tinfoil is refused.
         let bundle_absent = match &bundle.sigstore_bundle {
             serde_json::Value::Null => true,
             serde_json::Value::Object(o) => o.is_empty(),
@@ -404,55 +286,6 @@ impl TinfoilVerifier for TinfoilPolicyVerifier {
             tcb,
         })
     }
-
-    fn check_model(
-        &self,
-        slug: &str,
-        entry: &ProxyModelEntry,
-    ) -> Result<PinnedModel, TinfoilVerifyError> {
-        // Registers, repo and tag must all equal one pinned row: a pin proves
-        // a specific release, so reused registers under other provenance are
-        // not accepted.
-        let pinned = self.pins.models.get(slug).is_some_and(|ps| {
-            ps.iter().any(|p| {
-                registers_eq(&p.registers, &entry.measurement.registers)
-                    && p.repo == entry.repo
-                    && p.tag == entry.tag
-            })
-        });
-        if pinned {
-            return Ok(PinnedModel {
-                slug: slug.to_string(),
-                entry: entry.clone(),
-                source: PinSource::Compiled,
-                rekor_log_index: None,
-            });
-        }
-        // Not compiled: an admin pin whose Sigstore bundle verified here for
-        // exactly this slug, repo, tag and registers.
-        let trust = self.trust.load();
-        if !trust.value.admin_model_pins {
-            return Err(TinfoilVerifyError::UnknownModelMeasurement);
-        }
-        let admin = self.verified_admin_pins(&trust);
-        admin
-            .iter()
-            .find(|(pin, prov)| {
-                pin.slug == slug
-                    && pin.repo == entry.repo
-                    && pin.tag == entry.tag
-                    && prov
-                        .registers()
-                        .is_some_and(|r| registers_eq(&r, &entry.measurement.registers))
-            })
-            .map(|(_, prov)| PinnedModel {
-                slug: slug.to_string(),
-                entry: entry.clone(),
-                source: PinSource::Admin,
-                rekor_log_index: Some(prov.rekor_log_index),
-            })
-            .ok_or(TinfoilVerifyError::UnknownModelMeasurement)
-    }
 }
 
 #[cfg(test)]
@@ -461,7 +294,6 @@ mod tests {
     use super::*;
     use crate::admin_settings::Versioned;
     use arc_swap::ArcSwap;
-    use inference_providers::attested::tinfoil::verifier_port::ProxyDoc;
     use std::sync::Arc;
 
     fn bundle() -> AtcBundle {
@@ -470,21 +302,11 @@ mod tests {
     fn trust_handle(router_sigstore: bool) -> TinfoilTrustHandle {
         Arc::new(ArcSwap::from_pointee(Versioned {
             version: 0,
-            value: TinfoilTrust {
-                router_sigstore,
-                ..Default::default()
-            },
+            value: TinfoilTrust { router_sigstore },
         }))
     }
-    fn test_verifier() -> TinfoilPolicyVerifier {
-        TinfoilPolicyVerifier::new(
-            serde_json::from_str(include_str!("testdata/tinfoil/test_pins.json")).unwrap(),
-            trust_handle(true),
-        )
-    }
-    /// No compiled router row: the router can only be admitted via Sigstore.
-    fn unpinned_verifier(router_sigstore: bool) -> TinfoilPolicyVerifier {
-        TinfoilPolicyVerifier::new(TinfoilPins::default(), trust_handle(router_sigstore))
+    fn verifier(router_sigstore: bool) -> TinfoilPolicyVerifier {
+        TinfoilPolicyVerifier::new(trust_handle(router_sigstore))
     }
     fn hand_built_provenance(snp: &str, digest: &str) -> Provenance {
         Provenance {
@@ -500,46 +322,9 @@ mod tests {
         }
     }
 
-    /// The compiled pins come only from the sync bot's reviewed PRs, so their
-    /// content changes over time; this checks they always parse and that no
-    /// row is missing its measurement.
-    #[test]
-    fn compiled_pins_parse() {
-        let p = vetted_tinfoil_pins().unwrap();
-        // SEV-SNP measurements and model registers are 48-byte digests (96 hex).
-        let hex96 = |s: &str| s.len() == 96 && s.chars().all(|c| c.is_ascii_hexdigit());
-        for r in &p.router {
-            assert!(
-                hex96(&r.measurement) && !r.repo.is_empty() && !r.tag.is_empty(),
-                "bad router pin: {r:?}"
-            );
-        }
-        for (slug, pins) in &p.models {
-            for m in pins {
-                assert!(
-                    !m.registers.is_empty()
-                        && m.registers.iter().all(|reg| hex96(reg))
-                        && !m.repo.is_empty()
-                        && !m.tag.is_empty(),
-                    "bad model pin for {slug}: {m:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn router_verifies_against_test_pins_and_binds_spki() {
-        let v = test_verifier().verify_router(&bundle()).unwrap();
-        assert_eq!(
-            hex::encode(v.spki_sha256),
-            "2ac79995464edfb139b34e4ee6269f38d0ab63da92b1a431170dec3bdd0c7c84"
-        );
-        assert_eq!(v.tag, "v0.0.0-test");
-    }
-
     #[test]
     fn router_tcb_comes_from_the_verified_report() {
-        let v = test_verifier().verify_router(&bundle()).unwrap();
+        let v = verifier(true).verify_router(&bundle()).unwrap();
         let r = observe_router(&bundle()).unwrap();
         assert_eq!(v.tcb.bootloader, r.reported_tcb.bootloader);
         assert_eq!(v.tcb.tee, r.reported_tcb.tee);
@@ -555,7 +340,7 @@ mod tests {
         // Syntactically valid, but not a name the attested certificate carries.
         b.domain = "router-0.tinfoil.sh".into();
         assert_eq!(
-            test_verifier().verify_router(&b).unwrap_err(),
+            verifier(true).verify_router(&b).unwrap_err(),
             TinfoilVerifyError::Malformed {
                 stage: "domain_not_in_san"
             }
@@ -577,7 +362,7 @@ mod tests {
             let mut b = bundle();
             b.domain = bad.into();
             assert_eq!(
-                test_verifier().verify_router(&b).unwrap_err(),
+                verifier(true).verify_router(&b).unwrap_err(),
                 TinfoilVerifyError::Malformed {
                     stage: "router_domain"
                 },
@@ -596,21 +381,11 @@ mod tests {
     }
 
     #[test]
-    fn empty_router_pins_fail_closed() {
-        assert_eq!(
-            TinfoilPolicyVerifier::new(TinfoilPins::default(), trust_handle(false))
-                .verify_router(&bundle())
-                .unwrap_err(),
-            TinfoilVerifyError::UnknownRouterMeasurement
-        );
-    }
-
-    #[test]
     fn non_snp_router_format_is_unsupported() {
         let mut b = bundle();
         b.report.format = "https://tinfoil.sh/predicate/tdx-guest/v2".into();
         assert_eq!(
-            test_verifier().verify_router(&b).unwrap_err(),
+            verifier(true).verify_router(&b).unwrap_err(),
             TinfoilVerifyError::UnsupportedRouterPlatform
         );
     }
@@ -628,7 +403,7 @@ mod tests {
             base64::engine::general_purpose::STANDARD.encode(der)
         );
         assert_eq!(
-            test_verifier().verify_router(&b).unwrap_err(),
+            verifier(true).verify_router(&b).unwrap_err(),
             TinfoilVerifyError::ReportDataMismatch
         );
     }
@@ -650,23 +425,8 @@ mod tests {
         enc.write_all(&raw).unwrap();
         b.report.body = base64::engine::general_purpose::STANDARD.encode(enc.finish().unwrap());
         assert_eq!(
-            test_verifier().verify_router(&b).unwrap_err(),
+            verifier(true).verify_router(&b).unwrap_err(),
             TinfoilVerifyError::BadSignature
-        );
-    }
-
-    #[test]
-    fn model_registers_must_be_pinned() {
-        let proxy: ProxyDoc =
-            serde_json::from_str(include_str!("testdata/tinfoil/proxy.json")).unwrap();
-        assert!(test_verifier()
-            .check_model("glm-5-3", &proxy.models["glm-5-3"])
-            .is_ok());
-        assert_eq!(
-            test_verifier()
-                .check_model("kimi-k3", &proxy.models["kimi-k3"])
-                .unwrap_err(),
-            TinfoilVerifyError::UnknownModelMeasurement
         );
     }
 
@@ -749,93 +509,11 @@ mod tests {
         }
     }
 
-    #[test]
-    fn non_matching_router_pins_are_unknown_measurement() {
-        use super::super::tinfoil_pins::RouterPin;
-        let pins = TinfoilPins {
-            router: vec![RouterPin {
-                measurement: "00".repeat(48),
-                repo: "r".into(),
-                tag: "t".into(),
-            }],
-            models: Default::default(),
-        };
-        assert_eq!(
-            TinfoilPolicyVerifier::new(pins, trust_handle(false))
-                .verify_router(&bundle())
-                .unwrap_err(),
-            TinfoilVerifyError::UnknownRouterMeasurement
-        );
-    }
-
-    #[test]
-    fn pinned_slug_with_different_registers_is_unknown_model() {
-        use super::super::tinfoil_pins::ModelPin;
-        let proxy: ProxyDoc =
-            serde_json::from_str(include_str!("testdata/tinfoil/proxy.json")).unwrap();
-        let mut pins = TinfoilPins::default();
-        pins.models.insert(
-            "glm-5-3".into(),
-            vec![ModelPin {
-                registers: vec!["aa".into(), "bb".into(), "cc".into()],
-                repo: "r".into(),
-                tag: "t".into(),
-            }],
-        );
-        assert_eq!(
-            TinfoilPolicyVerifier::new(pins, trust_handle(true))
-                .check_model("glm-5-3", &proxy.models["glm-5-3"])
-                .unwrap_err(),
-            TinfoilVerifyError::UnknownModelMeasurement
-        );
-    }
-
-    #[test]
-    fn model_registers_compare_case_insensitively() {
-        let mut proxy: ProxyDoc =
-            serde_json::from_str(include_str!("testdata/tinfoil/proxy.json")).unwrap();
-        let entry = proxy.models.get_mut("glm-5-3").unwrap();
-        for r in &mut entry.measurement.registers {
-            *r = r.to_uppercase();
-        }
-        assert!(test_verifier().check_model("glm-5-3", entry).is_ok());
-    }
-
-    #[test]
-    fn pinned_registers_with_other_tag_or_repo_are_unknown_model() {
-        let proxy: ProxyDoc =
-            serde_json::from_str(include_str!("testdata/tinfoil/proxy.json")).unwrap();
-        let pinned = test_verifier()
-            .check_model("glm-5-3", &proxy.models["glm-5-3"])
-            .unwrap();
-        assert_eq!(pinned.entry.repo, "tinfoilsh/confidential-glm5-3-nvfp4");
-        assert_eq!(pinned.entry.tag, "v0.0.3");
-
-        let mut other_tag = proxy.models["glm-5-3"].clone();
-        other_tag.tag = "v9.9.9".into();
-        let mut other_repo = proxy.models["glm-5-3"].clone();
-        other_repo.repo = "tinfoilsh/confidential-other".into();
-        for entry in [other_tag, other_repo] {
-            assert_eq!(
-                test_verifier().check_model("glm-5-3", &entry).unwrap_err(),
-                TinfoilVerifyError::UnknownModelMeasurement
-            );
-        }
-    }
-
     // --- Sigstore router admission (Tasks 6) ---
 
     #[test]
-    fn compiled_router_pin_is_admitted_as_compiled() {
-        let v = test_verifier().verify_router(&bundle()).unwrap();
-        assert_eq!(v.source, PinSource::Compiled);
-        assert_eq!(v.rekor_log_index, None);
-        assert_eq!(v.tag, "v0.0.0-test");
-    }
-
-    #[test]
-    fn unpinned_router_with_valid_atc_bundle_is_admitted_via_sigstore() {
-        let v = unpinned_verifier(true).verify_router(&bundle()).unwrap();
+    fn router_with_valid_atc_bundle_is_admitted_via_sigstore() {
+        let v = verifier(true).verify_router(&bundle()).unwrap();
         assert_eq!(v.source, PinSource::SigstoreAtc);
         assert!(v.rekor_log_index.is_some());
         assert!(!v.tag.is_empty());
@@ -863,7 +541,7 @@ mod tests {
     #[test]
     fn verify_router_rejects_other_release_measurement() {
         use std::sync::atomic::Ordering;
-        let v = unpinned_verifier(true);
+        let v = verifier(true);
         let b = bundle();
         let (report, _) = observe_bound_router(&b).unwrap();
         let live = hex::encode(report.measurement);
@@ -895,7 +573,7 @@ mod tests {
         let mut b = bundle();
         b.digest = "00".repeat(32);
         assert_eq!(
-            unpinned_verifier(true).verify_router(&b).unwrap_err(),
+            verifier(true).verify_router(&b).unwrap_err(),
             TinfoilVerifyError::RouterSigstoreRejected { stage: "digest" }
         );
     }
@@ -903,7 +581,7 @@ mod tests {
     #[test]
     fn other_repo_bundle_is_rejected() {
         // A release signed for another repo fails the signer-identity check.
-        let mut v = unpinned_verifier(true);
+        let mut v = verifier(true);
         v.router_repo = "tinfoilsh/confidential-other".into();
         assert_eq!(
             v.verify_router(&bundle()).unwrap_err(),
@@ -917,7 +595,7 @@ mod tests {
             let mut b = bundle();
             b.sigstore_bundle = missing;
             assert_eq!(
-                unpinned_verifier(true).verify_router(&b).unwrap_err(),
+                verifier(true).verify_router(&b).unwrap_err(),
                 TinfoilVerifyError::UnknownRouterMeasurement
             );
         }
@@ -930,35 +608,23 @@ mod tests {
     }
 
     #[test]
-    fn router_sigstore_off_rejects_unpinned_router() {
+    fn router_sigstore_off_refuses_the_router() {
         assert_eq!(
-            unpinned_verifier(false)
-                .verify_router(&bundle())
-                .unwrap_err(),
+            verifier(false).verify_router(&bundle()).unwrap_err(),
             TinfoilVerifyError::UnknownRouterMeasurement
-        );
-        // A compiled pin is unaffected by the switch.
-        let v = TinfoilPolicyVerifier::new(
-            serde_json::from_str(include_str!("testdata/tinfoil/test_pins.json")).unwrap(),
-            trust_handle(false),
-        );
-        assert_eq!(
-            v.verify_router(&bundle()).unwrap().source,
-            PinSource::Compiled
         );
     }
 
     #[test]
     fn switch_is_read_on_every_verify_and_version_is_the_generation() {
         let trust = trust_handle(true);
-        let v = TinfoilPolicyVerifier::new(TinfoilPins::default(), trust.clone());
+        let v = TinfoilPolicyVerifier::new(trust.clone());
         assert_eq!(v.trust_generation(), 0);
         assert!(v.verify_router(&bundle()).is_ok());
         trust.store(Arc::new(Versioned {
             version: 3,
             value: TinfoilTrust {
                 router_sigstore: false,
-                ..Default::default()
             },
         }));
         assert_eq!(v.trust_generation(), 3);
@@ -972,7 +638,7 @@ mod tests {
     #[test]
     fn sigstore_result_is_cached_per_bundle() {
         use std::sync::atomic::Ordering;
-        let v = unpinned_verifier(true);
+        let v = verifier(true);
         v.verify_router(&bundle()).unwrap();
         v.verify_router(&bundle()).unwrap();
         assert_eq!(v.sigstore_calls.load(Ordering::SeqCst), 1);
@@ -986,7 +652,7 @@ mod tests {
     #[test]
     fn snp_and_san_checks_still_gate_sigstore_path() {
         use std::sync::atomic::Ordering;
-        let v = unpinned_verifier(true);
+        let v = verifier(true);
         // Wrong SAN.
         let mut b = bundle();
         b.domain = "router-0.tinfoil.sh".into();
@@ -1042,228 +708,7 @@ mod tests {
 
     #[test]
     fn pin_source_strings() {
-        assert_eq!(PinSource::Compiled.as_str(), "compiled");
         assert_eq!(PinSource::SigstoreAtc.as_str(), "sigstore_atc");
-        assert_eq!(PinSource::Admin.as_str(), "admin");
-    }
-
-    // --- Admin model pins ---
-
-    use super::super::tinfoil_trust::recorded_model_pin;
-    use inference_providers::attested::tinfoil::verifier_port::{
-        ProxyMeasurement, ProxyModelEntry,
-    };
-
-    const ADMIN_SLUG: &str = "deepseek-v4-1-flash";
-
-    fn trust_with(
-        version: u64,
-        admin_model_pins: bool,
-        pins: Vec<AdminModelPin>,
-    ) -> Arc<Versioned<TinfoilTrust>> {
-        Arc::new(Versioned {
-            version,
-            value: TinfoilTrust {
-                admin_model_pins,
-                model_pins: pins,
-                ..Default::default()
-            },
-        })
-    }
-
-    fn admin_verifier(
-        admin_model_pins: bool,
-        pins: Vec<AdminModelPin>,
-    ) -> (TinfoilPolicyVerifier, Arc<ArcSwap<Versioned<TinfoilTrust>>>) {
-        let handle = Arc::new(ArcSwap::new(trust_with(1, admin_model_pins, pins)));
-        (
-            TinfoilPolicyVerifier::new(TinfoilPins::default(), handle.clone()),
-            handle,
-        )
-    }
-
-    /// The proxy entry Tinfoil would publish for the recorded release.
-    fn recorded_entry() -> ProxyModelEntry {
-        let pin = recorded_model_pin(ADMIN_SLUG);
-        let prov = tinfoil_provenance::verify_release(&pin.sigstore_bundle, &pin.repo).unwrap();
-        ProxyModelEntry {
-            repo: pin.repo,
-            tag: pin.tag,
-            measurement: ProxyMeasurement {
-                kind: "snp-tdx-multiplatform".into(),
-                registers: prov.registers().unwrap(),
-            },
-            enclaves: Default::default(),
-        }
-    }
-
-    #[test]
-    fn admin_pin_matching_proxy_entry_is_admitted() {
-        let (v, _) = admin_verifier(true, vec![recorded_model_pin(ADMIN_SLUG)]);
-        let pinned = v.check_model(ADMIN_SLUG, &recorded_entry()).unwrap();
-        assert_eq!(pinned.source, PinSource::Admin);
-        assert!(pinned.rekor_log_index.is_some());
-        assert_eq!(pinned.slug, ADMIN_SLUG);
-        // Case-insensitive registers; a different slug is not admitted.
-        let mut upper = recorded_entry();
-        for r in &mut upper.measurement.registers {
-            *r = r.to_uppercase();
-        }
-        assert!(v.check_model(ADMIN_SLUG, &upper).is_ok());
-        assert_eq!(
-            v.check_model("other-slug", &recorded_entry()).unwrap_err(),
-            TinfoilVerifyError::UnknownModelMeasurement
-        );
-    }
-
-    #[test]
-    fn admin_pin_tag_mismatch_rejected() {
-        let (v, _) = admin_verifier(true, vec![recorded_model_pin(ADMIN_SLUG)]);
-        let mut e = recorded_entry();
-        e.tag = "v9.9.9".into();
-        assert_eq!(
-            v.check_model(ADMIN_SLUG, &e).unwrap_err(),
-            TinfoilVerifyError::UnknownModelMeasurement
-        );
-    }
-
-    #[test]
-    fn admin_pin_registers_mismatch_rejected() {
-        let (v, _) = admin_verifier(true, vec![recorded_model_pin(ADMIN_SLUG)]);
-        let mut e = recorded_entry();
-        e.measurement.registers[1] = "00".repeat(48);
-        assert_eq!(
-            v.check_model(ADMIN_SLUG, &e).unwrap_err(),
-            TinfoilVerifyError::UnknownModelMeasurement
-        );
-        e.measurement.registers.pop();
-        assert_eq!(
-            v.check_model(ADMIN_SLUG, &e).unwrap_err(),
-            TinfoilVerifyError::UnknownModelMeasurement
-        );
-    }
-
-    #[test]
-    fn admin_pin_repo_mismatch_rejected() {
-        let (v, _) = admin_verifier(true, vec![recorded_model_pin(ADMIN_SLUG)]);
-        let mut e = recorded_entry();
-        e.repo = "tinfoilsh/confidential-other".into();
-        assert_eq!(
-            v.check_model(ADMIN_SLUG, &e).unwrap_err(),
-            TinfoilVerifyError::UnknownModelMeasurement
-        );
-    }
-
-    #[test]
-    fn compiled_wins_over_admin() {
-        use super::super::tinfoil_pins::ModelPin;
-        let e = recorded_entry();
-        let mut pins = TinfoilPins::default();
-        pins.models.insert(
-            ADMIN_SLUG.into(),
-            vec![ModelPin {
-                registers: e.measurement.registers.clone(),
-                repo: e.repo.clone(),
-                tag: e.tag.clone(),
-            }],
-        );
-        let handle = Arc::new(ArcSwap::new(trust_with(
-            1,
-            true,
-            vec![recorded_model_pin(ADMIN_SLUG)],
-        )));
-        let v = TinfoilPolicyVerifier::new(pins, handle);
-        let pinned = v.check_model(ADMIN_SLUG, &e).unwrap();
-        assert_eq!(pinned.source, PinSource::Compiled);
-        assert_eq!(pinned.rekor_log_index, None);
-        assert_eq!(
-            v.admin_sigstore_calls
-                .load(std::sync::atomic::Ordering::SeqCst),
-            0,
-            "a compiled match never consults the admin pins"
-        );
-    }
-
-    #[test]
-    fn admin_model_pins_off_blocks_admission() {
-        let (v, handle) = admin_verifier(false, vec![recorded_model_pin(ADMIN_SLUG)]);
-        assert_eq!(
-            v.check_model(ADMIN_SLUG, &recorded_entry()).unwrap_err(),
-            TinfoilVerifyError::UnknownModelMeasurement
-        );
-        // Turning it back on (a new version) admits again.
-        handle.store(trust_with(2, true, vec![recorded_model_pin(ADMIN_SLUG)]));
-        assert_eq!(
-            v.check_model(ADMIN_SLUG, &recorded_entry()).unwrap().source,
-            PinSource::Admin
-        );
-    }
-
-    #[test]
-    fn directly_edited_row_reverified_and_dropped() {
-        let entry = recorded_entry();
-        // Bundle verifies, but the stored tag was edited to something else.
-        let mut wrong_tag = recorded_model_pin(ADMIN_SLUG);
-        wrong_tag.tag = "v9.9.9".into();
-        let mut e = entry.clone();
-        e.tag = "v9.9.9".into();
-        let (v, _) = admin_verifier(true, vec![wrong_tag]);
-        assert_eq!(
-            v.check_model(ADMIN_SLUG, &e).unwrap_err(),
-            TinfoilVerifyError::UnknownModelMeasurement
-        );
-        // Garbage bundle: rejected, no panic.
-        for bundle in [
-            serde_json::json!({"garbage": true}),
-            serde_json::json!("x"),
-            serde_json::Value::Null,
-        ] {
-            let mut bad = recorded_model_pin(ADMIN_SLUG);
-            bad.sigstore_bundle = bundle;
-            let (v, _) = admin_verifier(true, vec![bad]);
-            assert_eq!(
-                v.check_model(ADMIN_SLUG, &entry).unwrap_err(),
-                TinfoilVerifyError::UnknownModelMeasurement
-            );
-        }
-        // A non-tinfoilsh repo is dropped even when it names the entry.
-        let mut other_repo = recorded_model_pin(ADMIN_SLUG);
-        other_repo.repo = "evil/x".into();
-        let mut e = entry.clone();
-        e.repo = "evil/x".into();
-        let (v, _) = admin_verifier(true, vec![other_repo]);
-        assert_eq!(
-            v.check_model(ADMIN_SLUG, &e).unwrap_err(),
-            TinfoilVerifyError::UnknownModelMeasurement
-        );
-        // A bad pin does not stop a good one beside it.
-        let mut bad = recorded_model_pin("bad");
-        bad.sigstore_bundle = serde_json::json!({});
-        let (v, _) = admin_verifier(true, vec![bad, recorded_model_pin(ADMIN_SLUG)]);
-        assert!(v.check_model(ADMIN_SLUG, &entry).is_ok());
-    }
-
-    #[test]
-    fn reverify_once_per_version() {
-        use std::sync::atomic::Ordering;
-        let (v, handle) = admin_verifier(true, vec![recorded_model_pin(ADMIN_SLUG)]);
-        let e = recorded_entry();
-        for _ in 0..3 {
-            v.check_model(ADMIN_SLUG, &e).unwrap();
-            let _ = v.check_model("other", &e);
-        }
-        assert_eq!(v.admin_sigstore_calls.load(Ordering::SeqCst), 1);
-        // A new version recomputes the set, but the bundle result is cached.
-        handle.store(trust_with(2, true, vec![recorded_model_pin(ADMIN_SLUG)]));
-        v.check_model(ADMIN_SLUG, &e).unwrap();
-        v.check_model(ADMIN_SLUG, &e).unwrap();
-        assert_eq!(v.admin_sigstore_calls.load(Ordering::SeqCst), 1);
-        // A removed pin takes effect with the next version.
-        handle.store(trust_with(3, true, vec![]));
-        assert_eq!(
-            v.check_model(ADMIN_SLUG, &e).unwrap_err(),
-            TinfoilVerifyError::UnknownModelMeasurement
-        );
     }
 
     #[test]
@@ -1272,12 +717,6 @@ mod tests {
             serde_json::from_str(r#"{"b":1,"a":{"y":[2,{"d":4,"c":3}],"x":"ok"}}"#).unwrap();
         let b: serde_json::Value =
             serde_json::from_str(r#"{"a":{"x":"ok","y":[2,{"c":3,"d":4}]},"b":1}"#).unwrap();
-        let mut pin_a = recorded_model_pin(ADMIN_SLUG);
-        let mut pin_b = recorded_model_pin(ADMIN_SLUG);
-        pin_a.sigstore_bundle = a.clone();
-        pin_b.sigstore_bundle = b.clone();
-        assert_eq!(admin_pin_cache_key(&pin_a), admin_pin_cache_key(&pin_b));
-
         let mut atc_a = AtcBundle {
             domain: "router.example".into(),
             report: inference_providers::attested::tinfoil::verifier_port::AttestationDoc {

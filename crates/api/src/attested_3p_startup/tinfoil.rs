@@ -6,62 +6,35 @@ use config::ExternalProvidersConfig;
 use inference_providers::attested::tinfoil::verifier_port::{PinSource, TinfoilVerifyError};
 use inference_providers::attested::tinfoil::{self as tinfoil_provider, TinfoilRouterSession};
 use inference_providers::ProviderSource;
-use services::attestation::tinfoil_pins::TinfoilPins;
 use services::attestation::tinfoil_trust::TinfoilTrustHandle;
 use services::metrics::{consts, MetricsServiceTrait};
-use std::collections::HashSet;
 use std::sync::{Arc, RwLock};
 
-/// `(canonical id, upstream slug)` pairs the metrics sampler reports on.
-pub(super) type SharedModels = Arc<RwLock<Vec<(String, String)>>>;
-
-/// Why Tinfoil cannot be set up at all (fail-closed: no Tinfoil row is served).
-#[derive(Debug, PartialEq, Eq)]
-enum TinfoilSkip {
-    NoKey,
-    /// The compiled pins failed to parse (reason is a config/parse error, not sensitive).
-    PinsInvalid(String),
-}
-
-/// Decide whether Tinfoil can be set up. Pure so every skip branch is
-/// unit-testable without a network.
-fn tinfoil_preflight(
-    cfg: &ExternalProvidersConfig,
-    pins: Result<TinfoilPins, String>,
-) -> Result<(String, TinfoilPins), TinfoilSkip> {
-    let Some(key) = cfg.tinfoil_api_key.clone() else {
-        return Err(TinfoilSkip::NoKey);
-    };
-    // Empty router pins are fine: a router can be admitted from its Sigstore
-    // release attestation.
-    match pins {
-        Ok(p) => Ok((key, p)),
-        Err(e) => Err(TinfoilSkip::PinsInvalid(e)),
-    }
-}
+/// `(canonical id, upstream slug, configured project)` the metrics sampler reports on.
+pub(super) type SharedModels = Arc<RwLock<Vec<(String, String, Option<String>)>>>;
 
 /// The shared router session and what is needed to build per-model providers.
 pub(super) struct TinfoilRuntime {
     session: Arc<TinfoilRouterSession>,
     pcfg: tinfoil_provider::Config,
-    pinned_slugs: HashSet<String>,
     models: SharedModels,
 }
 
 impl TinfoilRuntime {
-    /// Provider for one catalog row. A slug with no row in the compiled model
-    /// pins is built closed (`model_status` fails closed at runtime), so this
-    /// only warns.
+    /// Provider for one catalog row. `project` is the registry project the row
+    /// names; without it the provider is built closed (`model_status` fails
+    /// closed at runtime), so this only warns.
     pub(super) fn provider(
         &self,
         canonical: &str,
         upstream: &str,
+        project: Option<&str>,
         ctx: u32,
     ) -> tinfoil_provider::Provider {
-        if !self.pinned_slugs.contains(upstream) {
+        if project.is_none() {
             tracing::warn!(
                 model = %canonical,
-                "Tinfoil row has no entry in the compiled model pins; it serves 503 until the pins include it (add an admin pin via tinfoil_trust or wait for the compiled pins)"
+                "Tinfoil row has no provider_config.project; it serves 503 until the row names its registry project"
             );
         }
         tinfoil_provider::Provider::new(
@@ -70,11 +43,12 @@ impl TinfoilRuntime {
             upstream.to_string(),
             canonical.to_string(),
         )
+        .with_project(project.map(str::to_string))
         .with_declared_ctx(ctx)
     }
 
     /// Replace the model list the metrics sampler reports on.
-    pub(super) fn set_models(&self, models: Vec<(String, String)>) {
+    pub(super) fn set_models(&self, models: Vec<(String, String, Option<String>)>) {
         *self.models.write().unwrap_or_else(|e| e.into_inner()) = models;
     }
 }
@@ -88,13 +62,13 @@ fn spawn_initial_verification(session: Arc<TinfoilRouterSession>) {
             Ok(()) => tracing::info!("Initial Tinfoil verification succeeded"),
             Err(e) => tracing::warn!(
                 reason = e.reason(),
-                "Initial Tinfoil verification failed; providers answer 503 until a re-verify succeeds"
+                "Initial Tinfoil verification failed; providers stay closed until a re-verify succeeds"
             ),
         }
     });
 }
 
-/// Production entry: compiled pins and the real session constructor.
+/// Production entry: the real session constructor.
 pub(super) fn init_tinfoil(
     cfg: &ExternalProvidersConfig,
     trust: TinfoilTrustHandle,
@@ -102,7 +76,6 @@ pub(super) fn init_tinfoil(
 ) -> Option<TinfoilRuntime> {
     init_tinfoil_with(
         cfg,
-        services::attestation::tinfoil::vetted_tinfoil_pins(),
         trust,
         |pcfg, verifier| TinfoilRouterSession::new(pcfg, verifier),
         metrics,
@@ -110,13 +83,12 @@ pub(super) fn init_tinfoil(
 }
 
 /// Set up the shared Tinfoil session, once, when the first Tinfoil row is
-/// seen. Fail-closed at every step: no key, no usable pins or a session that
-/// cannot be built means no Tinfoil provider. The first verification runs in
-/// the background. Pins and the session constructor are injected so the
-/// branches can be tested without the network.
+/// seen. Fail-closed at every step: no key or a session that cannot be built
+/// means no Tinfoil provider. The first verification runs in the background.
+/// The session constructor is injected so the branches can be tested without
+/// the network.
 pub(super) fn init_tinfoil_with(
     cfg: &ExternalProvidersConfig,
-    pins: Result<TinfoilPins, String>,
     trust: TinfoilTrustHandle,
     build_session: impl FnOnce(
         tinfoil_provider::Config,
@@ -124,27 +96,14 @@ pub(super) fn init_tinfoil_with(
     ) -> Result<Arc<TinfoilRouterSession>, String>,
     metrics: Arc<dyn MetricsServiceTrait>,
 ) -> Option<TinfoilRuntime> {
-    let (api_key, pins) = match tinfoil_preflight(cfg, pins) {
-        Ok(ok) => ok,
-        Err(TinfoilSkip::NoKey) => {
-            tracing::warn!(
-                "Tinfoil catalog rows exist but TINFOIL_API_KEY is missing; not serving them"
-            );
-            return None;
-        }
-        Err(TinfoilSkip::PinsInvalid(e)) => {
-            tracing::warn!(error = %e, "Tinfoil pins invalid; not serving Tinfoil rows (fail-closed)");
-            return None;
-        }
-    };
-    if pins.router.is_empty() && !trust.load().value.router_sigstore {
+    let Some(api_key) = cfg.tinfoil_api_key.clone() else {
         tracing::warn!(
-            "Tinfoil compiled router pins are empty and tinfoil_trust.router_sigstore is off; Tinfoil serves 503 until the switch is turned on or pins are compiled in"
+            "Tinfoil catalog rows exist but TINFOIL_API_KEY is missing; not serving them"
         );
-    }
-    let pinned_slugs: HashSet<String> = pins.models.keys().cloned().collect();
+        return None;
+    };
     let verifier = Arc::new(services::attestation::tinfoil::TinfoilPolicyVerifier::new(
-        pins, trust,
+        trust,
     ));
     let pcfg = tinfoil_provider::Config::new(api_key, cfg.timeout_seconds);
     let session = match build_session(pcfg.clone(), verifier) {
@@ -165,7 +124,6 @@ pub(super) fn init_tinfoil_with(
     Some(TinfoilRuntime {
         session,
         pcfg,
-        pinned_slugs,
         models,
     })
 }
@@ -179,13 +137,18 @@ pub(super) fn init_tinfoil_with(
 /// service has no gauge instrument.
 fn emit_tinfoil_metrics(
     session: &TinfoilRouterSession,
-    models: &[(String, String)],
+    models: &[(String, String, Option<String>)],
     metrics: &dyn MetricsServiceTrait,
     last_auth: &mut u64,
 ) {
     let statuses: Vec<(String, Result<(), TinfoilVerifyError>)> = models
         .iter()
-        .map(|(canonical, slug)| (canonical.clone(), session.model_status(slug).map(|_| ())))
+        .map(|(canonical, slug, project)| {
+            (
+                canonical.clone(),
+                session.model_status(slug, project.as_deref()).map(|_| ()),
+            )
+        })
         .collect();
     emit_tinfoil_samples(
         session.last_verify_error(),
@@ -248,8 +211,8 @@ fn emit_tinfoil_samples(
         None => count("none"),
     }
     for (canonical, status) in statuses {
-        // A closed model on a healthy router is a model-pin problem
-        // (`unknown_model_measurement`) with its own reason; an unverified
+        // A closed model on a healthy router is a model-project problem
+        // (`model_project_mismatch`) with its own reason; an unverified
         // router is already counted once above.
         if let Err(e) = status {
             if !router_down {
@@ -330,37 +293,21 @@ mod tests {
         }))
     }
 
-    fn pins_with_router() -> TinfoilPins {
-        TinfoilPins {
-            router: vec![services::attestation::tinfoil_pins::RouterPin {
-                measurement: "00".repeat(48),
-                repo: "tinfoilsh/confidential-model-router".to_string(),
-                tag: "v0.0.0-test".to_string(),
-            }],
-            models: Default::default(),
-        }
-    }
-
     #[test]
-    fn tinfoil_preflight_skips_fail_closed() {
-        assert_eq!(
-            tinfoil_preflight(&tinfoil_cfg(None), Ok(pins_with_router())).unwrap_err(),
-            TinfoilSkip::NoKey
+    fn a_missing_key_serves_no_tinfoil_rows() {
+        let runtime = init_tinfoil_with(
+            &tinfoil_cfg(None),
+            default_trust(),
+            |_, _| Err("no session without a key".to_string()),
+            Arc::new(services::metrics::MockMetricsService),
         );
-        // Empty router pins pass: routers can be admitted via their Sigstore
-        // release attestation. Only a parse failure refuses.
-        assert!(tinfoil_preflight(&tinfoil_cfg(Some("k")), Ok(TinfoilPins::default())).is_ok());
-        assert_eq!(
-            tinfoil_preflight(&tinfoil_cfg(Some("k")), Err("bad".into())).unwrap_err(),
-            TinfoilSkip::PinsInvalid("bad".to_string())
-        );
+        assert!(runtime.is_none());
     }
 
     #[test]
     fn unverified_tinfoil_session_reports_closed_and_fetch_error() {
         use services::metrics::capturing::{CapturingMetricsService, MetricValue};
         let verifier = Arc::new(services::attestation::tinfoil::TinfoilPolicyVerifier::new(
-            TinfoilPins::default(),
             default_trust(),
         ));
         let session =
@@ -368,7 +315,11 @@ mod tests {
                 .unwrap();
         let metrics = CapturingMetricsService::new();
         let mut last_auth = 0u64;
-        let models = vec![("m-tf".to_string(), "gpt-oss-120b".to_string())];
+        let models = vec![(
+            "m-tf".to_string(),
+            "gpt-oss-120b".to_string(),
+            Some("org/gpt-oss-120b".to_string()),
+        )];
         emit_tinfoil_metrics(&session, &models, &metrics, &mut last_auth);
         let got = metrics.get_metrics();
         let avail = got
@@ -405,7 +356,7 @@ mod tests {
     }
 
     #[test]
-    fn verified_router_with_unpinned_model_counts_the_model_reason_once() {
+    fn verified_router_with_a_refused_model_counts_the_model_reason_once() {
         use services::metrics::capturing::CapturingMetricsService;
         let m = CapturingMetricsService::new();
         let mut last = 0u64;
@@ -413,14 +364,14 @@ mod tests {
             ("pinned".to_string(), Ok(())),
             (
                 "unpinned".to_string(),
-                Err(TinfoilVerifyError::UnknownModelMeasurement),
+                Err(TinfoilVerifyError::ModelProjectMismatch),
             ),
         ];
         emit_tinfoil_samples(None, &statuses, 0, None, &m, &mut last);
         let v = |r: &str, why: &str| vec![format!("result:{r}"), format!("reason:{why}")];
         assert_eq!(
             counts(&m, consts::METRIC_TINFOIL_VERIFICATION),
-            vec![v("ok", "none"), v("failed", "unknown_model_measurement")],
+            vec![v("ok", "none"), v("failed", "model_project_mismatch")],
             "router counted ok once; the model reason once; nothing doubled"
         );
         let avail: Vec<_> = m
@@ -502,14 +453,10 @@ mod tests {
         let mut last = 0u64;
         emit_tinfoil_samples(None, &[], 0, None, &m, &mut last);
         assert!(counts(&m, consts::METRIC_TINFOIL_ROUTER_SOURCE).is_empty());
-        emit_tinfoil_samples(None, &[], 0, Some(PinSource::Compiled), &m, &mut last);
         emit_tinfoil_samples(None, &[], 0, Some(PinSource::SigstoreAtc), &m, &mut last);
         assert_eq!(
             counts(&m, consts::METRIC_TINFOIL_ROUTER_SOURCE),
-            vec![
-                vec!["source:compiled".to_string()],
-                vec!["source:sigstore_atc".to_string()]
-            ]
+            vec![vec!["source:sigstore_atc".to_string()]]
         );
     }
 
@@ -548,7 +495,6 @@ mod tests {
 
     fn unverified_session() -> Arc<TinfoilRouterSession> {
         let verifier = Arc::new(services::attestation::tinfoil::TinfoilPolicyVerifier::new(
-            TinfoilPins::default(),
             default_trust(),
         ));
         TinfoilRouterSession::new(tinfoil_provider::Config::new("k".to_string(), 30), verifier)
@@ -589,6 +535,7 @@ mod tests {
             Arc::new(RwLock::new(vec![(
                 "m-tf".to_string(),
                 "gpt-oss-120b".to_string(),
+                None,
             )])),
             m.clone(),
         );
@@ -619,6 +566,7 @@ mod tests {
             Arc::new(RwLock::new(vec![(
                 "m-tf".to_string(),
                 "gpt-oss-120b".to_string(),
+                None,
             )])),
             m.clone(),
         );

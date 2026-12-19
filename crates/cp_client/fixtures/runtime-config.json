@@ -10,6 +10,11 @@
       "router_sigstore": true,
       "admin_model_pins": true,
       "model_pins": []
+    },
+    "attested_3p_pins": {
+      "chutes": {
+        "families": []
+      }
     }
   },
   "client": {

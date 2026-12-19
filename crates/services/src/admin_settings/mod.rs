@@ -192,7 +192,7 @@ mod tests {
         assert_eq!(svc.check(&ok), Ok(()));
         let full = map(json!({
             "attested_3p": {"disabled_sources": ["tinfoil", "unknown"]},
-            "tinfoil_trust": {"router_sigstore": false, "admin_model_pins": true, "model_pins": []},
+            "tinfoil_trust": {"router_sigstore": false, "model_pins": []},
         }));
         assert_eq!(svc.check(&full), Ok(()));
 
@@ -225,9 +225,6 @@ mod tests {
             json!([]),
             json!({"router_sigstore": "yes"}),
             json!({"router_sigstore": null}),
-            json!({"admin_model_pins": 1}),
-            json!({"model_pins": {}}),
-            json!({"model_pins": "none"}),
         ] {
             let section = map(json!({"attested_3p": {}, "tinfoil_trust": bad}));
             assert_eq!(svc.check(&section), Err("tinfoil_trust"), "{bad}");

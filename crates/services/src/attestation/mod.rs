@@ -1,8 +1,8 @@
+pub mod attested_pins;
 #[cfg(test)]
 mod chat_signature_lifecycle_tests;
 mod chat_signatures;
 pub mod chutes;
-pub mod chutes_observer;
 pub mod chutes_pins;
 pub mod chutes_pins_view;
 pub(crate) mod dstack_snp;
@@ -14,6 +14,8 @@ mod gateway_signatures;
 pub mod ita;
 mod keys;
 mod lifecycle;
+#[cfg(test)]
+mod live_pins_tests;
 pub mod measurement;
 pub mod models;
 #[cfg(test)]
@@ -31,8 +33,6 @@ pub mod snp;
 pub mod tinfoil;
 #[cfg(test)]
 mod tinfoil_live_tests;
-pub mod tinfoil_observer;
-pub mod tinfoil_pins;
 pub mod tinfoil_pins_view;
 pub mod tinfoil_trust;
 mod tls_cert_tracker;

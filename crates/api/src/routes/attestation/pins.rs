@@ -30,13 +30,12 @@ impl AttestedPinsState {
 /// Public endpoint, a deliberate and documented exception like
 /// `/v1/attestation/ita-token` (see `build_public_attestation_routes` in
 /// `routes/attestation.rs`). The body is an object keyed by provider name
-/// (`tinfoil`, `chutes`). Each section lists the provider's compiled pins and
-/// any runtime trust it accepts (Tinfoil: the admin switches and admin-added
-/// model pins with their Sigstore provenance; Chutes: `runtime` is `null`,
-/// compiled-only). It carries no customer data, and raw Sigstore bundles are
-/// never included. Admin pins are verified here, so `verified` reflects what
-/// the bundle proves today. The response is rendered once per set of provider
-/// trust versions and served from memory until one changes.
+/// (`tinfoil`, `chutes`). Chutes lists the measurement rows it accepts. Tinfoil
+/// lists whether its router is admitted through its Sigstore release
+/// attestation (`runtime.router_sigstore`) and that models are accepted by
+/// registry project, with no model measurement checked (`models`). It carries
+/// no customer data. The response is rendered once per set of provider trust
+/// versions and served from memory until one changes.
 #[utoipa::path(
     get,
     path = "/v1/attestation/pins",

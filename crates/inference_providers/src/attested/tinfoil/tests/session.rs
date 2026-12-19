@@ -35,8 +35,11 @@ async fn becomes_pinned_only_after_verify_then_serves_nonstream() {
         FingerprintState::Pinned(s) => assert_eq!(s.len(), 1),
         other => panic!("{other:?}"),
     }
-    assert!(e.session.model_status(SLUG).is_ok());
-    assert!(e.session.model_status("nope").is_err());
+    assert!(e.session.model_status(SLUG, Some(PROJECT)).is_ok());
+    assert_eq!(
+        e.session.model_status("nope", Some(PROJECT)).unwrap_err(),
+        TinfoilVerifyError::ModelNotPublished
+    );
 
     let r = e
         .provider
@@ -199,7 +202,7 @@ async fn spki_mismatch_reverifies_once_then_503() {
         e.session.fingerprint_state(),
         FingerprintState::Blocked
     ));
-    assert!(e.session.model_status(SLUG).is_err());
+    assert!(e.session.model_status(SLUG, Some(PROJECT)).is_err());
     let msg = expect_http(
         e.provider
             .chat_completion(params(false, None), "h".into())
@@ -230,20 +233,45 @@ async fn malformed_directory_entry_closes_only_that_model() {
     let e = env().await;
     e.session.verify_now().await.unwrap();
     assert!(
-        e.session.model_status(SLUG).is_ok(),
+        e.session.model_status(SLUG, Some(PROJECT)).is_ok(),
         "valid entries still serve"
     );
     assert_eq!(
-        e.session.model_status(PLACEHOLDER_SLUG).unwrap_err(),
+        e.session
+            .model_status(PLACEHOLDER_SLUG, Some(PROJECT))
+            .unwrap_err(),
         TinfoilVerifyError::Malformed {
             stage: "proxy_entry"
         }
     );
+    let blocked = Provider::new(
+        e.session.clone(),
+        &Config::new(String::new(), 5),
+        PLACEHOLDER_SLUG.into(),
+        CANON.into(),
+    );
+    let message = expect_http(
+        blocked
+            .chat_completion(params(false, None), "h".into())
+            .await,
+        503,
+    );
+    assert!(message.contains("malformed_evidence"));
+    expect_http(
+        blocked
+            .chat_completion_stream(params(true, None), "h".into())
+            .await,
+        503,
+    );
+    assert!(e.server.last_chat.lock().unwrap().is_none());
     e.session.reread_proxy().await;
-    assert!(e.session.model_status(SLUG).is_ok(), "and after a reread");
+    assert!(
+        e.session.model_status(SLUG, Some(PROJECT)).is_ok(),
+        "and after a reread"
+    );
     assert_eq!(
         e.session
-            .model_status(PLACEHOLDER_SLUG)
+            .model_status(PLACEHOLDER_SLUG, Some(PROJECT))
             .unwrap_err()
             .reason(),
         "malformed_evidence"
@@ -251,31 +279,50 @@ async fn malformed_directory_entry_closes_only_that_model() {
 }
 
 #[tokio::test]
-async fn proxy_reread_picks_up_pins_miss() {
+async fn a_wrong_or_missing_project_refuses_that_model_only() {
     let e = env().await;
     e.session.verify_now().await.unwrap();
-    assert!(e.session.model_status(SLUG).is_ok());
-    e.verifier
-        .deny_models
-        .lock()
-        .unwrap()
-        .push(SLUG.to_string());
-    e.session.reread_proxy().await;
+    // The configured project must equal the published one, and nothing else
+    // about the entry (revision, tag, measurement) is compared.
+    assert!(e.session.model_status(SLUG, Some(PROJECT)).is_ok());
     assert_eq!(
-        e.session.model_status(SLUG).unwrap_err(),
-        TinfoilVerifyError::UnknownModelMeasurement
+        e.session.model_status(SLUG, Some("org/other")).unwrap_err(),
+        TinfoilVerifyError::ModelProjectMismatch
     );
-    let msg = expect_http(
-        e.provider
-            .chat_completion(params(false, None), "h".into())
-            .await,
-        503,
+    assert_eq!(
+        e.session.model_status(SLUG, None).unwrap_err(),
+        TinfoilVerifyError::ModelProjectNotConfigured
     );
-    assert!(msg.contains("unknown_model_measurement"));
+    // An entry that names no project is refused, and the rest still serve.
+    assert_eq!(
+        e.session
+            .model_status("no-project-model", Some(PROJECT))
+            .unwrap_err(),
+        TinfoilVerifyError::ModelProjectMismatch
+    );
+    assert!(e.session.model_status(SLUG, Some(PROJECT)).is_ok());
+
+    // The provider enforces the same rule per request, from its own row.
+    let cfg = Config::new("tk_test_key".into(), 5);
+    for project in [Some("org/other".to_string()), None] {
+        let wrong = Provider::new(e.session.clone(), &cfg, SLUG.into(), CANON.into())
+            .with_project(Some(PROJECT.into()))
+            .with_project(project);
+        let msg = expect_http(
+            wrong.chat_completion(params(false, None), "h".into()).await,
+            503,
+        );
+        assert!(msg.contains("model_project"), "{msg}");
+    }
+    assert!(e.server.last_chat.lock().unwrap().is_none());
+    e.provider
+        .chat_completion(params(false, None), "h".into())
+        .await
+        .unwrap();
     assert_eq!(
         e.verifier.router_calls.load(Ordering::SeqCst),
         1,
-        "reread does not re-verify the router"
+        "no re-verification"
     );
 }
 
@@ -294,30 +341,13 @@ async fn report_for(
     source: PinSource,
     rekor: Option<u64>,
 ) -> serde_json::Map<String, serde_json::Value> {
-    report_for_model(source, rekor, PinSource::Compiled, None).await
-}
-
-async fn report_for_model(
-    source: PinSource,
-    rekor: Option<u64>,
-    model_source: PinSource,
-    model_rekor: Option<u64>,
-) -> serde_json::Map<String, serde_json::Value> {
     let e = env().await;
     // No network: install a verified state directly.
     let bundle: AtcBundle = serde_json::from_slice(&atc_json("inference.tinfoil.sh")).unwrap();
     let doc: ProxyDoc = serde_json::from_value(proxy_doc()).unwrap();
     let entry = doc.models.get(SLUG).unwrap();
     let mut models = BTreeMap::new();
-    models.insert(
-        SLUG.to_string(),
-        Ok(PinnedModel {
-            slug: SLUG.into(),
-            entry: entry.clone(),
-            source: model_source,
-            rekor_log_index: model_rekor,
-        }),
-    );
+    models.insert(SLUG.to_string(), Ok(entry.clone()));
     e.session.install_state(VerifiedState {
         router: VerifiedRouter {
             spki_sha256: [1; 32],
@@ -352,7 +382,7 @@ async fn report_for_model(
 
 #[tokio::test]
 async fn attestation_report_payload_shape() {
-    let m = report_for(PinSource::Compiled, None).await;
+    let m = report_for(PinSource::SigstoreAtc, Some(42)).await;
     assert_eq!(m["provider"], "tinfoil");
     assert_eq!(m["trust"], "router_attested");
     assert_eq!(m["verified"], true);
@@ -360,18 +390,24 @@ async fn attestation_report_payload_shape() {
     assert_eq!(m["router"]["format"], "sev-snp-guest/v2");
     assert_eq!(m["router"]["measurement"], "ab".repeat(48));
     assert_eq!(m["router"]["tag"], "r@v1");
-    assert_eq!(m["router"]["pin_source"], "compiled");
-    assert!(m["router"].get("rekor_log_index").is_none());
+    assert_eq!(m["router"]["pin_source"], "sigstore_atc");
+    assert_eq!(m["router"]["rekor_log_index"], 42);
     assert_eq!(
         m["router"]["tcb"],
         serde_json::json!({"bootloader": 10, "tee": 0, "snp": 23, "microcode": 84})
     );
     assert_eq!(m["router"]["report_b64"], "cmVwb3J0");
     assert_eq!(m["model_entry"]["slug"], SLUG);
-    assert_eq!(m["model_entry"]["pin_source"], "compiled");
-    assert!(m["model_entry"].get("rekor_log_index").is_none());
+    // Only the project was checked; the router's other statements pass through.
+    assert_eq!(m["model_entry"]["project"], PROJECT);
+    assert_eq!(m["model_entry"]["revision"], "rev-1");
+    assert_eq!(m["model_entry"]["project_checked"], true);
+    assert_eq!(m["model_entry"]["measurement_checked"], false);
+    assert!(m["model_entry"].get("pin_source").is_none());
+    assert!(m["model_entry"].get("registers").is_none());
+    assert!(m["model_entry"].get("published").is_none());
     assert_eq!(
-        m["model_entry"]["registers"],
+        m["model_entry"]["published_unchecked"]["measurement"]["registers"],
         serde_json::json!(["aa", "bb"])
     );
     assert_eq!(m["model_entry"]["replicas"][0]["host"], "h1.example");
@@ -387,15 +423,6 @@ async fn attestation_report_shows_sigstore_pin_source() {
     assert_eq!(m["router"]["pin_source"], "sigstore_atc");
     assert_eq!(m["router"]["rekor_log_index"], 42);
     assert_eq!(m["router"]["tag"], "r@v1", "existing field is unchanged");
-}
-
-#[tokio::test]
-async fn attestation_report_shows_admin_model_pin_source() {
-    let m = report_for_model(PinSource::Compiled, None, PinSource::Admin, Some(77)).await;
-    assert_eq!(m["model_entry"]["pin_source"], "admin");
-    assert_eq!(m["model_entry"]["rekor_log_index"], 77);
-    assert_eq!(m["model_entry"]["slug"], SLUG, "existing fields unchanged");
-    assert_eq!(m["router"]["pin_source"], "compiled");
 }
 
 #[tokio::test]
@@ -472,7 +499,8 @@ async fn bundle_domain_selects_the_request_host() {
     let session =
         TinfoilRouterSession::new_with_roots(cfg.clone(), verifier, pki.roots.clone()).unwrap();
     session.verify_now().await.unwrap();
-    let provider = Provider::new(session.clone(), &cfg, SLUG.into(), CANON.into());
+    let provider = Provider::new(session.clone(), &cfg, SLUG.into(), CANON.into())
+        .with_project(Some(PROJECT.into()));
     provider
         .chat_completion(params(false, None), "h".into())
         .await
@@ -504,7 +532,7 @@ async fn invalid_bundle_domain_is_rejected_and_closed() {
             }),
             "{bad}"
         );
-        assert!(e.session.model_status(SLUG).is_err());
+        assert!(e.session.model_status(SLUG, Some(PROJECT)).is_err());
         assert!(matches!(
             e.session.fingerprint_state(),
             FingerprintState::Blocked
@@ -548,10 +576,9 @@ fn assert_elapsed(sample: (crate::attested::tinfoil::TrustKind, f64), kind: &str
 }
 
 #[tokio::test]
-async fn time_to_trust_is_sampled_once_when_a_rejected_measurement_is_admitted() {
+async fn time_to_trust_is_sampled_once_when_a_rejected_router_is_admitted() {
     let e = env().await;
     assert!(e.session.take_time_to_trust().is_empty());
-    // Router: rejected as unknown, then admitted.
     e.verifier
         .reject_router
         .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -563,25 +590,12 @@ async fn time_to_trust_is_sampled_once_when_a_rejected_measurement_is_admitted()
     e.verifier
         .reject_router
         .store(false, std::sync::atomic::Ordering::SeqCst);
-    // Model: rejected as unknown on the first verify, then admitted.
-    e.verifier
-        .deny_models
-        .lock()
-        .unwrap()
-        .push(SLUG.to_string());
     jump_clock(40).await;
     e.session.verify_now().await.unwrap();
     // The router was rejected 40 s before it was admitted.
     let samples = e.session.take_time_to_trust();
     assert_eq!(samples.len(), 1);
     assert_elapsed(samples[0], "router", 40.0);
-    e.verifier.deny_models.lock().unwrap().clear();
-    jump_clock(15).await;
-    e.session.reread_proxy().await;
-    // The model was first rejected at the verify above, 15 s ago.
-    let samples = e.session.take_time_to_trust();
-    assert_eq!(samples.len(), 1);
-    assert_elapsed(samples[0], "model", 15.0);
     // Already admitted: no further samples.
     e.session.reread_proxy().await;
     assert!(e.session.take_time_to_trust().is_empty());
@@ -605,7 +619,7 @@ async fn router_time_to_trust_waits_for_session_publication() {
     jump_clock(40).await;
     assert_eq!(e.session.verify_now().await, Err(TinfoilVerifyError::Fetch));
     assert!(e.session.take_time_to_trust().is_empty());
-    assert!(e.session.model_status(SLUG).is_err());
+    assert!(e.session.model_status(SLUG, Some(PROJECT)).is_err());
     assert!(matches!(
         e.session.fingerprint_state(),
         FingerprintState::Blocked
@@ -623,4 +637,78 @@ async fn router_time_to_trust_waits_for_session_publication() {
         .collect();
     assert_eq!(samples.len(), 1);
     assert_elapsed(samples[0], "router", 60.0);
+}
+
+#[tokio::test]
+async fn a_published_revision_is_logged_when_first_seen_or_changed_and_only_if_plain() {
+    use super::super::session::loggable_revision;
+    let e = env().await;
+    let models = |revision: &str| {
+        let mut doc = proxy_doc();
+        doc["models"][SLUG]["revision"] = serde_json::json!(revision);
+        let doc: ProxyDoc = serde_json::from_value(doc).unwrap();
+        doc.models
+            .into_iter()
+            .map(|(slug, entry)| (slug, Ok(entry)))
+            .collect::<BTreeMap<_, _>>()
+    };
+    // Two entries parse in the test directory; both are new.
+    assert_eq!(e.session.log_revisions(&models("rev-1")), 2);
+    assert_eq!(e.session.log_revisions(&models("rev-1")), 0, "unchanged");
+    assert_eq!(e.session.log_revisions(&models("rev-2")), 1, "changed");
+
+    // Only the capped, filtered form is remembered, never the raw text.
+    let long = "r".repeat(10_000);
+    e.session.log_revisions(&models(&long));
+    let seen = e.session.seen_revisions.lock().unwrap();
+    assert!(seen
+        .values()
+        .flatten()
+        .all(|r: &String| r.len() <= 64 && r != &long));
+    drop(seen);
+
+    assert_eq!(loggable_revision("v1.2.3+build_7"), "v1.2.3+build_7");
+    for bad in [
+        "",
+        "has space",
+        "line\nbreak",
+        "https://h.example/x?y=1",
+        &"a".repeat(65),
+    ] {
+        assert_eq!(loggable_revision(bad), "<not logged>", "{bad:?}");
+    }
+}
+
+#[test]
+fn published_unchecked_is_carried_up_to_the_cap_and_omitted_with_its_size_beyond_it() {
+    use super::super::published_unchecked;
+    let small = serde_json::json!({"tag": "t"})
+        .as_object()
+        .cloned()
+        .unwrap();
+    assert_eq!(published_unchecked(&small), serde_json::json!({"tag": "t"}));
+    let big = serde_json::json!({"blob": "x".repeat(20 * 1024)})
+        .as_object()
+        .cloned()
+        .unwrap();
+    let got = published_unchecked(&big);
+    assert_eq!(got["omitted"], true);
+    assert!(got["bytes"].as_u64().unwrap() > 20 * 1024);
+    assert!(got.get("blob").is_none());
+}
+
+#[tokio::test]
+async fn a_malformed_entry_is_warned_about_once_while_it_stays_malformed() {
+    let e = env().await;
+    let bad = |slugs: &[&str]| slugs.iter().map(|s| s.to_string()).collect();
+    let seen = |e: &Env| e.session.seen_malformed.lock().unwrap().clone();
+    e.session.warn_malformed(&bad(&["a", "b"]));
+    assert_eq!(seen(&e).len(), 2);
+    e.session.warn_malformed(&bad(&["a", "b"]));
+    assert_eq!(seen(&e).len(), 2, "unchanged: remembered, not re-warned");
+    e.session.warn_malformed(&bad(&["b"]));
+    assert_eq!(seen(&e).len(), 1, "a slug that recovered is forgotten");
+    // The remembered text is the capped, filtered form.
+    e.session.warn_malformed(&bad(&[&"z".repeat(500)]));
+    assert!(seen(&e).iter().all(|s| s.len() <= 64));
 }

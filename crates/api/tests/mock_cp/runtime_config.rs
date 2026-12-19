@@ -250,8 +250,16 @@ async fn an_error_or_an_unusable_answer_keeps_the_last_good_copy() {
     // wrong-typed kill switch.
     let invalid = [
         runtime_config(5, json!({}), 0),
-        json!({"version": 5, "settings": {"attested_3p": {}, "tinfoil_trust": {}},
+        json!({"version": 5, "settings": {"attested_3p": {}, "tinfoil_trust": {},
+            "attested_3p_pins": {"chutes": {"families": []}}},
             "client": {"config_poll_secs": u64::MAX}}),
+        json!({"version": 5, "settings": {"attested_3p": {}, "tinfoil_trust": {}},
+            "client": {"config_poll_secs": 1}}),
+        runtime_config(
+            5,
+            json!({"attested_3p_pins": {"chutes": {"families": 1}}}),
+            1,
+        ),
         json!({"version": 5, "settings": {}, "client": {"config_poll_secs": 1}}),
         json!({"version": 5, "settings": {"tinfoil_trust": {}}}),
         runtime_config(5, json!({"attested_3p": "chutes"}), 1),

@@ -262,7 +262,7 @@ async fn the_runtime_configuration_fixture_is_the_served_document() {
     );
     let doc: RuntimeConfigDoc = answer.json().await.expect("the production type decodes it");
     assert_eq!(doc.version, 1);
-    for setting in ["attested_3p", "tinfoil_trust"] {
+    for setting in ["attested_3p", "tinfoil_trust", "attested_3p_pins"] {
         assert!(doc.settings[setting].is_object(), "{setting} has an entry");
     }
     assert_eq!(doc.client.config_poll_secs, Some(300));

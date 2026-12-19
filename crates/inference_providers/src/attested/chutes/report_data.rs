@@ -761,4 +761,173 @@ mod tests {
         let decoded_form: [u8; 32] = decoded_form.finalize().into();
         assert_ne!(string_form, decoded_form);
     }
+
+    // ── VM image 1.6.0 workload layout ────────────────────────────────────
+    const CHUTE: &str = "53acf3b1-e0a0-5a20-940e-a3972b14d68f";
+    const CONFIG: &str = "0c1d2e3f-0000-4000-8000-000000000001";
+    const GPU_RAW: &str = r#"[{"certificate":"Y2VydA==","evidence":"ZXZpZA==","arch":"HOPPER"}]"#;
+
+    fn workload_evidence() -> InstanceEvidence {
+        InstanceEvidence {
+            workload: Some(Workload {
+                image_digest: format!("sha256:{}", "11".repeat(32)),
+                chute_id: CHUTE.into(),
+                config_id: CONFIG.into(),
+            }),
+            gpu_evidence_raw: Some(GPU_RAW.into()),
+            nvswitch_evidence_raw: Some("[]".into()),
+            ..Default::default()
+        }
+    }
+
+    // `SHA256(n ‖ d ‖ c ‖ k ‖ g ‖ s)` for the evidence above, with
+    // n = SHA256("ab"*32 + "QUJD"*8), computed with Python's hashlib.
+    const VECTOR_N: &str = "9937f28b50d6cf0fd90b8adf6dea622665eac0dac89b6e9b6a4c190e776724c5";
+    const VECTOR_DIGEST: &str = "31f6f00f61f74b9b2d1728421c7f0e76b45f05ff42954c48f6dcc35f16814a5e";
+
+    fn workload_rd(check: &WorkloadCheck<'_>, pk: &str) -> [u8; 64] {
+        let mut rd = bound_report_data(NONCE, pk, &cert_der());
+        rd[..32].copy_from_slice(&check.digest(&freshness_digest(NONCE, pk)).unwrap());
+        rd
+    }
+
+    #[test]
+    fn workload_digest_matches_the_independent_vector() {
+        let n: [u8; 32] = hex::decode(VECTOR_N).unwrap().try_into().unwrap();
+        assert_eq!(freshness_digest(&"ab".repeat(32), &"QUJD".repeat(8)), n);
+        let evidence = workload_evidence();
+        let check = WorkloadCheck::for_pin("1.6.0", &evidence, CHUTE, Some(CONFIG))
+            .unwrap()
+            .unwrap();
+        assert_eq!(hex::encode(check.digest(&n).unwrap()), VECTOR_DIGEST);
+    }
+
+    #[test]
+    fn workload_layout_is_accepted_and_the_old_one_is_refused_on_it() {
+        let (pk, der) = (pubkey_b64(), cert_der());
+        let evidence = workload_evidence();
+        let check = WorkloadCheck::for_pin("1.6.0", &evidence, CHUTE, Some(CONFIG))
+            .unwrap()
+            .unwrap();
+        let rd = workload_rd(&check, &pk);
+        ChutesReportDataVerifier
+            .verify(&rd, NONCE, &pk, &der, Some(&check))
+            .unwrap();
+        // The old layout's digest does not satisfy the new one.
+        let old = bound_report_data(NONCE, &pk, &der);
+        assert!(ChutesReportDataVerifier
+            .verify(&old, NONCE, &pk, &der, Some(&check))
+            .is_err());
+        // And the new digest does not satisfy the old layout.
+        assert!(ChutesReportDataVerifier
+            .verify(&rd, NONCE, &pk, &der, None)
+            .is_err());
+    }
+
+    #[test]
+    fn pin_version_decides_whether_a_workload_is_required_or_refused() {
+        let with = workload_evidence();
+        let without = InstanceEvidence::default();
+        for v in ["1.6.0", "1.6.0-rc1", "1.10.0"] {
+            assert!(binds_workload(v).unwrap(), "{v}");
+            assert!(WorkloadCheck::for_pin(v, &without, CHUTE, Some(CONFIG)).is_err());
+            assert!(WorkloadCheck::for_pin(v, &with, CHUTE, Some(CONFIG)).is_ok());
+        }
+        let mut no_raw = workload_evidence();
+        no_raw.nvswitch_evidence_raw = None;
+        assert!(WorkloadCheck::for_pin("1.6.0", &no_raw, CHUTE, Some(CONFIG)).is_err());
+        for v in ["1.5.0", "1.4.1"] {
+            assert!(!binds_workload(v).unwrap(), "{v}");
+            assert!(WorkloadCheck::for_pin(v, &with, CHUTE, Some(CONFIG)).is_err());
+            assert!(WorkloadCheck::for_pin(v, &without, CHUTE, None)
+                .unwrap()
+                .is_none());
+        }
+        for v in ["garbage", "", "1.6", "1.6.0.1", "1.x.0", "+1.6.0", "-rc1"] {
+            assert!(binds_workload(v).is_err(), "{v:?}");
+            assert!(WorkloadCheck::for_pin(v, &without, CHUTE, None).is_err());
+        }
+    }
+
+    #[test]
+    fn workload_ids_must_match_what_was_asked_and_listed() {
+        let evidence = workload_evidence();
+        let ok = |chute, config| {
+            WorkloadCheck::for_pin("1.6.0", &evidence, chute, config)
+                .unwrap()
+                .unwrap()
+                .check_ids()
+        };
+        ok(CHUTE, Some(CONFIG)).unwrap();
+        assert!(ok("other-chute", Some(CONFIG)).is_err());
+        assert!(ok(CHUTE, Some("other-config")).is_err());
+        assert!(ok(CHUTE, Some("")).is_err());
+        assert!(ok(CHUTE, None).is_err());
+    }
+
+    #[test]
+    fn one_changed_byte_in_a_bound_value_is_refused() {
+        let (pk, der) = (pubkey_b64(), cert_der());
+        let original = workload_evidence();
+        let rd = {
+            let check = WorkloadCheck::for_pin("1.6.0", &original, CHUTE, Some(CONFIG))
+                .unwrap()
+                .unwrap();
+            workload_rd(&check, &pk)
+        };
+        let flip = |s: &mut String| {
+            let last = s.pop().unwrap();
+            s.push(if last == '0' { '1' } else { '0' });
+        };
+        let mut cases: Vec<(&str, InstanceEvidence)> = Vec::new();
+        for field in [
+            "digest",
+            "config_id",
+            "gpu_evidence_raw",
+            "nvswitch_evidence_raw",
+        ] {
+            let mut e = workload_evidence();
+            match field {
+                "digest" => flip(&mut e.workload.as_mut().unwrap().image_digest),
+                "config_id" => flip(&mut e.workload.as_mut().unwrap().config_id),
+                "gpu_evidence_raw" => flip(e.gpu_evidence_raw.as_mut().unwrap()),
+                _ => flip(e.nvswitch_evidence_raw.as_mut().unwrap()),
+            }
+            cases.push((field, e));
+        }
+        for (field, e) in &cases {
+            // The listed config follows the change, so only the digest can refuse.
+            let listed = e.workload.as_ref().unwrap().config_id.clone();
+            let check = WorkloadCheck::for_pin("1.6.0", e, CHUTE, Some(&listed))
+                .unwrap()
+                .unwrap();
+            let err = ChutesReportDataVerifier
+                .verify(&rd, NONCE, &pk, &der, Some(&check))
+                .unwrap_err();
+            assert!(
+                matches!(err, ReportDataError::Workload(_)),
+                "{field}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn image_digest_must_be_strict_sha256_hex() {
+        let n = [0u8; 32];
+        for bad in [
+            "11".repeat(32),
+            format!("sha512:{}", "11".repeat(32)),
+            format!("sha256:{}", "11".repeat(31)),
+            format!("sha256:{}zz", "11".repeat(31)),
+            format!("SHA256:{}", "11".repeat(32)),
+            format!("sha256:{}", "11".repeat(33)),
+        ] {
+            let mut e = workload_evidence();
+            e.workload.as_mut().unwrap().image_digest = bad;
+            let check = WorkloadCheck::for_pin("1.6.0", &e, CHUTE, Some(CONFIG))
+                .unwrap()
+                .unwrap();
+            assert!(check.digest(&n).is_err());
+        }
+    }
 }

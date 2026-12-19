@@ -443,6 +443,44 @@ mod tests {
         assert!(matches!(err, ChutesVerifyError::Transform(_)));
     }
 
+    #[test]
+    fn gpu_evidence_sent_to_nvidia_is_the_one_the_quote_covers() {
+        use inference_providers::attested::chutes::evidence::Workload;
+        let gpu = |evidence: &str| GpuEvidence {
+            certificate: "Y2VydA==".into(),
+            evidence: evidence.into(),
+            arch: "HOPPER".into(),
+        };
+        let raw = r#"[{"certificate":"Y2VydA==","evidence":"cmF3","arch":"HOPPER"}]"#;
+        let evidence = InstanceEvidence {
+            gpu_evidence: vec![gpu("b3RoZXI=")],
+            workload: Some(Workload {
+                image_digest: format!("sha256:{}", "11".repeat(32)),
+                chute_id: "c".into(),
+                config_id: "k".into(),
+            }),
+            gpu_evidence_raw: Some(raw.into()),
+            nvswitch_evidence_raw: Some("[]".into()),
+            ..Default::default()
+        };
+        let check = WorkloadCheck::for_pin("1.6.0", &evidence, "c", Some("k"))
+            .unwrap()
+            .unwrap();
+        let sent = gpu_for_nvidia(&evidence, Some(&check)).unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].evidence, "cmF3");
+        // Older layout: the list as before.
+        let sent = gpu_for_nvidia(&evidence, None).unwrap();
+        assert_eq!(sent[0].evidence, "b3RoZXI=");
+        // An unparsable raw string is refused, not replaced by `gpu_evidence`.
+        let mut bad = evidence.clone();
+        bad.gpu_evidence_raw = Some("not json".into());
+        let check = WorkloadCheck::for_pin("1.6.0", &bad, "c", Some("k"))
+            .unwrap()
+            .unwrap();
+        assert!(gpu_for_nvidia(&bad, Some(&check)).is_err());
+    }
+
     mod golden {
         use super::*;
         use inference_providers::attested::chutes::measurements::REGISTER_LEN;

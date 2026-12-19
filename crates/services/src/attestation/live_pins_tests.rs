@@ -159,7 +159,7 @@ async fn verify_public_instance(
     )?;
     let matched = policy.verify(&q.mrtd, &q.rtmr0, &q.rtmr1, &q.rtmr2, &q.rtmr3)?;
     let config = format!("{} v{}", matched.name, matched.version);
-    verify_gpu(inner, instance, &hex::encode(&q.report_data[..32])).await?;
+    verify_gpu(inner, &instance.gpu_evidence, &hex::encode(&q.report_data[..32])).await?;
     Ok(config)
 }
 

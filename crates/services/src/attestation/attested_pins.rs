@@ -93,6 +93,13 @@ fn check_pins(pins: &Attested3pPins) -> Result<(), String> {
             }
         }
     }
+    // Chutes decides how to verify a quote from the pin's version, so a version that is
+    // not `X.Y.Z` (and every other enforceability rule) must refuse the document here,
+    // at load, rather than every instance later. An empty list stays valid.
+    let policy = pins.chutes.to_policy();
+    if !policy.is_empty() && policy.assert_enforceable().is_err() {
+        return Err("chutes pins are not enforceable (a version is not X.Y.Z)".to_string());
+    }
     Ok(())
 }
 
@@ -372,10 +379,30 @@ mod tests {
             }))
             .unwrap();
         let err = verifier
-            .attest_instance(&evidence, &"a".repeat(64), "pk")
+            .attest_instance(&evidence, &"a".repeat(64), "pk", "chute", None)
             .await
             .unwrap_err();
         assert!(err.contains("measurement"), "{err}");
+    }
+
+    #[test]
+    fn a_served_version_that_is_not_x_y_z_keeps_the_previous_pins_serving() {
+        let live = live();
+        assert!(live.refresh(served()));
+        let good_version = live.pins.load().version;
+        let rows = live.pins.load().value.chutes_policy.len();
+        for bad in ["latest", "1.6", "1.6.0.1", "v1.6.0", "1.x.0", ""] {
+            let mut v = served();
+            v["chutes"]["families"][0]["version"] = json!(bad);
+            assert!(!live.refresh(v), "{bad:?}");
+            assert_eq!(live.pins.load().version, good_version);
+            assert_eq!(live.pins.load().value.chutes_policy.len(), rows);
+        }
+        // A suffix after X.Y.Z is allowed, and an empty list stays valid.
+        let mut v = served();
+        v["chutes"]["families"][0]["version"] = json!("1.6.0-rc1");
+        assert!(live.refresh(v));
+        assert!(live.refresh(json!({"chutes": {"families": []}})));
     }
 
     #[test]

@@ -29,7 +29,7 @@ use std::collections::HashSet;
 use inference_providers::attested::chutes::attestation as transform;
 use inference_providers::attested::chutes::evidence::GpuEvidence;
 use inference_providers::attested::chutes::evidence::InstanceEvidence;
-use inference_providers::attested::chutes::measurements::MeasurementError;
+use inference_providers::attested::chutes::measurements::{ChutesMeasurementPolicy, MeasurementError};
 use inference_providers::attested::chutes::report_data::{
     freshness_digest, ChutesReportDataVerifier, ReportDataError, WorkloadCheck,
 };

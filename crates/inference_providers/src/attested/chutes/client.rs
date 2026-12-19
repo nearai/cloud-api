@@ -12,7 +12,7 @@
 //! caller must verify an instance (see `services` `ChutesBackendVerifier`) before
 //! trusting any `e2e_pubkey` it returns.
 
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 
 use super::evidence::{EvidenceResponse, PublicEvidenceResponse};
 
@@ -44,12 +44,20 @@ pub struct E2eInstance {
     /// Base64-encoded ML-KEM-768 public key (1184 raw bytes).
     pub e2e_pubkey: String,
     /// The launch config of this instance; compared with the quote's
-    /// `workload.config_id` on VM image 1.6.0 and later.
-    #[serde(default)]
+    /// `workload.config_id` on VM image 1.6.0 and later. A value that is not a
+    /// string reads as missing, so it cannot fail the whole instance list.
+    #[serde(default, deserialize_with = "string_or_none")]
     pub config_id: Option<String>,
     /// Single-use nonce tokens bound to this instance (consumed by `/e2e/invoke`).
     #[serde(default)]
     pub nonces: Vec<String>,
+}
+
+fn string_or_none<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Ok(match serde_json::Value::deserialize(d)? {
+        serde_json::Value::String(s) => Some(s),
+        _ => None,
+    })
 }
 
 /// Response of `GET /e2e/instances/{chute_id}`.
@@ -492,6 +500,25 @@ mod tests {
         assert_eq!(r.instances[0].instance_id, "i1");
         assert_eq!(r.instances[0].nonces, vec!["t1", "t2"]);
         assert_eq!(r.nonce_expires_in, Some(60));
+    }
+
+    #[test]
+    fn config_id_that_is_not_a_string_reads_as_missing() {
+        for (field, want) in [
+            (r#","config_id":"cfg""#, Some("cfg")),
+            ("", None),
+            (r#","config_id":null"#, None),
+            (r#","config_id":7"#, None),
+            (r#","config_id":{"id":"cfg"}"#, None),
+        ] {
+            let r: E2eInstancesResponse = serde_json::from_str(&format!(
+                r#"{{"instances":[{{"instance_id":"a","e2e_pubkey":"QQ=="{field}}},
+                                  {{"instance_id":"b","e2e_pubkey":"QQ=="}}]}}"#
+            ))
+            .unwrap();
+            assert_eq!(r.instances.len(), 2, "{field}");
+            assert_eq!(r.instances[0].config_id.as_deref(), want, "{field}");
+        }
     }
 
     #[test]

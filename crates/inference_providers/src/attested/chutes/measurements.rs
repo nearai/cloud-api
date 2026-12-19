@@ -19,6 +19,8 @@
 //! Fail-closed: an empty allow-list, or any malformed golden value, is rejected
 //! rather than silently never-matching.
 
+use super::report_data::binds_workload;
+
 /// SHA-384 register length — MRTD and each RTMR are 48 bytes.
 pub const REGISTER_LEN: usize = 48;
 
@@ -103,6 +105,10 @@ pub enum MeasurementError {
     /// at enforcement time rather than silently never-matching.
     #[error("configured golden measurement '{config}' field '{field}' is not valid 48-byte hex")]
     InvalidGolden { config: String, field: &'static str },
+    /// A configured version is not `X.Y.Z`, so the `report_data` layout it
+    /// selects is unknown.
+    #[error("configured golden measurement '{config}' has a version that is not X.Y.Z")]
+    InvalidVersion { config: String },
     /// The observed registers match no accepted config — the quote is genuine
     /// but is running software (boot or runtime) we have not vetted.
     #[error(
@@ -140,8 +146,9 @@ impl ChutesMeasurementPolicy {
     }
 
     /// Reject up-front if the policy could never enforce a real check: an empty
-    /// allow-list, or any configured golden value that is not 48-byte hex. Call
-    /// this before trusting any quote (the orchestrator does, mirroring
+    /// allow-list, any configured golden value that is not 48-byte hex, or a
+    /// version that selects no `report_data` layout. Call this before trusting
+    /// any quote (the orchestrator does, mirroring
     /// `MeasurementPolicy::assert_enforceable` on the NEAR path).
     pub fn assert_enforceable(&self) -> Result<(), MeasurementError> {
         if self.allowed.is_empty() {
@@ -156,6 +163,9 @@ impl ChutesMeasurementPolicy {
                         field,
                     });
                 }
+            }
+            if binds_workload(&cfg.version).is_err() {
+                return Err(MeasurementError::InvalidVersion { config: label });
             }
         }
         Ok(())
@@ -306,6 +316,17 @@ mod tests {
         assert!(matches!(
             p.assert_enforceable().unwrap_err(),
             MeasurementError::InvalidGolden { field: "mrtd", .. }
+        ));
+    }
+
+    #[test]
+    fn malformed_version_is_rejected() {
+        let p = ChutesMeasurementPolicy::new(vec![ExpectedMeasurement::new(
+            "8xh200", "v1.6", MRTD, RTMR0, RTMR1, RTMR2, RTMR3,
+        )]);
+        assert!(matches!(
+            p.assert_enforceable().unwrap_err(),
+            MeasurementError::InvalidVersion { .. }
         ));
     }
 

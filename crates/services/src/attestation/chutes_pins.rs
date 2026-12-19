@@ -191,7 +191,7 @@ mod tests {
         assert!(!pins.families.is_empty());
         pins.to_policy()
             .assert_enforceable()
-            .expect("every pinned register must be 48-byte hex");
+            .expect("every pinned row must have 48-byte hex registers and an X.Y.Z version");
     }
 
     #[test]

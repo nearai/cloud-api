@@ -1185,23 +1185,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "chutes_sync"
-version = "0.0.0"
-dependencies = [
- "getrandom 0.4.3",
- "hex",
- "inference_providers",
- "jiff",
- "reqwest 0.12.28",
- "serde",
- "serde_json",
- "services",
- "thiserror 2.0.21",
- "tokio",
- "wiremock",
-]
-
-[[package]]
 name = "cipher"
 version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5633,25 +5616,6 @@ dependencies = [
  "serde_json",
  "sigstore-verify",
  "thiserror 2.0.21",
-]
-
-[[package]]
-name = "tinfoil_sync"
-version = "0.0.0"
-dependencies = [
- "inference_providers",
- "jiff",
- "rcgen",
- "reqwest 0.12.28",
- "rustls",
- "serde",
- "serde_json",
- "services",
- "thiserror 2.0.21",
- "tinfoil_provenance",
- "tokio",
- "tokio-rustls",
- "wiremock",
 ]
 
 [[package]]

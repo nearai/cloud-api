@@ -20,14 +20,8 @@
 //! }
 //! ```
 //!
-//! The TDX quote's `report_data` binds freshness + identity: before VM image
-//! 1.6.0, `report_data[0:32] = SHA256(nonce ‖ instance_e2e_pubkey)` (the
-//! ML-KEM-768 key from `GET /e2e/instances/{chute_id}`); from 1.6.0 it is
-//! `SHA256(n ‖ d ‖ c ‖ k ‖ g ‖ s)` over that `n`, the image digest, the chute
-//! and config ids and the GPU and NVSwitch evidence, carried in the optional
-//! `workload`, `gpu_evidence_raw` and `nvswitch_evidence_raw` fields.
-//! `report_data[32:64] = SHA256(SPKI(certificate))` in both. Verifying those
-//! bindings is the job of `report_data`; this module only models the wire shape.
+//! The TDX quote's `report_data` layout is described, and checked, in
+//! `report_data`; this module only models the wire shape.
 
 use serde::{Deserialize, Deserializer, Serialize};
 

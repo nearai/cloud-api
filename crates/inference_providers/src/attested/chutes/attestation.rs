@@ -16,11 +16,9 @@
 //! from NEAR's and must be checked by the Chutes-specific verifier (next PR), not
 //! NEAR's default verifier:
 //!
-//! - **`report_data[0:32]` freshness** = `SHA256(nonce ‖ instance_e2e_pubkey)`
-//!   (from VM image 1.6.0 that value is further hashed with the workload and
-//!   the GPU evidence; see `report_data`), where the ML-KEM-768 `e2e_pubkey`
-//!   comes from `GET /e2e/instances/{chute}` (not in `/evidence`). The
-//!   verifier fetches it and checks the binding.
+//! - **`report_data[0:32]` freshness** binds the nonce and the ML-KEM-768
+//!   `e2e_pubkey` from `GET /e2e/instances/{chute}` (not in `/evidence`); the
+//!   layout is described in `report_data`.
 //! - **`signing_address`** — Chutes has no separate signing address; identity is
 //!   the cert SPKI bound in `report_data[32:64]` (above) and the attested
 //!   ML-KEM key. NEAR's `StrictBoundReportDataVerifier` is therefore *not* the

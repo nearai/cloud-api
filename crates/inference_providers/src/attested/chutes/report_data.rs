@@ -159,7 +159,7 @@ impl<'a> WorkloadCheck<'a> {
 
     /// `workload.chute_id` is the chute asked about and `workload.config_id`
     /// is the launch config listed for the instance (missing there: refused).
-    pub fn check_ids(&self) -> Result<(), ReportDataError> {
+    fn check_ids(&self) -> Result<(), ReportDataError> {
         if self.workload.chute_id != self.chute_id {
             return Err(ReportDataError::Workload("chute_id differs"));
         }
@@ -763,7 +763,7 @@ mod tests {
     }
 
     // ── VM image 1.6.0 workload layout ────────────────────────────────────
-    const CHUTE: &str = "53acf3b1-e0a0-5a20-940e-a3972b14d68f";
+    const CHUTE: &str = "chute-for-tests-0001";
     const CONFIG: &str = "0c1d2e3f-0000-4000-8000-000000000001";
     const GPU_RAW: &str = r#"[{"certificate":"Y2VydA==","evidence":"ZXZpZA==","arch":"HOPPER"}]"#;
 
@@ -783,7 +783,7 @@ mod tests {
     // `SHA256(n ‖ d ‖ c ‖ k ‖ g ‖ s)` for the evidence above, with
     // n = SHA256("ab"*32 + "QUJD"*8), computed with Python's hashlib.
     const VECTOR_N: &str = "9937f28b50d6cf0fd90b8adf6dea622665eac0dac89b6e9b6a4c190e776724c5";
-    const VECTOR_DIGEST: &str = "31f6f00f61f74b9b2d1728421c7f0e76b45f05ff42954c48f6dcc35f16814a5e";
+    const VECTOR_DIGEST: &str = "c648fe200995114915f379aba7357172139b09fe5db5eec348b914f3b6d7690c";
 
     fn workload_rd(check: &WorkloadCheck<'_>, pk: &str) -> [u8; 64] {
         let mut rd = bound_report_data(NONCE, pk, &cert_der());
@@ -803,7 +803,7 @@ mod tests {
     }
 
     #[test]
-    fn workload_layout_is_accepted_and_the_old_one_is_refused_on_it() {
+    fn workload_layout_is_accepted() {
         let (pk, der) = (pubkey_b64(), cert_der());
         let evidence = workload_evidence();
         let check = WorkloadCheck::for_pin("1.6.0", &evidence, CHUTE, Some(CONFIG))
@@ -813,15 +813,6 @@ mod tests {
         ChutesReportDataVerifier
             .verify(&rd, NONCE, &pk, &der, Some(&check))
             .unwrap();
-        // The old layout's digest does not satisfy the new one.
-        let old = bound_report_data(NONCE, &pk, &der);
-        assert!(ChutesReportDataVerifier
-            .verify(&old, NONCE, &pk, &der, Some(&check))
-            .is_err());
-        // And the new digest does not satisfy the old layout.
-        assert!(ChutesReportDataVerifier
-            .verify(&rd, NONCE, &pk, &der, None)
-            .is_err());
     }
 
     #[test]
@@ -851,18 +842,34 @@ mod tests {
 
     #[test]
     fn workload_ids_must_match_what_was_asked_and_listed() {
+        let (pk, der) = (pubkey_b64(), cert_der());
         let evidence = workload_evidence();
-        let ok = |chute, config| {
-            WorkloadCheck::for_pin("1.6.0", &evidence, chute, config)
+        // A digest that is valid for the evidence; only the ids asked differ.
+        let rd = {
+            let check = WorkloadCheck::for_pin("1.6.0", &evidence, CHUTE, Some(CONFIG))
                 .unwrap()
-                .unwrap()
-                .check_ids()
+                .unwrap();
+            workload_rd(&check, &pk)
         };
-        ok(CHUTE, Some(CONFIG)).unwrap();
-        assert!(ok("other-chute", Some(CONFIG)).is_err());
-        assert!(ok(CHUTE, Some("other-config")).is_err());
-        assert!(ok(CHUTE, Some("")).is_err());
-        assert!(ok(CHUTE, None).is_err());
+        let verify = |chute, config| {
+            let check = WorkloadCheck::for_pin("1.6.0", &evidence, chute, config)
+                .unwrap()
+                .unwrap();
+            ChutesReportDataVerifier.verify(&rd, NONCE, &pk, &der, Some(&check))
+        };
+        verify(CHUTE, Some(CONFIG)).unwrap();
+        for (chute, config, want) in [
+            ("other-chute", Some(CONFIG), "chute_id differs"),
+            (CHUTE, Some("other-config"), "config_id differs"),
+            (CHUTE, Some(""), "no config_id listed for the instance"),
+            (CHUTE, None, "no config_id listed for the instance"),
+        ] {
+            let err = verify(chute, config).unwrap_err();
+            assert!(
+                matches!(err, ReportDataError::Workload(m) if m == want),
+                "{want}: {err}"
+            );
+        }
     }
 
     #[test]

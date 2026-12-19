@@ -21,7 +21,7 @@ use super::evidence::{EvidenceResponse, PublicEvidenceResponse};
 pub enum ChutesClientError {
     #[error("HTTP transport error: {0}")]
     Http(#[from] reqwest::Error),
-    #[error("Chutes returned HTTP {status}{}", body_suffix(.body))]
+    #[error("Chutes returned HTTP {status}")]
     Status { status: u16, body: String },
     #[error("Chutes response body exceeds the {max_bytes}-byte cap ({what})")]
     BodyTooLarge { max_bytes: u64, what: &'static str },
@@ -35,17 +35,6 @@ pub enum ChutesClientError {
         #[source]
         source: reqwest::Error,
     },
-}
-
-fn body_suffix(body: &str) -> String {
-    if body.is_empty() {
-        String::new()
-    } else {
-        // Truncate to keep errors bounded; never logged with secrets (these are
-        // gateway error bodies, not inference content).
-        let b: String = body.chars().take(200).collect();
-        format!(": {b}")
-    }
 }
 
 /// One instance from `GET /e2e/instances/{chute_id}`.

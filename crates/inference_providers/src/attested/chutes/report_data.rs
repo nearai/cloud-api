@@ -62,16 +62,16 @@ pub enum ReportDataError {
     /// replayed, or is bound to a different E2EE key than the one presented.
     #[error(
         "report_data[0:32] does not match SHA256(nonce ‖ e2e_pubkey) — stale/replayed quote or \
-         wrong E2EE key (expected {expected}, got {got})"
+         wrong E2EE key"
     )]
-    FreshnessMismatch { expected: String, got: String },
+    FreshnessMismatch,
     /// `report_data[32:64] != SHA256(SPKI(cert))` — the quote is not bound to
     /// this instance's TLS/identity key.
     #[error(
         "report_data[32:64] does not match SHA256(SPKI(certificate)) — quote not bound to this \
-         instance's key (expected {expected}, got {got})"
+         instance's key"
     )]
-    TlsBindingMismatch { expected: String, got: String },
+    TlsBindingMismatch,
     /// The public evidence lacks `attested_body`/`signature`, or the signature
     /// does not verify under the instance certificate's key.
     #[error("signed evidence body: {0}")]
@@ -261,10 +261,7 @@ impl ChutesReportDataVerifier {
                 ));
             }
         } else if report_data[..32] != n[..] {
-            return Err(ReportDataError::FreshnessMismatch {
-                expected: hex::encode(n),
-                got: hex::encode(&report_data[..32]),
-            });
+            return Err(ReportDataError::FreshnessMismatch);
         }
 
         // 4. TLS/identity binding: report_data[32:64] == SHA256(SPKI(cert)).
@@ -289,12 +286,8 @@ fn check_nonce(nonce: &str) -> Result<(), ReportDataError> {
 /// instance certificate.
 fn check_cert_binding(report_data: &[u8; 64], cert_der: &[u8]) -> Result<(), ReportDataError> {
     let spki_fp = compute_spki_fingerprint_from_der(cert_der).map_err(ReportDataError::Spki)?;
-    let got_tail = hex::encode(&report_data[32..64]);
-    if spki_fp != got_tail {
-        return Err(ReportDataError::TlsBindingMismatch {
-            expected: spki_fp,
-            got: got_tail,
-        });
+    if spki_fp != hex::encode(&report_data[32..64]) {
+        return Err(ReportDataError::TlsBindingMismatch);
     }
     Ok(())
 }
@@ -589,10 +582,7 @@ mod tests {
             PUB_SIG_B64,
         )
         .unwrap_err();
-        assert!(
-            matches!(err, ReportDataError::TlsBindingMismatch { .. }),
-            "{err}"
-        );
+        assert!(matches!(err, ReportDataError::TlsBindingMismatch), "{err}");
     }
 
     #[test]
@@ -659,7 +649,7 @@ mod tests {
         let err = ChutesReportDataVerifier
             .verify(&rd, other, &pk, &der, None)
             .unwrap_err();
-        assert!(matches!(err, ReportDataError::FreshnessMismatch { .. }));
+        assert!(matches!(err, ReportDataError::FreshnessMismatch));
     }
 
     #[test]
@@ -672,7 +662,7 @@ mod tests {
         let err = ChutesReportDataVerifier
             .verify(&rd, NONCE, &other_pk, &der, None)
             .unwrap_err();
-        assert!(matches!(err, ReportDataError::FreshnessMismatch { .. }));
+        assert!(matches!(err, ReportDataError::FreshnessMismatch));
     }
 
     #[test]
@@ -685,7 +675,7 @@ mod tests {
         let err = ChutesReportDataVerifier
             .verify(&rd, NONCE, &pk, &der, None)
             .unwrap_err();
-        assert!(matches!(err, ReportDataError::TlsBindingMismatch { .. }));
+        assert!(matches!(err, ReportDataError::TlsBindingMismatch));
     }
 
     #[test]

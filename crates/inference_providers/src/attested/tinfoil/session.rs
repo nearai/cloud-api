@@ -380,7 +380,10 @@ impl TinfoilRouterSession {
             }
         }
         if unlisted > 0 {
-            tracing::warn!(unlisted, "More Tinfoil directory entries did not parse; closing those models");
+            tracing::warn!(
+                unlisted,
+                "More Tinfoil directory entries did not parse; closing those models"
+            );
         }
         *seen = now;
     }

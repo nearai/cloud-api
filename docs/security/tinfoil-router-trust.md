@@ -38,7 +38,7 @@ After the router is verified, a model is served only when the router's directory
 
 This means Tinfoil, through its verified router, decides which revision of a project serves a model. Cloud API does not approve revisions.
 
-The model's attestation report (`model_entry`) carries the `project` and `revision` the router published, `project_checked: true` and `measurement_checked: false`, the router's other statements for that entry unchanged under `published`, and the replicas. Those statements were not checked by Cloud API.
+The model's attestation report (`model_entry`) carries the `project` and `revision` the router published, `project_checked: true` and `measurement_checked: false`, the router's other statements for that entry unchanged under `published_unchecked` (capped at 16 KiB of JSON; over the cap it is replaced by `{"omitted": true, "bytes": N}`), and the replicas. Those statements were not checked by Cloud API.
 
 The `tinfoil_trust` entry only carries the `router_sigstore` switch; other fields in it (including retired model-pin fields) are ignored.
 

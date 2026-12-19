@@ -69,7 +69,7 @@ impl<'de> serde::Deserialize<'de> for ProxyDoc {
 /// One directory entry. Only what cloud-api uses is typed: the registry
 /// `project`, the published `revision` and the `enclaves` requests go to.
 /// Everything else the router publishes (repository, tag, measurement, ...)
-/// is carried unchanged in `published` and is not checked here.
+/// is carried unchanged in `published` (reported as `published_unchecked`, size-capped) and is not checked here.
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 pub struct ProxyModelEntry {
     #[serde(default)]
@@ -85,10 +85,12 @@ pub struct ProxyModelEntry {
 fn string_or_missing<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<String>, D::Error> {
-    Ok(match <serde_json::Value as serde::Deserialize>::deserialize(deserializer)? {
-        serde_json::Value::String(s) => Some(s),
-        _ => None,
-    })
+    Ok(
+        match <serde_json::Value as serde::Deserialize>::deserialize(deserializer)? {
+            serde_json::Value::String(s) => Some(s),
+            _ => None,
+        },
+    )
 }
 
 impl ProxyModelEntry {

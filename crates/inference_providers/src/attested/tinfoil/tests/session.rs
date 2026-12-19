@@ -682,7 +682,10 @@ async fn a_published_revision_is_logged_when_first_seen_or_changed_and_only_if_p
 #[test]
 fn published_unchecked_is_carried_up_to_the_cap_and_omitted_with_its_size_beyond_it() {
     use super::super::published_unchecked;
-    let small = serde_json::json!({"tag": "t"}).as_object().cloned().unwrap();
+    let small = serde_json::json!({"tag": "t"})
+        .as_object()
+        .cloned()
+        .unwrap();
     assert_eq!(published_unchecked(&small), serde_json::json!({"tag": "t"}));
     let big = serde_json::json!({"blob": "x".repeat(20 * 1024)})
         .as_object()

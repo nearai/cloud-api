@@ -74,11 +74,21 @@ impl<'de> serde::Deserialize<'de> for ProxyDoc {
 pub struct ProxyModelEntry {
     #[serde(default)]
     pub project: Option<String>,
-    #[serde(default)]
+    /// A `revision` that is not a string reads as missing; it never refuses the model.
+    #[serde(default, deserialize_with = "string_or_missing")]
     pub revision: Option<String>,
     pub enclaves: BTreeMap<String, ProxyEnclave>,
     #[serde(flatten)]
     pub published: serde_json::Map<String, serde_json::Value>,
+}
+
+fn string_or_missing<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    Ok(match <serde_json::Value as serde::Deserialize>::deserialize(deserializer)? {
+        serde_json::Value::String(s) => Some(s),
+        _ => None,
+    })
 }
 
 impl ProxyModelEntry {
@@ -291,6 +301,22 @@ mod proxy_doc_tests {
             doc.malformed.iter().map(String::as_str).collect::<Vec<_>>(),
             ["no-enclaves", "not-an-object", "wrong-project-type"]
         );
+    }
+
+    #[test]
+    fn a_revision_that_is_not_a_string_reads_as_missing() {
+        let doc: ProxyDoc = serde_json::from_value(serde_json::json!({"models": {
+            "n": {"project": "org/n", "revision": 5, "enclaves": enclaves()},
+            "o": {"project": "org/o", "revision": {"a": 1}, "enclaves": enclaves()},
+            "z": {"project": "org/z", "revision": null, "enclaves": enclaves()},
+            "s": {"project": "org/s", "revision": "r1", "enclaves": enclaves()},
+        }}))
+        .unwrap();
+        assert!(doc.malformed.is_empty());
+        for slug in ["n", "o", "z"] {
+            assert_eq!(doc.models[slug].revision, None, "{slug}");
+        }
+        assert_eq!(doc.models["s"].revision.as_deref(), Some("r1"));
     }
 
     #[test]

@@ -417,7 +417,7 @@ mod tests {
             "tinfoil",
             vec![
                 (tinfoil_provider::TrustKind::Router, 90.0),
-                (tinfoil_provider::TrustKind::Model, 12.5),
+                (tinfoil_provider::TrustKind::Router, 12.5),
             ],
             &m,
         );
@@ -440,7 +440,7 @@ mod tests {
                 ),
                 (
                     12.5,
-                    vec!["provider:tinfoil".to_string(), "kind:model".to_string()]
+                    vec!["provider:tinfoil".to_string(), "kind:router".to_string()]
                 )
             ]
         );

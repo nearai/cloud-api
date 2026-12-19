@@ -405,8 +405,9 @@ async fn attestation_report_payload_shape() {
     assert_eq!(m["model_entry"]["measurement_checked"], false);
     assert!(m["model_entry"].get("pin_source").is_none());
     assert!(m["model_entry"].get("registers").is_none());
+    assert!(m["model_entry"].get("published").is_none());
     assert_eq!(
-        m["model_entry"]["published"]["measurement"]["registers"],
+        m["model_entry"]["published_unchecked"]["measurement"]["registers"],
         serde_json::json!(["aa", "bb"])
     );
     assert_eq!(m["model_entry"]["replicas"][0]["host"], "h1.example");
@@ -656,6 +657,16 @@ async fn a_published_revision_is_logged_when_first_seen_or_changed_and_only_if_p
     assert_eq!(e.session.log_revisions(&models("rev-1")), 0, "unchanged");
     assert_eq!(e.session.log_revisions(&models("rev-2")), 1, "changed");
 
+    // Only the capped, filtered form is remembered, never the raw text.
+    let long = "r".repeat(10_000);
+    e.session.log_revisions(&models(&long));
+    let seen = e.session.seen_revisions.lock().unwrap();
+    assert!(seen
+        .values()
+        .flatten()
+        .all(|r: &String| r.len() <= 64 && r != &long));
+    drop(seen);
+
     assert_eq!(loggable_revision("v1.2.3+build_7"), "v1.2.3+build_7");
     for bad in [
         "",
@@ -666,4 +677,35 @@ async fn a_published_revision_is_logged_when_first_seen_or_changed_and_only_if_p
     ] {
         assert_eq!(loggable_revision(bad), "<not logged>", "{bad:?}");
     }
+}
+
+#[test]
+fn published_unchecked_is_carried_up_to_the_cap_and_omitted_with_its_size_beyond_it() {
+    use super::super::published_unchecked;
+    let small = serde_json::json!({"tag": "t"}).as_object().cloned().unwrap();
+    assert_eq!(published_unchecked(&small), serde_json::json!({"tag": "t"}));
+    let big = serde_json::json!({"blob": "x".repeat(20 * 1024)})
+        .as_object()
+        .cloned()
+        .unwrap();
+    let got = published_unchecked(&big);
+    assert_eq!(got["omitted"], true);
+    assert!(got["bytes"].as_u64().unwrap() > 20 * 1024);
+    assert!(got.get("blob").is_none());
+}
+
+#[tokio::test]
+async fn a_malformed_entry_is_warned_about_once_while_it_stays_malformed() {
+    let e = env().await;
+    let bad = |slugs: &[&str]| slugs.iter().map(|s| s.to_string()).collect();
+    let seen = |e: &Env| e.session.seen_malformed.lock().unwrap().clone();
+    e.session.warn_malformed(&bad(&["a", "b"]));
+    assert_eq!(seen(&e).len(), 2);
+    e.session.warn_malformed(&bad(&["a", "b"]));
+    assert_eq!(seen(&e).len(), 2, "unchanged: remembered, not re-warned");
+    e.session.warn_malformed(&bad(&["b"]));
+    assert_eq!(seen(&e).len(), 1, "a slug that recovered is forgotten");
+    // The remembered text is the capped, filtered form.
+    e.session.warn_malformed(&bad(&[&"z".repeat(500)]));
+    assert!(seen(&e).iter().all(|s| s.len() <= 64));
 }

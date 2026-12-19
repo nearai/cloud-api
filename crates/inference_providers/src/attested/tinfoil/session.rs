@@ -38,8 +38,9 @@ const SEEN_REVISIONS_MAX: usize = 256;
 /// Longest revision text that is logged.
 const REVISION_LOG_MAX: usize = 64;
 
-/// A revision as it may be logged: the router's own text if it is short and
-/// made only of plain characters, otherwise a fixed marker.
+/// Router-published text (a revision or a slug) as it may be logged or
+/// remembered: the router's own text if it is short and made only of plain
+/// characters, otherwise a fixed marker.
 pub(super) fn loggable_revision(revision: &str) -> String {
     let plain = |c: char| c.is_ascii_alphanumeric() || "._-+:/@".contains(c);
     if !revision.is_empty() && revision.len() <= REVISION_LOG_MAX && revision.chars().all(plain) {
@@ -136,8 +137,12 @@ pub struct TinfoilRouterSession {
     seen_trust_generation: AtomicU64,
     /// First-rejection to first-admission times, drained by the API layer.
     trust_timer: super::trust_timer::TrustTimer,
-    /// The revision last logged per slug (see `log_revisions`); bounded.
-    seen_revisions: std::sync::Mutex<BTreeMap<String, Option<String>>>,
+    /// The revision last logged per slug, in its capped, filtered form (see
+    /// `log_revisions`); bounded in entries and in the size of each.
+    pub(super) seen_revisions: std::sync::Mutex<BTreeMap<String, Option<String>>>,
+    /// Malformed directory entries already warned about, by logged slug, so an
+    /// entry that stays malformed is warned about once, not at every refresh.
+    pub(super) seen_malformed: std::sync::Mutex<std::collections::BTreeSet<String>>,
 }
 
 impl TinfoilRouterSession {
@@ -176,6 +181,7 @@ impl TinfoilRouterSession {
             seen_trust_generation,
             trust_timer: Default::default(),
             seen_revisions: Default::default(),
+            seen_malformed: Default::default(),
         }))
     }
 
@@ -337,8 +343,8 @@ impl TinfoilRouterSession {
         doc: ProxyDoc,
     ) -> BTreeMap<String, Result<ProxyModelEntry, TinfoilVerifyError>> {
         let mut models: BTreeMap<_, _> = doc.models.into_iter().map(|(s, e)| (s, Ok(e))).collect();
+        self.warn_malformed(&doc.malformed);
         for slug in doc.malformed {
-            tracing::warn!(slug = %slug, "Tinfoil directory entry did not parse; closing that model");
             models.insert(
                 slug,
                 Err(TinfoilVerifyError::Malformed {
@@ -348,6 +354,35 @@ impl TinfoilRouterSession {
         }
         self.log_revisions(&models);
         models
+    }
+
+    /// Warn once per malformed slug while it stays malformed (a slug that
+    /// parses again, or leaves the directory, is forgotten and warned about
+    /// afresh if it breaks again). The slug is the router's text, so it is
+    /// logged capped and filtered. Entries past the memory bound are not
+    /// listed, only counted.
+    pub(super) fn warn_malformed(&self, malformed: &std::collections::BTreeSet<String>) {
+        let mut seen = self
+            .seen_malformed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut now = std::collections::BTreeSet::new();
+        let mut unlisted = 0usize;
+        for slug in malformed {
+            let logged = loggable_revision(slug);
+            if seen.contains(&logged) {
+                now.insert(logged);
+            } else if now.len() < SEEN_REVISIONS_MAX {
+                tracing::warn!(slug = %logged, "Tinfoil directory entry did not parse; closing that model");
+                now.insert(logged);
+            } else {
+                unlisted += 1;
+            }
+        }
+        if unlisted > 0 {
+            tracing::warn!(unlisted, "More Tinfoil directory entries did not parse; closing those models");
+        }
+        *seen = now;
     }
 
     /// Log a slug's published revision when this session first sees it or it
@@ -364,18 +399,20 @@ impl TinfoilRouterSession {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         for (slug, entry) in models {
-            let Some(revision) = entry.as_ref().ok().map(|e| e.revision.clone()) else {
+            let Some(entry) = entry.as_ref().ok() else {
                 continue;
             };
-            if seen.get(slug) == Some(&revision) {
+            // Remember and log only the capped, filtered form, never the raw text.
+            let slug = loggable_revision(slug);
+            let revision = entry.revision.as_deref().map(loggable_revision);
+            if seen.get(&slug) == Some(&revision) {
                 continue;
             }
-            if seen.len() >= SEEN_REVISIONS_MAX && !seen.contains_key(slug) {
+            if seen.len() >= SEEN_REVISIONS_MAX && !seen.contains_key(&slug) {
                 continue;
             }
-            let logged = revision.as_deref().map(loggable_revision);
-            tracing::info!(slug = %slug, revision = logged.as_deref(), "Tinfoil model revision published");
-            seen.insert(slug.clone(), revision);
+            tracing::info!(slug = %slug, revision = revision.as_deref(), "Tinfoil model revision published");
+            seen.insert(slug, revision);
             logged_count += 1;
         }
         logged_count

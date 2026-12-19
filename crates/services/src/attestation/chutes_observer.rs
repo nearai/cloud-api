@@ -19,7 +19,8 @@ use super::verification::AttestationVerifier;
 /// the observer checks that the quote binds the instance certificate and that
 /// the certificate's key signed a body containing our nonce and this quote
 /// ([`PublicEvidenceVerifier`]). The GPU evidence is checked against
-/// `report_data[0:32]`, the nonce Chutes bound it to.
+/// `report_data[0:32]`, the nonce Chutes bound it to. That holds for VM images
+/// before 1.6.0, which this observer supports; later images are refused.
 ///
 /// It has no allow-list and does not implement `ChutesInstanceVerifier`, so it
 /// can never be handed to the provider pool to serve traffic.
@@ -59,7 +60,12 @@ impl ChutesObserver {
             body,
             signature,
         )?;
-        verify_gpu(&self.inner, instance, &hex::encode(&q.report_data[..32])).await?;
+        verify_gpu(
+            &self.inner,
+            &instance.gpu_evidence,
+            &hex::encode(&q.report_data[..32]),
+        )
+        .await?;
         Ok(Registers {
             mrtd: hex::encode(q.mrtd),
             rtmr0: hex::encode(q.rtmr0),
@@ -82,6 +88,7 @@ mod tests {
                 gpu_evidence: vec![],
                 instance_id: "inst-1".to_string(),
                 certificate: "Y2VydA==".to_string(),
+                ..Default::default()
             },
             signature: signed.then(|| "c2ln".to_string()),
             attested_body: signed.then(|| "Ym9keQ==".to_string()),

@@ -12,7 +12,7 @@
 //! caller must verify an instance (see `services` `ChutesBackendVerifier`) before
 //! trusting any `e2e_pubkey` it returns.
 
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 
 use super::evidence::{EvidenceResponse, PublicEvidenceResponse};
 
@@ -21,7 +21,7 @@ use super::evidence::{EvidenceResponse, PublicEvidenceResponse};
 pub enum ChutesClientError {
     #[error("HTTP transport error: {0}")]
     Http(#[from] reqwest::Error),
-    #[error("Chutes returned HTTP {status}{}", body_suffix(.body))]
+    #[error("Chutes returned HTTP {status}")]
     Status { status: u16, body: String },
     #[error("Chutes response body exceeds the {max_bytes}-byte cap ({what})")]
     BodyTooLarge { max_bytes: u64, what: &'static str },
@@ -37,26 +37,27 @@ pub enum ChutesClientError {
     },
 }
 
-fn body_suffix(body: &str) -> String {
-    if body.is_empty() {
-        String::new()
-    } else {
-        // Truncate to keep errors bounded; never logged with secrets (these are
-        // gateway error bodies, not inference content).
-        let b: String = body.chars().take(200).collect();
-        format!(": {b}")
-    }
-}
-
 /// One instance from `GET /e2e/instances/{chute_id}`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct E2eInstance {
     pub instance_id: String,
     /// Base64-encoded ML-KEM-768 public key (1184 raw bytes).
     pub e2e_pubkey: String,
+    /// The launch config of this instance; compared with the quote's
+    /// `workload.config_id` on VM image 1.6.0 and later. A value that is not a
+    /// string reads as missing, so it cannot fail the whole instance list.
+    #[serde(default, deserialize_with = "string_or_none")]
+    pub config_id: Option<String>,
     /// Single-use nonce tokens bound to this instance (consumed by `/e2e/invoke`).
     #[serde(default)]
     pub nonces: Vec<String>,
+}
+
+fn string_or_none<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Ok(match serde_json::Value::deserialize(d)? {
+        serde_json::Value::String(s) => Some(s),
+        _ => None,
+    })
 }
 
 /// Response of `GET /e2e/instances/{chute_id}`.
@@ -499,6 +500,25 @@ mod tests {
         assert_eq!(r.instances[0].instance_id, "i1");
         assert_eq!(r.instances[0].nonces, vec!["t1", "t2"]);
         assert_eq!(r.nonce_expires_in, Some(60));
+    }
+
+    #[test]
+    fn config_id_that_is_not_a_string_reads_as_missing() {
+        for (field, want) in [
+            (r#","config_id":"cfg""#, Some("cfg")),
+            ("", None),
+            (r#","config_id":null"#, None),
+            (r#","config_id":7"#, None),
+            (r#","config_id":{"id":"cfg"}"#, None),
+        ] {
+            let r: E2eInstancesResponse = serde_json::from_str(&format!(
+                r#"{{"instances":[{{"instance_id":"a","e2e_pubkey":"QQ=="{field}}},
+                                  {{"instance_id":"b","e2e_pubkey":"QQ=="}}]}}"#
+            ))
+            .unwrap();
+            assert_eq!(r.instances.len(), 2, "{field}");
+            assert_eq!(r.instances[0].config_id.as_deref(), want, "{field}");
+        }
     }
 
     #[test]

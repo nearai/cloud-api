@@ -32,7 +32,6 @@ utoipa = { version = "6.0", features = ["jiff_0_2", "uuid"] }
 # Keep Linux builds independent of system OpenSSL (previously enabled by near-api).
 reqwest = { version = "0.12", features = ["json", "stream", "native-tls-vendored"] }
 url = "2.5"
-urlencoding = "2.1"
 bytes = "1.11"
 hex = "0.4"
 zeroize = "1.8.2"

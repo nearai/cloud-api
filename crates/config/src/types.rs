@@ -318,7 +318,6 @@ impl Default for LoggingConfig {
     fn default() -> Self {
         let mut modules = HashMap::new();
         modules.insert("api".to_string(), "debug".to_string());
-        modules.insert("domain".to_string(), "debug".to_string());
 
         Self {
             level: "info".to_string(),

@@ -2,10 +2,7 @@ use super::provider_attribution_tests::{completion_request, test_model};
 use super::*;
 use crate::inference_provider_pool::InferenceProviderPool;
 use crate::metrics::capturing::CapturingMetricsService;
-use crate::models::{
-    model_resolve_cache_with_ttl, ModelCaller, ModelWithPricing, ModelsServiceImpl,
-    ModelsServiceTrait, PlatformModel,
-};
+use crate::models::{model_resolve_cache_with_ttl, ModelCaller, ModelWithPricing, PlatformModel};
 use crate::test_utils::MockAttestationService;
 use config::ExternalProvidersConfig;
 use std::collections::HashSet;
@@ -61,13 +58,6 @@ impl CountingModelsRepository {
             .lock()
             .unwrap()
             .insert(organization_id);
-    }
-
-    fn revoke(&self, organization_id: Uuid) {
-        self.granted_organizations
-            .lock()
-            .unwrap()
-            .remove(&organization_id);
     }
 }
 
@@ -178,34 +168,6 @@ async fn none_is_never_cached() {
         .await
         .unwrap()
         .is_some());
-}
-
-#[tokio::test]
-async fn models_service_invalidation_clears_the_shared_cache() {
-    let repo = CountingModelsRepository::new(Some(test_model("m")));
-    let models_service = ModelsServiceImpl::new(pool(), repo.clone());
-    let service =
-        service(repo.clone()).with_model_resolve_cache(models_service.model_resolve_cache());
-
-    service
-        .resolve_model_cached("m", ModelCaller::Trusted)
-        .await
-        .unwrap();
-    service
-        .resolve_model_cached("m", ModelCaller::Trusted)
-        .await
-        .unwrap();
-    assert_eq!(repo.resolves(), 1);
-
-    // Admin deactivation: invalidate, then the next request must re-read.
-    *repo.model.lock().unwrap() = None;
-    models_service.invalidate_models_cache().await;
-    assert!(service
-        .resolve_model_cached("m", ModelCaller::Trusted)
-        .await
-        .unwrap()
-        .is_none());
-    assert_eq!(repo.resolves(), 2);
 }
 
 #[tokio::test]
@@ -351,48 +313,6 @@ async fn an_unlisted_model_resolves_only_for_an_organization_that_holds_a_grant(
     // the grants.
     assert_eq!(repo.resolves(), 1);
     assert_eq!(repo.access_lookups(), 2);
-}
-
-#[tokio::test]
-async fn models_service_invalidation_clears_the_shared_access_decisions() {
-    let repo = CountingModelsRepository::unlisted();
-    let models_service = ModelsServiceImpl::new(pool(), repo.clone());
-    let service =
-        service(repo.clone()).with_model_resolve_cache(models_service.model_resolve_cache());
-    let organization = Uuid::new_v4();
-    let caller = ModelCaller::Organization(organization);
-
-    // A refusal is cached.
-    assert!(service
-        .resolve_model_cached("m", caller)
-        .await
-        .unwrap()
-        .is_none());
-    repo.grant(organization);
-    assert!(service
-        .resolve_model_cached("m", caller)
-        .await
-        .unwrap()
-        .is_none());
-    assert_eq!(repo.access_lookups(), 1);
-
-    // Granting through the admin API invalidates: the grant applies at once.
-    models_service.invalidate_models_cache().await;
-    assert!(service
-        .resolve_model_cached("m", caller)
-        .await
-        .unwrap()
-        .is_some());
-
-    // So does revoking.
-    repo.revoke(organization);
-    models_service.invalidate_models_cache().await;
-    assert!(service
-        .resolve_model_cached("m", caller)
-        .await
-        .unwrap()
-        .is_none());
-    assert_eq!(repo.access_lookups(), 3);
 }
 
 /// The completion service must answer a model the organization may not use

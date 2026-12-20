@@ -82,7 +82,6 @@ impl ModelsServiceTrait for Catalog {
         self.read();
         Ok(Vec::new())
     }
-    async fn invalidate_models_cache(&self) {}
 }
 
 fn model(name: &str) -> ModelWithPricing {

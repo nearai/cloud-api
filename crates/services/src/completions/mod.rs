@@ -1087,8 +1087,7 @@ impl CompletionServiceImpl {
             metrics_service,
             models_repository,
             // Private until `with_model_resolve_cache` shares the one owned by
-            // `ModelsServiceImpl`; a private cache is NOT cleared by
-            // `invalidate_models_cache`, so production wiring must call it.
+            // `ModelsServiceImpl`.
             model_resolve_cache: crate::models::new_model_resolve_cache(),
             affinity_secret: None,
             legacy_session_affinity_secret: None,
@@ -1253,8 +1252,7 @@ impl CompletionServiceImpl {
         }
     }
 
-    /// Share the model-resolve cache owned by `ModelsServiceImpl` so its
-    /// `invalidate_models_cache` also clears this service's cached models.
+    /// Share the model-resolve cache owned by `ModelsServiceImpl`.
     pub fn with_model_resolve_cache(mut self, cache: crate::models::ModelResolveCache) -> Self {
         self.model_resolve_cache = cache;
         self

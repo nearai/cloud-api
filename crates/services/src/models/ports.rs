@@ -340,20 +340,4 @@ pub trait ModelsServiceTrait: Send + Sync {
     /// Get list of configured model names (canonical names) from database
     /// Returns only active models that have been configured with pricing
     async fn get_configured_model_names(&self) -> Result<Vec<String>, ModelsError>;
-
-    /// Invalidate any cached model list / metadata and cached access
-    /// decisions. Called by admin writes that mutate the `models` or
-    /// `model_aliases` tables.
-    async fn invalidate_models_cache(&self);
-
-    /// Forget the cached answer to "may this organization use this model",
-    /// and nothing else. Called when a grant is made or revoked: the model
-    /// list and the resolved models are not affected by a grant, and
-    /// reloading the list asks every backend for its metadata.
-    ///
-    /// The default clears everything, which is correct for an implementor
-    /// that does not keep access decisions apart.
-    async fn invalidate_model_access(&self, _organization_id: Uuid, _model_id: Uuid) {
-        self.invalidate_models_cache().await;
-    }
 }

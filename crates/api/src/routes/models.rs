@@ -410,8 +410,6 @@ mod tests {
         async fn get_configured_model_names(&self) -> Result<Vec<String>, ModelsError> {
             Ok(Vec::new())
         }
-
-        async fn invalidate_models_cache(&self) {}
     }
 
     #[tokio::test]

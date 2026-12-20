@@ -6549,12 +6549,6 @@ impl InferenceProviderPool {
         (provider, backend_type)
     }
 
-    /// Return the set of model names currently registered in provider_mappings.
-    pub async fn registered_model_names(&self) -> Vec<String> {
-        let mappings = self.provider_mappings.read().await;
-        mappings.model_to_providers.keys().cloned().collect()
-    }
-
     fn metadata_for_registered_model(
         model_name: &str,
         response: &inference_providers::models::ModelsResponse,

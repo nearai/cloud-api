@@ -1,20 +1,6 @@
 use async_trait::async_trait;
 use uuid::Uuid;
 
-/// Model object (matches OpenAI API)
-/// Describes an OpenAI model offering that can be used with the API.
-#[derive(Debug, Clone)]
-pub struct ModelInfo {
-    /// The Unix timestamp (in seconds) when the model was created
-    pub created: i64,
-    /// The model identifier, which can be referenced in the API endpoints
-    pub id: String,
-    /// The object type, which is always "model"
-    pub object: String,
-    /// The organization that owns the model
-    pub owned_by: String,
-}
-
 /// Model with pricing and metadata information
 /// All costs use fixed scale of 9 (nano-dollars) and USD currency
 #[derive(Debug, Clone)]
@@ -195,10 +181,6 @@ pub trait ModelsRepository: Send + Sync {
         identifier: &str,
     ) -> Result<Option<ModelWithPricing>, anyhow::Error>;
 
-    /// Get list of configured model names (canonical names) from database
-    /// Returns only active models that have been configured with pricing
-    async fn get_configured_model_names(&self) -> Result<Vec<String>, anyhow::Error>;
-
     /// Whether the organization holds a grant for the model that is in
     /// effect: the organization and the model must both be active.
     ///
@@ -216,9 +198,6 @@ pub trait ModelsRepository: Send + Sync {
 #[cfg_attr(test, mockall::automock)]
 #[async_trait]
 pub trait ModelsServiceTrait: Send + Sync {
-    /// Get basic model info (from inference providers)
-    async fn get_models(&self) -> Result<Vec<ModelInfo>, ModelsError>;
-
     /// Get models with pricing and metadata (from database).
     ///
     /// Every active model, unlisted ones included: this is the trusted view.
@@ -336,8 +315,4 @@ pub trait ModelsServiceTrait: Send + Sync {
     /// advisory annotations such as alias-substitution warnings —
     /// authoritative checks must use `resolve_and_get_model`.
     async fn resolve_alias_cached(&self, identifier: &str, caller: ModelCaller) -> Option<String>;
-
-    /// Get list of configured model names (canonical names) from database
-    /// Returns only active models that have been configured with pricing
-    async fn get_configured_model_names(&self) -> Result<Vec<String>, ModelsError>;
 }

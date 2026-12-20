@@ -308,7 +308,7 @@ pub async fn get_model_by_name(
 mod tests {
     use super::*;
     use async_trait::async_trait;
-    use services::models::{ModelInfo as ServiceModelInfo, ModelsError};
+    use services::models::ModelsError;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use uuid::Uuid;
 
@@ -361,10 +361,6 @@ mod tests {
 
     #[async_trait]
     impl ModelsServiceTrait for PublicResolverService {
-        async fn get_models(&self) -> Result<Vec<ServiceModelInfo>, ModelsError> {
-            Ok(Vec::new())
-        }
-
         async fn get_models_with_pricing(
             &self,
         ) -> Result<Vec<services::models::ModelWithPricing>, ModelsError> {
@@ -405,10 +401,6 @@ mod tests {
             _caller: services::models::ModelCaller,
         ) -> Option<String> {
             None
-        }
-
-        async fn get_configured_model_names(&self) -> Result<Vec<String>, ModelsError> {
-            Ok(Vec::new())
         }
     }
 

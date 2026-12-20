@@ -12,8 +12,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use moka::future::Cache;
 pub use ports::{
-    ModelCaller, ModelInfo, ModelWithPricing, ModelsError, ModelsRepository, ModelsServiceTrait,
-    PlatformModel,
+    ModelCaller, ModelWithPricing, ModelsError, ModelsRepository, ModelsServiceTrait, PlatformModel,
 };
 use tracing::warn;
 use uuid::Uuid;
@@ -289,19 +288,6 @@ impl ModelsServiceImpl {
 
 #[async_trait]
 impl ModelsServiceTrait for ModelsServiceImpl {
-    async fn get_models(&self) -> Result<Vec<ModelInfo>, ModelsError> {
-        let names = self.inference_provider_pool.registered_model_names().await;
-        Ok(names
-            .into_iter()
-            .map(|name| ModelInfo {
-                created: 0,
-                id: name,
-                object: "model".to_string(),
-                owned_by: "system".to_string(),
-            })
-            .collect())
-    }
-
     async fn get_models_with_pricing(&self) -> Result<Vec<ModelWithPricing>, ModelsError> {
         let arc = self.cached_models().await?;
         Ok((*arc).clone())
@@ -404,13 +390,6 @@ impl ModelsServiceTrait for ModelsServiceImpl {
             }
         }
     }
-
-    async fn get_configured_model_names(&self) -> Result<Vec<String>, ModelsError> {
-        self.models_repository
-            .get_configured_model_names()
-            .await
-            .map_err(|e| ModelsError::InternalError(e.to_string()))
-    }
 }
 
 #[cfg(test)]
@@ -499,10 +478,6 @@ mod tests {
             Ok(self.resolved_models.get(identifier).cloned())
         }
 
-        async fn get_configured_model_names(&self) -> Result<Vec<String>, anyhow::Error> {
-            Ok(self.models_by_name.keys().cloned().collect())
-        }
-
         async fn organization_has_model_access(
             &self,
             organization_id: Uuid,
@@ -541,10 +516,6 @@ mod tests {
             identifier: &str,
         ) -> Result<Option<ModelWithPricing>, anyhow::Error> {
             Ok((identifier == self.0.model_name).then(|| self.0.clone()))
-        }
-
-        async fn get_configured_model_names(&self) -> Result<Vec<String>, anyhow::Error> {
-            Ok(vec![self.0.model_name.clone()])
         }
     }
 

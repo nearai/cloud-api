@@ -85,10 +85,6 @@ impl ModelsRepository for CountingModelsRepository {
         Ok(self.model.lock().unwrap().clone())
     }
 
-    async fn get_configured_model_names(&self) -> Result<Vec<String>, anyhow::Error> {
-        Ok(vec![])
-    }
-
     async fn organization_has_model_access(
         &self,
         organization_id: Uuid,
@@ -433,14 +429,6 @@ impl ModelsRepository for UnlistedModelsRepository {
         name: &str,
     ) -> Result<Option<ModelWithPricing>, anyhow::Error> {
         Ok(self.find(name))
-    }
-
-    async fn get_configured_model_names(&self) -> Result<Vec<String>, anyhow::Error> {
-        Ok(self
-            .0
-            .iter()
-            .map(|model| model.model_name.clone())
-            .collect())
     }
 }
 

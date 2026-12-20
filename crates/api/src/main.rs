@@ -71,7 +71,7 @@ async fn main() {
     let metrics_service =
         Arc::new(OtlpMetricsService::new(&meter_provider)) as Arc<dyn MetricsServiceTrait>;
 
-    api::install_usage_events(metrics_service.clone())
+    let usage_router = api::install_usage_events(metrics_service.clone())
         .unwrap_or_else(|error| panic!("usage events configuration: {error}"));
 
     let domain_services = init_domain_services(&config, metrics_service).await;
@@ -87,6 +87,7 @@ async fn main() {
         config,
         domain_services.inference_provider_pool,
         tracer_provider,
+        usage_router,
     )
     .await;
 }
@@ -108,6 +109,7 @@ async fn start_server(
     config: Arc<ApiConfig>,
     inference_provider_pool: Arc<InferenceProviderPool>,
     tracer_provider: Option<SdkTracerProvider>,
+    usage_router: Arc<services::usage_sink::UsageSinkRouter>,
 ) {
     let bind_address = format!("{}:{}", config.server.host, config.server.port);
     let listener = tokio::net::TcpListener::bind(&bind_address)
@@ -121,17 +123,15 @@ async fn start_server(
     let result = server.await;
     // Requests are done: wait for the usage messages still being published.
     // Bounded: the container's stop grace must exceed USAGE_EVENTS_DRAIN_SECONDS.
-    if let Some(router) = services::usage_sink::installed() {
-        if tokio::time::timeout(router.drain_timeout(), services::detached::join())
-            .await
-            .is_err()
-        {
-            tracing::error!(
-                still_running = services::detached::live(),
-                error_kind = "usage_drain_timeout",
-                "Shutdown stopped waiting for records still being published"
-            );
-        }
+    if tokio::time::timeout(usage_router.drain_timeout(), services::detached::join())
+        .await
+        .is_err()
+    {
+        tracing::error!(
+            still_running = services::detached::live(),
+            error_kind = "usage_drain_timeout",
+            "Shutdown stopped waiting for records still being published"
+        );
     }
     match result {
         Ok(_) => {

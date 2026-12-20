@@ -1,4 +1,3 @@
-use crate::responses::models::ResponseId;
 use crate::UserId;
 use async_trait::async_trait;
 use inference_providers::StreamingResult;
@@ -115,11 +114,9 @@ pub struct CompletionRequest {
     /// Whether to store the output (required for metadata to be sent to OpenAI)
     pub store: Option<bool>,
     pub body_hash: String,
-    /// Response ID when called from Responses API (for usage tracking FK)
-    pub response_id: Option<ResponseId>,
-    /// The usage of the admitted request, taken while the request's work started; `None`
-    /// keeps the database write (a process with no usage destination). Never accepted from
-    /// a client.
+    /// The usage of the admitted request, taken while the request's work started. The
+    /// completion service refuses a request without one before calling a provider. Never
+    /// accepted from a client.
     #[serde(skip)]
     pub usage: Option<crate::usage_sink::UsageTicket>,
     /// Skip provider-side chat signature fetch/storage because the API route

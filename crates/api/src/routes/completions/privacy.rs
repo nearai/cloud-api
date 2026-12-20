@@ -255,11 +255,9 @@ async fn settle_privacy_usage(
         inference_id: Some(identity.inference_id),
         provider_request_id: identity.response_id.clone(),
         stop_reason: Some(services::usage::StopReason::Completed),
-        response_id: None,
         image_count: None,
         discount: None,
         provider_attribution: services::usage::ProviderAttribution::default(),
-        dedupe_on_conflict: true,
     };
 
     record_usage_before_response(

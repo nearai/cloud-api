@@ -265,17 +265,6 @@ fn ticket_of(installed: &super::test_support::Installed) -> UsageTicket {
 }
 
 #[tokio::test]
-async fn with_no_destination_a_record_fails() {
-    // The installed destination holds the lock, so no other test installs one meanwhile.
-    let installed = install_sink(1);
-    let ticket = ticket_of(&installed);
-    super::uninstall();
-    assert!(record(chat_request(ORG), ticket, "org/model")
-        .await
-        .is_err());
-}
-
-#[tokio::test]
 async fn a_record_is_published_as_its_requests_final() {
     let installed = install_sink(1);
     let ticket = ticket_of(&installed);
@@ -365,7 +354,7 @@ async fn a_deferral_whose_caller_is_dropped_before_it_returns_still_publishes_th
 #[tokio::test]
 async fn a_cap_that_ends_a_record_is_counted_with_the_exhausted_publishes() {
     let installed = install_sink(1);
-    count_unpublished("write_timeout");
+    ticket_of(&installed).count_unpublished("write_timeout");
     assert_eq!(
         counted(
             &installed.metrics,

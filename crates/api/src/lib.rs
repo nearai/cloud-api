@@ -97,11 +97,15 @@ pub struct DomainServices {
 /// or invalid. The errors name settings, never values.
 pub fn install_usage_events(
     metrics: Arc<dyn services::metrics::MetricsServiceTrait>,
-) -> Result<(), String> {
+) -> Result<Arc<services::usage_sink::UsageSinkRouter>, String> {
     let config = services::usage_sink::UsageSinkConfig::from_env()?;
     let (sink, spill) = config.connect_clients()?;
-    services::usage_sink::install_from_config(config, Arc::new(sink), Arc::new(spill), metrics);
-    Ok(())
+    Ok(services::usage_sink::install_from_config(
+        config,
+        Arc::new(sink),
+        Arc::new(spill),
+        metrics,
+    ))
 }
 
 pub async fn init_domain_services(

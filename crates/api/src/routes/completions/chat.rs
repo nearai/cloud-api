@@ -97,7 +97,6 @@ pub(crate) fn convert_chat_request_to_service(
         metadata: None,
         store: None,
         body_hash,
-        response_id: None, // Direct chat completions API calls don't have a response_id
         // The admitted request's usage, which the record is taken against.
         usage: services::usage_sink::ticket(),
         skip_provider_chat_signature: false,

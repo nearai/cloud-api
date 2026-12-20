@@ -508,27 +508,6 @@ pub fn request_usage(facts: AdmissionFacts) -> Option<Arc<RequestUsage>> {
     installed().map(|router| RequestUsage::new(router, facts))
 }
 
-/// Counts a usage record that was not published because a route's own cap ended it first
-/// (`plan_failed`, `write_timeout`), under the exhausted-publish metric. Nothing is
-/// counted in a process with no usage destination.
-pub fn count_unpublished(reason: &str) {
-    if let Some(router) = installed() {
-        router
-            .metrics
-            .record_count(METRIC_PUBLISH_EXHAUSTED, 1, &[&format!("result:{reason}")]);
-    }
-}
-
-/// Counts a route that stopped waiting for its records (its own time limit) while their
-/// publish goes on in the background, as `published{result:route_stopped_waiting}`.
-pub fn count_still_publishing() {
-    if let Some(router) = installed() {
-        router
-            .metrics
-            .record_count(METRIC_PUBLISHED, 1, &["result:route_stopped_waiting"]);
-    }
-}
-
 /// Installs `sink` and `spill` as the process's usage destination.
 pub fn install_from_config(
     config: UsageSinkConfig,

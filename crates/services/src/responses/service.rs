@@ -1015,7 +1015,6 @@ impl ResponseServiceImpl {
             metadata: process_context.request.metadata.clone(),
             store: process_context.request.store,
             body_hash: process_context.body_hash.clone(),
-            response_id: None,
             usage: Some(usage_ticket),
             skip_provider_chat_signature: false,
             original_request: None,

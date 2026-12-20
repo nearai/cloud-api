@@ -1,6 +1,5 @@
 use super::provider_attribution::ProviderAttribution;
 use super::text_pricing::TextServiceTier;
-use crate::responses::models::ResponseId;
 pub use crate::usage::reporting::{InferenceUsageHistoryQuery, InferenceUsageReportRow};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -345,26 +344,18 @@ pub struct RecordUsageServiceRequest {
     pub ttft_ms: Option<i32>,
     /// Average inter-token latency in milliseconds
     pub avg_itl_ms: Option<f64>,
-    /// Inference UUID (hashed from provider_request_id)
+    /// The id the usage is recorded under: the request's id
     pub inference_id: Option<Uuid>,
     /// Raw request ID from the inference provider (e.g., vLLM chat_id)
     pub provider_request_id: Option<String>,
     /// Why the inference stream ended
     pub stop_reason: Option<StopReason>,
-    /// Response ID for Response API calls (FK to responses table)
-    pub response_id: Option<ResponseId>,
     /// Number of images generated (for image generation requests)
     pub image_count: Option<i32>,
     pub provider_attribution: ProviderAttribution,
     /// Provider-side discount applied after catalog pricing (see
     /// [`UsageDiscount`]). `None` records the row at list price.
     pub discount: Option<UsageDiscount>,
-    /// How a write whose `(organization_id, inference_id)` already exists is
-    /// handled. `true` (the default, for reporters that may retry) treats it as
-    /// a retry and returns the stored row. `false` (the inference pipeline, which
-    /// writes once per request it served) records it under a new
-    /// `inference_id`, so a provider id seen before is not taken for a retry.
-    pub dedupe_on_conflict: bool,
 }
 
 /// Who a usage row bills and for which catalog model. Named fields keep the
@@ -416,11 +407,9 @@ impl RecordUsageServiceRequest {
             inference_id: None,
             provider_request_id: None,
             stop_reason: None,
-            response_id: None,
             image_count: None,
             provider_attribution: ProviderAttribution::default(),
             discount: None,
-            dedupe_on_conflict: true,
         }
     }
 }

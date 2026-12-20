@@ -398,7 +398,7 @@ pub(super) async fn record_usage_before_response(
     model_name: &str,
 ) -> Result<(), Response> {
     let organization_id = request.organization_id;
-    let Some(inference_id) = request.inference_id.filter(|_| request.dedupe_on_conflict) else {
+    let Some(inference_id) = request.inference_id else {
         tracing::error!(
             operation = operation_label,
             %organization_id,
@@ -407,6 +407,7 @@ pub(super) async fn record_usage_before_response(
         return Err(usage_recording_error());
     };
 
+    let counted_ticket = usage_ticket.clone();
     // Decided and built once: both attempts send the same bytes.
     let planned = tokio::time::timeout(
         Duration::from_secs(USAGE_RECORDING_TIMEOUT_SECS),
@@ -416,7 +417,7 @@ pub(super) async fn record_usage_before_response(
     let plan = match planned {
         Ok(Ok(plan)) => plan,
         _ => {
-            services::usage_sink::count_unpublished("plan_failed");
+            counted_ticket.count_unpublished("plan_failed");
             tracing::error!(
                 operation = operation_label,
                 %organization_id,
@@ -446,7 +447,7 @@ pub(super) async fn record_usage_before_response(
             // then the spill queue), so the response is delivered and its charge lands when
             // that publish ends; sending the same bytes again would only add a copy.
             Err(_) => {
-                services::usage_sink::count_still_publishing();
+                counted_ticket.count_still_publishing();
                 return Ok(());
             }
         };

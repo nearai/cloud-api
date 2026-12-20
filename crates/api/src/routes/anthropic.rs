@@ -400,6 +400,7 @@ fn spawn_native_usage_recording(
     let task_handle = handle.clone();
     // The stream cap of the chat path, so the record's attempts are not cut short.
     let cap = Duration::from_secs(30);
+    let timeout_ticket = context.usage_ticket.clone();
     // Counted from now, so a shutdown drain waits for it even before the thread starts.
     let tracked = services::detached::track(async move {
         match tokio::time::timeout(cap, record_native_usage(context, usage, stop_reason)).await {
@@ -411,7 +412,7 @@ fn spawn_native_usage_recording(
                 );
             }
             Err(_) => {
-                services::usage_sink::count_unpublished("write_timeout");
+                timeout_ticket.count_unpublished("write_timeout");
                 tracing::error!("Timed out recording native Anthropic stream usage");
             }
         }

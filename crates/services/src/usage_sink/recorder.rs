@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
 use super::record::{self, AttemptUsage, Built};
-use super::{installed, UsageTicket, METRIC_PUBLISHED};
+use super::{UsageSinkRouter, UsageTicket, METRIC_PUBLISHED};
 use crate::usage::{RecordUsageServiceRequest, UsageError};
 
 /// How one record is written, fixed before its first attempt. A route that retries a
@@ -18,29 +18,23 @@ pub struct Plan {
     records: Vec<Built>,
     request_id: Uuid,
     organization_id: Uuid,
+    router: Arc<UsageSinkRouter>,
 }
 
 /// Decides how `request` is written. `ticket` is the usage of the admitted request it bills,
 /// taken when its work started; `model_name` is the canonical name of the model the route
-/// resolved. The usage is recorded against its request's attempt in progress; a usage for
-/// another organization fails, and so does a process with no destination installed.
+/// resolved. The usage is recorded against its request's attempt in progress, for the
+/// destination the request was admitted with; a usage for another organization fails.
 pub async fn plan(
     request: RecordUsageServiceRequest,
     ticket: UsageTicket,
     model_name: &str,
 ) -> Result<Plan, UsageError> {
-    let Some(router) = installed() else {
-        return Err(UsageError::InternalError(
-            "Usage sink is not available".to_string(),
-        ));
-    };
-    // A reporter discount or a stored response is never set on these paths, and the
-    // usage bills the organization its request was admitted for; otherwise the record fails
-    // rather than being written somewhere else.
-    if request.discount.is_some()
-        || request.response_id.is_some()
-        || request.organization_id != ticket.usage().organization_id()
-    {
+    let router = ticket.usage().router().clone();
+    // A reporter discount is never set on these paths, and the usage bills the organization
+    // its request was admitted for; otherwise the record fails rather than being written
+    // somewhere else.
+    if request.discount.is_some() || request.organization_id != ticket.usage().organization_id() {
         return Err(UsageError::InternalError(
             "Usage record carries unsupported state".to_string(),
         ));
@@ -58,6 +52,7 @@ pub async fn plan(
             records,
             request_id: ticket.request_id(),
             organization_id: request.organization_id,
+            router,
         }),
         Err(error) => {
             router.count_refused(&error);
@@ -77,10 +72,17 @@ pub async fn plan(
 /// Carries out `plan` once. A publish always gets its whole budget (the topic retries, then
 /// the spill queue), whatever the caller waits for.
 pub async fn execute(plan: &Plan) -> Result<(), UsageError> {
-    publish_plan(&plan.records, plan.request_id, plan.organization_id).await
+    publish_plan(
+        &plan.router,
+        &plan.records,
+        plan.request_id,
+        plan.organization_id,
+    )
+    .await
 }
 
 async fn publish_plan(
+    router: &Arc<UsageSinkRouter>,
     records: &[Built],
     request_id: Uuid,
     organization_id: Uuid,
@@ -88,11 +90,6 @@ async fn publish_plan(
     if records.is_empty() {
         return Ok(());
     }
-    let Some(router) = installed() else {
-        return Err(UsageError::InternalError(
-            "Usage sink is not available".to_string(),
-        ));
-    };
     // The publish runs on a task of its own, to the end of its own budget (the topic
     // retries, then the spill queue): a route that stops waiting (its own time limit, or the
     // client went away and the handler was dropped) only stops the wait. The request is
@@ -137,31 +134,27 @@ pub async fn record(
 ) -> Result<(), UsageError> {
     // A route that signs its response after the service returned holds the record until
     // that signature exists: the first record under [`defer_usage`] is kept for it.
-    if installed().is_some() {
-        let held = Held {
-            request,
-            ticket,
-            model_name: model_name.to_string(),
+    let held = Held {
+        request,
+        ticket,
+        model_name: model_name.to_string(),
+    };
+    if DEFERRED.try_with(|_| ()).is_ok() {
+        let rejected = DEFERRED.with(|slot| {
+            let mut slot = slot.lock().unwrap_or_else(|p| p.into_inner());
+            if slot.is_none() {
+                *slot = Some(held);
+                None
+            } else {
+                Some(held)
+            }
+        });
+        return match rejected {
+            None => Ok(()),
+            Some(held) => held.send().await,
         };
-        if DEFERRED.try_with(|_| ()).is_ok() {
-            let rejected = DEFERRED.with(|slot| {
-                let mut slot = slot.lock().unwrap_or_else(|p| p.into_inner());
-                if slot.is_none() {
-                    *slot = Some(held);
-                    None
-                } else {
-                    Some(held)
-                }
-            });
-            return match rejected {
-                None => Ok(()),
-                Some(held) => held.send().await,
-            };
-        }
-        return held.send().await;
     }
-    let plan = plan(request, ticket, model_name).await?;
-    execute(&plan).await
+    held.send().await
 }
 
 tokio::task_local! {
@@ -218,13 +211,16 @@ impl UsageDeferral {
             .unwrap_or_else(|p| p.into_inner())
             .as_ref()
             .and_then(|held| {
-                held.request
-                    .provider_request_id
-                    .as_deref()
-                    .map(|chat_id| (held.request.organization_id, chat_id.to_string()))
+                let chat_id = held.request.provider_request_id.as_deref()?;
+                Some(
+                    held.ticket
+                        .usage()
+                        .router()
+                        .signatures
+                        .is_signing(held.request.organization_id, chat_id),
+                )
             })
-            .zip(installed())
-            .is_some_and(|((org, chat_id), router)| router.signatures.is_signing(org, &chat_id));
+            .unwrap_or(false);
         if signing {
             // Dropping the deferral publishes it in the background, tracked by the drain.
             drop(self);
@@ -291,11 +287,7 @@ pub async fn record_classify_companion(
     model_name: &str,
     input_tokens: u64,
 ) -> Result<(), UsageError> {
-    let Some(router) = installed() else {
-        return Err(UsageError::InternalError(
-            "Usage sink is not available".to_string(),
-        ));
-    };
+    let router = ticket.usage().router();
     let meters = vec![cloud_platform_events::v3::MeterLine {
         meter: cloud_platform_events::registry::Meter::InputTokens,
         qty: input_tokens,
@@ -323,5 +315,5 @@ pub async fn record_classify_companion(
         }
     };
     let request_id = built.request_id;
-    publish_plan(&[built], request_id, usage.organization_id()).await
+    publish_plan(router, &[built], request_id, usage.organization_id()).await
 }

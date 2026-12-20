@@ -13,9 +13,10 @@ separately from organization JSON settings and omitted from customer-facing resp
 
 ## Request behavior
 
-Cloud API reads the priority from cloud-platform's admission answer for the request, without a priority cache. The next authenticated request sees a committed update;
-already-running requests, their tool iterations, and background title generation
-retain the priority captured when the request began.
+Cloud API reads the priority from cloud-platform's admission answer for the
+request, without a priority cache. The next authenticated request sees a
+committed update; already-running requests and their tool iterations retain the
+priority captured when the request began.
 
 Chat completions, legacy text completions, and the typed Responses adapter
 for non-OpenAI models use the same internal metadata, including streaming and

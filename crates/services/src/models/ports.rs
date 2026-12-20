@@ -109,8 +109,7 @@ pub struct ModelWithPricing {
 /// - an unlisted model resolves only for [`ModelCaller::Trusted`] and for an
 ///   [`ModelCaller::Organization`] that holds a grant for it;
 /// - an organization that set `allowed_models` resolves only the models it
-///   lists, on top of the two rules above (see
-///   `crate::organization_model_filter`).
+///   lists, on top of the two rules above.
 ///
 /// A model that does not resolve for the caller is reported exactly like a
 /// model that does not exist, so the caller cannot learn that it is there.
@@ -357,9 +356,4 @@ pub trait ModelsServiceTrait: Send + Sync {
     async fn invalidate_model_access(&self, _organization_id: Uuid, _model_id: Uuid) {
         self.invalidate_models_cache().await;
     }
-
-    /// Forget the cached `allowed_models` filter of one organization, after
-    /// its settings changed. The default does nothing, which is correct for
-    /// an implementor that applies no filters.
-    async fn invalidate_organization_model_filter(&self, _organization_id: Uuid) {}
 }

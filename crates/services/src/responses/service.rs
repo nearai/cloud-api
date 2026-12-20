@@ -290,10 +290,6 @@ impl ResponseServiceImpl {
         while let Some(event) = completion_stream.next().await {
             match event {
                 Ok(sse_event) => {
-                    // Record the round's billing identity before emitting any
-                    // event derived from this chunk.
-                    Self::capture_provider_id(&sse_event, ctx);
-
                     // Parse the SSE event for content, reasoning, and tool calls
                     let (delta_text_opt, delta_reasoning_opt) = Self::extract_deltas(&sse_event);
 
@@ -1029,7 +1025,7 @@ impl ResponseServiceImpl {
             extra,
         };
 
-        ctx.begin_completion_minted(Some(minted_inference_id));
+        ctx.begin_completion(minted_inference_id);
         let mut completion_stream = process_context
             .completion_service
             .create_chat_completion_stream(completion_request)
@@ -1893,16 +1889,6 @@ impl ResponseServiceImpl {
         };
 
         (clean_text, reasoning_result, tag_transition)
-    }
-
-    /// Record the provider completion ID that keys this round's usage row.
-    fn capture_provider_id(
-        event: &inference_providers::SSEEvent,
-        ctx: &crate::responses::service_helpers::ResponseStreamContext,
-    ) {
-        if let Some(inference_providers::StreamChunk::Chat(chat_chunk)) = &event.chunk {
-            ctx.billing.record_provider_id(&chat_chunk.id);
-        }
     }
 
     /// Capture usage from SSE chunk and update ctx (overwrite per chunk; last chunk wins for this stream).

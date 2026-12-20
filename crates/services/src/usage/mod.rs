@@ -11,18 +11,12 @@ pub use reporting::*;
 pub use text_pricing::*;
 use uuid::Uuid;
 
-/// The inference id of a usage, derived from the provider's request id.
-pub fn database_row_id(provider_request_id: &str) -> Uuid {
-    Uuid::new_v5(&Uuid::NAMESPACE_DNS, provider_request_id.as_bytes())
-}
-
 /// Dedicated UUID v5 namespace for `inference_id`s derived from external `id`s
-/// submitted via `POST /v1/internal/usage`. The internal inference pipeline hashes
-/// provider request ids under `Uuid::NAMESPACE_DNS`; using a different
-/// namespace UUID here makes the two `inference_id` spaces mathematically
-/// disjoint regardless of input — no shape of provider id (even one that
-/// happens to mimic a previous string-prefix scheme) can ever collide with
-/// an externally-submitted record's hash.
+/// submitted via `POST /v1/internal/usage`. The internal inference pipeline uses the
+/// request's own id (a UUIDv7); ids it once derived from provider request ids lived under
+/// `Uuid::NAMESPACE_DNS`. A different namespace UUID here keeps the spaces disjoint
+/// regardless of input — no shape of provider id (even one that happens to mimic a previous
+/// string-prefix scheme) can collide with an externally-submitted record's hash.
 ///
 /// Generated once via `uuid5(NAMESPACE_DNS, "external-usage.cloud-api.near.ai")`
 /// and embedded as a constant so the value never drifts.
@@ -161,16 +155,18 @@ mod tests {
         assert_eq!(five_minute_cache_write_rate(i64::MAX), None);
     }
 
-    /// `POST /v1/internal/usage` and the internal inference pipeline both derive
-    /// `inference_id` (the DB's per-org idempotency key) by feeding
-    /// caller-visible ids into UUID v5. To keep the two sources from
-    /// sharing a slot, externally-submitted ids are hashed under a
-    /// dedicated namespace UUID. This test pins that invariant against
-    /// the namespace each side uses today.
+    /// `POST /v1/internal/usage` derives `inference_id` from a caller-visible id with UUID v5,
+    /// as the internal pipeline once did from provider ids (now it uses the request's own
+    /// UUIDv7). To keep the sources from sharing a slot, externally-submitted ids are hashed
+    /// under a dedicated namespace UUID. This test pins that invariant against the earlier
+    /// derivation and against a request id.
     #[test]
     fn test_external_id_hash_cannot_collide_with_internal_pipeline() {
-        use super::database_row_id as hash_inference_id_to_uuid;
         use uuid::Uuid;
+
+        // The derivation earlier records were written under.
+        let hash_inference_id_to_uuid =
+            |provider_id: &str| Uuid::new_v5(&Uuid::NAMESPACE_DNS, provider_id.as_bytes());
 
         // Real provider id formats observed in production responses, plus
         // a few adversarial shapes designed to defeat a naive string-prefix
@@ -211,6 +207,10 @@ mod tests {
             internal_with_legacy_prefix, external_plain,
             "internal raw=\"api:foo\" and external id=\"foo\" must hash to disjoint inference_ids"
         );
+
+        // A request id is a UUIDv7, never a v5 hash.
+        assert_eq!(Uuid::now_v7().get_version_num(), 7);
+        assert_eq!(external_plain.get_version_num(), 5);
 
         // Two external submissions of the same id must still collide so
         // the endpoint's idempotency contract is preserved.

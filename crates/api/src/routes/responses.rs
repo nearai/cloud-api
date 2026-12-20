@@ -1846,18 +1846,17 @@ mod tests {
         );
     }
 
-    fn inference_id(provider_id: &str) -> Uuid {
-        services::usage::database_row_id(provider_id)
+    /// The id a round's usage is minted under, fixed for a test.
+    fn round_id(round: u128) -> Uuid {
+        Uuid::from_u128(round)
     }
 
     /// Billing for a response served by two inference rounds.
     fn two_round_billing() -> ResponseBilling {
         let billing = ResponseBilling::default();
-        billing.begin_round();
-        billing.record_provider_id("chatcmpl-search-round");
+        billing.begin_round(round_id(1));
         billing.record_usage(30, 6);
-        billing.begin_round();
-        billing.record_provider_id("chatcmpl-answer-round");
+        billing.begin_round(round_id(2));
         billing.record_usage(90, 20);
         billing
     }
@@ -1942,10 +1941,7 @@ mod tests {
 
     #[test]
     fn inference_id_headers_list_every_round() {
-        let ids = vec![
-            inference_id("chatcmpl-search-round"),
-            inference_id("chatcmpl-answer-round"),
-        ];
+        let ids = vec![round_id(1), round_id(2)];
         let mut headers = HeaderMap::new();
         insert_inference_id_header(&mut headers, &ids);
         assert_eq!(headers[HEADER_INFERENCE_ID], ids[0].to_string().as_str());
@@ -1962,8 +1958,7 @@ mod tests {
     #[tokio::test]
     async fn round_without_final_usage_is_not_confirmed() {
         let billing = ResponseBilling::default();
-        billing.begin_round();
-        billing.record_provider_id("chatcmpl-no-usage");
+        billing.begin_round(round_id(3));
         let attestation = RecordingAttestationService::default();
         let (confirmation, metrics) = confirmation_with_metrics(Uuid::new_v4(), billing);
 
@@ -2066,7 +2061,7 @@ mod tests {
         let worker_billing = billing.clone();
         let mut delta = stream_event("response.output_text.delta", None);
         delta.delta = Some("Hi".to_string());
-        // The service records the round's provider ID before emitting any
+        // The service begins the round, under its minted id, before emitting any
         // event derived from its first chunk.
         let mut stream = futures::stream::iter(vec![
             stream_event("response.created", Some(sample_response("resp_peek"))),
@@ -2076,8 +2071,7 @@ mod tests {
         ])
         .map(move |event| {
             if event.event_type == "response.output_text.delta" {
-                worker_billing.begin_round();
-                worker_billing.record_provider_id("chatcmpl-peek");
+                worker_billing.begin_round(round_id(4));
             }
             event
         })
@@ -2085,7 +2079,7 @@ mod tests {
 
         let (prelude, first_id) = peek_first_inference_id(&mut stream, &billing).await;
 
-        assert_eq!(first_id, Some(inference_id("chatcmpl-peek")));
+        assert_eq!(first_id, Some(round_id(4)));
         let held: Vec<_> = prelude
             .iter()
             .map(|event| event.event_type.as_str())

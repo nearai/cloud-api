@@ -2414,23 +2414,11 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
         Ok(event_stream)
     }
 
-    async fn run_chat_completion(
+    async fn create_chat_completion(
         &self,
-        mut request: ports::CompletionRequest,
-        platform_model: Option<crate::models::PlatformModel>,
+        request: ports::CompletionRequest,
     ) -> Result<inference_providers::ChatCompletionResponseWithBytes, ports::CompletionError> {
-        // Who the model is resolved for. A platform model replaces the
-        // request's model and is resolved as a trusted caller: the platform
-        // chose it, so it must not depend on the grants of the organization
-        // the work is done for. Its name comes from `PlatformModel`, never
-        // from the request.
-        let model_caller = match platform_model {
-            Some(platform_model) => {
-                request.model = platform_model.name().to_string();
-                crate::models::ModelCaller::Trusted
-            }
-            None => crate::models::ModelCaller::Organization(request.organization_id),
-        };
+        let model_caller = crate::models::ModelCaller::Organization(request.organization_id);
         let service_start_time = Instant::now();
         let chat_messages = Self::prepare_chat_messages(&request.messages);
 

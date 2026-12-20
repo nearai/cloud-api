@@ -11,9 +11,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use moka::future::Cache;
-pub use ports::{
-    ModelCaller, ModelWithPricing, ModelsError, ModelsRepository, ModelsServiceTrait, PlatformModel,
-};
+pub use ports::{ModelCaller, ModelWithPricing, ModelsError, ModelsRepository, ModelsServiceTrait};
 use tracing::warn;
 use uuid::Uuid;
 

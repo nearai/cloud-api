@@ -656,6 +656,26 @@ pub fn ticket() -> Option<UsageTicket> {
     current_request_usage().map(UsageTicket)
 }
 
+/// The ticket of the request in scope, for work that bills it and has not yet called a
+/// provider. A metered request always has one; without it the work must be refused, and this
+/// logs the refusal (ids only) so the caller only has to return its internal error.
+pub fn require_ticket(organization_id: uuid::Uuid) -> Option<UsageTicket> {
+    let ticket = ticket();
+    if ticket.is_none() {
+        log_missing_ticket(organization_id);
+    }
+    ticket
+}
+
+/// Logs a metered request refused for want of a ticket.
+pub fn log_missing_ticket(organization_id: uuid::Uuid) {
+    tracing::error!(
+        %organization_id,
+        error_kind = "usage_not_admitted",
+        "Metered request has no admitted usage; refused before provider dispatch"
+    );
+}
+
 #[cfg(test)]
 #[path = "request_tests.rs"]
 mod tests;

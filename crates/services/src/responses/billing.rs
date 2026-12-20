@@ -271,7 +271,7 @@ mod tests {
             },
             crate::usage::InferenceType::ChatCompletionStream,
         );
-        crate::usage_sink::record(request, Some(ticket), "canonical-model")
+        crate::usage_sink::record(request, ticket, "canonical-model")
             .await
             .unwrap();
         assert_eq!(

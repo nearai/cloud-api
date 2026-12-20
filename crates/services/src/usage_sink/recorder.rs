@@ -22,27 +22,16 @@ pub struct Plan {
 
 /// Decides how `request` is written. `ticket` is the usage of the admitted request it bills,
 /// taken when its work started; `model_name` is the canonical name of the model the route
-/// resolved. With a destination installed the usage is recorded against its request's
-/// attempt in progress, and a usage without a ticket, or for another organization, fails;
-/// so does a process with no destination installed.
+/// resolved. The usage is recorded against its request's attempt in progress; a usage for
+/// another organization fails, and so does a process with no destination installed.
 pub async fn plan(
     request: RecordUsageServiceRequest,
-    ticket: Option<UsageTicket>,
+    ticket: UsageTicket,
     model_name: &str,
 ) -> Result<Plan, UsageError> {
     let Some(router) = installed() else {
         return Err(UsageError::InternalError(
             "Usage sink is not available".to_string(),
-        ));
-    };
-    let Some(ticket) = ticket else {
-        tracing::error!(
-            organization_id = %request.organization_id,
-            error_kind = "usage_not_admitted",
-            "Usage record has no admitted request"
-        );
-        return Err(UsageError::InternalError(
-            "Usage record has no admitted request".to_string(),
         ));
     };
     // A reporter discount or a stored response is never set on these paths, and the
@@ -143,7 +132,7 @@ async fn publish_plan(
 /// Records `request`: [`plan`], then [`execute`] once.
 pub async fn record(
     request: RecordUsageServiceRequest,
-    ticket: Option<UsageTicket>,
+    ticket: UsageTicket,
     model_name: &str,
 ) -> Result<(), UsageError> {
     // A route that signs its response after the service returned holds the record until
@@ -182,7 +171,7 @@ tokio::task_local! {
 /// A record kept for its route to send once the route's signature exists.
 struct Held {
     request: RecordUsageServiceRequest,
-    ticket: Option<UsageTicket>,
+    ticket: UsageTicket,
     model_name: String,
 }
 

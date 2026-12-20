@@ -166,9 +166,8 @@ where
     v4_saw_abort: bool,
     /// Response ID when called from Responses API (for usage tracking FK)
     response_id: Option<ResponseId>,
-    /// The usage of the admitted request this stream bills; `None` keeps the database write
-    /// (a process with no usage destination).
-    usage_ticket: Option<crate::usage_sink::UsageTicket>,
+    /// The usage of the admitted request this stream bills.
+    usage_ticket: crate::usage_sink::UsageTicket,
     /// Canonical name of the model that served the request, for the usage message.
     model_name: String,
     /// Last finish_reason from provider (e.g., "stop", "length", "tool_calls")
@@ -344,13 +343,11 @@ where
                 && self.last_error.is_none()
                 && !self.stream_completed
             {
-                if let Some(ticket) = &self.usage_ticket {
-                    ticket.mark_cancelled(
-                        crate::usage_sink::CancelKind::MidStream,
-                        &self.model_name,
-                        u64::from(self.estimated_input_tokens),
-                    );
-                }
+                self.usage_ticket.mark_cancelled(
+                    crate::usage_sink::CancelKind::MidStream,
+                    &self.model_name,
+                    u64::from(self.estimated_input_tokens),
+                );
             }
         };
 
@@ -432,15 +429,8 @@ where
 
         let usage_ticket = self.usage_ticket.clone();
         let model_name = self.model_name.clone();
-        // The id the usage is recorded under: the request's; the database write of a process
-        // with no usage destination keys its row as before.
-        let inference_id = match &usage_ticket {
-            Some(ticket) => ticket.request_id(),
-            None => chat_id
-                .as_deref()
-                .map(crate::usage::database_row_id)
-                .unwrap_or_else(Uuid::new_v4),
-        };
+        // The id the usage is recorded under: the request's.
+        let inference_id = usage_ticket.request_id();
 
         // Create span with full context for async task
         let span = tracing::info_span!(
@@ -1970,6 +1960,17 @@ impl CompletionServiceImpl {
             .record_count(METRIC_REQUEST_ERRORS, 1, &tags_str);
     }
 
+    /// The usage ticket of the admitted request, or the internal error that refuses the
+    /// request before any provider is called.
+    fn require_usage_ticket(
+        request: &ports::CompletionRequest,
+    ) -> Result<crate::usage_sink::UsageTicket, ports::CompletionError> {
+        request.usage.clone().ok_or_else(|| {
+            crate::usage_sink::log_missing_ticket(request.organization_id);
+            ports::CompletionError::InternalError("Usage was not admitted".to_string())
+        })
+    }
+
     /// Convert completion messages to chat messages for inference providers
     fn prepare_chat_messages(messages: &[ports::CompletionMessage]) -> Vec<ChatMessage> {
         messages
@@ -2072,7 +2073,7 @@ impl CompletionServiceImpl {
         estimated_input_tokens: Option<u32>,
         concurrent_counter: Option<Arc<AtomicU32>>,
         response_id: Option<ResponseId>,
-        usage_ticket: Option<crate::usage_sink::UsageTicket>,
+        usage_ticket: crate::usage_sink::UsageTicket,
         attestation_supported: bool,
         store_provider_chat_signature: bool,
         provider_attribution: crate::usage::ProviderAttribution,
@@ -2184,6 +2185,7 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
         request: ports::CompletionRequest,
     ) -> Result<StreamingResult, ports::CompletionError> {
         let service_start_time = Instant::now();
+        let usage_ticket = Self::require_usage_ticket(&request)?;
 
         // Extract context for usage tracking
         let organization_id = request.organization_id;
@@ -2396,11 +2398,7 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
                 estimated_input_tokens,
                 counter,
                 request.response_id.clone(),
-                // A stored response keeps the database write.
-                request
-                    .usage
-                    .clone()
-                    .filter(|_| request.response_id.is_none()),
+                usage_ticket,
                 model.attestation_supported,
                 !request.skip_provider_chat_signature,
                 provider_attribution,
@@ -2418,6 +2416,7 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
         &self,
         request: ports::CompletionRequest,
     ) -> Result<inference_providers::ChatCompletionResponseWithBytes, ports::CompletionError> {
+        let usage_ticket = Self::require_usage_ticket(&request)?;
         let model_caller = crate::models::ModelCaller::Organization(request.organization_id);
         let service_start_time = Instant::now();
         let chat_messages = Self::prepare_chat_messages(&request.messages);
@@ -2637,17 +2636,8 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
         let output_tokens = response_with_bytes.response.usage.completion_tokens;
         let cache_read_tokens = response_with_bytes.response.usage.cached_tokens();
         let provider_request_id = response_with_bytes.response.id.clone();
-        // Taken at request start (never for a stored response). The database write of a
-        // process with no usage destination keys its row as before.
-        let usage_ticket = request
-            .usage
-            .clone()
-            .filter(|_| request.response_id.is_none());
-        let inference_id = match &usage_ticket {
-            Some(ticket) => ticket.request_id(),
-            None if provider_request_id.trim().is_empty() => Uuid::new_v4(),
-            None => crate::usage::database_row_id(&provider_request_id),
-        };
+        // Taken at request start, before the provider was called.
+        let inference_id = usage_ticket.request_id();
         let response_id = request.response_id;
 
         // For validated E2EE v4 responses, choices are encrypted inside
@@ -3204,6 +3194,7 @@ mod tests {
         impl Stream<Item = Result<SSEEvent, inference_providers::CompletionError>> + Unpin,
     > {
         let now = Instant::now();
+        let installed = crate::usage_sink::test_support::install_sink(1);
         InterceptStream {
             inner: stream::iter(events),
             attestation_service: Arc::new(MockAttestationService),
@@ -3237,7 +3228,7 @@ mod tests {
             v4_saw_end: false,
             v4_saw_abort: false,
             response_id: None,
-            usage_ticket: None,
+            usage_ticket: crate::usage_sink::test_support::test_ticket(&installed),
             model_name: "test-model".to_string(),
             last_finish_reason: None,
             last_error: None,
@@ -3306,7 +3297,7 @@ mod tests {
         S: Stream<Item = Result<SSEEvent, inference_providers::CompletionError>> + Unpin,
     {
         stream.organization_id = crate::usage_sink::test_support::ORG;
-        stream.usage_ticket = Some(crate::usage_sink::test_support::test_ticket(installed));
+        stream.usage_ticket = crate::usage_sink::test_support::test_ticket(installed);
     }
 
     #[tokio::test]
@@ -3371,7 +3362,7 @@ mod tests {
             None,
         ))]);
         stream.organization_id = crate::usage_sink::test_support::ORG;
-        stream.usage_ticket = Some(ticket);
+        stream.usage_ticket = ticket;
         assert!(stream.next().await.unwrap().is_ok());
         drop(stream);
         let sent = tokio::time::timeout(Duration::from_secs(2), async {
@@ -3406,7 +3397,7 @@ mod tests {
         let ticket = crate::usage_sink::test_support::test_ticket(&installed);
         let mut stream = terminal_test_stream(vec![]);
         stream.organization_id = crate::usage_sink::test_support::ORG;
-        stream.usage_ticket = Some(ticket);
+        stream.usage_ticket = ticket;
         stream.estimated_input_tokens = crate::usage_sink::test_support::ESTIMATE as u32;
         drop(stream);
         let _published = tokio::time::timeout(Duration::from_secs(2), async {
@@ -3447,7 +3438,7 @@ mod tests {
         let mut stream =
             terminal_test_stream(vec![Ok(usage_test_chunk(Some("hello"), None, None, None))]);
         stream.organization_id = crate::usage_sink::test_support::ORG;
-        stream.usage_ticket = Some(ticket);
+        stream.usage_ticket = ticket;
         stream.estimated_input_tokens = crate::usage_sink::test_support::ESTIMATE as u32;
         stream.usage_estimate_incomplete_streams = false;
         assert!(stream.next().await.unwrap().is_ok());
@@ -3491,7 +3482,7 @@ mod tests {
         let chunks = events.len();
         let mut stream = terminal_test_stream(events);
         stream.organization_id = crate::usage_sink::test_support::ORG;
-        stream.usage_ticket = Some(ticket);
+        stream.usage_ticket = ticket;
         stream.estimated_input_tokens = stream_estimate;
         stream.usage_estimate_incomplete_streams = output_estimates;
         stream.model_name = model_name.to_string();
@@ -4459,6 +4450,7 @@ mod tests {
         let metric_tags = CompletionServiceImpl::create_metric_tags("test-model");
 
         let now = Instant::now();
+        let installed = crate::usage_sink::test_support::install_sink(1);
         let mut intercept_stream = InterceptStream {
             inner: stream,
             attestation_service,
@@ -4492,7 +4484,7 @@ mod tests {
             v4_saw_end: false,
             v4_saw_abort: false,
             response_id: None,
-            usage_ticket: None,
+            usage_ticket: crate::usage_sink::test_support::test_ticket(&installed),
             model_name: "test-model".to_string(),
             last_finish_reason: None,
             last_error: None,
@@ -4676,7 +4668,7 @@ mod tests {
             v4_saw_end: false,
             v4_saw_abort: false,
             response_id: None,
-            usage_ticket: Some(crate::usage_sink::test_support::test_ticket(&installed)),
+            usage_ticket: crate::usage_sink::test_support::test_ticket(&installed),
             model_name: "test-model".to_string(),
             last_finish_reason: None,
             last_error: None,
@@ -4838,7 +4830,7 @@ mod tests {
             v4_saw_end: false,
             v4_saw_abort: false,
             response_id: None,
-            usage_ticket: Some(crate::usage_sink::test_support::test_ticket(&installed)),
+            usage_ticket: crate::usage_sink::test_support::test_ticket(&installed),
             model_name: "test-model".to_string(),
             last_finish_reason: None,
             last_error: None,
@@ -4976,7 +4968,7 @@ mod tests {
             v4_saw_end: false,
             v4_saw_abort: false,
             response_id: None,
-            usage_ticket: Some(crate::usage_sink::test_support::test_ticket(&installed)),
+            usage_ticket: crate::usage_sink::test_support::test_ticket(&installed),
             model_name: "test-model".to_string(),
             last_finish_reason: None,
             last_error: None,
@@ -5021,6 +5013,7 @@ mod tests {
             let stream =
                 stream::iter::<Vec<Result<SSEEvent, inference_providers::CompletionError>>>(vec![]);
 
+            let installed = crate::usage_sink::test_support::install_sink(1);
             let _intercept_stream = InterceptStream {
                 inner: stream,
                 attestation_service,
@@ -5054,7 +5047,7 @@ mod tests {
                 v4_saw_end: false,
                 v4_saw_abort: false,
                 response_id: None,
-                usage_ticket: None,
+                usage_ticket: crate::usage_sink::test_support::test_ticket(&installed),
                 model_name: "test-model".to_string(),
                 last_finish_reason: None,
                 last_error: None,

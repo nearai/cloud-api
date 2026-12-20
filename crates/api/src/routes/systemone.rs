@@ -147,6 +147,11 @@ pub async fn systemone(
         Ok(id) => id,
         Err(_) => return error(StatusCode::INTERNAL_SERVER_ERROR, "Invalid billing context"),
     };
+    // Taken before the provider is called, and carried to the finalizer, whose task does not
+    // inherit the request's scope: a request without one is refused.
+    let Some(usage_ticket) = services::usage_sink::require_ticket(api_key.organization.id.0) else {
+        return error(StatusCode::INTERNAL_SERVER_ERROR, "Usage was not admitted");
+    };
     let slot = match state
         .completion_service
         .acquire_concurrent_slot(api_key.organization.id.0, model.id, &model.model_name)
@@ -187,16 +192,11 @@ pub async fn systemone(
     // The finalizer runs in its own task: the signature write needs the caller's key.
     let caller_credential = services::caller_credential::current_caller_credential();
     let request_id = services::request_id::current_request_id();
-    // Taken here: the request's usage does not follow the spawn on its own.
-    let usage_ticket = services::usage_sink::ticket();
     let finalize = services::detached::spawn_tracked(without_tracing_context(
         services::caller_credential::with_carried(caller_credential, request_id, async move {
             let _slot = slot;
             let decision_id = &served.decision_id;
-            let inference_id = match &usage_ticket {
-                Some(ticket) => ticket.request_id(),
-                None => services::usage::database_row_id(decision_id),
-            };
+            let inference_id = usage_ticket.request_id();
             let usage = &served.response.response.usage;
             let usage_request = RecordUsageServiceRequest {
                 input_tokens: usage.input_tokens,

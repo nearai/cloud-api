@@ -266,9 +266,13 @@ fn ticket_of(installed: &super::test_support::Installed) -> UsageTicket {
 
 #[tokio::test]
 async fn with_no_destination_a_record_fails() {
-    // No other test may install a destination meanwhile.
-    let _guard = super::test_support::no_destination();
-    assert!(record(chat_request(ORG), None, "org/model").await.is_err());
+    // The installed destination holds the lock, so no other test installs one meanwhile.
+    let installed = install_sink(1);
+    let ticket = ticket_of(&installed);
+    super::uninstall();
+    assert!(record(chat_request(ORG), ticket, "org/model")
+        .await
+        .is_err());
 }
 
 #[tokio::test]
@@ -276,7 +280,7 @@ async fn a_record_is_published_as_its_requests_final() {
     let installed = install_sink(1);
     let ticket = ticket_of(&installed);
     let mut watch = installed.router.watch(ticket.request_id());
-    record(chat_request(ORG), Some(ticket), "org/model")
+    record(chat_request(ORG), ticket, "org/model")
         .await
         .unwrap();
     let sent = installed.sink.sent_to(Destination::Usage);
@@ -289,22 +293,19 @@ async fn a_record_is_published_as_its_requests_final() {
 }
 
 #[tokio::test]
-async fn a_record_without_an_admitted_request_or_for_another_org_fails() {
+async fn a_record_for_another_org_fails() {
     let installed = install_sink(1);
-    assert!(record(chat_request(ORG), None, "org/model").await.is_err());
     let ticket = ticket_of(&installed);
-    assert!(
-        record(chat_request(Uuid::new_v4()), Some(ticket), "org/model")
-            .await
-            .is_err()
-    );
+    assert!(record(chat_request(Uuid::new_v4()), ticket, "org/model")
+        .await
+        .is_err());
     assert!(installed.sink.sent_to(Destination::Usage).is_empty());
 }
 
 #[tokio::test]
 async fn a_plan_executed_twice_sends_identical_bytes() {
     let installed = install_sink(1);
-    let planned = plan(chat_request(ORG), Some(ticket_of(&installed)), "org/model")
+    let planned = plan(chat_request(ORG), ticket_of(&installed), "org/model")
         .await
         .unwrap();
     installed.sink.fail_next_usage.store(1, Ordering::SeqCst);
@@ -329,7 +330,7 @@ async fn a_deferral_dropped_unsent_still_publishes_the_usage() {
     let installed = install_sink(1);
     let ticket = ticket_of(&installed);
     let (result, deferral) =
-        defer_usage(async { record(chat_request(ORG), Some(ticket), "org/model").await }).await;
+        defer_usage(async { record(chat_request(ORG), ticket, "org/model").await }).await;
     result.unwrap();
     assert!(installed.sink.sent().is_empty(), "held by the deferral");
     drop(deferral);
@@ -345,7 +346,7 @@ async fn a_deferral_whose_caller_is_dropped_before_it_returns_still_publishes_th
     let ticket = ticket_of(&installed);
     {
         let caller = defer_usage(async {
-            let recorded = record(chat_request(ORG), Some(ticket), "org/model").await;
+            let recorded = record(chat_request(ORG), ticket, "org/model").await;
             std::future::pending::<()>().await;
             recorded
         });
@@ -864,7 +865,7 @@ async fn a_signature_is_written_and_no_usage_record_carries_one() {
     assert_eq!(write_outcomes(&installed), vec![vec!["outcome:ok"]]);
     let mut request = chat_request(ORG);
     request.provider_request_id = Some("chat-p".into());
-    record(request, Some(ticket_of(&installed)), "org/model")
+    record(request, ticket_of(&installed), "org/model")
         .await
         .unwrap();
     let sent = installed.sink.sent_to(Destination::Usage);
@@ -928,7 +929,7 @@ async fn a_deferred_record_leaves_in_the_background_while_its_route_is_still_sig
     request.provider_request_id = Some("chat-s".into());
     let usage_ticket = ticket_of(&installed);
     let (result, deferral) =
-        defer_usage(async { record(request, Some(usage_ticket), "org/model").await }).await;
+        defer_usage(async { record(request, usage_ticket, "org/model").await }).await;
     result.unwrap();
     installed.sink.delay_ms.store(200, Ordering::SeqCst);
     let started = std::time::Instant::now();
@@ -962,7 +963,7 @@ async fn a_route_limit_stops_the_wait_not_the_publish() {
     installed.sink.delay_ms.store(60_000, Ordering::SeqCst);
     let waited = tokio::time::timeout(
         std::time::Duration::from_secs(30),
-        record(chat_request(ORG), Some(ticket_of(&installed)), "org/model"),
+        record(chat_request(ORG), ticket_of(&installed), "org/model"),
     )
     .await;
     assert!(waited.is_err(), "the route stopped waiting");
@@ -984,7 +985,7 @@ async fn a_dropped_handler_still_publishes_its_final() {
     let installed = install_sink(1);
     installed.sink.delay_ms.store(100, Ordering::SeqCst);
     {
-        let handler = record(chat_request(ORG), Some(ticket_of(&installed)), "org/model");
+        let handler = record(chat_request(ORG), ticket_of(&installed), "org/model");
         // Polled until the record is taken and its publish started, then dropped.
         let _ = tokio::time::timeout(std::time::Duration::from_millis(10), handler).await;
     }
@@ -1002,7 +1003,7 @@ async fn a_pre_response_wait_never_shortens_the_publish_budget() {
     let installed = install_sink(5);
     installed.sink.delay_ms.store(11_000, Ordering::SeqCst);
     installed.sink.spill_fail_next.store(1, Ordering::SeqCst);
-    let planned = plan(chat_request(ORG), Some(ticket_of(&installed)), "org/model")
+    let planned = plan(chat_request(ORG), ticket_of(&installed), "org/model")
         .await
         .unwrap();
     let waited = tokio::time::timeout(std::time::Duration::from_secs(5), execute(&planned)).await;
@@ -1042,7 +1043,7 @@ async fn a_caller_dropped_during_the_release_publish_still_has_its_record_publis
     let installed = install_sink(5);
     let ticket = ticket_of(&installed);
     let (result, deferral) =
-        defer_usage(async { record(chat_request(ORG), Some(ticket), "org/model").await }).await;
+        defer_usage(async { record(chat_request(ORG), ticket, "org/model").await }).await;
     result.unwrap();
     // The publish is still in flight when the caller leaves.
     installed.sink.delay_ms.store(200, Ordering::SeqCst);
@@ -1062,7 +1063,7 @@ async fn a_nested_deferral_released_into_an_outer_one_is_sent_once() {
     let ticket = ticket_of(&installed);
     let ((), outer) = defer_usage(async {
         let (result, inner) =
-            defer_usage(async { record(chat_request(ORG), Some(ticket), "org/model").await }).await;
+            defer_usage(async { record(chat_request(ORG), ticket, "org/model").await }).await;
         result.unwrap();
         assert!(
             installed.sink.sent().is_empty(),
@@ -1088,7 +1089,7 @@ async fn a_task_that_panics_before_release_with_a_ticket_held_publishes_once() {
     let task = tokio::spawn(async move {
         let _signing = signing;
         let (result, _deferral) =
-            defer_usage(async { record(chat_request(ORG), Some(ticket), "org/model").await }).await;
+            defer_usage(async { record(chat_request(ORG), ticket, "org/model").await }).await;
         result.unwrap();
         panic!("the route failed before releasing the record");
     });

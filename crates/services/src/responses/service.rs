@@ -991,11 +991,13 @@ impl ResponseServiceImpl {
             );
         }
 
-        // The round's usage is recorded against the admitted request (or written to the
-        // database by a process with no usage destination); decided here and carried to the
-        // write.
-        let usage_ticket = crate::usage_sink::ticket();
-        let minted_inference_id = usage_ticket.as_ref().map(|ticket| ticket.request_id());
+        // The round's usage is recorded against the admitted request, taken here before the
+        // provider is called and carried to the write.
+        let usage_ticket = crate::usage_sink::require_ticket(process_context.organization_id)
+            .ok_or_else(|| {
+                errors::ResponseError::InternalError("Usage was not admitted".to_string())
+            })?;
+        let minted_inference_id = usage_ticket.request_id();
 
         // `session_hint` stays None: /responses does not read or forward
         // `x-session-id` (unlike /chat/completions).
@@ -1018,7 +1020,7 @@ impl ResponseServiceImpl {
             store: process_context.request.store,
             body_hash: process_context.body_hash.clone(),
             response_id: None,
-            usage: usage_ticket,
+            usage: Some(usage_ticket),
             skip_provider_chat_signature: false,
             original_request: None,
             raw_body: None,
@@ -1027,7 +1029,7 @@ impl ResponseServiceImpl {
             extra,
         };
 
-        ctx.begin_completion_minted(minted_inference_id);
+        ctx.begin_completion_minted(Some(minted_inference_id));
         let mut completion_stream = process_context
             .completion_service
             .create_chat_completion_stream(completion_request)

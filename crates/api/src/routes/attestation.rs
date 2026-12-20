@@ -128,6 +128,30 @@ mod tests {
     }
 
     #[test]
+    fn an_unanswered_signature_read_is_503_with_retry_after() {
+        use axum::http::header::RETRY_AFTER;
+        let response = super::errors::signature_lookup_error_response(
+            AttestationError::Unavailable("timeout".to_string()),
+        );
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers().get(RETRY_AFTER).unwrap(), "1");
+
+        // A miss stays 404, with no Retry-After.
+        let miss = super::errors::signature_lookup_error_response(
+            AttestationError::SignatureNotFound("chatcmpl-test:ecdsa".to_string()),
+        );
+        assert_eq!(miss.status(), StatusCode::NOT_FOUND);
+        assert!(miss.headers().get(RETRY_AFTER).is_none());
+
+        // Other failures stay 500.
+        let internal = super::errors::signature_lookup_error_response(
+            AttestationError::InternalError("status".to_string()),
+        );
+        assert_eq!(internal.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(internal.headers().get(RETRY_AFTER).is_none());
+    }
+
+    #[test]
     fn invalid_report_nonce_is_400_with_param() {
         let (status, ResponseJson(body)) =
             attestation_report_error_response(AttestationError::InvalidParameter(

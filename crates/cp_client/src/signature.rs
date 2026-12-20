@@ -18,8 +18,9 @@
 //! idempotent read that clients fetch right after a stream ends, when a
 //! transient platform blip would otherwise fail verification. A connect error,
 //! a timeout or a 5xx is retried once, immediately (no sleep, no backoff), so a
-//! read makes at most two calls, each under the configured read timeout (the
-//! whole read is bounded by twice that timeout). A miss, a 4xx answer and an
+//! read makes at most two calls, each under the signature read timeout
+//! (`CLOUD_PLATFORM_SIGNATURE_READ_TIMEOUT_MS`, default 500 ms; the whole read is
+//! bounded by twice that timeout). A miss, a 4xx answer and an
 //! open breaker are final and make no second call; each attempt counts against
 //! the breaker, so a retry into a breaker the first failure just opened is
 //! refused. After two failures the read fails. Writes are never retried.
@@ -201,13 +202,14 @@ impl ChatSignatureReads {
     ) -> Result<SignatureLookupDto, CpError> {
         let response = self
             .client
-            .send(
+            .send_with_deadline(
                 CallType::SignatureRead,
                 Method::GET,
                 &["v1", "internal", "chat-signatures", chat_id],
                 &[("signing_algo", signing_algo)],
                 Credential::Caller(token),
                 None,
+                Some(self.client.signature_read_timeout()),
             )
             .await?;
         if response.status != StatusCode::OK {
@@ -223,7 +225,7 @@ impl ChatSignatureReads {
 /// credential is final. A miss is a 200 and never reaches here.
 fn is_transient(error: &CpError) -> bool {
     match error {
-        CpError::Timeout | CpError::Transport => true,
+        CpError::Timeout | CpError::ConnectTimeout | CpError::Transport => true,
         CpError::Status(status) => status.is_server_error(),
         _ => false,
     }
@@ -237,6 +239,17 @@ fn write_error(error: CpError) -> AttestationError {
         other => other.kind(),
     };
     AttestationError::InternalError(kind.to_string())
+}
+
+/// A failed read as the repository reports it. A platform that did not answer (timeout,
+/// connect error, open breaker) is `Unavailable`; every other failure is internal.
+fn read_error(error: CpError) -> AttestationError {
+    match error {
+        CpError::Timeout | CpError::ConnectTimeout | CpError::Transport | CpError::BreakerOpen => {
+            AttestationError::Unavailable(error.kind().to_string())
+        }
+        other => AttestationError::InternalError(other.kind().to_string()),
+    }
 }
 
 fn not_found(chat_id: &str, signing_algo: &str) -> AttestationError {
@@ -296,7 +309,7 @@ impl AttestationRepository for ChatSignatureReads {
         let lookup = self
             .remote(chat_id, signing_algo)
             .await
-            .map_err(|error| AttestationError::InternalError(error.kind().to_string()))?;
+            .map_err(read_error)?;
         if lookup.signature.is_none() && lookup.client_disconnected() {
             return Err(AttestationError::StreamDisconnected);
         }
@@ -687,6 +700,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn signature_reads_use_their_own_deadline_and_other_reads_keep_the_read_timeout() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(found_body())
+                    .set_delay(std::time::Duration::from_millis(300)),
+            )
+            .mount(&server)
+            .await;
+        let config = CpClientConfig {
+            read_timeout: std::time::Duration::from_millis(1500),
+            signature_read_timeout: std::time::Duration::from_millis(60),
+            breaker_failures: 100,
+            ..test_config()
+        };
+        let client = Arc::new(CpClient::new(&server.uri(), None, &config, None).unwrap());
+        let adapter = ChatSignatureReads::new(client.clone());
+
+        // Two attempts at the short deadline: far below one attempt at the read timeout.
+        let started = std::time::Instant::now();
+        let error = read(&adapter, "chatcmpl-9", "ecdsa").await.unwrap_err();
+        assert!(matches!(error, AttestationError::Unavailable(kind) if kind == "timeout"));
+        assert!(started.elapsed() < std::time::Duration::from_millis(280));
+
+        // The same slow answer is fine for another read call, which keeps the read timeout.
+        let response = client
+            .send(
+                CallType::CatalogRead,
+                Method::GET,
+                &["v1", "internal", "chat-signatures", "x"],
+                &[],
+                Credential::Caller(CALLER_KEY),
+                None,
+            )
+            .await
+            .expect("a catalog read waits for its slower answer");
+        assert_eq!(response.status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn a_stalled_platform_then_an_open_breaker_are_unavailable_not_internal() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(found_body())
+                    .set_delay(std::time::Duration::from_millis(300)),
+            )
+            .mount(&server)
+            .await;
+        let config = CpClientConfig {
+            signature_read_timeout: std::time::Duration::from_millis(40),
+            breaker_failures: 2,
+            breaker_open: std::time::Duration::from_secs(60),
+            ..test_config()
+        };
+        let adapter = ChatSignatureReads::new(Arc::new(
+            CpClient::new(&server.uri(), None, &config, None).unwrap(),
+        ));
+        // Both attempts time out and open the breaker.
+        let first = read(&adapter, "chatcmpl-9", "ecdsa").await.unwrap_err();
+        assert!(matches!(first, AttestationError::Unavailable(kind) if kind == "timeout"));
+        // The next read is refused without a call.
+        let second = read(&adapter, "chatcmpl-9", "ecdsa").await.unwrap_err();
+        assert!(matches!(second, AttestationError::Unavailable(kind) if kind == "breaker_open"));
+    }
+
+    #[tokio::test]
+    async fn a_platform_server_error_stays_internal() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+        let error = read(&reads(&server), "chatcmpl-9", "ecdsa")
+            .await
+            .unwrap_err();
+        assert!(matches!(error, AttestationError::InternalError(kind) if kind == "status"));
+    }
+
+    #[tokio::test]
     async fn a_timeout_is_retried_once() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
@@ -906,6 +1001,6 @@ mod tests {
         let error = read(&reads(&server), "chatcmpl-1", "ecdsa")
             .await
             .unwrap_err();
-        assert!(matches!(error, AttestationError::InternalError(_)));
+        assert!(matches!(error, AttestationError::Unavailable(_)));
     }
 }

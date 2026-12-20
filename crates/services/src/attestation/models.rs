@@ -25,6 +25,11 @@ pub enum AttestationError {
     #[error("Internal error: {0}")]
     InternalError(String),
 
+    /// The store the request depends on did not answer (timeout, connect error,
+    /// open breaker). The payload is a fixed failure-kind label. Retryable.
+    #[error("Service temporarily unavailable: {0}")]
+    Unavailable(String),
+
     #[error("ITA attestation is unavailable: {reason}")]
     ItaUnavailable { reason: String },
 
@@ -65,6 +70,7 @@ impl AttestationError {
             AttestationError::InvalidParameter(_) => "invalid_parameter",
             AttestationError::UnknownModel(_) => "unknown_model",
             AttestationError::InternalError(_) => "internal_error",
+            AttestationError::Unavailable(_) => "unavailable",
             AttestationError::ItaUnavailable { .. } => "ita_unavailable",
             AttestationError::ItaRateLimited { .. } => "ita_rate_limited",
             AttestationError::ItaTimeout => "ita_timeout",

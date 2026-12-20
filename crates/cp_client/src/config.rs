@@ -27,6 +27,9 @@ pub struct CpClientConfig {
     /// signed response. A write that fails or runs past it is counted failed; it has no
     /// fallback. A response signature stored directly keeps `CLOUD_PLATFORM_WRITE_TIMEOUT_MS`.
     pub signature_write_timeout: Duration,
+    /// `CLOUD_PLATFORM_SIGNATURE_READ_TIMEOUT_MS` (default 500): the deadline of each
+    /// attempt of a chat-signature read. Other reads keep `CLOUD_PLATFORM_READ_TIMEOUT_MS`.
+    pub signature_read_timeout: Duration,
     /// `CLOUD_PLATFORM_CONNECT_TIMEOUT_MS` (default 500).
     pub connect_timeout: Duration,
     /// `CLOUD_PLATFORM_BREAKER_FAILURES` (default 5): consecutive failures
@@ -56,6 +59,7 @@ impl Default for CpClientConfig {
             read_timeout: Duration::from_millis(300),
             write_timeout: Duration::from_millis(1000),
             signature_write_timeout: Duration::from_millis(250),
+            signature_read_timeout: Duration::from_millis(500),
             connect_timeout: Duration::from_millis(500),
             breaker_failures: 5,
             breaker_open: Duration::from_secs(5),
@@ -132,6 +136,10 @@ impl CpClientConfig {
             signature_write_timeout: millis(
                 "CLOUD_PLATFORM_SIGNATURE_WRITE_TIMEOUT_MS",
                 defaults.signature_write_timeout,
+            )?,
+            signature_read_timeout: millis(
+                "CLOUD_PLATFORM_SIGNATURE_READ_TIMEOUT_MS",
+                defaults.signature_read_timeout,
             )?,
             connect_timeout: millis(
                 "CLOUD_PLATFORM_CONNECT_TIMEOUT_MS",
@@ -245,6 +253,23 @@ mod tests {
         .unwrap();
         assert_eq!(tuned.signature_write_timeout, Duration::from_millis(80));
         assert!(config(&[URL, KEY, ("CLOUD_PLATFORM_SIGNATURE_WRITE_TIMEOUT_MS", "0")]).is_err());
+    }
+
+    #[test]
+    fn the_signature_read_deadline_defaults_to_500_ms_and_is_tunable() {
+        let default = config(&[URL, KEY]).unwrap().unwrap();
+        assert_eq!(default.signature_read_timeout, Duration::from_millis(500));
+        let tuned = config(&[
+            URL,
+            KEY,
+            ("CLOUD_PLATFORM_READ_TIMEOUT_MS", "900"),
+            ("CLOUD_PLATFORM_SIGNATURE_READ_TIMEOUT_MS", "120"),
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(tuned.signature_read_timeout, Duration::from_millis(120));
+        assert_eq!(tuned.read_timeout, Duration::from_millis(900));
+        assert!(config(&[URL, KEY, ("CLOUD_PLATFORM_SIGNATURE_READ_TIMEOUT_MS", "0")]).is_err());
     }
 
     #[test]

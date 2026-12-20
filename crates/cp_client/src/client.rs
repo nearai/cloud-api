@@ -119,6 +119,8 @@ pub enum CpError {
     BreakerOpen,
     #[error("cloud-platform call timed out")]
     Timeout,
+    #[error("cloud-platform connection timed out")]
+    ConnectTimeout,
     #[error("cloud-platform unreachable")]
     Transport,
     #[error("cloud-platform returned {0}")]
@@ -144,6 +146,7 @@ impl CpError {
         match self {
             Self::BreakerOpen => "breaker_open",
             Self::Timeout => "timeout",
+            Self::ConnectTimeout => "connect_timeout",
             Self::Transport => "transport",
             Self::Status(_) => "status",
             Self::Decode => "decode",
@@ -307,6 +310,7 @@ pub struct CpClient {
     read_timeout: Duration,
     write_timeout: Duration,
     signature_write_timeout: Duration,
+    signature_read_timeout: Duration,
     breakers: [Breaker; CallType::ALL.len()],
     metrics: Option<Arc<dyn MetricsServiceTrait>>,
 }
@@ -351,6 +355,7 @@ impl CpClient {
             read_timeout: config.read_timeout,
             write_timeout: config.write_timeout,
             signature_write_timeout: config.signature_write_timeout,
+            signature_read_timeout: config.signature_read_timeout,
             breakers: CallType::ALL.map(|_| breaker()),
             metrics,
         })
@@ -360,6 +365,12 @@ impl CpClient {
     /// (`CLOUD_PLATFORM_SIGNATURE_WRITE_TIMEOUT_MS`).
     pub fn signature_write_timeout(&self) -> Duration {
         self.signature_write_timeout
+    }
+
+    /// The deadline of each attempt of a chat-signature read
+    /// (`CLOUD_PLATFORM_SIGNATURE_READ_TIMEOUT_MS`).
+    pub fn signature_read_timeout(&self) -> Duration {
+        self.signature_read_timeout
     }
 
     pub fn breaker_state(&self, call: CallType) -> BreakerState {
@@ -701,7 +712,9 @@ impl Drop for ProbeGuard<'_> {
 
 // The reqwest error is not logged or returned: its text carries the URL.
 fn classify(error: reqwest::Error) -> CpError {
-    if error.is_timeout() {
+    if error.is_timeout() && error.is_connect() {
+        CpError::ConnectTimeout
+    } else if error.is_timeout() {
         CpError::Timeout
     } else {
         CpError::Transport

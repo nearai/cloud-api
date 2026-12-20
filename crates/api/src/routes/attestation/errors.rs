@@ -26,6 +26,12 @@ pub(super) fn signature_error_response(
             "invalid_request_error",
             None,
         ),
+        AttestationError::Unavailable(_) => error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            message,
+            "service_unavailable",
+            None,
+        ),
         AttestationError::ProviderError(_)
         | AttestationError::RepositoryError(_)
         | AttestationError::InternalError(_)
@@ -42,6 +48,23 @@ pub(super) fn signature_error_response(
             None,
         ),
     }
+}
+
+/// Seconds a client is asked to wait before repeating a read that got a 503.
+const RETRY_AFTER_SECS: &str = "1";
+
+/// [`signature_error_response`] as a full response: a 503 for a store that did not
+/// answer carries `Retry-After`.
+pub(super) fn signature_lookup_error_response(error: AttestationError) -> Response {
+    let unavailable = matches!(error, AttestationError::Unavailable(_));
+    let mut response = error_tuple_into_response(signature_error_response(error));
+    if unavailable {
+        response.headers_mut().insert(
+            axum::http::header::RETRY_AFTER,
+            axum::http::HeaderValue::from_static(RETRY_AFTER_SECS),
+        );
+    }
+    response
 }
 
 pub(super) fn attestation_report_error_response(
@@ -71,6 +94,12 @@ pub(super) fn attestation_report_error_response(
         AttestationError::SignatureNotFound(_) => {
             error_response(StatusCode::NOT_FOUND, message, "not_found_error", None)
         }
+        AttestationError::Unavailable(_) => error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            message,
+            "service_unavailable",
+            None,
+        ),
         AttestationError::RepositoryError(_)
         | AttestationError::InternalError(_)
         | AttestationError::ItaUnavailable { .. }
@@ -152,6 +181,12 @@ pub(super) fn ita_token_error_response(error: AttestationError) -> Response {
             StatusCode::NOT_FOUND,
             message,
             "not_found_error",
+            None,
+        )),
+        AttestationError::Unavailable(_) => error_tuple_into_response(error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            message,
+            "service_unavailable",
             None,
         )),
         AttestationError::RepositoryError(_)

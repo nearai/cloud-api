@@ -3,7 +3,7 @@ use crate::{middleware::auth::AuthenticatedApiKey, models::ErrorResponse};
 use axum::{
     extract::{Extension, Path, Query, State},
     http::StatusCode,
-    response::Json as ResponseJson,
+    response::{Json as ResponseJson, Response},
 };
 use serde::{Deserialize, Serialize};
 use services::attestation::SignatureLookupResult;
@@ -70,7 +70,9 @@ pub struct SignatureUnavailableResponse {
 /// If the caller's own workspace recorded a client disconnect and no signature
 /// is available, the response is HTTP 200 with `STREAM_DISCONNECTED`. A model
 /// without per-response signatures can return `SIGNATURE_UNSUPPORTED`.
-/// Other missing signatures return HTTP 404. Lookup failures return a 5xx.
+/// Other missing signatures return HTTP 404. If the signature store does not answer
+/// in time, the response is HTTP 503 with a `Retry-After` header. Other lookup
+/// failures return a 500.
 #[utoipa::path(
     get,
     path = "/v1/signature/{chat_id}",
@@ -81,7 +83,8 @@ pub struct SignatureUnavailableResponse {
     responses(
         (status = 200, description = "Signature for the calling organization, or a reason the signature is unavailable", body = SignatureResponse),
         (status = 404, description = "Signature not found", body = ErrorResponse),
-        (status = 400, description = "Invalid parameters", body = ErrorResponse)
+        (status = 400, description = "Invalid parameters", body = ErrorResponse),
+        (status = 503, description = "The signature store did not answer in time; retry after the interval in the `Retry-After` header", body = ErrorResponse, headers(("Retry-After" = String, description = "Seconds to wait before retrying")))
     ),
     security(
         ("api_key" = [])
@@ -93,15 +96,15 @@ pub async fn get_signature(
     Query(params): Query<SignatureQuery>,
     State(state): State<AttestationRouteState>,
     Extension(_api_key): Extension<AuthenticatedApiKey>,
-) -> Result<ResponseJson<serde_json::Value>, (StatusCode, ResponseJson<ErrorResponse>)> {
-    validate_signing_algo(params.signing_algo.as_deref())?;
+) -> Result<ResponseJson<serde_json::Value>, Response> {
+    validate_signing_algo(params.signing_algo.as_deref()).map_err(error_tuple_into_response)?;
 
     let signing_algo = params.signing_algo;
     let result = state
         .attestation_service
         .get_chat_signature(chat_id.as_str(), signing_algo)
         .await
-        .map_err(signature_error_response)?;
+        .map_err(signature_lookup_error_response)?;
 
     // Handle both Found and Unavailable results
     match result {
@@ -110,7 +113,9 @@ pub async fn get_signature(
             serde_json::to_value(response)
                 .map(ResponseJson)
                 .map_err(|e| {
-                    internal_error_response(format!("Failed to serialize signature response: {e}"))
+                    error_tuple_into_response(internal_error_response(format!(
+                        "Failed to serialize signature response: {e}"
+                    )))
                 })
         }
         SignatureLookupResult::Unavailable {
@@ -124,9 +129,9 @@ pub async fn get_signature(
             serde_json::to_value(response)
                 .map(ResponseJson)
                 .map_err(|e| {
-                    internal_error_response(format!(
+                    error_tuple_into_response(internal_error_response(format!(
                         "Failed to serialize unavailable response: {e}"
-                    ))
+                    )))
                 })
         }
     }

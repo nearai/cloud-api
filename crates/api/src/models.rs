@@ -6,14 +6,6 @@ use utoipa::ToSchema;
 // Re-export ResponseImageUrl from services to avoid duplication
 pub use services::responses::models::ResponseImageUrl;
 
-#[derive(Debug, Serialize, Deserialize)]
-pub struct Delta {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub role: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub content: Option<String>,
-}
-
 #[derive(Debug, Deserialize, Serialize, ToSchema)]
 pub struct ChatCompletionRequest {
     pub model: String,
@@ -2177,14 +2169,6 @@ pub enum ResponseToolChoiceOutput {
     },
 }
 
-/// Response deletion result
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct ResponseDeleteResult {
-    pub id: String,
-    pub object: String, // "response"
-    pub deleted: bool,
-}
-
 // ============================================
 // Response Streaming Event Types
 // ============================================
@@ -2214,16 +2198,6 @@ pub struct ResponseStreamEvent {
     pub error: Option<ResponseError>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status_code: Option<u16>,
-}
-
-/// Input item list for responses
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct ResponseInputItemList {
-    pub object: String, // "list"
-    pub data: Vec<ResponseInputItem>,
-    pub first_id: String,
-    pub last_id: String,
-    pub has_more: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]

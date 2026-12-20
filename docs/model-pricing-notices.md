@@ -69,16 +69,12 @@ Current prices, inference model resolution and the rest of the catalog remain
 available. This also covers pending profiles written by a newer server version.
 Validation of live pricing remains strict because it is used for billing.
 
-The pending metadata is selected in the same database query as the model and
-stored in the existing model caches. The middleware reuses the shared resolve
-cache, without a separate pricing lookup on each request. Confirm invalidates
-both caches after persistence, before notification email delivery. Cancel and
-scheduler transitions also invalidate both caches.
+The pending metadata arrives with the model from the cloud-platform catalog and
+is stored in the existing model caches. The middleware reuses the shared resolve
+cache, without a separate pricing lookup on each request.
 
-These are advisory notices with the existing cache consistency bounds. Cache
-invalidation is local to the instance performing the write; other instances
-refresh via the existing TTLs (30 seconds for resolution, 300 seconds for the
-catalog). An in-flight load may also repopulate a locally invalidated cache.
-Existing HTTP catalog cache directives are unchanged. As with deprecation
+These are advisory notices with the existing cache consistency bounds: a change
+shows once the caches refresh (30 seconds for resolution and, by default, for the
+catalog: `CP_CATALOG_CACHE_TTL_SECS`). Existing HTTP catalog cache directives are unchanged. As with deprecation
 notices, a failed lookup or the middleware's 250 ms timeout leaves a successful
 response unannotated.

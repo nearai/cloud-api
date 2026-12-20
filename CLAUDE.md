@@ -50,7 +50,7 @@ crates/
 └── inference_providers/  # inference backend abstraction (vLLM and attested providers)
 ```
 
-The layering rules and the existing seams to extend are in `.claude/rules/architecture.md`. Diagrams and flows: `docs/architecture/c4-diagrams.md`.
+The layering rules and the existing seams to extend are in `.claude/rules/architecture.md`.
 
 ### Multi-tenancy
 
@@ -106,7 +106,7 @@ A client that goes away after the provider was sent its request is billed for wh
 
 ### Model discovery
 
-A discovery server is polled (every 5 minutes by default). `GET /models` returns models and their endpoints, and the provider pool updates dynamically, so there are no hardcoded models: capacity scales as servers are added or removed and failed providers drop out. New requests are balanced round-robin; conversations use sticky routing.
+The model catalog is read from cloud-platform, and each catalog row carries the inference URL of its backend. The provider pool refreshes from it (`EXTERNAL_PROVIDER_REFRESH_INTERVAL`, 300 s by default), so there are no hardcoded models and failed providers drop out. New requests are balanced round-robin; conversations use sticky routing.
 
 ### Configuration
 
@@ -143,4 +143,4 @@ The list in `crates/api/src/openapi_deprecation.rs` marks operations as `depreca
 
 - **vLLM integration tests fail**: set `VLLM_BASE_URL` (and `VLLM_API_KEY` if needed) and check the model is served.
 - **Server won't start**: check required variables in `env.example`, then the startup logs for the specific error.
-- **Model discovery not working**: check `MODEL_DISCOVERY_SERVER_URL` is reachable, `MODEL_DISCOVERY_API_KEY` is correct, and the response matches the expected schema.
+- **Model discovery not working**: check `CLOUD_PLATFORM_URL` is reachable, the catalog has a row for the model, and `INFERENCE_API_KEY` is correct.

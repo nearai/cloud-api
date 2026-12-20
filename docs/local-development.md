@@ -65,14 +65,15 @@ are served by cloud-platform; here they answer `410 Gone`. Nothing under
 This sequence makes an inference request with an API key. It assumes
 `make dev` is running.
 
-API keys are created in cloud-platform. A local database has no route that
-creates one: insert the organization, workspace and key rows with SQL (the key
-is stored as its SHA-256 hash; `crates/api/tests/common/seeding.rs` shows the
-rows the tests write) and export the plaintext key:
+API keys are issued by cloud-platform. Point `CLOUD_PLATFORM_URL` and
+`CLOUD_PLATFORM_API_KEY_FILE` at a cloud-platform you can reach, create a key
+there, and export it. The server has no mock mode: the mock cloud-platform in
+`crates/api/tests/mock_cp/` runs only inside the end-to-end tests
+(`cargo nextest run -p api --test e2e_mock_cp`).
 
 ```bash
 BASE=http://localhost:3000
-API_KEY=sk-...   # the plaintext key whose hash you inserted
+API_KEY=sk-...   # a key issued by cloud-platform
 echo "api_key=$API_KEY"
 
 # 1. List models visible to that workspace (note: empty until backends
@@ -91,18 +92,12 @@ curl -s "$BASE/v1/chat/completions" \
   }' | jq .
 ```
 
-> New API keys can take up to 10 seconds to be picked up by the
-> in-memory cache. If step 1 returns 401, retry after a short pause.
-
 ## 5. Wiring up inference backends
 
 cloud-api itself doesn't run vLLM/SGLang — it loads its model catalog from
 cloud-platform and forwards requests to the inference URL each catalog row
-carries. The legacy discovery-server path was removed in
-PR #513, so `MODEL_DISCOVERY_SERVER_URL` / `MODEL_DISCOVERY_REFRESH_INTERVAL`
-in `env.example` are **no-ops** today; only `INFERENCE_API_KEY` (a.k.a.
-`MODEL_DISCOVERY_API_KEY`) is read, as the bearer token forwarded to
-the inference URL.
+carries. `INFERENCE_API_KEY` (or `MODEL_DISCOVERY_API_KEY`) is the bearer
+token forwarded to the inference URL.
 
 Attested backends must serve `GET /v1/attestation/report` without
 authentication. cloud-api fetches the report before it has checked the
@@ -244,9 +239,6 @@ Responses itself rejects conversation linkage, response history, and file
 input. The `/v1/files` endpoints are not registered and answer `404`.
 
 ## 7. Troubleshooting
-
-**401 on API-key endpoints right after creating the key**
-The API key cache refreshes asynchronously. Wait ~10 seconds and retry.
 
 **`/v1/models` returns an empty list**
 No backends are wired up — see §5. Bump `LOG_LEVEL=debug` to see

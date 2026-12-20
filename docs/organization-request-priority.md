@@ -13,8 +13,7 @@ separately from organization JSON settings and omitted from customer-facing resp
 
 ## Request behavior
 
-Authentication loads the priority with the organization, without another database
-lookup or priority cache. The next authenticated request sees a committed update;
+Cloud API reads the priority from cloud-platform's admission answer for the request, without a priority cache. The next authenticated request sees a committed update;
 already-running requests, their tool iterations, and background title generation
 retain the priority captured when the request began.
 
@@ -32,8 +31,7 @@ into provider JSON and is not sent in external-provider headers. OpenAI
 Enforcement requires a trusted Cloud API backend token and an inference proxy
 that supports the priority header, plus enabled engine priority scheduling.
 Direct customer API-key calls to inference-proxy retain their existing priority.
-This migration does not assign priorities to individual organizations or change
-gateway or engine configuration.
+Setting a priority does not change gateway or engine configuration.
 
 ## Tests
 
@@ -43,11 +41,6 @@ the provider, that client-sent priority values are ignored, and that concurrent 
 different organizations keep their own priority.
 
 ## Rollout validation
-
-Apply the additive schema change before the new server handles requests. cloud-platform
-owns it, and the deploy's `cloud-platform migrate` step applies it; cloud-api does not migrate
-at startup. Old servers remain compatible with the added
-column; use a schema-preserving application rollback if needed.
 
 Before production rollout, validate the new Cloud API build against staging CVM
 proxies and priority-enabled SGLang: read/write a synthetic org's priority, verify

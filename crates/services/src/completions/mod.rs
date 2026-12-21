@@ -3184,7 +3184,6 @@ mod tests {
         impl Stream<Item = Result<SSEEvent, inference_providers::CompletionError>> + Unpin,
     > {
         let now = Instant::now();
-        let installed = crate::usage_sink::test_support::install_sink(1);
         InterceptStream {
             inner: stream::iter(events),
             attestation_service: Arc::new(MockAttestationService),
@@ -3217,7 +3216,7 @@ mod tests {
             is_e2ee_v4: false,
             v4_saw_end: false,
             v4_saw_abort: false,
-            usage_ticket: crate::usage_sink::test_support::test_ticket(&installed),
+            usage_ticket: crate::usage_sink::test_support::unattached_ticket(),
             model_name: "test-model".to_string(),
             last_finish_reason: None,
             last_error: None,
@@ -4439,7 +4438,6 @@ mod tests {
         let metric_tags = CompletionServiceImpl::create_metric_tags("test-model");
 
         let now = Instant::now();
-        let installed = crate::usage_sink::test_support::install_sink(1);
         let mut intercept_stream = InterceptStream {
             inner: stream,
             attestation_service,
@@ -4472,7 +4470,7 @@ mod tests {
             is_e2ee_v4: false,
             v4_saw_end: false,
             v4_saw_abort: false,
-            usage_ticket: crate::usage_sink::test_support::test_ticket(&installed),
+            usage_ticket: crate::usage_sink::test_support::unattached_ticket(),
             model_name: "test-model".to_string(),
             last_finish_reason: None,
             last_error: None,
@@ -4998,7 +4996,6 @@ mod tests {
             let stream =
                 stream::iter::<Vec<Result<SSEEvent, inference_providers::CompletionError>>>(vec![]);
 
-            let installed = crate::usage_sink::test_support::install_sink(1);
             let _intercept_stream = InterceptStream {
                 inner: stream,
                 attestation_service,
@@ -5031,7 +5028,7 @@ mod tests {
                 is_e2ee_v4: false,
                 v4_saw_end: false,
                 v4_saw_abort: false,
-                usage_ticket: crate::usage_sink::test_support::test_ticket(&installed),
+                usage_ticket: crate::usage_sink::test_support::unattached_ticket(),
                 model_name: "test-model".to_string(),
                 last_finish_reason: None,
                 last_error: None,

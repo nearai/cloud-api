@@ -276,3 +276,22 @@ pub(crate) fn test_ticket(installed: &Installed) -> UsageTicket {
     usage.mark_dispatched();
     UsageTicket(usage)
 }
+
+/// A ticket of a request whose destination is a private in-memory sink that is never
+/// installed: for a test that does not look at what is published, and so neither takes the
+/// install lock nor can deadlock one that does.
+pub(crate) fn unattached_ticket() -> UsageTicket {
+    let sink = Arc::new(MemorySink::default());
+    let router = Arc::new(UsageSinkRouter::new(
+        test_config(1),
+        sink.clone(),
+        sink,
+        Arc::new(CapturingMetricsService::new()),
+    ));
+    let usage = RequestUsage::new(
+        router,
+        facts(1, 0, cloud_platform_events::registry::Tier::Headroom),
+    );
+    usage.mark_dispatched();
+    UsageTicket(usage)
+}

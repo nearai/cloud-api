@@ -97,7 +97,7 @@ pub(super) fn completion_request(model: &str) -> ports::CompletionRequest {
         metadata: None,
         store: None,
         body_hash: "test-body-hash".to_string(),
-        usage: None,
+        usage: Some(crate::usage_sink::test_support::unattached_ticket()),
         skip_provider_chat_signature: true,
         original_request: None,
         raw_body: None,

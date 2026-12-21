@@ -29,6 +29,7 @@ subscriber are process-wide, and nextest gives each test its own process.
 | `cancelled.rs` | A client that goes away is billed: a non-streaming cancel at the provider's usage (and the cancel/completion race), the same cancel when the provider fails (the admission estimate), a pre-first-byte cancel, a connection closed mid-stream. One final each, counted by `cancelled_billed`. |
 | `usage_events.rs` | Event shape and emission, a refusing queue, the serving provider's tier. |
 | `usage_routes.rs` | Every metered route publishes one message under the id it returns and makes one admission call. |
+| `refused_without_ticket.rs` | With the usage destination removed after startup, every metered route family answers 500 before any provider is called (a control pass with the destination installed shows each reaches the provider). |
 | `billing_records.rs` | The unit and id of each non-chat route's message, retry or fail-closed on a refused message, the zero-unit 502, the auto-redact charge, System One. |
 | `privacy_settlement.rs` | Error mapping and billed tokens of privacy classify and redact. |
 | `internal_usage.rs` | `POST /v1/internal/usage`: service token, body validation, the published record and a failed publish. |

@@ -282,6 +282,12 @@ pub async fn rerank(
             .then(|| body_hash.body_bytes.clone()),
     };
 
+    // Taken before the provider is called: a request without one is refused.
+    let usage_ticket = match require_usage_ticket(organization_id) {
+        Ok(ticket) => ticket,
+        Err(response) => return response,
+    };
+
     // Call completion service which handles concurrent request limiting
     // Each organization has a per-model concurrent request limit (default: 64 concurrent requests).
     // This prevents resource exhaustion and ensures fair usage. Returns 429 if limit exceeded.
@@ -354,10 +360,7 @@ pub async fn rerank(
                 Err(response) => return *response,
             };
 
-            let usage_ticket = services::usage_sink::ticket();
-            let inference_id = usage_ticket
-                .as_ref()
-                .map_or_else(uuid::Uuid::new_v4, |ticket| ticket.request_id());
+            let inference_id = usage_ticket.request_id();
             let usage_request = services::usage::RecordUsageServiceRequest {
                 input_tokens: token_count,
                 inference_id: Some(inference_id),

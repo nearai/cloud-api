@@ -177,17 +177,6 @@ impl NativeUsage {
         saturating_token_count(self.cache_creation_input_tokens)
             .min(input_tokens.saturating_sub(self.cache_read_tokens_for_billing()))
     }
-
-    /// Usage-record key: the same deterministic hash of the provider message
-    /// id that the OpenAI-compatible plane stores. The `inference-id` response
-    /// header is the request id, not this key. `None` when the upstream
-    /// response carried no id (the usage record then falls back to a random
-    /// UUID so the row still exists, but it is not client-correlatable).
-    fn inference_id(&self) -> Option<Uuid> {
-        self.provider_request_id
-            .as_deref()
-            .map(services::usage::database_row_id)
-    }
 }
 
 #[derive(Clone)]
@@ -199,8 +188,8 @@ struct NativeBillingContext {
     inference_type: InferenceType,
     provider_attribution: ProviderAttribution,
     cache_write_cost_per_token: i64,
-    /// The admitted request's usage, when it goes to the usage destination.
-    usage_ticket: Option<services::usage_sink::UsageTicket>,
+    /// The admitted request's usage.
+    usage_ticket: services::usage_sink::UsageTicket,
     /// Canonical name of the model that served the request.
     model_name: String,
 }
@@ -409,13 +398,9 @@ fn spawn_native_usage_recording(
     stop_reason: StopReason,
 ) {
     let task_handle = handle.clone();
-    // A record published to the queue keeps the stream cap of the chat path, so its
-    // attempts are not cut short; a database write keeps its short one.
-    let cap = if context.usage_ticket.is_some() {
-        Duration::from_secs(30)
-    } else {
-        Duration::from_secs(2)
-    };
+    // The stream cap of the chat path, so the record's attempts are not cut short.
+    let cap = Duration::from_secs(30);
+    let timeout_ticket = context.usage_ticket.clone();
     // Counted from now, so a shutdown drain waits for it even before the thread starts.
     let tracked = services::detached::track(async move {
         match tokio::time::timeout(cap, record_native_usage(context, usage, stop_reason)).await {
@@ -427,7 +412,7 @@ fn spawn_native_usage_recording(
                 );
             }
             Err(_) => {
-                services::usage_sink::count_unpublished("write_timeout");
+                timeout_ticket.count_unpublished("write_timeout");
                 tracing::error!("Timed out recording native Anthropic stream usage");
             }
         }
@@ -649,6 +634,24 @@ async fn handle_request(
         }
     };
 
+    // The admitted request's usage, taken before the provider is called. Token counting
+    // has no billing seed and is never metered.
+    let billing_seed = match billing_seed {
+        Some(seed) => {
+            let Some(usage_ticket) =
+                services::usage_sink::require_ticket(api_key.organization.id.0)
+            else {
+                return anthropic_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "api_error",
+                    "Usage was not admitted",
+                );
+            };
+            Some((seed, usage_ticket))
+        }
+        None => None,
+    };
+
     let concurrent_slot = if endpoint == AnthropicRawEndpoint::Messages {
         match app_state
             .completion_service
@@ -703,7 +706,7 @@ async fn handle_request(
         }
     };
 
-    let billing = billing_seed.map(|seed| NativeBillingContext {
+    let billing = billing_seed.map(|(seed, usage_ticket)| NativeBillingContext {
         organization_id: api_key.organization.id.0,
         workspace_id: api_key.workspace.id.0,
         api_key_id: seed.api_key_id,
@@ -715,7 +718,7 @@ async fn handle_request(
         },
         provider_attribution: served.provider_attribution,
         cache_write_cost_per_token: seed.cache_write_cost_per_token,
-        usage_ticket: services::usage_sink::ticket(),
+        usage_ticket,
         model_name: model.model_name.clone(),
     });
 
@@ -1178,10 +1181,7 @@ async fn build_upstream_response(
             }
         };
         let reason = usage.stop_reason.clone().unwrap_or(StopReason::Incomplete);
-        let inference_id = billing
-            .as_ref()
-            .and_then(|b| b.usage_ticket.as_ref())
-            .map(|ticket| ticket.request_id());
+        let inference_id = billing.as_ref().map(|b| b.usage_ticket.request_id());
         let message_id = usage.provider_request_id.clone();
         let response_hash = signatures::body_hash(&bytes);
         // Once a full response has arrived, cancellation must not interrupt
@@ -1226,10 +1226,7 @@ async fn build_upstream_response(
         return response_from_bytes(status, upstream.headers, bytes, alias_from, inference_id);
     }
 
-    let request_usage_id = billing
-        .as_ref()
-        .and_then(|b| b.usage_ticket.as_ref())
-        .map(|ticket| ticket.request_id());
+    let request_usage_id = billing.as_ref().map(|b| b.usage_ticket.request_id());
     let mut inference_id = None;
     let body = if status.is_success() && endpoint == AnthropicRawEndpoint::Messages && stream {
         // Construct the billing-owning stream before the first await so a
@@ -1323,14 +1320,7 @@ async fn record_native_usage(
         return Ok(());
     }
 
-    // The request id when the usage goes to the usage destination; a process with none keys
-    // its database row by the provider message id (a random id when it has none).
-    let inference_id = context
-        .usage_ticket
-        .as_ref()
-        .map(|ticket| ticket.request_id())
-        .or_else(|| usage.inference_id())
-        .unwrap_or_else(Uuid::new_v4);
+    let inference_id = context.usage_ticket.request_id();
     let request = RecordUsageServiceRequest {
         input_tokens,
         output_tokens,
@@ -1903,19 +1893,16 @@ redact-thinking-2026-02-12";
             br#"{"id":"msg_1","usage":{"input_tokens":1,"output_tokens":1}}"#,
         )
         .unwrap();
-        assert_eq!(
-            usage.inference_id(),
-            Some(services::usage::database_row_id("msg_1"))
-        );
+        assert_eq!(usage.provider_request_id.as_deref(), Some("msg_1"));
 
         let no_id =
             parse_non_stream_usage(br#"{"usage":{"input_tokens":1,"output_tokens":1}}"#).unwrap();
-        assert_eq!(no_id.inference_id(), None);
+        assert_eq!(no_id.provider_request_id, None);
     }
 
     #[test]
     fn responses_expose_the_inference_id_header_when_known() {
-        let inference_id = services::usage::database_row_id("msg_header");
+        let inference_id = Uuid::now_v7();
         let response = response_from_bytes(
             StatusCode::OK,
             HeaderMap::new(),
@@ -1964,8 +1951,8 @@ redact-thinking-2026-02-12";
         stream.peek_message_id().await;
 
         assert_eq!(
-            stream.parser.usage.inference_id(),
-            Some(services::usage::database_row_id("msg_stream"))
+            stream.parser.usage.provider_request_id.as_deref(),
+            Some("msg_stream")
         );
         assert!(!stream.inner_done);
 
@@ -1994,7 +1981,7 @@ redact-thinking-2026-02-12";
         );
         stream.peek_message_id().await;
 
-        assert_eq!(stream.parser.usage.inference_id(), None);
+        assert_eq!(stream.parser.usage.provider_request_id, None);
         assert!(!stream.inner_done);
         assert_eq!(stream.prelude.len(), 1);
         assert_eq!(stream.prelude[0].as_ref().unwrap(), &preamble);
@@ -2122,7 +2109,8 @@ redact-thinking-2026-02-12";
         let usage_ticket = services::usage_sink::with_request_usage(admitted, async {
             services::usage_sink::ticket()
         })
-        .await;
+        .await
+        .expect("an installed destination admits the request");
         NativeBillingContext {
             organization_id,
             workspace_id,
@@ -2210,7 +2198,7 @@ redact-thinking-2026-02-12";
     async fn a_published_stream_records_under_its_request_id() {
         let usage_service = RecordingUsageService::new();
         let context = billing_context(&usage_service).await;
-        let request_id = context.usage_ticket.as_ref().unwrap().request_id();
+        let request_id = context.usage_ticket.request_id();
         let mut stream = usage_stream_over(
             vec![
                 Ok(Bytes::from_static(

@@ -258,6 +258,12 @@ pub async fn embeddings(
     let mut extra = std::collections::HashMap::new();
     insert_encryption_headers(&encryption_headers, &mut extra);
 
+    // Taken before the provider is called: a request without one is refused.
+    let usage_ticket = match require_usage_ticket(organization_id) {
+        Ok(ticket) => ticket,
+        Err(response) => return response,
+    };
+
     match app_state
         .completion_service
         .try_embeddings(
@@ -330,10 +336,7 @@ pub async fn embeddings(
                 Err(response) => return *response,
             };
 
-            let usage_ticket = services::usage_sink::ticket();
-            let inference_id = usage_ticket
-                .as_ref()
-                .map_or_else(uuid::Uuid::new_v4, |ticket| ticket.request_id());
+            let inference_id = usage_ticket.request_id();
             let usage_request = services::usage::RecordUsageServiceRequest {
                 input_tokens: token_count,
                 inference_id: Some(inference_id),

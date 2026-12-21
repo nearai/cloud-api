@@ -92,18 +92,6 @@ pub(crate) fn test_config(max_attempts: u32) -> UsageSinkConfig {
     }
 }
 
-/// Holds the install lock with no destination installed, for a test of the process with
-/// none.
-pub(crate) fn no_destination() -> NoDestination {
-    let guard = INSTALL_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    uninstall();
-    NoDestination { _guard: guard }
-}
-
-pub struct NoDestination {
-    _guard: std::sync::MutexGuard<'static, ()>,
-}
-
 /// Installs a [`MemorySink`] as both the topics and the spill queue.
 pub(crate) fn install_sink(max_attempts: u32) -> Installed {
     let guard = INSTALL_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
@@ -285,6 +273,25 @@ pub(crate) fn test_ticket(installed: &Installed) -> UsageTicket {
         facts(1, 0, cloud_platform_events::registry::Tier::Headroom),
     );
     // The request reached its provider, as every stream under test did.
+    usage.mark_dispatched();
+    UsageTicket(usage)
+}
+
+/// A ticket of a request whose destination is a private in-memory sink that is never
+/// installed: for a test that does not look at what is published, and so neither takes the
+/// install lock nor can deadlock one that does.
+pub(crate) fn unattached_ticket() -> UsageTicket {
+    let sink = Arc::new(MemorySink::default());
+    let router = Arc::new(UsageSinkRouter::new(
+        test_config(1),
+        sink.clone(),
+        sink,
+        Arc::new(CapturingMetricsService::new()),
+    ));
+    let usage = RequestUsage::new(
+        router,
+        facts(1, 0, cloud_platform_events::registry::Tier::Headroom),
+    );
     usage.mark_dispatched();
     UsageTicket(usage)
 }

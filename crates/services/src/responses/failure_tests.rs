@@ -205,6 +205,7 @@ async fn completion_rounds_record_billing_identity_and_detect_missing_usage() {
     let mut emitter = EventEmitter::new(tx);
 
     async fn run_round(
+        minted: Uuid,
         chunks: Vec<Result<inference_providers::SSEEvent, inference_providers::CompletionError>>,
         ctx: &mut ResponseStreamContext,
         emitter: &mut EventEmitter,
@@ -221,7 +222,7 @@ async fn completion_rounds_record_billing_identity_and_detect_missing_usage() {
                     > + Send,
             >,
         > = Box::pin(futures::stream::iter(chunks));
-        ctx.begin_completion();
+        ctx.begin_completion(minted);
         ResponseServiceImpl::process_completion_stream(
             &mut stream,
             emitter,
@@ -234,7 +235,9 @@ async fn completion_rounds_record_billing_identity_and_detect_missing_usage() {
         .unwrap()
     }
 
+    let (first_id, second_id) = (Uuid::new_v4(), Uuid::new_v4());
     let first = run_round(
+        first_id,
         vec![
             chunk("chatcmpl-round-1", json!({"content":"Hi"}), json!(null)),
             chunk(
@@ -250,17 +253,12 @@ async fn completion_rounds_record_billing_identity_and_detect_missing_usage() {
     )
     .await;
     assert!(!first.stream_error);
-    assert_eq!(
-        ctx.billing.billed_inference_ids(),
-        Ok(vec![crate::usage::database_row_id("chatcmpl-round-1")])
-    );
-    assert_eq!(
-        ctx.billing.first_inference_id(),
-        Some(crate::usage::database_row_id("chatcmpl-round-1"))
-    );
+    assert_eq!(ctx.billing.billed_inference_ids(), Ok(vec![first_id]));
+    assert_eq!(ctx.billing.first_inference_id(), Some(first_id));
 
     // A provider stream that ends cleanly but omits final usage.
     let second = run_round(
+        second_id,
         vec![chunk(
             "chatcmpl-round-2",
             json!({"content":" there"}),

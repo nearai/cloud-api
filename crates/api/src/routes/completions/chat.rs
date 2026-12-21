@@ -97,7 +97,6 @@ pub(crate) fn convert_chat_request_to_service(
         metadata: None,
         store: None,
         body_hash,
-        response_id: None, // Direct chat completions API calls don't have a response_id
         // The admitted request's usage, which the record is taken against.
         usage: services::usage_sink::ticket(),
         skip_provider_chat_signature: false,
@@ -317,6 +316,13 @@ pub(super) async fn chat_completions_inner(
     let e2ee_active = e2ee_requested(&encryption_headers);
     let include_stream_usage_in_response = chat_stream_include_usage_requested(&request);
 
+    // Taken before any inference (the auto-redact classify below is one too): a request
+    // without one is refused.
+    let usage_ticket = match require_usage_ticket(api_key.organization.id.0) {
+        Ok(ticket) => ticket,
+        Err(response) => return response,
+    };
+
     // The catalog reads below answer for the requested model before the
     // completion service has resolved it, so each one states who is asking.
     // For an unlisted model this organization may not use they find nothing,
@@ -485,8 +491,8 @@ pub(super) async fn chat_completions_inner(
         // The model lookup can reach the platform; it runs under this request's id.
         let caller_credential = services::caller_credential::current_caller_credential();
         let request_id = services::request_id::current_request_id();
-        // Taken here: the request's usage does not follow the spawn on its own.
-        let usage_ticket = services::usage_sink::ticket();
+        // The request's usage does not follow the spawn on its own.
+        let usage_ticket = usage_ticket.clone();
         tokio::spawn(services::detached::track(
             services::caller_credential::with_carried(caller_credential, request_id, async move {
                 if tokio::time::timeout(

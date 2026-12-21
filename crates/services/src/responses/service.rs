@@ -126,6 +126,13 @@ impl ResponseServiceImpl {
             .and_then(|_| request.validate_stateless())
             .map_err(errors::ResponseError::InvalidParams)?;
         let reasoning_effort = Self::parse_reasoning_effort(request.reasoning.as_ref())?;
+        // Refuse here, before the worker is spawned, so a request without a ticket gets the
+        // same 500 as every other metered route rather than a stream that fails.
+        if crate::usage_sink::require_ticket(organization_id).is_none() {
+            return Err(errors::ResponseError::InternalError(
+                "Usage was not admitted".to_string(),
+            ));
+        }
 
         // Reuse the lookup needed for image dispatch, but perform it before
         // starting the stream or tools so endpoint errors remain HTTP 400s.

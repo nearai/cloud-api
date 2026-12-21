@@ -55,6 +55,20 @@ async fn a_metered_request_without_a_ticket_is_refused_before_the_provider() {
             case.name
         );
     }
+    // A streamed response is refused the same way, before its stream starts.
+    let response = stack
+        .post(
+            &key,
+            "/v1/responses",
+            serde_json::json!({"model": crate::common::E2E_QWEN_MODEL_NAME, "input": "Hi", "stream": true, "max_output_tokens": 10}),
+        )
+        .await;
+    assert_eq!(
+        response.status_code(),
+        500,
+        "responses stream: {}",
+        response.text()
+    );
     stack.settled().await;
     assert_eq!(
         stack.provider.tracing_calls().len(),

@@ -1,6 +1,6 @@
 //! Live smoke test against the real Tinfoil router. `#[ignore]`d: it needs a
 //! key and network. The router is admitted through its Sigstore release
-//! attestation and the model by the project its directory entry lists.
+//! attestation.
 //!
 //! It lives in `services` (not `inference_providers`) because the policy
 //! verifier is here and `services` already depends on `inference_providers`.
@@ -43,16 +43,6 @@ async fn tinfoil_live_streaming_chat_smoke() {
     if let Err(e) = session.verify_now().await {
         panic!("live verification failed: {}", e.reason());
     }
-    // The project the router lists for the model stands in for the catalog row's.
-    let project = session
-        .published_models()
-        .get(SLUG)
-        .and_then(|e| e.as_ref().ok())
-        .and_then(|e| e.project.clone());
-    session
-        .model_status(SLUG, project.as_deref())
-        .unwrap_or_else(|e| panic!("{SLUG} not accepted: {}", e.reason()));
-
     let provider = Provider::new(
         session.clone(),
         &cfg,

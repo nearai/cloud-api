@@ -39,23 +39,6 @@ use crate::{
     ScoreParams, ScoreResponse, StreamingResult,
 };
 
-/// Most bytes of the router's other statements about a model that the
-/// attestation report carries.
-const PUBLISHED_UNCHECKED_MAX_BYTES: usize = 16 * 1024;
-
-/// The router's statements about a model that cloud-api did not check
-/// (`published_unchecked` in the report). Over [`PUBLISHED_UNCHECKED_MAX_BYTES`]
-/// of JSON the statements are not carried at all, and the report says so with
-/// `{"omitted": true, "bytes": <size>}`; a partial copy would be misleading.
-pub(super) fn published_unchecked(published: &serde_json::Map<String, Value>) -> Value {
-    let bytes = serde_json::to_vec(published).map_or(usize::MAX, |b| b.len());
-    if bytes > PUBLISHED_UNCHECKED_MAX_BYTES {
-        json!({"omitted": true, "bytes": bytes})
-    } else {
-        Value::Object(published.clone())
-    }
-}
-
 const CHAT_PATH: &str = "/v1/chat/completions";
 const UNSUPPORTED: &str =
     "operation not supported by the attested Tinfoil provider (chat completions only)";
@@ -470,7 +453,7 @@ impl InferenceProvider for Provider {
             "revision": entry.revision,
             "project_checked": true,
             "measurement_checked": false,
-            "published_unchecked": published_unchecked(&entry.published),
+            "published_unchecked": entry.published,
             "replicas": replicas,
         });
         m.insert("model_entry".into(), model_entry);

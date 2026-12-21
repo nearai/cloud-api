@@ -23,6 +23,10 @@ struct PinnedVerifier;
 
 #[async_trait::async_trait]
 impl ChutesInstanceVerifier for PinnedVerifier {
+    fn pins_generation(&self) -> u64 {
+        0
+    }
+
     async fn attest_instance(
         &self,
         evidence: &InstanceEvidence,

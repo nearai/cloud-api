@@ -42,6 +42,10 @@ pub struct VerifiedInstanceInfo {
 /// instance — never fall back to an unverified channel.
 #[async_trait]
 pub trait ChutesInstanceVerifier: Send + Sync {
+    /// Version of the pins the next `attest_instance` call reads. A verdict is only reusable
+    /// while this is unchanged; it must go up whenever the pins change.
+    fn pins_generation(&self) -> u64;
+
     async fn attest_instance(
         &self,
         evidence: &InstanceEvidence,

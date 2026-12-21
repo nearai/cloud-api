@@ -13,14 +13,12 @@ use tokio::time::Instant;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrustKind {
     Router,
-    Model,
 }
 
 impl TrustKind {
     pub fn as_str(self) -> &'static str {
         match self {
             TrustKind::Router => "router",
-            TrustKind::Model => "model",
         }
     }
 }
@@ -151,18 +149,18 @@ mod tests {
     async fn stale_clock_expires_and_frees_a_slot() {
         let t = TrustTimer::default();
         for i in 0..MAX_PENDING {
-            t.rejected(TrustKind::Model, &format!("s{i}@v"));
+            t.rejected(TrustKind::Router, &format!("s{i}@v"));
         }
-        t.rejected(TrustKind::Model, "full@v"); // ignored, set is full
+        t.rejected(TrustKind::Router, "full@v"); // ignored, set is full
         assert_eq!(t.lock().pending.len(), MAX_PENDING);
         tokio::time::advance(PENDING_TTL + Duration::from_secs(1)).await;
-        t.rejected(TrustKind::Model, "fresh@v"); // old clocks expire first
+        t.rejected(TrustKind::Router, "fresh@v"); // old clocks expire first
         assert_eq!(t.lock().pending.len(), 1);
         tokio::time::advance(Duration::from_secs(3)).await;
-        t.admitted(TrustKind::Model, "s0@v"); // expired: no sample
+        t.admitted(TrustKind::Router, "s0@v"); // expired: no sample
         assert!(t.take().is_empty());
-        t.admitted(TrustKind::Model, "fresh@v");
-        assert_eq!(t.take(), vec![(TrustKind::Model, 3.0)]);
+        t.admitted(TrustKind::Router, "fresh@v");
+        assert_eq!(t.take(), vec![(TrustKind::Router, 3.0)]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -180,33 +178,22 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn kinds_are_independent() {
-        let t = TrustTimer::default();
-        t.rejected(TrustKind::Model, "m@v1");
-        tokio::time::advance(Duration::from_secs(5)).await;
-        t.admitted(TrustKind::Router, "m@v1");
-        assert!(t.take().is_empty());
-        t.admitted(TrustKind::Model, "m@v1");
-        assert_eq!(t.take(), vec![(TrustKind::Model, 5.0)]);
-    }
-
-    #[tokio::test(start_paused = true)]
     async fn full_pending_set_ignores_new_keys() {
         let t = TrustTimer::default();
         for i in 0..(MAX_PENDING + 10) {
-            t.rejected(TrustKind::Model, &format!("s{i}@v"));
+            t.rejected(TrustKind::Router, &format!("s{i}@v"));
         }
         assert_eq!(t.lock().pending.len(), MAX_PENDING);
         tokio::time::advance(Duration::from_secs(7)).await;
         // The oldest is still being timed; keys past the bound never were.
-        t.admitted(TrustKind::Model, "s0@v");
-        assert_eq!(t.take(), vec![(TrustKind::Model, 7.0)]);
-        t.admitted(TrustKind::Model, &format!("s{}@v", MAX_PENDING + 9));
+        t.admitted(TrustKind::Router, "s0@v");
+        assert_eq!(t.take(), vec![(TrustKind::Router, 7.0)]);
+        t.admitted(TrustKind::Router, &format!("s{}@v", MAX_PENDING + 9));
         assert!(t.take().is_empty());
         // A freed slot admits a new key again.
-        t.rejected(TrustKind::Model, "late@v");
+        t.rejected(TrustKind::Router, "late@v");
         tokio::time::advance(Duration::from_secs(2)).await;
-        t.admitted(TrustKind::Model, "late@v");
-        assert_eq!(t.take(), vec![(TrustKind::Model, 2.0)]);
+        t.admitted(TrustKind::Router, "late@v");
+        assert_eq!(t.take(), vec![(TrustKind::Router, 2.0)]);
     }
 }

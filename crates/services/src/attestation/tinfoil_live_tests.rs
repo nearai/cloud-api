@@ -1,12 +1,12 @@
 //! Live smoke test against the real Tinfoil router. `#[ignore]`d: it needs a
-//! key and network, and it only passes while the router's current measurement
-//! is among the pins in `testdata/tinfoil/test_pins.json`.
+//! key and network. The router is admitted through its Sigstore release
+//! attestation.
 //!
 //! It lives in `services` (not `inference_providers`) because the policy
 //! verifier is here and `services` already depends on `inference_providers`.
 //!
 //! ```text
-//! TINFOIL_API_KEY_FILE=~/.config/tinfoil_api_key \
+//! TINFOIL_API_KEY_FILE=~/.config/tinfoil_api_key TINFOIL_MODEL_PROJECT=<project> \
 //!   cargo nextest run -p services --run-ignored only -E 'test(/tinfoil.*live/)'
 //! ```
 
@@ -17,13 +17,10 @@ use inference_providers::attested::tinfoil::{Config, Provider, TinfoilRouterSess
 use inference_providers::{ChatCompletionParams, InferenceProvider, StreamChunk};
 
 use super::tinfoil::TinfoilPolicyVerifier;
-use super::tinfoil_pins::TinfoilPins;
 use super::tinfoil_trust::TinfoilTrust;
 use crate::admin_settings::Versioned;
 
-/// The model the recorded test pins cover. `gpt-oss-120b` (the brief's choice)
-/// has no row in `test_pins.json` and pins must not be edited by hand, so the
-/// smoke test uses the one model the test pins do contain.
+/// The model the smoke test talks to.
 const SLUG: &str = "glm-5-3";
 
 #[tokio::test]
@@ -34,33 +31,27 @@ async fn tinfoil_live_streaming_chat_smoke() {
         .expect("read key file")
         .trim()
         .to_string();
-    let pins: TinfoilPins =
-        serde_json::from_str(include_str!("testdata/tinfoil/test_pins.json")).unwrap();
-    let verifier = Arc::new(TinfoilPolicyVerifier::new(
-        pins,
-        Arc::new(arc_swap::ArcSwap::from_pointee(Versioned {
+    let verifier = Arc::new(TinfoilPolicyVerifier::new(Arc::new(
+        arc_swap::ArcSwap::from_pointee(Versioned {
             version: 0,
             value: TinfoilTrust::default(),
-        })),
-    ));
+        }),
+    )));
     let cfg = Config::new(key, 120);
     let session = TinfoilRouterSession::new(cfg.clone(), verifier).expect("session");
 
-    // A mismatch here means the live router no longer matches the test pins
-    // (Tinfoil released); the reason is the failure message.
     if let Err(e) = session.verify_now().await {
         panic!("live verification failed: {}", e.reason());
     }
-    session
-        .model_status(SLUG)
-        .unwrap_or_else(|e| panic!("{SLUG} not pinned: {}", e.reason()));
-
+    // The catalog row's project for the model.
+    let project = std::env::var("TINFOIL_MODEL_PROJECT").expect("TINFOIL_MODEL_PROJECT");
     let provider = Provider::new(
         session.clone(),
         &cfg,
         SLUG.to_string(),
         format!("test/{SLUG}"),
-    );
+    )
+    .with_project(Some(project));
     let params: ChatCompletionParams = serde_json::from_value(serde_json::json!({
         "model": format!("test/{SLUG}"),
         "messages": [{"role": "user", "content": "Say OK"}],

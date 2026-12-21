@@ -334,7 +334,11 @@ pub fn default_runtime_config() -> Value {
 /// A runtime-configuration document. `settings` holds the entries to set; every registered
 /// key must have an entry, so the others are filled with an empty one (their defaults).
 pub fn runtime_config(version: u64, settings: Value, poll_secs: u64) -> Value {
-    let mut section = json!({"attested_3p": {}, "tinfoil_trust": {}});
+    let mut section = json!({
+        "attested_3p": {},
+        "tinfoil_trust": {},
+        "attested_3p_pins": {"chutes": {"families": []}},
+    });
     for (key, value) in settings.as_object().expect("settings is an object") {
         section[key] = value.clone();
     }
@@ -867,7 +871,7 @@ mod tests {
         );
         let doc: cp_client::runtime_config::RuntimeConfigDoc =
             serde_json::from_value(served).unwrap();
-        assert_eq!(doc.settings.len(), 2);
+        assert_eq!(doc.settings.len(), 3);
         assert!(doc.settings["attested_3p"]["disabled_sources"].is_array());
     }
 }

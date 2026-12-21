@@ -19,8 +19,8 @@ use arc_swap::ArcSwap;
 use super::config::{Config, Redirect, PROXY_REREAD, ROUTER_REVERIFY};
 use super::trust_timer::TrustKind;
 use super::verifier_port::{
-    validate_router_domain, AtcBundle, PinnedModel, ProxyDoc, TinfoilVerifier, TinfoilVerifyError,
-    VerifiedRouter,
+    validate_router_domain, AtcBundle, ProxyDoc, ProxyModelEntry, TinfoilVerifier,
+    TinfoilVerifyError, VerifiedRouter,
 };
 use crate::spki_verifier::{FingerprintState, SharedTlsRoots};
 
@@ -38,8 +38,10 @@ const PROXY_PATH: &str = "/.well-known/tinfoil-proxy";
 /// Result of the last successful verification.
 pub struct VerifiedState {
     pub router: VerifiedRouter,
-    /// Per published slug: pinned, or the reason it is closed.
-    pub models: BTreeMap<String, Result<PinnedModel, TinfoilVerifyError>>,
+    /// Per published slug: its directory entry, or the reason the entry is
+    /// closed (it did not parse). The project check is made per model, against
+    /// the catalog row, in [`TinfoilRouterSession::model_status`] and the provider.
+    pub models: BTreeMap<String, Result<ProxyModelEntry, TinfoilVerifyError>>,
     pub verified_at: Instant,
     /// Context window the router publishes per slug (`GET /v1/models`, fetched
     /// over the pinned client at verification). A slug missing here has no
@@ -249,17 +251,21 @@ impl TinfoilRouterSession {
         self.state.store(Arc::new(Some(s)));
     }
 
-    /// Pin status of one slug as of the last proxy read. `Fetch` means the router
-    /// is not currently verified; `UnknownModelMeasurement` means the router does
-    /// not publish the slug.
-    pub fn model_status(&self, slug: &str) -> Result<PinnedModel, TinfoilVerifyError> {
+    /// Status of one slug as of the last proxy read, against the registry
+    /// project its catalog row names. `Fetch` means the router is not currently
+    /// verified; `ModelNotPublished` means the router does not list the slug.
+    pub fn model_status(
+        &self,
+        slug: &str,
+        project: Option<&str>,
+    ) -> Result<ProxyModelEntry, TinfoilVerifyError> {
         match &**self.state.load() {
             None => Err(TinfoilVerifyError::Fetch),
-            Some(st) => st
-                .models
-                .get(slug)
-                .cloned()
-                .unwrap_or(Err(TinfoilVerifyError::UnknownModelMeasurement)),
+            Some(st) => match st.models.get(slug) {
+                None => Err(TinfoilVerifyError::ModelNotPublished),
+                Some(Err(e)) => Err(e.clone()),
+                Some(Ok(entry)) => entry.check_project(project).map(|()| entry.clone()),
+            },
         }
     }
 
@@ -294,62 +300,28 @@ impl TinfoilRouterSession {
         serde_json::from_slice(&bytes).map_err(|_| TinfoilVerifyError::Fetch)
     }
 
-    /// `check_model` per published slug; a slug whose directory entry did not
-    /// parse is closed on its own. A check may verify admin-pin Sigstore
-    /// bundles (CPU-bound, up to 32 on the first call after a trust change),
-    /// so the checks run off the async worker like `verify_router`. A
-    /// JoinError (the verifier panicked or was cancelled) closes every slug.
-    async fn check_models(
+    /// The published slugs: a parsed entry is kept for the per-model project
+    /// check; a slug whose entry did not parse is closed on its own.
+    fn read_models(
         &self,
-        doc: &ProxyDoc,
-    ) -> BTreeMap<String, Result<PinnedModel, TinfoilVerifyError>> {
-        let entries = doc.models.clone();
-        let verifier = Arc::clone(&self.verifier);
-        let checked = tokio::task::spawn_blocking(move || {
-            entries
-                .iter()
-                .map(|(slug, entry)| (slug.clone(), verifier.check_model(slug, entry)))
-                .collect::<BTreeMap<_, _>>()
-        })
-        .await;
-        let checked = checked.unwrap_or_else(|e| {
-            tracing::warn!(error = %e, "check_models task failed; closing all models");
-            doc.models
-                .keys()
-                .map(|slug| {
-                    (
-                        slug.clone(),
-                        Err(TinfoilVerifyError::Malformed {
-                            stage: "check_models_join",
-                        }),
-                    )
-                })
-                .collect()
-        });
-        let mut checked = checked;
-        for slug in &doc.malformed {
-            tracing::warn!(slug = %slug, "Tinfoil directory entry did not parse; closing that model");
-            checked.insert(
-                slug.clone(),
+        doc: ProxyDoc,
+    ) -> BTreeMap<String, Result<ProxyModelEntry, TinfoilVerifyError>> {
+        let mut models: BTreeMap<_, _> = doc.models.into_iter().map(|(s, e)| (s, Ok(e))).collect();
+        if !doc.malformed.is_empty() {
+            tracing::warn!(
+                count = doc.malformed.len(),
+                "Tinfoil directory entries did not parse; closing those models"
+            );
+        }
+        for slug in doc.malformed {
+            models.insert(
+                slug,
                 Err(TinfoilVerifyError::Malformed {
                     stage: "proxy_entry",
                 }),
             );
         }
-        for (slug, entry) in &doc.models {
-            {
-                match checked.get(slug) {
-                    Some(Ok(_)) => self
-                        .trust_timer
-                        .admitted(TrustKind::Model, &format!("{slug}@{}", entry.tag)),
-                    Some(Err(TinfoilVerifyError::UnknownModelMeasurement)) => self
-                        .trust_timer
-                        .rejected(TrustKind::Model, &format!("{slug}@{}", entry.tag)),
-                    _ => {}
-                }
-            }
-        }
-        checked
+        models
     }
 
     /// ATC -> `verify_router` -> pin SPKI -> proxy document (over the pinned
@@ -425,7 +397,7 @@ impl TinfoilRouterSession {
             &format!("{}{PROXY_PATH}", transport.base),
         )
         .await?;
-        let models = self.check_models(&doc).await;
+        let models = self.read_models(doc);
         // Published windows are best effort and never fail the verify. A failed
         // fetch keeps the last known windows so an oversized declared context
         // cannot start passing just because `/v1/models` is briefly down; only a
@@ -442,18 +414,9 @@ impl TinfoilRouterSession {
             router_tag = %router.tag,
             router_pin_source = router.source.as_str(),
             router_measurement = %router.measurement_hex,
-            pinned_models = models.values().filter(|m| m.is_ok()).count(),
             published_models = models.len(),
             "Tinfoil router verified"
         );
-        for (slug, m) in &models {
-            match m {
-                Ok(p) => {
-                    tracing::info!(slug = %slug, repo = %p.entry.repo, tag = %p.entry.tag, "Tinfoil model pinned")
-                }
-                Err(e) => tracing::warn!(slug = %slug, reason = e.reason(), "Tinfoil model closed"),
-            }
-        }
         self.state.store(Arc::new(Some(VerifiedState {
             router,
             models,
@@ -467,8 +430,7 @@ impl TinfoilRouterSession {
         Ok(())
     }
 
-    /// Re-read the router's model document and re-check every slug against the
-    /// pins. A fetch failure, or a session that is not verified, escalates to a
+    /// Re-read the router's model document. A fetch failure, or a session that is not verified, escalates to a
     /// full re-verification (which fails closed).
     pub async fn reread_proxy(&self) {
         let _guard = self.verify_lock.lock().await;
@@ -484,13 +446,7 @@ impl TinfoilRouterSession {
         .await;
         match doc {
             Ok(doc) => {
-                let models = self.check_models(&doc).await;
-                for (slug, m) in &models {
-                    let was_ok = cur.models.get(slug).is_some_and(|p| p.is_ok());
-                    if let (true, Err(e)) = (was_ok, m) {
-                        tracing::warn!(slug = %slug, reason = e.reason(), "Tinfoil model closed");
-                    }
-                }
+                let models = self.read_models(doc);
                 self.state.store(Arc::new(Some(VerifiedState {
                     router: cur.router.clone(),
                     models,

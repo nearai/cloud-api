@@ -50,7 +50,7 @@ jobs:
           df -h /
 
       - name: Log in to Docker registry
-        uses: docker/login-action@d0b8297dd55199249f38268efae35fcb03f75aab
+        uses: docker/login-action@be95718e9f639f05753fc571b0211d34cd48e08b
         with:
           registry: docker.io
           username: ${{ vars.DOCKER_REGISTRY_USER }}
@@ -121,7 +121,7 @@ jobs:
           df -h /
 
       - name: Log in to Docker registry
-        uses: docker/login-action@d0b8297dd55199249f38268efae35fcb03f75aab
+        uses: docker/login-action@be95718e9f639f05753fc571b0211d34cd48e08b
         with:
           registry: docker.io
           username: ${{ vars.DOCKER_REGISTRY_USER }}

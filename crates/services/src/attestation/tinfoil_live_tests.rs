@@ -6,7 +6,7 @@
 //! verifier is here and `services` already depends on `inference_providers`.
 //!
 //! ```text
-//! TINFOIL_API_KEY_FILE=~/.config/tinfoil_api_key \
+//! TINFOIL_API_KEY_FILE=~/.config/tinfoil_api_key TINFOIL_MODEL_PROJECT=<project> \
 //!   cargo nextest run -p services --run-ignored only -E 'test(/tinfoil.*live/)'
 //! ```
 
@@ -43,13 +43,15 @@ async fn tinfoil_live_streaming_chat_smoke() {
     if let Err(e) = session.verify_now().await {
         panic!("live verification failed: {}", e.reason());
     }
+    // The catalog row's project for the model.
+    let project = std::env::var("TINFOIL_MODEL_PROJECT").expect("TINFOIL_MODEL_PROJECT");
     let provider = Provider::new(
         session.clone(),
         &cfg,
         SLUG.to_string(),
         format!("test/{SLUG}"),
     )
-    .with_project(project);
+    .with_project(Some(project));
     let params: ChatCompletionParams = serde_json::from_value(serde_json::json!({
         "model": format!("test/{SLUG}"),
         "messages": [{"role": "user", "content": "Say OK"}],

@@ -7,49 +7,38 @@
 //! ```
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::time::Duration;
 
 use inference_providers::attested::chutes::attestation as transform;
 use inference_providers::attested::chutes::client::ChutesClient;
 use inference_providers::attested::chutes::evidence::PublicInstanceEvidence;
 use inference_providers::attested::chutes::report_data::PublicEvidenceVerifier;
-use inference_providers::attested::tinfoil::verifier_port::TinfoilVerifyError;
-use inference_providers::attested::tinfoil::{Config, TinfoilRouterSession};
 use serde_json::{json, Value};
 
 use super::attested_pins::{empty_pins_handle, fixture, AttestedPinsHandle, AttestedPinsKey};
 use super::chutes::{shared_stage_verifier, verify_gpu, verify_quote, ChutesVerifyError};
-use super::tinfoil::TinfoilPolicyVerifier;
-use super::tinfoil_trust::{TinfoilTrust, TinfoilTrustHandle, TinfoilTrustKey};
 use super::verification::AttestationVerifier;
-use crate::admin_settings::{AdminSettingsService, Versioned};
+use crate::admin_settings::AdminSettingsService;
 
-/// The runtime-config `settings` section the pins and trust keys read.
+/// The runtime-config `settings` section the pins key reads.
 struct Live {
     svc: AdminSettingsService,
     pins: AttestedPinsHandle,
-    trust: TinfoilTrustHandle,
 }
 
 impl Live {
     fn new() -> Self {
         let pins = empty_pins_handle();
-        let trust: TinfoilTrustHandle = Arc::new(arc_swap::ArcSwap::from_pointee(Versioned {
-            version: 0,
-            value: TinfoilTrust::fail_closed_initial(),
-        }));
         let svc = AdminSettingsService::builder()
             .register::<AttestedPinsKey>(pins.clone())
-            .register::<TinfoilTrustKey>(trust.clone())
             .build();
-        Self { svc, pins, trust }
+        Self { svc, pins }
     }
 
     /// Publish `pins` as one runtime-config refresh. The document must pass the
     /// same check the poller applies.
     fn refresh(&self, pins: Value) {
-        let doc = json!({"attested_3p_pins": pins, "tinfoil_trust": {"router_sigstore": true}});
+        let doc = json!({"attested_3p_pins": pins});
         let doc = doc.as_object().unwrap();
         assert_eq!(self.svc.check(doc), Ok(()), "the poller would refuse it");
         self.svc.apply(doc);

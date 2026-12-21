@@ -638,4 +638,3 @@ async fn router_time_to_trust_waits_for_session_publication() {
     assert_eq!(samples.len(), 1);
     assert_elapsed(samples[0], "router", 60.0);
 }
-

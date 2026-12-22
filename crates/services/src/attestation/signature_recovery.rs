@@ -6,10 +6,10 @@
 //! over one new verified connection to the backend that served the chat, each result
 //! delivered as it arrives. The task is the only writer. When everything is settled or
 //! the first fetches' deadline has passed it stores what has arrived in one call and
-//! reports to the caller; later arrivals are stored in one more call at the end. It
-//! does not hold the request's usage scope and is not tracked by `detached`, so
-//! neither the response nor shutdown waits for it, and dropping the caller does not
-//! cancel it.
+//! reports to the caller; each later arrival is stored at once. The response waits for
+//! the report, so it can also wait for the retry of a fetch that failed early, up to
+//! that deadline. The task does not hold the request's usage scope and is not tracked by
+//! `detached`: shutdown does not wait for it, and dropping the caller does not cancel it.
 
 use std::{sync::Arc, time::Duration};
 
@@ -282,7 +282,8 @@ impl Writer {
 impl AttestationService {
     /// Start the task that fetches and stores the signatures of `chat_id`. It owns the
     /// routing pin from here on; the receiver yields the report. `retry_index` is the
-    /// backend that holds the signatures, when the provider knows it.
+    /// backend that holds the signatures, when the provider knows it; without it nothing
+    /// is retried.
     pub(super) fn spawn_signature_store(
         &self,
         provider: Arc<dyn InferenceProvider + Send + Sync>,
@@ -335,7 +336,7 @@ impl AttestationService {
                 .map(|algo| first_fetch(provider.as_ref(), &chat_id, algo, deadline))
                 .collect();
             let (retry_tx, mut retry_rx) = mpsc::unbounded_channel();
-            let (mut retry_tx, mut retry_index) = (Some(retry_tx), retry_index);
+            let (mut retry_tx, mut retry_may_start) = (Some(retry_tx), true);
             let mut retry: BoxFuture<'static, ()> = Box::pin(std::future::pending());
             let (mut retry_live, mut retried_at, mut permit) = (false, None, None);
             // The first fetches end by their own deadline; without one, the task is bounded.
@@ -349,17 +350,24 @@ impl AttestationService {
                 let failed = slots
                     .iter()
                     .any(|(_, s)| !s.first_running && s.needs_retry());
-                if let Some(index) = retry_index.filter(|_| failed || retry_timer.is_elapsed()) {
-                    retry_index = None;
+                if retry_may_start && (failed || retry_timer.is_elapsed()) {
+                    retry_may_start = false;
                     let missing: Vec<&'static str> = slots
                         .iter()
                         .filter(|(_, s)| s.needs_retry())
                         .map(|(algo, _)| *algo)
                         .collect();
                     if !missing.is_empty() {
-                        match limit.clone().try_acquire_owned() {
-                            Err(_) => count_outcome(metrics.as_ref(), &env_tag, "skipped"),
-                            Ok(held) => {
+                        let start = match retry_index {
+                            None => Err("no_backend"),
+                            Some(index) => match limit.clone().try_acquire_owned() {
+                                Ok(held) => Ok((index, held)),
+                                Err(_) => Err("skipped"),
+                            },
+                        };
+                        match start {
+                            Err(outcome) => count_outcome(metrics.as_ref(), &env_tag, outcome),
+                            Ok((index, held)) => {
                                 permit = Some(held);
                                 let now = Instant::now();
                                 (retried_at, end) = (Some(now), now + SIGNATURE_RECOVERY_TIMEOUT);
@@ -385,7 +393,11 @@ impl AttestationService {
                         }
                     }
                 }
-                if slots.iter().all(|(_, s)| s.settled(retry_index.is_some())) {
+                // The caller has its report: an arrival does not wait for the others.
+                if report.is_none() {
+                    let _ = writer.store(&mut slots).await;
+                }
+                if slots.iter().all(|(_, s)| s.settled(retry_may_start)) {
                     break;
                 }
                 tokio::select! {
@@ -399,7 +411,7 @@ impl AttestationService {
                         }
                         slots.iter_mut().for_each(|(_, s)| s.retry_running = false);
                     }
-                    _ = &mut retry_timer, if retry_index.is_some() => {}
+                    _ = &mut retry_timer, if retry_may_start => {}
                     _ = &mut report_at, if report.is_some() => {
                         if let Some(tx) = report.take() {
                             writer.report(&mut slots, tx).await;
@@ -408,13 +420,10 @@ impl AttestationService {
                     _ = &mut hard => break,
                 }
             }
-            match report.take() {
-                Some(tx) => writer.report(&mut slots, tx).await,
-                None => {
-                    let _ = writer.store(&mut slots).await;
-                }
+            if let Some(tx) = report.take() {
+                writer.report(&mut slots, tx).await;
             }
-            // A retry that was wanted ends in one outcome.
+            // A retry that was started ends in one outcome.
             if let Some(retried_at) = retried_at {
                 let used_retry = slots.iter().any(|(_, s)| s.from_retry);
                 let outcome = if slots.iter().any(|(_, s)| s.signature.is_none()) {

@@ -14,7 +14,9 @@ use super::{
     chat_signature_lifecycle_tests::{lifecycle_service, owner, RecordingRepository},
     chat_signatures::PROVIDER_SIGNATURE_FETCH_TIMEOUT,
     ports::AttestationServiceTrait,
-    signature_recovery::{SIGNATURE_RECOVERY_TIMEOUT, SIGNATURE_RETRY_AFTER},
+    signature_recovery::{
+        MAX_CONCURRENT_SIGNATURE_RECOVERIES, SIGNATURE_RECOVERY_TIMEOUT, SIGNATURE_RETRY_AFTER,
+    },
     AttestationError, AttestationService, STREAM_SIGNATURE_STORE_TIMEOUT,
 };
 use crate::{
@@ -37,12 +39,15 @@ struct Setup {
 /// `pooled` and `recovery` script the fetches on the pooled and on a new connection;
 /// an algorithm that is not listed succeeds.
 async fn setup(pooled: Script<'_>, recovery: Script<'_>) -> Setup {
+    setup_on(Some(BACKEND_INDEX), pooled, recovery).await
+}
+
+async fn setup_on(index: Option<u64>, pooled: Script<'_>, recovery: Script<'_>) -> Setup {
     let pool = Arc::new(InferenceProviderPool::new(
         None,
         ExternalProvidersConfig::default(),
     ));
-    let provider =
-        Arc::new(MockProvider::new().with_signature_script(BACKEND_INDEX, pooled, recovery));
+    let provider = Arc::new(MockProvider::new().with_signature_script(index, pooled, recovery));
     pool.store_chat_id_mapping(CHAT.to_string(), provider.clone())
         .await;
     let repository = RecordingRepository::default();
@@ -217,7 +222,7 @@ async fn an_early_transport_failure_starts_the_retry_at_once() {
     assert_eq!(t.outcomes(), vec!["outcome:recovered".to_string()]);
 }
 
-/// Defect A: a first fetch that fails at the deadline while the retry still runs
+/// A first fetch that fails at the deadline while the retry still runs
 /// leaves the retry alone.
 #[tokio::test(start_paused = true)]
 async fn a_retry_answering_after_the_deadline_is_still_stored() {
@@ -239,7 +244,7 @@ async fn a_retry_answering_after_the_deadline_is_still_stored() {
     assert_eq!(t.repository.batch_sizes(), vec![1, 1]);
 }
 
-/// Defect B: a stalled algorithm does not hold back one that arrived.
+/// A stalled algorithm does not hold back one that arrived.
 #[tokio::test(start_paused = true)]
 async fn a_stalled_algorithm_does_not_hold_back_the_other() {
     use ScriptedFetch::*;
@@ -268,6 +273,30 @@ async fn a_stalled_algorithm_does_not_hold_back_the_other() {
     let logs = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
     assert!(logs.contains("timeout"), "{logs}");
     assert!(!logs.contains(CHAT) && !logs.contains("synthetic") && !logs.contains("http"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_arrival_after_the_report_is_stored_at_once() {
+    use ScriptedFetch::*;
+    // The retry starts at 1 s and answers one algorithm at 5 s, never the other.
+    let t = setup(
+        &[("ecdsa", Stall), ("ed25519", Stall)],
+        &[("ecdsa", Delay(4000)), ("ed25519", Stall)],
+    )
+    .await;
+
+    let (result, elapsed) = t.end_of_response().await;
+    assert!(result.is_err());
+    assert_eq!(elapsed, PROVIDER_SIGNATURE_FETCH_TIMEOUT);
+    assert!(t.stored_algos().is_empty());
+
+    tokio::time::sleep(SECOND + Duration::from_millis(10)).await;
+    assert_eq!(t.stored_algos(), vec!["ecdsa"]);
+    assert_eq!(t.released(), 0, "the retry still runs for the other");
+
+    settle(|| t.outcomes().len() == 1 && t.released() == 1).await;
+    assert_eq!(t.outcomes(), vec!["outcome:failed".to_string()]);
+    assert_eq!(t.repository.batch_sizes(), vec![1], "stored once");
 }
 
 #[tokio::test(start_paused = true)]
@@ -338,6 +367,37 @@ async fn over_the_cap_nothing_is_retried_and_the_result_is_todays() {
     settle(|| t.released() == 1).await;
     assert_eq!(t.outcomes(), vec!["outcome:skipped".to_string()]);
     tokio::time::sleep(Duration::from_secs(60)).await;
+    assert!(t.provider.new_connection_fetches().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn retries_at_once_are_capped() {
+    use ScriptedFetch::*;
+    let t = setup(&[("ecdsa", Stall)], &[("ecdsa", Delay(1000))]).await;
+    let stores = MAX_CONCURRENT_SIGNATURE_RECOVERIES + 1;
+
+    futures::future::join_all((0..stores).map(|_| t.end_of_response())).await;
+    settle(|| t.outcomes().len() == stores).await;
+    assert_eq!(MAX_CONCURRENT_SIGNATURE_RECOVERIES, 4);
+    assert_eq!(t.provider.new_connection_fetches().len(), 4);
+    let mut outcomes = t.outcomes();
+    outcomes.sort();
+    assert_eq!(
+        outcomes,
+        [vec!["outcome:recovered"; 4], vec!["outcome:skipped"]].concat()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn without_a_known_backend_nothing_is_retried() {
+    use ScriptedFetch::*;
+    let t = setup_on(None, &[("ecdsa", Stall)], &[]).await;
+
+    let (result, elapsed) = t.end_of_response().await;
+    assert!(result.is_err());
+    assert_eq!(elapsed, PROVIDER_SIGNATURE_FETCH_TIMEOUT);
+    assert_eq!(t.stored_algos(), vec!["ed25519"]);
+    assert_eq!(t.outcomes(), vec!["outcome:no_backend".to_string()]);
     assert!(t.provider.new_connection_fetches().is_empty());
 }
 

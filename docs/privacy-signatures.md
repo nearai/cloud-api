@@ -91,9 +91,9 @@ stored by the platform.
 One task per response fetches the provider's signatures and stores them. A fetch
 unanswered after 1 s, or failed in timeout or transport, starts one retry of the
 missing algorithms over a new verified connection to the backend that served it; an
-HTTP error is not retried. The response waits as before for what arrived; later
-arrivals are stored within 30 s of the retry's start. Retries are counted in
-`cloud_api.signature.recovery` (`recovered`, `unneeded`, `failed`, `skipped`).
+HTTP error is not retried. The response waits up to 4 s for both attempts; later
+arrivals are stored at once. Retries are counted in `cloud_api.signature.recovery`
+(`recovered`, `unneeded`, `failed`, `skipped`, `no_backend`).
 
 Metrics, all under `cloud_api.usage_sink.`: `signature_write_seconds`
 (histogram, label `outcome`), and `signature_write_outcome` (counter) with

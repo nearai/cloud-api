@@ -801,7 +801,7 @@ pub enum ScriptedFetch {
 }
 
 struct SignatureScript {
-    backend_index: u64,
+    backend_index: Option<u64>,
     pooled: std::collections::HashMap<&'static str, ScriptedFetch>,
     new_connection: std::collections::HashMap<&'static str, ScriptedFetch>,
     new_connection_fetches: std::sync::Mutex<Vec<(String, u64)>>,
@@ -909,12 +909,12 @@ impl MockProvider {
     /// An algorithm that is not listed succeeds.
     pub fn with_signature_script(
         mut self,
-        backend_index: u64,
+        backend_index: impl Into<Option<u64>>,
         pooled: &[(&'static str, ScriptedFetch)],
         new_connection: &[(&'static str, ScriptedFetch)],
     ) -> Self {
         self.signature_script = Some(Arc::new(SignatureScript {
-            backend_index,
+            backend_index: backend_index.into(),
             pooled: pooled.iter().copied().collect(),
             new_connection: new_connection.iter().copied().collect(),
             new_connection_fetches: std::sync::Mutex::new(Vec::new()),
@@ -2264,7 +2264,7 @@ impl crate::InferenceProvider for MockProvider {
     fn chat_signature_backend_index(&self, _chat_id: &str) -> Option<u64> {
         self.signature_script
             .as_ref()
-            .map(|script| script.backend_index)
+            .and_then(|script| script.backend_index)
     }
 
     async fn get_signatures_on_new_connection(

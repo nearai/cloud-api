@@ -215,11 +215,14 @@ impl InferenceProvider for ScriptedProvider {
     }
 }
 
+/// The caller's key and the request id in scope at a write.
+type Carried = (Option<String>, Option<uuid::Uuid>);
+
 /// A repository that notes the caller's key and request id in scope at each write.
 #[derive(Clone, Default)]
 struct CarryingRepository {
     inner: RecordingRepository,
-    carried: Arc<Mutex<Vec<(Option<String>, Option<uuid::Uuid>)>>>,
+    carried: Arc<Mutex<Vec<Carried>>>,
 }
 
 #[async_trait]

@@ -1,10 +1,11 @@
 //! One background retry of a provider signature fetch that timed out or failed in
 //! transport when the response ended.
 //!
-//! The retry runs on a new verified connection to the backend that served the chat.
-//! The task owns the routing pin from the moment it starts and releases it on every
-//! exit. It does not hold the request's usage scope, so the response and its usage
-//! are never delayed by it.
+//! The retry runs on one new verified connection to the backend that served the
+//! chat, for all the missing algorithms. The task owns the routing pin from the
+//! moment it starts and releases it on every exit. It does not hold the request's
+//! usage scope, so the response and its usage are never delayed by it, and it is
+//! not tracked by `detached`, so shutdown does not wait for it.
 
 use std::{sync::Arc, time::Duration};
 
@@ -14,11 +15,18 @@ use tokio::sync::Semaphore;
 use super::{chat_signatures::provider_tee_signature, AttestationService, SignatureOwner};
 use crate::metrics::consts::*;
 
-/// Total time the background retry may take.
+/// Total time the background retry may take, the signature write included.
 pub(super) const SIGNATURE_RECOVERY_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Recoveries that may run at once; past it a failed fetch is not retried.
-pub(super) const MAX_CONCURRENT_SIGNATURE_RECOVERIES: usize = 32;
+/// Reserve the final second of the retry for persisting fetched signatures, so a
+/// stalled fetch cannot drop one that arrived.
+pub(super) const SIGNATURE_RECOVERY_FETCH_TIMEOUT: Duration =
+    SIGNATURE_RECOVERY_TIMEOUT.saturating_sub(Duration::from_secs(1));
+
+/// Recoveries that may run at once; over it a failed fetch is not retried and
+/// counts as `skipped`. They take no provider verification permit, so this is the
+/// only bound on the work.
+pub(super) const MAX_CONCURRENT_SIGNATURE_RECOVERIES: usize = 16;
 
 pub(super) fn new_limit() -> Arc<Semaphore> {
     Arc::new(Semaphore::new(MAX_CONCURRENT_SIGNATURE_RECOVERIES))
@@ -84,15 +92,8 @@ impl AttestationService {
         backend_index: Option<u64>,
         algorithms: Vec<&'static str>,
     ) -> bool {
-        let count_outcome = |metrics: &dyn crate::metrics::MetricsServiceTrait, outcome: &str| {
-            metrics.record_count(
-                METRIC_SIGNATURE_RECOVERY,
-                1,
-                &[&format!("{TAG_OUTCOME}:{outcome}")],
-            );
-        };
+        // A provider without a backend index has nothing to recover from.
         let Some(backend_index) = backend_index else {
-            count_outcome(self.metrics_service.as_ref(), "skipped");
             return false;
         };
         let Ok(permit) = self.signature_recovery.clone().try_acquire_owned() else {
@@ -110,88 +111,88 @@ impl AttestationService {
         // What the signature write needs: the caller's key and the request's id.
         let credential = crate::caller_credential::current_caller_credential();
         let request_id = crate::request_id::current_request_id();
-        tokio::spawn(crate::detached::track(
-            crate::caller_credential::with_carried(
-                credential,
-                request_id,
-                inference_providers::tracing_context::scoped(async move {
-                    let _permit = permit;
-                    let _pin = pin;
-                    let attempt = async {
-                        let fetched = futures::future::join_all(algorithms.iter().map(|algo| {
-                            let provider = provider.clone();
-                            let chat_id = chat_id.clone();
-                            async move {
-                                let result = provider
-                                    .get_signature_on_new_connection(
-                                        &chat_id,
-                                        Some(algo.to_string()),
-                                        backend_index,
-                                    )
-                                    .await;
-                                (*algo, result)
-                            }
-                        }))
+        // Not `detached::track`: shutdown waits for tracked tasks to drain usage
+        // records, and a pending recovery is not one.
+        tokio::spawn(crate::caller_credential::with_carried(
+            credential,
+            request_id,
+            inference_providers::tracing_context::scoped(async move {
+                let _permit = permit;
+                let _pin = pin;
+                let attempt = async {
+                    let deadline = tokio::time::Instant::now() + SIGNATURE_RECOVERY_FETCH_TIMEOUT;
+                    let fetched = provider
+                        .get_signatures_on_new_connection(
+                            &chat_id,
+                            &algorithms,
+                            backend_index,
+                            deadline,
+                        )
                         .await;
-                        let mut signatures = Vec::new();
-                        let mut complete = true;
-                        for (algo, result) in fetched {
-                            match result {
-                                Ok(signature)
-                                    if signature.signing_algo.eq_ignore_ascii_case(algo) =>
-                                {
-                                    signatures.push(provider_tee_signature(signature));
-                                }
-                                Ok(_) => {
-                                    complete = false;
-                                    tracing::error!(
-                                        signing_algo = algo,
-                                        error_kind = FetchFailure::Other.kind(),
-                                        "Signature recovery fetch returned another algorithm"
-                                    );
-                                }
-                                Err(error) => {
-                                    complete = false;
-                                    tracing::error!(
-                                        signing_algo = algo,
-                                        error_kind = FetchFailure::of(&error).kind(),
-                                        "Signature recovery fetch failed"
-                                    );
-                                }
+                    let mut signatures = Vec::new();
+                    let mut complete = true;
+                    for (algo, result) in algorithms.iter().zip(fetched) {
+                        match result {
+                            Ok(signature) if signature.signing_algo.eq_ignore_ascii_case(algo) => {
+                                signatures.push(provider_tee_signature(signature));
                             }
-                        }
-                        if !signatures.is_empty() {
-                            if let Err(error) = repository
-                                .add_chat_signatures(owner, &chat_id, signatures)
-                                .await
-                            {
+                            Ok(_) => {
                                 complete = false;
                                 tracing::error!(
-                                    organization_id = %owner.organization_id,
-                                    workspace_id = %owner.workspace_id,
-                                    error_kind = error.kind(),
-                                    "Failed to store recovered chat signatures"
+                                    signing_algo = algo,
+                                    error_kind = FetchFailure::Other.kind(),
+                                    "Signature recovery fetch returned another algorithm"
+                                );
+                            }
+                            Err(error) => {
+                                complete = false;
+                                tracing::error!(
+                                    signing_algo = algo,
+                                    error_kind = FetchFailure::of(&error).kind(),
+                                    "Signature recovery fetch failed"
                                 );
                             }
                         }
-                        complete
-                    };
-                    let outcome =
-                        match tokio::time::timeout(SIGNATURE_RECOVERY_TIMEOUT, attempt).await {
-                            Ok(true) => "recovered",
-                            Ok(false) => "failed",
-                            Err(_) => {
-                                tracing::error!(
-                                    error_kind = FetchFailure::Timeout.kind(),
-                                    "Signature recovery ran out of time"
-                                );
-                                "failed"
-                            }
-                        };
-                    count_outcome(metrics.as_ref(), outcome);
-                }),
-            ),
+                    }
+                    if !signatures.is_empty() {
+                        if let Err(error) = repository
+                            .add_chat_signatures(owner, &chat_id, signatures)
+                            .await
+                        {
+                            complete = false;
+                            tracing::error!(
+                                organization_id = %owner.organization_id,
+                                workspace_id = %owner.workspace_id,
+                                error_kind = error.kind(),
+                                "Failed to store recovered chat signatures"
+                            );
+                        }
+                    }
+                    complete
+                };
+                let outcome = match tokio::time::timeout(SIGNATURE_RECOVERY_TIMEOUT, attempt).await
+                {
+                    Ok(true) => "recovered",
+                    Ok(false) => "failed",
+                    Err(_) => {
+                        tracing::error!(
+                            error_kind = FetchFailure::Timeout.kind(),
+                            "Signature recovery ran out of time"
+                        );
+                        "failed"
+                    }
+                };
+                count_outcome(metrics.as_ref(), outcome);
+            }),
         ));
         true
     }
+}
+
+fn count_outcome(metrics: &dyn crate::metrics::MetricsServiceTrait, outcome: &str) {
+    metrics.record_count(
+        METRIC_SIGNATURE_RECOVERY,
+        1,
+        &[&format!("{TAG_OUTCOME}:{outcome}")],
+    );
 }

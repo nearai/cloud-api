@@ -2582,8 +2582,15 @@ impl InferenceProvider for Fleet {
         {
             Ok(Ok(client)) => client,
             Ok(Err(error)) => return signing_algos.iter().map(|_| Err(error.clone())).collect(),
-            Err(_) => return signing_algos.iter().map(|_| Err(deadline_error())).collect(),
+            Err(_) => {
+                return signing_algos
+                    .iter()
+                    .map(|_| Err(deadline_error()))
+                    .collect()
+            }
         };
+        // After a backend count change the index may name another verified
+        // backend, which ends as a 404 for this chat; accepted.
         let connection = SignatureConnection::New {
             index: backend_index,
             client,

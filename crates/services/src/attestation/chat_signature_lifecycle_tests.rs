@@ -58,6 +58,8 @@ fn other_owner() -> SignatureOwner {
 pub(super) struct RecordingRepository {
     stored: Arc<Mutex<Vec<StoredRow>>>,
     batch_sizes: Arc<Mutex<Vec<usize>>>,
+    /// The caller's key and the request id in scope at each batch write.
+    carried: Arc<Mutex<Vec<(Option<String>, Option<Uuid>)>>>,
 }
 
 impl RecordingRepository {
@@ -74,6 +76,10 @@ impl RecordingRepository {
 
     pub(super) fn batch_sizes(&self) -> Vec<usize> {
         self.batch_sizes.lock().unwrap().clone()
+    }
+
+    pub(super) fn carried(&self) -> Vec<(Option<String>, Option<Uuid>)> {
+        self.carried.lock().unwrap().clone()
     }
 
     /// Seed a row written before owners were recorded.
@@ -94,6 +100,10 @@ impl AttestationRepository for RecordingRepository {
         signatures: Vec<ChatSignature>,
     ) -> Result<(), AttestationError> {
         self.batch_sizes.lock().unwrap().push(signatures.len());
+        self.carried.lock().unwrap().push((
+            crate::caller_credential::current_caller_credential(),
+            crate::request_id::current_request_id(),
+        ));
         for signature in signatures {
             self.add_chat_signature(owner, chat_id, signature).await?;
         }

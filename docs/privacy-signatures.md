@@ -89,15 +89,10 @@ the request itself is not failed. A write that lands after its deadline is still
 stored by the platform.
 
 When the provider's signature fetch at the end of a response times out or fails
-in transport, the response ends as before and one background task fetches the
-missing algorithms again, once, on a new verified connection to the backend
-that served the response (30 s in total). It writes under the caller's key and
-releases the routing pin on every exit. A definitive HTTP error is not retried,
-and at most 32 recoveries run at once. A read before it finishes misses; a later
-read finds the signature. A restart loses a pending recovery. The outcome is
-counted in `cloud_api.signature.recovery` (`outcome:recovered`, `failed` or
-`skipped`), and the existing fetch failure log carries `error_kind` `timeout`,
-`transport`, `http_status` or `other`.
+in transport, one background task fetches the missing algorithms again, once,
+over one new verified connection to the backend that served it, and stores what
+arrives. A definitive HTTP error is not retried. The outcome is counted in
+`cloud_api.signature.recovery` (`recovered`, `failed`, `skipped`).
 
 Metrics, all under `cloud_api.usage_sink.`: `signature_write_seconds`
 (histogram, label `outcome`), and `signature_write_outcome` (counter) with

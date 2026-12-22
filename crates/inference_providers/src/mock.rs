@@ -2256,7 +2256,9 @@ impl crate::InferenceProvider for MockProvider {
     }
 
     fn chat_signature_backend_index(&self, _chat_id: &str) -> Option<u64> {
-        self.signature_script.as_ref().map(|script| script.backend_index)
+        self.signature_script
+            .as_ref()
+            .map(|script| script.backend_index)
     }
 
     async fn get_signatures_on_new_connection(
@@ -2269,7 +2271,11 @@ impl crate::InferenceProvider for MockProvider {
         let Some(script) = &self.signature_script else {
             return signing_algos
                 .iter()
-                .map(|_| Err(CompletionError::InvalidResponse("not supported".to_string())))
+                .map(|_| {
+                    Err(CompletionError::InvalidResponse(
+                        "not supported".to_string(),
+                    ))
+                })
                 .collect();
         };
         // One "connection" for the batch; each fetch has the deadline on its own.

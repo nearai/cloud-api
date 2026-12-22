@@ -19,7 +19,7 @@ pub const METRIC_VERIFICATION_FAILURE: &str = "cloud_api.verification.failure";
 pub const METRIC_VERIFICATION_DURATION: &str = "cloud_api.verification.duration";
 
 // Background recovery of a provider signature whose end-of-response fetch failed.
-// `outcome`: recovered | failed | skipped.
+// `outcome`: recovered | failed | skipped (over the concurrency cap).
 pub const METRIC_SIGNATURE_RECOVERY: &str = "cloud_api.signature.recovery";
 pub const TAG_OUTCOME: &str = "outcome";
 

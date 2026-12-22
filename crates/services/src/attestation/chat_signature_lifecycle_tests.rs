@@ -51,6 +51,9 @@ fn other_owner() -> SignatureOwner {
     }
 }
 
+/// The caller's key and the request id in scope at a write.
+pub(super) type Carried = (Option<String>, Option<Uuid>);
+
 /// Repository that records stored signatures and follows the database's owner
 /// rules: a row is keyed by id and algorithm, only its owner may replace it,
 /// and any caller can read it, including a row with no owner.
@@ -59,7 +62,7 @@ pub(super) struct RecordingRepository {
     stored: Arc<Mutex<Vec<StoredRow>>>,
     batch_sizes: Arc<Mutex<Vec<usize>>>,
     /// The caller's key and the request id in scope at each batch write.
-    carried: Arc<Mutex<Vec<(Option<String>, Option<Uuid>)>>>,
+    carried: Arc<Mutex<Vec<Carried>>>,
 }
 
 impl RecordingRepository {
@@ -78,7 +81,7 @@ impl RecordingRepository {
         self.batch_sizes.lock().unwrap().clone()
     }
 
-    pub(super) fn carried(&self) -> Vec<(Option<String>, Option<Uuid>)> {
+    pub(super) fn carried(&self) -> Vec<Carried> {
         self.carried.lock().unwrap().clone()
     }
 

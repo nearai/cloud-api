@@ -25,7 +25,6 @@ pub const TODAY_PER_REQUEST_CALLS: &[&str] = &[
     "POST /v1/admission/admit",
     "GET /v1/internal/catalog/model-lookup",
     "GET /v1/internal/catalog/models",
-    "GET /v1/internal/catalog/model-names",
     "GET /v1/internal/catalog/model-access",
 ];
 
@@ -575,18 +574,6 @@ impl MockCp {
             .respond_with(
                 ResponseTemplate::new(200)
                     .set_body_json(models.iter().map(|m| m.json()).collect::<Vec<_>>()),
-            )
-            .mount(&self.server)
-            .await;
-        Mock::given(method("GET"))
-            .and(path("/v1/internal/catalog/model-names"))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_json(
-                    models
-                        .iter()
-                        .map(|m| m.model_name.clone())
-                        .collect::<Vec<_>>(),
-                ),
             )
             .mount(&self.server)
             .await;

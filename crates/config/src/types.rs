@@ -88,7 +88,6 @@ pub struct ApiConfig {
     pub min_e2ee_version: u8,
     pub pq_access: PqAccess,
     pub logging: LoggingConfig,
-    pub dstack_client: DstackClientConfig,
     pub auth: AuthConfig,
     pub otlp: OtlpConfig,
     pub external_providers: ExternalProvidersConfig,
@@ -108,7 +107,6 @@ impl std::fmt::Debug for ApiConfig {
             min_e2ee_version,
             pq_access,
             logging,
-            dstack_client,
             auth,
             otlp,
             external_providers,
@@ -123,7 +121,6 @@ impl std::fmt::Debug for ApiConfig {
             .field("min_e2ee_version", min_e2ee_version)
             .field("pq_enabled", &pq_access.enabled)
             .field("logging", logging)
-            .field("dstack_client", dstack_client)
             .field("auth", auth)
             .field("otlp", otlp)
             .field("external_providers", external_providers)
@@ -157,7 +154,6 @@ impl ApiConfig {
                 non_empty_env(MIN_E2EE_VERSION_ENV).as_deref(),
             )?,
             logging: LoggingConfig::from_env()?,
-            dstack_client: DstackClientConfig::from_env()?,
             auth,
             otlp: OtlpConfig::from_env()?,
             external_providers: ExternalProvidersConfig::from_env(),
@@ -309,9 +305,6 @@ impl LoggingConfig {
         if let Ok(level) = env::var("LOG_MODULE_SERVICES") {
             modules.insert("services".to_string(), level);
         }
-        if let Ok(level) = env::var("LOG_MODULE_DOMAIN") {
-            modules.insert("domain".to_string(), level);
-        }
 
         Ok(Self {
             level: env::var("LOG_LEVEL").unwrap_or_else(|_| "info".to_string()),
@@ -325,7 +318,6 @@ impl Default for LoggingConfig {
     fn default() -> Self {
         let mut modules = HashMap::new();
         modules.insert("api".to_string(), "debug".to_string());
-        modules.insert("domain".to_string(), "debug".to_string());
 
         Self {
             level: "info".to_string(),
@@ -333,29 +325,6 @@ impl Default for LoggingConfig {
             modules,
         }
     }
-}
-
-#[derive(Debug, Clone)]
-pub struct DstackClientConfig {
-    pub url: String,
-}
-
-impl DstackClientConfig {
-    /// Load from environment variables
-    pub fn from_env() -> Result<Self, String> {
-        Ok(Self {
-            url: env::var("DSTACK_CLIENT_URL")
-                .unwrap_or_else(|_| "http://localhost:8000".to_string()),
-        })
-    }
-}
-
-// Domain-specific configuration types that will be used by domain layer
-#[derive(Debug, Clone)]
-pub struct DomainConfig {
-    pub dstack_client: DstackClientConfig,
-    pub auth: AuthConfig,
-    pub external_providers: ExternalProvidersConfig,
 }
 
 // Authentication configuration
@@ -416,16 +385,6 @@ impl AuthConfig {
         Ok(Self {
             legacy_session_affinity_key,
         })
-    }
-}
-
-impl From<ApiConfig> for DomainConfig {
-    fn from(api_config: ApiConfig) -> Self {
-        Self {
-            dstack_client: api_config.dstack_client,
-            auth: api_config.auth,
-            external_providers: api_config.external_providers,
-        }
     }
 }
 
@@ -636,9 +595,6 @@ mod tests {
             min_e2ee_version: DEFAULT_MIN_E2EE_VERSION,
             pq_access: PqAccess::default(),
             logging: LoggingConfig::default(),
-            dstack_client: DstackClientConfig {
-                url: "http://localhost:8000".to_string(),
-            },
             auth: AuthConfig::default(),
             otlp: OtlpConfig {
                 endpoint: "http://localhost:4317".to_string(),

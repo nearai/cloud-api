@@ -74,10 +74,6 @@ impl ModelsRepository for SingleModelRepository {
     ) -> anyhow::Result<Option<ModelWithPricing>> {
         Ok((identifier == MODEL).then(catalog_model))
     }
-
-    async fn get_configured_model_names(&self) -> anyhow::Result<Vec<String>> {
-        Ok(vec![MODEL.to_string()])
-    }
 }
 
 fn catalog_model() -> ModelWithPricing {
@@ -142,10 +138,6 @@ impl ModelsRepository for RestrictedModelRepository {
         identifier: &str,
     ) -> anyhow::Result<Option<ModelWithPricing>> {
         Ok((identifier == MODEL).then(unlisted_catalog_model))
-    }
-
-    async fn get_configured_model_names(&self) -> anyhow::Result<Vec<String>> {
-        Ok(vec![MODEL.to_string()])
     }
 
     async fn organization_has_model_access(

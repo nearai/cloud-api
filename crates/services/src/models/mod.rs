@@ -11,15 +11,11 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use moka::future::Cache;
-pub use ports::{
-    ModelCaller, ModelInfo, ModelWithPricing, ModelsError, ModelsRepository, ModelsServiceTrait,
-    PlatformModel,
-};
+pub use ports::{ModelCaller, ModelWithPricing, ModelsError, ModelsRepository, ModelsServiceTrait};
 use tracing::warn;
 use uuid::Uuid;
 
 use crate::inference_provider_pool::{BackendModelMetadata, InferenceProviderPool};
-use crate::organization_model_filter::OrganizationModelFilterSource;
 
 /// TTL for the cached `/v1/model/list` response.
 ///
@@ -28,8 +24,7 @@ use crate::organization_model_filter::OrganizationModelFilterSource;
 /// also enriches catalog rows with backend-advertised context lengths, which
 /// requires outbound provider metadata calls. With ~34 models in the system,
 /// pagination is pointless and the result rarely changes, so we cache it
-/// in-process for a short window and invalidate explicitly on admin writes
-/// (see `invalidate_models_cache`).
+/// in-process for a short window.
 pub const MODELS_LIST_CACHE_TTL_SECS: u64 = 300;
 const BACKEND_MODEL_METADATA_FETCH_TIMEOUT_SECS: u64 = 5;
 
@@ -40,21 +35,14 @@ const MODELS_LIST_CACHE_CAPACITY: u64 = 1;
 /// Cache key used for the single model-list entry.
 const MODELS_LIST_CACHE_KEY: &str = "all";
 
-/// TTL backstop for the per-request model-resolve cache. Same-instance admin
-/// writes clear it via `invalidate_models_cache` (best-effort: a resolve that
-/// was in flight during the write can repopulate a stale entry, also bounded
-/// by this TTL, see `resolve_model_cached`); otherwise this bounds staleness for writes made through
-/// other instances.
+/// TTL of the per-request model-resolve cache. It bounds how long a change to
+/// the catalog or to a grant takes to apply.
 const MODEL_RESOLVE_CACHE_TTL_SECS: u64 = 30;
 const MODEL_RESOLVE_CACHE_CAPACITY: u64 = 1_000;
 
 /// Capacity of the grant cache: one small entry per (organization, unlisted
 /// model) pair that was asked for within the TTL.
 const MODEL_ACCESS_CACHE_CAPACITY: u64 = 10_000;
-
-/// Capacity of the organization filter cache: one entry per organization that
-/// asked for a model within the TTL.
-const MODEL_FILTER_CACHE_CAPACITY: u64 = 10_000;
 
 /// The caches behind `resolve_model_cached`. Cloning shares them. Owned by
 /// `ModelsServiceImpl` (which clears them on invalidation) and handed to the
@@ -67,45 +55,19 @@ const MODEL_FILTER_CACHE_CAPACITY: u64 = 10_000;
 ///   keyed by (organization id, model id). It holds both answers, so an
 ///   organization that keeps asking for a model it may not use does not reach
 ///   the database every time. Only unlisted models are ever looked up here.
-/// - `filters`: cache of each organization's `allowed_models` setting (see
-///   [`crate::organization_model_filter`]), keyed by organization id, read
-///   through `filter_source`. Without a source no organization has a filter.
 ///
-/// The caches share one TTL, so a grant, a revocation or a filter change made
-/// through another instance takes effect here within that time.
+/// The caches share one TTL, so a grant or a revocation made elsewhere takes
+/// effect here within that time.
 #[derive(Clone)]
 pub struct ModelResolveCache {
     models: Cache<String, ModelWithPricing>,
     access: Cache<(Uuid, Uuid), bool>,
-    filters: Cache<Uuid, Option<Arc<HashSet<String>>>>,
-    filter_source: Option<Arc<dyn OrganizationModelFilterSource>>,
 }
 
 impl ModelResolveCache {
-    /// Drop every cached model and every cached access decision.
-    pub fn invalidate_all(&self) {
-        self.models.invalidate_all();
-        self.access.invalidate_all();
-        self.filters.invalidate_all();
-    }
-
-    /// Drop the cached access decision for one organization and one model.
-    /// The cached models are kept: a grant does not change a model.
-    pub async fn invalidate_access(&self, organization_id: Uuid, model_id: Uuid) {
-        self.access.invalidate(&(organization_id, model_id)).await;
-    }
-
-    /// Drop the cached filter of one organization, after its settings changed.
-    pub async fn invalidate_organization_filter(&self, organization_id: Uuid) {
-        self.filters.invalidate(&organization_id).await;
-    }
-
-    /// The canonical names `organization_id` allows, `None` for every model.
-    /// Cached, both answers. A failed read is an error, never "no filter".
-    async fn organization_filter(
-        &self,
-        organization_id: Uuid,
-    ) -> Result<Option<Arc<HashSet<String>>>, anyhow::Error> {
+    /// The canonical names the organization allows, `None` for every model.
+    /// A request with no platform decision in scope is an error, never "no filter".
+    async fn organization_filter(&self) -> Result<Option<Arc<HashSet<String>>>, anyhow::Error> {
         // The platform's answer for this request, when the request carries one.
         if let Some(policy) = crate::request_policy::current_request_policy() {
             return Ok(policy.allowed_models.clone());
@@ -113,15 +75,7 @@ impl ModelResolveCache {
         if crate::request_policy::policy_missing("model_filter") {
             return Err(anyhow::anyhow!("no platform decision for this request"));
         }
-        let Some(source) = &self.filter_source else {
-            return Ok(None);
-        };
-        self.filters
-            .try_get_with(organization_id, async {
-                source.allowed_models(organization_id).await
-            })
-            .await
-            .map_err(|e: Arc<anyhow::Error>| anyhow::anyhow!("{e:#}"))
+        Ok(None)
     }
 }
 
@@ -139,11 +93,6 @@ pub fn model_resolve_cache_with_ttl(ttl: Duration) -> ModelResolveCache {
             .max_capacity(MODEL_ACCESS_CACHE_CAPACITY)
             .time_to_live(ttl)
             .build(),
-        filters: Cache::builder()
-            .max_capacity(MODEL_FILTER_CACHE_CAPACITY)
-            .time_to_live(ttl)
-            .build(),
-        filter_source: None,
     }
 }
 
@@ -166,12 +115,6 @@ enum ResolveMiss {
 /// into one repository read (moka single-flight). Only found models are cached;
 /// `None` is surfaced as an `Err` to moka so it is never stored and always
 /// re-reads, so a newly activated model works immediately.
-///
-/// Invalidation: `invalidate_all` only discards entries inserted before it, so a
-/// load already in flight when an admin write invalidates can still insert its
-/// pre-write value afterwards. That staleness is bounded by the TTL; moka has no
-/// built-in way to make an in-flight load respect invalidation. The same holds
-/// for a grant lookup in flight while a grant is made or revoked.
 pub async fn resolve_model_cached(
     cache: &ModelResolveCache,
     repository: &dyn ModelsRepository,
@@ -206,7 +149,7 @@ pub async fn resolve_model_cached(
 /// first: a model it does not list is closed to it. Then a listed model is
 /// open to every caller. An unlisted model is open to a trusted caller,
 /// closed to an anonymous one, and open to an organization only if it holds
-/// a grant (cached, both answers). The filter and the grant lookups are both
+/// a grant (cached, both answers). The grant lookups are
 /// cached for the TTL.
 ///
 /// A failed filter or grant lookup is an error, never an allow.
@@ -216,8 +159,8 @@ async fn caller_can_use_model(
     caller: ModelCaller,
     model: &ModelWithPricing,
 ) -> Result<bool, anyhow::Error> {
-    if let ModelCaller::Organization(organization_id) = caller {
-        if let Some(allowed) = cache.organization_filter(organization_id).await? {
+    if let ModelCaller::Organization(_) = caller {
+        if let Some(allowed) = cache.organization_filter().await? {
             if !allowed.contains(&model.model_name) {
                 return Ok(false);
             }
@@ -280,8 +223,7 @@ pub struct ModelsServiceImpl {
     /// sentinel since pagination has been dropped — there is only ever one
     /// list to serve.
     models_list_cache: Cache<&'static str, Arc<Vec<ModelWithPricing>>>,
-    /// Shared with the completion and attestation services; cleared by
-    /// `invalidate_models_cache`.
+    /// Shared with the completion and attestation services.
     model_resolve_cache: ModelResolveCache,
 }
 
@@ -300,17 +242,6 @@ impl ModelsServiceImpl {
             models_list_cache,
             model_resolve_cache: new_model_resolve_cache(),
         }
-    }
-
-    /// Apply each organization's `allowed_models` setting, read from
-    /// `source`. Call before [`Self::model_resolve_cache`] hands the cache to
-    /// another service: a clone taken earlier has no filters.
-    pub fn with_organization_model_filter(
-        mut self,
-        source: Arc<dyn OrganizationModelFilterSource>,
-    ) -> Self {
-        self.model_resolve_cache.filter_source = Some(source);
-        self
     }
 
     /// Handle to the resolve cache for the other services that resolve a
@@ -355,19 +286,6 @@ impl ModelsServiceImpl {
 
 #[async_trait]
 impl ModelsServiceTrait for ModelsServiceImpl {
-    async fn get_models(&self) -> Result<Vec<ModelInfo>, ModelsError> {
-        let names = self.inference_provider_pool.registered_model_names().await;
-        Ok(names
-            .into_iter()
-            .map(|name| ModelInfo {
-                created: 0,
-                id: name,
-                object: "model".to_string(),
-                owned_by: "system".to_string(),
-            })
-            .collect())
-    }
-
     async fn get_models_with_pricing(&self) -> Result<Vec<ModelWithPricing>, ModelsError> {
         let arc = self.cached_models().await?;
         Ok((*arc).clone())
@@ -470,30 +388,6 @@ impl ModelsServiceTrait for ModelsServiceImpl {
             }
         }
     }
-
-    async fn get_configured_model_names(&self) -> Result<Vec<String>, ModelsError> {
-        self.models_repository
-            .get_configured_model_names()
-            .await
-            .map_err(|e| ModelsError::InternalError(e.to_string()))
-    }
-
-    async fn invalidate_models_cache(&self) {
-        self.models_list_cache.invalidate_all();
-        self.model_resolve_cache.invalidate_all();
-    }
-
-    async fn invalidate_organization_model_filter(&self, organization_id: Uuid) {
-        self.model_resolve_cache
-            .invalidate_organization_filter(organization_id)
-            .await;
-    }
-
-    async fn invalidate_model_access(&self, organization_id: Uuid, model_id: Uuid) {
-        self.model_resolve_cache
-            .invalidate_access(organization_id, model_id)
-            .await;
-    }
 }
 
 #[cfg(test)]
@@ -555,13 +449,6 @@ mod tests {
                 .insert((organization_id, model_id));
         }
 
-        fn revoke(&self, organization_id: Uuid, model_id: Uuid) {
-            self.grants
-                .lock()
-                .unwrap()
-                .remove(&(organization_id, model_id));
-        }
-
         fn access_lookups(&self) -> usize {
             self.access_lookups.load(Ordering::SeqCst)
         }
@@ -587,10 +474,6 @@ mod tests {
         ) -> Result<Option<ModelWithPricing>, anyhow::Error> {
             self.resolves.fetch_add(1, Ordering::SeqCst);
             Ok(self.resolved_models.get(identifier).cloned())
-        }
-
-        async fn get_configured_model_names(&self) -> Result<Vec<String>, anyhow::Error> {
-            Ok(self.models_by_name.keys().cloned().collect())
         }
 
         async fn organization_has_model_access(
@@ -631,10 +514,6 @@ mod tests {
             identifier: &str,
         ) -> Result<Option<ModelWithPricing>, anyhow::Error> {
             Ok((identifier == self.0.model_name).then(|| self.0.clone()))
-        }
-
-        async fn get_configured_model_names(&self) -> Result<Vec<String>, anyhow::Error> {
-            Ok(vec![self.0.model_name.clone()])
         }
     }
 
@@ -972,7 +851,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_models_with_pricing_caches_backend_output_metadata_until_invalidation() {
+    async fn get_models_with_pricing_caches_backend_output_metadata() {
         let model_name = "test/model";
         let pool = Arc::new(InferenceProviderPool::new(
             None,
@@ -1007,11 +886,6 @@ mod tests {
         let cached = service.get_models_with_pricing().await.unwrap();
         assert_eq!(cached[0].context_length, 32_768);
         assert_eq!(cached[0].max_output_length, Some(4_096));
-
-        service.invalidate_models_cache().await;
-        let refreshed = service.get_models_with_pricing().await.unwrap();
-        assert_eq!(refreshed[0].context_length, 65_536);
-        assert_eq!(refreshed[0].max_output_length, Some(8_192));
     }
 
     #[tokio::test]
@@ -1258,7 +1132,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn access_decisions_are_cached_both_ways_and_cleared_by_invalidation() {
+    async fn access_decisions_are_cached_both_ways() {
         let (repository, service, unlisted_id) = access_fixture();
         let organization = Uuid::new_v4();
         let caller = ModelCaller::Organization(organization);
@@ -1275,86 +1149,19 @@ mod tests {
         }
         assert_eq!(repository.access_lookups(), 1);
 
-        // A grant written behind the cache's back is not seen...
+        // A grant written behind the cache's back is not seen.
         repository.grant(organization, unlisted_id);
-        assert!(!resolves().await);
-        assert_eq!(repository.access_lookups(), 1);
-        // ...until the cache is invalidated, as granting through the admin
-        // API does.
-        service.invalidate_models_cache().await;
         for _ in 0..3 {
-            assert!(resolves().await);
+            assert!(!resolves().await);
         }
-        assert_eq!(repository.access_lookups(), 2);
-
-        // The same for a revocation.
-        repository.revoke(organization, unlisted_id);
-        assert!(resolves().await);
-        service.invalidate_models_cache().await;
-        assert!(!resolves().await);
-        assert_eq!(repository.access_lookups(), 3);
+        assert_eq!(repository.access_lookups(), 1);
 
         // Decisions are per organization.
         assert!(service
             .resolve_and_get_model(UNLISTED, ModelCaller::Organization(Uuid::new_v4()))
             .await
             .is_err());
-        assert_eq!(repository.access_lookups(), 4);
-    }
-
-    /// A grant or a revocation changes one answer. Dropping it must not make
-    /// the service reload the model list (which asks every backend) or
-    /// resolve the model again, and must leave other organizations' answers
-    /// cached.
-    #[tokio::test]
-    async fn access_only_invalidation_drops_one_decision_and_keeps_the_model_caches() {
-        let (repository, service, unlisted_id) = access_fixture();
-        let organization = Uuid::new_v4();
-        let other = Uuid::new_v4();
-        let resolves_for = |organization: Uuid| {
-            let service = &service;
-            async move {
-                service
-                    .resolve_and_get_model(UNLISTED, ModelCaller::Organization(organization))
-                    .await
-                    .is_ok()
-            }
-        };
-
-        // Warm every cache: the list, the resolved model, both decisions.
-        service.get_models_with_pricing().await.unwrap();
-        assert!(!resolves_for(organization).await);
-        assert!(!resolves_for(other).await);
-        let reads = |repository: &StaticModelsRepository| {
-            (
-                repository.list_reads.load(Ordering::SeqCst),
-                repository.resolves.load(Ordering::SeqCst),
-                repository.access_lookups(),
-            )
-        };
-        assert_eq!(reads(&repository), (1, 1, 2));
-
-        // Both organizations get a grant, one decision is dropped.
-        repository.grant(organization, unlisted_id);
-        repository.grant(other, unlisted_id);
-        service
-            .invalidate_model_access(organization, unlisted_id)
-            .await;
-
-        // That organization's answer is read again...
-        assert!(resolves_for(organization).await);
-        // ...the other one's is still the cached refusal...
-        assert!(!resolves_for(other).await);
-        // ...and neither the list nor the model was read again.
-        service.get_models_with_pricing().await.unwrap();
-        assert_eq!(reads(&repository), (1, 1, 3));
-
-        // Dropping a decision that is not cached is harmless.
-        service
-            .invalidate_model_access(Uuid::new_v4(), unlisted_id)
-            .await;
-        assert!(resolves_for(organization).await);
-        assert_eq!(reads(&repository), (1, 1, 3));
+        assert_eq!(repository.access_lookups(), 2);
     }
 
     #[tokio::test]
@@ -1513,64 +1320,6 @@ mod tests {
         assert_eq!(resolved_alias.max_output_length, Some(1024));
     }
 
-    /// A filter source over a fixed map, counting its reads.
-    #[derive(Default)]
-    struct StaticFilters {
-        filters: Mutex<HashMap<Uuid, HashSet<String>>>,
-        fail: AtomicBool,
-        reads: AtomicUsize,
-    }
-
-    impl StaticFilters {
-        fn set(&self, organization_id: Uuid, names: &[&str]) {
-            self.filters.lock().unwrap().insert(
-                organization_id,
-                names.iter().map(|name| name.to_string()).collect(),
-            );
-        }
-
-        fn clear(&self, organization_id: Uuid) {
-            self.filters.lock().unwrap().remove(&organization_id);
-        }
-
-        fn reads(&self) -> usize {
-            self.reads.load(Ordering::SeqCst)
-        }
-    }
-
-    #[async_trait]
-    impl OrganizationModelFilterSource for StaticFilters {
-        async fn allowed_models(
-            &self,
-            organization_id: Uuid,
-        ) -> anyhow::Result<Option<Arc<HashSet<String>>>> {
-            self.reads.fetch_add(1, Ordering::SeqCst);
-            if self.fail.load(Ordering::SeqCst) {
-                anyhow::bail!("db down");
-            }
-            Ok(self
-                .filters
-                .lock()
-                .unwrap()
-                .get(&organization_id)
-                .cloned()
-                .map(Arc::new))
-        }
-    }
-
-    /// The access fixture with a filter source.
-    fn filtered_fixture() -> (
-        Arc<StaticModelsRepository>,
-        ModelsServiceImpl,
-        Uuid,
-        Arc<StaticFilters>,
-    ) {
-        let (repository, service, unlisted_id) = access_fixture();
-        let filters = Arc::new(StaticFilters::default());
-        let service = service.with_organization_model_filter(filters.clone());
-        (repository, service, unlisted_id, filters)
-    }
-
     fn not_found<T>(result: Result<T, ModelsError>) -> bool {
         matches!(result, Err(ModelsError::NotFound(_)))
     }
@@ -1578,136 +1327,47 @@ mod tests {
     #[tokio::test]
     async fn an_organization_filter_closes_every_model_it_does_not_list() {
         let organization = Uuid::new_v4();
-        let (repository, service, unlisted_id, filters) = filtered_fixture();
+        let (repository, service, unlisted_id) = access_fixture();
         let caller = ModelCaller::Organization(organization);
-        filters.set(organization, &[UNLISTED]);
         repository.grant(organization, unlisted_id);
+        let policy = Arc::new(crate::request_policy::RequestPolicy {
+            allowed_models: Some(Arc::new([UNLISTED.to_string()].into())),
+            ..Default::default()
+        });
 
-        // The listed model is not on the list: unknown, by every lookup.
-        assert!(not_found(
-            service.resolve_and_get_model(LISTED, caller).await
-        ));
-        assert!(not_found(service.get_model_by_name(LISTED, caller).await));
-        let listed = repository.models_by_name[LISTED].clone();
-        assert!(!service.caller_can_use_model(caller, &listed).await.unwrap());
-        assert_eq!(
-            service.resolve_alias_cached(UNLISTED_ALIAS, caller).await,
-            Some(UNLISTED.to_string())
-        );
-
-        // The granted unlisted model is on the list: open, alias included.
-        for identifier in [UNLISTED, UNLISTED_ALIAS] {
-            assert_eq!(
-                service
-                    .resolve_and_get_model(identifier, caller)
-                    .await
-                    .unwrap()
-                    .model_name,
-                UNLISTED,
-                "{identifier}"
-            );
-        }
-
-        // The filter only narrows: without the grant the unlisted model
-        // stays closed even though it is listed in the filter.
-        repository.revoke(organization, unlisted_id);
-        service
-            .invalidate_model_access(organization, unlisted_id)
-            .await;
-        assert!(not_found(
-            service.resolve_and_get_model(UNLISTED, caller).await
-        ));
-    }
-
-    #[tokio::test]
-    async fn a_filter_changes_nothing_for_other_callers() {
-        let filtered = Uuid::new_v4();
-        let (repository, service, unlisted_id, filters) = filtered_fixture();
-        filters.set(filtered, &[UNLISTED]);
-        let other = Uuid::new_v4();
-        repository.grant(other, unlisted_id);
-
-        for caller in [
-            ModelCaller::Anonymous,
-            ModelCaller::Organization(other),
-            ModelCaller::Trusted,
-        ] {
-            assert_eq!(
-                service
-                    .resolve_and_get_model(LISTED, caller)
-                    .await
-                    .unwrap()
-                    .model_name,
-                LISTED
-            );
-        }
-        // Listed models still cost no grant lookup.
-        assert_eq!(repository.access_lookups(), 0);
-        assert!(service
-            .resolve_and_get_model(UNLISTED, ModelCaller::Organization(other))
-            .await
-            .is_ok());
-        // Platform work for the filtered organization (`Trusted`) ignores it.
-        assert!(service
-            .resolve_and_get_model(LISTED, ModelCaller::Trusted)
-            .await
-            .is_ok());
-    }
-
-    #[tokio::test]
-    async fn a_filter_is_cached_and_its_invalidation_reaches_shared_caches() {
-        let organization = Uuid::new_v4();
-        let (repository, service, _, filters) = filtered_fixture();
-        let caller = ModelCaller::Organization(organization);
-        let shared = service.model_resolve_cache();
-        filters.set(organization, &[UNLISTED]);
-
-        for _ in 0..3 {
+        crate::request_policy::with_request_policy(policy, async {
+            // The listed model is not on the list: unknown, by every lookup.
             assert!(not_found(
                 service.resolve_and_get_model(LISTED, caller).await
             ));
-        }
-        assert!(
-            resolve_model_cached(&shared, repository.as_ref(), LISTED, caller)
-                .await
-                .unwrap()
-                .is_none()
-        );
-        assert_eq!(filters.reads(), 1, "one read, then the cached answer");
+            assert!(not_found(service.get_model_by_name(LISTED, caller).await));
+            let listed = repository.models_by_name[LISTED].clone();
+            assert!(!service.caller_can_use_model(caller, &listed).await.unwrap());
+            assert_eq!(
+                service.resolve_alias_cached(UNLISTED_ALIAS, caller).await,
+                Some(UNLISTED.to_string())
+            );
 
-        // Lifted in the store: the cached filter holds until invalidated.
-        filters.clear(organization);
-        assert!(not_found(
-            service.resolve_and_get_model(LISTED, caller).await
-        ));
-        service
-            .invalidate_organization_model_filter(organization)
-            .await;
-        assert!(service.resolve_and_get_model(LISTED, caller).await.is_ok());
-        assert!(
-            resolve_model_cached(&shared, repository.as_ref(), LISTED, caller)
-                .await
-                .unwrap()
-                .is_some()
-        );
-    }
+            // The granted unlisted model is on the list: open, alias included.
+            for identifier in [UNLISTED, UNLISTED_ALIAS] {
+                assert_eq!(
+                    service
+                        .resolve_and_get_model(identifier, caller)
+                        .await
+                        .unwrap()
+                        .model_name,
+                    UNLISTED,
+                    "{identifier}"
+                );
+            }
 
-    #[tokio::test]
-    async fn a_failed_filter_read_is_an_error() {
-        let organization = Uuid::new_v4();
-        let (_, service, _, filters) = filtered_fixture();
-        filters.fail.store(true, Ordering::SeqCst);
-        assert!(matches!(
-            service
-                .resolve_and_get_model(LISTED, ModelCaller::Organization(organization))
-                .await,
-            Err(ModelsError::InternalError(_))
-        ));
-        // Nothing is cached from a failed read.
-        filters.fail.store(false, Ordering::SeqCst);
-        assert!(service
-            .resolve_and_get_model(LISTED, ModelCaller::Organization(organization))
-            .await
-            .is_ok());
+            // The filter only narrows: without the grant the unlisted model
+            // stays closed even though it is listed in the filter.
+            let ungranted = ModelCaller::Organization(Uuid::new_v4());
+            assert!(not_found(
+                service.resolve_and_get_model(UNLISTED, ungranted).await
+            ));
+        })
+        .await;
     }
 }

@@ -215,10 +215,6 @@ impl ModelsRepository for EmptyModelsRepository {
     ) -> anyhow::Result<Option<ModelWithPricing>> {
         Ok(None)
     }
-
-    async fn get_configured_model_names(&self) -> anyhow::Result<Vec<String>> {
-        Ok(Vec::new())
-    }
 }
 
 struct NoopMetricsService;

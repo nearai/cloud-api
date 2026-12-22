@@ -262,10 +262,6 @@ impl ModelsRepository for FakeModelsRepository {
         }
         Ok((identifier == "alias-model" || identifier == "canonical-model").then(canonical_model))
     }
-
-    async fn get_configured_model_names(&self) -> anyhow::Result<Vec<String>> {
-        Ok(vec!["canonical-model".to_string()])
-    }
 }
 
 fn canonical_model() -> ModelWithPricing {

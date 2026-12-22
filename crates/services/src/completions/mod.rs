@@ -1087,8 +1087,7 @@ impl CompletionServiceImpl {
             metrics_service,
             models_repository,
             // Private until `with_model_resolve_cache` shares the one owned by
-            // `ModelsServiceImpl`; a private cache is NOT cleared by
-            // `invalidate_models_cache`, so production wiring must call it.
+            // `ModelsServiceImpl`.
             model_resolve_cache: crate::models::new_model_resolve_cache(),
             affinity_secret: None,
             legacy_session_affinity_secret: None,
@@ -1253,8 +1252,7 @@ impl CompletionServiceImpl {
         }
     }
 
-    /// Share the model-resolve cache owned by `ModelsServiceImpl` so its
-    /// `invalidate_models_cache` also clears this service's cached models.
+    /// Share the model-resolve cache owned by `ModelsServiceImpl`.
     pub fn with_model_resolve_cache(mut self, cache: crate::models::ModelResolveCache) -> Self {
         self.model_resolve_cache = cache;
         self
@@ -2416,23 +2414,11 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
         Ok(event_stream)
     }
 
-    async fn run_chat_completion(
+    async fn create_chat_completion(
         &self,
-        mut request: ports::CompletionRequest,
-        platform_model: Option<crate::models::PlatformModel>,
+        request: ports::CompletionRequest,
     ) -> Result<inference_providers::ChatCompletionResponseWithBytes, ports::CompletionError> {
-        // Who the model is resolved for. A platform model replaces the
-        // request's model and is resolved as a trusted caller: the platform
-        // chose it, so it must not depend on the grants of the organization
-        // the work is done for. Its name comes from `PlatformModel`, never
-        // from the request.
-        let model_caller = match platform_model {
-            Some(platform_model) => {
-                request.model = platform_model.name().to_string();
-                crate::models::ModelCaller::Trusted
-            }
-            None => crate::models::ModelCaller::Organization(request.organization_id),
-        };
+        let model_caller = crate::models::ModelCaller::Organization(request.organization_id);
         let service_start_time = Instant::now();
         let chat_messages = Self::prepare_chat_messages(&request.messages);
 

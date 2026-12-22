@@ -30,10 +30,6 @@ impl ModelsRepository for StaticModelsRepository {
             || self.model.aliases.iter().any(|alias| alias == identifier))
         .then(|| self.model.clone()))
     }
-
-    async fn get_configured_model_names(&self) -> Result<Vec<String>, anyhow::Error> {
-        Ok(vec![self.model.model_name.clone()])
-    }
 }
 
 pub(super) fn test_model(model_name: &str) -> ModelWithPricing {

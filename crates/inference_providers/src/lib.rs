@@ -763,6 +763,28 @@ pub trait InferenceProvider {
         signing_algo: Option<String>,
     ) -> Result<ChatSignature, CompletionError>;
 
+    /// The backend index that holds the signature of `chat_id`, when the
+    /// provider has pinned one. Read it before [`Self::unpin_chat_connection`]
+    /// clears the pin. Default `None`.
+    fn chat_signature_backend_index(&self, _chat_id: &str) -> Option<u64> {
+        None
+    }
+
+    /// Fetch a signature from backend `backend_index` over a new verified
+    /// connection, instead of the pooled one. The pooled client is left
+    /// unchanged and a connection that fails verification fails the fetch.
+    /// The default does not support it.
+    async fn get_signature_on_new_connection(
+        &self,
+        _chat_id: &str,
+        _signing_algo: Option<String>,
+        _backend_index: u64,
+    ) -> Result<ChatSignature, CompletionError> {
+        Err(CompletionError::InvalidResponse(
+            "signature fetch on a new connection is not supported".to_string(),
+        ))
+    }
+
     /// The provider client's own configured timeout for a signature fetch, when it has one.
     /// The whole fetch (retries included) is bounded by it; `None` leaves the fetch to the
     /// client's per-request timeouts.

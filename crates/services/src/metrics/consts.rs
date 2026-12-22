@@ -18,6 +18,11 @@ pub const METRIC_VERIFICATION_SUCCESS: &str = "cloud_api.verification.success";
 pub const METRIC_VERIFICATION_FAILURE: &str = "cloud_api.verification.failure";
 pub const METRIC_VERIFICATION_DURATION: &str = "cloud_api.verification.duration";
 
+// Background recovery of a provider signature whose end-of-response fetch failed.
+// `outcome`: recovered | failed | skipped.
+pub const METRIC_SIGNATURE_RECOVERY: &str = "cloud_api.signature.recovery";
+pub const TAG_OUTCOME: &str = "outcome";
+
 // E2EE protocol version usage & minimum-version enforcement counter.
 // Closed-cardinality tags only: `version` (1|2|3), `algo` (ecdsa|ed25519|unknown),
 // `outcome` (accepted|rejected_min_version).

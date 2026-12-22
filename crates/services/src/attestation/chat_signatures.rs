@@ -1,8 +1,8 @@
 use std::time::Duration;
 
 use super::{
-    AttestationError, AttestationService, ChatSignature, SignatureKind, SignatureLookupResult,
-    SignatureOwner,
+    signature_recovery::FetchFailure, AttestationError, AttestationService, ChatSignature,
+    SignatureKind, SignatureLookupResult, SignatureOwner,
 };
 use crate::metrics::consts::*;
 
@@ -29,6 +29,19 @@ pub(crate) const SIGNATURE_UNSUPPORTED: &str = "SIGNATURE_UNSUPPORTED";
 const SIGNATURE_UNSUPPORTED_MESSAGE: &str = "This model's responses are integrity-protected by an \
      end-to-end encrypted channel, not a per-response signature; there is no signature to \
      retrieve.";
+
+/// A signature fetched from the serving provider, as it is stored.
+pub(super) fn provider_tee_signature(
+    signature: inference_providers::ChatSignature,
+) -> ChatSignature {
+    ChatSignature {
+        text: signature.text,
+        signature: signature.signature,
+        signing_address: signature.signing_address,
+        signing_algo: signature.signing_algo,
+        signature_kind: Some(SignatureKind::ProviderTee),
+    }
+}
 
 impl AttestationService {
     /// Return the signature visible to the caller. When there is none
@@ -103,6 +116,9 @@ impl AttestationService {
             .ok_or_else(|| {
                 AttestationError::ProviderError("No provider found for chat signature".to_string())
             })?;
+        // Read before anything releases the pin: a recovery needs the backend
+        // that holds the signature.
+        let backend_index = provider.chat_signature_backend_index(chat_id);
 
         if !provider.supports_chat_signatures() {
             // The pool pins the serving connection before it knows whether the
@@ -133,21 +149,32 @@ impl AttestationService {
                     provider
                         .get_signature(chat_id, Some(algo.to_string()))
                         .await
-                        .map_err(|e| AttestationError::ProviderError(e.to_string()))
+                        .map_err(|e| {
+                            (
+                                FetchFailure::of(&e),
+                                AttestationError::ProviderError(e.to_string()),
+                            )
+                        })
                 };
                 let result = match fetch_deadline {
                     Some(deadline) => match tokio::time::timeout_at(deadline, fetch).await {
                         Ok(result) => result,
-                        Err(_) => Err(AttestationError::ProviderError(format!(
-                            "Timed out fetching chat signature for algorithm: {algo}"
-                        ))),
+                        Err(_) => Err((
+                            FetchFailure::Timeout,
+                            AttestationError::ProviderError(format!(
+                                "Timed out fetching chat signature for algorithm: {algo}"
+                            )),
+                        )),
                     },
                     None => fetch.await,
                 };
                 let result = result.and_then(|signature| {
                     if !signature.signing_algo.eq_ignore_ascii_case(algo) {
-                        return Err(AttestationError::ProviderError(
-                            "Signature algorithm differs from the requested algorithm".into(),
+                        return Err((
+                            FetchFailure::Other,
+                            AttestationError::ProviderError(
+                                "Signature algorithm differs from the requested algorithm".into(),
+                            ),
                         ));
                     }
 
@@ -162,27 +189,38 @@ impl AttestationService {
             futures::future::join_all(algorithms.iter().copied().map(fetch_signature)).await;
         let mut signatures = Vec::with_capacity(algorithms.len());
         let mut fetch_error = None;
+        let mut retryable = Vec::new();
         for (algo, result) in fetched {
             match result {
-                Ok(provider_signature) => signatures.push(ChatSignature {
-                    text: provider_signature.text,
-                    signature: provider_signature.signature,
-                    signing_address: provider_signature.signing_address,
-                    signing_algo: provider_signature.signing_algo,
-                    signature_kind: Some(SignatureKind::ProviderTee),
-                }),
-                Err(error) => {
+                Ok(provider_signature) => {
+                    signatures.push(provider_tee_signature(provider_signature))
+                }
+                Err((failure, error)) => {
                     tracing::error!(
                         signing_algo = algo,
-                        error_kind = error.kind(),
+                        error_kind = failure.kind(),
                         "Failed to get chat signature from provider"
                     );
+                    if failure.is_retryable() {
+                        retryable.push(algo);
+                    }
                     if fetch_error.is_none() {
                         fetch_error = Some(error);
                     }
                 }
             }
         }
+        // A fetch that timed out or failed in transport is tried once more, in
+        // the background, on a new connection. The task then owns the pin; the
+        // algorithms already fetched are stored below as before.
+        let recovering = !retryable.is_empty()
+            && self.start_signature_recovery(
+                provider.clone(),
+                owner,
+                chat_id,
+                backend_index,
+                retryable,
+            );
         let fetched = if let Some(error) = fetch_error {
             let duration = start_time.elapsed();
             self.metrics_service.record_count(
@@ -233,7 +271,9 @@ impl AttestationService {
         };
         let result = fetched.and(stored);
 
-        provider.unpin_chat_connection(chat_id);
+        if !recovering {
+            provider.unpin_chat_connection(chat_id);
+        }
         result?;
 
         let duration = start_time.elapsed();

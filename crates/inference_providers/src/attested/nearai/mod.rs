@@ -4,6 +4,8 @@ mod fleet;
 mod placement_report;
 mod prefix_router;
 #[cfg(test)]
+mod signature_recovery_tests;
+#[cfg(test)]
 mod systemone_tests;
 #[cfg(test)]
 mod tracing_context_tests;
@@ -162,6 +164,40 @@ fn signature_fetch_backoff(completed_attempts: usize) -> Option<Duration> {
 /// Convert any displayable error to PrivacyClassifyError::RequestFailed
 fn to_privacy_classify_error<E: std::fmt::Display>(e: E) -> PrivacyClassifyError {
     PrivacyClassifyError::RequestFailed(e.to_string())
+}
+
+/// Which connection a signature fetch uses.
+enum SignatureConnection {
+    /// The pooled, verified client of the chat's pinned index.
+    Pooled,
+    /// A new verified client for the given backend index.
+    New { index: u64, client: Client },
+}
+
+fn deadline_error() -> CompletionError {
+    CompletionError::Timeout {
+        operation: "Signature fetch on a new connection".to_string(),
+        timeout_seconds: 0,
+    }
+}
+
+/// A failed signature request: a timeout is [`CompletionError::Timeout`], any
+/// other transport failure is [`CompletionError::CompletionError`].
+fn signature_transport_error(
+    error: &reqwest::Error,
+    operation: &str,
+    timeout: Duration,
+) -> CompletionError {
+    if error.is_timeout() {
+        return CompletionError::Timeout {
+            operation: operation.to_string(),
+            timeout_seconds: timeout.as_secs(),
+        };
+    }
+    CompletionError::CompletionError(format!(
+        "{operation} transport error: {}",
+        format_error_chain(error)
+    ))
 }
 
 /// Format an error including its full `source()` chain.
@@ -799,6 +835,41 @@ impl Fleet {
         }
     }
 
+    /// The URL an index client is verified against: the index's rotation SNI,
+    /// or the canonical base URL when rotation parts are missing.
+    fn index_verify_url(&self, index: usize) -> String {
+        match self.rotation_url(index as u64, "") {
+            Some(u) => u.trim_end_matches('/').to_string(),
+            None => self.config.base_url.clone(),
+        }
+    }
+
+    /// Open and verify a new connection to backend `index`, through the same
+    /// verifier as the pooled index client. The client is returned to the
+    /// caller only: it is never stored in `index_clients`. It takes no
+    /// `verification_semaphore` permit (live requests need them) and does not
+    /// start a channel-binding backoff, but it respects one that is active.
+    async fn verify_new_index_client(&self, index: usize) -> Result<Client, CompletionError> {
+        if index >= self.index_clients.len() {
+            return Err(CompletionError::InvalidResponse(
+                "backend index out of range".to_string(),
+            ));
+        }
+        if self.channel_binding_backoff_remaining(index).is_some() {
+            return Err(CompletionError::CompletionError(
+                "backend index is in channel-binding backoff".to_string(),
+            ));
+        }
+        let verifier = self.backend_verifier.as_ref().ok_or_else(|| {
+            CompletionError::InvalidResponse("no backend verifier configured".to_string())
+        })?;
+        verifier
+            .create_verified_client_with_capabilities(&self.index_verify_url(index))
+            .await
+            .map(|verified| verified.client)
+            .map_err(|e| CompletionError::CompletionError(e.to_string()))
+    }
+
     /// Get the client for a backend index, creating + verifying it inline if
     /// needed. Verification targets the index's rotation SNI
     /// (`<canonical>-i<index>.<base>`) so the pinned H2 connection lands on
@@ -883,10 +954,7 @@ impl Fleet {
         // match — every index client would fail verification in production
         // (localhost tests can't catch this, as they disable rotation). The
         // canonical base_url has no trailing slash by convention.
-        let verify_url = match self.rotation_url(index as u64, "") {
-            Some(u) => u.trim_end_matches('/').to_string(),
-            None => self.config.base_url.clone(),
-        };
+        let verify_url = self.index_verify_url(index);
 
         let mut last_err = None;
         let mut attempts = 0;
@@ -2137,6 +2205,240 @@ fn is_token_chunk(chunk: &StreamChunk) -> bool {
     }
 }
 
+impl Fleet {
+    /// Fetch a chat signature from the backend that produced it. `Pooled`
+    /// reuses the warm verified index client; `New` opens one new verified
+    /// connection to the given index and leaves the pooled client alone.
+    async fn fetch_signature(
+        &self,
+        chat_id: &str,
+        signing_algo: Option<String>,
+        connection: &SignatureConnection,
+    ) -> Result<ChatSignature, CompletionError> {
+        let signing_algo = signing_algo.unwrap_or_else(|| "ecdsa".to_string());
+        let encoded_chat_id = urlencoding::encode(chat_id);
+        let path_and_query = format!("/v1/signature/{encoded_chat_id}?signing_algo={signing_algo}");
+        let canonical_url = format!("{}{}", self.config.base_url, path_and_query);
+        let mut headers = self
+            .build_headers()
+            .map_err(CompletionError::CompletionError)?;
+        insert_tracing_context_headers(&mut headers);
+        let timeout = self.config.control_timeout();
+
+        // Resolve the backend-index target once; it's stable across retries.
+        // Every index-routed completion records `signature_rotation[chat_id] =
+        // index`, so the signature lives on that *specific* backend. We reuse
+        // the warm, pooled, attestation-verified index client — the same
+        // connection that served the completion — to fetch it. Only chats with
+        // no pin (the count==0 canonical path) fall back to the general LB
+        // client.
+        let rotation_index = match connection {
+            SignatureConnection::Pooled => self.chat_signature_backend_index(chat_id),
+            SignatureConnection::New { index, .. } => Some(*index),
+        };
+        let rotation_target = if let Some(index) = rotation_index {
+            match self.rotation_url(index, "") {
+                None if matches!(connection, SignatureConnection::New { .. }) => {
+                    return Err(CompletionError::InvalidResponse(
+                        "backend index has no rotation URL".to_string(),
+                    ));
+                }
+                Some(base) => {
+                    let url = format!("{}{}", base.trim_end_matches('/'), path_and_query);
+                    // Reuse the pooled, verified index client (same warm
+                    // connection as the completion). Lazy-create + verify it if
+                    // it was cleared (e.g. a count change reset the slot).
+                    let client = match connection {
+                        SignatureConnection::Pooled => self
+                            .get_or_verify_index_client(index as usize)
+                            .await
+                            .map(|verified| verified.client),
+                        SignatureConnection::New { client, .. } => Ok(client.clone()),
+                    };
+                    match client {
+                        Ok(client) => Some((index, url, client)),
+                        Err(e) => {
+                            tracing::debug!(
+                                index,
+                                error_kind = completion_error_kind(&e),
+                                "Signature index client unavailable"
+                            );
+                            None
+                        }
+                    }
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+
+        // No pin → walk the general-purpose LB client (count==0 canonical path).
+        let clients_to_try: Vec<&Client> = vec![&self.client];
+
+        // The backend signs in a background task that finalizes *after* the
+        // final stream chunk, then caches the signature. cloud-api fetches in
+        // the hot path the instant the stream ends, so a 404 on every reachable
+        // backend is usually a signing race (the signature lands a few ms
+        // later), not a permanent miss. Retry the whole fetch with a short,
+        // bounded backoff. Only a 404 is retried: a non-404 status is
+        // definitive, and a transport error is definitive on the pinned index
+        // backend or once it reaches the general client.
+        //
+        // Latency bound: the backoffs add at most their sum (~350ms), but each
+        // request also keeps its own `control_timeout`, so a slow (not fast-404)
+        // backend can still take longer per attempt. The overall fetch is
+        // ultimately bounded by the caller's hot-path FINALIZE_TIMEOUT, which
+        // cancels the whole store if it runs long.
+        let mut last_error: Option<CompletionError> = None;
+        for attempt in 0..=SIGNATURE_FETCH_BACKOFFS_MS.len() {
+            // For an index-pinned chat the signature was produced on that
+            // *specific* backend, so its response is the ONLY authoritative one:
+            // the general client can't have the signature, and probing it risks
+            // a non-authoritative 5xx/transport error suppressing a retryable
+            // index 404 (the signature would then be lost). So when an index pin
+            // exists we talk only to it — a 404 is the signing-race signal
+            // (retry), and any non-404 status or transport error (e.g. a TLS
+            // SPKI/attestation mismatch) is definitive and fails fast. Without a
+            // pin we walk the general client and treat an all-404 sweep as the
+            // race signal.
+            let retryable;
+            if let Some((index, rotation_url, client)) = &rotation_target {
+                let index = *index;
+                match client
+                    .get(rotation_url.as_str())
+                    .headers(headers.clone())
+                    .timeout(timeout)
+                    .send()
+                    .await
+                {
+                    Ok(response) if response.status().is_success() => {
+                        return response
+                            .json()
+                            .await
+                            .map_err(|e| CompletionError::InvalidResponse(format_error_chain(&e)));
+                    }
+                    Ok(response) => {
+                        let status = response.status().as_u16();
+                        let error_text = response
+                            .text()
+                            .await
+                            .unwrap_or_else(|e| format!("Failed to read error response body: {e}"));
+                        last_error = Some(CompletionError::HttpError {
+                            status_code: status,
+                            message: format!("Rotation-SNI signature fetch failed: {error_text}"),
+                            is_external: false,
+                        });
+                        // 404 == signing race on the authoritative backend.
+                        retryable = status == 404;
+                        tracing::debug!(
+                            index,
+                            status,
+                            "Rotation-SNI signature fetch did not return 2xx"
+                        );
+                    }
+                    Err(e) => {
+                        last_error = Some(signature_transport_error(
+                            &e,
+                            "Rotation-SNI signature fetch",
+                            timeout,
+                        ));
+                        retryable = false;
+                        tracing::debug!(
+                            index,
+                            error_kind = "transport",
+                            is_timeout = e.is_timeout(),
+                            is_connect = e.is_connect(),
+                            "Rotation-SNI signature fetch errored"
+                        );
+                    }
+                }
+            } else {
+                // Bucket client, then general LB client.
+                let client_count = clients_to_try.len();
+                let mut all_clients_404 = false;
+                for (idx, &client) in clients_to_try.iter().enumerate() {
+                    let response = match client
+                        .get(&canonical_url)
+                        .headers(headers.clone())
+                        .timeout(timeout)
+                        .send()
+                        .await
+                    {
+                        Ok(response) => response,
+                        // A transport error on a non-final client (e.g. a stale
+                        // bucket connection to a dead backend) shouldn't abort
+                        // the whole fetch — fall through to the next client.
+                        // Only the last client's transport error is fatal, and
+                        // transport errors never arm the 404 retry.
+                        Err(e) => {
+                            let error = signature_transport_error(&e, "Signature fetch", timeout);
+                            if idx + 1 < client_count {
+                                tracing::debug!(
+                                    error_kind = "transport",
+                                    is_timeout = e.is_timeout(),
+                                    is_connect = e.is_connect(),
+                                    "Signature fetch transport error; trying next client"
+                                );
+                                last_error = Some(error);
+                                continue;
+                            }
+                            return Err(error);
+                        }
+                    };
+
+                    if response.status().is_success() {
+                        let signature = response.json().await.map_err(|e| {
+                            CompletionError::InvalidResponse(format_error_chain(&e))
+                        })?;
+                        return Ok(signature);
+                    }
+
+                    let status = response.status().as_u16();
+                    let error_text = response
+                        .text()
+                        .await
+                        .unwrap_or_else(|e| format!("Failed to read error response body: {e}"));
+                    last_error = Some(CompletionError::HttpError {
+                        status_code: status,
+                        message: format!("Signature fetch failed: {error_text}"),
+                        is_external: false,
+                    });
+
+                    // 404 == signature not present on this backend; try the next
+                    // client. Any other status is definitive.
+                    if status == 404 {
+                        all_clients_404 = true;
+                    } else {
+                        all_clients_404 = false;
+                        break;
+                    }
+                }
+                retryable = all_clients_404;
+            }
+
+            // A 404 (signing race) is the only retryable outcome. Back off and
+            // re-fetch — unless retries are exhausted or the failure was
+            // definitive.
+            if retryable {
+                if let Some(backoff) = signature_fetch_backoff(attempt) {
+                    tracing::debug!(
+                        attempt = attempt + 1,
+                        "Signature not yet present on backend (404); retrying after backoff"
+                    );
+                    tokio::time::sleep(backoff).await;
+                    continue;
+                }
+            }
+            break;
+        }
+
+        Err(last_error.unwrap_or_else(|| {
+            CompletionError::CompletionError("Signature fetch failed".to_string())
+        }))
+    }
+}
+
 #[async_trait]
 impl InferenceProvider for Fleet {
     fn signature_fetch_timeout(&self) -> Option<Duration> {
@@ -2252,212 +2554,60 @@ impl InferenceProvider for Fleet {
         chat_id: &str,
         signing_algo: Option<String>,
     ) -> Result<ChatSignature, CompletionError> {
-        let signing_algo = signing_algo.unwrap_or_else(|| "ecdsa".to_string());
-        let encoded_chat_id = urlencoding::encode(chat_id);
-        let path_and_query = format!("/v1/signature/{encoded_chat_id}?signing_algo={signing_algo}");
-        let canonical_url = format!("{}{}", self.config.base_url, path_and_query);
-        let mut headers = self
-            .build_headers()
-            .map_err(CompletionError::CompletionError)?;
-        insert_tracing_context_headers(&mut headers);
-        let timeout = self.config.control_timeout();
+        self.fetch_signature(chat_id, signing_algo, &SignatureConnection::Pooled)
+            .await
+    }
 
-        // Resolve the backend-index target once; it's stable across retries.
-        // Every index-routed completion records `signature_rotation[chat_id] =
-        // index`, so the signature lives on that *specific* backend. We reuse
-        // the warm, pooled, attestation-verified index client — the same
-        // connection that served the completion — to fetch it. Only chats with
-        // no pin (the count==0 canonical path) fall back to the general LB
-        // client.
-        let rotation_index = self
-            .signature_rotation
+    fn chat_signature_backend_index(&self, chat_id: &str) -> Option<u64> {
+        self.signature_rotation
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(chat_id)
-            .copied();
-        let rotation_target = if let Some(index) = rotation_index {
-            match self.rotation_url(index, "") {
-                Some(base) => {
-                    let url = format!("{}{}", base.trim_end_matches('/'), path_and_query);
-                    // Reuse the pooled, verified index client (same warm
-                    // connection as the completion). Lazy-create + verify it if
-                    // it was cleared (e.g. a count change reset the slot).
-                    match self.get_or_verify_index_client(index as usize).await {
-                        Ok(verified) => Some((index, url, verified.client)),
-                        Err(e) => {
-                            tracing::debug!(
-                                index,
-                                error_kind = completion_error_kind(&e),
-                                "Signature index client unavailable"
-                            );
-                            None
-                        }
-                    }
-                }
-                None => None,
-            }
-        } else {
-            None
+            .copied()
+    }
+
+    async fn get_signatures_on_new_connection(
+        &self,
+        chat_id: &str,
+        signing_algos: &[&'static str],
+        backend_index: u64,
+        deadline: tokio::time::Instant,
+        results: crate::SignatureResults,
+    ) {
+        // One verified connection for all algorithms, no fallback if it fails.
+        let client = match tokio::time::timeout_at(
+            deadline,
+            self.verify_new_index_client(backend_index as usize),
+        )
+        .await
+        {
+            Ok(Ok(client)) => Ok(client),
+            Ok(Err(error)) => Err(error),
+            Err(_) => Err(deadline_error()),
         };
-
-        // No pin → walk the general-purpose LB client (count==0 canonical path).
-        let clients_to_try: Vec<&Client> = vec![&self.client];
-
-        // The backend signs in a background task that finalizes *after* the
-        // final stream chunk, then caches the signature. cloud-api fetches in
-        // the hot path the instant the stream ends, so a 404 on every reachable
-        // backend is usually a signing race (the signature lands a few ms
-        // later), not a permanent miss. Retry the whole fetch with a short,
-        // bounded backoff. Only a 404 is retried: a non-404 status is
-        // definitive, and a transport error is definitive on the pinned index
-        // backend or once it reaches the general client.
-        //
-        // Latency bound: the backoffs add at most their sum (~350ms), but each
-        // request also keeps its own `control_timeout`, so a slow (not fast-404)
-        // backend can still take longer per attempt. The overall fetch is
-        // ultimately bounded by the caller's hot-path FINALIZE_TIMEOUT, which
-        // cancels the whole store if it runs long.
-        let mut last_error = None;
-        for attempt in 0..=SIGNATURE_FETCH_BACKOFFS_MS.len() {
-            // For an index-pinned chat the signature was produced on that
-            // *specific* backend, so its response is the ONLY authoritative one:
-            // the general client can't have the signature, and probing it risks
-            // a non-authoritative 5xx/transport error suppressing a retryable
-            // index 404 (the signature would then be lost). So when an index pin
-            // exists we talk only to it — a 404 is the signing-race signal
-            // (retry), and any non-404 status or transport error (e.g. a TLS
-            // SPKI/attestation mismatch) is definitive and fails fast. Without a
-            // pin we walk the general client and treat an all-404 sweep as the
-            // race signal.
-            let retryable;
-            if let Some((index, rotation_url, client)) = &rotation_target {
-                let index = *index;
-                match client
-                    .get(rotation_url.as_str())
-                    .headers(headers.clone())
-                    .timeout(timeout)
-                    .send()
-                    .await
-                {
-                    Ok(response) if response.status().is_success() => {
-                        return response
-                            .json()
-                            .await
-                            .map_err(|e| CompletionError::CompletionError(format_error_chain(&e)));
-                    }
-                    Ok(response) => {
-                        let status = response.status().as_u16();
-                        let error_text = response
-                            .text()
-                            .await
-                            .unwrap_or_else(|e| format!("Failed to read error response body: {e}"));
-                        last_error = Some(format!(
-                            "Rotation-SNI signature fetch failed (HTTP {status}): {error_text}"
-                        ));
-                        // 404 == signing race on the authoritative backend.
-                        retryable = status == 404;
-                        tracing::debug!(
-                            index,
-                            status,
-                            "Rotation-SNI signature fetch did not return 2xx"
-                        );
-                    }
-                    Err(e) => {
-                        let message = format_error_chain(&e);
-                        last_error = Some(format!(
-                            "Rotation-SNI signature fetch transport error: {message}"
-                        ));
-                        retryable = false;
-                        tracing::debug!(
-                            index,
-                            error_kind = "transport",
-                            is_timeout = e.is_timeout(),
-                            is_connect = e.is_connect(),
-                            "Rotation-SNI signature fetch errored"
-                        );
-                    }
+        let client = match client {
+            Ok(client) => client,
+            Err(error) => {
+                for algo in signing_algos {
+                    let _ = results.send((algo, Err(error.clone())));
                 }
-            } else {
-                // Bucket client, then general LB client.
-                let client_count = clients_to_try.len();
-                let mut all_clients_404 = false;
-                for (idx, &client) in clients_to_try.iter().enumerate() {
-                    let response = match client
-                        .get(&canonical_url)
-                        .headers(headers.clone())
-                        .timeout(timeout)
-                        .send()
-                        .await
-                    {
-                        Ok(response) => response,
-                        // A transport error on a non-final client (e.g. a stale
-                        // bucket connection to a dead backend) shouldn't abort
-                        // the whole fetch — fall through to the next client.
-                        // Only the last client's transport error is fatal, and
-                        // transport errors never arm the 404 retry.
-                        Err(e) => {
-                            let message = format_error_chain(&e);
-                            if idx + 1 < client_count {
-                                tracing::debug!(
-                                    error_kind = "transport",
-                                    is_timeout = e.is_timeout(),
-                                    is_connect = e.is_connect(),
-                                    "Signature fetch transport error; trying next client"
-                                );
-                                last_error = Some(message);
-                                continue;
-                            }
-                            return Err(CompletionError::CompletionError(message));
-                        }
-                    };
-
-                    if response.status().is_success() {
-                        let signature = response.json().await.map_err(|e| {
-                            CompletionError::CompletionError(format_error_chain(&e))
-                        })?;
-                        return Ok(signature);
-                    }
-
-                    let status = response.status().as_u16();
-                    let error_text = response
-                        .text()
-                        .await
-                        .unwrap_or_else(|e| format!("Failed to read error response body: {e}"));
-                    last_error = Some(format!(
-                        "Signature fetch failed (HTTP {status}): {error_text}"
-                    ));
-
-                    // 404 == signature not present on this backend; try the next
-                    // client. Any other status is definitive.
-                    if status == 404 {
-                        all_clients_404 = true;
-                    } else {
-                        all_clients_404 = false;
-                        break;
-                    }
-                }
-                retryable = all_clients_404;
+                return;
             }
-
-            // A 404 (signing race) is the only retryable outcome. Back off and
-            // re-fetch — unless retries are exhausted or the failure was
-            // definitive.
-            if retryable {
-                if let Some(backoff) = signature_fetch_backoff(attempt) {
-                    tracing::debug!(
-                        attempt = attempt + 1,
-                        "Signature not yet present on backend (404); retrying after backoff"
-                    );
-                    tokio::time::sleep(backoff).await;
-                    continue;
-                }
-            }
-            break;
-        }
-
-        Err(CompletionError::CompletionError(
-            last_error.unwrap_or_else(|| "Signature fetch failed".to_string()),
-        ))
+        };
+        // After a backend count change the index may name another verified
+        // backend, which ends as a 404 for this chat; accepted.
+        let connection = SignatureConnection::New {
+            index: backend_index,
+            client,
+        };
+        futures_util::future::join_all(signing_algos.iter().map(|algo| async {
+            let fetch = self.fetch_signature(chat_id, Some(algo.to_string()), &connection);
+            let result = tokio::time::timeout_at(deadline, fetch)
+                .await
+                .unwrap_or_else(|_| Err(deadline_error()));
+            let _ = results.send((*algo, result));
+        }))
+        .await;
     }
 
     fn pin_chat_connection(&self, request_hash: &str, chat_id: &str) {
@@ -3857,6 +4007,27 @@ impl InferenceProvider for Provider {
         signing_algo: Option<String>,
     ) -> Result<ChatSignature, CompletionError> {
         self.fleet.get_signature(chat_id, signing_algo).await
+    }
+    fn chat_signature_backend_index(&self, chat_id: &str) -> Option<u64> {
+        self.fleet.chat_signature_backend_index(chat_id)
+    }
+    async fn get_signatures_on_new_connection(
+        &self,
+        chat_id: &str,
+        signing_algos: &[&'static str],
+        backend_index: u64,
+        deadline: tokio::time::Instant,
+        results: crate::SignatureResults,
+    ) {
+        self.fleet
+            .get_signatures_on_new_connection(
+                chat_id,
+                signing_algos,
+                backend_index,
+                deadline,
+                results,
+            )
+            .await
     }
     fn pin_chat_connection(&self, request_hash: &str, chat_id: &str) {
         self.fleet.pin_chat_connection(request_hash, chat_id)

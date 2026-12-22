@@ -789,8 +789,50 @@ type SystemOneHandler = Arc<
         + Sync,
 >;
 
+/// How a scripted signature fetch ends.
+#[derive(Clone, Copy)]
+pub enum ScriptedFetch {
+    /// Succeeds after this many milliseconds.
+    Delay(u64),
+    Stall,
+    Timeout,
+    Status,
+    Transport,
+}
+
+struct SignatureScript {
+    backend_index: Option<u64>,
+    pooled: std::collections::HashMap<&'static str, ScriptedFetch>,
+    new_connection: std::collections::HashMap<&'static str, ScriptedFetch>,
+    new_connection_fetches: std::sync::Mutex<Vec<(String, u64)>>,
+}
+
+impl SignatureScript {
+    /// The failure a scripted fetch ends with; `None` when it succeeds.
+    async fn fail(&self, fetch: Option<&ScriptedFetch>) -> Option<CompletionError> {
+        Some(match fetch? {
+            ScriptedFetch::Delay(ms) => {
+                tokio::time::sleep(std::time::Duration::from_millis(*ms)).await;
+                return None;
+            }
+            ScriptedFetch::Stall => std::future::pending().await,
+            ScriptedFetch::Timeout => CompletionError::Timeout {
+                operation: "signature fetch".into(),
+                timeout_seconds: 1,
+            },
+            ScriptedFetch::Status => CompletionError::HttpError {
+                status_code: 500,
+                message: "synthetic".into(),
+                is_external: false,
+            },
+            ScriptedFetch::Transport => CompletionError::CompletionError("synthetic".into()),
+        })
+    }
+}
+
 /// Mock provider that implements InferenceProvider for testing
 pub struct MockProvider {
+    signature_script: Option<Arc<SignatureScript>>,
     responses_handler: Option<ResponsesHandler>,
     anthropic_raw_handler: Option<AnthropicRawHandler>,
     attestation_reports_handler: Option<AttestationReportsHandler>,
@@ -862,6 +904,87 @@ pub struct TracingCall {
 }
 
 impl MockProvider {
+    /// Script the signature fetches: the backend index the chat is pinned to and,
+    /// per algorithm, how the pooled fetch and the fetch on a new connection end.
+    /// An algorithm that is not listed succeeds.
+    pub fn with_signature_script(
+        mut self,
+        backend_index: impl Into<Option<u64>>,
+        pooled: &[(&'static str, ScriptedFetch)],
+        new_connection: &[(&'static str, ScriptedFetch)],
+    ) -> Self {
+        self.signature_script = Some(Arc::new(SignatureScript {
+            backend_index: backend_index.into(),
+            pooled: pooled.iter().copied().collect(),
+            new_connection: new_connection.iter().copied().collect(),
+            new_connection_fetches: std::sync::Mutex::new(Vec::new()),
+        }));
+        self
+    }
+
+    /// `(algorithm, backend index)` of every scripted fetch on a new connection.
+    pub fn new_connection_fetches(&self) -> Vec<(String, u64)> {
+        self.signature_script
+            .as_ref()
+            .map(|script| script.new_connection_fetches.lock().unwrap().clone())
+            .unwrap_or_default()
+    }
+
+    async fn plain_signature(
+        &self,
+        chat_id: &str,
+        signing_algo: Option<String>,
+    ) -> Result<ChatSignature, CompletionError> {
+        let signing_algo = signing_algo.unwrap_or_else(|| "ecdsa".to_string());
+
+        if self
+            .provider_tee_signatures
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            let hashes = self.signature_hashes.read().await;
+            let (request_hash, response_hash) = hashes
+                .get(chat_id)
+                .map(|h| (h.request_hash.clone(), h.response_hash.clone()))
+                .unwrap_or_else(|| ("a".repeat(64), "b".repeat(64)));
+            return Ok(ChatSignature {
+                text: format!("mock-model:{request_hash}:{response_hash}"),
+                signature: format!("0x{}", "c".repeat(130)),
+                signing_address: format!("0x{}", "d".repeat(40)),
+                signing_algo,
+            });
+        }
+
+        // Check if we have registered hashes for this chat_id
+        let hashes = self.signature_hashes.read().await;
+        if let Some(sig_hashes) = hashes.get(chat_id) {
+            // Return signature in the correct format "request_hash:response_hash"
+            let signature_text =
+                format!("{}:{}", sig_hashes.request_hash, sig_hashes.response_hash);
+            // Generate a deterministic mock signature based on the hashes and algorithm
+            use std::collections::hash_map::DefaultHasher;
+            use std::hash::{Hash, Hasher};
+            let mut hasher = DefaultHasher::new();
+            signature_text.hash(&mut hasher);
+            signing_algo.hash(&mut hasher);
+            let sig_hash = format!("{:x}", hasher.finish());
+
+            Ok(ChatSignature {
+                text: signature_text,
+                signature: format!("0x{sig_hash}"),
+                signing_address: "mock-address".to_string(),
+                signing_algo,
+            })
+        } else {
+            // Fallback to old mock signature format if hashes not registered
+            Ok(ChatSignature {
+                text: format!("mock-signature-text-{chat_id}"),
+                signature: format!("mock-signature-{chat_id}"),
+                signing_address: "mock-address".to_string(),
+                signing_algo,
+            })
+        }
+    }
+
     /// Set what this mock's backend-count poll reports.
     pub fn with_count_poll(mut self, poll: crate::CountPoll) -> Self {
         self.count_poll = poll;
@@ -1016,6 +1139,7 @@ impl MockProvider {
             supports_client_e2ee: true,
             supports_chat_signatures: true,
             count_poll: crate::CountPoll::Skipped,
+            signature_script: None,
             unpinned_chat_ids: Arc::new(std::sync::Mutex::new(Vec::new())),
             pinned_chat_ids: Arc::new(std::sync::Mutex::new(Vec::new())),
             chat_id_override: None,
@@ -1061,6 +1185,7 @@ impl MockProvider {
             supports_client_e2ee: true,
             supports_chat_signatures: true,
             count_poll: crate::CountPoll::Skipped,
+            signature_script: None,
             unpinned_chat_ids: Arc::new(std::sync::Mutex::new(Vec::new())),
             pinned_chat_ids: Arc::new(std::sync::Mutex::new(Vec::new())),
             chat_id_override: None,
@@ -1104,6 +1229,7 @@ impl MockProvider {
             supports_client_e2ee: true,
             supports_chat_signatures: true,
             count_poll: crate::CountPoll::Skipped,
+            signature_script: None,
             unpinned_chat_ids: Arc::new(std::sync::Mutex::new(Vec::new())),
             pinned_chat_ids: Arc::new(std::sync::Mutex::new(Vec::new())),
             chat_id_override: None,
@@ -2127,53 +2253,62 @@ impl crate::InferenceProvider for MockProvider {
     ) -> Result<ChatSignature, CompletionError> {
         self.record_tracing("get_signature");
         let signing_algo = signing_algo.unwrap_or_else(|| "ecdsa".to_string());
-
-        if self
-            .provider_tee_signatures
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
-            let hashes = self.signature_hashes.read().await;
-            let (request_hash, response_hash) = hashes
-                .get(chat_id)
-                .map(|h| (h.request_hash.clone(), h.response_hash.clone()))
-                .unwrap_or_else(|| ("a".repeat(64), "b".repeat(64)));
-            return Ok(ChatSignature {
-                text: format!("mock-model:{request_hash}:{response_hash}"),
-                signature: format!("0x{}", "c".repeat(130)),
-                signing_address: format!("0x{}", "d".repeat(40)),
-                signing_algo,
-            });
+        if let Some(script) = &self.signature_script {
+            if let Some(error) = script.fail(script.pooled.get(signing_algo.as_str())).await {
+                return Err(error);
+            }
         }
+        self.plain_signature(chat_id, Some(signing_algo)).await
+    }
 
-        // Check if we have registered hashes for this chat_id
-        let hashes = self.signature_hashes.read().await;
-        if let Some(sig_hashes) = hashes.get(chat_id) {
-            // Return signature in the correct format "request_hash:response_hash"
-            let signature_text =
-                format!("{}:{}", sig_hashes.request_hash, sig_hashes.response_hash);
-            // Generate a deterministic mock signature based on the hashes and algorithm
-            use std::collections::hash_map::DefaultHasher;
-            use std::hash::{Hash, Hasher};
-            let mut hasher = DefaultHasher::new();
-            signature_text.hash(&mut hasher);
-            signing_algo.hash(&mut hasher);
-            let sig_hash = format!("{:x}", hasher.finish());
+    fn chat_signature_backend_index(&self, _chat_id: &str) -> Option<u64> {
+        self.signature_script
+            .as_ref()
+            .and_then(|script| script.backend_index)
+    }
 
-            Ok(ChatSignature {
-                text: signature_text,
-                signature: format!("0x{sig_hash}"),
-                signing_address: "mock-address".to_string(),
-                signing_algo,
-            })
-        } else {
-            // Fallback to old mock signature format if hashes not registered
-            Ok(ChatSignature {
-                text: format!("mock-signature-text-{chat_id}"),
-                signature: format!("mock-signature-{chat_id}"),
-                signing_address: "mock-address".to_string(),
-                signing_algo,
-            })
-        }
+    async fn get_signatures_on_new_connection(
+        &self,
+        chat_id: &str,
+        signing_algos: &[&'static str],
+        backend_index: u64,
+        deadline: tokio::time::Instant,
+        results: crate::SignatureResults,
+    ) {
+        // One "connection" for the batch; each fetch has the deadline on its own.
+        futures_util::future::join_all(signing_algos.iter().map(|algo| {
+            let results = &results;
+            async move {
+                let result = match &self.signature_script {
+                    None => Err(CompletionError::InvalidResponse(
+                        "not supported".to_string(),
+                    )),
+                    Some(script) => {
+                        script
+                            .new_connection_fetches
+                            .lock()
+                            .unwrap()
+                            .push((algo.to_string(), backend_index));
+                        let fetch = async {
+                            match script.fail(script.new_connection.get(algo)).await {
+                                Some(error) => Err(error),
+                                None => self.plain_signature(chat_id, Some(algo.to_string())).await,
+                            }
+                        };
+                        tokio::time::timeout_at(deadline, fetch)
+                            .await
+                            .unwrap_or_else(|_| {
+                                Err(CompletionError::Timeout {
+                                    operation: "signature fetch".into(),
+                                    timeout_seconds: 0,
+                                })
+                            })
+                    }
+                };
+                let _ = results.send((*algo, result));
+            }
+        }))
+        .await;
     }
 
     async fn get_attestation_report(

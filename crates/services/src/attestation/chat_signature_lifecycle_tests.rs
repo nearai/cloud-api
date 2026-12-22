@@ -51,6 +51,9 @@ fn other_owner() -> SignatureOwner {
     }
 }
 
+/// The caller's key and the request id in scope at a write.
+pub(super) type Carried = (Option<String>, Option<Uuid>);
+
 /// Repository that records stored signatures and follows the database's owner
 /// rules: a row is keyed by id and algorithm, only its owner may replace it,
 /// and any caller can read it, including a row with no owner.
@@ -58,6 +61,10 @@ fn other_owner() -> SignatureOwner {
 pub(super) struct RecordingRepository {
     stored: Arc<Mutex<Vec<StoredRow>>>,
     batch_sizes: Arc<Mutex<Vec<usize>>>,
+    /// The caller's key and the request id in scope at each batch write.
+    carried: Arc<Mutex<Vec<Carried>>>,
+    /// Whether each batch write ran with direct signature storing on.
+    directly: Arc<Mutex<Vec<bool>>>,
 }
 
 impl RecordingRepository {
@@ -74,6 +81,14 @@ impl RecordingRepository {
 
     pub(super) fn batch_sizes(&self) -> Vec<usize> {
         self.batch_sizes.lock().unwrap().clone()
+    }
+
+    pub(super) fn directly(&self) -> Vec<bool> {
+        self.directly.lock().unwrap().clone()
+    }
+
+    pub(super) fn carried(&self) -> Vec<Carried> {
+        self.carried.lock().unwrap().clone()
     }
 
     /// Seed a row written before owners were recorded.
@@ -94,6 +109,14 @@ impl AttestationRepository for RecordingRepository {
         signatures: Vec<ChatSignature>,
     ) -> Result<(), AttestationError> {
         self.batch_sizes.lock().unwrap().push(signatures.len());
+        self.directly
+            .lock()
+            .unwrap()
+            .push(crate::usage_sink::stores_directly());
+        self.carried.lock().unwrap().push((
+            crate::caller_credential::current_caller_credential(),
+            crate::request_id::current_request_id(),
+        ));
         for signature in signatures {
             self.add_chat_signature(owner, chat_id, signature).await?;
         }
@@ -271,6 +294,7 @@ pub(super) fn lifecycle_service(
         gateway_quote_collector: Arc::new(DstackGatewayQuoteCollector),
         model_attestation_collector: Arc::new(ProviderPoolModelAttestationCollector::new(pool)),
         report_cache: None,
+        signature_recovery: crate::attestation::signature_recovery::new_limit(),
     }
 }
 

@@ -1,8 +1,8 @@
 use std::time::Duration;
 
 use super::{
-    AttestationError, AttestationService, ChatSignature, SignatureKind, SignatureLookupResult,
-    SignatureOwner,
+    ports::AttestationRepository, signature_recovery::Settled, AttestationError,
+    AttestationService, ChatSignature, SignatureKind, SignatureLookupResult, SignatureOwner,
 };
 use crate::metrics::consts::*;
 
@@ -29,6 +29,42 @@ pub(crate) const SIGNATURE_UNSUPPORTED: &str = "SIGNATURE_UNSUPPORTED";
 const SIGNATURE_UNSUPPORTED_MESSAGE: &str = "This model's responses are integrity-protected by an \
      end-to-end encrypted channel, not a per-response signature; there is no signature to \
      retrieve.";
+
+/// A signature fetched from the serving provider, as it is stored.
+pub(super) fn provider_tee_signature(
+    signature: inference_providers::ChatSignature,
+) -> ChatSignature {
+    ChatSignature {
+        text: signature.text,
+        signature: signature.signature,
+        signing_address: signature.signing_address,
+        signing_algo: signature.signing_algo,
+        signature_kind: Some(SignatureKind::ProviderTee),
+    }
+}
+
+/// Store `signatures` in one call; nothing to store is not a call.
+pub(super) async fn store_signatures(
+    repository: &std::sync::Arc<dyn AttestationRepository + Send + Sync>,
+    owner: SignatureOwner,
+    chat_id: &str,
+    signatures: Vec<ChatSignature>,
+) -> Result<(), AttestationError> {
+    if signatures.is_empty() {
+        return Ok(());
+    }
+    repository
+        .add_chat_signatures(owner, chat_id, signatures)
+        .await
+        .inspect_err(|e| {
+            tracing::error!(
+                organization_id = %owner.organization_id,
+                workspace_id = %owner.workspace_id,
+                error_kind = e.kind(),
+                "Failed to store chat signatures in repository"
+            );
+        })
+}
 
 impl AttestationService {
     /// Return the signature visible to the caller. When there is none
@@ -103,6 +139,9 @@ impl AttestationService {
             .ok_or_else(|| {
                 AttestationError::ProviderError("No provider found for chat signature".to_string())
             })?;
+        // Read before anything releases the pin: a retry needs the backend that holds
+        // the signature.
+        let backend_index = provider.chat_signature_backend_index(chat_id);
 
         if !provider.supports_chat_signatures() {
             // The pool pins the serving connection before it knows whether the
@@ -122,69 +161,30 @@ impl AttestationService {
         });
         let environment = get_environment();
         let env_tag = format!("{TAG_ENVIRONMENT}:{environment}");
-        // Fetch both algorithms independently. A slow or unavailable legacy
-        // ECDSA signature must not consume the shared streaming deadline before
-        // the SDK-default Ed25519 lookup gets a chance to run. Keep the result
-        // order deterministic so the repository batch remains stable.
-        let fetch_signature = |algo: &'static str| {
-            let provider = provider.clone();
-            async move {
-                let fetch = async {
-                    provider
-                        .get_signature(chat_id, Some(algo.to_string()))
-                        .await
-                        .map_err(|e| AttestationError::ProviderError(e.to_string()))
-                };
-                let result = match fetch_deadline {
-                    Some(deadline) => match tokio::time::timeout_at(deadline, fetch).await {
-                        Ok(result) => result,
-                        Err(_) => Err(AttestationError::ProviderError(format!(
-                            "Timed out fetching chat signature for algorithm: {algo}"
-                        ))),
-                    },
-                    None => fetch.await,
-                };
-                let result = result.and_then(|signature| {
-                    if !signature.signing_algo.eq_ignore_ascii_case(algo) {
-                        return Err(AttestationError::ProviderError(
-                            "Signature algorithm differs from the requested algorithm".into(),
-                        ));
-                    }
-
-                    Ok(signature)
-                });
-
-                (algo, result)
-            }
+        // One task fetches both algorithms independently, retries a late one, stores
+        // and reports; it also releases the routing pin.
+        let (fetch_error, stored) = match self
+            .spawn_signature_store(
+                provider,
+                owner,
+                chat_id.to_string(),
+                backend_index,
+                fetch_deadline,
+            )
+            .await
+        {
+            Ok(Settled {
+                fetch_error,
+                stored,
+            }) => (fetch_error, stored),
+            Err(_) => (
+                Some(AttestationError::ProviderError(
+                    "Signature store ended without a result".to_string(),
+                )),
+                Ok(()),
+            ),
         };
-        let algorithms = provider.chat_signature_algorithms(chat_id);
-        let fetched =
-            futures::future::join_all(algorithms.iter().copied().map(fetch_signature)).await;
-        let mut signatures = Vec::with_capacity(algorithms.len());
-        let mut fetch_error = None;
-        for (algo, result) in fetched {
-            match result {
-                Ok(provider_signature) => signatures.push(ChatSignature {
-                    text: provider_signature.text,
-                    signature: provider_signature.signature,
-                    signing_address: provider_signature.signing_address,
-                    signing_algo: provider_signature.signing_algo,
-                    signature_kind: Some(SignatureKind::ProviderTee),
-                }),
-                Err(error) => {
-                    tracing::error!(
-                        signing_algo = algo,
-                        error_kind = error.kind(),
-                        "Failed to get chat signature from provider"
-                    );
-                    if fetch_error.is_none() {
-                        fetch_error = Some(error);
-                    }
-                }
-            }
-        }
         let fetched = if let Some(error) = fetch_error {
-            let duration = start_time.elapsed();
             self.metrics_service.record_count(
                 METRIC_VERIFICATION_FAILURE,
                 1,
@@ -192,49 +192,26 @@ impl AttestationService {
             );
             self.metrics_service.record_latency(
                 METRIC_VERIFICATION_DURATION,
-                duration,
+                start_time.elapsed(),
                 &[&env_tag],
             );
             Err(error)
         } else {
             Ok(())
         };
-
-        // Store whatever was fetched even if either algorithm failed or hit the
-        // fetch deadline, leaving time before the outer stream timeout. Both
-        // algorithms land in one statement:
-        // this runs before the client sees `[DONE]`, so every saved round
-        // trip is user-visible.
-        let stored: Result<(), AttestationError> = if signatures.is_empty() {
-            Ok(())
-        } else {
-            self.repository
-                .add_chat_signatures(owner, chat_id, signatures)
-                .await
-                .inspect_err(|e| {
-                    tracing::error!(
-                        organization_id = %owner.organization_id,
-                        workspace_id = %owner.workspace_id,
-                        error_kind = e.kind(),
-                        "Failed to store chat signatures in repository"
-                    );
-                    let duration = start_time.elapsed();
-                    self.metrics_service.record_count(
-                        METRIC_VERIFICATION_FAILURE,
-                        1,
-                        &[&format!("{TAG_REASON}:{REASON_REPOSITORY_ERROR}"), &env_tag],
-                    );
-                    self.metrics_service.record_latency(
-                        METRIC_VERIFICATION_DURATION,
-                        duration,
-                        &[&env_tag],
-                    );
-                })
-        };
-        let result = fetched.and(stored);
-
-        provider.unpin_chat_connection(chat_id);
-        result?;
+        let stored = stored.inspect_err(|_| {
+            self.metrics_service.record_count(
+                METRIC_VERIFICATION_FAILURE,
+                1,
+                &[&format!("{TAG_REASON}:{REASON_REPOSITORY_ERROR}"), &env_tag],
+            );
+            self.metrics_service.record_latency(
+                METRIC_VERIFICATION_DURATION,
+                start_time.elapsed(),
+                &[&env_tag],
+            );
+        });
+        fetched.and(stored)?;
 
         let duration = start_time.elapsed();
         self.metrics_service

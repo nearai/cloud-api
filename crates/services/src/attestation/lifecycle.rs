@@ -142,6 +142,7 @@ impl AttestationService {
             gateway_quote_collector: Arc::new(DstackGatewayQuoteCollector),
             model_attestation_collector,
             report_cache,
+            signature_recovery: super::signature_recovery::new_limit(),
         })
     }
 }

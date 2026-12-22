@@ -149,6 +149,11 @@ pub async fn store_signatures_directly<F: std::future::Future>(fut: F) -> F::Out
     STORE_DIRECTLY.scope((), fut).await
 }
 
+/// Whether the caller runs inside [`store_signatures_directly`].
+pub fn stores_directly() -> bool {
+    STORE_DIRECTLY.try_with(|_| ()).is_ok()
+}
+
 /// A signature a route is still producing. The route's deferred usage does not hold the
 /// response for it until the ticket is dropped.
 pub struct SignatureTicket {
@@ -250,7 +255,7 @@ impl AttestationRepository for SignatureQueueRepository {
         }
         let count = signatures.len() as i64;
         let started = Instant::now();
-        if STORE_DIRECTLY.try_with(|_| ()).is_ok() {
+        if stores_directly() {
             router
                 .metrics
                 .record_count(METRIC_SIGNATURE_STORED_DIRECTLY, count, &[]);

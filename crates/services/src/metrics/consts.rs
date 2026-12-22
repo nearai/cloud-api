@@ -18,6 +18,16 @@ pub const METRIC_VERIFICATION_SUCCESS: &str = "cloud_api.verification.success";
 pub const METRIC_VERIFICATION_FAILURE: &str = "cloud_api.verification.failure";
 pub const METRIC_VERIFICATION_DURATION: &str = "cloud_api.verification.duration";
 
+// The one retry of a provider signature fetch that is late or failed.
+// `outcome`: recovered | unneeded (the first fetch supplied everything) | failed |
+// skipped (over the concurrency cap) | no_backend (the serving backend is not known).
+// A failed write to the platform can still count as `recovered`: read it together with
+// `cloud_api.usage_sink.signature_write_outcome`.
+pub const METRIC_SIGNATURE_RECOVERY: &str = "cloud_api.signature.recovery";
+/// Time from the start of a recovery to the stored signature, for `recovered`.
+pub const METRIC_SIGNATURE_RECOVERY_DURATION: &str = "cloud_api.signature.recovery_duration";
+pub const TAG_OUTCOME: &str = "outcome";
+
 // E2EE protocol version usage & minimum-version enforcement counter.
 // Closed-cardinality tags only: `version` (1|2|3), `algo` (ecdsa|ed25519|unknown),
 // `outcome` (accepted|rejected_min_version).

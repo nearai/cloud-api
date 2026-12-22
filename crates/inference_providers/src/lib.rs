@@ -770,19 +770,27 @@ pub trait InferenceProvider {
         None
     }
 
-    /// Fetch a signature from backend `backend_index` over a new verified
-    /// connection, instead of the pooled one. The pooled client is left
-    /// unchanged and a connection that fails verification fails the fetch.
+    /// Fetch the signatures of `signing_algos` from backend `backend_index`, all
+    /// over one new verified connection instead of the pooled one, and return one
+    /// result per algorithm, in order. A fetch still running at `deadline` ends
+    /// as a timeout without affecting the others. The pooled client is left
+    /// unchanged and a connection that fails verification fails every fetch.
     /// The default does not support it.
-    async fn get_signature_on_new_connection(
+    async fn get_signatures_on_new_connection(
         &self,
         _chat_id: &str,
-        _signing_algo: Option<String>,
+        signing_algos: &[&'static str],
         _backend_index: u64,
-    ) -> Result<ChatSignature, CompletionError> {
-        Err(CompletionError::InvalidResponse(
-            "signature fetch on a new connection is not supported".to_string(),
-        ))
+        _deadline: tokio::time::Instant,
+    ) -> Vec<Result<ChatSignature, CompletionError>> {
+        signing_algos
+            .iter()
+            .map(|_| {
+                Err(CompletionError::InvalidResponse(
+                    "signature fetch on a new connection is not supported".to_string(),
+                ))
+            })
+            .collect()
     }
 
     /// The provider client's own configured timeout for a signature fetch, when it has one.

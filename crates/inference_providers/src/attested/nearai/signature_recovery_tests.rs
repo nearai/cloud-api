@@ -3,7 +3,7 @@
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const CHAT: &str = "synthetic-chat";
@@ -37,7 +37,8 @@ impl crate::BackendVerifier for NumberingVerifier {
     }
 }
 
-/// Answers a signature whose address is the number of the client that asked.
+/// Answers a signature of the asked algorithm whose address is the number of
+/// the client that asked.
 async fn signature_server() -> MockServer {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
@@ -46,7 +47,12 @@ async fn signature_server() -> MockServer {
             ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "text": "synthetic", "signature": "0xsig",
                 "signing_address": request.headers["x-client"].to_str().unwrap(),
-                "signing_algo": "ecdsa",
+                "signing_algo": request
+                    .url
+                    .query_pairs()
+                    .find(|(key, _)| key == "signing_algo")
+                    .unwrap()
+                    .1,
             }))
         })
         .mount(&server)
@@ -84,19 +90,32 @@ fn provider_for(
     (provider, verifier)
 }
 
+const ALGOS: [&str; 2] = ["ecdsa", "ed25519"];
+
+async fn fetch_both(
+    provider: &Provider,
+    deadline: Duration,
+) -> Vec<Result<ChatSignature, CompletionError>> {
+    provider
+        .get_signatures_on_new_connection(CHAT, &ALGOS, 0, tokio::time::Instant::now() + deadline)
+        .await
+}
+
 #[tokio::test]
-async fn a_new_connection_reaches_the_pinned_index_and_leaves_the_pooled_client() {
+async fn one_new_connection_serves_all_algorithms_and_leaves_the_pooled_client() {
     let server = signature_server().await;
     let (provider, verifier) = provider_for(*server.address(), None, 5);
     provider.fleet.get_or_verify_index_client(0).await.unwrap();
     assert_eq!(verifier.calls.load(Ordering::SeqCst), 1);
 
-    let recovered = provider
-        .get_signature_on_new_connection(CHAT, Some("ecdsa".into()), 0)
-        .await
-        .unwrap();
-    assert_eq!(recovered.signing_address, "1", "answered by a new client");
-    assert_eq!(verifier.calls.load(Ordering::SeqCst), 2);
+    let recovered = fetch_both(&provider, Duration::from_secs(5)).await;
+    assert_eq!(recovered.len(), 2);
+    for (result, algo) in recovered.into_iter().zip(ALGOS) {
+        let signature = result.unwrap();
+        assert_eq!(signature.signing_algo, algo);
+        assert_eq!(signature.signing_address, "1", "answered by the new client");
+    }
+    assert_eq!(verifier.calls.load(Ordering::SeqCst), 2, "one connection");
 
     // The pooled client was not replaced by the new one.
     let pooled = provider
@@ -108,25 +127,75 @@ async fn a_new_connection_reaches_the_pinned_index_and_leaves_the_pooled_client(
 }
 
 #[tokio::test]
-async fn a_new_connection_that_fails_verification_fails_the_fetch() {
+async fn a_new_connection_that_fails_verification_fails_every_fetch() {
     let server = signature_server().await;
     let (provider, _) = provider_for(*server.address(), Some(1), 5);
     provider.fleet.get_or_verify_index_client(0).await.unwrap();
 
-    let result = provider
-        .get_signature_on_new_connection(CHAT, Some("ecdsa".into()), 0)
-        .await;
-    assert!(result.is_err());
+    let results = fetch_both(&provider, Duration::from_secs(5)).await;
+    assert!(results.len() == 2 && results.iter().all(Result::is_err));
     // No fallback to the pooled client or the general one.
     assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_new_connection_takes_no_verification_permit() {
+    let server = signature_server().await;
+    let (provider, verifier) = provider_for(*server.address(), None, 5);
+    let semaphore = &provider.fleet.verification_semaphore;
+    semaphore.forget_permits(semaphore.available_permits());
+
+    let results = fetch_both(&provider, Duration::from_secs(5)).await;
+    assert!(results.iter().all(Result::is_ok));
+    assert_eq!(verifier.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(semaphore.available_permits(), 0);
+}
+
+#[tokio::test]
+async fn a_new_connection_respects_an_active_channel_binding_backoff() {
+    let server = signature_server().await;
+    let (provider, verifier) = provider_for(*server.address(), None, 5);
+    *provider.fleet.channel_binding_failed_at[0].lock().unwrap() =
+        Some(tokio::time::Instant::now());
+
+    let results = fetch_both(&provider, Duration::from_secs(5)).await;
+    assert!(results.iter().all(Result::is_err));
+    assert_eq!(verifier.calls.load(Ordering::SeqCst), 0, "no attestation");
+}
+
+#[tokio::test]
+async fn a_stalled_algorithm_does_not_discard_the_other() {
+    let server = signature_server().await;
+    Mock::given(method("GET"))
+        .and(query_param("signing_algo", "ed25519"))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(3)))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let (provider, _) = provider_for(*server.address(), None, 5);
+
+    let mut results = fetch_both(&provider, Duration::from_millis(500))
+        .await
+        .into_iter();
+    assert!(results.next().unwrap().is_ok());
+    assert!(matches!(
+        results.next().unwrap(),
+        Err(CompletionError::Timeout { .. })
+    ));
 }
 
 #[tokio::test]
 async fn timeout_transport_and_status_failures_are_distinct_errors() {
     let fetch = |provider: Provider| async move {
         provider
-            .get_signature_on_new_connection(CHAT, Some("ecdsa".into()), 0)
+            .get_signatures_on_new_connection(
+                CHAT,
+                &["ecdsa"],
+                0,
+                tokio::time::Instant::now() + Duration::from_secs(10),
+            )
             .await
+            .remove(0)
             .unwrap_err()
     };
 

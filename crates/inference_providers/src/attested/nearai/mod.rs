@@ -167,12 +167,18 @@ fn to_privacy_classify_error<E: std::fmt::Display>(e: E) -> PrivacyClassifyError
 }
 
 /// Which connection a signature fetch uses.
-#[derive(Clone, Copy)]
 enum SignatureConnection {
     /// The pooled, verified client of the chat's pinned index.
     Pooled,
-    /// A new verified connection to the given backend index.
-    New(u64),
+    /// A new verified client for the given backend index.
+    New { index: u64, client: Client },
+}
+
+fn deadline_error() -> CompletionError {
+    CompletionError::Timeout {
+        operation: "Signature fetch on a new connection".to_string(),
+        timeout_seconds: 0,
+    }
 }
 
 /// A failed signature request: a timeout is [`CompletionError::Timeout`], any
@@ -829,14 +835,6 @@ impl Fleet {
         }
     }
 
-    /// Get the client for a backend index, creating + verifying it inline if
-    /// needed. Verification targets the index's rotation SNI
-    /// (`<canonical>-i<index>.<base>`) so the pinned H2 connection lands on
-    /// backend `index`. Bounded by `verification_semaphore`; on exhausted
-    /// retries falls back to `fallback_client` only once a fingerprint is
-    /// pinned (else fails closed). A TLS channel-binding failure is not
-    /// retried, and the index is not verified again for
-    /// `CHANNEL_BINDING_BACKOFF`.
     /// The URL an index client is verified against: the index's rotation SNI,
     /// or the canonical base URL when rotation parts are missing.
     fn index_verify_url(&self, index: usize) -> String {
@@ -848,21 +846,23 @@ impl Fleet {
 
     /// Open and verify a new connection to backend `index`, through the same
     /// verifier as the pooled index client. The client is returned to the
-    /// caller only: it is never stored in `index_clients`.
+    /// caller only: it is never stored in `index_clients`. It takes no
+    /// `verification_semaphore` permit (live requests need them) and does not
+    /// start a channel-binding backoff, but it respects one that is active.
     async fn verify_new_index_client(&self, index: usize) -> Result<Client, CompletionError> {
         if index >= self.index_clients.len() {
             return Err(CompletionError::InvalidResponse(
                 "backend index out of range".to_string(),
             ));
         }
+        if self.channel_binding_backoff_remaining(index).is_some() {
+            return Err(CompletionError::CompletionError(
+                "backend index is in channel-binding backoff".to_string(),
+            ));
+        }
         let verifier = self.backend_verifier.as_ref().ok_or_else(|| {
             CompletionError::InvalidResponse("no backend verifier configured".to_string())
         })?;
-        let _permit = self
-            .verification_semaphore
-            .acquire()
-            .await
-            .expect("verification semaphore should never be closed");
         verifier
             .create_verified_client_with_capabilities(&self.index_verify_url(index))
             .await
@@ -870,6 +870,14 @@ impl Fleet {
             .map_err(|e| CompletionError::CompletionError(e.to_string()))
     }
 
+    /// Get the client for a backend index, creating + verifying it inline if
+    /// needed. Verification targets the index's rotation SNI
+    /// (`<canonical>-i<index>.<base>`) so the pinned H2 connection lands on
+    /// backend `index`. Bounded by `verification_semaphore`; on exhausted
+    /// retries falls back to `fallback_client` only once a fingerprint is
+    /// pinned (else fails closed). A TLS channel-binding failure is not
+    /// retried, and the index is not verified again for
+    /// `CHANNEL_BINDING_BACKOFF`.
     pub(super) async fn get_or_verify_index_client(
         &self,
         index: usize,
@@ -2205,7 +2213,7 @@ impl Fleet {
         &self,
         chat_id: &str,
         signing_algo: Option<String>,
-        connection: SignatureConnection,
+        connection: &SignatureConnection,
     ) -> Result<ChatSignature, CompletionError> {
         let signing_algo = signing_algo.unwrap_or_else(|| "ecdsa".to_string());
         let encoded_chat_id = urlencoding::encode(chat_id);
@@ -2226,11 +2234,11 @@ impl Fleet {
         // client.
         let rotation_index = match connection {
             SignatureConnection::Pooled => self.chat_signature_backend_index(chat_id),
-            SignatureConnection::New(index) => Some(index),
+            SignatureConnection::New { index, .. } => Some(*index),
         };
         let rotation_target = if let Some(index) = rotation_index {
             match self.rotation_url(index, "") {
-                None if matches!(connection, SignatureConnection::New(_)) => {
+                None if matches!(connection, SignatureConnection::New { .. }) => {
                     return Err(CompletionError::InvalidResponse(
                         "backend index has no rotation URL".to_string(),
                     ));
@@ -2245,14 +2253,7 @@ impl Fleet {
                             .get_or_verify_index_client(index as usize)
                             .await
                             .map(|verified| verified.client),
-                        SignatureConnection::New(_) => {
-                            match self.verify_new_index_client(index as usize).await {
-                                Ok(client) => Ok(client),
-                                // No fallback: a new connection that cannot be
-                                // verified fails the fetch.
-                                Err(e) => return Err(e),
-                            }
-                        }
+                        SignatureConnection::New { client, .. } => Ok(client.clone()),
                     };
                     match client {
                         Ok(client) => Some((index, url, client)),
@@ -2553,7 +2554,7 @@ impl InferenceProvider for Fleet {
         chat_id: &str,
         signing_algo: Option<String>,
     ) -> Result<ChatSignature, CompletionError> {
-        self.fetch_signature(chat_id, signing_algo, SignatureConnection::Pooled)
+        self.fetch_signature(chat_id, signing_algo, &SignatureConnection::Pooled)
             .await
     }
 
@@ -2565,17 +2566,34 @@ impl InferenceProvider for Fleet {
             .copied()
     }
 
-    async fn get_signature_on_new_connection(
+    async fn get_signatures_on_new_connection(
         &self,
         chat_id: &str,
-        signing_algo: Option<String>,
+        signing_algos: &[&'static str],
         backend_index: u64,
-    ) -> Result<ChatSignature, CompletionError> {
-        self.fetch_signature(
-            chat_id,
-            signing_algo,
-            SignatureConnection::New(backend_index),
+        deadline: tokio::time::Instant,
+    ) -> Vec<Result<ChatSignature, CompletionError>> {
+        // One verified connection for all algorithms, no fallback if it fails.
+        let client = match tokio::time::timeout_at(
+            deadline,
+            self.verify_new_index_client(backend_index as usize),
         )
+        .await
+        {
+            Ok(Ok(client)) => client,
+            Ok(Err(error)) => return signing_algos.iter().map(|_| Err(error.clone())).collect(),
+            Err(_) => return signing_algos.iter().map(|_| Err(deadline_error())).collect(),
+        };
+        let connection = SignatureConnection::New {
+            index: backend_index,
+            client,
+        };
+        futures_util::future::join_all(signing_algos.iter().map(|algo| async {
+            let fetch = self.fetch_signature(chat_id, Some(algo.to_string()), &connection);
+            tokio::time::timeout_at(deadline, fetch)
+                .await
+                .unwrap_or_else(|_| Err(deadline_error()))
+        }))
         .await
     }
 
@@ -3980,14 +3998,15 @@ impl InferenceProvider for Provider {
     fn chat_signature_backend_index(&self, chat_id: &str) -> Option<u64> {
         self.fleet.chat_signature_backend_index(chat_id)
     }
-    async fn get_signature_on_new_connection(
+    async fn get_signatures_on_new_connection(
         &self,
         chat_id: &str,
-        signing_algo: Option<String>,
+        signing_algos: &[&'static str],
         backend_index: u64,
-    ) -> Result<ChatSignature, CompletionError> {
+        deadline: tokio::time::Instant,
+    ) -> Vec<Result<ChatSignature, CompletionError>> {
         self.fleet
-            .get_signature_on_new_connection(chat_id, signing_algo, backend_index)
+            .get_signatures_on_new_connection(chat_id, signing_algos, backend_index, deadline)
             .await
     }
     fn pin_chat_connection(&self, request_hash: &str, chat_id: &str) {

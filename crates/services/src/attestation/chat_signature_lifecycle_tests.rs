@@ -63,6 +63,8 @@ pub(super) struct RecordingRepository {
     batch_sizes: Arc<Mutex<Vec<usize>>>,
     /// The caller's key and the request id in scope at each batch write.
     carried: Arc<Mutex<Vec<Carried>>>,
+    /// Whether each batch write ran with direct signature storing on.
+    directly: Arc<Mutex<Vec<bool>>>,
 }
 
 impl RecordingRepository {
@@ -79,6 +81,10 @@ impl RecordingRepository {
 
     pub(super) fn batch_sizes(&self) -> Vec<usize> {
         self.batch_sizes.lock().unwrap().clone()
+    }
+
+    pub(super) fn directly(&self) -> Vec<bool> {
+        self.directly.lock().unwrap().clone()
     }
 
     pub(super) fn carried(&self) -> Vec<Carried> {
@@ -103,6 +109,10 @@ impl AttestationRepository for RecordingRepository {
         signatures: Vec<ChatSignature>,
     ) -> Result<(), AttestationError> {
         self.batch_sizes.lock().unwrap().push(signatures.len());
+        self.directly
+            .lock()
+            .unwrap()
+            .push(crate::usage_sink::stores_directly());
         self.carried.lock().unwrap().push((
             crate::caller_credential::current_caller_credential(),
             crate::request_id::current_request_id(),

@@ -35,6 +35,12 @@ pub struct OtlpMetricsService {
     value_histograms: std::sync::Mutex<std::collections::HashMap<String, Histogram<f64>>>,
 }
 
+/// Bucket upper bounds, in milliseconds, up to the 30 s a recovery may take.
+const RECOVERY_DURATION_BOUNDARIES_MS: [f64; 11] = [
+    100.0, 250.0, 500.0, 1_000.0, 2_500.0, 5_000.0, 10_000.0, 15_000.0, 20_000.0, 30_000.0,
+    60_000.0,
+];
+
 impl OtlpMetricsService {
     pub fn new(meter_provider: &SdkMeterProvider) -> Self {
         let meter = meter_provider.meter("cloud-api");
@@ -89,6 +95,9 @@ impl MetricsServiceTrait for OtlpMetricsService {
                     "Time from first token to last token (decoding phase)"
                 }
                 consts::METRIC_VERIFICATION_DURATION => "Time to complete verification operation",
+                consts::METRIC_SIGNATURE_RECOVERY_DURATION => {
+                    "Time from the start of a signature recovery to the stored signature"
+                }
                 consts::METRIC_SIGNATURE_CREATION_DURATION => {
                     "Time to create and store gateway signatures"
                 }
@@ -99,11 +108,18 @@ impl MetricsServiceTrait for OtlpMetricsService {
                 _ => "Latency measurement",
             };
 
-            self.meter
+            let builder = self
+                .meter
                 .u64_histogram(name.to_string())
                 .with_description(description)
-                .with_unit("ms")
-                .build()
+                .with_unit("ms");
+            // The default boundaries end at 10 s; a recovery may take up to 30 s.
+            if name == consts::METRIC_SIGNATURE_RECOVERY_DURATION {
+                builder.with_boundaries(RECOVERY_DURATION_BOUNDARIES_MS.to_vec())
+            } else {
+                builder
+            }
+            .build()
         });
 
         let kv_tags = Self::parse_tags(tags);

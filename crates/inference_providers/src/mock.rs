@@ -792,6 +792,8 @@ type SystemOneHandler = Arc<
 /// How a scripted signature fetch ends.
 #[derive(Clone, Copy)]
 pub enum ScriptedFetch {
+    /// Succeeds after this many milliseconds.
+    Delay(u64),
     Stall,
     Timeout,
     Status,
@@ -809,6 +811,10 @@ impl SignatureScript {
     /// The failure a scripted fetch ends with; `None` when it succeeds.
     async fn fail(&self, fetch: Option<&ScriptedFetch>) -> Option<CompletionError> {
         Some(match fetch? {
+            ScriptedFetch::Delay(ms) => {
+                tokio::time::sleep(std::time::Duration::from_millis(*ms)).await;
+                return None;
+            }
             ScriptedFetch::Stall => std::future::pending().await,
             ScriptedFetch::Timeout => CompletionError::Timeout {
                 operation: "signature fetch".into(),
@@ -2267,40 +2273,42 @@ impl crate::InferenceProvider for MockProvider {
         signing_algos: &[&'static str],
         backend_index: u64,
         deadline: tokio::time::Instant,
-    ) -> Vec<Result<ChatSignature, CompletionError>> {
-        let Some(script) = &self.signature_script else {
-            return signing_algos
-                .iter()
-                .map(|_| {
-                    Err(CompletionError::InvalidResponse(
-                        "not supported".to_string(),
-                    ))
-                })
-                .collect();
-        };
+        results: crate::SignatureResults,
+    ) {
         // One "connection" for the batch; each fetch has the deadline on its own.
-        futures_util::future::join_all(signing_algos.iter().map(|algo| async move {
-            script
-                .new_connection_fetches
-                .lock()
-                .unwrap()
-                .push((algo.to_string(), backend_index));
-            let fetch = async {
-                match script.fail(script.new_connection.get(algo)).await {
-                    Some(error) => Err(error),
-                    None => self.plain_signature(chat_id, Some(algo.to_string())).await,
-                }
-            };
-            tokio::time::timeout_at(deadline, fetch)
-                .await
-                .unwrap_or_else(|_| {
-                    Err(CompletionError::Timeout {
-                        operation: "signature fetch".into(),
-                        timeout_seconds: 0,
-                    })
-                })
+        futures_util::future::join_all(signing_algos.iter().map(|algo| {
+            let results = &results;
+            async move {
+                let result = match &self.signature_script {
+                    None => Err(CompletionError::InvalidResponse(
+                        "not supported".to_string(),
+                    )),
+                    Some(script) => {
+                        script
+                            .new_connection_fetches
+                            .lock()
+                            .unwrap()
+                            .push((algo.to_string(), backend_index));
+                        let fetch = async {
+                            match script.fail(script.new_connection.get(algo)).await {
+                                Some(error) => Err(error),
+                                None => self.plain_signature(chat_id, Some(algo.to_string())).await,
+                            }
+                        };
+                        tokio::time::timeout_at(deadline, fetch)
+                            .await
+                            .unwrap_or_else(|_| {
+                                Err(CompletionError::Timeout {
+                                    operation: "signature fetch".into(),
+                                    timeout_seconds: 0,
+                                })
+                            })
+                    }
+                };
+                let _ = results.send((*algo, result));
+            }
         }))
-        .await
+        .await;
     }
 
     async fn get_attestation_report(

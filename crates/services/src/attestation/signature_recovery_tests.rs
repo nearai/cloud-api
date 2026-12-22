@@ -1,5 +1,6 @@
-//! A provider signature fetch that timed out or failed in transport is retried once in
-//! the background, on a new connection to the backend that served the chat.
+//! A provider signature fetch that is late, timed out or failed in transport is retried
+//! once, on a new connection to the backend that served the chat, while the response is
+//! still open; the one task that fetches also stores.
 use std::{
     sync::{Arc, Mutex},
     time::Duration,
@@ -11,8 +12,9 @@ use tokio::sync::Semaphore;
 
 use super::{
     chat_signature_lifecycle_tests::{lifecycle_service, owner, RecordingRepository},
+    chat_signatures::PROVIDER_SIGNATURE_FETCH_TIMEOUT,
     ports::AttestationServiceTrait,
-    signature_recovery::SIGNATURE_RECOVERY_TIMEOUT,
+    signature_recovery::{SIGNATURE_RECOVERY_TIMEOUT, SIGNATURE_RETRY_AFTER},
     AttestationError, AttestationService, STREAM_SIGNATURE_STORE_TIMEOUT,
 };
 use crate::{
@@ -75,6 +77,7 @@ impl Setup {
             .into_iter()
             .filter(|metric| metric.name == METRIC_SIGNATURE_RECOVERY)
             .flat_map(|metric| metric.tags)
+            .filter(|tag| tag.starts_with(TAG_OUTCOME))
             .collect()
     }
 
@@ -125,43 +128,36 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogCapture {
     }
 }
 
+const SECOND: Duration = Duration::from_secs(1);
+
 #[tokio::test(start_paused = true)]
-async fn a_late_fetch_is_recovered_without_delaying_the_response() {
+async fn a_stalled_first_fetch_is_recovered_before_the_response_ends() {
     use ScriptedFetch::*;
-    let log = LogCapture::default();
-    let _logging = tracing::subscriber::set_default(
-        tracing_subscriber::fmt()
-            .with_writer(log.clone())
-            .with_ansi(false)
-            .finish(),
-    );
-    let t = setup(&[("ecdsa", Transport), ("ed25519", Stall)], &[]).await;
+    let t = setup(&[("ed25519", Stall)], &[]).await;
     let tracked = crate::detached::live();
 
     let (result, elapsed) = t.end_of_response().await;
-    assert!(result.is_err());
-    assert!(
-        elapsed < STREAM_SIGNATURE_STORE_TIMEOUT,
-        "the response ends within today's bound"
+    assert!(result.is_ok());
+    assert_eq!(
+        elapsed, SIGNATURE_RETRY_AFTER,
+        "stored when the retry answers"
     );
-    assert!(t.stored_algos().is_empty());
-    assert_eq!(t.released(), 0, "the recovery task owns the pin");
-    // Shutdown waits for tracked tasks; a pending recovery must not be one. The
-    // counter is process-wide, so this holds when each test has its own process
-    // (nextest).
-    assert_eq!(crate::detached::live(), tracked);
-
-    // The route releases the pin when the store fails; the task does not need it.
-    t.service.release_chat_signature_pin(CHAT).await;
-
-    settle(|| t.stored_algos().len() == 2 && t.outcomes().len() == 1).await;
-    assert_eq!(t.outcomes(), vec!["outcome:recovered".to_string()]);
     assert_eq!(t.stored_algos(), vec!["ecdsa", "ed25519"]);
-    assert!(t
-        .repository
-        .stored_rows()
+    assert_eq!(t.repository.batch_sizes(), vec![2], "one write");
+    assert_eq!(
+        t.provider.new_connection_fetches(),
+        vec![("ed25519".to_string(), BACKEND_INDEX)],
+        "only the missing algorithm is fetched again"
+    );
+    settle(|| t.outcomes().len() == 1 && t.released() == 1).await;
+    assert_eq!(t.outcomes(), vec!["outcome:recovered".to_string()]);
+    let recorded = t.metrics.get_metrics();
+    assert!(recorded
         .iter()
-        .all(|(stored_owner, chat_id, _)| *stored_owner == Some(owner()) && chat_id == CHAT));
+        .any(|metric| metric.name == METRIC_SIGNATURE_RECOVERY_DURATION));
+    // Shutdown waits for tracked tasks; the store task must not be one. The counter
+    // is process-wide, so this holds when each test has its own process (nextest).
+    assert_eq!(crate::detached::live(), tracked);
     assert_eq!(
         t.repository.carried().last(),
         Some(&(
@@ -170,46 +166,125 @@ async fn a_late_fetch_is_recovered_without_delaying_the_response() {
         )),
         "the write carries the caller's key and the request id"
     );
-    let mut fetches = t.provider.new_connection_fetches();
-    fetches.sort();
-    assert_eq!(
-        fetches,
-        vec![
-            ("ecdsa".to_string(), BACKEND_INDEX),
-            ("ed25519".to_string(), BACKEND_INDEX)
-        ]
-    );
-    settle(|| t.released() == 2).await;
+    assert_eq!(t.repository.directly(), vec![false]);
+}
 
-    let logs = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+#[tokio::test(start_paused = true)]
+async fn a_fast_first_fetch_is_not_retried() {
+    let t = setup(&[], &[]).await;
+
+    let (result, elapsed) = t.end_of_response().await;
+    assert!(result.is_ok());
+    assert_eq!(elapsed, Duration::ZERO);
+    assert_eq!(t.stored_algos(), vec!["ecdsa", "ed25519"]);
+    settle(|| t.released() == 1).await;
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert!(t.provider.new_connection_fetches().is_empty());
+    assert!(t.outcomes().is_empty());
+    assert!(!t
+        .metrics
+        .get_metrics()
+        .iter()
+        .any(|metric| metric.name == METRIC_SIGNATURE_RECOVERY_DURATION));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_first_fetch_answering_during_the_retry_is_stored_once() {
+    use ScriptedFetch::*;
+    // The retry is slower than the first fetch.
+    let t = setup(&[("ecdsa", Delay(1500))], &[("ecdsa", Delay(10_000))]).await;
+
+    let (result, elapsed) = t.end_of_response().await;
+    assert!(result.is_ok());
+    assert_eq!(elapsed, Duration::from_millis(1500));
+    settle(|| t.outcomes().len() == 1 && t.released() == 1).await;
+    assert_eq!(t.outcomes(), vec!["outcome:unneeded".to_string()]);
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(t.stored_algos(), vec!["ecdsa", "ed25519"]);
+    assert_eq!(t.repository.batch_sizes(), vec![2], "stored once");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_early_transport_failure_starts_the_retry_at_once() {
+    use ScriptedFetch::*;
+    let t = setup(&[("ecdsa", Transport), ("ed25519", Stall)], &[]).await;
+
+    let (result, elapsed) = t.end_of_response().await;
+    assert!(result.is_ok());
+    assert_eq!(elapsed, Duration::ZERO, "no wait for the delay");
+    assert_eq!(t.stored_algos(), vec!["ecdsa", "ed25519"]);
+    settle(|| t.outcomes().len() == 1).await;
+    assert_eq!(t.outcomes(), vec!["outcome:recovered".to_string()]);
+}
+
+/// Defect A: a first fetch that fails at the deadline while the retry still runs
+/// leaves the retry alone.
+#[tokio::test(start_paused = true)]
+async fn a_retry_answering_after_the_deadline_is_still_stored() {
+    use ScriptedFetch::*;
+    let t = setup(&[("ecdsa", Stall)], &[("ecdsa", Delay(5000))]).await;
+
+    let (result, elapsed) = t.end_of_response().await;
     assert!(
-        logs.contains("timeout") && logs.contains("transport"),
-        "{logs}"
+        matches!(&result, Err(AttestationError::ProviderError(m)) if m.contains("Timed out")),
+        "{result:?}"
     );
+    assert_eq!(elapsed, PROVIDER_SIGNATURE_FETCH_TIMEOUT, "today's time");
+    assert_eq!(t.stored_algos(), vec!["ed25519"], "stored at the report");
+    assert_eq!(t.released(), 0, "the retry is still running");
+
+    settle(|| t.outcomes().len() == 1 && t.released() == 1).await;
+    assert_eq!(t.outcomes(), vec!["outcome:recovered".to_string()]);
+    assert_eq!(t.stored_algos(), vec!["ecdsa", "ed25519"]);
+    assert_eq!(t.repository.batch_sizes(), vec![1, 1]);
+}
+
+/// Defect B: a stalled algorithm does not hold back one that arrived.
+#[tokio::test(start_paused = true)]
+async fn a_stalled_algorithm_does_not_hold_back_the_other() {
+    use ScriptedFetch::*;
+    let log = LogCapture::default();
+    let _logging = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_writer(log.clone())
+            .with_ansi(false)
+            .finish(),
+    );
+    let t = setup(&[("ecdsa", Stall), ("ed25519", Stall)], &[("ecdsa", Stall)]).await;
+
+    let (result, elapsed) = t.end_of_response().await;
+    assert!(result.is_err());
+    assert!(elapsed < STREAM_SIGNATURE_STORE_TIMEOUT, "today's bound");
+    assert_eq!(
+        t.stored_algos(),
+        vec!["ed25519"],
+        "stored before the response ends"
+    );
+    assert_eq!(t.released(), 0, "the retry still runs for the other");
+
+    settle(|| t.outcomes().len() == 1 && t.released() == 1).await;
+    assert_eq!(t.outcomes(), vec!["outcome:failed".to_string()]);
+    assert_eq!(t.stored_algos(), vec!["ed25519"]);
+    let logs = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    assert!(logs.contains("timeout"), "{logs}");
     assert!(!logs.contains(CHAT) && !logs.contains("synthetic") && !logs.contains("http"));
 }
 
 #[tokio::test(start_paused = true)]
-async fn only_the_missing_algorithm_is_refetched() {
+async fn a_dropped_caller_does_not_cancel_the_store() {
     use ScriptedFetch::*;
-    let t = setup(
-        &[("ed25519", Stall)],
-        // A second fetch of the stored algorithm would fail the recovery.
-        &[("ecdsa", Status)],
-    )
-    .await;
-
-    let (result, _) = t.end_of_response().await;
-    assert!(result.is_err());
-    assert_eq!(t.stored_algos(), vec!["ecdsa"], "stored at once");
-
-    settle(|| t.outcomes().len() == 1).await;
-    assert_eq!(t.outcomes(), vec!["outcome:recovered".to_string()]);
-    assert_eq!(t.stored_algos(), vec!["ecdsa", "ed25519"]);
-    assert_eq!(
-        t.provider.new_connection_fetches(),
-        vec![("ed25519".to_string(), BACKEND_INDEX)]
-    );
+    // Dropped before the retry starts, and after it has.
+    for (leaves_after, retry) in [
+        (SECOND / 2, &[][..]),
+        (2 * SECOND, &[("ecdsa", Delay(2500))][..]),
+    ] {
+        let t = setup(&[("ecdsa", Stall), ("ed25519", Stall)], retry).await;
+        let timed_out = tokio::time::timeout(leaves_after, t.end_of_response()).await;
+        assert!(timed_out.is_err(), "the caller left");
+        settle(|| t.stored_algos().len() == 2 && t.released() == 1).await;
+        settle(|| t.outcomes().len() == 1).await;
+        assert_eq!(t.outcomes(), vec!["outcome:recovered".to_string()]);
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -217,38 +292,18 @@ async fn a_definitive_http_error_is_not_retried() {
     use ScriptedFetch::*;
     let t = setup(&[("ecdsa", Status), ("ed25519", Status)], &[]).await;
 
-    let (result, _) = t.end_of_response().await;
+    let (result, elapsed) = t.end_of_response().await;
     assert!(result.is_err());
-    assert_eq!(t.released(), 1, "released as before");
+    assert_eq!(elapsed, Duration::ZERO);
+    settle(|| t.released() == 1).await;
     tokio::time::sleep(Duration::from_secs(60)).await;
     assert!(t.provider.new_connection_fetches().is_empty());
     assert!(t.outcomes().is_empty());
     assert!(t.stored_algos().is_empty());
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_stalled_fetch_does_not_discard_the_one_that_arrived() {
-    use ScriptedFetch::*;
-    let t = setup(
-        &[("ecdsa", Stall), ("ed25519", Stall)],
-        &[("ed25519", Stall)],
-    )
-    .await;
-
-    let (result, _) = t.end_of_response().await;
-    assert!(result.is_err());
-    tokio::time::sleep(SIGNATURE_RECOVERY_TIMEOUT - Duration::from_secs(10)).await;
-    assert_eq!(t.released(), 0, "still owned while the retry runs");
-    assert!(t.outcomes().is_empty());
-
-    settle(|| t.outcomes().len() == 1).await;
-    assert_eq!(t.outcomes(), vec!["outcome:failed".to_string()]);
-    assert_eq!(t.stored_algos(), vec!["ecdsa"], "the fetched one is stored");
-    settle(|| t.released() == 1).await;
-}
-
 #[test]
-fn aborting_the_recovery_releases_the_pin() {
+fn aborting_the_store_task_releases_the_pin() {
     use ScriptedFetch::*;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()
@@ -263,7 +318,7 @@ fn aborting_the_recovery_releases_the_pin() {
         .await;
         let (result, _) = t.end_of_response().await;
         assert!(result.is_err());
-        assert_eq!(t.released(), 0, "the recovery task owns the pin");
+        assert_eq!(t.released(), 0, "the task owns the pin");
         t
     });
     // Dropping the runtime cancels the pending task, as a shutdown does.
@@ -272,15 +327,46 @@ fn aborting_the_recovery_releases_the_pin() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn over_the_cap_the_pin_is_released_and_nothing_is_retried() {
+async fn over_the_cap_nothing_is_retried_and_the_result_is_todays() {
     use ScriptedFetch::*;
     let mut t = setup(&[("ecdsa", Stall), ("ed25519", Stall)], &[]).await;
     t.service.signature_recovery = Arc::new(Semaphore::new(0));
 
-    let (result, _) = t.end_of_response().await;
+    let (result, elapsed) = t.end_of_response().await;
     assert!(result.is_err());
-    assert_eq!(t.released(), 1);
+    assert_eq!(elapsed, PROVIDER_SIGNATURE_FETCH_TIMEOUT);
+    settle(|| t.released() == 1).await;
     assert_eq!(t.outcomes(), vec!["outcome:skipped".to_string()]);
     tokio::time::sleep(Duration::from_secs(60)).await;
     assert!(t.provider.new_connection_fetches().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_store_without_a_fetch_deadline_ends_within_the_retry_bound() {
+    use ScriptedFetch::*;
+    let t = setup(
+        &[("ecdsa", Stall), ("ed25519", Stall)],
+        &[("ecdsa", Stall), ("ed25519", Stall)],
+    )
+    .await;
+
+    let started = tokio::time::Instant::now();
+    let result = t
+        .service
+        .store_chat_signature_from_provider(owner(), CHAT)
+        .await;
+    assert!(result.is_err());
+    assert_eq!(started.elapsed(), SIGNATURE_RECOVERY_TIMEOUT);
+    settle(|| t.released() == 1).await;
+    assert_eq!(t.outcomes(), vec!["outcome:failed".to_string()]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn direct_storing_is_kept_by_the_task() {
+    use ScriptedFetch::*;
+    let t = setup(&[("ed25519", Stall)], &[]).await;
+
+    let stored = crate::usage_sink::store_signatures_directly(t.end_of_response()).await;
+    assert!(stored.0.is_ok());
+    assert_eq!(t.repository.directly(), vec![true]);
 }

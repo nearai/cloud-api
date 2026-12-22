@@ -619,6 +619,10 @@ pub struct DiscoveryPush {
     pub complete: bool,
 }
 
+/// Where [`InferenceProvider::get_signatures_on_new_connection`] sends each algorithm's result.
+pub type SignatureResults =
+    tokio::sync::mpsc::UnboundedSender<(&'static str, Result<ChatSignature, CompletionError>)>;
+
 #[async_trait]
 pub trait InferenceProvider {
     /// Lists all available models from this provider
@@ -771,26 +775,27 @@ pub trait InferenceProvider {
     }
 
     /// Fetch the signatures of `signing_algos` from backend `backend_index`, all
-    /// over one new verified connection instead of the pooled one, and return one
-    /// result per algorithm, in order. A fetch still running at `deadline` ends
-    /// as a timeout without affecting the others. The pooled client is left
-    /// unchanged and a connection that fails verification fails every fetch.
-    /// The default does not support it.
+    /// over one new verified connection instead of the pooled one, and send each
+    /// algorithm's result to `results` as it arrives, one per algorithm. A fetch
+    /// still running at `deadline` ends as a timeout without affecting the others.
+    /// The pooled client is left unchanged and a connection that fails
+    /// verification fails every fetch. The default does not support it.
     async fn get_signatures_on_new_connection(
         &self,
         _chat_id: &str,
         signing_algos: &[&'static str],
         _backend_index: u64,
         _deadline: tokio::time::Instant,
-    ) -> Vec<Result<ChatSignature, CompletionError>> {
-        signing_algos
-            .iter()
-            .map(|_| {
+        results: SignatureResults,
+    ) {
+        for algo in signing_algos {
+            let _ = results.send((
+                algo,
                 Err(CompletionError::InvalidResponse(
                     "signature fetch on a new connection is not supported".to_string(),
-                ))
-            })
-            .collect()
+                )),
+            ));
+        }
     }
 
     /// The provider client's own configured timeout for a signature fetch, when it has one.

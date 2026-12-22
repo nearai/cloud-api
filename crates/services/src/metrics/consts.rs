@@ -19,8 +19,10 @@ pub const METRIC_VERIFICATION_FAILURE: &str = "cloud_api.verification.failure";
 pub const METRIC_VERIFICATION_DURATION: &str = "cloud_api.verification.duration";
 
 // Background recovery of a provider signature whose end-of-response fetch failed.
-// `outcome`: recovered | failed | skipped (over the concurrency cap).
+// `outcome`: recovered | unneeded | failed | skipped (over the concurrency cap).
 pub const METRIC_SIGNATURE_RECOVERY: &str = "cloud_api.signature.recovery";
+/// Time from the start of a recovery to the stored signature, for `recovered`.
+pub const METRIC_SIGNATURE_RECOVERY_DURATION: &str = "cloud_api.signature.recovery_duration";
 pub const TAG_OUTCOME: &str = "outcome";
 
 // E2EE protocol version usage & minimum-version enforcement counter.

@@ -2572,7 +2572,8 @@ impl InferenceProvider for Fleet {
         signing_algos: &[&'static str],
         backend_index: u64,
         deadline: tokio::time::Instant,
-    ) -> Vec<Result<ChatSignature, CompletionError>> {
+        results: crate::SignatureResults,
+    ) {
         // One verified connection for all algorithms, no fallback if it fails.
         let client = match tokio::time::timeout_at(
             deadline,
@@ -2580,13 +2581,17 @@ impl InferenceProvider for Fleet {
         )
         .await
         {
-            Ok(Ok(client)) => client,
-            Ok(Err(error)) => return signing_algos.iter().map(|_| Err(error.clone())).collect(),
-            Err(_) => {
-                return signing_algos
-                    .iter()
-                    .map(|_| Err(deadline_error()))
-                    .collect()
+            Ok(Ok(client)) => Ok(client),
+            Ok(Err(error)) => Err(error),
+            Err(_) => Err(deadline_error()),
+        };
+        let client = match client {
+            Ok(client) => client,
+            Err(error) => {
+                for algo in signing_algos {
+                    let _ = results.send((algo, Err(error.clone())));
+                }
+                return;
             }
         };
         // After a backend count change the index may name another verified
@@ -2597,11 +2602,12 @@ impl InferenceProvider for Fleet {
         };
         futures_util::future::join_all(signing_algos.iter().map(|algo| async {
             let fetch = self.fetch_signature(chat_id, Some(algo.to_string()), &connection);
-            tokio::time::timeout_at(deadline, fetch)
+            let result = tokio::time::timeout_at(deadline, fetch)
                 .await
-                .unwrap_or_else(|_| Err(deadline_error()))
+                .unwrap_or_else(|_| Err(deadline_error()));
+            let _ = results.send((*algo, result));
         }))
-        .await
+        .await;
     }
 
     fn pin_chat_connection(&self, request_hash: &str, chat_id: &str) {
@@ -4011,9 +4017,16 @@ impl InferenceProvider for Provider {
         signing_algos: &[&'static str],
         backend_index: u64,
         deadline: tokio::time::Instant,
-    ) -> Vec<Result<ChatSignature, CompletionError>> {
+        results: crate::SignatureResults,
+    ) {
         self.fleet
-            .get_signatures_on_new_connection(chat_id, signing_algos, backend_index, deadline)
+            .get_signatures_on_new_connection(
+                chat_id,
+                signing_algos,
+                backend_index,
+                deadline,
+                results,
+            )
             .await
     }
     fn pin_chat_connection(&self, request_hash: &str, chat_id: &str) {

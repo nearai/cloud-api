@@ -92,13 +92,40 @@ fn provider_for(
 
 const ALGOS: [&str; 2] = ["ecdsa", "ed25519"];
 
+/// The results of one new-connection fetch of `algos`, in the order of `algos`.
+async fn fetch_on_new_connection(
+    provider: &Provider,
+    algos: &[&'static str],
+    deadline: Duration,
+) -> Vec<Result<ChatSignature, CompletionError>> {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    provider
+        .get_signatures_on_new_connection(
+            CHAT,
+            algos,
+            0,
+            tokio::time::Instant::now() + deadline,
+            tx,
+        )
+        .await;
+    let mut delivered = Vec::new();
+    while let Ok(item) = rx.try_recv() {
+        delivered.push(item);
+    }
+    algos
+        .iter()
+        .map(|algo| {
+            let at = delivered.iter().position(|(a, _)| a == algo).unwrap();
+            delivered.swap_remove(at).1
+        })
+        .collect()
+}
+
 async fn fetch_both(
     provider: &Provider,
     deadline: Duration,
 ) -> Vec<Result<ChatSignature, CompletionError>> {
-    provider
-        .get_signatures_on_new_connection(CHAT, &ALGOS, 0, tokio::time::Instant::now() + deadline)
-        .await
+    fetch_on_new_connection(provider, &ALGOS, deadline).await
 }
 
 #[tokio::test]
@@ -187,13 +214,7 @@ async fn a_stalled_algorithm_does_not_discard_the_other() {
 #[tokio::test]
 async fn timeout_transport_and_status_failures_are_distinct_errors() {
     let fetch = |provider: Provider| async move {
-        provider
-            .get_signatures_on_new_connection(
-                CHAT,
-                &["ecdsa"],
-                0,
-                tokio::time::Instant::now() + Duration::from_secs(10),
-            )
+        fetch_on_new_connection(&provider, &["ecdsa"], Duration::from_secs(10))
             .await
             .remove(0)
             .unwrap_err()

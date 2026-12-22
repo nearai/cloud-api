@@ -88,11 +88,12 @@ organization id and an error kind only (never the chat id, key or signature);
 the request itself is not failed. A write that lands after its deadline is still
 stored by the platform.
 
-When the provider's signature fetch at the end of a response times out or fails
-in transport, one background task fetches the missing algorithms again, once,
-over one new verified connection to the backend that served it, and stores what
-arrives. A definitive HTTP error is not retried. The outcome is counted in
-`cloud_api.signature.recovery` (`recovered`, `failed`, `skipped`).
+One task per response fetches the provider's signatures and stores them. A fetch
+unanswered after 1 s, or failed in timeout or transport, starts one retry of the
+missing algorithms over a new verified connection to the backend that served it; an
+HTTP error is not retried. The response waits as before for what arrived; later
+arrivals are stored within 30 s of the retry's start. Retries are counted in
+`cloud_api.signature.recovery` (`recovered`, `unneeded`, `failed`, `skipped`).
 
 Metrics, all under `cloud_api.usage_sink.`: `signature_write_seconds`
 (histogram, label `outcome`), and `signature_write_outcome` (counter) with

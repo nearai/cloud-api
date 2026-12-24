@@ -117,7 +117,7 @@ pub(crate) fn cases() -> Vec<Case> {
             path: "/v1/embeddings",
             body: json!({"model": EMBEDDING, "input": "Hello world"}),
             kind: "embedding",
-            signs: false,
+            signs: true,
         },
         Case {
             name: "images",

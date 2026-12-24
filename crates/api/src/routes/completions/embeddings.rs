@@ -271,13 +271,26 @@ pub async fn embeddings(
     {
         Ok(response_bytes) => {
             let mut stored = true;
+            let ephemeral_v4 =
+                encryption_headers.is_e2ee_v4() && encryption_headers.key_mode.is_some();
+            let embedding_id = if ephemeral_v4 {
+                None
+            } else {
+                inference_providers::extract_json_response_id(&response_bytes)
+            };
             if encryption_headers.is_e2ee_v4() {
                 if let Err(err) =
                     crate::routes::common::require_v4_encrypted_response_bytes(&response_bytes)
                 {
+                    if let Some(ref id) = embedding_id {
+                        app_state
+                            .attestation_service
+                            .release_chat_signature_pin(id)
+                            .await;
+                    }
                     return err.into_response();
                 }
-                if encryption_headers.key_mode.is_some() {
+                if ephemeral_v4 {
                     let id =
                         inference_providers::v4_receipt_id(&response_bytes).unwrap_or_default();
                     stored = store_provider_signature_before_response(
@@ -289,65 +302,85 @@ pub async fn embeddings(
                     .await;
                 }
             }
-            // Minimal deserialization: extract only usage for billing
-            #[derive(serde::Deserialize)]
-            struct UsageExtract {
-                usage: Option<UsageFields>,
-            }
-            #[derive(serde::Deserialize)]
-            struct UsageFields {
-                prompt_tokens: Option<i32>,
-                total_tokens: Option<i32>,
-            }
+            let prepared = (|| {
+                // Minimal deserialization: extract only usage for billing
+                #[derive(serde::Deserialize)]
+                struct UsageExtract {
+                    usage: Option<UsageFields>,
+                }
+                #[derive(serde::Deserialize)]
+                struct UsageFields {
+                    prompt_tokens: Option<i32>,
+                    total_tokens: Option<i32>,
+                }
 
-            let token_count = serde_json::from_slice::<UsageExtract>(&response_bytes)
-                .ok()
-                .and_then(|u| u.usage)
-                .map(|u| billing::reported_input_tokens(u.total_tokens, u.prompt_tokens))
-                .unwrap_or(0);
+                let token_count = serde_json::from_slice::<UsageExtract>(&response_bytes)
+                    .ok()
+                    .and_then(|u| u.usage)
+                    .map(|u| billing::reported_input_tokens(u.total_tokens, u.prompt_tokens))
+                    .unwrap_or(0);
 
-            // Token anomaly detection
-            let token_count = billing::cap_reported_tokens(
-                app_state.metrics_service.as_ref(),
-                &model_name,
-                organization_id,
-                token_count,
-                &billing::TokenAnomalyMessages {
-                    overflow: "Provider returned unreasonable token count for embeddings - capping",
-                    zero: "Provider returned zero tokens for embeddings",
-                    anomaly: "Token count anomaly: Provider data quality issue detected. Recommendation: Check provider logs and configuration.",
-                },
-            );
-            let token_count = match billing::require_positive_units(token_count) {
-                Ok(count) => count,
-                Err(response) => return response,
-            };
-
-            // Record usage synchronously
-            let workspace_id = api_key.workspace.id.0;
-            let api_key_id = match billing::billing_api_key_id(&api_key) {
-                Ok(id) => id,
-                Err(response) => return *response,
-            };
-
-            let usage_ticket = services::usage_sink::ticket();
-            let inference_id = usage_ticket
-                .as_ref()
-                .map_or_else(uuid::Uuid::new_v4, |ticket| ticket.request_id());
-            let usage_request = services::usage::RecordUsageServiceRequest {
-                input_tokens: token_count,
-                inference_id: Some(inference_id),
-                stop_reason: Some(services::usage::StopReason::Completed),
-                ..services::usage::RecordUsageServiceRequest::base(
-                    services::usage::BillingIdentity {
-                        organization_id,
-                        workspace_id,
-                        api_key_id,
-                        model_id,
+                // Token anomaly detection
+                let token_count = billing::cap_reported_tokens(
+                    app_state.metrics_service.as_ref(),
+                    &model_name,
+                    organization_id,
+                    token_count,
+                    &billing::TokenAnomalyMessages {
+                        overflow: "Provider returned unreasonable token count for embeddings - capping",
+                        zero: "Provider returned zero tokens for embeddings",
+                        anomaly: "Token count anomaly: Provider data quality issue detected. Recommendation: Check provider logs and configuration.",
                     },
-                    services::usage::ports::InferenceType::Embedding,
-                )
+                );
+                let token_count = billing::require_positive_units(token_count)?;
+
+                // Record usage synchronously
+                let workspace_id = api_key.workspace.id.0;
+                let api_key_id = billing::billing_api_key_id(&api_key).map_err(|r| *r)?;
+
+                let usage_ticket = services::usage_sink::ticket();
+                let inference_id = usage_ticket
+                    .as_ref()
+                    .map_or_else(uuid::Uuid::new_v4, |ticket| ticket.request_id());
+                let usage_request = services::usage::RecordUsageServiceRequest {
+                    input_tokens: token_count,
+                    inference_id: Some(inference_id),
+                    provider_request_id: embedding_id.clone(),
+                    stop_reason: Some(services::usage::StopReason::Completed),
+                    ..services::usage::RecordUsageServiceRequest::base(
+                        services::usage::BillingIdentity {
+                            organization_id,
+                            workspace_id,
+                            api_key_id,
+                            model_id,
+                        },
+                        services::usage::ports::InferenceType::Embedding,
+                    )
+                };
+                Ok((usage_request, usage_ticket))
+            })();
+            let (usage_request, usage_ticket) = match prepared {
+                Ok(pair) => pair,
+                Err(response) => {
+                    if let Some(ref id) = embedding_id {
+                        app_state
+                            .attestation_service
+                            .release_chat_signature_pin(id)
+                            .await;
+                    }
+                    return response;
+                }
             };
+
+            if let Some(id) = embedding_id {
+                store_provider_signature_before_response(
+                    app_state.attestation_service.clone(),
+                    api_key.signature_owner(),
+                    id,
+                    "embeddings",
+                )
+                .await;
+            }
 
             if services::usage_sink::record(usage_request, usage_ticket, &model.model_name)
                 .await

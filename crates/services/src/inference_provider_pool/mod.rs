@@ -602,10 +602,9 @@ struct DiscoveryOutcome {
     verify_failures: usize,
     /// True when this cycle achieved complete coverage of every healthy
     /// backend (no failures, every probe produced a verified fingerprint)
-    /// and the pin set was
-    /// REPLACED rather than augmented. Lets a backend that went unhealthy
-    /// or had its cert rotated drop out of the pin set within one refresh
-    /// interval. `false` on any partial cycle to avoid evicting fingerprints
+    /// and the pin set was REPLACED rather than augmented. Lets a backend that
+    /// went unhealthy or had its cert rotated drop out of the pin set within
+    /// one refresh interval. `false` on any partial cycle to avoid evicting fingerprints
     /// we just couldn't reconfirm.
     replaced_state: bool,
 }
@@ -2219,10 +2218,9 @@ impl InferenceProviderPool {
     /// return different keys for the same model and algo.
     ///
     /// Rapid eviction: when every probe of every healthy backend verified a
-    /// fingerprint and no probe failed,
-    /// the pin set is REPLACED with the observed set — a backend that just went
-    /// unhealthy or had its cert rotated is dropped from the pin set within one
-    /// refresh interval. On partial coverage (any failure, or fewer verified
+    /// fingerprint and no probe failed, the pin set is REPLACED with the
+    /// observed set — a backend that just went unhealthy or had its cert
+    /// rotated is dropped from the pin set within one refresh interval. On partial coverage (any failure, or fewer verified
     /// probes than the reported healthy count requires) we fall back to
     /// additive merging so a transient hiccup doesn't evict verified
     /// fingerprints we just couldn't reconfirm.
@@ -8877,7 +8875,7 @@ mod tests {
     #[test]
     fn pin_update_complete_coverage_evicts_dead_backend() {
         // Backend "e" just went unhealthy → count drops to 4, cycle observes
-        // 4 backends, all 8 probes verified → replace → "e" is gone.
+        // 4 distinct fingerprints, full coverage → replace → "e" is gone.
         let (update, after) = run_pin_update(
             Some(&["a", "b", "c", "d", "e"]),
             &["a", "b", "c", "d"],

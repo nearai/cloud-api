@@ -60,7 +60,7 @@ impl FingerprintState {
     /// Replace the pinned set wholesale.
     ///
     /// Called once per discovery cycle when the cycle achieved complete
-    /// coverage (every healthy backend produced exactly one verified
+    /// coverage (every probe of every healthy backend produced a verified
     /// fingerprint). Lets the pin set track the *current* healthy set rather
     /// than accumulating every backend the proxy ever routed to — when a
     /// backend goes unhealthy or its cert rotates, its old fingerprint is

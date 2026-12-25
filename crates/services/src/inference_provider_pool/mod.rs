@@ -582,8 +582,8 @@ struct DiscoveryOutcome {
     /// order). One entry per call, not per backend, so under
     /// complete coverage `observed_fingerprints.len() == backend_count *
     /// ALGOS.len()`. Every backend is called once per algo, so fingerprints
-    /// repeat per index, and instances may share a certificate. The set of
-    /// *distinct* fingerprints is `verified_this_round` (used for pin updates).
+    /// repeat per index — the set of *distinct* fingerprints is
+    /// `verified_this_round` (used for pin updates).
     observed_fingerprints: Vec<String>,
     /// Per-call failure reasons that prevented a fingerprint observation, in
     /// launch order. Each entry is `"{category}: {detail}"` where category
@@ -601,8 +601,8 @@ struct DiscoveryOutcome {
     /// counted in `failed_calls`, which only covers transport-layer failures.
     verify_failures: usize,
     /// True when this cycle achieved complete coverage of every healthy
-    /// backend (no failures, every probe produced a verified fingerprint;
-    /// instances may share a certificate) and the pin set was
+    /// backend (no failures, every probe produced a verified fingerprint)
+    /// and the pin set was
     /// REPLACED rather than augmented. Lets a backend that went unhealthy
     /// or had its cert rotated drop out of the pin set within one refresh
     /// interval. `false` on any partial cycle to avoid evicting fingerprints
@@ -1006,6 +1006,10 @@ struct PinUpdate {
 /// additively merge (only grow). This is what lets a backend that just went
 /// unhealthy drop out of the pin set within one refresh interval, without
 /// false evictions on transient per-call hiccups.
+///
+/// If the backend list changes mid-cycle, two indices can reach one backend
+/// and a live backend can lose its pin. That is accepted: a request to it
+/// repeats attestation and pins it again.
 fn apply_pin_update(
     state: &Arc<std::sync::RwLock<FingerprintState>>,
     verified: &HashSet<String>,
@@ -2215,7 +2219,7 @@ impl InferenceProviderPool {
     /// return different keys for the same model and algo.
     ///
     /// Rapid eviction: when every probe of every healthy backend verified a
-    /// fingerprint (instances may share a certificate) and no probe failed,
+    /// fingerprint and no probe failed,
     /// the pin set is REPLACED with the observed set — a backend that just went
     /// unhealthy or had its cert rotated is dropped from the pin set within one
     /// refresh interval. On partial coverage (any failure, or fewer verified

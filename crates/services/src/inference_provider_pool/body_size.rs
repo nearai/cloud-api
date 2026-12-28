@@ -116,8 +116,8 @@ pub struct RequirementCounter {
     unrecognised: usize,
 }
 
-/// The document parts read whose source is not text carried inline: a base64 source can be
-/// counted upstream, a url or file source cannot.
+/// The document parts read whose source is not text or content carried inline: a base64 source
+/// can be counted upstream, any other (a url, a file, a type not known here) cannot.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RemoteDocuments {
     pub base64: u64,
@@ -359,7 +359,6 @@ enum Kind {
     Media,
     Document,
     SourceBase64,
-    SourceUrl,
     ToolResult,
     ToolUse,
     FunctionCall,
@@ -382,11 +381,20 @@ fn kind_of(value: &str) -> Kind {
         "text" => Kind::SourceText,
         "content" => Kind::SourceContent,
         "base64" => Kind::SourceBase64,
-        "url" => Kind::SourceUrl,
         "document" => Kind::Document,
         other if MEDIA_PART_TYPES.contains(&other) => Kind::Media,
         _ => Kind::Other,
     }
+}
+
+/// Where a value read as a document `source` keeps the document. Anything not known to be
+/// base64 or inline is `Elsewhere`, so its size is never taken for known.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum SourcePlace {
+    Base64,
+    Inline,
+    #[default]
+    Elsewhere,
 }
 
 /// Everything a parent needs to know about one value, whatever role it turns out to play.
@@ -415,9 +423,8 @@ struct Summary {
     reasoning_len: Option<usize>,
     /// For an object read as a document `source`: what it carries inline.
     as_source: Option<Counts>,
-    /// For an object read as a document `source`: whether it is base64 (`Some(true)`) or a url
-    /// or file (`Some(false)`).
-    as_source_base64: Option<bool>,
+    /// Read as a document `source`: where the document is.
+    source_place: SourcePlace,
 }
 
 impl Summary {
@@ -525,7 +532,7 @@ impl<'de> Visitor<'de> for SummaryVisitor {
         let mut content_field = None;
         let mut data_len = None;
         let mut source = None;
-        let mut source_base64 = None;
+        let mut source_place = SourcePlace::default();
         let mut labels_len = [0usize; 2];
         let mut input_len = None;
         let mut input_text = None;
@@ -549,7 +556,7 @@ impl<'de> Visitor<'de> for SummaryVisitor {
                 Key::Data => data_len = string_len,
                 Key::Source => {
                     source = value.as_source;
-                    source_base64 = value.as_source_base64;
+                    source_place = value.source_place;
                 }
                 Key::Title => labels_len[0] = string_len.unwrap_or(0),
                 Key::Context => labels_len[1] = string_len.unwrap_or(0),
@@ -579,8 +586,8 @@ impl<'de> Visitor<'de> for SummaryVisitor {
             counts.text += text_field.unwrap_or(0) + labels_len[0] + labels_len[1];
             // A document is flagged by its source, whatever else sits beside it.
             if kind == Kind::Document {
-                counts.docs_base64 += u64::from(source_base64 == Some(true));
-                counts.docs_other += u64::from(source_base64 == Some(false));
+                counts.docs_base64 += u64::from(source_place == SourcePlace::Base64);
+                counts.docs_other += u64::from(source_place == SourcePlace::Elsewhere);
             }
             counts
         } else if let Some(len) = text_field {
@@ -618,11 +625,10 @@ impl<'de> Visitor<'de> for SummaryVisitor {
                 Some(Kind::SourceContent) => content_field.filter(|c| c.text > 0 || c.media > 0),
                 _ => None,
             },
-            // A source of type `file` reads as `Media` here: not text, not base64.
-            as_source_base64: match type_kind {
-                Some(Kind::SourceBase64) => Some(true),
-                Some(Kind::SourceUrl | Kind::Media) => Some(false),
-                _ => None,
+            source_place: match type_kind {
+                Some(Kind::SourceBase64) => SourcePlace::Base64,
+                Some(Kind::SourceText | Kind::SourceContent) => SourcePlace::Inline,
+                _ => SourcePlace::Elsewhere,
             },
             ..Summary::default()
         })
@@ -1222,6 +1228,23 @@ mod tests {
                 other: 0
             }
         );
+        for unknown in [
+            json!({"type": "later", "id": "1"}),
+            json!({"id": "1"}),
+            json!("s"),
+            Value::Null,
+        ] {
+            assert_eq!(
+                documents(&body(vec![document(unknown.clone())])),
+                RemoteDocuments {
+                    base64: 0,
+                    other: 1
+                },
+                "{unknown}"
+            );
+        }
+        let none = documents(&body(vec![json!({"type": "document"})]));
+        assert_eq!(none.other, 1, "a document without a source");
         let others = documents(&body(vec![document(url), document(file)]));
         assert_eq!(
             others,

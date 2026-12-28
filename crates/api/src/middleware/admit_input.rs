@@ -4,8 +4,8 @@
 //!
 //! The body was buffered by `body_hash_middleware`, which runs before the key middleware. Only
 //! the model name and the output cap are read from it, with the same parsers the handlers use
-//! (JSON, or the multipart form of audio and image-edit uploads); nothing else of the body is
-//! read, kept or sent.
+//! (JSON, or the multipart form of audio and image-edit uploads). The rest of a JSON body is
+//! only measured for the input estimate; none of it is kept or sent.
 
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, FromRequest, Multipart, Request};
@@ -132,7 +132,8 @@ pub struct AdmitInput {
 
 /// The fields read from a JSON body: the model, the output cap, the stream flag and what the
 /// input estimate counts (counted while the body is parsed, so no request content is kept).
-/// Anything else in the body is skipped unread. A repeated field is a data error.
+/// Any other field is only measured, by its size. A repeated field the head reads is a data
+/// error; a repeated key it only measures is counted at each occurrence.
 struct ModelHead {
     model: String,
     max_completion_tokens: Limit,
@@ -141,7 +142,7 @@ struct ModelHead {
     n: Limit,
     stream: bool,
     has_encrypted_request: bool,
-    /// The estimate of the counted fields (`body_requirement`'s rules); `None` for an E2EE v4
+    /// The estimate of the counted and the measured fields (`body_requirement`'s rules); `None` for an E2EE v4
     /// envelope.
     tokens: Option<u64>,
 }
@@ -176,6 +177,8 @@ impl<'de> Deserialize<'de> for HeadKey {
                     "max_output_tokens" => HeadKey::MaxOutputTokens,
                     "n" => HeadKey::N,
                     "stream" => HeadKey::Stream,
+                    // The scalar keys above are `HEAD_SCALAR_KEYS`, which `body_requirement`
+                    // skips too.
                     other => CountedField::of(other).map_or(HeadKey::Other, HeadKey::Counted),
                 })
             }
@@ -230,9 +233,7 @@ impl<'de> Deserialize<'de> for ModelHead {
                                 matches!(field, CountedField::EncryptedRequest);
                             map.next_value_seed(counter.field_seed(field))?
                         }
-                        HeadKey::Other => {
-                            map.next_value::<IgnoredAny>()?;
-                        }
+                        HeadKey::Other => map.next_value_seed(counter.unrecognised_seed())?,
                     }
                 }
                 Ok(ModelHead {
@@ -809,8 +810,8 @@ mod tests {
         assert_eq!(input.max_tokens, None);
     }
 
-    /// Keys the head does not name are skipped unread: the head holds the counted fields and
-    /// nothing else, so a large unknown key costs nothing to keep and changes no estimate.
+    /// Keys the head does not name are measured, not kept: the head holds the counted fields
+    /// and nothing else, so a large unknown key costs nothing to keep.
     #[tokio::test]
     async fn unknown_top_level_keys_are_not_retained() {
         let small = r#"{"model":"m","messages":[{"role":"user","content":"hello"}]}"#;
@@ -842,7 +843,54 @@ mod tests {
             .input_tokens_est
             .unwrap()
         };
-        assert_eq!(estimate(small.to_string()).await, estimate(big).await);
+        // The unknown key counts by its size: 200 000 strings of 18 bytes and a comma each.
+        assert!(estimate(big).await > estimate(small.to_string()).await + 1_000_000);
+    }
+
+    /// A short message next to a large field that is not recognised gives a large estimate.
+    #[tokio::test]
+    async fn a_large_unrecognised_field_raises_the_input_estimate() {
+        let short = r#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#;
+        let large = format!(
+            r#"{{"model":"m","output_config":{{"x":"{}"}},"messages":[{{"role":"user","content":"hi"}}]}}"#,
+            "y".repeat(30_000)
+        );
+        let est = |body: &str| {
+            let body = body.to_string();
+            async move {
+                read_json(RouteFamily::Chat, &body)
+                    .await
+                    .unwrap()
+                    .input_tokens_est
+            }
+        };
+        let (short, large) = (est(short).await.unwrap(), est(&large).await.unwrap());
+        assert!(large >= short + 10_000, "{short} {large}");
+        // The scalar head keys add nothing.
+        let scalars = format!(
+            r#"{{"model":"m","max_tokens":5,"stream":true,"messages":[{{"role":"user","content":"hi"}}],"n":1}}"#
+        );
+        assert_eq!(est(&scalars).await.unwrap(), short);
+    }
+
+    /// Every scalar head key `body_requirement` skips is read by the head, not measured.
+    #[test]
+    fn the_scalar_head_keys_are_not_measured_by_the_head() {
+        for key in services::inference_provider_pool::HEAD_SCALAR_KEYS {
+            let body = format!(r#"{{"model":"m","{key}":{}}}"#, "1".repeat(300));
+            let head: Result<ModelHead, _> = serde_json::from_str(&body);
+            if key != "model" {
+                assert_eq!(
+                    head.unwrap().tokens,
+                    Some(requirement_of_nothing()),
+                    "{key}"
+                );
+            }
+        }
+    }
+
+    fn requirement_of_nothing() -> u64 {
+        services::inference_provider_pool::body_requirement(&serde_json::json!({}))
     }
 
     /// A file part above the extractor's own 2 MiB default is read: the body was capped to

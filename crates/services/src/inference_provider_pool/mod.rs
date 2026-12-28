@@ -601,7 +601,7 @@ struct DiscoveryOutcome {
     /// counted in `failed_calls`, which only covers transport-layer failures.
     verify_failures: usize,
     /// True when this cycle achieved complete coverage of every healthy
-    /// backend (no failures, every probe produced a verified fingerprint)
+    /// backend (no failures, every probe verified and channel-bound)
     /// and the pin set was REPLACED rather than augmented. Lets a backend that
     /// went unhealthy or had its cert rotated drop out of the pin set within
     /// one refresh interval. `false` on any partial cycle to avoid evicting fingerprints
@@ -1000,8 +1000,10 @@ struct PinUpdate {
 ///
 /// Rule: replace the pin set with `verified` iff this cycle achieved
 /// **complete coverage** — every probe (`backend_count * ALGOS.len()`)
-/// produced a verified fingerprint and no failures occurred. Instances may
-/// share a certificate, so distinct fingerprints are not counted. Otherwise
+/// verified on a connection presenting the attested certificate and no
+/// failures occurred. Instances may share a certificate, so distinct
+/// fingerprints are not counted. A backend serving a different certificate
+/// than it attests may still need its old pin, so it blocks eviction. Otherwise
 /// additively merge (only grow). This is what lets a backend that just went
 /// unhealthy drop out of the pin set within one refresh interval, without
 /// false evictions on transient per-call hiccups.
@@ -1012,7 +1014,7 @@ struct PinUpdate {
 fn apply_pin_update(
     state: &Arc<std::sync::RwLock<FingerprintState>>,
     verified: &HashSet<String>,
-    verified_probes: usize,
+    probe_bindings: &[ChannelBinding],
     backend_count: usize,
     failed_calls: usize,
     verify_failures: usize,
@@ -1020,7 +1022,8 @@ fn apply_pin_update(
     let complete_coverage = backend_count > 0
         && failed_calls == 0
         && verify_failures == 0
-        && verified_probes == backend_count * ALGOS.len();
+        && probe_bindings.len() == backend_count * ALGOS.len()
+        && probe_bindings.iter().all(|b| *b == ChannelBinding::Match);
 
     let mut state = state.write().unwrap_or_else(|e| e.into_inner());
     let before: HashSet<String> = match &*state {
@@ -2217,12 +2220,12 @@ impl InferenceProviderPool {
     /// cycle. This is necessary because backends under different KMS roots
     /// return different keys for the same model and algo.
     ///
-    /// Rapid eviction: when every probe of every healthy backend verified a
-    /// fingerprint and no probe failed, the pin set is REPLACED with the
-    /// observed set — a backend that just went unhealthy or had its cert
-    /// rotated is dropped from the pin set within one refresh interval. On partial coverage (any failure, or fewer verified
-    /// probes than the reported healthy count requires) we fall back to
-    /// additive merging so a transient hiccup doesn't evict verified
+    /// Rapid eviction: when every probe of every healthy backend verified and
+    /// was channel-bound, the pin set is REPLACED with the observed set — a
+    /// backend that just went unhealthy or had its cert rotated is dropped
+    /// from the pin set within one refresh interval. On partial coverage (any
+    /// failed or unbound probe, or fewer verified probes than the reported
+    /// healthy count requires) we fall back to additive merging so a transient hiccup doesn't evict verified
     /// fingerprints we just couldn't reconfirm.
     ///
     /// The caller owns the `fingerprint_state` Arc and decides when to
@@ -2644,6 +2647,7 @@ impl InferenceProviderPool {
         let mut backend_probes = Vec::new();
         let mut verified_this_round: HashSet<String> = HashSet::new();
         let mut observed_fingerprints: Vec<String> = Vec::new();
+        let mut probe_bindings: Vec<ChannelBinding> = Vec::new();
         let mut verify_failures = 0usize;
 
         for r in results {
@@ -2677,6 +2681,7 @@ impl InferenceProviderPool {
                         CHANNEL_BINDING_PATH_DISCOVERY,
                         binding,
                     );
+                    probe_bindings.push(binding);
                     if binding != ChannelBinding::Match {
                         let (observed, attested) = channel_binding_log_fields(
                             &observed_fingerprint,
@@ -2738,7 +2743,7 @@ impl InferenceProviderPool {
         let update = apply_pin_update(
             &fingerprint_state,
             &verified_this_round,
-            observed_fingerprints.len(),
+            &probe_bindings,
             backend_count,
             failed_calls,
             verify_failures,
@@ -8841,7 +8846,7 @@ mod tests {
         let update = apply_pin_update(
             &state,
             &verified,
-            verified_probes,
+            &vec![ChannelBinding::Match; verified_probes],
             backend_count,
             failed_calls,
             verify_failures,
@@ -8938,6 +8943,32 @@ mod tests {
         assert!(!update.replaced);
         assert!(update.evicted.is_empty());
         assert!(after.contains("x"));
+    }
+
+    #[test]
+    fn pin_update_unbound_probe_blocks_replacement() {
+        // Certificate renewal: the backend attests "new" but still serves
+        // "old". Evicting "old" would reject its live certificate.
+        for binding in [
+            ChannelBinding::Mismatch,
+            ChannelBinding::Unattested,
+            ChannelBinding::Missing,
+        ] {
+            let state = Arc::new(std::sync::RwLock::new(FingerprintState::Pinned(
+                HashSet::from(["old".to_string()]),
+            )));
+            let update = apply_pin_update(
+                &state,
+                &HashSet::from(["new".to_string()]),
+                &[ChannelBinding::Match, binding],
+                1,
+                0,
+                0,
+            );
+            assert!(!update.replaced, "{binding:?}");
+            assert!(update.evicted.is_empty());
+            assert_eq!(update.total_pinned, 2, "both certificates stay usable");
+        }
     }
 
     #[test]

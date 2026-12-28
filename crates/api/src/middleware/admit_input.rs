@@ -142,8 +142,10 @@ struct ModelHead {
     n: Limit,
     stream: bool,
     has_encrypted_request: bool,
-    /// The estimate of the counted and the measured fields (`body_requirement`'s rules); `None` for an E2EE v4
-    /// envelope.
+    /// The estimate of the counted and the measured fields (`body_requirement`'s rules); `None`
+    /// for an E2EE v4 envelope. An unrecognised field counts by the length of its raw value, so
+    /// whitespace inside it counts: this equals the estimate of the parsed body for a compact
+    /// body only.
     tokens: Option<u64>,
 }
 
@@ -233,7 +235,14 @@ impl<'de> Deserialize<'de> for ModelHead {
                                 matches!(field, CountedField::EncryptedRequest);
                             map.next_value_seed(counter.field_seed(field))?
                         }
-                        HeadKey::Other => map.next_value_seed(counter.unrecognised_seed())?,
+                        // Read raw: validated as `IgnoredAny` validates (a number out of range, a
+                        // lone surrogate escape and deep nesting pass) and nothing is copied.
+                        HeadKey::Other => {
+                            let raw = map.next_value::<&serde_json::value::RawValue>()?.get();
+                            if raw != "null" {
+                                counter.add_unrecognised(raw.len());
+                            }
+                        }
                     }
                 }
                 Ok(ModelHead {
@@ -876,14 +885,31 @@ mod tests {
     fn the_scalar_head_keys_are_not_measured_by_the_head() {
         for key in services::inference_provider_pool::HEAD_SCALAR_KEYS {
             let body = format!(r#"{{"model":"m","{key}":{}}}"#, "1".repeat(300));
-            let head: Result<ModelHead, _> = serde_json::from_str(&body);
-            if key != "model" {
-                assert_eq!(
-                    head.unwrap().tokens,
-                    Some(requirement_of_nothing()),
-                    "{key}"
-                );
-            }
+            // `model` reads a string; the others read a number.
+            let body = if key == "model" {
+                format!(r#"{{"model":"{}"}}"#, "x".repeat(300))
+            } else {
+                body
+            };
+            let head: ModelHead = serde_json::from_str(&body).unwrap();
+            assert_eq!(head.tokens, Some(requirement_of_nothing()), "{key}");
+        }
+    }
+
+    /// An unrecognised field is read as the routes that skip unknown fields read it: a number
+    /// out of range, a lone surrogate escape and nesting past 128 levels are accepted, and the
+    /// field counts by its length.
+    #[test]
+    fn an_unrecognised_field_is_accepted_whatever_it_holds() {
+        let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+        for value in ["1e999".to_string(), r#""\ud800""#.to_string(), deep.clone()] {
+            let body = format!(r#"{{"model":"m","extra":{value}}}"#);
+            let head: ModelHead = serde_json::from_slice(body.as_bytes())
+                .unwrap_or_else(|e| panic!("{value:.20}: {e}"));
+            assert!(
+                head.tokens.unwrap() > requirement_of_nothing(),
+                "{value:.20}"
+            );
         }
     }
 

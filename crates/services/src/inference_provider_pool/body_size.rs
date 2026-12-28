@@ -169,29 +169,19 @@ impl RequirementCounter {
     pub fn field_seed(&mut self, field: CountedField) -> FieldSeed<'_> {
         FieldSeed {
             counter: self,
-            field: Some(field),
+            field,
         }
     }
 
-    /// Counts the value of a top-level field that is neither counted nor a head scalar: its
-    /// compact length, or nothing for `null`. A repeated key counts at each occurrence.
-    pub fn read_unrecognised<'de, D: Deserializer<'de>>(
-        &mut self,
-        value: D,
-    ) -> Result<(), D::Error> {
-        let summary = SummarySeed.deserialize(value)?;
-        if !summary.is_null {
-            self.unrecognised += summary.ser_len;
-        }
-        Ok(())
-    }
-
-    /// A seed that reads the value of an unrecognised field into this counter.
-    pub fn unrecognised_seed(&mut self) -> FieldSeed<'_> {
-        FieldSeed {
-            counter: self,
-            field: None,
-        }
+    /// Adds the length in bytes of the value of a top-level field that is neither counted nor a
+    /// head scalar. A caller leaves out a `null` value, which counts as absent. A repeated key
+    /// counts at each occurrence.
+    ///
+    /// The request path passes the length of the raw value as the body spells it, so
+    /// whitespace inside the value counts; a parsed body passes its compact length. The two
+    /// agree for a compact body only.
+    pub fn add_unrecognised(&mut self, len: usize) {
+        self.unrecognised += len;
     }
 
     fn add_fold(&mut self, fold: Fold) {
@@ -244,18 +234,14 @@ impl RequirementCounter {
 /// See [`RequirementCounter::field_seed`].
 pub struct FieldSeed<'a> {
     counter: &'a mut RequirementCounter,
-    /// `None` for a field that is not recognised.
-    field: Option<CountedField>,
+    field: CountedField,
 }
 
 impl<'de> DeserializeSeed<'de> for FieldSeed<'_> {
     type Value = ();
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
-        match self.field {
-            Some(field) => self.counter.read(field, deserializer),
-            None => self.counter.read_unrecognised(deserializer),
-        }
+        self.counter.read(self.field, deserializer)
     }
 }
 
@@ -291,8 +277,8 @@ fn counted(body: &serde_json::Value) -> RequirementCounter {
             // Reading a parsed value cannot fail.
             if let Some(field) = CountedField::of(key) {
                 let _ = counter.read(field, value);
-            } else if !HEAD_SCALAR_KEYS.contains(&key.as_str()) {
-                let _ = counter.read_unrecognised(value);
+            } else if !HEAD_SCALAR_KEYS.contains(&key.as_str()) && !value.is_null() {
+                counter.add_unrecognised(serialized_len(value));
             }
         }
     }
@@ -842,7 +828,12 @@ mod tests {
                     None if HEAD_SCALAR_KEYS.contains(&key.as_str()) => {
                         map.next_value::<IgnoredAny>()?;
                     }
-                    None => map.next_value_seed(counter.unrecognised_seed())?,
+                    None => {
+                        let value = map.next_value::<Value>()?;
+                        if !value.is_null() {
+                            counter.add_unrecognised(serialized_len(&value));
+                        }
+                    }
                 }
             }
             Ok(counter)

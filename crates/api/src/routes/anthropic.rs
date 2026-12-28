@@ -899,21 +899,20 @@ fn cache_control_is_one_hour(cache_control: Option<&serde_json::Value>) -> bool 
         == Some("1h")
 }
 
-/// Scans one content block, or a list of them, including the blocks nested in a tool result
-/// or in a document. Other fields, such as a tool call's `input`, hold arbitrary caller JSON
-/// and are not searched.
+/// Scans one content block, or a list of them, including the blocks nested in its `content`
+/// (tool and search results) or its `source.content` (documents). Other fields, such as a
+/// tool call's `input`, hold arbitrary caller JSON and are not searched.
 fn blocks_have_one_hour_cache_control(value: &serde_json::Value) -> bool {
     match value {
         serde_json::Value::Object(block) => {
             cache_control_is_one_hour(block.get("cache_control"))
-                || match block.get("type").and_then(serde_json::Value::as_str) {
-                    Some("tool_result") => block.get("content"),
-                    Some("document") => {
-                        block.get("source").and_then(|source| source.get("content"))
-                    }
-                    _ => None,
-                }
-                .is_some_and(blocks_have_one_hour_cache_control)
+                || block
+                    .get("content")
+                    .is_some_and(blocks_have_one_hour_cache_control)
+                || block
+                    .get("source")
+                    .and_then(|source| source.get("content"))
+                    .is_some_and(blocks_have_one_hour_cache_control)
         }
         serde_json::Value::Array(blocks) => blocks.iter().any(blocks_have_one_hour_cache_control),
         _ => false,
@@ -1752,7 +1751,11 @@ redact-thinking-2026-02-12";
             "model": "claude-sonnet-4-6",
             "tools": [
                 {"name": "lookup", "input_schema": {"type": "object"}},
-                {"type": "custom", "name": "explicit", "input_schema": {"type": "object"}}
+                {"type": "custom", "name": "explicit", "input_schema": {
+                    "type": "object",
+                    "properties": {"cache_control": {"ttl": "1h"}},
+                    "cache_control": {"ttl": "1h"}
+                }}
             ]
         });
         assert!(reject_unsupported_features(&headers, client_tool.as_object().unwrap()).is_ok());
@@ -1817,6 +1820,13 @@ redact-thinking-2026-02-12";
                 "tool result content",
                 message(serde_json::json!([
                     {"type": "tool_result", "tool_use_id": "toolu_1", "content": text}
+                ])),
+            ),
+            (
+                "search result content",
+                message(serde_json::json!([
+                    {"type": "search_result", "source": "https://example.com", "title": "t",
+                     "content": text}
                 ])),
             ),
             (

@@ -421,8 +421,23 @@ async fn pq_embeddings_without_a_receipt_id_are_returned_and_billed_once() {
         pins,
     } = pq_backend(true).await;
 
+    let oversized = "x".repeat(256);
+    let ids = [
+        None,
+        Some(""),
+        Some("   "),
+        Some("emb one"),
+        Some(oversized.as_str()),
+    ];
+    let expected_records = pins.len() * ids.len();
+    Mock::given(method("GET"))
+        .and(wiremock::matchers::path_regex("^/v1/signature/"))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(0)
+        .mount(&backend)
+        .await;
     for (algorithm, pin) in pins {
-        for id in [None, Some(""), Some("   ")] {
+        for id in ids {
             let mut envelope = json!({
                 "encrypted_response": "00",
                 "usage": { "prompt_tokens": 3, "total_tokens": 3 },
@@ -461,7 +476,7 @@ async fn pq_embeddings_without_a_receipt_id_are_returned_and_billed_once() {
         }
     }
 
-    let events = stack.published_exactly(6).await;
+    let events = stack.published_exactly(expected_records).await;
     for record in events {
         assert_eq!(crate::records::qty(&record, "input_tokens"), Some(3));
     }

@@ -273,11 +273,7 @@ pub async fn embeddings(
             let mut stored = true;
             let ephemeral_v4 =
                 encryption_headers.is_e2ee_v4() && encryption_headers.key_mode.is_some();
-            let embedding_id = if ephemeral_v4 {
-                inference_providers::v4_receipt_id(&response_bytes).ok()
-            } else {
-                inference_providers::extract_json_response_id(&response_bytes)
-            };
+            let embedding_id = inference_providers::extract_json_response_id(&response_bytes);
             let release = async |id: &str| {
                 app_state
                     .attestation_service

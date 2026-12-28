@@ -1215,3 +1215,58 @@ async fn embeddings_release_providers_and_remember_unsupported_signatures() {
         }
     }
 }
+
+#[tokio::test]
+async fn embeddings_only_fetch_signatures_for_storable_receipt_ids() {
+    let stack = crate::usage_routes::stack().await;
+    let (key, _) = stack.tenant("embedding-receipt-ids").await;
+    let cases = [
+        ("!".to_owned(), true),
+        ("x".repeat(255), true),
+        ("x".repeat(256), false),
+        ("emb one".to_owned(), false),
+        ("emb\tone".to_owned(), false),
+        ("emb-é".to_owned(), false),
+    ];
+    for (id, valid) in &cases {
+        let body = json!({"id": id, "object": "list", "data": [], "usage": {"total_tokens": 3}});
+        let bytes = serde_json::to_vec(&body).unwrap();
+        let provider = Arc::new(
+            MockProvider::new_accept_all().with_embeddings_raw_handler(move |_| body.clone()),
+        );
+        provider.use_provider_tee_signatures();
+        stack
+            .pool
+            .register_provider(EMBEDDING.to_owned(), provider.clone())
+            .await;
+        let mark = stack.cp.mark().await;
+        let response = stack
+            .post_once(
+                &key,
+                "/v1/embeddings",
+                json!({"model": EMBEDDING, "input": "Hello"}),
+            )
+            .await;
+        assert_eq!(response.status_code(), 200);
+        assert_eq!(response.as_bytes().as_ref(), bytes.as_slice());
+        let fetches = provider
+            .tracing_calls()
+            .iter()
+            .filter(|call| call.operation == "get_signature")
+            .count();
+        let writes = stack
+            .cp
+            .outbound_since(mark)
+            .await
+            .iter()
+            .filter(|call| call.starts_with("PUT"))
+            .count();
+        assert_eq!(fetches, if *valid { 2 } else { 0 }, "id={id:?}");
+        assert_eq!(writes, usize::from(*valid), "id={id:?}");
+        assert_eq!(provider.unpinned_chat_ids().len(), usize::from(*valid));
+        assert!(stack.pool.get_provider_by_chat_id(id).await.is_none());
+    }
+    for record in stack.published_exactly(cases.len()).await {
+        assert_eq!(crate::records::qty(&record, "input_tokens"), Some(3));
+    }
+}

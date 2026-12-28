@@ -475,16 +475,7 @@ fn validate_v4_outer_metadata_field(key: &str, value: &serde_json::Value) -> Res
 
 /// Extract the lookup identifier without reserializing the encrypted body.
 pub fn v4_receipt_id(raw: &[u8]) -> Result<String, String> {
-    #[derive(serde::Deserialize)]
-    struct ReceiptId {
-        id: String,
-    }
-
-    serde_json::from_slice::<ReceiptId>(raw)
-        .ok()
-        .map(|receipt| receipt.id)
-        .filter(|id| !id.trim().is_empty())
-        .ok_or_else(|| "Missing v4 receipt identifier".to_string())
+    extract_json_response_id(raw).ok_or_else(|| "Missing v4 receipt identifier".to_string())
 }
 
 /// Validate an E2EE v4 non-streaming JSON response envelope against the outer
@@ -516,9 +507,9 @@ pub fn validate_v4_json_envelope(
     Ok(obj.clone())
 }
 
-/// Extract a non-blank top-level string `id` field from a JSON object response body.
-/// Returns `None` when the body is not a JSON object, omits `id`, repeats `id`, or
-/// holds a non-string or whitespace-only `id`.
+/// Extract a unique top-level string `id` from a JSON object. Match the receipt
+/// store's 1–255 visible ASCII bytes before pinning a backend or tracking usage.
+/// Never trim or truncate an identifier used to look up signed bytes.
 pub fn extract_json_response_id(raw_bytes: &[u8]) -> Option<String> {
     struct Visitor;
     impl<'de> serde::de::Visitor<'de> for Visitor {
@@ -538,16 +529,14 @@ pub fn extract_json_response_id(raw_bytes: &[u8]) -> Option<String> {
                     if found.is_some() {
                         return Err(serde::de::Error::duplicate_field("id"));
                     }
-                    let value: serde_json::Value = map.next_value()?;
-                    found = Some(match value {
-                        serde_json::Value::String(id) if !id.trim().is_empty() => Some(id),
-                        _ => None,
-                    });
+                    found = Some(map.next_value::<String>()?);
                 } else {
                     let _ = map.next_value::<serde::de::IgnoredAny>()?;
                 }
             }
-            Ok(found.flatten())
+            Ok(found.filter(|id| {
+                (1..=255).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_graphic())
+            }))
         }
     }
 

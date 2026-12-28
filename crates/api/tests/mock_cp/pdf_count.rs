@@ -6,6 +6,7 @@ use crate::admit::AdmitAnswer;
 use crate::cp::{CatalogModelFixture, GrantFixture};
 use crate::stack::{Stack, StackOptions};
 use cp_client::admit::ErrorCode;
+use futures::StreamExt;
 use inference_providers::mock::MockProvider;
 use inference_providers::{AnthropicRawEndpoint, AnthropicRawResponse};
 use serde_json::{json, Value};
@@ -21,6 +22,8 @@ struct Upstream {
     counts: Mutex<Vec<Value>>,
     messages: Mutex<usize>,
     count_status: u16,
+    /// Holds count answers back until it has permits, when set.
+    gate: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 impl Upstream {
@@ -39,6 +42,13 @@ fn answer(status: u16, body: Value) -> AnthropicRawResponse {
 }
 
 async fn stack(count_status: u16) -> (Stack, Arc<Upstream>) {
+    gated_stack(count_status, None).await
+}
+
+async fn gated_stack(
+    count_status: u16,
+    gate: Option<Arc<tokio::sync::Semaphore>>,
+) -> (Stack, Arc<Upstream>) {
     let mut model = CatalogModelFixture::listed(MODEL, 1_000, 1_000).anthropic_backend();
     model.context_length = CONTEXT as i32;
     let stack = Stack::start_with(StackOptions {
@@ -51,6 +61,7 @@ async fn stack(count_status: u16) -> (Stack, Arc<Upstream>) {
         counts: Mutex::new(Vec::new()),
         messages: Mutex::new(0),
         count_status,
+        gate,
     });
     let seen = upstream.clone();
     let provider = Arc::new(MockProvider::new_accept_all().with_anthropic_raw_handler(
@@ -58,7 +69,18 @@ async fn stack(count_status: u16) -> (Stack, Arc<Upstream>) {
             AnthropicRawEndpoint::CountTokens => {
                 seen.counts.lock().unwrap().push(request.body);
                 if seen.count_status == 200 {
-                    answer(200, json!({"input_tokens": COUNT}))
+                    let mut counted = answer(200, json!({"input_tokens": COUNT}));
+                    if let Some(gate) = seen.gate.clone() {
+                        let body = counted.body;
+                        counted.body = Box::pin(
+                            futures::stream::once(async move {
+                                gate.acquire().await.unwrap().forget();
+                                body
+                            })
+                            .flatten(),
+                        );
+                    }
+                    counted
                 } else {
                     answer(seen.count_status, json!({"error": {"message": "secret"}}))
                 }
@@ -328,4 +350,40 @@ async fn a_spent_count_bucket_gives_the_original_refusal_without_a_count() {
     );
     assert_eq!(stack.cp.admit_requests_since(mark).await.len(), 1);
     assert_eq!(upstream.counts().len(), 100, "no further count");
+}
+
+#[tokio::test]
+async fn a_count_over_the_bound_in_flight_gives_the_original_refusal_at_once() {
+    const BOUND: usize = 8;
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let (stack, upstream) = gated_stack(200, Some(gate.clone())).await;
+    let held = futures::future::join_all((0..BOUND).map(|_| {
+        send(
+            &stack,
+            vec![short_of_credit, short_of_credit],
+            request(&["base64"]),
+        )
+    }));
+    let over = async {
+        while upstream.counts().len() < BOUND {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let key = crate::cp::key("pdfover");
+        let grant = GrantFixture::tenant();
+        let answers = vec![short_of_credit(&grant), allow(&grant)];
+        stack.cp.grant_sequence(&key, &grant, answers).await;
+        let response = stack
+            .post(&key, "/v1/messages", request(&["base64"]))
+            .add_header("x-api-key", &key)
+            .add_header("anthropic-version", "2023-06-01")
+            .await;
+        assert_eq!(response.status_code().as_u16(), 402, "{}", response.text());
+        assert_eq!(upstream.counts().len(), BOUND, "no further count");
+        gate.add_permits(BOUND + 1);
+    };
+    let (held, ()) = futures::join!(held, over);
+    assert!(held.iter().all(|sent| sent.status == 402));
+    // The bound is free again.
+    let sent = send(&stack, vec![short_of_credit, allow], request(&["base64"])).await;
+    assert_eq!(sent.status, 200, "{}", sent.text);
 }

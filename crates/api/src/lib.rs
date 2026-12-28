@@ -569,6 +569,9 @@ pub fn build_app_with_config(domain_services: DomainServices, config: Arc<ApiCon
         pool: domain_services.inference_provider_pool.clone(),
         limits: rate_limit_state.clone(),
         denied_betas: config.external_providers.anthropic_denied_betas.clone(),
+        in_flight: Arc::new(tokio::sync::Semaphore::new(
+            middleware::auth::MAX_ADMISSION_COUNTS,
+        )),
     });
 
     // Build individual route groups

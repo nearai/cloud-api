@@ -778,8 +778,8 @@ const COUNT_BODY_FIELDS: [&str; 6] = [
 ];
 
 /// The input tokens Anthropic counts for the Messages request `body`, plus the estimate of the
-/// fields left out of the count request (`output_config` and any unrecognised field), or `None` when the
-/// request cannot be sent to the count endpoint, the call fails, is refused or takes longer
+/// fields left out of the count request (`output_config` and any unrecognised field), or `None`
+/// when the request cannot be sent to the count endpoint, the call fails, is refused or takes longer
 /// than [`ADMISSION_COUNT_TIMEOUT`]. The request goes through [`prepare_request`] as the public
 /// count route's does; only the fields the endpoint accepts are sent. Nothing about the
 /// request or the answer is logged.

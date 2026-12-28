@@ -599,7 +599,13 @@ pub struct DocumentCounter {
     pub pool: Arc<services::inference_provider_pool::InferenceProviderPool>,
     pub limits: super::rate_limit::RateLimitState,
     pub denied_betas: Vec<String>,
+    /// Bounds the counts in flight at once.
+    pub in_flight: Arc<tokio::sync::Semaphore>,
 }
+
+/// How many counts for admission run at once in this process: each holds its request body, up
+/// to the route's body cap, until it is answered or times out.
+pub const MAX_ADMISSION_COUNTS: usize = 8;
 
 /// A model served by the Anthropic backend: its catalog name and context length in tokens.
 struct AnthropicModel {
@@ -638,7 +644,7 @@ async fn anthropic_model(
 /// whole context: when every document is base64, count the request upstream and admit it once
 /// more, under the same request id, with that count as its input estimate. The platform
 /// writes nothing for a credit refusal, so the second call is a fresh decision. Every other
-/// case, and any failure to count (no counter, key bucket spent, error, timeout), gives
+/// case, and any failure to count (too many in flight, key bucket spent, error, timeout), gives
 /// `refusal` unchanged; the one extra word is the note to a url or file document that a
 /// base64 one can be counted.
 async fn admit_counted(
@@ -654,6 +660,10 @@ async fn admit_counted(
             .with_note("A PDF sent as a base64 document can be counted, which may reserve less."));
     }
     let (Some(counter), Some(headers)) = (&state.documents, &source.headers) else {
+        return Err(refusal);
+    };
+    // Not queued: a request over the bound gets its refusal at once.
+    let Ok(in_flight) = counter.in_flight.try_acquire() else {
         return Err(refusal);
     };
     // The key is valid (the refusal came after the key check); its id names the bucket.
@@ -672,6 +682,7 @@ async fn admit_counted(
         &source.body,
     )
     .await;
+    drop(in_flight);
     let Some(tokens) = counted else {
         return Err(refusal);
     };

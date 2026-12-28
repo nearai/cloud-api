@@ -7,6 +7,11 @@
 //! parts, its compact JSON length), and the parent combines the summaries by the rules of
 //! [`body_requirement`]. Memory use is a fixed-size summary per nesting level.
 //!
+//! A top-level field that is neither counted nor one of the [`HEAD_SCALAR_KEYS`] adds its
+//! compact length to a separate count of unrecognised bytes, estimated at bytes/3 like any
+//! value of unknown shape. That count enters [`RequirementCounter::requirement`] only, not the
+//! billing estimate.
+//!
 //! Duplicate keys inside a nested object: the fields the rules look up (`content`, `text`,
 //! `type`, `source`, ...) keep the last occurrence, as a parsed JSON object does. The compact
 //! length of an object that repeats a key counts every occurrence, so such a body is
@@ -88,6 +93,18 @@ impl CountedField {
     }
 }
 
+/// The top-level keys that are read as scalars (the model, the output caps, the number of
+/// choices, the stream flag) and so add nothing to the estimate. Every other key that is not a
+/// [`CountedField`] counts by its size.
+pub const HEAD_SCALAR_KEYS: [&str; 6] = [
+    "model",
+    "max_tokens",
+    "max_completion_tokens",
+    "max_output_tokens",
+    "n",
+    "stream",
+];
+
 /// Reads the counted fields of one body and gives its [`requirement`].
 #[derive(Default)]
 pub struct RequirementCounter {
@@ -95,6 +112,8 @@ pub struct RequirementCounter {
     counts: Counts,
     messages: u64,
     encrypted_len: Option<usize>,
+    /// Compact bytes of the top-level fields that are not recognised.
+    unrecognised: usize,
 }
 
 impl RequirementCounter {
@@ -150,7 +169,28 @@ impl RequirementCounter {
     pub fn field_seed(&mut self, field: CountedField) -> FieldSeed<'_> {
         FieldSeed {
             counter: self,
-            field,
+            field: Some(field),
+        }
+    }
+
+    /// Counts the value of a top-level field that is neither counted nor a head scalar: its
+    /// compact length, or nothing for `null`. A repeated key counts at each occurrence.
+    pub fn read_unrecognised<'de, D: Deserializer<'de>>(
+        &mut self,
+        value: D,
+    ) -> Result<(), D::Error> {
+        let summary = SummarySeed.deserialize(value)?;
+        if !summary.is_null {
+            self.unrecognised += summary.ser_len;
+        }
+        Ok(())
+    }
+
+    /// A seed that reads the value of an unrecognised field into this counter.
+    pub fn unrecognised_seed(&mut self) -> FieldSeed<'_> {
+        FieldSeed {
+            counter: self,
+            field: None,
         }
     }
 
@@ -169,7 +209,10 @@ impl RequirementCounter {
     /// serialized bytes/3 (a conservative rule: more tokens per byte than text), a flat cost
     /// per media part and per message.
     pub fn requirement(self) -> u64 {
-        requirement(&self.estimate(true))
+        let unrecognised = (self.unrecognised / 3) as u64;
+        let mut estimate = self.estimate(true);
+        estimate.countable_tokens = estimate.countable_tokens.saturating_add(unrecognised);
+        requirement(&estimate)
     }
 
     /// The same estimate as [`Self::requirement`] in raw tokens, for billing: no safety
@@ -201,14 +244,18 @@ impl RequirementCounter {
 /// See [`RequirementCounter::field_seed`].
 pub struct FieldSeed<'a> {
     counter: &'a mut RequirementCounter,
-    field: CountedField,
+    /// `None` for a field that is not recognised.
+    field: Option<CountedField>,
 }
 
 impl<'de> DeserializeSeed<'de> for FieldSeed<'_> {
     type Value = ();
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
-        self.counter.read(self.field, deserializer)
+        match self.field {
+            Some(field) => self.counter.read(field, deserializer),
+            None => self.counter.read_unrecognised(deserializer),
+        }
     }
 }
 
@@ -220,8 +267,9 @@ impl<'de> DeserializeSeed<'de> for FieldSeed<'_> {
 /// shapes, the text fields that occupy the window: Anthropic `system`, Responses `input` and
 /// `instructions`, text-completion `prompt`, System One `state` and `questions` (with a flat
 /// cost per asset), and the `input`, `query`, `documents`, `text_1`, `text_2` of the
-/// embedding, rerank, score and privacy routes. Nothing else of the body is read. A field
-/// that is `null` counts as absent.
+/// embedding, rerank, score and privacy routes. Any other top-level field, except the scalar
+/// [`HEAD_SCALAR_KEYS`], counts by its compact size at bytes/3. A field that is `null` counts
+/// as absent.
 ///
 /// This reads an already parsed body; the request path counts while it parses the bytes
 /// ([`RequirementCounter`]), by the same rules.
@@ -230,7 +278,8 @@ pub fn body_requirement(body: &serde_json::Value) -> u64 {
 }
 
 /// The input estimate of a request for billing: the counts of [`body_requirement`] in raw
-/// tokens (see [`RequirementCounter::raw_tokens`]).
+/// tokens (see [`RequirementCounter::raw_tokens`]); fields that are not recognised do not
+/// count.
 pub fn body_input_tokens(body: &serde_json::Value) -> u64 {
     counted(body).raw_tokens()
 }
@@ -239,9 +288,11 @@ fn counted(body: &serde_json::Value) -> RequirementCounter {
     let mut counter = RequirementCounter::default();
     if let serde_json::Value::Object(fields) = body {
         for (key, value) in fields {
+            // Reading a parsed value cannot fail.
             if let Some(field) = CountedField::of(key) {
-                // Reading a parsed value cannot fail.
                 let _ = counter.read(field, value);
+            } else if !HEAD_SCALAR_KEYS.contains(&key.as_str()) {
+                let _ = counter.read_unrecognised(value);
             }
         }
     }
@@ -616,7 +667,7 @@ mod tests {
     /// The estimate as it was computed before the counting was streamed: the counted fields
     /// of the body (a `null` field is absent) read from a `Value`. The counts are the oracle
     /// of the equivalence tests below.
-    fn reference_counts(body: &serde_json::Value) -> (usize, usize, u64, u64) {
+    fn reference_counts(body: &serde_json::Value) -> (usize, usize, u64, u64, usize) {
         let mut size = BodySize::default();
         // The arrays are read in place: the body is the caller's, and can be large.
         fn items(value: Option<&serde_json::Value>) -> &[serde_json::Value] {
@@ -677,11 +728,24 @@ mod tests {
                 size.text_bytes += (encrypted.len() / 2).saturating_sub(128);
             }
         }
+        // Every other key, but the scalar head keys, counts by its compact size; null is absent.
+        let unrecognised = body.as_object().map_or(0, |fields| {
+            fields
+                .iter()
+                .filter(|(key, value)| {
+                    CountedField::of(key).is_none()
+                        && !HEAD_SCALAR_KEYS.contains(&key.as_str())
+                        && !value.is_null()
+                })
+                .map(|(_, value)| serialized_len(value))
+                .sum()
+        });
         (
             size.text_bytes,
             size.opaque_bytes,
             size.media_parts,
             size.messages,
+            unrecognised,
         )
     }
 
@@ -746,13 +810,16 @@ mod tests {
         }
     }
 
-    /// The counted fields of a parsed body, as the request path reads them: `null` is absent.
+    /// The fields of a parsed body that count, as the request path reads them: the counted and
+    /// the unrecognised ones; `null` is absent.
     fn counted_fields(body: &Value) -> Value {
         let fields = body.as_object().expect("an object body");
         Value::Object(
             fields
                 .iter()
-                .filter(|(key, value)| CountedField::of(key).is_some() && !value.is_null())
+                .filter(|(key, value)| {
+                    !HEAD_SCALAR_KEYS.contains(&key.as_str()) && !value.is_null()
+                })
                 .map(|(key, value)| (key.clone(), value.clone()))
                 .collect(),
         )
@@ -772,9 +839,10 @@ mod tests {
             while let Some(key) = map.next_key::<String>()? {
                 match CountedField::of(&key) {
                     Some(field) => map.next_value_seed(counter.field_seed(field))?,
-                    None => {
+                    None if HEAD_SCALAR_KEYS.contains(&key.as_str()) => {
                         map.next_value::<IgnoredAny>()?;
                     }
+                    None => map.next_value_seed(counter.unrecognised_seed())?,
                 }
             }
             Ok(counter)
@@ -788,7 +856,7 @@ mod tests {
         Ok(counter)
     }
 
-    fn counts_of(counter: &RequirementCounter) -> (usize, usize, u64, u64) {
+    fn counts_of(counter: &RequirementCounter) -> (usize, usize, u64, u64, usize) {
         let mut counts = counter.counts;
         if counter.messages == 0 {
             if let Some(len) = counter.encrypted_len {
@@ -801,6 +869,7 @@ mod tests {
             counts.opaque + counts.reasoning_item,
             counts.media,
             counter.messages,
+            counter.unrecognised,
         )
     }
 
@@ -813,7 +882,7 @@ mod tests {
         let counter = streamed(body).unwrap();
         assert_eq!(counts_of(&counter), expected, "{label}");
         let reference = requirement(&InputEstimate {
-            countable_tokens: (expected.0 / 4 + expected.1 / 3) as u64,
+            countable_tokens: (expected.0 / 4 + expected.1 / 3 + expected.4 / 3) as u64,
             uncounted_tokens: expected.2 * media_part_tokens() + expected.3 * 4,
         });
         assert_eq!(counter.requirement(), reference, "{label}");
@@ -968,6 +1037,14 @@ mod tests {
                     .to_string(),
             ),
             (
+                "fields that are not recognised",
+                json!({"model": "m", "max_tokens": 5, "n": 2, "stream": true,
+                       "output_config": {"format": {"type": "json_schema", "schema": {"a": text(300)}}},
+                       "response_format": {"type": "json_object"}, "made_up": text(90), "flag": false,
+                       "nothing": null, "messages": [{"role": "user", "content": "hi"}]})
+                .to_string(),
+            ),
+            (
                 "parts whose type is not a string",
                 json!({"messages": [{"content": [{"type": 5, "text": "t"}, {"type": null}, {"type": ["image"]}, {"type": "image"}]}]})
                     .to_string(),
@@ -986,10 +1063,10 @@ mod tests {
         let parsed: Value = serde_json::from_str(body).unwrap();
         let reference = reference_counts(&counted_fields(&parsed));
         let counter = streamed(body).unwrap();
-        let (text, opaque, media, messages) = counts_of(&counter);
+        let (text, opaque, media, messages, other) = counts_of(&counter);
         // `[{"a":22}]` is 10 bytes and `{"k":"vv"}` 10; the repeated entries add 6 and 8.
-        assert_eq!(reference, (20, 0, 0, 0));
-        assert_eq!((text, opaque, media, messages), (34, 0, 0, 0));
+        assert_eq!(reference, (20, 0, 0, 0, 0));
+        assert_eq!((text, opaque, media, messages, other), (34, 0, 0, 0, 0));
     }
 
     #[test]
@@ -1105,5 +1182,62 @@ mod tests {
                 > streamed(&without.to_string()).unwrap().requirement()
         );
         assert_same("reasoning", &with.to_string());
+    }
+
+    /// A field that is not recognised raises the routing estimate by its compact size at
+    /// bytes/3 and leaves the billing estimate alone; null and the scalar head keys add
+    /// nothing; the streamed and the parsed estimates agree.
+    #[test]
+    fn a_field_that_is_not_recognised_counts_by_size_for_routing_only() {
+        let base = json!({"messages": [{"role": "user", "content": "hi"}]});
+        let with = |key: &str, value: Value| {
+            let mut body = base.clone();
+            body[key] = value;
+            body
+        };
+        let before = streamed(&base.to_string()).unwrap().requirement();
+        for key in ["output_config", "response_format", "made_up_field"] {
+            let value = json!({"schema": text(30_000)});
+            let body = with(key, value.clone());
+            let streamed_requirement = streamed(&body.to_string()).unwrap().requirement();
+            // The base body is one 2-byte message (no text tokens, 4 for the message).
+            let expected = requirement(&InputEstimate {
+                countable_tokens: (serialized_len(&value) / 3) as u64,
+                uncounted_tokens: 4,
+            });
+            assert_eq!(streamed_requirement, expected, "{key}");
+            assert!(streamed_requirement > before, "{key}");
+            assert_eq!(raw(&body), raw(&base), "{key}");
+            assert_eq!(body_input_tokens(&body), body_input_tokens(&base), "{key}");
+            assert_eq!(
+                body_requirement(&body),
+                streamed_requirement,
+                "{key} (parsed)"
+            );
+        }
+        assert_eq!(
+            streamed(&with("made_up_field", Value::Null).to_string())
+                .unwrap()
+                .requirement(),
+            before
+        );
+        for key in HEAD_SCALAR_KEYS {
+            let body = with(key, json!(text(30_000)));
+            assert_eq!(
+                streamed(&body.to_string()).unwrap().requirement(),
+                before,
+                "{key}"
+            );
+            assert_eq!(body_requirement(&body), before, "{key} (parsed)");
+        }
+    }
+
+    /// A repeated key that is not recognised is accepted and counted at each occurrence.
+    #[test]
+    fn a_repeated_unrecognised_key_counts_each_occurrence() {
+        let once = streamed(r#"{"extra":"aaaaaa"}"#).unwrap();
+        let twice = streamed(r#"{"extra":"aaaaaa","extra":"aaaaaa"}"#).unwrap();
+        assert_eq!(counts_of(&once).4, 8);
+        assert_eq!(counts_of(&twice).4, 16);
     }
 }

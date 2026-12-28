@@ -407,6 +407,7 @@ fn billing(usage: &std::rc::Rc<ScriptedUsage>, inference_type: InferenceType) ->
         model_name: SYNTHETIC_MODEL.into(),
         inference_type,
         attribution: ProviderAttribution::default(),
+        input_estimate: 100,
         caller: None,
         request_id: None,
     }
@@ -925,4 +926,252 @@ async fn a_native_stream_signs_under_the_key_of_the_request_that_started_it() {
         vec![Some("caller-key".to_string())],
         "the signature write carries the caller's key"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Streams cut before the provider reports usage.
+// ---------------------------------------------------------------------------
+
+type UpstreamItem = Result<Bytes, CompletionError>;
+
+/// An upstream the test feeds by hand: dropping the sender is its end, and the
+/// sender sees the body being dropped.
+fn live_upstream() -> (
+    tokio::sync::mpsc::UnboundedSender<UpstreamItem>,
+    ResponsesRawBody,
+) {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<UpstreamItem>();
+    (
+        tx,
+        Box::pin(futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx))),
+    )
+}
+
+fn chunk(text: &'static str) -> UpstreamItem {
+    Ok(Bytes::from_static(text.as_bytes()))
+}
+
+const FAILED: &str = "event: response.failed\ndata: {\"type\":\"response.failed\",\"sequence_number\":2,\"response\":{\"id\":\"resp_synthetic\",\"status\":\"failed\"}}\n\n";
+const DELTA_16: &str =
+    "data: {\"type\":\"response.output_text.delta\",\"delta\":\"0123456789abcdef\"}\n\n";
+const REASONING_DELTA: &str =
+    "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"0123456789abcdef\"}\n\n";
+const NON_TEXT_DELTA: &str =
+    "data: {\"type\":\"response.function_call_arguments.delta\",\"delta\":{\"a\":1}}\n\n";
+
+/// Lets detached tasks run to their end, with paused time moving on as needed.
+async fn settle_detached() {
+    crate::detached::join().await;
+}
+
+/// The usage records that bill something: a request that ends with nothing
+/// to bill still closes with a `not_billed` record.
+fn billed(usage: &ScriptedUsage) -> Vec<cloud_platform_events::v3::UsageRecord> {
+    usage
+        .committed()
+        .into_iter()
+        .filter(|record| {
+            record.payload.status != cloud_platform_events::registry::UsageStatus::NotBilled
+        })
+        .collect()
+}
+
+fn tokens_of(record: &cloud_platform_events::v3::UsageRecord) -> (u64, u64) {
+    (
+        qty(record, Meter::InputTokens),
+        qty(record, Meter::OutputTokens),
+    )
+}
+
+#[tokio::test(start_paused = true)]
+async fn disconnect_after_visible_text_bills_the_terminal_usage_that_arrives_later() {
+    let usage = ScriptedUsage::new(WriteOutcome::Succeed);
+    let probe = Arc::new(CredentialProbe::default());
+    let (tx, body) = live_upstream();
+    let mut billing = billing(&usage, InferenceType::ChatCompletionStream);
+    billing.attestation_service = probe.clone();
+    let inference_id = billing.inference_id;
+    let slots = Arc::new(AtomicU32::new(1));
+    let mut stream = UsageStream::new(
+        body,
+        billing,
+        ConcurrentRequestGuard::new(slots.clone()),
+        tokio::runtime::Handle::current(),
+    );
+    tx.send(chunk(CREATED)).unwrap();
+    tx.send(chunk(DELTA)).unwrap();
+    stream.next().await.unwrap().unwrap();
+    stream.next().await.unwrap().unwrap();
+    drop(stream);
+
+    // The upstream is still being read, and the slot is still held.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!tx.is_closed(), "the upstream read continues");
+    assert_eq!(slots.load(Ordering::Acquire), 1);
+    assert!(usage.committed().is_empty());
+
+    tx.send(chunk(COMPLETED_EVENT_LINE)).unwrap();
+    tx.send(chunk(COMPLETED_DATA)).unwrap();
+    settle_detached().await;
+    assert!(tx.is_closed(), "upstream dropped once usage is known");
+    assert_eq!(slots.load(Ordering::Acquire), 0);
+    let committed = usage.committed();
+    assert_eq!(committed.len(), 1, "one record");
+    assert_eq!(committed[0].payload.request_id.0, inference_id);
+    assert_eq!(tokens_of(&committed[0]), (10, 5), "the provider's usage");
+    assert_eq!(
+        committed[0].payload.stop_reason,
+        Some(cloud_platform_events::StopReason::ClientDisconnect)
+    );
+    assert!(probe.0.lock().unwrap().is_empty(), "no signature is stored");
+}
+
+#[tokio::test(start_paused = true)]
+async fn disconnect_with_an_endless_upstream_bills_an_estimate_at_the_bound() {
+    let usage = ScriptedUsage::new(WriteOutcome::Succeed);
+    let (tx, body) = live_upstream();
+    let (mut stream, inference_id, slots) = usage_stream(&usage, body);
+    tx.send(chunk(CREATED)).unwrap();
+    tx.send(chunk(DELTA_16)).unwrap();
+    stream.next().await.unwrap().unwrap();
+    stream.next().await.unwrap().unwrap();
+    drop(stream);
+
+    tokio::time::sleep(DISCONNECT_DRAIN_BOUND - Duration::from_secs(1)).await;
+    assert!(!tx.is_closed());
+    assert_eq!(slots.load(Ordering::Acquire), 1, "held during the read");
+    assert!(usage.committed().is_empty());
+
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    settle_detached().await;
+    assert!(tx.is_closed(), "upstream dropped at the bound");
+    assert_eq!(slots.load(Ordering::Acquire), 0);
+    let committed = usage.committed();
+    assert_eq!(committed.len(), 1);
+    assert_eq!(committed[0].payload.request_id.0, inference_id);
+    // The input estimate of the request, plus 16 visible bytes at bytes/4.
+    assert_eq!(tokens_of(&committed[0]), (100, 4));
+    assert_eq!(
+        committed[0].payload.stop_reason,
+        Some(cloud_platform_events::StopReason::ClientDisconnect)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn disconnect_before_the_first_event_bills_the_input_only_when_the_bound_passes() {
+    // The bound passes with nothing received.
+    let usage = ScriptedUsage::new(WriteOutcome::Succeed);
+    let (tx, body) = live_upstream();
+    let (stream, _id, slots) = usage_stream(&usage, body);
+    drop(stream);
+    settle_detached().await;
+    assert!(tx.is_closed());
+    assert_eq!(slots.load(Ordering::Acquire), 0);
+    let committed = billed(&usage);
+    assert_eq!(committed.len(), 1);
+    assert_eq!(tokens_of(&committed[0]), (100, 0));
+    drop(usage);
+
+    // The upstream ends, or fails, with nothing received.
+    for end in [
+        None,
+        Some(Err(CompletionError::CompletionError("cut".into()))),
+    ] {
+        let usage = ScriptedUsage::new(WriteOutcome::Succeed);
+        let (tx, body) = live_upstream();
+        let (stream, _id, slots) = usage_stream(&usage, body);
+        if let Some(item) = end {
+            tx.send(item).unwrap();
+        }
+        drop(tx);
+        drop(stream);
+        settle_detached().await;
+        assert_eq!(slots.load(Ordering::Acquire), 0);
+        assert!(billed(&usage).is_empty(), "nothing started: not billed");
+    }
+}
+
+#[tokio::test]
+async fn an_upstream_error_or_end_after_the_start_bills_an_estimate() {
+    use cloud_platform_events::StopReason as Reason;
+    let cases: [(Vec<UpstreamItem>, Reason, (u64, u64)); 3] = [
+        (
+            vec![
+                chunk(CREATED),
+                chunk(DELTA_16),
+                Err(CompletionError::CompletionError("cut".into())),
+            ],
+            Reason::ProviderError,
+            (100, 4),
+        ),
+        (
+            vec![chunk(CREATED), chunk(DELTA_16)],
+            Reason::Incomplete,
+            (100, 4),
+        ),
+        // A delta that is not a string (an argument object) adds nothing.
+        (
+            vec![chunk(CREATED), chunk(NON_TEXT_DELTA), chunk(DELTA)],
+            Reason::Incomplete,
+            (100, 1),
+        ),
+    ];
+    for (items, reason, expected) in cases {
+        let usage = ScriptedUsage::new(WriteOutcome::Succeed);
+        let (mut stream, _id, slots) =
+            usage_stream(&usage, Box::pin(futures_util::stream::iter(items)));
+        let (_, errors) = drain(&mut stream).await;
+        assert_eq!(errors, 1);
+        let records = usage.installed.published().await;
+        assert_eq!(records.len(), 1);
+        assert_eq!(tokens_of(&records[0]), expected);
+        assert_eq!(records[0].payload.stop_reason, Some(reason));
+        assert_eq!(slots.load(Ordering::Acquire), 0);
+    }
+    // Any `*.delta` event with a string delta counts as visible bytes.
+    let usage = ScriptedUsage::new(WriteOutcome::Succeed);
+    let (mut stream, _id, _slots) = usage_stream(&usage, body_of(vec![CREATED, REASONING_DELTA]));
+    drain(&mut stream).await;
+    let records = usage.installed.published().await;
+    assert_eq!(tokens_of(&records[0]), (100, 4));
+}
+
+#[tokio::test]
+async fn a_stream_cut_before_any_event_and_provider_failures_stay_unbilled() {
+    // An upstream error and an end, each with no event before them.
+    for items in [
+        vec![Err(CompletionError::CompletionError("cut".into()))],
+        vec![],
+    ] {
+        let usage = ScriptedUsage::new(WriteOutcome::Succeed);
+        let (mut stream, _id, slots) =
+            usage_stream(&usage, Box::pin(futures_util::stream::iter(items)));
+        drain(&mut stream).await;
+        settle_detached().await;
+        assert!(billed(&usage).is_empty());
+        assert_eq!(slots.load(Ordering::Acquire), 0);
+    }
+    // A provider failure that reports no usage, and an error event.
+    const ERROR_EVENT: &str = "event: error\ndata: {\"type\":\"error\",\"sequence_number\":1,\"code\":\"server_error\",\"message\":\"synthetic\"}\n\n";
+    for tail in [FAILED, ERROR_EVENT] {
+        let usage = ScriptedUsage::new(WriteOutcome::Succeed);
+        let (mut stream, _id, _slots) =
+            usage_stream(&usage, body_of(vec![CREATED, DELTA_16, tail]));
+        drain(&mut stream).await;
+        settle_detached().await;
+        assert!(
+            billed(&usage).is_empty(),
+            "a provider failure without usage"
+        );
+    }
+    // The same failure arriving after a disconnect.
+    let usage = ScriptedUsage::new(WriteOutcome::Succeed);
+    let (tx, body) = live_upstream();
+    let (mut stream, _id, _slots) = usage_stream(&usage, body);
+    tx.send(chunk(CREATED)).unwrap();
+    stream.next().await.unwrap().unwrap();
+    drop(stream);
+    tx.send(chunk(FAILED)).unwrap();
+    settle_detached().await;
+    assert!(billed(&usage).is_empty());
 }

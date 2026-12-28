@@ -32,6 +32,9 @@ const SIGNATURE_STORE_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a request waits for the usage write's verdict. Bounds only the
 /// waiter: the write itself keeps running on its own task.
 const BILLING_VERDICT_WAIT: Duration = Duration::from_secs(35);
+/// After a client disconnect, how long the detached read of the upstream
+/// stream may run to learn the provider's usage before an estimate is billed.
+const DISCONNECT_DRAIN_BOUND: Duration = Duration::from_secs(5);
 const CLIENT_TOOLS_ERROR: &str = "Native stateless Responses supports valid client-managed function, custom, and namespace tools, client-executed tool_search, and top-level web_search";
 
 /// Terminal Responses events contain the complete output, not just usage.
@@ -139,6 +142,8 @@ impl NativeResponsesService {
             .map_err(|_| NativeResponsesError::InvalidRequest(CLIENT_TOOLS_ERROR))?;
         validate(&body).map_err(NativeResponsesError::InvalidRequest)?;
         normalize_max_tool_calls(&mut body).map_err(NativeResponsesError::InvalidRequest)?;
+        // Computed once from the request as sent upstream, before the body moves.
+        let input_estimate = crate::inference_provider_pool::body_input_tokens(&body);
         let guard = self
             .completion_service
             .acquire_concurrent_slot(context.organization_id, model.id, &model.model_name)
@@ -194,6 +199,7 @@ impl NativeResponsesService {
                 InferenceType::ChatCompletion
             },
             attribution,
+            input_estimate,
             caller: None,
             request_id: None,
         };
@@ -256,6 +262,9 @@ struct Billing {
     model_name: String,
     inference_type: InferenceType,
     attribution: ProviderAttribution,
+    /// Input tokens of the request, billed when a stream is cut before the
+    /// provider reports its usage.
+    input_estimate: u64,
     /// The caller's key, taken by [`account`] while the request's scope lasts: a stream
     /// ends after that scope, and its signature write is made with this key.
     caller: Option<String>,
@@ -390,6 +399,36 @@ impl Usage {
         self.terminal
             && (self.tokens.is_some() || matches!(self.reason, Some(StopReason::ProviderError)))
     }
+}
+
+/// The usage to record for a stream that ended without a complete terminal
+/// event. Usage the provider reported is kept as is, and a provider failure
+/// that reported none stays unbilled. A stream that had started (an event with
+/// a response id arrived) is billed an estimate: the request's input estimate
+/// plus the visible output at bytes/4. A stream with no event at all is billed
+/// the input estimate only when `bill_unstarted` is set.
+fn settle(parser: EventUsage, input_estimate: u64, bill_unstarted: bool) -> Usage {
+    let EventUsage {
+        mut usage,
+        visible_bytes,
+        ..
+    } = parser;
+    let failed = usage.terminal && matches!(usage.reason, Some(StopReason::ProviderError));
+    if usage.tokens.is_some() || failed || !(usage.id.is_some() || bill_unstarted) {
+        return usage;
+    }
+    let output = match visible_bytes {
+        0 => 0,
+        bytes => (bytes / 4).max(1),
+    };
+    let clamp = |tokens: u64| i32::try_from(tokens).unwrap_or(i32::MAX);
+    usage.tokens = Some(inference_providers::TokenUsage {
+        prompt_tokens: clamp(input_estimate),
+        completion_tokens: clamp(output),
+        total_tokens: clamp(input_estimate.saturating_add(output)),
+        ..Default::default()
+    });
+    usage
 }
 
 /// What the usage write established about the charge.
@@ -634,6 +673,8 @@ struct EventUsage {
     /// or everything since the terminal event.
     pending: Vec<u8>,
     usage: Usage,
+    /// Bytes of the text deltas seen so far, the visible output.
+    visible_bytes: u64,
 }
 impl EventUsage {
     /// Observe upstream bytes, appending those safe to forward to `out`.
@@ -688,6 +729,14 @@ impl EventUsage {
             serde_json::from_slice(data).map_err(|_| "Invalid Responses SSE JSON")?;
         if let Some(response) = event.get("response") {
             self.usage.apply(response)?;
+        }
+        if event["type"]
+            .as_str()
+            .is_some_and(|kind| kind.ends_with(".delta"))
+        {
+            if let Some(delta) = event["delta"].as_str() {
+                self.visible_bytes = self.visible_bytes.saturating_add(delta.len() as u64);
+            }
         }
         if event["type"] == "error" {
             self.usage.terminal = true;
@@ -745,9 +794,56 @@ impl UsageStream {
         self.state = StreamState::Done;
         self.guard.take();
         if let Some(billing) = self.billing.take() {
-            let usage = std::mem::take(&mut self.parser.usage);
+            let usage = settle(
+                std::mem::take(&mut self.parser),
+                billing.input_estimate,
+                false,
+            );
             let _ = billing.spawn(&self.runtime, usage, reason, None);
         }
+    }
+
+    /// The client is gone before any terminal event: keep reading the upstream
+    /// stream on a detached task, output discarded, so the provider's usage is
+    /// known. It ends at the terminal event, upstream end or error, or after
+    /// `DISCONNECT_DRAIN_BOUND`. The concurrency slot is held until then.
+    fn detach_drain(&mut self) {
+        self.state = StreamState::Done;
+        let Some(billing) = self.billing.take() else {
+            return;
+        };
+        let mut inner: ResponsesRawBody = Box::pin(futures_util::stream::empty());
+        std::mem::swap(&mut inner, &mut self.inner);
+        let mut parser = std::mem::take(&mut self.parser);
+        let guard = self.guard.take();
+        let runtime = self.runtime.clone();
+        drop(self.runtime.spawn(crate::detached::track(async move {
+            let mut released = Vec::new();
+            let ended = tokio::time::timeout(DISCONNECT_DRAIN_BOUND, async {
+                loop {
+                    match inner.next().await {
+                        Some(Ok(bytes)) => {
+                            released.clear();
+                            if parser.push(&bytes, &mut released).is_err() || parser.usage.terminal
+                            {
+                                return;
+                            }
+                        }
+                        Some(Err(_)) => return,
+                        None => {
+                            let _ = parser.finish_input(&mut released);
+                            return;
+                        }
+                    }
+                }
+            })
+            .await;
+            // Stop the provider call and free the slot before recording.
+            drop(inner);
+            drop(guard);
+            let usage = settle(parser, billing.input_estimate, ended.is_err());
+            let _ = billing.spawn(&runtime, usage, StopReason::ClientDisconnect, None);
+        })));
     }
 
     /// Upstream EOF: either start the gating usage write for the held
@@ -859,9 +955,18 @@ impl Stream for UsageStream {
 }
 impl Drop for UsageStream {
     fn drop(&mut self) {
-        // Before EOF this records observed usage once. A terminal write that
-        // already started keeps running on its own task.
-        self.abandon(StopReason::ClientDisconnect);
+        // A client that leaves before the terminal event does not end the
+        // charge: the upstream read continues on a detached task. A terminal
+        // event already seen is billed at once; a terminal write that already
+        // started keeps running on its own task.
+        if matches!(self.state, StreamState::Streaming)
+            && self.billing.is_some()
+            && !self.parser.usage.terminal
+        {
+            self.detach_drain();
+        } else {
+            self.abandon(StopReason::ClientDisconnect);
+        }
     }
 }
 

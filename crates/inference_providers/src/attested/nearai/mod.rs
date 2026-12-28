@@ -48,6 +48,24 @@ pub fn response_supports_verbatim_request(response: &reqwest::Response) -> bool 
         .is_some_and(|v| v.trim() == "1")
 }
 
+enum NonChatEndpoint {
+    ImageGeneration,
+    Score,
+    Rerank,
+    Embeddings,
+}
+
+impl NonChatEndpoint {
+    fn path(&self) -> &'static str {
+        match self {
+            Self::ImageGeneration => "/v1/images/generations",
+            Self::Score => "/v1/score",
+            Self::Rerank => "/v1/rerank",
+            Self::Embeddings => "/v1/embeddings",
+        }
+    }
+}
+
 /// Request body variant sent to a NEAR backend: raw client wire bytes when
 /// verbatim forwarding is active, or serialized `ChatCompletionParams` otherwise.
 enum ChatRequestBody<'a> {
@@ -1277,13 +1295,14 @@ impl Fleet {
     #[allow(clippy::too_many_arguments)]
     async fn send_non_chat_pinned(
         &self,
-        path: &str,
+        endpoint: NonChatEndpoint,
         headers: &reqwest::header::HeaderMap,
         body: bytes::Bytes,
         pinned_pub_key: Option<&str>,
         routing_seed: &str,
         timeout: Duration,
     ) -> Result<(reqwest::Response, Option<usize>), CompletionError> {
+        let path = endpoint.path();
         if ephemeral::requested(headers) {
             return self
                 .send_ephemeral(path, headers.clone(), body, timeout)
@@ -1303,8 +1322,11 @@ impl Fleet {
                 .send()
         };
 
-        // Non-pinned or single-endpoint (non-rotation) path.
-        if pinned_pub_key.is_none() || self.rotation_count() == 0 {
+        // Embedding receipts live on the serving backend. Use an index even
+        // without a model key so a reconnect cannot move the signature GET.
+        let needs_index =
+            pinned_pub_key.is_some() || matches!(endpoint, NonChatEndpoint::Embeddings);
+        if !needs_index || self.rotation_count() == 0 {
             let url = format!("{}{}", self.config.base_url, path);
             let response = send_once(&self.client, &url).await.map_err(|e| {
                 if e.is_timeout() && !e.is_connect() {
@@ -1328,6 +1350,9 @@ impl Fleet {
             return Err(classify_upstream_http_error(status_code, &error_text));
         }
 
+        // Unkeyed embeddings used to make a single POST. Indexed routing
+        // must not replay them after a potentially completed inference.
+        let pre_execution_only = is_v4 || pinned_pub_key.is_none();
         let primary_lease = self
             .acquire_systemone_index(routing_seed, pinned_pub_key)
             .ok_or_else(|| CompletionError::HttpError {
@@ -1417,10 +1442,7 @@ impl Fleet {
             let response = match send_res {
                 Ok(r) => r,
                 Err(err) => {
-                    // For E2EE v4, do NOT blindly retry across replicas after an
-                    // ambiguous post-dispatch transport error (nonce may already
-                    // have been executed).
-                    if is_v4 {
+                    if pre_execution_only {
                         return Err(err);
                     }
                     last_error = Some(err);
@@ -1446,14 +1468,7 @@ impl Fleet {
                 return Err(last_error.unwrap_or(err));
             }
 
-            // On guaranteed pre-execution backpressure (429/503), fail over to
-            // the next same-key sibling; on non-v4, also allow 5xx failover.
-            let should_failover = if is_v4 {
-                status_code == 429 || status_code == 503
-            } else {
-                Fleet::is_rotation_retryable_status(status_code)
-            };
-            if should_failover {
+            if Fleet::is_rotation_retryable_status_for(status_code, pre_execution_only) {
                 last_error = Some(err);
                 continue;
             }
@@ -1470,11 +1485,7 @@ impl Fleet {
     /// Move encryption values out of `extra` and onto HTTP headers, returning the
     /// `x_model_pub_key` pin that was removed.
     ///
-    /// The pin is deliberately not forwarded upstream because it is routing-only. Only
-    /// chat paths consume the return value, using it with `acquire_index` and
-    /// `fallback_indices_for` to select a backend holding that key. Other endpoints call
-    /// this for its header side effect alone; they use the canonical SNI without
-    /// backend-index affinity, so there is no pin for them to honour.
+    /// Chat and non-chat dispatch use the pin to select a backend holding the key.
     fn prepare_encryption_headers(
         &self,
         headers: &mut reqwest::header::HeaderMap,
@@ -1695,12 +1706,10 @@ impl Fleet {
         status_code == 408 || status_code == 429 || (500..=599).contains(&status_code)
     }
 
-    /// For E2EE v4, restrict cross-replica retries strictly to guaranteed
-    /// pre-execution backpressure (`429`/`503`) so an ambiguous post-dispatch
-    /// failure (such as a post-inference signing 500 or read timeout) never
-    /// causes a second replica sharing the model key to execute the request again.
-    fn is_rotation_retryable_status_for(status_code: u16, is_e2ee_v4: bool) -> bool {
-        if is_e2ee_v4 {
+    /// E2EE v4 and unkeyed embeddings only retry guaranteed pre-execution
+    /// backpressure. A signing failure can arrive after inference has run.
+    fn is_rotation_retryable_status_for(status_code: u16, pre_execution_only: bool) -> bool {
+        if pre_execution_only {
             status_code == 429 || status_code == 503
         } else {
             Self::is_rotation_retryable_status(status_code)
@@ -3284,7 +3293,7 @@ impl InferenceProvider for Fleet {
         };
         let (response, served_index) = self
             .send_non_chat_pinned(
-                "/v1/images/generations",
+                NonChatEndpoint::ImageGeneration,
                 &headers,
                 body_bytes,
                 pinned_pub_key.as_deref(),
@@ -3569,7 +3578,7 @@ impl InferenceProvider for Fleet {
         };
         let (response, served_index) = self
             .send_non_chat_pinned(
-                "/v1/score",
+                NonChatEndpoint::Score,
                 &headers,
                 body_bytes,
                 pinned_pub_key.as_deref(),
@@ -3621,7 +3630,7 @@ impl InferenceProvider for Fleet {
         };
         let (response, served_index) = self
             .send_non_chat_pinned(
-                "/v1/rerank",
+                NonChatEndpoint::Rerank,
                 &headers,
                 body_bytes,
                 pinned_pub_key.as_deref(),
@@ -3665,7 +3674,7 @@ impl InferenceProvider for Fleet {
         let routing_seed = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&body));
         let (response, served_index) = self
             .send_non_chat_pinned(
-                "/v1/embeddings",
+                NonChatEndpoint::Embeddings,
                 &headers,
                 body,
                 pinned_pub_key.as_deref(),
@@ -3697,6 +3706,13 @@ impl InferenceProvider for Fleet {
             };
             self.track_ephemeral_receipt(&headers, &id, served_index)
                 .map_err(to_embedding_error)?;
+        } else if let Some(index) = served_index {
+            if let Some(id) = crate::extract_json_response_id(&raw_bytes) {
+                self.signature_rotation
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(id, index as u64);
+            }
         }
         Ok(raw_bytes)
     }
@@ -9878,7 +9894,7 @@ mod tests {
             let res = provider
                 .fleet
                 .send_non_chat_pinned(
-                    "/v1/score",
+                    NonChatEndpoint::Score,
                     &reqwest::header::HeaderMap::new(),
                     bytes::Bytes::from_static(b"{}"),
                     None,

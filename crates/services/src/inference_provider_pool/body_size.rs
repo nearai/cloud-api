@@ -249,7 +249,8 @@ impl<'de> DeserializeSeed<'de> for FieldSeed<'_> {
 /// caller's estimate that admission compares with the organization's long-context limit.
 /// It counts what the typed chat estimate counts for a chat request (message text, tool
 /// calls, prior reasoning, tool definitions and choice, a flat cost per media part,
-/// per-message overhead, the encrypted payload of an E2EE v4 body) and, for the other request
+/// per-message overhead, the encrypted payload of an E2EE v4 body), the title, context and
+/// inline images of a document part, which the typed estimate leaves out, and, for the other request
 /// shapes, the text fields that occupy the window: Anthropic `system`, Responses `input` and
 /// `instructions`, text-completion `prompt`, System One `state` and `questions` (with a flat
 /// cost per asset), and the `input`, `query`, `documents`, `text_1`, `text_2` of the
@@ -486,7 +487,6 @@ impl<'de> Visitor<'de> for SummaryVisitor {
         let mut type_kind = None;
         let mut text_field = None;
         let mut content_field = None;
-        let mut has_content = false;
         let mut data_len = None;
         let mut source = None;
         let mut labels_len = [0usize; 2];
@@ -508,7 +508,6 @@ impl<'de> Visitor<'de> for SummaryVisitor {
                 Key::Text => text_field = string_len,
                 Key::Content => {
                     content_field = Some(value.content);
-                    has_content = !value.is_null;
                 }
                 Key::Data => data_len = string_len,
                 Key::Source => source = value.as_source,
@@ -567,10 +566,11 @@ impl<'de> Visitor<'de> for SummaryVisitor {
             tool_calls_len,
             reasoning_len,
             // A `source` object carries its content inline as a `text` source (its `data`) or
-            // a `content` source (a string, or a list of blocks).
+            // a `content` source (a string, or a list of blocks). One without text or media
+            // carries nothing inline, so its part keeps the flat media cost.
             as_source: match type_kind {
                 Some(Kind::SourceText) => data_len.map(Counts::text),
-                Some(Kind::SourceContent) => content_field.filter(|_| has_content),
+                Some(Kind::SourceContent) => content_field.filter(|c| c.text > 0 || c.media > 0),
                 _ => None,
             },
             ..Summary::default()
@@ -741,7 +741,11 @@ mod tests {
         let source = part.get("source")?;
         match source.get("type")?.as_str()? {
             "text" => source.get("data").filter(|data| data.is_string()),
-            "content" => source.get("content").filter(|content| !content.is_null()),
+            "content" => source.get("content").filter(|content| {
+                let mut inline = BodySize::default();
+                inline.content(content);
+                inline.text_bytes > 0 || inline.media_parts > 0
+            }),
             _ => None,
         }
     }
@@ -1277,6 +1281,26 @@ mod tests {
                     image, image, {"type": "text", "text": text(400)}
                 ]}}),
                 2 * flat + 100,
+            ),
+            (
+                "an empty content source",
+                json!({"type": "document", "source": {"type": "content", "content": []}}),
+                flat,
+            ),
+            (
+                "a content source without text or media",
+                json!({"type": "document", "source": {"type": "content", "content": [{"foo": 1}]}}),
+                flat,
+            ),
+            (
+                "a content source that is not a list",
+                json!({"type": "document", "source": {"type": "content", "content": 5}}),
+                flat,
+            ),
+            (
+                "a string source",
+                json!({"type": "document", "source": "s"}),
+                flat,
             ),
             (
                 "an image with a text key",

@@ -116,6 +116,20 @@ pub struct RequirementCounter {
     unrecognised: usize,
 }
 
+/// The document parts read whose source is not text carried inline: a base64 source can be
+/// counted upstream, a url or file source cannot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RemoteDocuments {
+    pub base64: u64,
+    pub other: u64,
+}
+
+impl RemoteDocuments {
+    pub fn any(self) -> bool {
+        self.base64 + self.other > 0
+    }
+}
+
 impl RequirementCounter {
     /// Counts the value of `field`. A field read twice is a data error, as a repeated key of
     /// a derived struct is. A JSON `null` counts as absent.
@@ -162,6 +176,14 @@ impl RequirementCounter {
             }
         }
         Ok(())
+    }
+
+    /// The document parts read so far whose source is not inline text.
+    pub fn remote_documents(&self) -> RemoteDocuments {
+        RemoteDocuments {
+            base64: self.counts.docs_base64,
+            other: self.counts.docs_other,
+        }
     }
 
     /// A seed that reads the value of `field` into this counter, for a map visitor that
@@ -294,6 +316,9 @@ struct Counts {
     /// routing, left out of the billing estimate.
     reasoning_item: usize,
     media: u64,
+    /// Document parts with a base64 source, and with a url or file source.
+    docs_base64: u64,
+    docs_other: u64,
 }
 
 impl Counts {
@@ -316,6 +341,8 @@ impl Counts {
         self.opaque += other.opaque;
         self.reasoning_item += other.reasoning_item;
         self.media += other.media;
+        self.docs_base64 += other.docs_base64;
+        self.docs_other += other.docs_other;
     }
 }
 
@@ -330,6 +357,9 @@ struct Fold {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Media,
+    Document,
+    SourceBase64,
+    SourceUrl,
     ToolResult,
     ToolUse,
     FunctionCall,
@@ -351,6 +381,9 @@ fn kind_of(value: &str) -> Kind {
         "reasoning" => Kind::Reasoning,
         "text" => Kind::SourceText,
         "content" => Kind::SourceContent,
+        "base64" => Kind::SourceBase64,
+        "url" => Kind::SourceUrl,
+        "document" => Kind::Document,
         other if MEDIA_PART_TYPES.contains(&other) => Kind::Media,
         _ => Kind::Other,
     }
@@ -382,6 +415,9 @@ struct Summary {
     reasoning_len: Option<usize>,
     /// For an object read as a document `source`: what it carries inline.
     as_source: Option<Counts>,
+    /// For an object read as a document `source`: whether it is base64 (`Some(true)`) or a url
+    /// or file (`Some(false)`).
+    as_source_base64: Option<bool>,
 }
 
 impl Summary {
@@ -489,6 +525,7 @@ impl<'de> Visitor<'de> for SummaryVisitor {
         let mut content_field = None;
         let mut data_len = None;
         let mut source = None;
+        let mut source_base64 = None;
         let mut labels_len = [0usize; 2];
         let mut input_len = None;
         let mut input_text = None;
@@ -510,7 +547,10 @@ impl<'de> Visitor<'de> for SummaryVisitor {
                     content_field = Some(value.content);
                 }
                 Key::Data => data_len = string_len,
-                Key::Source => source = value.as_source,
+                Key::Source => {
+                    source = value.as_source;
+                    source_base64 = value.as_source_base64;
+                }
                 Key::Title => labels_len[0] = string_len.unwrap_or(0),
                 Key::Context => labels_len[1] = string_len.unwrap_or(0),
                 Key::Input => {
@@ -529,7 +569,7 @@ impl<'de> Visitor<'de> for SummaryVisitor {
         // Responses `function_call`/`function_call_output`) counted by the text it carries, or
         // anything else by its serialized length.
         let kind = type_kind.unwrap_or(Kind::Other);
-        let part = if kind == Kind::Media || source.is_some() {
+        let part = if matches!(kind, Kind::Media | Kind::Document) || source.is_some() {
             // A document or other media part: what its source holds inline, else the flat media
             // cost, plus the text beside it.
             let mut counts = source.unwrap_or(Counts {
@@ -537,6 +577,11 @@ impl<'de> Visitor<'de> for SummaryVisitor {
                 ..Counts::default()
             });
             counts.text += text_field.unwrap_or(0) + labels_len[0] + labels_len[1];
+            // A document is flagged by its source, whatever else sits beside it.
+            if kind == Kind::Document {
+                counts.docs_base64 += u64::from(source_base64 == Some(true));
+                counts.docs_other += u64::from(source_base64 == Some(false));
+            }
             counts
         } else if let Some(len) = text_field {
             Counts::text(len)
@@ -571,6 +616,12 @@ impl<'de> Visitor<'de> for SummaryVisitor {
             as_source: match type_kind {
                 Some(Kind::SourceText) => data_len.map(Counts::text),
                 Some(Kind::SourceContent) => content_field.filter(|c| c.text > 0 || c.media > 0),
+                _ => None,
+            },
+            // A source of type `file` reads as `Media` here: not text, not base64.
+            as_source_base64: match type_kind {
+                Some(Kind::SourceBase64) => Some(true),
+                Some(Kind::SourceUrl | Kind::Media) => Some(false),
                 _ => None,
             },
             ..Summary::default()
@@ -1124,6 +1175,63 @@ mod tests {
 
     fn raw(body: &Value) -> u64 {
         streamed(&body.to_string()).unwrap().raw_tokens()
+    }
+
+    fn documents(body: &Value) -> RemoteDocuments {
+        streamed(&body.to_string()).unwrap().remote_documents()
+    }
+
+    fn document(source: Value) -> Value {
+        json!({"type": "document", "source": source})
+    }
+
+    #[test]
+    fn a_document_is_remote_unless_its_source_is_text_carried_inline() {
+        let base64 = json!({"type": "base64", "media_type": "application/pdf", "data": "AAAA"});
+        let url = json!({"type": "url", "url": "https://example.test/a.pdf"});
+        let file = json!({"type": "file", "file_id": "file_1"});
+        let text = json!({"type": "text", "media_type": "text/plain", "data": "hello"});
+        let content = json!({"type": "content", "content": [{"type": "text", "text": "hi"}]});
+        let body = |parts: Vec<Value>| json!({"messages": [{"role": "user", "content": parts}]});
+
+        let two = documents(&body(vec![
+            document(base64.clone()),
+            document(base64.clone()),
+        ]));
+        assert_eq!(
+            two,
+            RemoteDocuments {
+                base64: 2,
+                other: 0
+            }
+        );
+        let others = documents(&body(vec![document(url), document(file)]));
+        assert_eq!(
+            others,
+            RemoteDocuments {
+                base64: 0,
+                other: 2
+            }
+        );
+        let inline = documents(&body(vec![document(text), document(content)]));
+        assert!(!inline.any());
+        // An image has a base64 source too, and is not a document.
+        let image = json!({"type": "image", "source": base64.clone()});
+        assert!(!documents(&body(vec![image])).any());
+        // Inside a tool result, whatever the order of the keys.
+        let nested = json!({"messages": [{"role": "user", "content": [{
+            "type": "tool_result", "tool_use_id": "t",
+            "content": [{"source": base64, "type": "document"}]
+        }]}]});
+        assert_eq!(
+            documents(&nested),
+            RemoteDocuments {
+                base64: 1,
+                other: 0
+            }
+        );
+        // The flat cost is unchanged.
+        assert_eq!(raw(&nested), media_part_tokens() + 4);
     }
 
     #[test]

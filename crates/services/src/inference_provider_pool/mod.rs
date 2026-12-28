@@ -95,6 +95,12 @@ pub use provider_attribution::{
 
 type InferenceProviderTrait = dyn InferenceProvider + Send + Sync;
 
+#[derive(Default)]
+struct EphemeralAttestationTiers {
+    long: Vec<Arc<InferenceProviderTrait>>,
+    base: Vec<Arc<InferenceProviderTrait>>,
+}
+
 /// Replace Python object representations in provider errors while retaining the surrounding text.
 pub fn scrub_python_object_reprs(message: &str) -> String {
     static OBJECT_REPR: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
@@ -1075,6 +1081,16 @@ impl ProviderMappings {
             model_to_providers: HashMap::new(),
             pubkey_to_providers: HashMap::new(),
         }
+    }
+
+    fn attestation_providers(
+        &self,
+        model: &str,
+    ) -> Result<Vec<Arc<InferenceProviderTrait>>, AttestationError> {
+        self.model_to_providers
+            .get(model)
+            .cloned()
+            .ok_or_else(|| AttestationError::ProviderNotFound(model.to_owned()))
     }
 }
 
@@ -3406,6 +3422,7 @@ impl InferenceProviderPool {
             AttestationError::FetchError(_) => "fetch_error",
             AttestationError::InvalidResponse(_) => "invalid_response",
             AttestationError::SigningAddressNotFound(_) => "signing_address_not_found",
+            AttestationError::NoServingBackends => "no_serving_backends",
             AttestationError::ProviderNotFound(_) => "provider_not_found",
             AttestationError::Unknown(_) => "unknown",
         }
@@ -4642,47 +4659,50 @@ impl InferenceProviderPool {
         &self,
         model: &str,
         long_context_allowed: bool,
-        ephemeral: bool,
     ) -> Result<Vec<Arc<InferenceProviderTrait>>, AttestationError> {
         // Select and filter under one guard so the boundary and providers match.
         let mappings = self.provider_mappings.read().await;
-        let providers = mappings
-            .model_to_providers
-            .get(model)
-            .cloned()
-            .ok_or_else(|| AttestationError::ProviderNotFound(model.to_owned()))?;
-
-        Ok(if long_context_allowed && ephemeral {
-            if let Some(boundary) = self.long_context_base_capacity(model) {
-                let states = self
-                    .provider_load_state
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner());
-                let long: Vec<_> = providers
-                    .iter()
-                    .filter(|provider| {
-                        let ptr = Arc::as_ptr(provider) as *const () as usize;
-                        provider.tier() == inference_providers::ProviderTier::Near
-                            && states
-                                .get(&ptr)
-                                .and_then(|state| state.max_context_tokens)
-                                .is_some_and(|capacity| capacity > boundary)
-                    })
-                    .cloned()
-                    .collect();
-                if long.is_empty() {
-                    providers
-                } else {
-                    long
-                }
-            } else {
-                providers
-            }
-        } else if long_context_allowed {
+        let providers = mappings.attestation_providers(model)?;
+        Ok(if long_context_allowed {
             providers
         } else {
             self.drop_long_context_tier(model, providers)
         })
+    }
+
+    async fn ephemeral_attestation_tiers(
+        &self,
+        model: &str,
+        long_context_allowed: bool,
+    ) -> Result<EphemeralAttestationTiers, AttestationError> {
+        // Keep both tiers from one catalog snapshot. Release the guard before any I/O.
+        let mappings = self.provider_mappings.read().await;
+        let mut providers = mappings.attestation_providers(model)?;
+        providers.retain(|provider| provider.tier() == inference_providers::ProviderTier::Near);
+        let Some(boundary) = self.long_context_base_capacity(model) else {
+            return Ok(EphemeralAttestationTiers {
+                base: providers,
+                ..Default::default()
+            });
+        };
+
+        let states = self
+            .provider_load_state
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut tiers = EphemeralAttestationTiers::default();
+        for provider in providers {
+            let ptr = Arc::as_ptr(&provider) as *const () as usize;
+            let capacity = states.get(&ptr).and_then(|state| state.max_context_tokens);
+            if capacity.is_some_and(|capacity| capacity > boundary) {
+                if long_context_allowed {
+                    tiers.long.push(provider);
+                }
+            } else {
+                tiers.base.push(provider);
+            }
+        }
+        Ok(tiers)
     }
 
     pub async fn get_ephemeral_attestation_reports(
@@ -4693,24 +4713,51 @@ impl InferenceProviderPool {
         signing_address: Option<String>,
         long_context_allowed: bool,
     ) -> Result<Vec<serde_json::Map<String, serde_json::Value>>, AttestationError> {
-        let providers = self
-            .attestation_providers_for_model(&model, long_context_allowed, true)
+        let tiers = self
+            .ephemeral_attestation_tiers(&model, long_context_allowed)
             .await?;
+        // A fallback uses the remaining discovery budget and the same caller challenge.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        for tier in [tiers.long, tiers.base] {
+            if tier.is_empty() {
+                continue;
+            }
+            match Self::collect_ephemeral_tier(
+                &tier,
+                &model,
+                &signing_algo,
+                &nonce,
+                signing_address.as_deref(),
+                deadline,
+            )
+            .await
+            {
+                Err(AttestationError::NoServingBackends) => continue,
+                result => return result,
+            }
+        }
+        Err(AttestationError::ProviderNotFound(model))
+    }
+
+    async fn collect_ephemeral_tier(
+        providers: &[Arc<InferenceProviderTrait>],
+        model: &str,
+        signing_algo: &str,
+        nonce: &str,
+        signing_address: Option<&str>,
+        mut deadline: tokio::time::Instant,
+    ) -> Result<Vec<serde_json::Map<String, serde_json::Value>>, AttestationError> {
         use futures::StreamExt as _;
 
         let mut collections = futures::stream::FuturesUnordered::new();
-        for provider in providers
-            .iter()
-            .filter(|provider| provider.tier() == inference_providers::ProviderTier::Near)
-        {
+        for provider in providers {
             collections.push(provider.get_ephemeral_attestation_reports(
-                model.clone(),
-                signing_algo.clone(),
-                nonce.clone(),
-                signing_address.clone(),
+                model.to_owned(),
+                signing_algo.to_owned(),
+                nonce.to_owned(),
+                signing_address.map(str::to_owned),
             ));
         }
-        let mut deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         let mut reports = Vec::new();
         let mut last_error = None;
         loop {
@@ -4725,8 +4772,13 @@ impl InferenceProviderPool {
                 }
             };
             match result {
+                Ok(batch) if batch.is_empty() => {
+                    last_error = Some(AttestationError::InvalidResponse(
+                        "Provider returned an empty attestation collection".into(),
+                    ));
+                }
                 Ok(batch) => {
-                    if reports.is_empty() && !batch.is_empty() {
+                    if reports.is_empty() {
                         deadline =
                             deadline.min(tokio::time::Instant::now() + Duration::from_secs(2));
                     }
@@ -4735,12 +4787,13 @@ impl InferenceProviderPool {
                         report
                     }));
                 }
+                Err(AttestationError::NoServingBackends) => {}
                 Err(error) => last_error = Some(error),
             }
         }
 
         if reports.is_empty() {
-            return Err(last_error.unwrap_or(AttestationError::ProviderNotFound(model)));
+            return Err(last_error.unwrap_or(AttestationError::NoServingBackends));
         }
         Ok(reports)
     }
@@ -4773,7 +4826,7 @@ impl InferenceProviderPool {
         long_context_allowed: bool,
     ) -> Result<Vec<serde_json::Map<String, serde_json::Value>>, AttestationError> {
         let all_providers = self
-            .attestation_providers_for_model(&model, long_context_allowed, false)
+            .attestation_providers_for_model(&model, long_context_allowed)
             .await?;
 
         let all_providers = self.drop_disabled_sources(all_providers);

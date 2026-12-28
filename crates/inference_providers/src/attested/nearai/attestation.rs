@@ -298,11 +298,15 @@ impl Fleet {
     ) -> Result<Vec<Map<String, Value>>, AttestationError> {
         let mut deadline = tokio::time::Instant::now() + self.config.control_timeout();
         let timed_out = || AttestationError::FetchError("Attestation collection timed out".into());
+        let public_ephemeral = query.key_mode.is_some() && routing_key.is_none();
         let generation = query.key_mode.map(|_| self.current_count_generation());
         let count = tokio::time::timeout_at(deadline, read_backend_count(count_client, parts))
             .await
             .map_err(|_| timed_out())??;
         if count == 0 {
+            if public_ephemeral {
+                return Err(AttestationError::NoServingBackends);
+            }
             return Err(AttestationError::ProviderNotFound(query.model.clone()));
         }
         if count > rotation::MAX_FANOUT {
@@ -407,7 +411,6 @@ impl Fleet {
         // Do not cache indices across an observable membership change.
         // Public ephemeral discovery can still return independently verifiable
         // reports. Equal counts cannot rule out same-size replacement.
-        let public_ephemeral = query.key_mode.is_some() && routing_key.is_none();
         let rechecked_count =
             tokio::time::timeout_at(deadline, read_backend_count(count_client, parts))
                 .await

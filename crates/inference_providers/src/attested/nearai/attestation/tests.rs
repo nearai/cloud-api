@@ -338,6 +338,34 @@ async fn attestation_collection_reports_no_serving_backends_when_domain_unregist
 }
 
 #[tokio::test]
+async fn ephemeral_discovery_distinguishes_an_empty_fleet_from_a_failed_count() {
+    let query =
+        ReportQuery::ephemeral("test/model".into(), "ed25519".into(), "aa".repeat(32), None);
+    for status in [200, 404, 503] {
+        let server = MockServer::start().await;
+        if status == 200 {
+            count_mock(&server, 0).await;
+        } else {
+            Mock::given(path("/backends/count"))
+                .respond_with(ResponseTemplate::new(status))
+                .mount(&server)
+                .await;
+        }
+        let (provider, client, parts) = harness(&server);
+        let error = provider
+            .fleet
+            .collect_indexed_reports(&parts, &client, &client, &query, None)
+            .await
+            .unwrap_err();
+        if status == 503 {
+            assert!(matches!(error, AttestationError::FetchError(_)));
+        } else {
+            assert!(matches!(error, AttestationError::NoServingBackends));
+        }
+    }
+}
+
+#[tokio::test]
 async fn attestation_collection_fails_when_discovery_is_unavailable() {
     let server = MockServer::start().await;
     Mock::given(path("/backends/count"))

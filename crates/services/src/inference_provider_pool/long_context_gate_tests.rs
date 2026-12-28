@@ -7,7 +7,7 @@ use config::ExternalProvidersConfig;
 use inference_providers::mock::MockProvider;
 use inference_providers::{ChatCompletionParams, CompletionError, ProviderTier};
 
-use super::{ChatRoutingHints, InferenceProviderPool, InferenceProviderTrait};
+use super::{AttestationError, ChatRoutingHints, InferenceProviderPool, InferenceProviderTrait};
 
 const MODEL: &str = "org/tiered";
 const BASE_CAPACITY: u32 = 1_000;
@@ -418,6 +418,98 @@ async fn restricted_attestation_report_leaves_out_the_long_tier() {
     assert_eq!(fleets(full), vec!["base", "long"]);
 }
 
+async fn ephemeral_reports(
+    base: Arc<MockProvider>,
+    long: Arc<MockProvider>,
+) -> Result<Vec<serde_json::Map<String, serde_json::Value>>, AttestationError> {
+    let pool = InferenceProviderPool::new(None, ExternalProvidersConfig::default());
+    let third_party = Arc::new(
+        MockProvider::new()
+            .with_tier(ProviderTier::Attested3p)
+            .with_attestation_reports_handler(|_, _, _, _, _| {
+                panic!("unexpected third-party request")
+            }),
+    );
+    register(
+        &pool,
+        MODEL,
+        &[
+            (&base, Some(BASE_CAPACITY)),
+            (&long, Some(LONG_CAPACITY)),
+            (&third_party, Some(LONG_CAPACITY)),
+        ],
+    )
+    .await;
+    configure_tiers(&pool, MODEL);
+    pool.get_ephemeral_attestation_reports(
+        MODEL.into(),
+        "ed25519".into(),
+        "challenge".into(),
+        None,
+        true,
+    )
+    .await
+}
+
+fn ephemeral_fleet(result: Result<&'static str, AttestationError>) -> Arc<MockProvider> {
+    Arc::new(
+        MockProvider::new()
+            .with_tier(ProviderTier::Near)
+            .with_attestation_reports_handler(move |_, algo, nonce, _, _| {
+                let fleet = result.clone()?;
+                assert_eq!(algo.as_deref(), Some("ed25519"));
+                assert_eq!(nonce.as_deref(), Some("challenge"));
+                let mut report = serde_json::Map::new();
+                report.insert("fleet".into(), fleet.into());
+                Ok(vec![report])
+            }),
+    )
+}
+
+#[tokio::test]
+async fn ephemeral_attestation_uses_the_base_tier_when_the_long_fleet_is_empty() {
+    let reports = ephemeral_reports(
+        ephemeral_fleet(Ok("base")),
+        ephemeral_fleet(Err(AttestationError::NoServingBackends)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0]["fleet"], "base");
+}
+
+#[tokio::test]
+async fn ephemeral_attestation_fails_when_both_tiers_are_empty() {
+    let empty = || ephemeral_fleet(Err(AttestationError::NoServingBackends));
+    assert!(matches!(
+        ephemeral_reports(empty(), empty()).await,
+        Err(AttestationError::ProviderNotFound(model)) if model == MODEL
+    ));
+}
+
+#[tokio::test]
+async fn ephemeral_attestation_only_probes_base_for_a_confirmed_empty_long_tier() {
+    let base = Arc::new(
+        MockProvider::new()
+            .with_tier(ProviderTier::Near)
+            .with_attestation_reports_handler(|_, _, _, _, _| panic!("unexpected base request")),
+    );
+    let reports = ephemeral_reports(base.clone(), ephemeral_fleet(Ok("long")))
+        .await
+        .unwrap();
+    assert_eq!(reports[0]["fleet"], "long");
+    let failed = AttestationError::FetchError("count failed".into());
+    assert!(matches!(
+        ephemeral_reports(base.clone(), ephemeral_fleet(Err(failed))).await,
+        Err(AttestationError::FetchError(_))
+    ));
+    let unavailable = AttestationError::ProviderNotFound(MODEL.into());
+    assert!(matches!(
+        ephemeral_reports(base, ephemeral_fleet(Err(unavailable))).await,
+        Err(AttestationError::ProviderNotFound(_))
+    ));
+}
+
 /// System One builds its own hints: a restricted call never reaches the long
 /// tier, also when the base tier fails with a retryable error.
 #[tokio::test(start_paused = true)]
@@ -763,28 +855,28 @@ async fn attestation_selection_filters_a_consistent_catalog_snapshot() {
     configure_tiers(&pool, MODEL);
 
     let restricted = pool
-        .attestation_providers_for_model(MODEL, false, false)
+        .attestation_providers_for_model(MODEL, false)
         .await
         .unwrap();
     let full = pool
-        .attestation_providers_for_model(MODEL, true, false)
+        .attestation_providers_for_model(MODEL, true)
         .await
         .unwrap();
 
     assert_eq!(restricted.len(), 1);
     assert_eq!(full.len(), 2);
-    let ephemeral = pool
-        .attestation_providers_for_model(MODEL, true, true)
-        .await
-        .unwrap();
-    assert_eq!(ephemeral.len(), 1);
-    assert!(Arc::ptr_eq(&ephemeral[0], &full[1]));
+    let ephemeral = pool.ephemeral_attestation_tiers(MODEL, true).await.unwrap();
+    assert_eq!(ephemeral.long.len(), 1);
+    assert!(Arc::ptr_eq(&ephemeral.long[0], &full[1]));
+    assert_eq!(ephemeral.base.len(), 1);
+    assert!(Arc::ptr_eq(&ephemeral.base[0], &full[0]));
     let ephemeral_base = pool
-        .attestation_providers_for_model(MODEL, false, true)
+        .ephemeral_attestation_tiers(MODEL, false)
         .await
         .unwrap();
-    assert_eq!(ephemeral_base.len(), 1);
-    assert!(Arc::ptr_eq(&ephemeral_base[0], &full[0]));
+    assert_eq!(ephemeral_base.base.len(), 1);
+    assert!(Arc::ptr_eq(&ephemeral_base.base[0], &full[0]));
+    assert!(ephemeral_base.long.is_empty());
 
     assert!(Arc::ptr_eq(&restricted[0], &full[0]));
 
@@ -798,7 +890,7 @@ async fn attestation_selection_filters_a_consistent_catalog_snapshot() {
     }
 
     let refreshed = pool
-        .attestation_providers_for_model(MODEL, false, false)
+        .attestation_providers_for_model(MODEL, false)
         .await
         .unwrap();
     assert_eq!(refreshed.len(), 1);

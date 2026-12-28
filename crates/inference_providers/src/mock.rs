@@ -2254,6 +2254,26 @@ impl crate::InferenceProvider for MockProvider {
         .map(|report| vec![report])
     }
 
+    async fn get_ephemeral_attestation_reports(
+        &self,
+        model: String,
+        signing_algo: String,
+        nonce: String,
+        signing_address: Option<String>,
+    ) -> Result<Vec<serde_json::Map<String, serde_json::Value>>, AttestationError> {
+        let Some(handler) = &self.attestation_reports_handler else {
+            return Err(AttestationError::ProviderNotFound(model));
+        };
+        handler(
+            model,
+            Some(signing_algo),
+            Some(nonce),
+            signing_address,
+            false,
+        )
+        .await
+    }
+
     async fn audio_transcription(
         &self,
         params: AudioTranscriptionParams,

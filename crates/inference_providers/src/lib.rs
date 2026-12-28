@@ -955,6 +955,8 @@ pub trait InferenceProvider {
     }
 
     /// Discover process-scoped model keys. Only NEAR providers implement this.
+    /// Return `NoServingBackends` only when the registry confirms an empty fleet.
+    /// An unavailable key or a failed lookup must not trigger a tier change.
     async fn get_ephemeral_attestation_reports(
         &self,
         model: String,

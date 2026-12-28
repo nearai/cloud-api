@@ -1531,6 +1531,8 @@ pub enum AttestationError {
     InvalidResponse(String),
     #[error("Signing address not found on this provider: {0}")]
     SigningAddressNotFound(String),
+    #[error("No serving backends registered for this fleet")]
+    NoServingBackends,
     #[error("No provider found that supports attestation reports for model: {0}")]
     ProviderNotFound(String),
     #[error("Unknown error")]

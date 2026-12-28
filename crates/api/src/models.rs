@@ -2459,7 +2459,8 @@ pub struct ModelMetadata {
     /// Provider type: "vllm" (TEE-enabled) or "external" (3rd party)
     #[serde(rename = "providerType")]
     pub provider_type: String,
-    /// JSON config for external providers (backend, base_url, etc.)
+    /// For external providers: the API type the model is served through, as
+    /// `{"backend": "<name>"}`. Omitted for other models.
     #[serde(rename = "providerConfig", skip_serializing_if = "Option::is_none")]
     pub provider_config: Option<serde_json::Value>,
     /// Whether this model supports TEE attestation

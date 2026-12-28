@@ -23,11 +23,17 @@ struct PinnedVerifier;
 
 #[async_trait::async_trait]
 impl ChutesInstanceVerifier for PinnedVerifier {
+    fn pins_generation(&self) -> u64 {
+        0
+    }
+
     async fn attest_instance(
         &self,
         evidence: &InstanceEvidence,
         _boot_nonce: &str,
         e2e_pubkey: &str,
+        _chute_id: &str,
+        _config_id: Option<&str>,
     ) -> Result<VerifiedInstanceInfo, String> {
         assert_eq!(evidence.instance_id, "pinned");
         assert_eq!(e2e_pubkey, chutes_key(0));

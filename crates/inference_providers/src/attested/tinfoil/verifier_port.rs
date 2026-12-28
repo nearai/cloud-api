@@ -17,8 +17,7 @@ pub struct AtcBundle {
     /// opaque pass-through in this port, so no typed bundle lives here. The
     /// runtime verifies it through `tinfoil_provenance`, the only crate allowed
     /// to depend on `sigstore-verify` (enforced by
-    /// `scripts/check_dep_guards.sh`). `tinfoil_sync` stays CI tooling and is
-    /// never a dependency of `api` or `services`.
+    /// `scripts/check_dep_guards.sh`).
     #[serde(rename = "sigstoreBundle", default)]
     pub sigstore_bundle: serde_json::Value,
 }
@@ -67,19 +66,46 @@ impl<'de> serde::Deserialize<'de> for ProxyDoc {
     }
 }
 
+/// One directory entry. Only what cloud-api uses is typed: the registry
+/// `project`, the published `revision` and the `enclaves` requests go to.
+/// Everything else the router publishes (repository, tag, measurement, ...)
+/// is carried unchanged in `published` (reported as `published_unchecked`) and is not checked here.
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 pub struct ProxyModelEntry {
-    pub repo: String,
-    pub tag: String,
-    pub measurement: ProxyMeasurement,
+    #[serde(default)]
+    pub project: Option<String>,
+    /// A `revision` that is not a string reads as missing; it never refuses the model.
+    #[serde(default, deserialize_with = "string_or_missing")]
+    pub revision: Option<String>,
     pub enclaves: BTreeMap<String, ProxyEnclave>,
+    #[serde(flatten)]
+    pub published: serde_json::Map<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
-pub struct ProxyMeasurement {
-    #[serde(rename = "type")]
-    pub kind: String,
-    pub registers: Vec<String>,
+fn string_or_missing<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    Ok(
+        match <serde_json::Value as serde::Deserialize>::deserialize(deserializer)? {
+            serde_json::Value::String(s) => Some(s),
+            _ => None,
+        },
+    )
+}
+
+impl ProxyModelEntry {
+    /// The model is served only when the entry names exactly the registry
+    /// project the catalog row configured. Revision, tag, measurement and
+    /// platform are not compared.
+    pub fn check_project(&self, configured: Option<&str>) -> Result<(), TinfoilVerifyError> {
+        let Some(configured) = configured else {
+            return Err(TinfoilVerifyError::ModelProjectNotConfigured);
+        };
+        match self.project.as_deref() {
+            Some(published) if published == configured => Ok(()),
+            _ => Err(TinfoilVerifyError::ModelProjectMismatch),
+        }
+    }
 }
 
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
@@ -92,33 +118,26 @@ pub struct ProxyEnclave {
 /// Where a verified router's trust came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PinSource {
-    /// The measurement is in the compiled pins.
-    Compiled,
-    /// The measurement is not compiled, but the ATC bundle's Sigstore release
-    /// attestation verified and binds to the live measurement.
+    /// The ATC bundle's Sigstore release attestation verified and binds to
+    /// the live measurement.
     SigstoreAtc,
-    /// A model pin an admin added through `tinfoil_trust`, backed by a
-    /// Sigstore release bundle the verifier checked itself.
-    Admin,
 }
 
 impl PinSource {
     pub const fn as_str(&self) -> &'static str {
         match self {
-            Self::Compiled => "compiled",
             Self::SigstoreAtc => "sigstore_atc",
-            Self::Admin => "admin",
         }
     }
 }
 
-/// A router whose attestation verified against pins (or its Sigstore release
-/// attestation) and is bound to its TLS key.
+/// A router whose Sigstore release attestation verified and whose report is
+/// bound to its TLS key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedRouter {
     pub spki_sha256: [u8; 32],
     pub measurement_hex: String,
-    /// The compiled pin's tag, or the Sigstore-verified release tag.
+    /// The Sigstore-verified release tag.
     pub tag: String,
     pub source: PinSource,
     /// Rekor log index of the release signature (`SigstoreAtc` only).
@@ -135,27 +154,21 @@ pub struct RouterTcb {
     pub microcode: u8,
 }
 
-/// A proxy model entry whose registers, repo and tag all matched one pin
-/// (compiled, or admin-added and Sigstore-verified) for `slug`. `entry.repo`
-/// and `entry.tag` are therefore the pinned provenance.
-#[derive(Debug, Clone)]
-pub struct PinnedModel {
-    pub slug: String,
-    pub entry: ProxyModelEntry,
-    /// Which kind of pin admitted the model.
-    pub source: PinSource,
-    /// Rekor log index of the release signature (`Admin` only).
-    pub rekor_log_index: Option<u64>,
-}
-
 #[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
 pub enum TinfoilVerifyError {
     #[error("unsupported router platform")]
     UnsupportedRouterPlatform,
     #[error("unknown router measurement")]
     UnknownRouterMeasurement,
-    #[error("unknown model measurement")]
-    UnknownModelMeasurement,
+    /// The catalog row names no registry project for this model.
+    #[error("model project not configured")]
+    ModelProjectNotConfigured,
+    /// The router's entry names a different project than the catalog row, or none.
+    #[error("model project mismatch")]
+    ModelProjectMismatch,
+    /// The router does not publish this model.
+    #[error("model not published")]
+    ModelNotPublished,
     #[error("bad signature")]
     BadSignature,
     #[error("debug policy")]
@@ -186,7 +199,9 @@ impl TinfoilVerifyError {
         match self {
             Self::UnsupportedRouterPlatform => "unsupported_router_platform",
             Self::UnknownRouterMeasurement => "unknown_router_measurement",
-            Self::UnknownModelMeasurement => "unknown_model_measurement",
+            Self::ModelProjectNotConfigured => "model_project_not_configured",
+            Self::ModelProjectMismatch => "model_project_mismatch",
+            Self::ModelNotPublished => "model_not_published",
             Self::RouterSigstoreRejected { .. } => "router_sigstore_rejected",
             Self::RouterSigstoreMeasurementMismatch => "router_sigstore_measurement_mismatch",
             Self::BadSignature => "bad_signature",
@@ -234,74 +249,121 @@ pub fn validate_router_domain(domain: &str) -> Result<(), TinfoilVerifyError> {
 /// implementations MUST still enforce it, and MUST also check that the attested
 /// certificate's SAN names that domain, inside `verify_router`.
 pub trait TinfoilVerifier: Send + Sync {
-    /// Version of the verifier's runtime trust inputs (the `tinfoil_trust`
+    /// Version of the verifier's runtime trust input (the `tinfoil_trust`
     /// setting); the session re-verifies when it changes. Fixed-input verifiers keep 0.
     fn trust_generation(&self) -> u64 {
         0
     }
     fn verify_router(&self, bundle: &AtcBundle) -> Result<VerifiedRouter, TinfoilVerifyError>;
-    /// Verifies that `entry` matches a pin (compiled or admin-added) for `slug`: the measurement
-    /// registers, `repo` and `tag` must all equal one pinned row. Enclave
-    /// metadata (`enclaves`) is passed through unverified. `entry` is
-    /// caller-supplied, so callers must obtain it from a source whose
-    /// integrity is established separately (the router's attested TLS
-    /// channel); a pin match alone does not authenticate where it came from.
-    fn check_model(
-        &self,
-        slug: &str,
-        entry: &ProxyModelEntry,
-    ) -> Result<PinnedModel, TinfoilVerifyError>;
 }
 
 #[cfg(test)]
 mod proxy_doc_tests {
     use super::*;
 
+    fn enclaves() -> serde_json::Value {
+        serde_json::json!({"h": {"tls_key_fp": "a", "hpke_key": "b", "predicate": "c"}})
+    }
+
+    #[test]
+    fn only_project_revision_and_enclaves_are_read_and_the_rest_passes_through() {
+        // Any measurement shape, tag or platform parses; none is interpreted.
+        let doc: ProxyDoc = serde_json::from_value(serde_json::json!({"models": {
+            "a": {"project": "org/a", "revision": "r1", "repo": "x", "tag": "", "enclaves": enclaves(),
+                  "measurement": {"Launch": "00"}},
+            "b": {"project": "org/b", "enclaves": enclaves(), "measurement": null, "extra": [1]},
+            "c": {"enclaves": enclaves()},
+        }}))
+        .unwrap();
+        assert!(doc.malformed.is_empty());
+        let a = &doc.models["a"];
+        assert_eq!(
+            (a.project.as_deref(), a.revision.as_deref()),
+            (Some("org/a"), Some("r1"))
+        );
+        assert_eq!(
+            a.published["measurement"],
+            serde_json::json!({"Launch": "00"})
+        );
+        assert_eq!(doc.models["b"].published["extra"], serde_json::json!([1]));
+        assert_eq!(doc.models["c"].project, None);
+    }
+
     #[test]
     fn a_malformed_entry_is_isolated() {
         let doc: ProxyDoc = serde_json::from_value(serde_json::json!({"models": {
-            "good": {
-                "repo": "tinfoilsh/r", "tag": "v1",
-                "measurement": {"type": "t", "registers": ["aa"]},
-                "enclaves": {}
-            },
-            "glm-5-3-flash": {
-                "repo": "tinfoilsh/confidential-glm5-3-flash", "tag": "",
-                "measurement": null, "enclaves": {},
-                "verification": {"configured": 0, "verified": 0, "healthy": 0, "hosts": {}}
-            },
+            "good": {"project": "org/g", "enclaves": enclaves()},
+            "no-enclaves": {"project": "org/n", "tag": ""},
+            "wrong-project-type": {"project": 5, "enclaves": enclaves()},
             "not-an-object": 7
         }}))
         .unwrap();
         assert_eq!(doc.models.keys().collect::<Vec<_>>(), ["good"]);
         assert_eq!(
             doc.malformed.iter().map(String::as_str).collect::<Vec<_>>(),
-            ["glm-5-3-flash", "not-an-object"]
+            ["no-enclaves", "not-an-object", "wrong-project-type"]
         );
     }
 
     #[test]
-    fn an_entry_with_a_duplicate_field_is_malformed() {
-        // Ambiguous evidence (two `tag`s, two `measurement`s) must close the
-        // slug, never let the last value win and match a pin.
+    fn a_revision_that_is_not_a_string_reads_as_missing() {
+        let doc: ProxyDoc = serde_json::from_value(serde_json::json!({"models": {
+            "n": {"project": "org/n", "revision": 5, "enclaves": enclaves()},
+            "o": {"project": "org/o", "revision": {"a": 1}, "enclaves": enclaves()},
+            "z": {"project": "org/z", "revision": null, "enclaves": enclaves()},
+            "s": {"project": "org/s", "revision": "r1", "enclaves": enclaves()},
+        }}))
+        .unwrap();
+        assert!(doc.malformed.is_empty());
+        for slug in ["n", "o", "z"] {
+            assert_eq!(doc.models[slug].revision, None, "{slug}");
+        }
+        assert_eq!(doc.models["s"].revision.as_deref(), Some("r1"));
+    }
+
+    #[test]
+    fn an_entry_with_a_duplicate_project_is_malformed() {
         let doc: ProxyDoc = serde_json::from_str(
             r#"{"models": {
-                "dup": {
-                    "repo": "tinfoilsh/r", "tag": "v0", "tag": "v1",
-                    "measurement": {"type": "t", "registers": ["00"]},
-                    "measurement": {"type": "t", "registers": ["aa"]},
-                    "enclaves": {}
-                },
-                "good": {
-                    "repo": "tinfoilsh/r", "tag": "v1",
-                    "measurement": {"type": "t", "registers": ["aa"]},
-                    "enclaves": {}
-                }
+                "dup": {"project": "org/a", "project": "org/b", "enclaves": {}},
+                "good": {"project": "org/a", "enclaves": {}}
             }}"#,
         )
         .unwrap();
         assert_eq!(doc.models.keys().collect::<Vec<_>>(), ["good"]);
         assert!(doc.malformed.contains("dup"));
+    }
+
+    #[test]
+    fn the_project_must_equal_the_configured_one() {
+        let entry = |project: Option<&str>, revision: &str| ProxyModelEntry {
+            project: project.map(str::to_string),
+            revision: Some(revision.to_string()),
+            enclaves: BTreeMap::new(),
+            published: serde_json::Map::new(),
+        };
+        // Whatever the revision, the same project is accepted.
+        for rev in ["v1", "deadbeef", ""] {
+            assert!(entry(Some("org/m"), rev)
+                .check_project(Some("org/m"))
+                .is_ok());
+        }
+        assert_eq!(
+            entry(Some("org/m"), "v1").check_project(Some("org/other")),
+            Err(TinfoilVerifyError::ModelProjectMismatch)
+        );
+        assert_eq!(
+            entry(Some("org/m"), "v1").check_project(Some("org/m ")),
+            Err(TinfoilVerifyError::ModelProjectMismatch)
+        );
+        assert_eq!(
+            entry(None, "v1").check_project(Some("org/m")),
+            Err(TinfoilVerifyError::ModelProjectMismatch)
+        );
+        assert_eq!(
+            entry(Some("org/m"), "v1").check_project(None),
+            Err(TinfoilVerifyError::ModelProjectNotConfigured)
+        );
     }
 
     #[test]

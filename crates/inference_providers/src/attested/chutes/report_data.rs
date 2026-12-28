@@ -6,13 +6,24 @@
 //! reusing NEAR's [`StrictBoundReportDataVerifier`]. Both halves were confirmed
 //! empirically against the live GLM-5.1-TEE fleet (2026-06-10):
 //!
-//! - **`report_data[0:32]` = `SHA256(nonce ‖ e2e_pubkey)`** — freshness *and*
-//!   E2EE-key binding. The inputs are the **string** forms: the caller's
-//!   per-request nonce (the exact hex string used in the `/evidence` query) and
-//!   the ML-KEM-768 `e2e_pubkey` (the exact base64 string from
-//!   `GET /e2e/instances/{chute}`), UTF-8-concatenated. Mirrors Chutes'
-//!   reference verifier `hashlib.sha256((nonce + e2e_pubkey).encode())`.
-//!   **Gotcha:** decoding either input to raw bytes does *not* match.
+//! - **`report_data[0:32]`** — freshness, E2EE-key binding and, from VM image
+//!   1.6.0, the workload. The layout follows the version of the matched
+//!   register pin, never the presence of `workload` in the evidence.
+//!   - Before 1.6.0 it is `n = SHA256(nonce ‖ e2e_pubkey)`. The inputs are the
+//!     **string** forms: the caller's per-request nonce (the exact hex string
+//!     used in the `/evidence` query) and the ML-KEM-768 `e2e_pubkey` (the
+//!     exact base64 string from `GET /e2e/instances/{chute}`),
+//!     UTF-8-concatenated. Mirrors Chutes' reference verifier
+//!     `hashlib.sha256((nonce + e2e_pubkey).encode())`.
+//!     **Gotcha:** decoding either input to raw bytes does *not* match.
+//!   - From 1.6.0 it is `SHA256(n ‖ d ‖ c ‖ k ‖ g ‖ s)` over raw bytes (192):
+//!     `d` the image digest (the hex after `sha256:`), `c` and `k` the SHA-256
+//!     of `workload.chute_id` and `workload.config_id`, `g` and `s` the SHA-256
+//!     of `gpu_evidence_raw` and `nvswitch_evidence_raw` exactly as received.
+//!     `workload` is then required, and its `chute_id` and `config_id` must
+//!     equal the chute asked about and the `config_id` `/e2e/instances` lists
+//!     for the instance. On earlier pins a `workload` is refused. The GPU
+//!     evidence nonce is `n` in both layouts.
 //! - **`report_data[32:64]` = `SHA256(SPKI(certificate))`** — binds the
 //!   instance's TLS/identity key (the self-signed attestation cert) into the
 //!   quote. Chutes' own reference verifier does not check this half; we do,
@@ -20,11 +31,12 @@
 //!
 //! This is a pure, fail-closed check: any malformed input or mismatched binding
 //! is an error, never a soft pass. The same `SHA256(nonce ‖ e2e_pubkey)` digest
-//! is also the nonce the NVIDIA GPU SPDM evidence is bound to, so it is exposed
-//! via [`freshness_digest`] for the GPU step to reuse.
+//! is also the nonce the NVIDIA GPU SPDM evidence is bound to in both layouts,
+//! so it is exposed via [`freshness_digest`] for the GPU step to reuse.
 
 use sha2::{Digest, Sha256};
 
+use super::evidence::{InstanceEvidence, Workload};
 use crate::spki_verifier::compute_spki_fingerprint_from_der;
 
 /// ML-KEM-768 public-key length in bytes. The attested `e2e_pubkey` must be a
@@ -50,16 +62,16 @@ pub enum ReportDataError {
     /// replayed, or is bound to a different E2EE key than the one presented.
     #[error(
         "report_data[0:32] does not match SHA256(nonce ‖ e2e_pubkey) — stale/replayed quote or \
-         wrong E2EE key (expected {expected}, got {got})"
+         wrong E2EE key"
     )]
-    FreshnessMismatch { expected: String, got: String },
+    FreshnessMismatch,
     /// `report_data[32:64] != SHA256(SPKI(cert))` — the quote is not bound to
     /// this instance's TLS/identity key.
     #[error(
         "report_data[32:64] does not match SHA256(SPKI(certificate)) — quote not bound to this \
-         instance's key (expected {expected}, got {got})"
+         instance's key"
     )]
-    TlsBindingMismatch { expected: String, got: String },
+    TlsBindingMismatch,
     /// The public evidence lacks `attested_body`/`signature`, or the signature
     /// does not verify under the instance certificate's key.
     #[error("signed evidence body: {0}")]
@@ -67,6 +79,122 @@ pub enum ReportDataError {
     /// The signed body does not carry our nonce or the presented quote.
     #[error("signed evidence body does not match the request: {0}")]
     SignedBodyMismatch(String),
+    /// The workload binding of a VM image 1.6.0 quote was refused. The text
+    /// names the check only, never a value.
+    #[error("workload binding: {0}")]
+    Workload(&'static str),
+}
+
+/// Whether the VM image `version` of a matched register pin binds a workload
+/// (1.6.0 and later). `X.Y.Z` with an optional `-`/`+` suffix that is ignored;
+/// anything else is an error, so an unknown format is never read as "older".
+pub fn binds_workload(version: &str) -> Result<bool, ReportDataError> {
+    let core = version.split(['-', '+']).next().unwrap_or_default();
+    let mut parts = core.split('.').map(|p| {
+        if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        p.parse::<u64>().ok()
+    });
+    let (Some(Some(major)), Some(Some(minor)), Some(Some(patch)), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(ReportDataError::Workload("pin version is not X.Y.Z"));
+    };
+    Ok((major, minor, patch) >= (1, 6, 0))
+}
+
+/// What a quote of a VM image 1.6.0 or later claims and what it is checked
+/// against. Built by [`WorkloadCheck::for_pin`].
+pub struct WorkloadCheck<'a> {
+    workload: &'a Workload,
+    gpu_evidence_raw: &'a str,
+    nvswitch_evidence_raw: &'a str,
+    chute_id: &'a str,
+    config_id: Option<&'a str>,
+}
+
+impl<'a> WorkloadCheck<'a> {
+    /// Decide the layout from the matched pin's `version`. `None`: the older
+    /// layout, and the evidence carries no `workload`. `Some`: 1.6.0 or later,
+    /// and `workload` and both raw evidence strings are present. Anything else
+    /// is refused. `chute_id` is the chute asked about and `config_id` the one
+    /// `/e2e/instances` lists for the instance.
+    pub fn for_pin(
+        version: &str,
+        evidence: &'a InstanceEvidence,
+        chute_id: &'a str,
+        config_id: Option<&'a str>,
+    ) -> Result<Option<Self>, ReportDataError> {
+        if !binds_workload(version)? {
+            return match evidence.workload {
+                None => Ok(None),
+                Some(_) => Err(ReportDataError::Workload(
+                    "evidence carries a workload but the matched pin binds none",
+                )),
+            };
+        }
+        match (
+            &evidence.workload,
+            &evidence.gpu_evidence_raw,
+            &evidence.nvswitch_evidence_raw,
+        ) {
+            (Some(workload), Some(gpu), Some(switch)) => Ok(Some(Self {
+                workload,
+                gpu_evidence_raw: gpu,
+                nvswitch_evidence_raw: switch,
+                chute_id,
+                config_id,
+            })),
+            _ => Err(ReportDataError::Workload(
+                "the matched pin binds a workload but the evidence lacks it",
+            )),
+        }
+    }
+
+    /// The GPU evidence the quote covers, as received.
+    pub fn gpu_evidence_raw(&self) -> &str {
+        self.gpu_evidence_raw
+    }
+
+    /// `workload.chute_id` is the chute asked about and `workload.config_id`
+    /// is the launch config listed for the instance (missing there: refused).
+    fn check_ids(&self) -> Result<(), ReportDataError> {
+        if self.workload.chute_id != self.chute_id {
+            return Err(ReportDataError::Workload("chute_id differs"));
+        }
+        let Some(listed) = self.config_id.filter(|c| !c.is_empty()) else {
+            return Err(ReportDataError::Workload(
+                "no config_id listed for the instance",
+            ));
+        };
+        if self.workload.config_id != listed {
+            return Err(ReportDataError::Workload("config_id differs"));
+        }
+        Ok(())
+    }
+
+    /// `SHA256(n ‖ d ‖ c ‖ k ‖ g ‖ s)`, the value `report_data[0:32]` must hold.
+    pub fn digest(&self, n: &[u8; 32]) -> Result<[u8; 32], ReportDataError> {
+        let image = self
+            .workload
+            .image_digest
+            .strip_prefix("sha256:")
+            .filter(|h| h.len() == 64)
+            .and_then(|h| hex::decode(h).ok())
+            .ok_or(ReportDataError::Workload(
+                "image_digest is not sha256: and 64 hex characters",
+            ))?;
+        let sha = |s: &str| Sha256::digest(s.as_bytes());
+        let mut hasher = Sha256::new();
+        hasher.update(n);
+        hasher.update(&image);
+        hasher.update(sha(&self.workload.chute_id));
+        hasher.update(sha(&self.workload.config_id));
+        hasher.update(sha(self.gpu_evidence_raw));
+        hasher.update(sha(self.nvswitch_evidence_raw));
+        Ok(hasher.finalize().into())
+    }
 }
 
 /// `SHA256(nonce ‖ e2e_pubkey)` over the **verbatim string** forms — the value
@@ -93,12 +221,14 @@ impl ChutesReportDataVerifier {
     ///   `/e2e/instances` for this instance.
     /// - `cert_der` — the instance's certificate as raw DER (already
     ///   base64-decoded from `/evidence`).
+    /// - `workload` — `Some` for a VM image 1.6.0 or later pin, else `None`.
     pub fn verify(
         &self,
         report_data: &[u8; 64],
         nonce: &str,
         e2e_pubkey: &str,
         cert_der: &[u8],
+        workload: Option<&WorkloadCheck<'_>>,
     ) -> Result<(), ReportDataError> {
         // 1. The nonce is *our* freshness anchor — require a **bare** 32-byte hex
         //    value (no `0x` prefix). It is hashed verbatim into the binding below,
@@ -122,12 +252,16 @@ impl ChutesReportDataVerifier {
         }
 
         // 3. Freshness + E2EE-key binding: report_data[0:32].
-        let expected_head = freshness_digest(nonce, e2e_pubkey);
-        if report_data[..32] != expected_head[..] {
-            return Err(ReportDataError::FreshnessMismatch {
-                expected: hex::encode(expected_head),
-                got: hex::encode(&report_data[..32]),
-            });
+        let n = freshness_digest(nonce, e2e_pubkey);
+        if let Some(workload) = workload {
+            workload.check_ids()?;
+            if report_data[..32] != workload.digest(&n)?[..] {
+                return Err(ReportDataError::Workload(
+                    "report_data[0:32] does not match the workload digest",
+                ));
+            }
+        } else if report_data[..32] != n[..] {
+            return Err(ReportDataError::FreshnessMismatch);
         }
 
         // 4. TLS/identity binding: report_data[32:64] == SHA256(SPKI(cert)).
@@ -152,12 +286,8 @@ fn check_nonce(nonce: &str) -> Result<(), ReportDataError> {
 /// instance certificate.
 fn check_cert_binding(report_data: &[u8; 64], cert_der: &[u8]) -> Result<(), ReportDataError> {
     let spki_fp = compute_spki_fingerprint_from_der(cert_der).map_err(ReportDataError::Spki)?;
-    let got_tail = hex::encode(&report_data[32..64]);
-    if spki_fp != got_tail {
-        return Err(ReportDataError::TlsBindingMismatch {
-            expected: spki_fp,
-            got: got_tail,
-        });
+    if spki_fp != hex::encode(&report_data[32..64]) {
+        return Err(ReportDataError::TlsBindingMismatch);
     }
     Ok(())
 }
@@ -452,10 +582,7 @@ mod tests {
             PUB_SIG_B64,
         )
         .unwrap_err();
-        assert!(
-            matches!(err, ReportDataError::TlsBindingMismatch { .. }),
-            "{err}"
-        );
+        assert!(matches!(err, ReportDataError::TlsBindingMismatch), "{err}");
     }
 
     #[test]
@@ -506,7 +633,7 @@ mod tests {
         let der = cert_der();
         let rd = bound_report_data(NONCE, &pk, &der);
         assert!(ChutesReportDataVerifier
-            .verify(&rd, NONCE, &pk, &der)
+            .verify(&rd, NONCE, &pk, &der, None)
             .is_ok());
         // sanity: the pinned fp is what landed in [32:64].
         assert_eq!(hex::encode(&rd[32..]), CERT_SPKI_FP);
@@ -520,9 +647,9 @@ mod tests {
         let rd = bound_report_data(NONCE, &pk, &der);
         let other = "4444444444444444444444444444444444444444444444444444444444444444";
         let err = ChutesReportDataVerifier
-            .verify(&rd, other, &pk, &der)
+            .verify(&rd, other, &pk, &der, None)
             .unwrap_err();
-        assert!(matches!(err, ReportDataError::FreshnessMismatch { .. }));
+        assert!(matches!(err, ReportDataError::FreshnessMismatch));
     }
 
     #[test]
@@ -533,9 +660,9 @@ mod tests {
         let other_pk =
             base64::engine::general_purpose::STANDARD.encode(vec![9u8; ML_KEM_768_PUBKEY_LEN]);
         let err = ChutesReportDataVerifier
-            .verify(&rd, NONCE, &other_pk, &der)
+            .verify(&rd, NONCE, &other_pk, &der, None)
             .unwrap_err();
-        assert!(matches!(err, ReportDataError::FreshnessMismatch { .. }));
+        assert!(matches!(err, ReportDataError::FreshnessMismatch));
     }
 
     #[test]
@@ -546,9 +673,9 @@ mod tests {
         let mut rd = bound_report_data(NONCE, &pk, &der);
         rd[32] ^= 0xff; // corrupt the SPKI binding
         let err = ChutesReportDataVerifier
-            .verify(&rd, NONCE, &pk, &der)
+            .verify(&rd, NONCE, &pk, &der, None)
             .unwrap_err();
-        assert!(matches!(err, ReportDataError::TlsBindingMismatch { .. }));
+        assert!(matches!(err, ReportDataError::TlsBindingMismatch));
     }
 
     #[test]
@@ -559,21 +686,21 @@ mod tests {
         // too short
         assert!(matches!(
             ChutesReportDataVerifier
-                .verify(&rd, "abcd", &pk, &der)
+                .verify(&rd, "abcd", &pk, &der, None)
                 .unwrap_err(),
             ReportDataError::NonceFormat(_)
         ));
         // non-hex
         assert!(matches!(
             ChutesReportDataVerifier
-                .verify(&rd, &"z".repeat(64), &pk, &der)
+                .verify(&rd, &"z".repeat(64), &pk, &der, None)
                 .unwrap_err(),
             ReportDataError::NonceFormat(_)
         ));
         // 0x-prefixed is rejected (would bind differently from its bare form).
         assert!(matches!(
             ChutesReportDataVerifier
-                .verify(&rd, &format!("0x{NONCE}"), &pk, &der)
+                .verify(&rd, &format!("0x{NONCE}"), &pk, &der, None)
                 .unwrap_err(),
             ReportDataError::NonceFormat(_)
         ));
@@ -587,7 +714,7 @@ mod tests {
         let rd = [0u8; 64];
         assert!(matches!(
             ChutesReportDataVerifier
-                .verify(&rd, NONCE, &short_pk, &der)
+                .verify(&rd, NONCE, &short_pk, &der, None)
                 .unwrap_err(),
             ReportDataError::E2eePubkeyFormat(_)
         ));
@@ -602,7 +729,7 @@ mod tests {
         rd[..32].copy_from_slice(&freshness_digest(NONCE, &pk));
         assert!(matches!(
             ChutesReportDataVerifier
-                .verify(&rd, NONCE, &pk, b"not a der cert")
+                .verify(&rd, NONCE, &pk, b"not a der cert", None)
                 .unwrap_err(),
             ReportDataError::Spki(_)
         ));
@@ -623,5 +750,181 @@ mod tests {
         );
         let decoded_form: [u8; 32] = decoded_form.finalize().into();
         assert_ne!(string_form, decoded_form);
+    }
+
+    // ── VM image 1.6.0 workload layout ────────────────────────────────────
+    const CHUTE: &str = "chute-for-tests-0001";
+    const CONFIG: &str = "0c1d2e3f-0000-4000-8000-000000000001";
+    const GPU_RAW: &str = r#"[{"certificate":"Y2VydA==","evidence":"ZXZpZA==","arch":"HOPPER"}]"#;
+
+    fn workload_evidence() -> InstanceEvidence {
+        InstanceEvidence {
+            workload: Some(Workload {
+                image_digest: format!("sha256:{}", "11".repeat(32)),
+                chute_id: CHUTE.into(),
+                config_id: CONFIG.into(),
+            }),
+            gpu_evidence_raw: Some(GPU_RAW.into()),
+            nvswitch_evidence_raw: Some("[]".into()),
+            ..Default::default()
+        }
+    }
+
+    // `SHA256(n ‖ d ‖ c ‖ k ‖ g ‖ s)` for the evidence above, with
+    // n = SHA256("ab"*32 + "QUJD"*8), computed with Python's hashlib.
+    const VECTOR_N: &str = "9937f28b50d6cf0fd90b8adf6dea622665eac0dac89b6e9b6a4c190e776724c5";
+    const VECTOR_DIGEST: &str = "c648fe200995114915f379aba7357172139b09fe5db5eec348b914f3b6d7690c";
+
+    fn workload_rd(check: &WorkloadCheck<'_>, pk: &str) -> [u8; 64] {
+        let mut rd = bound_report_data(NONCE, pk, &cert_der());
+        rd[..32].copy_from_slice(&check.digest(&freshness_digest(NONCE, pk)).unwrap());
+        rd
+    }
+
+    #[test]
+    fn workload_digest_matches_the_independent_vector() {
+        let n: [u8; 32] = hex::decode(VECTOR_N).unwrap().try_into().unwrap();
+        assert_eq!(freshness_digest(&"ab".repeat(32), &"QUJD".repeat(8)), n);
+        let evidence = workload_evidence();
+        let check = WorkloadCheck::for_pin("1.6.0", &evidence, CHUTE, Some(CONFIG))
+            .unwrap()
+            .unwrap();
+        assert_eq!(hex::encode(check.digest(&n).unwrap()), VECTOR_DIGEST);
+    }
+
+    #[test]
+    fn workload_layout_is_accepted() {
+        let (pk, der) = (pubkey_b64(), cert_der());
+        let evidence = workload_evidence();
+        let check = WorkloadCheck::for_pin("1.6.0", &evidence, CHUTE, Some(CONFIG))
+            .unwrap()
+            .unwrap();
+        let rd = workload_rd(&check, &pk);
+        ChutesReportDataVerifier
+            .verify(&rd, NONCE, &pk, &der, Some(&check))
+            .unwrap();
+    }
+
+    #[test]
+    fn pin_version_decides_whether_a_workload_is_required_or_refused() {
+        let with = workload_evidence();
+        let without = InstanceEvidence::default();
+        for v in ["1.6.0", "1.6.0-rc1", "1.10.0"] {
+            assert!(binds_workload(v).unwrap(), "{v}");
+            assert!(WorkloadCheck::for_pin(v, &without, CHUTE, Some(CONFIG)).is_err());
+            assert!(WorkloadCheck::for_pin(v, &with, CHUTE, Some(CONFIG)).is_ok());
+        }
+        let mut no_raw = workload_evidence();
+        no_raw.nvswitch_evidence_raw = None;
+        assert!(WorkloadCheck::for_pin("1.6.0", &no_raw, CHUTE, Some(CONFIG)).is_err());
+        for v in ["1.5.0", "1.4.1"] {
+            assert!(!binds_workload(v).unwrap(), "{v}");
+            assert!(WorkloadCheck::for_pin(v, &with, CHUTE, Some(CONFIG)).is_err());
+            assert!(WorkloadCheck::for_pin(v, &without, CHUTE, None)
+                .unwrap()
+                .is_none());
+        }
+        for v in ["garbage", "", "1.6", "1.6.0.1", "1.x.0", "+1.6.0", "-rc1"] {
+            assert!(binds_workload(v).is_err(), "{v:?}");
+            assert!(WorkloadCheck::for_pin(v, &without, CHUTE, None).is_err());
+        }
+    }
+
+    #[test]
+    fn workload_ids_must_match_what_was_asked_and_listed() {
+        let (pk, der) = (pubkey_b64(), cert_der());
+        let evidence = workload_evidence();
+        // A digest that is valid for the evidence; only the ids asked differ.
+        let rd = {
+            let check = WorkloadCheck::for_pin("1.6.0", &evidence, CHUTE, Some(CONFIG))
+                .unwrap()
+                .unwrap();
+            workload_rd(&check, &pk)
+        };
+        let verify = |chute, config| {
+            let check = WorkloadCheck::for_pin("1.6.0", &evidence, chute, config)
+                .unwrap()
+                .unwrap();
+            ChutesReportDataVerifier.verify(&rd, NONCE, &pk, &der, Some(&check))
+        };
+        verify(CHUTE, Some(CONFIG)).unwrap();
+        for (chute, config, want) in [
+            ("other-chute", Some(CONFIG), "chute_id differs"),
+            (CHUTE, Some("other-config"), "config_id differs"),
+            (CHUTE, Some(""), "no config_id listed for the instance"),
+            (CHUTE, None, "no config_id listed for the instance"),
+        ] {
+            let err = verify(chute, config).unwrap_err();
+            assert!(
+                matches!(err, ReportDataError::Workload(m) if m == want),
+                "{want}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn one_changed_byte_in_a_bound_value_is_refused() {
+        let (pk, der) = (pubkey_b64(), cert_der());
+        let original = workload_evidence();
+        let rd = {
+            let check = WorkloadCheck::for_pin("1.6.0", &original, CHUTE, Some(CONFIG))
+                .unwrap()
+                .unwrap();
+            workload_rd(&check, &pk)
+        };
+        let flip = |s: &mut String| {
+            let last = s.pop().unwrap();
+            s.push(if last == '0' { '1' } else { '0' });
+        };
+        let mut cases: Vec<(&str, InstanceEvidence)> = Vec::new();
+        for field in [
+            "digest",
+            "config_id",
+            "gpu_evidence_raw",
+            "nvswitch_evidence_raw",
+        ] {
+            let mut e = workload_evidence();
+            match field {
+                "digest" => flip(&mut e.workload.as_mut().unwrap().image_digest),
+                "config_id" => flip(&mut e.workload.as_mut().unwrap().config_id),
+                "gpu_evidence_raw" => flip(e.gpu_evidence_raw.as_mut().unwrap()),
+                _ => flip(e.nvswitch_evidence_raw.as_mut().unwrap()),
+            }
+            cases.push((field, e));
+        }
+        for (field, e) in &cases {
+            // The listed config follows the change, so only the digest can refuse.
+            let listed = e.workload.as_ref().unwrap().config_id.clone();
+            let check = WorkloadCheck::for_pin("1.6.0", e, CHUTE, Some(&listed))
+                .unwrap()
+                .unwrap();
+            let err = ChutesReportDataVerifier
+                .verify(&rd, NONCE, &pk, &der, Some(&check))
+                .unwrap_err();
+            assert!(
+                matches!(err, ReportDataError::Workload(_)),
+                "{field}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn image_digest_must_be_strict_sha256_hex() {
+        let n = [0u8; 32];
+        for bad in [
+            "11".repeat(32),
+            format!("sha512:{}", "11".repeat(32)),
+            format!("sha256:{}", "11".repeat(31)),
+            format!("sha256:{}zz", "11".repeat(31)),
+            format!("SHA256:{}", "11".repeat(32)),
+            format!("sha256:{}", "11".repeat(33)),
+        ] {
+            let mut e = workload_evidence();
+            e.workload.as_mut().unwrap().image_digest = bad;
+            let check = WorkloadCheck::for_pin("1.6.0", &e, CHUTE, Some(CONFIG))
+                .unwrap()
+                .unwrap();
+            assert!(check.digest(&n).is_err());
+        }
     }
 }

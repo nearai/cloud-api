@@ -48,6 +48,7 @@ impl ExternalBackend for TypeSafeBackend {
         mut request: SystemOneRequest,
     ) -> Result<SystemOneResponseWithBytes, CompletionError> {
         request.model = model.to_owned();
+        let wire = wire_request(&config.base_url, &request);
         let timeout_seconds = config.timeout_seconds.max(1) as u64;
         let response = self
             .client
@@ -57,11 +58,30 @@ impl ExternalBackend for TypeSafeBackend {
             ))
             .bearer_auth(&config.api_key)
             .timeout(Duration::from_secs(timeout_seconds))
-            .json(&request)
+            .json(wire.as_ref())
             .send()
             .await
             .map_err(|error| systemone::transport_error(error, timeout_seconds))?;
         systemone::read_response(response, &request, true).await
+    }
+}
+
+/// OpenRouter's System One endpoint reads provider options only under
+/// `provider.options["near-ai"]` and ignores top-level option fields.
+fn wire_request<'a>(
+    base_url: &str,
+    request: &'a SystemOneRequest,
+) -> std::borrow::Cow<'a, SystemOneRequest> {
+    let is_openrouter = reqwest::Url::parse(base_url)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_owned))
+        .is_some_and(|host| host.eq_ignore_ascii_case("openrouter.ai"));
+    if is_openrouter {
+        let mut scoped = request.clone();
+        scoped.scope_options_under_provider("near-ai");
+        std::borrow::Cow::Owned(scoped)
+    } else {
+        std::borrow::Cow::Borrowed(request)
     }
 }
 
@@ -223,5 +243,46 @@ mod tests {
         assert_eq!(response.raw_bytes, raw.as_bytes());
         assert_eq!(response.provider_decision_id().unwrap(), "decision-tee-123");
         assert_eq!(near.tier(), crate::ProviderTier::Near);
+    }
+
+    #[test]
+    fn openrouter_base_url_scopes_options_under_near_ai_without_mutating_request() {
+        let mut req: SystemOneRequest = serde_json::from_value(json!({
+            "model": "example/decision",
+            "state": {"items": ["a", "b"]},
+            "questions": {"q": {"type": "noul", "instructions": "Check?"}},
+            "reasoning": "on",
+            "sort": {"rank": {"items": "items", "instructions": "Order"}}
+        }))
+        .unwrap();
+        req.prepare_for_inference().unwrap();
+
+        let direct =
+            serde_json::to_value(wire_request("https://decisions.example/v1", &req).as_ref())
+                .unwrap();
+        assert_eq!(direct["reasoning"], "on");
+        assert!(direct.get("provider").is_none());
+
+        let routed =
+            serde_json::to_value(wire_request("https://openrouter.ai/api/v1", &req).as_ref())
+                .unwrap();
+        assert!(routed.get("reasoning").is_none());
+        assert!(routed.get("sort").is_none());
+        assert_eq!(routed["provider"]["options"]["near-ai"]["reasoning"], "on");
+        assert_eq!(
+            routed["provider"]["options"]["near-ai"]["sort"]["rank"]["items"],
+            "items"
+        );
+        assert!(routed["provider"]["options"]["near-ai"]
+            .get("latency_mode")
+            .is_none());
+        // The caller's request keeps `sort` so response validation still runs.
+        assert!(req.sort.is_some());
+
+        // Requests without options do not gain an empty `provider` object.
+        let plain =
+            serde_json::to_value(wire_request("https://openrouter.ai/api/v1", &request()).as_ref())
+                .unwrap();
+        assert!(plain.get("provider").is_none());
     }
 }

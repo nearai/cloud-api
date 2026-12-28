@@ -20,12 +20,8 @@
 //! }
 //! ```
 //!
-//! The TDX quote's `report_data` binds freshness + identity (per Chutes' docs and
-//! our own decoding): `report_data[0:32] = SHA256(nonce ‖ instance_e2e_pubkey)`
-//! (the ML-KEM-768 key from `GET /e2e/instances/{chute_id}`) and
-//! `report_data[32:64] = SHA256(SPKI(certificate))`. Verifying those bindings is
-//! the job of the Chutes-specific verifier (a later PR); this module only models
-//! the wire shape and extracts the fields.
+//! The TDX quote's `report_data` layout is described, and checked, in
+//! `report_data`; this module only models the wire shape.
 
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -57,7 +53,7 @@ pub struct EvidenceResponse {
 }
 
 /// TEE evidence for a single Chutes instance.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct InstanceEvidence {
     /// Base64-encoded raw Intel TDX quote.
     pub quote: String,
@@ -69,6 +65,31 @@ pub struct InstanceEvidence {
     /// Base64-encoded DER of the instance's self-signed X.509 attestation cert.
     /// Its SPKI fingerprint is bound into the quote's `report_data[32:64]`.
     pub certificate: String,
+    /// VM image 1.6.0 and later: the workload the quote binds. Whether it must
+    /// be present depends on the matched measurement's version, not on this
+    /// field; see `report_data`.
+    #[serde(default)]
+    pub workload: Option<Workload>,
+    /// VM image 1.6.0 and later: the GPU evidence exactly as the quote covers
+    /// it (a JSON string of the same shape as `gpu_evidence`).
+    #[serde(default)]
+    pub gpu_evidence_raw: Option<String>,
+    /// VM image 1.6.0 and later: the NVSwitch evidence, as a JSON string.
+    #[serde(default)]
+    pub nvswitch_evidence_raw: Option<String>,
+}
+
+/// The workload a VM image 1.6.0 quote binds. A missing field reads as empty
+/// and then fails its comparison.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Workload {
+    /// `sha256:` + 64 hex characters.
+    #[serde(default)]
+    pub image_digest: String,
+    #[serde(default)]
+    pub chute_id: String,
+    #[serde(default)]
+    pub config_id: String,
 }
 
 /// NVIDIA confidential-compute evidence for one physical GPU.

@@ -50,6 +50,9 @@ pub struct Provider {
     canonical_id: String,
     api_key: String,
     timeout: std::time::Duration,
+    /// The registry project the catalog row names; the router's entry must name
+    /// exactly this one.
+    project: Option<String>,
     /// The `@ctx` the operator declared for this model, checked against the
     /// router's published window after every verification.
     declared_ctx: Option<u32>,
@@ -80,9 +83,17 @@ impl Provider {
             canonical_id,
             api_key: cfg.api_key().to_string(),
             timeout: cfg.timeout,
+            project: None,
             declared_ctx: None,
             ctx_logged: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// The registry project the catalog row names for this model. Without it
+    /// the model is refused.
+    pub fn with_project(mut self, project: Option<String>) -> Self {
+        self.project = project;
+        self
     }
 
     /// Declare the operator's `@ctx` for this model. If the router's published
@@ -104,7 +115,11 @@ impl Provider {
             return Err(unavailable("not_verified"));
         };
         match state.models.get(&self.slug) {
-            Some(Ok(_)) => {}
+            Some(Ok(entry)) => {
+                if let Err(e) = entry.check_project(self.project.as_deref()) {
+                    return Err(unavailable(e.reason()));
+                }
+            }
             Some(Err(e)) => return Err(unavailable(e.reason())),
             None => return Err(unavailable("model_not_published")),
         }
@@ -382,11 +397,11 @@ impl InferenceProvider for Provider {
         let state = (*snap)
             .as_ref()
             .ok_or_else(|| AttestationError::FetchError("Tinfoil router not verified".into()))?;
-        let pinned = match state.models.get(&self.slug) {
+        let entry = match state.models.get(&self.slug) {
             Some(Ok(p)) => p,
             Some(Err(e)) => {
                 return Err(AttestationError::FetchError(format!(
-                    "Tinfoil model not pinned ({})",
+                    "Tinfoil model not accepted ({})",
                     e.reason()
                 )))
             }
@@ -396,8 +411,10 @@ impl InferenceProvider for Provider {
                 ))
             }
         };
-        let replicas: Vec<Value> = pinned
-            .entry
+        entry.check_project(self.project.as_deref()).map_err(|e| {
+            AttestationError::FetchError(format!("Tinfoil model not accepted ({})", e.reason()))
+        })?;
+        let replicas: Vec<Value> = entry
             .enclaves
             .iter()
             .map(|(host, e)| json!({"host": host, "tls_key_fp": e.tls_key_fp, "predicate": e.predicate}))
@@ -427,17 +444,18 @@ impl InferenceProvider for Provider {
             router["rekor_log_index"] = json!(index);
         }
         m.insert("router".into(), router);
-        let mut model_entry = json!({
-                "slug": pinned.slug,
-                "repo": pinned.entry.repo,
-                "tag": pinned.entry.tag,
-                "registers": pinned.entry.measurement.registers,
-                "pin_source": pinned.source.as_str(),
-                "replicas": replicas,
+        // cloud-api checked only that the router's entry names the registry
+        // project the catalog row configures. The revision and every other
+        // field are the router's own statements, passed through unchecked.
+        let model_entry = json!({
+            "slug": self.slug,
+            "project": entry.project,
+            "revision": entry.revision,
+            "project_checked": true,
+            "measurement_checked": false,
+            "published_unchecked": entry.published,
+            "replicas": replicas,
         });
-        if let Some(index) = pinned.rekor_log_index {
-            model_entry["rekor_log_index"] = json!(index);
-        }
         m.insert("model_entry".into(), model_entry);
         Ok(m)
     }

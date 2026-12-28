@@ -144,8 +144,8 @@ pub async fn list_models(
                 owned_by: model.owned_by,
                 aliases: model.aliases,
                 provider_type: model.provider_type,
-                provider_config: crate::routes::common::redact_provider_config(
-                    model.provider_config,
+                provider_config: crate::routes::common::public_provider_config(
+                    model.provider_config.as_ref(),
                 ),
                 attestation_supported: model.attestation_supported,
                 architecture: ModelArchitecture::from_options(
@@ -277,7 +277,9 @@ pub async fn get_model_by_name(
             owned_by: model.owned_by,
             aliases: model.aliases,
             provider_type: model.provider_type,
-            provider_config: crate::routes::common::redact_provider_config(model.provider_config),
+            provider_config: crate::routes::common::public_provider_config(
+                model.provider_config.as_ref(),
+            ),
             attestation_supported: model.attestation_supported,
             architecture: ModelArchitecture::from_options(
                 model.input_modalities,
@@ -339,7 +341,10 @@ mod tests {
             aliases: vec!["public-alias".to_string()],
             owned_by: "test".to_string(),
             provider_type: "vllm".to_string(),
-            provider_config: None,
+            provider_config: Some(serde_json::json!({
+                "backend": "openai_compatible",
+                "base_url": "https://upstream.example.test",
+            })),
             attestation_supported: false,
             input_modalities: Some(vec!["text".to_string()]),
             output_modalities: Some(vec!["text".to_string()]),
@@ -368,7 +373,7 @@ mod tests {
         async fn get_models_with_pricing(
             &self,
         ) -> Result<Vec<services::models::ModelWithPricing>, ModelsError> {
-            Ok(Vec::new())
+            Ok(vec![service_model("public/listed", None)])
         }
 
         async fn get_model_by_name(
@@ -429,7 +434,30 @@ mod tests {
         assert_eq!(model.model_id, "public/enriched-detail");
         assert_eq!(model.metadata.max_output_length, Some(4_096));
         assert!(model.metadata.inference_url.is_none());
+        assert_eq!(
+            model.metadata.provider_config,
+            Some(serde_json::json!({"backend": "openai_compatible"}))
+        );
         assert_eq!(service.public_calls.load(Ordering::SeqCst), 1);
         assert_eq!(service.db_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn list_models_returns_only_public_provider_config() {
+        let app_state = ModelsAppState {
+            models_service: Arc::new(PublicResolverService::default()),
+        };
+        let query = ModelListQuery {
+            limit: None,
+            offset: None,
+        };
+
+        let ResponseJson(list) = list_models(State(app_state), Query(query)).await.unwrap();
+
+        assert_eq!(list.models.len(), 1);
+        assert_eq!(
+            list.models[0].metadata.provider_config,
+            Some(serde_json::json!({"backend": "openai_compatible"}))
+        );
     }
 }

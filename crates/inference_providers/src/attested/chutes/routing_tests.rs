@@ -15,15 +15,22 @@ struct RecordingVerifier {
     reject: bool,
     reject_after_first: bool,
     pause_first: Option<Arc<tokio::sync::Barrier>>,
+    generation: std::sync::atomic::AtomicU64,
 }
 
 #[async_trait]
 impl ChutesInstanceVerifier for RecordingVerifier {
+    fn pins_generation(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     async fn attest_instance(
         &self,
         evidence: &InstanceEvidence,
         boot_nonce: &str,
         e2e_pubkey: &str,
+        _chute_id: &str,
+        _config_id: Option<&str>,
     ) -> Result<VerifiedInstanceInfo, String> {
         assert_eq!(boot_nonce.len(), 64);
         let call_count = {
@@ -326,6 +333,7 @@ async fn discovery_refreshes_when_only_other_keys_have_cached_nonces() {
                 instance_id: "other".into(),
                 e2e_pubkey: b64(&[42; 1184]),
                 nonces: vec!["unused".into()],
+                config_id: None,
             }],
             expires_at: std::time::Instant::now() + std::time::Duration::from_secs(60),
             generation: 1,
@@ -402,6 +410,7 @@ async fn nonce_consumption_rechecks_key_after_concurrent_cache_rotation() {
             instance_id: "same-id".into(),
             e2e_pubkey: "new-key".into(),
             nonces: vec!["new-nonce".into()],
+            config_id: None,
         }],
         expires_at: std::time::Instant::now() + std::time::Duration::from_secs(60),
         generation: 1,
@@ -647,7 +656,7 @@ async fn concurrent_requests_share_verification_until_expiry() {
         .next()
         .unwrap()
         .clone();
-    if let Verification::Success(start, _) = &mut *slot.lock().await {
+    if let Verification::Success(start, _, _) = &mut *slot.lock().await {
         *start -= VERIFICATION_TTL;
     } else {
         panic!("expected a successful verification");
@@ -664,6 +673,28 @@ async fn concurrent_requests_share_verification_until_expiry() {
             .count(),
         2
     );
+}
+
+#[tokio::test]
+async fn a_verdict_from_an_older_pins_generation_is_not_reused() {
+    let (_, pk) = instance_keypair();
+    let key = b64(&pk);
+    let verifier = Arc::new(RecordingVerifier::default());
+    let (provider, server) = fixture(&[("instance", &key)], verifier.clone()).await;
+    Mock::given(method("GET")).and(path("/e2e/instances/chute"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "nonce_expires_in":120, "instances":[{"instance_id":"instance","e2e_pubkey":key,"nonces":["a","b","c"]}]
+        }))).with_priority(1).mount(&server).await;
+    let body = json!({});
+    provider.verify_and_prepare(&body, None).await.unwrap();
+    provider.verify_and_prepare(&body, None).await.unwrap();
+    assert_eq!(verifier.calls.lock().unwrap().len(), 1);
+    // The pins change seconds later: the young verdict must be earned again.
+    verifier
+        .generation
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+    provider.verify_and_prepare(&body, None).await.unwrap();
+    assert_eq!(verifier.calls.lock().unwrap().len(), 2);
 }
 
 #[tokio::test]

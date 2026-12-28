@@ -11,12 +11,25 @@ struct ReportVerifier {
 
 #[async_trait]
 impl ChutesInstanceVerifier for ReportVerifier {
+    fn pins_generation(&self) -> u64 {
+        0
+    }
+
     async fn attest_instance(
         &self,
         evidence: &InstanceEvidence,
         boot_nonce: &str,
         e2e_pubkey: &str,
+        chute_id: &str,
+        config_id: Option<&str>,
     ) -> Result<VerifiedInstanceInfo, String> {
+        // The chute asked about and the instance's listed launch config reach
+        // the verifier.
+        assert_eq!(chute_id, "test-chute");
+        assert_eq!(
+            config_id,
+            (evidence.instance_id == "selected").then_some("cfg-selected")
+        );
         self.calls.lock().unwrap().push((
             evidence.instance_id.clone(),
             boot_nonce.to_string(),
@@ -61,6 +74,7 @@ async fn assert_report_preserves_gpu_evidence(rejected_first: bool) {
     let mut instances = vec![json!({
         "instance_id": "selected",
         "e2e_pubkey": format!("  {pubkey}  "),
+        "config_id": "cfg-selected",
     })];
     if rejected_first {
         instances.insert(

@@ -671,23 +671,13 @@ pub(super) fn validate_chat_encryption_headers(
     })
 }
 
-/// Redact sensitive fields (e.g. `api_key`) from a `provider_config` JSON value.
+/// The part of a model's `provider_config` that public catalog responses include.
 ///
-/// Replaces any stored `api_key` value with `"***"` so callers can tell whether
-/// one is configured without exposing it. A `null` key stays `null`, so
-/// writing a read back never sends `"***"` for a model without a key.
-pub fn redact_provider_config(config: Option<serde_json::Value>) -> Option<serde_json::Value> {
-    config.map(|mut v| {
-        if let Some(obj) = v.as_object_mut() {
-            if obj.get("api_key").is_some_and(|key| !key.is_null()) {
-                obj.insert(
-                    "api_key".to_string(),
-                    serde_json::Value::String(services::common::REDACTED_API_KEY.to_string()),
-                );
-            }
-        }
-        v
-    })
+/// Only `backend` is public: clients use it to tell which request parameters a
+/// model accepts. This is an allowlist, so a new config key stays private.
+pub fn public_provider_config(config: Option<&serde_json::Value>) -> Option<serde_json::Value> {
+    let backend = config?.get("backend")?.as_str()?;
+    Some(serde_json::json!({ "backend": backend }))
 }
 
 /// Keys of a client's JSON body that would choose an engine's scheduling priority or its
@@ -769,24 +759,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn redact_provider_config_hides_every_present_key() {
-        for key in [
-            serde_json::json!("sk-secret"),
-            serde_json::json!({"token": "secret"}),
-            serde_json::json!(["secret"]),
-            serde_json::json!(42),
+    fn public_provider_config_keeps_only_backend() {
+        let config = serde_json::json!({
+            "backend": "anthropic",
+            "base_url": "https://upstream.example",
+            "api_key": "example",
+            "a_future_key": {"nested": true},
+        });
+        assert_eq!(
+            public_provider_config(Some(&config)),
+            Some(serde_json::json!({"backend": "anthropic"}))
+        );
+        for without_backend in [
+            serde_json::json!({"base_url": "https://upstream.example"}),
+            serde_json::json!({"backend": {"nested": true}}),
+            serde_json::json!("anthropic"),
         ] {
-            let redacted = redact_provider_config(Some(serde_json::json!({"api_key": key})));
-            assert_eq!(redacted, Some(serde_json::json!({"api_key": "***"})));
+            assert_eq!(public_provider_config(Some(&without_backend)), None);
         }
-        assert_eq!(
-            redact_provider_config(Some(serde_json::json!({"api_key": null}))),
-            Some(serde_json::json!({"api_key": null}))
-        );
-        assert_eq!(
-            redact_provider_config(Some(serde_json::json!({"base_url": "https://x"}))),
-            Some(serde_json::json!({"base_url": "https://x"}))
-        );
+        assert_eq!(public_provider_config(None), None);
     }
 
     #[test]

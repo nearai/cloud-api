@@ -3,7 +3,8 @@
 //! The catalog row says who serves a model: every active row whose
 //! `provider_type` is `chutes` or `tinfoil` gets a provider of that kind,
 //! built from the row's `provider_config.upstream_model` (the model id the
-//! third party knows) and its `context_length`. The pool calls
+//! third party knows) and its `context_length`. A Tinfoil row also names its
+//! registry project in `provider_config.project`. The pool calls
 //! [`Attested3pProviders::reconcile`] at startup and on every periodic
 //! refresh, so rows added, changed or deactivated take effect without a
 //! restart. API keys and the enable/streaming switches stay in the
@@ -14,6 +15,7 @@ mod tinfoil;
 use config::ExternalProvidersConfig;
 use inference_providers::attested::chutes::verifier_port::ChutesInstanceVerifier;
 use inference_providers::ProviderSource;
+use services::attestation::attested_pins::AttestedPinsHandle;
 use services::attestation::tinfoil_trust::TinfoilTrustHandle;
 use services::inference_provider_pool::{
     Attested3pReconciler, Attested3pRow, InferenceProviderPool,
@@ -31,6 +33,9 @@ pub(crate) struct Served {
     pub upstream: String,
     /// Declared context window (`context_length`).
     pub ctx: u32,
+    /// Tinfoil only: the registry project the router's directory entry must
+    /// name (`provider_config.project`). `None` serves the model closed.
+    pub project: Option<String>,
 }
 
 /// Why a row is not served. Logged by model name only.
@@ -75,10 +80,22 @@ fn plan_row(row: &Attested3pRow) -> Result<Served, Skip> {
         .ok()
         .filter(|c| *c > 0)
         .ok_or(Skip::BadContext)?;
+    let project = match source {
+        ProviderSource::Tinfoil => row
+            .provider_config
+            .as_ref()
+            .and_then(|c| c.get("project"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string),
+        _ => None,
+    };
     Ok(Served {
         source,
         upstream,
         ctx,
+        project,
     })
 }
 
@@ -117,6 +134,7 @@ impl State {
 pub(crate) struct Attested3pProviders {
     cfg: ExternalProvidersConfig,
     trust: TinfoilTrustHandle,
+    pins: AttestedPinsHandle,
     metrics: Arc<dyn MetricsServiceTrait>,
     state: tokio::sync::Mutex<State>,
 }
@@ -125,11 +143,13 @@ impl Attested3pProviders {
     pub(crate) fn new(
         cfg: ExternalProvidersConfig,
         trust: TinfoilTrustHandle,
+        pins: AttestedPinsHandle,
         metrics: Arc<dyn MetricsServiceTrait>,
     ) -> Self {
         Self {
             cfg,
             trust,
+            pins,
             metrics,
             state: tokio::sync::Mutex::new(State::default()),
         }
@@ -141,30 +161,20 @@ impl Attested3pProviders {
         self.state.lock().await.live.clone()
     }
 
-    /// The Chutes verifier, built once. The golden measurements are compiled in
-    /// and CI checks they parse; if a bad build slips through, Chutes stays off
-    /// and the rest of the API still starts.
+    /// The Chutes verifier, built once. It reads the current served pins on each
+    /// verification, so it needs no rebuild when they change.
     fn chutes_verifier(&self, state: &mut State) -> Option<Arc<dyn ChutesInstanceVerifier>> {
         if !self.cfg.enable_chutes || self.cfg.chutes_api_key.is_none() {
             return None;
         }
         let setup = state.chutes.get_or_insert(Setup::Untried);
         if matches!(setup, Setup::Untried) {
-            *setup = match services::attestation::chutes::vetted_golden_measurements() {
-                Ok(policy) => Setup::Ready(Arc::new(
-                    services::attestation::chutes::ChutesBackendVerifier::new(
-                        policy,
-                        self.cfg.pccs_url.clone(),
-                    ),
-                )),
-                Err(e) => {
-                    tracing::error!(
-                        error = %e,
-                        "Chutes golden measurements failed to parse; not serving any Chutes row"
-                    );
-                    Setup::Failed
-                }
-            };
+            *setup = Setup::Ready(Arc::new(
+                services::attestation::chutes::ChutesBackendVerifier::new(
+                    self.pins.clone(),
+                    self.cfg.pccs_url.clone(),
+                ),
+            ));
         }
         match setup {
             Setup::Ready(v) => Some(v.clone()),
@@ -220,7 +230,12 @@ impl Attested3pProviders {
                 let Setup::Ready(rt) = setup else {
                     return Err(Skip::Disabled);
                 };
-                let provider = rt.provider(name, &served.upstream, served.ctx);
+                let provider = rt.provider(
+                    name,
+                    &served.upstream,
+                    served.project.as_deref(),
+                    served.ctx,
+                );
                 pool.register_pinned_provider(
                     name.to_string(),
                     Arc::new(provider),
@@ -308,7 +323,7 @@ impl Attested3pProviders {
                     .live
                     .iter()
                     .filter(|(_, s)| s.source == ProviderSource::Tinfoil)
-                    .map(|(name, s)| (name.clone(), s.upstream.clone()))
+                    .map(|(name, s)| (name.clone(), s.upstream.clone(), s.project.clone()))
                     .collect(),
             );
         }
@@ -340,6 +355,7 @@ mod tests {
         let providers = Attested3pProviders::new(
             cfg,
             crate::new_tinfoil_trust_handle(),
+            crate::new_attested_pins_handle(),
             Arc::new(services::metrics::MockMetricsService),
         );
         (pool, providers)
@@ -361,6 +377,7 @@ mod tests {
                 source: ProviderSource::Chutes,
                 upstream: "org/m-TEE".to_string(),
                 ctx: 262_144,
+                project: None,
             }
         );
     }
@@ -412,6 +429,7 @@ mod tests {
         let p = Attested3pProviders::new(
             cfg,
             crate::new_tinfoil_trust_handle(),
+            crate::new_attested_pins_handle(),
             Arc::new(services::metrics::MockMetricsService),
         );
         p.reconcile_rows(&pool, vec![row("m-ch", "chutes", Some("org/a"), 1000)])
@@ -463,6 +481,7 @@ mod tests {
         let p = Attested3pProviders::new(
             cfg,
             crate::new_tinfoil_trust_handle(),
+            crate::new_attested_pins_handle(),
             Arc::new(services::metrics::MockMetricsService),
         );
         p.reconcile_rows(&pool, rows()).await;
@@ -473,6 +492,54 @@ mod tests {
         // Row gone: removed.
         p.reconcile_rows(&pool, vec![]).await;
         assert!(!pool.has_provider("m-tin").await);
+    }
+
+    fn tinfoil_row(project: Option<&str>) -> Attested3pRow {
+        let mut r = row("m-tin", "tinfoil", Some("org/m"), 8192);
+        if let Some(project) = project {
+            r.provider_config.as_mut().unwrap()["project"] = serde_json::json!(project);
+        }
+        r
+    }
+
+    #[tokio::test]
+    async fn a_project_in_the_config_is_read_and_a_change_applies_without_a_restart() {
+        let cfg = ExternalProvidersConfig {
+            tinfoil_api_key: Some("tin_test".to_string()),
+            timeout_seconds: 5,
+            ..Default::default()
+        };
+        let pool = Arc::new(InferenceProviderPool::new(None, cfg.clone()));
+        let p = Attested3pProviders::new(
+            cfg,
+            crate::new_tinfoil_trust_handle(),
+            crate::new_attested_pins_handle(),
+            Arc::new(services::metrics::MockMetricsService),
+        );
+        let project = async |p: &Attested3pProviders| p.served().await["m-tin"].project.clone();
+
+        // A row with no project is still registered, but closed at request time.
+        p.reconcile_rows(&pool, vec![tinfoil_row(None)]).await;
+        assert!(pool.has_provider("m-tin").await);
+        assert_eq!(project(&p).await, None);
+        // A blank project counts as none.
+        p.reconcile_rows(&pool, vec![tinfoil_row(Some("  "))]).await;
+        assert_eq!(project(&p).await, None);
+
+        // Naming the project replaces the provider with one that carries it...
+        p.reconcile_rows(&pool, vec![tinfoil_row(Some("org/a"))])
+            .await;
+        assert_eq!(project(&p).await.as_deref(), Some("org/a"));
+        // ...and a change of project replaces it again; no restart in between.
+        p.reconcile_rows(&pool, vec![tinfoil_row(Some("org/b"))])
+            .await;
+        assert_eq!(project(&p).await.as_deref(), Some("org/b"));
+        assert_eq!(pool.provider_count("m-tin").await, 1);
+
+        // `project` on a Chutes row is not read.
+        let mut chutes = row("m-ch", "chutes", Some("org/c"), 1000);
+        chutes.provider_config.as_mut().unwrap()["project"] = serde_json::json!("org/x");
+        assert_eq!(plan_row(&chutes).unwrap().project, None);
     }
 
     #[tokio::test]
@@ -547,10 +614,11 @@ mod tests {
         AtcBundle, PinSource, TinfoilVerifier, TinfoilVerifyError,
     };
     use services::attestation::tinfoil::TinfoilPolicyVerifier;
-    use services::attestation::tinfoil_pins::TinfoilPins;
     use std::time::Duration;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const EMPTY_PINS: &str = r#"{"chutes":{"families":[]}}"#;
 
     fn router_bundle() -> AtcBundle {
         serde_json::from_str(include_str!(
@@ -562,7 +630,11 @@ mod tests {
     /// Serves `settings` as the runtime configuration's `settings` section, with an empty
     /// entry for every registered key it does not set (a document needs all of them).
     fn served(settings: serde_json::Value) -> ResponseTemplate {
-        let mut section = serde_json::json!({"attested_3p": {}, "tinfoil_trust": {}});
+        let mut section = serde_json::json!({
+            "attested_3p": {},
+            "tinfoil_trust": {},
+            "attested_3p_pins": serde_json::from_str::<serde_json::Value>(EMPTY_PINS).unwrap(),
+        });
         for (key, value) in settings.as_object().unwrap() {
             section[key] = value.clone();
         }
@@ -604,7 +676,7 @@ mod tests {
     }
 
     /// Runs the production startup helper against a cloud-platform serving `settings`, then
-    /// verifies the recorded router (no compiled router pin) through a verifier that shares
+    /// verifies the recorded router through a verifier that shares
     /// the handle, as `init_tinfoil_with` wires it.
     async fn first_verify_with(
         settings: serde_json::Value,
@@ -613,16 +685,18 @@ mod tests {
         serve(&server, served(settings)).await;
         let pool = InferenceProviderPool::new(None, ExternalProvidersConfig::default());
         let trust = crate::new_tinfoil_trust_handle();
+        let pins = crate::new_attested_pins_handle();
         let platform = platform(&server, 1);
         let runtime = crate::runtime_settings::start(
             &pool,
             trust.clone(),
+            pins.clone(),
             &platform,
             Arc::new(services::metrics::MockMetricsService),
         )
         .await;
         assert!(runtime.config.is_ready());
-        let verifier = TinfoilPolicyVerifier::new(TinfoilPins::default(), trust);
+        let verifier = TinfoilPolicyVerifier::new(trust);
         verifier.verify_router(&router_bundle()).map(|r| r.source)
     }
 
@@ -642,16 +716,18 @@ mod tests {
         serve(&server, ResponseTemplate::new(503)).await;
         let pool = InferenceProviderPool::new(None, ExternalProvidersConfig::default());
         let trust = crate::new_tinfoil_trust_handle();
+        let pins = crate::new_attested_pins_handle();
         let platform = platform(&server, 1);
         let runtime = crate::runtime_settings::start(
             &pool,
             trust.clone(),
+            pins.clone(),
             &platform,
             Arc::new(services::metrics::MockMetricsService),
         )
         .await;
         let config = runtime.config.clone();
-        let verifier = TinfoilPolicyVerifier::new(TinfoilPins::default(), trust.clone());
+        let verifier = TinfoilPolicyVerifier::new(trust.clone());
         // Cloud-platform down: no panic, not ready, and the Sigstore path stays off.
         assert!(!config.is_ready());
         assert_eq!(
@@ -687,10 +763,12 @@ mod tests {
             ExternalProvidersConfig::default(),
         ));
         let trust = crate::new_tinfoil_trust_handle();
+        let pins = crate::new_attested_pins_handle();
         let platform = platform(&server, 1);
         let _runtime = crate::runtime_settings::start(
             &pool,
             trust.clone(),
+            pins.clone(),
             &platform,
             Arc::new(services::metrics::MockMetricsService),
         )
@@ -703,7 +781,6 @@ mod tests {
         let captured = std::sync::Mutex::new(None);
         let runtime = tinfoil::init_tinfoil_with(
             &cfg,
-            Ok(TinfoilPins::default()),
             trust,
             |_, verifier| {
                 *captured.lock().unwrap() = Some(verifier);
@@ -732,5 +809,103 @@ mod tests {
             verifier.verify_router(&router_bundle()).unwrap().source,
             PinSource::SigstoreAtc
         );
+    }
+
+    // --- served pins govern the live verifiers ---
+
+    /// A runtime-configuration answer for `settings` (all keys given), under its own tag.
+    fn doc_answer(n: u32, settings: serde_json::Value) -> ResponseTemplate {
+        ResponseTemplate::new(200)
+            .insert_header("etag", format!("\"d{n}\"").as_str())
+            .insert_header("cache-control", "no-store")
+            .set_body_json(serde_json::json!({"version": n, "settings": settings}))
+    }
+
+    fn pins_settings(pins: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "attested_3p": {},
+            "tinfoil_trust": {"router_sigstore": false},
+            "attested_3p_pins": pins,
+        })
+    }
+
+    #[tokio::test]
+    async fn served_chutes_pins_are_read_live_and_a_bad_or_missing_value_keeps_the_last_good_copy()
+    {
+        let server = MockServer::start().await;
+        let served: serde_json::Value = serde_json::from_str(include_str!(
+            "../../services/src/attestation/testdata/attested_pins/served.json"
+        ))
+        .unwrap();
+        // A retired `tinfoil` member in the served value is ignored.
+        let good =
+            serde_json::json!({"chutes": served["chutes"].clone(), "tinfoil": {"router": []}});
+        let revoked = serde_json::json!({"chutes": {"families": []}});
+        serve(&server, doc_answer(1, pins_settings(revoked.clone()))).await;
+
+        let pool = InferenceProviderPool::new(None, ExternalProvidersConfig::default());
+        let trust = crate::new_tinfoil_trust_handle();
+        let pins = crate::new_attested_pins_handle();
+        let platform = platform(&server, 1);
+        let runtime = crate::runtime_settings::start(
+            &pool,
+            trust.clone(),
+            pins.clone(),
+            &platform,
+            Arc::new(services::metrics::MockMetricsService),
+        )
+        .await;
+        let admitted = || !pins.load().value.chutes_policy.is_empty();
+
+        // Loaded, but every pin is revoked.
+        assert!(!admitted());
+        let revoked_version = pins.load().version;
+
+        // A new pin is live at the next refresh, with no restart.
+        let mut n = 1;
+        let mut serve_doc = |settings: serde_json::Value| {
+            n += 1;
+            let template = doc_answer(n, settings);
+            let server = &server;
+            async move {
+                server.reset().await;
+                serve(server, template).await;
+            }
+        };
+        serve_doc(pins_settings(good.clone())).await;
+        runtime.config.refresh().await.unwrap();
+        assert!(admitted());
+        let good_version = pins.load().version;
+        assert!(good_version > revoked_version);
+
+        // A zero Chutes RTMR3, and a document without the key, are refused whole.
+        let mut zero = good.clone();
+        zero["chutes"]["families"][0]["rtmr3"] = serde_json::json!("0".repeat(96));
+        serve_doc(pins_settings(zero)).await;
+        assert_eq!(
+            runtime.config.refresh().await.unwrap_err().kind(),
+            "invalid"
+        );
+        let mut missing = pins_settings(good.clone());
+        missing.as_object_mut().unwrap().remove("attested_3p_pins");
+        serve_doc(missing).await;
+        assert_eq!(
+            runtime.config.refresh().await.unwrap_err().kind(),
+            "invalid"
+        );
+        assert_eq!(pins.load().version, good_version);
+        assert!(admitted());
+
+        // The revocation reaches the same handle at the next refresh.
+        serve_doc(pins_settings(revoked)).await;
+        runtime.config.refresh().await.unwrap();
+        assert!(!admitted());
+    }
+
+    #[tokio::test]
+    async fn before_the_first_load_chutes_refuses() {
+        let pins = crate::new_attested_pins_handle();
+        assert_eq!(pins.load().version, 0);
+        assert!(pins.load().value.chutes_policy.is_empty());
     }
 }

@@ -75,5 +75,4 @@ The input estimate is computed once from the request as sent upstream. It
 uses the counts of the routing estimate (text at bytes/4, a flat cost per
 inline media part, including media in `function_call_output` and
 `custom_tool_call_output`), as raw tokens without the routing safety factor.
-Replayed `reasoning` input items do not count. Hidden reasoning tokens are not
-visible, so the estimate can be lower than the provider's charge.
+Replayed `reasoning` input items do not count.

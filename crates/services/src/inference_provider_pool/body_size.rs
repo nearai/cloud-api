@@ -369,22 +369,18 @@ struct Summary {
     part: Counts,
     /// For an array: its length.
     elements: Option<usize>,
-    /// For an array: the total of the `text` strings of its objects, if any has one.
-    blocks_text: Option<usize>,
     /// For an array: what its elements add read as messages, and read as Responses `input`
     /// entries.
     as_messages: Fold,
     as_input: Fold,
-    /// For an object: the length of its `text` string.
-    text_field: Option<usize>,
     /// For an object: what its `content` adds as a content value, if it has one.
     content_field: Option<Counts>,
     /// For an object: the serialized length of its `tool_calls`, if it has them.
     tool_calls_len: Option<usize>,
     /// For an object: the length of its `reasoning_content` string.
     reasoning_len: Option<usize>,
-    /// For an object read as a document `source`: the text it carries inline.
-    as_source_text: Option<usize>,
+    /// For an object read as a document `source`: what it carries inline.
+    as_source: Option<Counts>,
 }
 
 impl Summary {
@@ -458,15 +454,11 @@ impl<'de> Visitor<'de> for SummaryVisitor {
             elements: Some(0),
             ..Summary::default()
         };
-        let mut blocks = None::<usize>;
         let mut count = 0usize;
         while let Some(element) = seq.next_element_seed(SummarySeed)? {
             summary.ser_len += element.ser_len + usize::from(count > 0);
             count += 1;
             summary.content.add(element.part);
-            if let Some(len) = element.text_field {
-                *blocks.get_or_insert(0) += len;
-            }
             // As a message: its content, tool calls and prior reasoning.
             summary.as_messages.messages += 1;
             if let Some(content) = element.content_field {
@@ -484,7 +476,6 @@ impl<'de> Visitor<'de> for SummaryVisitor {
             }
         }
         summary.elements = Some(count);
-        summary.blocks_text = blocks;
         summary.part = Counts::opaque(summary.ser_len);
         Ok(summary)
     }
@@ -495,9 +486,10 @@ impl<'de> Visitor<'de> for SummaryVisitor {
         let mut type_kind = None;
         let mut text_field = None;
         let mut content_field = None;
-        let mut content_text = None;
+        let mut has_content = false;
         let mut data_len = None;
-        let mut source_text = None;
+        let mut source = None;
+        let mut labels_len = [0usize; 2];
         let mut input_len = None;
         let mut input_text = None;
         let mut name_len = None;
@@ -516,10 +508,12 @@ impl<'de> Visitor<'de> for SummaryVisitor {
                 Key::Text => text_field = string_len,
                 Key::Content => {
                     content_field = Some(value.content);
-                    content_text = string_len.or(value.blocks_text);
+                    has_content = !value.is_null;
                 }
                 Key::Data => data_len = string_len,
-                Key::Source => source_text = value.as_source_text,
+                Key::Source => source = value.as_source,
+                Key::Title => labels_len[0] = string_len.unwrap_or(0),
+                Key::Context => labels_len[1] = string_len.unwrap_or(0),
                 Key::Input => {
                     input_len = Some(value.ser_len);
                     input_text = string_len;
@@ -536,14 +530,19 @@ impl<'de> Visitor<'de> for SummaryVisitor {
         // Responses `function_call`/`function_call_output`) counted by the text it carries, or
         // anything else by its serialized length.
         let kind = type_kind.unwrap_or(Kind::Other);
-        let part = if let Some(len) = text_field.or(source_text) {
+        let part = if kind == Kind::Media || source.is_some() {
+            // A document or other media part: what its source holds inline, else the flat media
+            // cost, plus the text beside it.
+            let mut counts = source.unwrap_or(Counts {
+                media: 1,
+                ..Counts::default()
+            });
+            counts.text += text_field.unwrap_or(0) + labels_len[0] + labels_len[1];
+            counts
+        } else if let Some(len) = text_field {
             Counts::text(len)
         } else {
             match kind {
-                Kind::Media => Counts {
-                    media: 1,
-                    ..Counts::default()
-                },
                 Kind::ToolResult => content_field.unwrap_or_default(),
                 Kind::ToolUse => Counts::text(input_len.unwrap_or(0)),
                 Kind::FunctionCall => {
@@ -564,15 +563,14 @@ impl<'de> Visitor<'de> for SummaryVisitor {
             ser_len,
             content: part,
             part,
-            text_field,
             content_field,
             tool_calls_len,
             reasoning_len,
-            // A `source` object carries text inline as a `text` source (its `data`) or a
-            // `content` source (a string, or the `text` of its blocks).
-            as_source_text: match type_kind {
-                Some(Kind::SourceText) => data_len,
-                Some(Kind::SourceContent) => content_text,
+            // A `source` object carries its content inline as a `text` source (its `data`) or
+            // a `content` source (a string, or a list of blocks).
+            as_source: match type_kind {
+                Some(Kind::SourceText) => data_len.map(Counts::text),
+                Some(Kind::SourceContent) => content_field.filter(|_| has_content),
                 _ => None,
             },
             ..Summary::default()
@@ -588,6 +586,8 @@ enum Key {
     Content,
     Data,
     Source,
+    Title,
+    Context,
     Input,
     Name,
     Arguments,
@@ -627,6 +627,8 @@ impl<'de> Visitor<'de> for KeySeed {
             "content" => Key::Content,
             "data" => Key::Data,
             "source" => Key::Source,
+            "title" => Key::Title,
+            "context" => Key::Context,
             "input" => Key::Input,
             "name" => Key::Name,
             "arguments" => Key::Arguments,
@@ -647,7 +649,6 @@ mod tests {
     use serde::de::IgnoredAny;
     use serde_json::{json, Value};
 
-    use super::super::context_routing::text_source_len;
     use super::*;
 
     /// The estimate as it was computed before the counting was streamed: the counted fields
@@ -735,6 +736,16 @@ mod tests {
         )
     }
 
+    /// The content a document part's `source` carries inline, if it does.
+    fn inline_source(part: &Value) -> Option<&Value> {
+        let source = part.get("source")?;
+        match source.get("type")?.as_str()? {
+            "text" => source.get("data").filter(|data| data.is_string()),
+            "content" => source.get("content").filter(|content| !content.is_null()),
+            _ => None,
+        }
+    }
+
     /// What the reference has counted so far.
     #[derive(Default)]
     struct BodySize {
@@ -762,12 +773,16 @@ mod tests {
             let kind = part.get("type").and_then(|t| t.as_str()).unwrap_or("");
             if let serde_json::Value::String(s) = part {
                 self.text_bytes += s.len();
+            } else if MEDIA_PART_TYPES.contains(&kind) || inline_source(part).is_some() {
+                match inline_source(part) {
+                    Some(inline) => self.content(inline),
+                    None => self.media_parts += 1,
+                }
+                for field in ["text", "title", "context"] {
+                    self.text_bytes += part.get(field).and_then(|t| t.as_str()).map_or(0, str::len);
+                }
             } else if let Some(text) = part.get("text").and_then(|t| t.as_str()) {
                 self.text_bytes += text.len();
-            } else if let Some(len) = text_source_len(part) {
-                self.text_bytes += len;
-            } else if MEDIA_PART_TYPES.contains(&kind) {
-                self.media_parts += 1;
             } else if kind == "tool_result" {
                 if let Some(content) = part.get("content") {
                     self.content(content);
@@ -1230,5 +1245,49 @@ mod tests {
         let twice = streamed(r#"{"extra":"aaaaaa","extra":"aaaaaa"}"#).unwrap();
         assert_eq!(counts_of(&once).4, 8);
         assert_eq!(counts_of(&twice).4, 16);
+    }
+
+    /// Everything a document or image part carries counts: the text beside its source, and each
+    /// image inside a `content` source.
+    #[test]
+    fn a_media_part_counts_its_source_and_the_text_beside_it() {
+        let user = |part: Value| json!({"messages": [{"role": "user", "content": [part]}]});
+        let flat = media_part_tokens();
+        let pdf = json!({"type": "base64", "data": "aa"});
+        let image = json!({"type": "image", "source": {"type": "base64", "data": "aa"}});
+        for (label, part, expected) in [
+            (
+                "context",
+                json!({"type": "document", "source": pdf, "context": text(4000)}),
+                flat + 1000,
+            ),
+            (
+                "title",
+                json!({"type": "document", "source": pdf, "title": text(4000)}),
+                flat + 1000,
+            ),
+            (
+                "context beside a text source",
+                json!({"type": "document", "source": {"type": "text", "data": text(400)}, "context": text(4000)}),
+                1100,
+            ),
+            (
+                "images and text in a content source",
+                json!({"type": "document", "source": {"type": "content", "content": [
+                    image, image, {"type": "text", "text": text(400)}
+                ]}}),
+                2 * flat + 100,
+            ),
+            (
+                "an image with a text key",
+                json!({"type": "image_url", "text": "", "image_url": {"url": "u"}}),
+                flat,
+            ),
+        ] {
+            let body = user(part);
+            // Four tokens of overhead for the one message.
+            assert_eq!(raw(&body), expected + 4, "{label}");
+            assert_same(label, &body.to_string());
+        }
     }
 }

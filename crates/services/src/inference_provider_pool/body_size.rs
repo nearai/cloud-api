@@ -1186,6 +1186,23 @@ mod tests {
     }
 
     #[test]
+    fn a_document_with_a_text_key_is_still_flagged_by_its_source() {
+        let base64 = json!({"type": "base64", "media_type": "application/pdf", "data": "AAAA"});
+        let body = json!({"messages": [{"role": "user", "content": [
+            {"type": "document", "text": "x".repeat(400), "source": base64}
+        ]}]});
+        assert_eq!(
+            documents(&body),
+            RemoteDocuments {
+                base64: 1,
+                other: 0
+            }
+        );
+        // The text beside it still counts.
+        assert_eq!(raw(&body), media_part_tokens() + 100 + 4);
+    }
+
+    #[test]
     fn a_document_is_remote_unless_its_source_is_text_carried_inline() {
         let base64 = json!({"type": "base64", "media_type": "application/pdf", "data": "AAAA"});
         let url = json!({"type": "url", "url": "https://example.test/a.pdf"});

@@ -85,6 +85,11 @@ async fn stack(count_status: u16) -> (Stack, Arc<Upstream>) {
     (stack, upstream)
 }
 
+/// What the request's `temperature`, a field the count endpoint does not take, adds to a count.
+fn temperature_tokens() -> u64 {
+    services::inference_provider_pool::body_requirement(&json!({"temperature": 0.2}))
+}
+
 fn source(kind: &str) -> Value {
     match kind {
         "base64" => json!({"type": "base64", "media_type": "application/pdf", "data": "JVBERi0x"}),
@@ -176,7 +181,7 @@ async fn a_credit_refusal_is_counted_and_admitted_again_with_the_count() {
     assert_eq!(sent.status, 200, "{}", sent.text);
     assert_eq!(sent.admits.len(), 2);
     assert_eq!(sent.admits[0].1, Some(CONTEXT));
-    assert_eq!(sent.admits[1].1, Some(COUNT));
+    assert_eq!(sent.admits[1].1, Some(COUNT + temperature_tokens()));
     assert_eq!(sent.admits[0].0, sent.admits[1].0, "one request id");
     let counts = upstream.counts();
     assert_eq!(counts.len(), 1);
@@ -209,7 +214,7 @@ async fn a_count_that_is_still_too_high_gives_the_credit_refusal() {
     assert_eq!(sent.status, 402, "{}", sent.text);
     assert!(sent.text.contains(CREDIT_REFUSAL), "{}", sent.text);
     assert_eq!(sent.admits.len(), 2);
-    assert_eq!(sent.admits[1].1, Some(COUNT));
+    assert_eq!(sent.admits[1].1, Some(COUNT + temperature_tokens()));
     assert_eq!(upstream.counts().len(), 1);
     assert_eq!(*upstream.messages.lock().unwrap(), 0);
 }
@@ -265,4 +270,62 @@ async fn a_request_without_a_remote_document_is_admitted_once_at_its_own_estimat
         );
     }
     assert!(upstream.counts().is_empty());
+}
+
+#[tokio::test]
+async fn a_field_left_out_of_the_count_is_added_to_it() {
+    let (stack, upstream) = stack(200).await;
+    let mut body = request(&["base64"]);
+    let output_config =
+        json!({"format": {"type": "json_schema", "schema": {"description": "x".repeat(30_000)}}});
+    body["output_config"] = output_config.clone();
+    let left_out = services::inference_provider_pool::body_requirement(
+        &json!({"output_config": output_config}),
+    );
+    assert!(left_out > 5_000, "{left_out}");
+    let sent = send(&stack, vec![short_of_credit, allow], body).await;
+    assert_eq!(sent.status, 200, "{}", sent.text);
+    assert_eq!(sent.admits.len(), 2);
+    assert_eq!(
+        sent.admits[1].1,
+        Some(COUNT + temperature_tokens() + left_out)
+    );
+    // The field is not sent to the count endpoint.
+    let counts = upstream.counts();
+    assert_eq!(counts.len(), 1);
+    assert!(counts[0].get("output_config").is_none());
+}
+
+#[tokio::test]
+async fn a_spent_count_bucket_gives_the_original_refusal_without_a_count() {
+    let (stack, upstream) = stack(200).await;
+    let key = crate::cp::key("pdfbucket");
+    let grant = GrantFixture::tenant();
+    stack
+        .cp
+        .grant_sequence(&key, &grant, vec![short_of_credit(&grant)])
+        .await;
+    let post = || async {
+        stack
+            .post(&key, "/v1/messages", request(&["base64"]))
+            .add_header("x-api-key", &key)
+            .add_header("anthropic-version", "2023-06-01")
+            .await
+    };
+    // The bucket holds 100 counts; each of these takes one.
+    for _ in 0..100 {
+        let response = post().await;
+        assert_eq!(response.status_code().as_u16(), 402, "{}", response.text());
+    }
+    assert_eq!(upstream.counts().len(), 100);
+    let mark = stack.cp.mark().await;
+    let response = post().await;
+    assert_eq!(response.status_code().as_u16(), 402, "{}", response.text());
+    assert!(
+        response.text().contains(CREDIT_REFUSAL),
+        "{}",
+        response.text()
+    );
+    assert_eq!(stack.cp.admit_requests_since(mark).await.len(), 1);
+    assert_eq!(upstream.counts().len(), 100, "no further count");
 }

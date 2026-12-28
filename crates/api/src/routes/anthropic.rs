@@ -777,7 +777,8 @@ const COUNT_BODY_FIELDS: [&str; 6] = [
     "thinking",
 ];
 
-/// The input tokens Anthropic counts for the Messages request `body`, or `None` when the
+/// The input tokens Anthropic counts for the Messages request `body`, plus the estimate of the
+/// fields left out of the count request (`output_config` and any unrecognised field), or `None` when the
 /// request cannot be sent to the count endpoint, the call fails, is refused or takes longer
 /// than [`ADMISSION_COUNT_TIMEOUT`]. The request goes through [`prepare_request`] as the public
 /// count route's does; only the fields the endpoint accepts are sent. Nothing about the
@@ -800,10 +801,17 @@ pub(crate) async fn count_for_admission(
         denied_betas,
     )
     .ok()?;
-    prepared
+    // The fields the endpoint does not take still occupy the window, so they are sized apart
+    // and added to the count.
+    let (sent, left_out): (serde_json::Map<_, _>, serde_json::Map<_, _>) = prepared
         .body
-        .as_object_mut()?
-        .retain(|field, _| COUNT_BODY_FIELDS.contains(&field.as_str()));
+        .as_object_mut()
+        .map(std::mem::take)?
+        .into_iter()
+        .partition(|(field, _)| COUNT_BODY_FIELDS.contains(&field.as_str()));
+    prepared.body = serde_json::Value::Object(sent);
+    let left_out =
+        services::inference_provider_pool::body_requirement(&serde_json::Value::Object(left_out));
     let request = AnthropicRawRequest {
         endpoint: AnthropicRawEndpoint::CountTokens,
         beta: prepared.beta_query,
@@ -828,10 +836,11 @@ pub(crate) async fn count_for_admission(
             .get("input_tokens")?
             .as_u64()
     };
-    tokio::time::timeout(ADMISSION_COUNT_TIMEOUT, counted)
+    let counted = tokio::time::timeout(ADMISSION_COUNT_TIMEOUT, counted)
         .await
         .ok()
-        .flatten()
+        .flatten()?;
+    Some(counted.saturating_add(left_out))
 }
 
 fn prepare_request(

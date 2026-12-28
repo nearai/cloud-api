@@ -168,14 +168,33 @@ impl RequirementCounter {
     /// The estimate of the fields read: text at bytes/4, a part of unknown shape at its
     /// serialized bytes/3 (a conservative rule: more tokens per byte than text), a flat cost
     /// per media part and per message.
-    pub fn requirement(mut self) -> u64 {
+    pub fn requirement(self) -> u64 {
+        requirement(&self.estimate(true))
+    }
+
+    /// The same estimate as [`Self::requirement`] in raw tokens, for billing: no safety
+    /// factor, and replayed `reasoning` input items do not count (as in the chat billing
+    /// estimate).
+    pub fn raw_tokens(self) -> u64 {
+        let estimate = self.estimate(false);
+        estimate
+            .countable_tokens
+            .saturating_add(estimate.uncounted_tokens)
+    }
+
+    fn estimate(mut self, with_replayed_reasoning: bool) -> InputEstimate {
         if let Some(len) = self.encrypted_len.filter(|_| self.messages == 0) {
             self.counts.text += (len / 2).saturating_sub(128);
         }
-        requirement(&InputEstimate {
-            countable_tokens: (self.counts.text / 4 + self.counts.opaque / 3) as u64,
+        let reasoning = if with_replayed_reasoning {
+            self.counts.reasoning_item
+        } else {
+            0
+        };
+        InputEstimate {
+            countable_tokens: (self.counts.text / 4 + (self.counts.opaque + reasoning) / 3) as u64,
             uncounted_tokens: self.counts.media * media_part_tokens() + self.messages * 4,
-        })
+        }
     }
 }
 
@@ -207,6 +226,16 @@ impl<'de> DeserializeSeed<'de> for FieldSeed<'_> {
 /// This reads an already parsed body; the request path counts while it parses the bytes
 /// ([`RequirementCounter`]), by the same rules.
 pub fn body_requirement(body: &serde_json::Value) -> u64 {
+    counted(body).requirement()
+}
+
+/// The input estimate of a request for billing: the counts of [`body_requirement`] in raw
+/// tokens (see [`RequirementCounter::raw_tokens`]).
+pub fn body_input_tokens(body: &serde_json::Value) -> u64 {
+    counted(body).raw_tokens()
+}
+
+fn counted(body: &serde_json::Value) -> RequirementCounter {
     let mut counter = RequirementCounter::default();
     if let serde_json::Value::Object(fields) = body {
         for (key, value) in fields {
@@ -216,13 +245,16 @@ pub fn body_requirement(body: &serde_json::Value) -> u64 {
             }
         }
     }
-    counter.requirement()
+    counter
 }
 
 #[derive(Clone, Copy, Default)]
 struct Counts {
     text: usize,
     opaque: usize,
+    /// Serialized bytes of replayed `reasoning` input items: counted like opaque parts for
+    /// routing, left out of the billing estimate.
+    reasoning_item: usize,
     media: u64,
 }
 
@@ -244,6 +276,7 @@ impl Counts {
     fn add(&mut self, other: Counts) {
         self.text += other.text;
         self.opaque += other.opaque;
+        self.reasoning_item += other.reasoning_item;
         self.media += other.media;
     }
 }
@@ -263,6 +296,7 @@ enum Kind {
     ToolUse,
     FunctionCall,
     FunctionCallOutput,
+    Reasoning,
     SourceText,
     SourceContent,
     Other,
@@ -273,7 +307,8 @@ fn kind_of(value: &str) -> Kind {
         "tool_result" => Kind::ToolResult,
         "tool_use" => Kind::ToolUse,
         "function_call" => Kind::FunctionCall,
-        "function_call_output" => Kind::FunctionCallOutput,
+        "function_call_output" | "custom_tool_call_output" => Kind::FunctionCallOutput,
+        "reasoning" => Kind::Reasoning,
         "text" => Kind::SourceText,
         "content" => Kind::SourceContent,
         other if MEDIA_PART_TYPES.contains(&other) => Kind::Media,
@@ -472,6 +507,10 @@ impl<'de> Visitor<'de> for SummaryVisitor {
                     Counts::text(name_len.unwrap_or(0) + arguments_len.unwrap_or(0))
                 }
                 Kind::FunctionCallOutput => output.unwrap_or_default(),
+                Kind::Reasoning => Counts {
+                    reasoning_item: ser_len,
+                    ..Counts::default()
+                },
                 _ => Counts::opaque(ser_len),
             }
         };
@@ -682,7 +721,7 @@ mod tests {
                         self.text_bytes += text.len();
                     }
                 }
-            } else if kind == "function_call_output" {
+            } else if kind == "function_call_output" || kind == "custom_tool_call_output" {
                 if let Some(output) = part.get("output") {
                     self.content(output);
                 }
@@ -741,7 +780,13 @@ mod tests {
                 counts.text += (len / 2).saturating_sub(128);
             }
         }
-        (counts.text, counts.opaque, counts.media, counter.messages)
+        // The reference reads a replayed reasoning item as an opaque part.
+        (
+            counts.text,
+            counts.opaque + counts.reasoning_item,
+            counts.media,
+            counter.messages,
+        )
     }
 
     /// The streamed counts equal the reference's, and so do the estimates, including the
@@ -973,5 +1018,59 @@ mod tests {
             assert!(streamed(&body).unwrap().requirement() > 0, "{field}");
             assert_same(field, &body);
         }
+    }
+
+    fn raw(body: &Value) -> u64 {
+        streamed(&body.to_string()).unwrap().raw_tokens()
+    }
+
+    #[test]
+    fn the_billing_estimate_is_raw_tokens_without_the_safety_factor() {
+        let body = json!({"input": text(4000), "instructions": text(400)});
+        // 4400 bytes of text at bytes/4, no per-message overhead for a string input.
+        assert_eq!(raw(&body), 1100);
+        assert_eq!(body_input_tokens(&body), 1100);
+        assert!(body_requirement(&body) > 1100);
+    }
+
+    #[test]
+    fn inline_media_costs_the_flat_part_price_in_a_message_and_a_custom_tool_output() {
+        let image = format!("data:image/png;base64,{}", text(200_000));
+        let in_message = json!({"input": [{"role": "user", "content": [
+            {"type": "input_text", "text": ""},
+            {"type": "input_image", "image_url": image}
+        ]}]});
+        let in_custom_output = json!({"input": [
+            {"type": "custom_tool_call_output", "call_id": "c", "output": [
+                {"type": "input_image", "image_url": image}
+            ]}
+        ]});
+        let in_function_output = json!({"input": [
+            {"type": "function_call_output", "call_id": "c", "output": [
+                {"type": "input_image", "image_url": image}
+            ]}
+        ]});
+        assert_eq!(raw(&in_message), media_part_tokens() + 4);
+        assert_eq!(raw(&in_custom_output), media_part_tokens());
+        assert_eq!(raw(&in_custom_output), raw(&in_function_output));
+        for body in [&in_message, &in_custom_output] {
+            assert_same("media", &body.to_string());
+        }
+    }
+
+    #[test]
+    fn a_replayed_reasoning_item_adds_nothing_to_the_billing_estimate() {
+        let user = json!({"role": "user", "content": "hello"});
+        let reasoning = json!({"type": "reasoning", "id": "rs_1", "summary": [],
+            "encrypted_content": text(9000)});
+        let without = json!({"input": [user.clone()]});
+        let with = json!({"input": [reasoning, user]});
+        assert_eq!(raw(&with), raw(&without));
+        // Routing still counts it, as before.
+        assert!(
+            streamed(&with.to_string()).unwrap().requirement()
+                > streamed(&without.to_string()).unwrap().requirement()
+        );
+        assert_same("reasoning", &with.to_string());
     }
 }

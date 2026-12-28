@@ -69,7 +69,7 @@ use tracing::{debug, info, warn};
 mod context_routing;
 pub(crate) use context_routing::estimate_input_with;
 mod body_size;
-pub use body_size::{body_requirement, CountedField, RequirementCounter};
+pub use body_size::{body_input_tokens, body_requirement, CountedField, RequirementCounter};
 pub use context_routing::expand_inference_endpoints;
 mod long_context_gate;
 pub use long_context_gate::limit_message as long_context_limit_message;

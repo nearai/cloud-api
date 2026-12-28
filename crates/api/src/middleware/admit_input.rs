@@ -867,10 +867,8 @@ mod tests {
         let (short, large) = (est(short).await.unwrap(), est(&large).await.unwrap());
         assert!(large >= short + 10_000, "{short} {large}");
         // The scalar head keys add nothing.
-        let scalars = format!(
-            r#"{{"model":"m","max_tokens":5,"stream":true,"messages":[{{"role":"user","content":"hi"}}],"n":1}}"#
-        );
-        assert_eq!(est(&scalars).await.unwrap(), short);
+        let scalars = r#"{"model":"m","max_tokens":5,"stream":true,"messages":[{"role":"user","content":"hi"}],"n":1}"#;
+        assert_eq!(est(scalars).await.unwrap(), short);
     }
 
     /// Every scalar head key `body_requirement` skips is read by the head, not measured.

@@ -555,10 +555,25 @@ async fn authenticate_api_key_with_context(
     if source.family == RouteFamily::Messages {
         input.model = messages_model(state.models.as_ref(), &input.model).await?;
     }
-    let (mut authenticated, admission) = state
+    // A document whose size is not in the body is admitted against the model's whole context
+    // first; a credit refusal of that is answered by counting it (see `admit_counted`).
+    let anthropic = match source.family == RouteFamily::Messages && input.documents.any() {
+        true => anthropic_model(state.models.as_ref(), &input.model).await?,
+        false => None,
+    };
+    if let (Some(model), Some(estimate)) = (&anthropic, input.input_tokens_est) {
+        input.input_tokens_est = Some(estimate.max(model.context_length));
+    }
+    let admitted = state
         .platform
         .admit(api_key, source.request_id, &input)
-        .await?;
+        .await;
+    let (mut authenticated, admission) = match (admitted, anthropic) {
+        (Err(refusal), Some(model)) if refusal.short_of_credit => {
+            admit_counted(state, api_key, &source, input, &model.name, refusal).await?
+        }
+        (admitted, _) => admitted?,
+    };
     if source.signer.is_some()
         && (!state.pq_access.permits(authenticated.organization.id.0)
             || admission
@@ -575,6 +590,107 @@ async fn authenticate_api_key_with_context(
         authenticated.gateway_profile = Some(profile);
     }
     Ok((authenticated, Some(admission)))
+}
+
+/// What counts a request's documents for admission: the provider pool, the key's
+/// token-counting bucket and the betas the Messages routes refuse.
+#[derive(Clone)]
+pub struct DocumentCounter {
+    pub pool: Arc<services::inference_provider_pool::InferenceProviderPool>,
+    pub limits: super::rate_limit::RateLimitState,
+    pub denied_betas: Vec<String>,
+    /// Bounds the counts in flight at once.
+    pub in_flight: Arc<tokio::sync::Semaphore>,
+}
+
+/// How many counts for admission run at once in this process: each holds its request body, up
+/// to the route's body cap, until it is answered or times out.
+pub const MAX_ADMISSION_COUNTS: usize = 8;
+
+/// A model served by the Anthropic backend: its catalog name and context length in tokens.
+struct AnthropicModel {
+    name: String,
+    context_length: u64,
+}
+
+/// The catalog entry of `name` (a model name or alias) when the Anthropic backend serves it.
+/// Read from the cached list, like [`messages_model`].
+async fn anthropic_model(
+    models: &dyn ModelsServiceTrait,
+    name: &str,
+) -> Result<Option<AnthropicModel>, AuthRejection> {
+    if !is_admissible_model_name(name) {
+        return Ok(None);
+    }
+    let catalog = models
+        .get_models_with_pricing()
+        .await
+        .map_err(|_| unavailable())?;
+    Ok(catalog
+        .iter()
+        .find(|model| model.model_name == name || model.aliases.iter().any(|a| a == name))
+        .filter(|model| model.is_anthropic_backend())
+        .and_then(|model| {
+            Some(AnthropicModel {
+                name: model.model_name.clone(),
+                context_length: u64::try_from(model.context_length)
+                    .ok()
+                    .filter(|n| *n > 0)?,
+            })
+        }))
+}
+
+/// The answer to a credit refusal of a request with documents admitted against the model's
+/// whole context: when every document is base64, count the request upstream and admit it once
+/// more, under the same request id, with that count as its input estimate. The platform
+/// writes nothing for a credit refusal, so the second call is a fresh decision. Every other
+/// case, and any failure to count (too many in flight, key bucket spent, error, timeout), gives
+/// `refusal` unchanged; the one extra word is the note to a url or file document that a
+/// base64 one can be counted.
+async fn admit_counted(
+    state: &AuthState,
+    api_key: &str,
+    source: &AdmitSource,
+    mut input: admit_input::AdmitInput,
+    model: &str,
+    refusal: AuthRejection,
+) -> Result<(AuthenticatedApiKey, Arc<RequestAdmission>), AuthRejection> {
+    if input.documents.other > 0 {
+        return Err(refusal
+            .with_note("A PDF sent as a base64 document can be counted, which may reserve less."));
+    }
+    let (Some(counter), Some(headers)) = (&state.documents, &source.headers) else {
+        return Err(refusal);
+    };
+    // Not queued: a request over the bound gets its refusal at once.
+    let Ok(in_flight) = counter.in_flight.try_acquire() else {
+        return Err(refusal);
+    };
+    // The key is valid (the refusal came after the key check); its id names the bucket.
+    let Ok(key) = state.platform.identify(api_key).await else {
+        return Err(refusal);
+    };
+    if !super::rate_limit::take_anthropic_count(&counter.limits, &key).await {
+        return Err(refusal);
+    }
+    let counted = crate::routes::anthropic::count_for_admission(
+        &counter.pool,
+        &counter.denied_betas,
+        model,
+        headers,
+        source.query.as_deref(),
+        &source.body,
+    )
+    .await;
+    drop(in_flight);
+    let Some(tokens) = counted else {
+        return Err(refusal);
+    };
+    input.input_tokens_est = Some(tokens);
+    state
+        .platform
+        .admit(api_key, source.request_id, &input)
+        .await
 }
 
 /// Reads the admit inputs while holding one of the pre-admission parse permits.
@@ -637,6 +753,10 @@ struct AdmitSource {
     family: RouteFamily,
     content_type: Option<String>,
     body: bytes::Bytes,
+    /// The headers and query, kept for a Messages request only: a count for admission sends
+    /// the same version and beta headers.
+    headers: Option<axum::http::HeaderMap>,
+    query: Option<String>,
 }
 
 /// Why a request on a metered route has nothing to admit from: a fixed label
@@ -661,12 +781,19 @@ fn admit_source(request: &Request, signer: Option<PqSigner>) -> Result<AdmitSour
         .get(axum::http::header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
+    let messages = family == RouteFamily::Messages;
     Ok(AdmitSource {
         signer,
         request_id,
         family,
         content_type,
         body,
+        headers: messages.then(|| request.headers().clone()),
+        query: request
+            .uri()
+            .query()
+            .filter(|_| messages)
+            .map(str::to_owned),
     })
 }
 
@@ -692,6 +819,8 @@ pub struct AuthState {
     pub models: Arc<dyn ModelsServiceTrait>,
     /// Bounds the request bodies parsed at once before admission.
     pub body_parses: Arc<tokio::sync::Semaphore>,
+    /// Counts a request's PDFs for admission; `None` counts nothing.
+    pub documents: Option<DocumentCounter>,
 }
 
 /// How many request bodies are parsed at once before admission: half the workers, so parses
@@ -721,6 +850,7 @@ impl AuthState {
             mode: AuthMode::Admit,
             models,
             body_parses: Arc::new(tokio::sync::Semaphore::new(permits.max(1))),
+            documents: None,
         }
     }
 

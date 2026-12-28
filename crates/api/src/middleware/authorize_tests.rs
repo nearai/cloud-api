@@ -170,6 +170,7 @@ fn input(family: RouteFamily) -> AdmitInput {
         input_tokens_est: Some(3),
         has_encrypted_request: false,
         stream: false,
+        documents: Default::default(),
     }
 }
 

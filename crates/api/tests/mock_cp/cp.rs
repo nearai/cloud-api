@@ -510,6 +510,16 @@ impl MockCp {
         self.admit_for(key, answer).await;
     }
 
+    /// [`MockCp::grant`] with `answers` as the answers the key's admit calls get, in order
+    /// (the last repeats).
+    pub async fn grant_sequence(&self, key: &str, grant: &GrantFixture, answers: Vec<AdmitAnswer>) {
+        Self::authorized(key)
+            .respond_with(ResponseTemplate::new(200).set_body_json(grant.json()))
+            .mount(&self.server)
+            .await;
+        self.admit_sequence_for(key, answers).await;
+    }
+
     /// `key` is valid, but the platform answers only after `delay`.
     pub async fn grant_after(&self, key: &str, grant: &GrantFixture, delay: Duration) {
         Self::authorized(key)

@@ -13,7 +13,7 @@ use axum::http::StatusCode;
 use cp_client::admit::Product;
 use serde::de::{self, Deserializer, Error as _, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::Deserialize;
-use services::inference_provider_pool::{CountedField, RequirementCounter};
+use services::inference_provider_pool::{CountedField, RemoteDocuments, RequirementCounter};
 use std::fmt;
 use tower::{Layer, ServiceExt};
 
@@ -128,6 +128,8 @@ pub struct AdmitInput {
     pub stream: bool,
     /// Track the field even in mixed envelopes so they cannot select plaintext signing.
     pub has_encrypted_request: bool,
+    /// The document parts whose source is not inline text, noted while the body is read.
+    pub documents: RemoteDocuments,
 }
 
 /// The fields read from a JSON body: the model, the output cap, the stream flag and what the
@@ -142,6 +144,7 @@ struct ModelHead {
     n: Limit,
     stream: bool,
     has_encrypted_request: bool,
+    documents: RemoteDocuments,
     /// The estimate of the counted and the measured fields (`body_requirement`'s rules); `None`
     /// for an E2EE v4 envelope. An unrecognised field counts by the length of its raw value, so
     /// whitespace inside it counts: this equals the estimate of the parsed body for a compact
@@ -254,6 +257,7 @@ impl<'de> Deserialize<'de> for ModelHead {
                     n: n.unwrap_or(Limit::Absent),
                     stream: stream.unwrap_or(false),
                     has_encrypted_request,
+                    documents: counter.remote_documents(),
                     // Accepted gap: the gateway cannot see the plaintext size of an E2EE v4
                     // request, so it sends no input estimate and admission does not apply
                     // context-length limits to it.
@@ -497,50 +501,59 @@ pub async fn read(
             .to_ascii_lowercase()
             .starts_with("multipart/form-data")
     });
-    let (model, max_tokens, input_tokens_est, stream, has_encrypted_request) = match multipart {
-        Some(content_type) => {
-            let (model, prompt) = multipart_model(content_type, body).await?;
-            // The prompt of an image edit is the form's only text the estimate counts.
-            let est = match prompt {
-                Some(prompt) => services::inference_provider_pool::body_requirement(
-                    &serde_json::json!({ "prompt": prompt }),
-                ),
-                None => {
-                    services::inference_provider_pool::body_requirement(&serde_json::Value::Null)
-                }
-            };
-            (model, None, Some(est), false, false)
-        }
-        None => {
-            // The JSON extractor's own wording, in the envelope the routes give it. A
-            // duplicate `model` key is a data error here too.
-            // Only an object is read: a derived struct also accepts a JSON array and would
-            // fill the fields by position.
-            if body.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
-                return Err(Unreadable::new(
+    let (model, max_tokens, input_tokens_est, stream, has_encrypted_request, documents) =
+        match multipart {
+            Some(content_type) => {
+                let (model, prompt) = multipart_model(content_type, body).await?;
+                // The prompt of an image edit is the form's only text the estimate counts.
+                let est = match prompt {
+                    Some(prompt) => services::inference_provider_pool::body_requirement(
+                        &serde_json::json!({ "prompt": prompt }),
+                    ),
+                    None => services::inference_provider_pool::body_requirement(
+                        &serde_json::Value::Null,
+                    ),
+                };
+                (
+                    model,
+                    None,
+                    Some(est),
+                    false,
+                    false,
+                    RemoteDocuments::default(),
+                )
+            }
+            None => {
+                // The JSON extractor's own wording, in the envelope the routes give it. A
+                // duplicate `model` key is a data error here too.
+                // Only an object is read: a derived struct also accepts a JSON array and would
+                // fill the fields by position.
+                if body.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+                    return Err(Unreadable::new(
                     "malformed_body",
                     "Failed to deserialize the JSON body into the target type: expected a JSON object"
                         .to_string(),
                 ));
+                }
+                let head: ModelHead = serde_json::from_slice(body).map_err(|error| {
+                    let message = if error.is_data() {
+                        format!("Failed to deserialize the JSON body into the target type: {error}")
+                    } else {
+                        format!("Failed to parse the request body as JSON: {error}")
+                    };
+                    Unreadable::new("malformed_body", message)
+                })?;
+                let max_tokens = head.output_cap(family);
+                (
+                    head.model,
+                    max_tokens,
+                    head.tokens,
+                    head.stream,
+                    head.has_encrypted_request,
+                    head.documents,
+                )
             }
-            let head: ModelHead = serde_json::from_slice(body).map_err(|error| {
-                let message = if error.is_data() {
-                    format!("Failed to deserialize the JSON body into the target type: {error}")
-                } else {
-                    format!("Failed to parse the request body as JSON: {error}")
-                };
-                Unreadable::new("malformed_body", message)
-            })?;
-            let max_tokens = head.output_cap(family);
-            (
-                head.model,
-                max_tokens,
-                head.tokens,
-                head.stream,
-                head.has_encrypted_request,
-            )
-        }
-    };
+        };
     Ok(AdmitInput {
         family,
         model,
@@ -549,6 +562,7 @@ pub async fn read(
         input_tokens_est,
         stream,
         has_encrypted_request,
+        documents,
     })
 }
 
@@ -840,6 +854,7 @@ mod tests {
             n: _,
             stream: _,
             tokens: _,
+            documents: _,
             has_encrypted_request: _,
         } = head;
         let estimate = |body: String| async move {

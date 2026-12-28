@@ -70,7 +70,8 @@ mod context_routing;
 pub(crate) use context_routing::estimate_input_with;
 mod body_size;
 pub use body_size::{
-    body_input_tokens, body_requirement, CountedField, RequirementCounter, HEAD_SCALAR_KEYS,
+    body_input_tokens, body_requirement, CountedField, RemoteDocuments, RequirementCounter,
+    HEAD_SCALAR_KEYS,
 };
 pub use context_routing::expand_inference_endpoints;
 mod long_context_gate;

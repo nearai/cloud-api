@@ -854,6 +854,7 @@ mod tests {
             n: _,
             stream: _,
             tokens: _,
+            documents: _,
             has_encrypted_request: _,
         } = head;
         let estimate = |body: String| async move {

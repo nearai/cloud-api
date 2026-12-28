@@ -43,6 +43,10 @@ pub struct AuthRejection {
     pub status: StatusCode,
     pub body: ErrorResponse,
     pub retry_after_secs: Option<u64>,
+    /// Set when the platform refused only because the request could cost more than the
+    /// remaining credit (`insufficient_budget`), the one refusal a smaller input estimate can
+    /// turn into an admission.
+    pub short_of_credit: bool,
 }
 
 impl AuthRejection {
@@ -58,7 +62,15 @@ impl AuthRejection {
             status,
             body,
             retry_after_secs: None,
+            short_of_credit: false,
         }
+    }
+
+    /// This refusal with `note` added to its message.
+    pub(super) fn with_note(mut self, note: &str) -> Self {
+        self.body.error.message.push(' ');
+        self.body.error.message.push_str(note);
+        self
     }
 
     fn retry_after(mut self, secs: Option<u64>) -> Self {
@@ -483,11 +495,15 @@ fn refusal(denial: &AdmitDenied, input: &AdmitInput, request_id: Uuid) -> AuthRe
             "API key spend limit exceeded.",
             "api_key_limit_exceeded",
         ),
-        ErrorCode::InsufficientBudget => AuthRejection::new(
-            StatusCode::PAYMENT_REQUIRED,
-            "This request could cost more than your remaining credit balance allows. Wait for in-flight requests and pending usage to settle, or add credits.",
-            "insufficient_credits",
-        ),
+        ErrorCode::InsufficientBudget => {
+            let mut refusal = AuthRejection::new(
+                StatusCode::PAYMENT_REQUIRED,
+                "This request could cost more than your remaining credit balance allows. Wait for in-flight requests and pending usage to settle, or add credits.",
+                "insufficient_credits",
+            );
+            refusal.short_of_credit = true;
+            refusal
+        }
         ErrorCode::LimitZero => AuthRejection::new(
             StatusCode::PAYMENT_REQUIRED,
             "No spending limit configured. Please contact support to set up credits.",

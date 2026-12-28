@@ -762,6 +762,78 @@ fn prepare_billing_seed(
     }))
 }
 
+/// How long a count made for admission may take.
+pub(crate) const ADMISSION_COUNT_TIMEOUT: Duration = Duration::from_secs(10);
+/// The most of a count answer that is read: it is a one-field object.
+const ADMISSION_COUNT_MAX_BYTES: usize = 4096;
+/// The fields of a Messages body that the count endpoint accepts and that size the input.
+/// Anything else (`max_tokens`, `stream`, sampling fields, `metadata`, ...) is dropped.
+const COUNT_BODY_FIELDS: [&str; 6] = [
+    "model",
+    "messages",
+    "system",
+    "tools",
+    "tool_choice",
+    "thinking",
+];
+
+/// The input tokens Anthropic counts for the Messages request `body`, or `None` when the
+/// request cannot be sent to the count endpoint, the call fails, is refused or takes longer
+/// than [`ADMISSION_COUNT_TIMEOUT`]. The request goes through [`prepare_request`] as the public
+/// count route's does; only the fields the endpoint accepts are sent. Nothing about the
+/// request or the answer is logged.
+pub(crate) async fn count_for_admission(
+    pool: &services::inference_provider_pool::InferenceProviderPool,
+    denied_betas: &[String],
+    model: &str,
+    headers: &HeaderMap,
+    query: Option<&str>,
+    body: &[u8],
+) -> Option<u64> {
+    use futures_util::StreamExt as _;
+
+    let mut prepared = prepare_request(
+        headers,
+        query,
+        body,
+        AnthropicRawEndpoint::CountTokens,
+        denied_betas,
+    )
+    .ok()?;
+    prepared
+        .body
+        .as_object_mut()?
+        .retain(|field, _| COUNT_BODY_FIELDS.contains(&field.as_str()));
+    let request = AnthropicRawRequest {
+        endpoint: AnthropicRawEndpoint::CountTokens,
+        beta: prepared.beta_query,
+        body: prepared.body,
+        headers: prepared.headers,
+    };
+    let counted = async {
+        let served = pool.anthropic_raw(model, request).await.ok()?;
+        if served.response.status != StatusCode::OK {
+            return None;
+        }
+        let mut stream = served.response.body;
+        let mut answer = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            answer.extend_from_slice(&chunk.ok()?);
+            if answer.len() > ADMISSION_COUNT_MAX_BYTES {
+                return None;
+            }
+        }
+        serde_json::from_slice::<serde_json::Value>(&answer)
+            .ok()?
+            .get("input_tokens")?
+            .as_u64()
+    };
+    tokio::time::timeout(ADMISSION_COUNT_TIMEOUT, counted)
+        .await
+        .ok()
+        .flatten()
+}
+
 fn prepare_request(
     headers: &HeaderMap,
     query: Option<&str>,

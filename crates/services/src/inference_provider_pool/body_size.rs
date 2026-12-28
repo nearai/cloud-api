@@ -295,6 +295,7 @@ enum Kind {
     ToolResult,
     ToolUse,
     FunctionCall,
+    CustomToolCall,
     FunctionCallOutput,
     Reasoning,
     SourceText,
@@ -307,6 +308,7 @@ fn kind_of(value: &str) -> Kind {
         "tool_result" => Kind::ToolResult,
         "tool_use" => Kind::ToolUse,
         "function_call" => Kind::FunctionCall,
+        "custom_tool_call" => Kind::CustomToolCall,
         "function_call_output" | "custom_tool_call_output" => Kind::FunctionCallOutput,
         "reasoning" => Kind::Reasoning,
         "text" => Kind::SourceText,
@@ -460,6 +462,7 @@ impl<'de> Visitor<'de> for SummaryVisitor {
         let mut data_len = None;
         let mut source_text = None;
         let mut input_len = None;
+        let mut input_text = None;
         let mut name_len = None;
         let mut arguments_len = None;
         let mut output = None;
@@ -480,7 +483,10 @@ impl<'de> Visitor<'de> for SummaryVisitor {
                 }
                 Key::Data => data_len = string_len,
                 Key::Source => source_text = value.as_source_text,
-                Key::Input => input_len = Some(value.ser_len),
+                Key::Input => {
+                    input_len = Some(value.ser_len);
+                    input_text = string_len;
+                }
                 Key::Name => name_len = string_len,
                 Key::Arguments => arguments_len = string_len,
                 Key::Output => output = Some(value.content),
@@ -505,6 +511,9 @@ impl<'de> Visitor<'de> for SummaryVisitor {
                 Kind::ToolUse => Counts::text(input_len.unwrap_or(0)),
                 Kind::FunctionCall => {
                     Counts::text(name_len.unwrap_or(0) + arguments_len.unwrap_or(0))
+                }
+                Kind::CustomToolCall => {
+                    Counts::text(name_len.unwrap_or(0) + input_text.unwrap_or(0))
                 }
                 Kind::FunctionCallOutput => output.unwrap_or_default(),
                 Kind::Reasoning => Counts {
@@ -717,6 +726,12 @@ mod tests {
                 self.text_bytes += part.get("input").map_or(0, serialized_len);
             } else if kind == "function_call" {
                 for field in ["name", "arguments"] {
+                    if let Some(text) = part.get(field).and_then(|v| v.as_str()) {
+                        self.text_bytes += text.len();
+                    }
+                }
+            } else if kind == "custom_tool_call" {
+                for field in ["name", "input"] {
                     if let Some(text) = part.get(field).and_then(|v| v.as_str()) {
                         self.text_bytes += text.len();
                     }
@@ -1056,6 +1071,24 @@ mod tests {
         for body in [&in_message, &in_custom_output] {
             assert_same("media", &body.to_string());
         }
+    }
+
+    #[test]
+    fn a_replayed_custom_tool_call_counts_its_name_and_input_text() {
+        let custom = json!({"input": [
+            {"type": "custom_tool_call", "call_id": "c", "name": "edit", "input": text(396)}
+        ]});
+        let function = json!({"input": [
+            {"type": "function_call", "call_id": "c", "name": "edit", "arguments": text(396)}
+        ]});
+        assert_eq!(raw(&custom), 100);
+        assert_eq!(raw(&custom), raw(&function));
+        assert_same("custom tool call", &custom.to_string());
+        // A repeated key keeps its last value, whatever its type.
+        assert_same(
+            "custom tool call, repeated input",
+            r#"{"input":[{"type":"custom_tool_call","name":"n","input":"abcdefgh","input":5}]}"#,
+        );
     }
 
     #[test]

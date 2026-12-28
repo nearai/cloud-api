@@ -69,7 +69,8 @@ Usage reported before the cut is billed as reported. A provider failure with
 no usage (`response.failed`, `error`) and a stream with no event before an
 upstream end or error record nothing. A client that leaves before the first
 event is billed the input estimate when the 5 seconds pass with the upstream
-still open, and nothing when the upstream ends or fails first.
+still open, and nothing when the upstream ends or fails first. A provider
+failure after the 5 seconds is not seen and does not change the record.
 
 The input estimate is computed once from the request as sent upstream. It
 uses the counts of the routing estimate (text at bytes/4, a flat cost per

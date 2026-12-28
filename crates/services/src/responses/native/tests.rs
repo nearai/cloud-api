@@ -617,9 +617,10 @@ async fn provider_error_without_usage_keeps_its_own_frame() {
     assert_eq!(usage.attempts(), 0);
 }
 
+const COMPLETED_NO_USAGE: &str = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_synthetic\",\"status\":\"completed\"}}\n\n";
+
 #[tokio::test]
 async fn terminal_event_without_usage_is_never_released() {
-    const COMPLETED_NO_USAGE: &str = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_synthetic\",\"status\":\"completed\"}}\n\n";
     let usage = ScriptedUsage::new(WriteOutcome::Succeed);
     let (mut stream, _inference_id, _slots) =
         usage_stream(&usage, body_of(vec![CREATED, COMPLETED_NO_USAGE]));
@@ -1055,6 +1056,34 @@ async fn disconnect_with_an_endless_upstream_bills_an_estimate_at_the_bound() {
         committed[0].payload.stop_reason,
         Some(cloud_platform_events::StopReason::ClientDisconnect)
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_completed_event_without_usage_bills_an_estimate_after_a_disconnect() {
+    // The event arrives before the client leaves, then after it.
+    for seen_by_client in [true, false] {
+        let usage = ScriptedUsage::new(WriteOutcome::Succeed);
+        let (tx, body) = live_upstream();
+        let (mut stream, _id, slots) = usage_stream(&usage, body);
+        tx.send(chunk(CREATED)).unwrap();
+        tx.send(chunk(DELTA_16)).unwrap();
+        stream.next().await.unwrap().unwrap();
+        stream.next().await.unwrap().unwrap();
+        if seen_by_client {
+            tx.send(chunk(COMPLETED_NO_USAGE)).unwrap();
+            assert!(futures::poll!(stream.next()).is_pending());
+        }
+        drop(stream);
+        if !seen_by_client {
+            tx.send(chunk(COMPLETED_NO_USAGE)).unwrap();
+        }
+        settle_detached().await;
+        assert!(tx.is_closed());
+        assert_eq!(slots.load(Ordering::Acquire), 0);
+        let committed = billed(&usage);
+        assert_eq!(committed.len(), 1);
+        assert_eq!(tokens_of(&committed[0]), (100, 4));
+    }
 }
 
 #[tokio::test(start_paused = true)]

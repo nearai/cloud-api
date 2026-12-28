@@ -892,14 +892,30 @@ fn reject_unsupported_features(
     Ok(())
 }
 
-fn value_has_one_hour_cache_control(value: &serde_json::Value) -> bool {
+fn cache_control_is_one_hour(cache_control: Option<&serde_json::Value>) -> bool {
+    cache_control
+        .and_then(|cache_control| cache_control.get("ttl"))
+        .and_then(serde_json::Value::as_str)
+        == Some("1h")
+}
+
+/// Scans one content block, or a list of them, including the blocks nested in a tool result
+/// or in a document. Other fields, such as a tool call's `input`, hold arbitrary caller JSON
+/// and are not searched.
+fn blocks_have_one_hour_cache_control(value: &serde_json::Value) -> bool {
     match value {
-        serde_json::Value::Object(object) => {
-            object.get("cache_control").is_some_and(|cache_control| {
-                cache_control.get("ttl").and_then(serde_json::Value::as_str) == Some("1h")
-            })
+        serde_json::Value::Object(block) => {
+            cache_control_is_one_hour(block.get("cache_control"))
+                || match block.get("type").and_then(serde_json::Value::as_str) {
+                    Some("tool_result") => block.get("content"),
+                    Some("document") => {
+                        block.get("source").and_then(|source| source.get("content"))
+                    }
+                    _ => None,
+                }
+                .is_some_and(blocks_have_one_hour_cache_control)
         }
-        serde_json::Value::Array(values) => values.iter().any(value_has_one_hour_cache_control),
+        serde_json::Value::Array(blocks) => blocks.iter().any(blocks_have_one_hour_cache_control),
         _ => false,
     }
 }
@@ -907,8 +923,10 @@ fn value_has_one_hour_cache_control(value: &serde_json::Value) -> bool {
 fn request_contains_one_hour_cache_control(
     body: &serde_json::Map<String, serde_json::Value>,
 ) -> bool {
-    body.get("system")
-        .is_some_and(value_has_one_hour_cache_control)
+    cache_control_is_one_hour(body.get("cache_control"))
+        || body
+            .get("system")
+            .is_some_and(blocks_have_one_hour_cache_control)
         || body
             .get("messages")
             .and_then(serde_json::Value::as_array)
@@ -916,13 +934,17 @@ fn request_contains_one_hour_cache_control(
                 messages.iter().any(|message| {
                     message
                         .get("content")
-                        .is_some_and(value_has_one_hour_cache_control)
+                        .is_some_and(blocks_have_one_hour_cache_control)
                 })
             })
         || body
             .get("tools")
             .and_then(serde_json::Value::as_array)
-            .is_some_and(|tools| tools.iter().any(value_has_one_hour_cache_control))
+            .is_some_and(|tools| {
+                tools
+                    .iter()
+                    .any(|tool| cache_control_is_one_hour(tool.get("cache_control")))
+            })
 }
 
 fn unsupported_feature(feature: &str) -> AnthropicRouteError {
@@ -1764,6 +1786,76 @@ redact-thinking-2026-02-12";
             tool_input_with_cache_shaped_data.as_object().unwrap(),
         )
         .is_ok());
+    }
+
+    /// A request whose one `cache_control`, at each position the Messages API defines, has
+    /// the given value.
+    fn cache_control_positions(
+        cache_control: serde_json::Value,
+    ) -> Vec<(&'static str, serde_json::Value)> {
+        let text = serde_json::json!([
+            {"type": "text", "text": "hi", "cache_control": cache_control}
+        ]);
+        let message = |content: serde_json::Value| {
+            let message = serde_json::json!({"role": "user", "content": content});
+            serde_json::json!({ "messages": [message] })
+        };
+        vec![
+            (
+                "top level",
+                serde_json::json!({"cache_control": cache_control}),
+            ),
+            ("system", serde_json::json!({"system": text})),
+            (
+                "tool",
+                serde_json::json!({"tools": [
+                    {"name": "lookup", "input_schema": {}, "cache_control": cache_control}
+                ]}),
+            ),
+            ("message", message(text.clone())),
+            (
+                "tool result content",
+                message(serde_json::json!([
+                    {"type": "tool_result", "tool_use_id": "toolu_1", "content": text}
+                ])),
+            ),
+            (
+                "document content",
+                message(serde_json::json!([
+                    {"type": "document", "source": {"type": "content", "content": text}}
+                ])),
+            ),
+            (
+                "document in a tool result",
+                message(serde_json::json!([
+                    {"type": "tool_result", "tool_use_id": "toolu_1", "content": [
+                        {"type": "document", "source": {"type": "content", "content": text}}
+                    ]}
+                ])),
+            ),
+        ]
+    }
+
+    #[test]
+    fn one_hour_cache_ttl_is_rejected_at_every_protocol_position() {
+        let headers = request_headers();
+        let one_hour = serde_json::json!({"type": "ephemeral", "ttl": "1h"});
+        for (position, body) in cache_control_positions(one_hour) {
+            let error = reject_unsupported_features(&headers, body.as_object().unwrap())
+                .expect_err(position);
+            assert_eq!(error.status, StatusCode::BAD_REQUEST, "{position}");
+        }
+        for allowed in [
+            serde_json::json!({"type": "ephemeral"}),
+            serde_json::json!({"type": "ephemeral", "ttl": "5m"}),
+        ] {
+            for (position, body) in cache_control_positions(allowed) {
+                assert!(
+                    reject_unsupported_features(&headers, body.as_object().unwrap()).is_ok(),
+                    "{position}"
+                );
+            }
+        }
     }
 
     #[test]

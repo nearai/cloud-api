@@ -235,8 +235,9 @@ impl<'de> Deserialize<'de> for ModelHead {
                                 matches!(field, CountedField::EncryptedRequest);
                             map.next_value_seed(counter.field_seed(field))?
                         }
-                        // Read raw: validated as `IgnoredAny` validates (a number out of range, a
-                        // lone surrogate escape and deep nesting pass) and nothing is copied.
+                        // Read raw, so nothing is copied and a number out of range, a lone
+                        // surrogate escape and deep nesting pass. Bytes that are not UTF-8 are
+                        // not JSON and are refused.
                         HeadKey::Other => {
                             let raw = map.next_value::<&serde_json::value::RawValue>()?.get();
                             if raw != "null" {

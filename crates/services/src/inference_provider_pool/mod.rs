@@ -601,11 +601,10 @@ struct DiscoveryOutcome {
     /// counted in `failed_calls`, which only covers transport-layer failures.
     verify_failures: usize,
     /// True when this cycle achieved complete coverage of every healthy
-    /// backend (no failures, every index produced a verified fingerprint,
-    /// no duplicate fingerprints across indices) and the pin set was
-    /// REPLACED rather than augmented. Lets a backend that went unhealthy
-    /// or had its cert rotated drop out of the pin set within one refresh
-    /// interval. `false` on any partial cycle to avoid evicting fingerprints
+    /// backend (no failures, every probe verified and channel-bound)
+    /// and the pin set was REPLACED rather than augmented. Lets a backend that
+    /// went unhealthy or had its cert rotated drop out of the pin set within
+    /// one refresh interval. `false` on any partial cycle to avoid evicting fingerprints
     /// we just couldn't reconfirm.
     replaced_state: bool,
 }
@@ -1000,14 +999,22 @@ struct PinUpdate {
 /// Apply this cycle's verified fingerprint set to the shared pin state.
 ///
 /// Rule: replace the pin set with `verified` iff this cycle achieved
-/// **complete coverage** — every healthy backend produced exactly one
-/// verified fingerprint and no failures occurred. Otherwise additively
-/// merge (only grow). This is what lets a backend that just went unhealthy
-/// drop out of the pin set within one refresh interval, without false
-/// evictions on transient per-call hiccups.
+/// **complete coverage** — every probe (`backend_count * ALGOS.len()`)
+/// verified on a connection presenting the attested certificate and no
+/// failures occurred. Instances may share a certificate, so distinct
+/// fingerprints are not counted. A backend serving a different certificate
+/// than it attests may still need its old pin, so it blocks eviction. Otherwise
+/// additively merge (only grow). This is what lets a backend that just went
+/// unhealthy drop out of the pin set within one refresh interval, without
+/// false evictions on transient per-call hiccups.
+///
+/// If the backend list changes mid-cycle, two indices can reach one backend
+/// and a live backend can lose its pin. That is accepted: a request to it
+/// repeats attestation and pins it again.
 fn apply_pin_update(
     state: &Arc<std::sync::RwLock<FingerprintState>>,
     verified: &HashSet<String>,
+    probe_bindings: &[ChannelBinding],
     backend_count: usize,
     failed_calls: usize,
     verify_failures: usize,
@@ -1015,7 +1022,8 @@ fn apply_pin_update(
     let complete_coverage = backend_count > 0
         && failed_calls == 0
         && verify_failures == 0
-        && verified.len() == backend_count;
+        && probe_bindings.len() == backend_count * ALGOS.len()
+        && probe_bindings.iter().all(|b| *b == ChannelBinding::Match);
 
     let mut state = state.write().unwrap_or_else(|e| e.into_inner());
     let before: HashSet<String> = match &*state {
@@ -2212,13 +2220,13 @@ impl InferenceProviderPool {
     /// cycle. This is necessary because backends under different KMS roots
     /// return different keys for the same model and algo.
     ///
-    /// Rapid eviction: when every healthy backend's distinct fingerprint was
-    /// verified and no probe failed, the pin set is REPLACED with the observed
-    /// set — a backend that just went unhealthy or had its cert rotated is
-    /// dropped from the pin set within one refresh interval. On partial
-    /// coverage (any failure, or fewer distinct fingerprints than the reported
-    /// healthy count) we fall back to additive merging so a transient hiccup
-    /// doesn't evict verified fingerprints we just couldn't reconfirm.
+    /// Rapid eviction: when every probe of every healthy backend verified and
+    /// was channel-bound, the pin set is REPLACED with the observed set — a
+    /// backend that just went unhealthy or had its cert rotated is dropped
+    /// from the pin set within one refresh interval. On partial coverage (any
+    /// failed or unbound probe, or fewer verified probes than the reported
+    /// healthy count requires) we fall back to additive merging so a transient hiccup doesn't evict verified
+    /// fingerprints we just couldn't reconfirm.
     ///
     /// The caller owns the `fingerprint_state` Arc and decides when to
     /// transition it to `Blocked` (e.g., when `outcome.total_pinned == 0`
@@ -2639,6 +2647,7 @@ impl InferenceProviderPool {
         let mut backend_probes = Vec::new();
         let mut verified_this_round: HashSet<String> = HashSet::new();
         let mut observed_fingerprints: Vec<String> = Vec::new();
+        let mut probe_bindings: Vec<ChannelBinding> = Vec::new();
         let mut verify_failures = 0usize;
 
         for r in results {
@@ -2672,6 +2681,7 @@ impl InferenceProviderPool {
                         CHANNEL_BINDING_PATH_DISCOVERY,
                         binding,
                     );
+                    probe_bindings.push(binding);
                     if binding != ChannelBinding::Match {
                         let (observed, attested) = channel_binding_log_fields(
                             &observed_fingerprint,
@@ -2733,6 +2743,7 @@ impl InferenceProviderPool {
         let update = apply_pin_update(
             &fingerprint_state,
             &verified_this_round,
+            &probe_bindings,
             backend_count,
             failed_calls,
             verify_failures,
@@ -8539,6 +8550,27 @@ mod tests {
     }
 
     #[test]
+    fn homogeneous_pubkeys_cover_backends_sharing_certificates() {
+        // 5 backends (3 certificates) serve one key per algorithm.
+        let identity = Some(("root-1", "app"));
+        let probes = (0..5)
+            .flat_map(|i| {
+                [
+                    backend_probe(i, "ecdsa", "0xabcd", identity),
+                    backend_probe(i, "ed25519", "efgh", identity),
+                ]
+            })
+            .collect();
+        let mut outcome = discovery_outcome_with_probes(5, probes);
+        let (update, _) = run_pin_update(None, &["a", "b", "c"], 10, 5, 0, 0);
+        outcome.replaced_state = update.replaced;
+        assert_eq!(
+            outcome.homogeneous_pubkeys(),
+            HashSet::from(["0xabcd".to_string(), "efgh".to_string()])
+        );
+    }
+
+    #[test]
     fn discovery_outcome_maps_host_to_index() {
         // Given: two verified hosts, each probed under both algos (same key
         // both times), plus one index with no verified key.
@@ -8798,6 +8830,7 @@ mod tests {
     fn run_pin_update(
         initial: Option<&[&str]>,
         observed: &[&str],
+        verified_probes: usize,
         backend_count: usize,
         failed_calls: usize,
         verify_failures: usize,
@@ -8813,6 +8846,7 @@ mod tests {
         let update = apply_pin_update(
             &state,
             &verified,
+            &vec![ChannelBinding::Match; verified_probes],
             backend_count,
             failed_calls,
             verify_failures,
@@ -8831,6 +8865,7 @@ mod tests {
         let (update, after) = run_pin_update(
             Some(&["a", "b", "c", "d", "e"]),
             &["a", "b", "c", "d", "e"],
+            10,
             5,
             0,
             0,
@@ -8849,6 +8884,7 @@ mod tests {
         let (update, after) = run_pin_update(
             Some(&["a", "b", "c", "d", "e"]),
             &["a", "b", "c", "d"],
+            8,
             4,
             0,
             0,
@@ -8868,6 +8904,7 @@ mod tests {
         let (update, after) = run_pin_update(
             Some(&["a", "b", "c", "d", "e"]),
             &["a", "b", "c", "d"],
+            8,
             5,
             1,
             0,
@@ -8882,7 +8919,7 @@ mod tests {
         // A previously-unknown backend showed up mid-cycle (perhaps the
         // count grew). One other call failed, so coverage is partial — but
         // we still pin the new fingerprint we did verify.
-        let (update, after) = run_pin_update(Some(&["a", "b"]), &["a", "b", "f"], 4, 1, 0);
+        let (update, after) = run_pin_update(Some(&["a", "b"]), &["a", "b", "f"], 6, 4, 1, 0);
         assert!(!update.replaced);
         assert_eq!(update.newly_pinned, vec!["f".to_string()]);
         assert_eq!(update.total_pinned, 3);
@@ -8890,30 +8927,63 @@ mod tests {
     }
 
     #[test]
-    fn pin_update_duplicate_observations_are_not_complete_coverage() {
-        // backend_count=5 but the proxy routed two of our calls to the same
-        // backend (e.g. registry race during a deploy). We only see 4
-        // distinct fingerprints — fall back to additive so we don't drop
-        // the missing one.
-        let (update, _after) = run_pin_update(
-            Some(&["a", "b", "c", "d", "e"]),
-            &["a", "a", "b", "c", "d"],
-            5,
-            0,
-            0,
-        );
+    fn pin_update_shared_certificates_are_complete_coverage() {
+        // 5 backends share 3 certificates; every one of the 10 probes
+        // verified, so coverage is complete and the departed "x" is evicted.
+        let (update, after) =
+            run_pin_update(Some(&["a", "b", "c", "x"]), &["a", "b", "c"], 10, 5, 0, 0);
+        assert!(update.replaced);
+        assert_eq!(update.evicted, vec!["x".to_string()]);
+        assert_eq!(after.len(), 3);
+        assert!(!after.contains("x"));
+
+        // One probe yielded no fingerprint: partial, nothing evicted.
+        let (update, after) =
+            run_pin_update(Some(&["a", "b", "c", "x"]), &["a", "b", "c"], 9, 5, 0, 0);
         assert!(!update.replaced);
-        assert_eq!(update.total_pinned, 5);
+        assert!(update.evicted.is_empty());
+        assert!(after.contains("x"));
+    }
+
+    #[test]
+    fn pin_update_unbound_probe_blocks_replacement() {
+        // Certificate renewal: the backend attests "new" but still serves
+        // "old". Evicting "old" would reject its live certificate.
+        for binding in [
+            ChannelBinding::Mismatch,
+            ChannelBinding::Unattested,
+            ChannelBinding::Missing,
+        ] {
+            let state = Arc::new(std::sync::RwLock::new(FingerprintState::Pinned(
+                HashSet::from(["old".to_string()]),
+            )));
+            let update = apply_pin_update(
+                &state,
+                &HashSet::from(["new".to_string()]),
+                &[ChannelBinding::Match, binding],
+                1,
+                0,
+                0,
+            );
+            assert!(!update.replaced, "{binding:?}");
+            assert!(update.evicted.is_empty());
+            assert_eq!(update.total_pinned, 2, "both certificates stay usable");
+        }
     }
 
     #[test]
     fn pin_update_verify_failure_blocks_replacement() {
         // Realistic per-cycle shape: 4 fan-outs, 3 verified, 1 verify
-        // failure. backend_count == verified.len() can't both hold when
-        // verify_failures > 0, so the policy must treat this as partial
-        // and keep the stale 'e' from a previous cycle pinned.
-        let (update, after) =
-            run_pin_update(Some(&["a", "b", "c", "d", "e"]), &["a", "b", "c"], 4, 0, 1);
+        // failure. Replacement requires no verify failures, so the policy must
+        // treat this as partial and keep the stale 'e' from a previous cycle.
+        let (update, after) = run_pin_update(
+            Some(&["a", "b", "c", "d", "e"]),
+            &["a", "b", "c"],
+            6,
+            4,
+            0,
+            1,
+        );
         assert!(!update.replaced);
         assert_eq!(
             update.total_pinned, 5,
@@ -8926,7 +8996,7 @@ mod tests {
     fn pin_update_zero_backend_count_is_partial() {
         // backend_count=0 means we couldn't get a count or proxy reports
         // no healthy backends — never replace.
-        let (update, after) = run_pin_update(Some(&["a", "b"]), &[], 0, 0, 0);
+        let (update, after) = run_pin_update(Some(&["a", "b"]), &[], 0, 0, 0, 0);
         assert!(!update.replaced);
         assert_eq!(after.len(), 2, "must not evict on zero-count cycle");
     }
@@ -8935,7 +9005,7 @@ mod tests {
     fn pin_update_from_bootstrap_first_full_coverage() {
         // First-ever discovery: state starts Bootstrap, all calls succeed,
         // full coverage. Result is Pinned with exactly the observed set.
-        let (update, after) = run_pin_update(None, &["a", "b", "c"], 3, 0, 0);
+        let (update, after) = run_pin_update(None, &["a", "b", "c"], 6, 3, 0, 0);
         assert!(update.replaced);
         assert_eq!(update.newly_pinned.len(), 3);
         assert!(update.evicted.is_empty());

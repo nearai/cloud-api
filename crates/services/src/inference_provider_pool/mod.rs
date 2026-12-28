@@ -1096,6 +1096,8 @@ pub struct InferenceProviderPool {
     load_balancer_index: Arc<std::sync::RwLock<HashMap<String, usize>>>,
     /// Map of chat_id -> provider for sticky routing
     chat_id_mapping: Arc<RwLock<HashMap<String, Arc<InferenceProviderTrait>>>>,
+    /// Keep only the capability result for recent unsigned embeddings, never the provider.
+    unsigned_embeddings: moka::future::Cache<String, ()>,
     /// Background task handle for periodic provider refresh from database
     refresh_task_handle: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     /// Builds attested third-party providers from catalog rows (set once at startup).
@@ -1525,6 +1527,10 @@ impl InferenceProviderPool {
             external_configs,
             load_balancer_index: Arc::new(std::sync::RwLock::new(HashMap::new())),
             chat_id_mapping: Arc::new(RwLock::new(HashMap::new())),
+            unsigned_embeddings: moka::future::Cache::builder()
+                .max_capacity(8192)
+                .time_to_live(Duration::from_secs(300))
+                .build(),
             refresh_task_handle: Arc::new(Mutex::new(None)),
             attested_3p_reconciler: Arc::new(std::sync::OnceLock::new()),
             external_provider_reload_generation: Arc::new(Mutex::new(0)),
@@ -2792,6 +2798,26 @@ impl InferenceProviderPool {
         let mut mapping = self.chat_id_mapping.write().await;
         mapping.insert(chat_id.clone(), provider);
         tracing::debug!("Stored chat_id mapping: {}", chat_id);
+    }
+
+    /// Called after the embedding signature fetch or explicit unpin. A later
+    /// signature miss only needs to know whether the provider supported signing.
+    pub async fn finish_embedding(&self, id: &str) {
+        let provider = self.chat_id_mapping.write().await.remove(id);
+        if let Some(provider) = provider {
+            if !provider.supports_chat_signatures() {
+                self.unsigned_embeddings.insert(id.to_owned(), ()).await;
+            } else {
+                self.unsigned_embeddings.invalidate(id).await;
+            }
+        }
+    }
+
+    pub(crate) async fn serving_provider_lacks_signatures(&self, id: &str) -> bool {
+        match self.get_provider_by_chat_id(id).await {
+            Some(provider) => !provider.supports_chat_signatures(),
+            None => self.unsigned_embeddings.contains_key(id),
+        }
     }
 
     /// Lookup provider by chat_id
@@ -7848,6 +7874,7 @@ impl InferenceProviderPool {
             .unwrap_or_else(|e| e.into_inner())
             .clear();
         self.chat_id_mapping.write().await.clear();
+        self.unsigned_embeddings.invalidate_all();
         self.provider_failure_counts
             .write()
             .unwrap_or_else(|e| e.into_inner())

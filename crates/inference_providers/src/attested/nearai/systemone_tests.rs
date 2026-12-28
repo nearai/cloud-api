@@ -288,3 +288,87 @@ async fn embeddings_raw_pins_signature_rotation_to_serving_backend_when_id_prese
         );
     }
 }
+
+#[tokio::test]
+async fn unkeyed_embeddings_fetch_receipts_from_the_serving_index_after_reconnect() {
+    for failover in [false, true] {
+        let server = MockServer::start().await;
+        let provider = fleet_provider(&server);
+        let port = server.address().port();
+        let body = bytes::Bytes::from_static(br#"{"model":"emb","input":"hello"}"#);
+        let seed = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&body));
+        let first = provider
+            .fleet
+            .acquire_systemone_index(&seed, None)
+            .unwrap()
+            .index();
+        let serving = if failover {
+            Mock::given(method("POST"))
+                .and(path("/v1/embeddings"))
+                .and(header("host", format!("jev-i{first}.fleet.test:{port}")))
+                .respond_with(ResponseTemplate::new(503))
+                .expect(1)
+                .mount(&server)
+                .await;
+            provider.fleet.fallback_indices_for(first, None)[0]
+        } else {
+            first
+        };
+        let host = format!("jev-i{serving}.fleet.test:{port}");
+        Mock::given(method("POST"))
+            .and(path("/v1/embeddings"))
+            .and(header("host", host.clone()))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("connection", "close")
+                    .set_body_json(
+                        json!({"id":"emb-reconnect","data":[],"usage":{"total_tokens":3}}),
+                    ),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/signature/emb-reconnect"))
+            .and(header("host", host))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "text":"signed", "signature":"test", "signing_address":"test", "signing_algo":"ed25519"
+            })))
+            .expect(1)
+            .mount(&server).await;
+        let bytes = provider.embeddings_raw(body, HashMap::new()).await.unwrap();
+        let id = crate::extract_json_response_id(&bytes).unwrap();
+        let receipt = provider
+            .get_signature(&id, Some("ed25519".into()))
+            .await
+            .unwrap();
+        assert_eq!(receipt.signing_algo, "ed25519");
+        provider.unpin_chat_connection(&id);
+        assert!(provider.fleet.signature_rotation.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn unkeyed_embeddings_do_not_replay_an_ambiguous_failure() {
+    let server = MockServer::start().await;
+    let provider = fleet_provider(&server);
+    Mock::given(method("POST"))
+        .and(path("/v1/embeddings"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let result = provider
+        .embeddings_raw(
+            bytes::Bytes::from_static(br#"{"model":"emb","input":"hello"}"#),
+            HashMap::new(),
+        )
+        .await;
+    assert!(matches!(
+        result,
+        Err(crate::EmbeddingError::HttpError {
+            status_code: 500,
+            ..
+        })
+    ));
+}

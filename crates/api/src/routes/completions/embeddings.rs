@@ -274,32 +274,42 @@ pub async fn embeddings(
             let ephemeral_v4 =
                 encryption_headers.is_e2ee_v4() && encryption_headers.key_mode.is_some();
             let embedding_id = if ephemeral_v4 {
-                None
+                inference_providers::v4_receipt_id(&response_bytes).ok()
             } else {
                 inference_providers::extract_json_response_id(&response_bytes)
+            };
+            let release = async |id: &str| {
+                app_state
+                    .attestation_service
+                    .release_chat_signature_pin(id)
+                    .await;
+                app_state.inference_provider_pool.finish_embedding(id).await;
+            };
+            let store = async |id: &str| {
+                let stored = store_provider_signature_before_response(
+                    app_state.attestation_service.clone(),
+                    api_key.signature_owner(),
+                    id.to_owned(),
+                    "embeddings",
+                )
+                .await;
+                app_state.inference_provider_pool.finish_embedding(id).await;
+                stored
             };
             if encryption_headers.is_e2ee_v4() {
                 if let Err(err) =
                     crate::routes::common::require_v4_encrypted_response_bytes(&response_bytes)
                 {
-                    if let Some(ref id) = embedding_id {
-                        app_state
-                            .attestation_service
-                            .release_chat_signature_pin(id)
-                            .await;
+                    if let Some(id) = embedding_id.as_deref() {
+                        release(id).await;
                     }
                     return err.into_response();
                 }
                 if ephemeral_v4 {
-                    let id =
-                        inference_providers::v4_receipt_id(&response_bytes).unwrap_or_default();
-                    stored = store_provider_signature_before_response(
-                        app_state.attestation_service.clone(),
-                        api_key.signature_owner(),
-                        id,
-                        "embeddings",
-                    )
-                    .await;
+                    stored = match embedding_id.as_deref() {
+                        Some(id) => store(id).await,
+                        None => false,
+                    };
                 }
             }
             let prepared = (|| {
@@ -359,28 +369,20 @@ pub async fn embeddings(
                 };
                 Ok((usage_request, usage_ticket))
             })();
+            if !ephemeral_v4 {
+                if let Some(id) = embedding_id.as_deref() {
+                    // Plaintext ML-DSA uses only the gateway receipt under Inference-Id.
+                    if api_key.gateway_profile.is_some() || prepared.is_err() {
+                        release(id).await;
+                    } else {
+                        stored = store(id).await;
+                    }
+                }
+            }
             let (usage_request, usage_ticket) = match prepared {
                 Ok(pair) => pair,
-                Err(response) => {
-                    if let Some(ref id) = embedding_id {
-                        app_state
-                            .attestation_service
-                            .release_chat_signature_pin(id)
-                            .await;
-                    }
-                    return response;
-                }
+                Err(response) => return response,
             };
-
-            if let Some(id) = embedding_id {
-                store_provider_signature_before_response(
-                    app_state.attestation_service.clone(),
-                    api_key.signature_owner(),
-                    id,
-                    "embeddings",
-                )
-                .await;
-            }
 
             if services::usage_sink::record(usage_request, usage_ticket, &model.model_name)
                 .await

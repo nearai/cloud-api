@@ -817,7 +817,7 @@ impl UsageStream {
         let mut parser = std::mem::take(&mut self.parser);
         let guard = self.guard.take();
         let runtime = self.runtime.clone();
-        let _ = self.runtime.spawn(crate::detached::track(async move {
+        drop(self.runtime.spawn(crate::detached::track(async move {
             let mut released = Vec::new();
             let ended = tokio::time::timeout(DISCONNECT_DRAIN_BOUND, async {
                 loop {
@@ -843,7 +843,7 @@ impl UsageStream {
             drop(guard);
             let usage = settle(parser, billing.input_estimate, ended.is_err());
             let _ = billing.spawn(&runtime, usage, StopReason::ClientDisconnect, None);
-        }));
+        })));
     }
 
     /// Upstream EOF: either start the gating usage write for the held

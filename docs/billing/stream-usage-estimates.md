@@ -48,3 +48,32 @@ heuristic for text, thinking, and tool JSON deltas after its last output
 usage snapshot. Reported input and cache counts are preserved. A final
 output usage snapshot remains authoritative, even if the connection closes
 before `message_stop`. Provider errors do not trigger output estimation.
+
+## Native Responses streams
+
+An `openai/` model on `/v1/responses` reports usage only in the terminal
+event. The provider's usage is billed when it arrives. When the client leaves
+before that event, the stream moves, with its concurrency slot and upstream
+connection, to a tracked background task that keeps reading and discards the
+output. It ends at the terminal event, at the end of the upstream stream or
+an upstream error, or after 5 seconds. The slot and the upstream connection
+are released when it ends. Usage seen is billed exactly, with stop reason
+`client_disconnect` and no stored signature.
+
+When no usage was seen, a stream that had started (an event carrying a
+response id arrived) records an estimate: the request's input estimate plus
+the visible output. The visible output is the string `delta` values of
+`*.delta` events at UTF-8 bytes/4, at least 1 token if there was any. The same
+estimate covers an upstream error, a premature end and an unreadable event.
+Usage reported before the cut is billed as reported. A provider failure with
+no usage (`response.failed`, `error`) and a stream with no event before an
+upstream end or error record nothing. A client that leaves before the first
+event is billed the input estimate when the 5 seconds pass with the upstream
+still open, and nothing when the upstream ends or fails first.
+
+The input estimate is computed once from the request as sent upstream. It
+uses the counts of the routing estimate (text at bytes/4, a flat cost per
+inline media part, including media in `function_call_output` and
+`custom_tool_call_output`), as raw tokens without the routing safety factor.
+Replayed `reasoning` input items do not count. Hidden reasoning tokens are not
+visible, so the estimate can be lower than the provider's charge.

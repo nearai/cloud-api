@@ -433,15 +433,13 @@ impl services::inference_provider_pool::ExternalModelsSource for CatalogModels {
         Ok(models
             .iter()
             .filter(|m| m.provider_type != "external")
-            .flat_map(|m| {
-                m.inference_url.as_deref().map_or_else(Vec::new, |url| {
-                    services::inference_provider_pool::expand_inference_endpoints(
-                        &m.model_name,
-                        url,
-                        u32::try_from(m.context_length).ok(),
-                        m.provider_config.as_ref(),
-                    )
-                })
+            .filter_map(|m| {
+                let url = m.inference_url.as_deref()?;
+                Some((
+                    m.model_name.clone(),
+                    url.to_string(),
+                    u32::try_from(m.context_length).ok(),
+                ))
             })
             .collect())
     }
@@ -689,6 +687,35 @@ mod tests {
         check().await;
         tokio::time::sleep(Duration::from_millis(40)).await;
         check().await;
+    }
+
+    /// A row whose stored `provider_config` still carries a `long_context` block
+    /// registers one entry: its `inference_url` with its `context_length`.
+    #[tokio::test]
+    async fn a_stale_long_context_block_registers_one_provider() {
+        use services::inference_provider_pool::ExternalModelsSource;
+        let mut row = remote_json("tiered", 1_048_576);
+        row["inference_url"] = json!("https://base.example");
+        row["provider_config"] = json!({"long_context": {
+            "inference_url": "https://long.example",
+            "max_context_tokens": 1_048_576,
+            "base_max_context_tokens": 262_144
+        }});
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/internal/catalog/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([row])))
+            .mount(&server)
+            .await;
+        let catalog = adapter(&server, Duration::from_secs(30), None);
+        assert_eq!(
+            catalog.fetch_inference_url_models().await.unwrap(),
+            vec![(
+                "tiered".to_string(),
+                "https://base.example".to_string(),
+                Some(1_048_576)
+            )]
+        );
     }
 
     #[tokio::test]

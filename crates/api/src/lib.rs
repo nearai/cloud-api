@@ -211,7 +211,7 @@ pub async fn init_domain_services_with_cloud_platform(
     // reaches all three.
     //
     // The platform API decides every request: the organization's model filter,
-    // concurrency limit and long-context policy come from its answer alone, and a
+    // concurrency limit come from its answer alone, and a
     // request with no platform decision in scope fails and is counted.
     services::request_policy::require_policy(metrics_service.clone());
     let models_service = Arc::new(services::models::ModelsServiceImpl::new(

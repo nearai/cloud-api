@@ -77,8 +77,7 @@ pub struct AuthenticatedApiKey {
     pub api_key: services::workspace::ApiKey,
     pub workspace: services::workspace::Workspace,
     pub organization: services::organization::Organization,
-    /// What the platform API decided for this request (models allowed, concurrency limit,
-    /// long-context policy); `None` when the key was authenticated locally.
+    /// What the platform API decided for this request (models allowed, concurrency limit); `None` when the key was authenticated locally.
     pub policy: Option<Arc<services::request_policy::RequestPolicy>>,
 }
 

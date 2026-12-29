@@ -16,7 +16,7 @@ pub struct Tuning {
     pub affinity_eps: f64,
     /// KV usage at or above which a replica is excluded (`KV_MAX`).
     pub kv_max: f64,
-    /// Load at or above which a replica is a heavy-lane member
+    /// Load at or above which a replica is a lane member
     /// (`LANE_LOAD_TOKENS`).
     pub lane_load_tokens: u64,
     /// Scale on the prompt's cold-prefill cost in the pin-hold test

@@ -84,9 +84,6 @@ pub struct GrantFixture {
     pub api_key_active: bool,
     pub workspace_active: bool,
     pub organization_active: bool,
-    pub long_context_disabled_models: Vec<String>,
-    pub long_context_disabled_all: bool,
-    pub blocked_model_names: Vec<String>,
 }
 
 impl GrantFixture {
@@ -106,9 +103,6 @@ impl GrantFixture {
             api_key_active: true,
             workspace_active: true,
             organization_active: true,
-            long_context_disabled_models: vec![],
-            long_context_disabled_all: false,
-            blocked_model_names: vec![],
         }
     }
 

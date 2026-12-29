@@ -241,7 +241,6 @@ impl Admission {
         match result {
             Ok(AdmitOutcome::Allowed {
                 allowed,
-                long_context_allowed,
                 contract_version,
             }) => {
                 self.count_admit("allowed", None);
@@ -259,7 +258,7 @@ impl Admission {
                         &[],
                     );
                 }
-                let authenticated = authenticated_from_admit(&allowed, long_context_allowed);
+                let authenticated = authenticated_from_admit(&allowed);
                 let mut admission =
                     request_admission(*allowed, request_id, input.family, input.stream);
                 admission.contract_version = contract_version;
@@ -514,11 +513,16 @@ fn refusal(denial: &AdmitDenied, input: &AdmitInput, request_id: Uuid) -> AuthRe
             AuthRejection::of(status, body)
         }
         ErrorCode::ContextLengthExceeded => match denial.context_limit {
-            // The long-context check's own refusal, word for word.
+            // The platform's own refusal, with the limit it reports.
             Some(limit) => AuthRejection::of(
                 StatusCode::BAD_REQUEST,
-                ErrorResponse::from(
-                    services::completions::CompletionError::ContextLengthExceeded { limit },
+                ErrorResponse::with_code(
+                    format!(
+                        "This request needs more context than this model allows for your \
+                         organization (limit: {limit} tokens)."
+                    ),
+                    "invalid_request_error".to_string(),
+                    "context_length_exceeded".to_string(),
                 ),
             ),
             None => AuthRejection::of(
@@ -600,15 +604,11 @@ fn code_label(code: ErrorCode) -> &'static str {
 
 /// The key context of an admitted request, built from the admit answer alone: the
 /// organization, key, workspace and creating user from its identity, the scheduling priority
-/// from its dispatch fields. Model access, concurrency and the long-context limit were
-/// decided by admission, so the policy in scope allows every model. The long-context tier is
-/// allowed unless the answer says it is not (`long_context_allowed`), which drops the tier for
-/// this request. A fallback to another provider is allowed only when the answer's dispatch fields say
-/// the organization allows it; the route's length is not consulted.
-fn authenticated_from_admit(
-    allowed: &AdmitAllowed,
-    long_context_allowed: bool,
-) -> AuthenticatedApiKey {
+/// from its dispatch fields. Model access, concurrency and the context limit were decided by
+/// admission, so the policy in scope allows every model. A fallback to another provider is
+/// allowed only when the answer's dispatch fields say the organization allows it; the route's
+/// length is not consulted.
+fn authenticated_from_admit(allowed: &AdmitAllowed) -> AuthenticatedApiKey {
     use services::organization::{Organization, OrganizationId};
     use services::request_policy::RequestPolicy;
     use services::workspace::{ApiKey, ApiKeyId, Workspace, WorkspaceId};
@@ -622,8 +622,6 @@ fn authenticated_from_admit(
         "fallback_enabled".into(),
         serde_json::json!(allowed.dispatch.fallback_enabled),
     );
-    let mut policy = RequestPolicy::default();
-    policy.long_context.disabled_all = !long_context_allowed;
     AuthenticatedApiKey {
         gateway_profile: None,
         api_key: ApiKey {
@@ -663,7 +661,7 @@ fn authenticated_from_admit(
             created_at: epoch,
             updated_at: epoch,
         },
-        policy: Some(Arc::new(policy)),
+        policy: Some(Arc::new(RequestPolicy::default())),
     }
 }
 
@@ -672,7 +670,7 @@ fn authenticated_from_admit(
 /// local lookup checked), and `None` when an id in the answer is not a UUID.
 fn authenticated_from(grant: Grant) -> Option<Result<AuthenticatedApiKey, AuthRejection>> {
     use services::organization::{Organization, OrganizationId};
-    use services::request_policy::{LongContextPolicy, RequestPolicy};
+    use services::request_policy::RequestPolicy;
     use services::workspace::{ApiKey, ApiKeyId, Workspace, WorkspaceId};
 
     let organization_id = uuid::Uuid::parse_str(&grant.organization_id).ok()?;
@@ -703,11 +701,6 @@ fn authenticated_from(grant: Grant) -> Option<Result<AuthenticatedApiKey, AuthRe
             .allowed_models
             .as_ref()
             .map(|models| Arc::new(models.iter().cloned().collect())),
-        long_context: LongContextPolicy {
-            disabled_models: grant.long_context_disabled_models.iter().cloned().collect(),
-            disabled_all: grant.long_context_disabled_all,
-            blocked_model_names: grant.blocked_model_names.iter().cloned().collect(),
-        },
     };
     Some(Ok(AuthenticatedApiKey {
         gateway_profile: None,

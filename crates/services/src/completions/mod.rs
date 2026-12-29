@@ -1095,137 +1095,6 @@ impl CompletionServiceImpl {
         }
     }
 
-    /// Whether `organization_id` may use the long-context tier of
-    /// `model_name` (canonical), from its access policy alone (cached per
-    /// organization). It does not depend on whether the model has a long tier
-    /// right now: a tier that appears during the request is still covered,
-    /// and the pool enforces the answer only where a tier boundary exists.
-    async fn resolve_long_context_allowed(&self, organization_id: Uuid, model_name: &str) -> bool {
-        // Without a platform decision where one is required the long tier stays closed.
-        self.try_resolve_long_context_allowed(organization_id, model_name)
-            .await
-            .unwrap_or(false)
-    }
-
-    /// [`Self::resolve_long_context_allowed`], with an internal error when the platform
-    /// decides every request and none is in scope.
-    async fn try_resolve_long_context_allowed(
-        &self,
-        _organization_id: Uuid,
-        model_name: &str,
-    ) -> Result<bool, ports::CompletionError> {
-        // The platform's answer for this request, when it carries the policy.
-        if let Some(policy) = crate::request_policy::current_request_policy() {
-            return Ok(policy.long_context.allows(model_name));
-        }
-        if crate::request_policy::policy_missing("long_context") {
-            return Err(ports::CompletionError::InternalError(
-                "No platform decision for this request".to_string(),
-            ));
-        }
-        Ok(true)
-    }
-
-    /// The routing flag for a chat request, or the typed error when the
-    /// request needs more context than its organization may use. Checked
-    /// before a concurrency slot is taken or any provider is called.
-    async fn long_context_routing(
-        &self,
-        organization_id: Uuid,
-        chat_params: &inference_providers::ChatCompletionParams,
-    ) -> Result<bool, ports::CompletionError> {
-        // Accepted gap: an E2EE v4 request is never bounded or refused on context length
-        // by the gateway, which cannot see the plaintext size. The flag returned here
-        // feeds the routing hints, so the pool's tier checks see "allowed" as well.
-        if Self::extra_is_e2ee_v4(&chat_params.extra) {
-            return Ok(true);
-        }
-        let allowed = self
-            .try_resolve_long_context_allowed(organization_id, &chat_params.model)
-            .await?;
-        match self
-            .inference_provider_pool
-            .long_context_limit_exceeded(chat_params, allowed)
-        {
-            None => Ok(allowed),
-            Some(limit) => {
-                // Ids, the model name and numbers only.
-                tracing::info!(
-                    %organization_id,
-                    model = %chat_params.model,
-                    limit,
-                    "Rejected a request above the organization's long-context limit"
-                );
-                let err = ports::CompletionError::ContextLengthExceeded { limit };
-                self.record_error(&err, Some(&chat_params.model));
-                Err(err)
-            }
-        }
-    }
-
-    /// [`ports::CompletionServiceTrait::check_long_context_limit`]: the size
-    /// check of [`Self::long_context_routing`] for a request that is not
-    /// dispatched yet. Builds the size-relevant parameters (messages, tools)
-    /// only for an organization that may not use the model's long tier.
-    async fn check_long_context_limit_impl(
-        &self,
-        request: &ports::CompletionRequest,
-    ) -> Result<(), ports::CompletionError> {
-        // An unknown model or a failed lookup fails here, with dispatch's
-        // error, before the caller's other paid work.
-        let model = self
-            .resolve_request_model(
-                &request.model,
-                crate::models::ModelCaller::Organization(request.organization_id),
-            )
-            .await?;
-        if self
-            .try_resolve_long_context_allowed(request.organization_id, &model.model_name)
-            .await?
-        {
-            return Ok(());
-        }
-        // As dispatch: tool definitions that typed parsing cannot read stay
-        // in `extra`, are forwarded as is, and count toward the size.
-        let mut extra = request.extra.clone();
-        let (tools, _) = Self::extract_tools_from_extra(&mut extra);
-        let params = inference_providers::ChatCompletionParams {
-            placement: Default::default(),
-            request_priority: request.request_priority,
-            model: model.model_name.clone(),
-            messages: Self::prepare_chat_messages(&request.messages),
-            max_tokens: None,
-            temperature: None,
-            top_p: None,
-            stop: None,
-            stream: None,
-            tools,
-            max_completion_tokens: None,
-            n: None,
-            frequency_penalty: None,
-            presence_penalty: None,
-            logit_bias: None,
-            logprobs: None,
-            top_logprobs: None,
-            user: None,
-            seed: None,
-            tool_choice: None,
-            parallel_tool_calls: None,
-            metadata: None,
-            store: None,
-            stream_options: None,
-            service_tier: None,
-            modalities: None,
-            original_request: None,
-            upstream_cache_salt: None,
-            raw_body: None,
-            extra,
-        };
-        self.long_context_routing(request.organization_id, &params)
-            .await
-            .map(|_| ())
-    }
-
     /// Resolve the request's model for `caller`, recording and returning the
     /// request error for an unknown model or a failed lookup.
     async fn resolve_request_model(
@@ -1945,9 +1814,9 @@ impl CompletionServiceImpl {
     fn record_error(&self, error: &ports::CompletionError, model_name: Option<&str>) {
         let error_type = match error {
             ports::CompletionError::InvalidModel(_) => ERROR_TYPE_INVALID_MODEL,
-            ports::CompletionError::InvalidParams(_)
-            | ports::CompletionError::E2eeReplay(_)
-            | ports::CompletionError::ContextLengthExceeded { .. } => ERROR_TYPE_INVALID_PARAMS,
+            ports::CompletionError::InvalidParams(_) | ports::CompletionError::E2eeReplay(_) => {
+                ERROR_TYPE_INVALID_PARAMS
+            }
             ports::CompletionError::RateLimitExceeded(_) => ERROR_TYPE_RATE_LIMIT,
             ports::CompletionError::Admission { .. } => "admission",
             ports::CompletionError::ProviderError { .. } => ERROR_TYPE_INFERENCE_ERROR,
@@ -2160,27 +2029,6 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
             .map(ports::ConcurrentRequestGuard::new)
     }
 
-    async fn long_context_allowed(&self, organization_id: Uuid, model_name: &str) -> bool {
-        self.resolve_long_context_allowed(organization_id, model_name)
-            .await
-    }
-
-    async fn try_long_context_allowed(
-        &self,
-        organization_id: Uuid,
-        model_name: &str,
-    ) -> Result<bool, ports::CompletionError> {
-        self.try_resolve_long_context_allowed(organization_id, model_name)
-            .await
-    }
-
-    async fn check_long_context_limit(
-        &self,
-        request: &ports::CompletionRequest,
-    ) -> Result<(), ports::CompletionError> {
-        self.check_long_context_limit_impl(request).await
-    }
-
     async fn create_chat_completion_stream(
         &self,
         request: ports::CompletionRequest,
@@ -2301,9 +2149,6 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
         if tool_results::match_call_order(&mut chat_params.messages) {
             chat_params.raw_body = None;
         }
-        let long_context_allowed = self
-            .long_context_routing(organization_id, &chat_params)
-            .await?;
 
         let counter = self
             .try_acquire_concurrent_slot(organization_id, model.id, canonical_name)
@@ -2338,8 +2183,6 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
         let routing_hints = super::inference_provider_pool::ChatRoutingHints {
             prefix_hash: Some(compute_prefix_hash(&chat_params.messages)),
             estimated_tokens: Some(estimate_text_input_tokens(&chat_params)),
-            request_priority: chat_params.request_priority,
-            long_context_allowed,
         };
 
         // Get the LLM stream
@@ -2545,9 +2388,6 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
         }
 
         let organization_id = request.organization_id;
-        let long_context_allowed = self
-            .long_context_routing(organization_id, &chat_params)
-            .await?;
         let counter = self
             .try_acquire_concurrent_slot(organization_id, model.id, canonical_name)
             .await?;
@@ -2572,16 +2412,12 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
         );
 
         let provider_start_time = Instant::now();
-        // Read before `chat_params` moves into the call below.
-        let request_priority = chat_params.request_priority;
         let result = self
             .inference_provider_pool
             .chat_completion_with_attribution_and_hints(
                 chat_params,
                 request.body_hash.clone(),
                 super::inference_provider_pool::ChatRoutingHints {
-                    request_priority,
-                    long_context_allowed,
                     ..Default::default()
                 },
             )

@@ -268,7 +268,7 @@ impl<'de> DeserializeSeed<'de> for FieldSeed<'_> {
 }
 
 /// [`requirement`] of a request as its JSON body reads, before any route has parsed it: the
-/// caller's estimate that admission compares with the organization's long-context limit.
+/// caller's estimate that admission compares with the organization's context limit.
 /// It counts what the typed chat estimate counts for a chat request (message text, tool
 /// calls, prior reasoning, tool definitions and choice, a flat cost per media part,
 /// per-message overhead, the encrypted payload of an E2EE v4 body), the title, context and

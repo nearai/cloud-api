@@ -286,7 +286,6 @@ impl AttestationService {
                                         )
                                     })?,
                                     signing_address,
-                                    true,
                                 )
                                 .await
                                 .map_err(|e| AttestationError::ProviderError(e.to_string()));
@@ -302,7 +301,6 @@ impl AttestationService {
                             signing_address,
                             include_tls_fingerprint,
                             provider_filter,
-                            true,
                         )
                         .await
                         .map_err(|e| AttestationError::ProviderError(e.to_string()))

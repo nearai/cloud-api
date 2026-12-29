@@ -33,8 +33,7 @@ pub fn map_domain_error_to_status(error: &CompletionError) -> StatusCode {
     match error {
         CompletionError::InvalidModel(_)
         | CompletionError::InvalidParams(_)
-        | CompletionError::E2eeReplay(_)
-        | CompletionError::ContextLengthExceeded { .. } => StatusCode::BAD_REQUEST,
+        | CompletionError::E2eeReplay(_) => StatusCode::BAD_REQUEST,
         CompletionError::RateLimitExceeded(_) => StatusCode::TOO_MANY_REQUESTS,
         CompletionError::Admission { status_code, .. }
         | CompletionError::ProviderError { status_code, .. } => {

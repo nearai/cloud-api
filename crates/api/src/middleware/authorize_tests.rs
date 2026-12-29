@@ -104,9 +104,6 @@ async fn the_identity_answer_becomes_the_request_identity_and_settings() {
         granted.organization.allowed_models(),
         Some(["m1".to_string()].into_iter().collect())
     );
-    let policy = granted.policy.expect("a policy");
-    assert!(!policy.long_context.allows("x"));
-    assert!(policy.long_context.allows("y"));
 }
 
 #[tokio::test]
@@ -448,11 +445,10 @@ fn allowed(candidates: usize) -> AdmitAllowed {
 }
 
 /// The key context of an admitted request comes from the answer alone: ids from its identity,
-/// the priority from its dispatch fields, and a policy that leaves model access and the
-/// long-context tier to admission.
+/// the priority from its dispatch fields, and a policy that leaves model access to admission.
 #[test]
 fn an_admitted_key_context_comes_from_the_answer_alone() {
-    let one = authenticated_from_admit(&allowed(1), true);
+    let one = authenticated_from_admit(&allowed(1));
     assert_eq!(one.organization.id.0.to_string(), ORG);
     assert_eq!(one.workspace.organization_id.0.to_string(), ORG);
     assert_eq!(one.api_key.id.0, KEY);
@@ -464,26 +460,16 @@ fn an_admitted_key_context_comes_from_the_answer_alone() {
     assert!(!one.organization.fallback_enabled(), "no fallback flag");
     let policy = one.policy.expect("a policy");
     assert_eq!(policy.allowed_models, None);
-    assert!(
-        policy.long_context.allows("m"),
-        "admission decides the limit"
-    );
-
-    // The long-context tier is dropped for the request only when the answer says so.
-    let restricted = authenticated_from_admit(&allowed(1), false)
-        .policy
-        .expect("a policy");
-    assert!(!restricted.long_context.allows("m"));
 
     // The permission is the answer's flag, not the route's length.
     let mut with_flag = allowed(1);
     with_flag.dispatch.fallback_enabled = true;
-    assert!(authenticated_from_admit(&with_flag, true)
+    assert!(authenticated_from_admit(&with_flag)
         .organization
         .fallback_enabled());
     let mut two_without = allowed(2);
     two_without.dispatch.fallback_enabled = false;
-    assert!(!authenticated_from_admit(&two_without, true)
+    assert!(!authenticated_from_admit(&two_without)
         .organization
         .fallback_enabled());
 }

@@ -121,7 +121,7 @@ pub struct AdmitInput {
     pub input_bytes: u64,
     pub max_tokens: Option<u32>,
     /// The tokens the request needs from the context window, estimated from the body as the
-    /// long-context check estimated it (`body_requirement`). `None` for an E2EE v4 envelope.
+    /// platform's context check estimates it (`body_requirement`). `None` for an E2EE v4 envelope.
     pub input_tokens_est: Option<u64>,
     /// Whether the body asked for a streamed response (`"stream": true`). Read only to say
     /// where a cancelled request was; it changes nothing the request does.

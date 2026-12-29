@@ -29,6 +29,9 @@ pub mod report_data;
 #[cfg(test)]
 mod report_tests;
 mod service_trait;
+mod signature_recovery;
+#[cfg(test)]
+mod signature_recovery_tests;
 pub mod snp;
 pub mod tinfoil;
 #[cfg(test)]
@@ -98,4 +101,6 @@ pub struct AttestationService {
     /// defeat the freshness/replay guarantee.
     report_cache:
         Option<moka::future::Cache<report::ReportCacheKey, Arc<models::AttestationReport>>>,
+    /// Bounds the background signature recoveries running at once.
+    signature_recovery: Arc<tokio::sync::Semaphore>,
 }

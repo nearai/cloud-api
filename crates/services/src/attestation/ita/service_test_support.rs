@@ -96,6 +96,7 @@ pub(super) fn service_with_collectors(
         gateway_quote_collector: Arc::new(gateway_collector),
         model_attestation_collector: Arc::new(model_collector),
         report_cache: None,
+        signature_recovery: crate::attestation::signature_recovery::new_limit(),
     }
 }
 

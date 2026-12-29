@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 const IMAGE: &str = "Qwen/Qwen-Image-2512";
+const EMBEDDING: &str = "Qwen/Qwen3-Embedding-0.6B";
 const PRIVACY: &str = "openai/privacy-filter";
 const DECISIONS: &str = "typesafe/signature-sync";
 const WRITE_OUTCOME: &str = "cloud_api.usage_sink.signature_write_outcome";
@@ -31,6 +32,7 @@ async fn stack_with(client: CpClientConfig) -> Stack {
         models: vec![
             CatalogModelFixture::listed(MODEL, QWEN_INPUT_COST, QWEN_OUTPUT_COST),
             CatalogModelFixture::listed(IMAGE, 0, 0),
+            CatalogModelFixture::listed(EMBEDDING, 1_000, 0),
             CatalogModelFixture::listed(PRIVACY, 1_000_000, 0),
             CatalogModelFixture::listed(DECISIONS, 3, 2).output_modalities(&["decisions"]),
         ],
@@ -128,6 +130,12 @@ fn routes() -> Vec<Route> {
             path: "/v1/responses",
             body: json!({"model": MODEL, "input": "Hi", "stream": true, "max_output_tokens": 10}),
             writes: 2,
+        },
+        Route {
+            name: "embeddings",
+            path: "/v1/embeddings",
+            body: json!({"model": EMBEDDING, "input": "Hello"}),
+            writes: 1,
         },
         Route {
             name: "images",
@@ -723,7 +731,7 @@ async fn plaintext_pq_receipts_cover_the_public_bytes_on_every_supported_route()
         let mut cases = routes();
         cases.retain(|route| route.name != "systemone");
         for case in crate::usage_routes::cases() {
-            if matches!(case.name, "score" | "rerank" | "embeddings") {
+            if matches!(case.name, "score" | "rerank") {
                 cases.push(Route {
                     name: case.name,
                     path: case.path,
@@ -977,4 +985,288 @@ async fn pq_access_uses_the_authenticated_organization() {
         "ml-dsa-87",
     )
     .await;
+}
+
+#[tokio::test]
+async fn embeddings_without_id_or_with_e2ee_v4_id_and_zero_usage_pin_release() {
+    const UNSIGNED: &str = "Qwen/Qwen3-Embedding-Unsigned";
+    const BLANK: &str = "Qwen/Qwen3-Embedding-Blank";
+    const NON_STRING: &str = "Qwen/Qwen3-Embedding-NonString";
+    const V4: &str = "Qwen/Qwen3-Embedding-V4";
+    const ZERO: &str = "Qwen/Qwen3-Embedding-Zero";
+    const MOCK_SIGNING_KEY: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    let stack = Stack::start_with(StackOptions {
+        models: vec![
+            CatalogModelFixture::listed(UNSIGNED, 1_000, 0),
+            CatalogModelFixture::listed(BLANK, 1_000, 0),
+            CatalogModelFixture::listed(NON_STRING, 1_000, 0),
+            CatalogModelFixture::listed(V4, 1_000, 0),
+            CatalogModelFixture::listed(ZERO, 1_000, 0),
+        ],
+        ..StackOptions::default()
+    })
+    .await;
+    let (key, _) = stack.tenant("emb-cases").await;
+
+    let register = |model: &str, provider: Arc<MockProvider>| {
+        let pool = stack.pool.clone();
+        let model = model.to_string();
+        async move {
+            provider.use_provider_tee_signatures();
+            pool.register_provider(
+                model,
+                provider as Arc<dyn inference_providers::InferenceProvider + Send + Sync>,
+            )
+            .await;
+        }
+    };
+
+    let unsigned = Arc::new(MockProvider::new_accept_all().with_embeddings_raw_handler(|_| {
+        json!({"object": "list", "data": [], "model": UNSIGNED, "usage": {"prompt_tokens": 3, "total_tokens": 3}})
+    }));
+    let blank = Arc::new(MockProvider::new_accept_all().with_embeddings_raw_handler(|_| {
+        json!({"id": "   ", "object": "list", "data": [], "model": BLANK, "usage": {"prompt_tokens": 3, "total_tokens": 3}})
+    }));
+    let non_string = Arc::new(MockProvider::new_accept_all().with_embeddings_raw_handler(|_| {
+        json!({"id": 42, "object": "list", "data": [], "model": NON_STRING, "usage": {"prompt_tokens": 3, "total_tokens": 3}})
+    }));
+    let v4 = Arc::new(MockProvider::new_accept_all().with_embeddings_raw_handler(|_| {
+        json!({"id": "emb-v4-1", "object": "list", "model": V4, "encrypted_response": "deadbeef", "usage": {"prompt_tokens": 4, "total_tokens": 4}})
+    }));
+    let zero = Arc::new(MockProvider::new_accept_all().with_embeddings_raw_handler(|_| {
+        json!({"id": "emb-zero-1", "object": "list", "data": [], "model": ZERO, "usage": {"prompt_tokens": 0, "total_tokens": 0}})
+    }));
+    register(UNSIGNED, unsigned).await;
+    register(BLANK, blank).await;
+    register(NON_STRING, non_string).await;
+    register(V4, v4).await;
+    register(ZERO, zero.clone()).await;
+
+    for model in [UNSIGNED, BLANK, NON_STRING] {
+        let mark = stack.cp.mark().await;
+        let response = stack
+            .admitted_once(stack.post(
+                &key,
+                "/v1/embeddings",
+                json!({"model": model, "input": "hi"}),
+            ))
+            .await;
+        assert_eq!(response.status_code(), 200, "{model}: {}", response.text());
+        let writes: Vec<String> = stack
+            .cp
+            .outbound_since(mark)
+            .await
+            .into_iter()
+            .filter(|call| call.starts_with("PUT"))
+            .collect();
+        assert!(
+            writes.is_empty(),
+            "{model}: expected no signature writes, got {writes:?}"
+        );
+    }
+
+    let mark = stack.cp.mark().await;
+    let v4_resp = stack
+        .admitted_once(
+            stack
+                .post(
+                    &key,
+                    "/v1/embeddings",
+                    json!({"model": V4, "encrypted_request": "ab".repeat(32)}),
+                )
+                .add_header("x-encryption-version", "4")
+                .add_header("x-signing-algo", "ecdsa")
+                .add_header("x-client-pub-key", "04".repeat(65))
+                .add_header("x-model-pub-key", MOCK_SIGNING_KEY),
+        )
+        .await;
+    assert_eq!(v4_resp.status_code(), 200, "v4: {}", v4_resp.text());
+    let v4_body: Value = v4_resp.json();
+    let v4_id = v4_body["id"].as_str().expect("v4 embedding response id");
+    assert!(stack.pool.get_provider_by_chat_id(v4_id).await.is_none());
+    let sig = read_signature(&stack, &key, v4_id, "ed25519").await;
+    assert_eq!(sig["signing_algo"], "ed25519");
+    let v4_writes: Vec<String> = stack
+        .cp
+        .outbound_since(mark)
+        .await
+        .into_iter()
+        .filter(|call| call.starts_with("PUT"))
+        .collect();
+    assert_eq!(v4_writes.len(), 1, "v4: {v4_writes:?}");
+
+    let mark = stack.cp.mark().await;
+    let zero_resp = stack
+        .admitted_once(stack.post(
+            &key,
+            "/v1/embeddings",
+            json!({"model": ZERO, "input": "hi"}),
+        ))
+        .await;
+    assert_eq!(zero_resp.status_code(), 502, "zero: {}", zero_resp.text());
+    assert_eq!(zero.unpinned_chat_ids(), vec!["emb-zero-1".to_string()]);
+    assert!(stack
+        .pool
+        .get_provider_by_chat_id("emb-zero-1")
+        .await
+        .is_none());
+    let zero_writes: Vec<String> = stack
+        .cp
+        .outbound_since(mark)
+        .await
+        .into_iter()
+        .filter(|call| call.starts_with("PUT"))
+        .collect();
+    assert!(
+        zero_writes.is_empty(),
+        "zero: expected no signature writes, got {zero_writes:?}"
+    );
+}
+
+#[tokio::test]
+async fn plaintext_ml_dsa_embeddings_only_write_the_gateway_receipt() {
+    use wiremock::{
+        matchers::{method, path},
+        Mock, ResponseTemplate,
+    };
+    let stack = stack_with(CpClientConfig {
+        breaker_failures: 2,
+        ..CpClientConfig::default()
+    })
+    .await;
+    let (key, _) = stack.tenant("embedding-gateway").await;
+    // A provider write and retry would open the shared breaker before the gateway write.
+    stack
+        .cp
+        .mount(
+            Mock::given(method("PUT"))
+                .and(path("/v1/internal/chat-signatures"))
+                .and(|request: &wiremock::Request| {
+                    String::from_utf8_lossy(&request.body).contains("ed25519")
+                })
+                .respond_with(ResponseTemplate::new(503))
+                .with_priority(1),
+        )
+        .await;
+    let response = stack
+        .admitted_once(
+            stack
+                .post(
+                    &key,
+                    "/v1/embeddings",
+                    json!({"model": EMBEDDING, "input": "Hello"}),
+                )
+                .add_header("x-signing-algo", "ml-dsa-65"),
+        )
+        .await;
+    assert_eq!(response.status_code(), 200);
+    assert!(response.maybe_header("x-receipt-status").is_none());
+    let id = first_id(&response.text());
+    assert_eq!(stack.provider.unpinned_chat_ids(), vec![id.clone()]);
+    assert!(stack.pool.get_provider_by_chat_id(&id).await.is_none());
+    assert!(!stack
+        .provider
+        .tracing_calls()
+        .iter()
+        .any(|call| call.operation == "get_signature"));
+    let inference_id = response.header("inference-id");
+    let receipt = read_signature(&stack, &key, inference_id.to_str().unwrap(), "ml-dsa-65").await;
+    assert_eq!(receipt["signature_kind"], "gateway");
+    stack.published_exactly(1).await;
+    assert_eq!(
+        stack
+            .cp
+            .calls("PUT", "/v1/internal/chat-signatures")
+            .await
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn embeddings_release_providers_and_remember_unsupported_signatures() {
+    let stack = crate::usage_routes::stack().await;
+    let (key, _) = stack.tenant("embedding-lifetime").await;
+    for supports in [true, false] {
+        let provider =
+            Arc::new(MockProvider::new_accept_all().with_chat_signature_support(supports));
+        provider.use_provider_tee_signatures();
+        stack
+            .pool
+            .register_provider(EMBEDDING.to_owned(), provider.clone())
+            .await;
+        let response = stack
+            .post_once(
+                &key,
+                "/v1/embeddings",
+                json!({"model": EMBEDDING, "input": "Hello"}),
+            )
+            .await;
+        assert_eq!(response.status_code(), 200);
+        let id = first_id(&response.text());
+        assert_eq!(provider.unpinned_chat_ids(), vec![id.clone()]);
+        assert!(stack.pool.get_provider_by_chat_id(&id).await.is_none());
+        let signature = read_signature(&stack, &key, &id, "ed25519").await;
+        if supports {
+            assert_eq!(signature["signing_algo"], "ed25519");
+        } else {
+            assert_eq!(signature["error_code"], "SIGNATURE_UNSUPPORTED");
+        }
+    }
+}
+
+#[tokio::test]
+async fn embeddings_only_fetch_signatures_for_storable_receipt_ids() {
+    let stack = crate::usage_routes::stack().await;
+    let (key, _) = stack.tenant("embedding-receipt-ids").await;
+    let cases = [
+        ("!".to_owned(), true),
+        ("x".repeat(255), true),
+        ("x".repeat(256), false),
+        ("emb one".to_owned(), false),
+        ("emb\tone".to_owned(), false),
+        ("emb-é".to_owned(), false),
+    ];
+    for (id, valid) in &cases {
+        let body = json!({"id": id, "object": "list", "data": [], "usage": {"total_tokens": 3}});
+        let bytes = serde_json::to_vec(&body).unwrap();
+        let provider = Arc::new(
+            MockProvider::new_accept_all().with_embeddings_raw_handler(move |_| body.clone()),
+        );
+        provider.use_provider_tee_signatures();
+        stack
+            .pool
+            .register_provider(EMBEDDING.to_owned(), provider.clone())
+            .await;
+        let mark = stack.cp.mark().await;
+        let response = stack
+            .post_once(
+                &key,
+                "/v1/embeddings",
+                json!({"model": EMBEDDING, "input": "Hello"}),
+            )
+            .await;
+        assert_eq!(response.status_code(), 200);
+        assert_eq!(response.as_bytes().as_ref(), bytes.as_slice());
+        let fetches = provider
+            .tracing_calls()
+            .iter()
+            .filter(|call| call.operation == "get_signature")
+            .count();
+        let writes = stack
+            .cp
+            .outbound_since(mark)
+            .await
+            .iter()
+            .filter(|call| call.starts_with("PUT"))
+            .count();
+        assert_eq!(fetches, if *valid { 2 } else { 0 }, "id={id:?}");
+        assert_eq!(writes, usize::from(*valid), "id={id:?}");
+        assert_eq!(provider.unpinned_chat_ids().len(), usize::from(*valid));
+        assert!(stack.pool.get_provider_by_chat_id(id).await.is_none());
+    }
+    for record in stack.published_exactly(cases.len()).await {
+        assert_eq!(crate::records::qty(&record, "input_tokens"), Some(3));
+    }
 }

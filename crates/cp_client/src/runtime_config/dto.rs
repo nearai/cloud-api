@@ -31,7 +31,7 @@ mod bootstrap {
 pub struct RuntimeConfigDoc {
     /// Revision of the document, for logs and metrics. Not interpreted.
     pub version: u64,
-    /// Setting values by key (`attested_3p`, `tinfoil_trust`), each the same JSON the
+    /// Setting values by key (`attested_3p`, `tinfoil_trust`, `attested_3p_pins`), each the same JSON the
     /// owner of the key parses. Required, and every registered key must have an entry in
     /// the shape its owner reads (an empty entry is the key's defaults, stated): an answer
     /// that lacks the section, a key or the shape is refused, so a cloud-platform fault
@@ -192,6 +192,7 @@ mod tests {
         assert_eq!(doc.version, 17);
         assert_eq!(doc.settings["attested_3p"]["disabled_sources"][0], "chutes");
         assert!(doc.settings.contains_key("tinfoil_trust"));
+        assert!(doc.settings["attested_3p_pins"]["chutes"]["families"].is_array());
         let tunables = doc.check().unwrap();
         // The fixture states each tunable at its bootstrap default.
         assert_eq!(tunables, ClientTunables::default());

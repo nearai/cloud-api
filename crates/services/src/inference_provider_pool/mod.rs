@@ -50,7 +50,7 @@ use inference_providers::spki_verifier::{
 };
 use inference_providers::{
     is_client_audio_input_status,
-    models::{AttestationError, CompletionError, RequestPriority},
+    models::{AttestationError, CompletionError},
     AnthropicRawError, AnthropicRawRequest, AudioTranscriptionError, AudioTranscriptionParams,
     AudioTranscriptionResponse, ChatCompletionParams, ExternalProvider, ExternalProviderConfig,
     ImageEditError, ImageEditParams, ImageEditResponseWithBytes, ImageGenerationError,
@@ -69,10 +69,10 @@ use tracing::{debug, info, warn};
 mod context_routing;
 pub(crate) use context_routing::estimate_input_with;
 mod body_size;
-pub use body_size::{body_requirement, CountedField, RequirementCounter};
-pub use context_routing::expand_inference_endpoints;
-mod long_context_gate;
-pub use long_context_gate::limit_message as long_context_limit_message;
+pub use body_size::{
+    body_input_tokens, body_requirement, CountedField, RemoteDocuments, RequirementCounter,
+    HEAD_SCALAR_KEYS,
+};
 
 #[cfg(test)]
 mod attestation_tests;
@@ -80,8 +80,6 @@ mod attestation_tests;
 mod channel_binding_tests;
 #[cfg(test)]
 mod chutes_routing_tests;
-#[cfg(test)]
-mod long_context_gate_tests;
 #[cfg(test)]
 mod privacy_classify_tests;
 
@@ -367,6 +365,7 @@ struct ProviderLatencyState {
 }
 
 /// Routing hints derived from the request content to guide provider selection.
+#[derive(Default)]
 pub struct ChatRoutingHints {
     /// Consistent hash of the first PREFIX_HASH_MESSAGES messages for KV-cache routing.
     /// When set, provider selection within the leading tier uses this hash instead of
@@ -380,34 +379,6 @@ pub struct ChatRoutingHints {
     /// `refine_context_requirement`). Providers whose max_context_tokens <
     /// this value are sorted after capable providers.
     pub estimated_tokens: Option<u32>,
-    /// The requesting organization's scheduler priority
-    /// (`organizations.request_priority`; negative = deprioritized). Defaults
-    /// to `0`, today's behavior. Below `0`, the provider-attempt retry loop
-    /// (`retry_with_fallback_caps`) pins the request to the single NEAR
-    /// context tier its estimated size selects — see
-    /// `context_routing::pin_near_tier_for_low_priority` — so a saturated
-    /// tier's RETRYABLE error (5xx/timeout/queue-full) surfaces to the
-    /// client instead of spilling onto the other NEAR tier. The existing
-    /// context-length-400 fall-through to a larger declared NEAR sibling is
-    /// unaffected by the pin (see `context_routing` module docs).
-    pub request_priority: RequestPriority,
-    /// Whether the requesting organization may use the model's long-context
-    /// tier. Defaults to `true`, today's behavior. When `false` and the model
-    /// has a long tier, a request above the base tier is rejected before any
-    /// provider call and the long tier is never a candidate (see
-    /// `long_context_gate`).
-    pub long_context_allowed: bool,
-}
-
-impl Default for ChatRoutingHints {
-    fn default() -> Self {
-        Self {
-            prefix_hash: None,
-            estimated_tokens: None,
-            request_priority: 0,
-            long_context_allowed: true,
-        }
-    }
 }
 
 /// Callback for reporting observed TTFT (ms) back to the pool for future routing.
@@ -601,11 +572,10 @@ struct DiscoveryOutcome {
     /// counted in `failed_calls`, which only covers transport-layer failures.
     verify_failures: usize,
     /// True when this cycle achieved complete coverage of every healthy
-    /// backend (no failures, every index produced a verified fingerprint,
-    /// no duplicate fingerprints across indices) and the pin set was
-    /// REPLACED rather than augmented. Lets a backend that went unhealthy
-    /// or had its cert rotated drop out of the pin set within one refresh
-    /// interval. `false` on any partial cycle to avoid evicting fingerprints
+    /// backend (no failures, every probe verified and channel-bound)
+    /// and the pin set was REPLACED rather than augmented. Lets a backend that
+    /// went unhealthy or had its cert rotated drop out of the pin set within
+    /// one refresh interval. `false` on any partial cycle to avoid evicting fingerprints
     /// we just couldn't reconfirm.
     replaced_state: bool,
 }
@@ -1000,14 +970,22 @@ struct PinUpdate {
 /// Apply this cycle's verified fingerprint set to the shared pin state.
 ///
 /// Rule: replace the pin set with `verified` iff this cycle achieved
-/// **complete coverage** — every healthy backend produced exactly one
-/// verified fingerprint and no failures occurred. Otherwise additively
-/// merge (only grow). This is what lets a backend that just went unhealthy
-/// drop out of the pin set within one refresh interval, without false
-/// evictions on transient per-call hiccups.
+/// **complete coverage** — every probe (`backend_count * ALGOS.len()`)
+/// verified on a connection presenting the attested certificate and no
+/// failures occurred. Instances may share a certificate, so distinct
+/// fingerprints are not counted. A backend serving a different certificate
+/// than it attests may still need its old pin, so it blocks eviction. Otherwise
+/// additively merge (only grow). This is what lets a backend that just went
+/// unhealthy drop out of the pin set within one refresh interval, without
+/// false evictions on transient per-call hiccups.
+///
+/// If the backend list changes mid-cycle, two indices can reach one backend
+/// and a live backend can lose its pin. That is accepted: a request to it
+/// repeats attestation and pins it again.
 fn apply_pin_update(
     state: &Arc<std::sync::RwLock<FingerprintState>>,
     verified: &HashSet<String>,
+    probe_bindings: &[ChannelBinding],
     backend_count: usize,
     failed_calls: usize,
     verify_failures: usize,
@@ -1015,7 +993,8 @@ fn apply_pin_update(
     let complete_coverage = backend_count > 0
         && failed_calls == 0
         && verify_failures == 0
-        && verified.len() == backend_count;
+        && probe_bindings.len() == backend_count * ALGOS.len()
+        && probe_bindings.iter().all(|b| *b == ChannelBinding::Match);
 
     let mut state = state.write().unwrap_or_else(|e| e.into_inner());
     let before: HashSet<String> = match &*state {
@@ -1076,7 +1055,7 @@ struct PoolPlacement {
     password: String,
     /// Where the placement Valkey is (config, not secret).
     endpoint: inference_providers::placement_io::ValkeyEndpoint,
-    /// Keys each tier's placer's follow pins (see `Placer::new`).
+    /// Keys the placers' follow pins (see `Placer::new`).
     pin_secret: [u8; 32],
     /// Keys request affinity in the completion service. Derived here, once,
     /// with the pin secret, so the two can never disagree.
@@ -1096,6 +1075,8 @@ pub struct InferenceProviderPool {
     load_balancer_index: Arc<std::sync::RwLock<HashMap<String, usize>>>,
     /// Map of chat_id -> provider for sticky routing
     chat_id_mapping: Arc<RwLock<HashMap<String, Arc<InferenceProviderTrait>>>>,
+    /// Keep only the capability result for recent unsigned embeddings, never the provider.
+    unsigned_embeddings: moka::future::Cache<String, ()>,
     /// Background task handle for periodic provider refresh from database
     refresh_task_handle: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     /// Builds attested third-party providers from catalog rows (set once at startup).
@@ -1162,12 +1143,6 @@ pub struct InferenceProviderPool {
     /// `attested_3p`). Chat routing and attestation reports skip them. Empty here; the
     /// runtime settings seed it closed until the first served value is applied.
     attested_3p_disabled: Arc<arc_swap::ArcSwap<inference_providers::DisabledSources>>,
-    /// Configured long-context tier boundary (base capacity) per model, from
-    /// the catalog's `long_context` expansion (see `long_context_gate`).
-    /// Written only while holding the `provider_mappings` write lock, together
-    /// with the providers it describes, so a reader holding the read lock sees
-    /// a boundary and providers from the same load.
-    long_context_boundaries: Arc<std::sync::RwLock<HashMap<String, u32>>>,
 }
 
 /// Backend verifier that creates verified reqwest clients by connecting to a backend,
@@ -1525,6 +1500,10 @@ impl InferenceProviderPool {
             external_configs,
             load_balancer_index: Arc::new(std::sync::RwLock::new(HashMap::new())),
             chat_id_mapping: Arc::new(RwLock::new(HashMap::new())),
+            unsigned_embeddings: moka::future::Cache::builder()
+                .max_capacity(8192)
+                .time_to_live(Duration::from_secs(300))
+                .build(),
             refresh_task_handle: Arc::new(Mutex::new(None)),
             attested_3p_reconciler: Arc::new(std::sync::OnceLock::new()),
             external_provider_reload_generation: Arc::new(Mutex::new(0)),
@@ -1544,7 +1523,6 @@ impl InferenceProviderPool {
             attested_3p_disabled: Arc::new(arc_swap::ArcSwap::from_pointee(
                 inference_providers::DisabledSources::default(),
             )),
-            long_context_boundaries: Arc::new(std::sync::RwLock::new(HashMap::new())),
         }
     }
 
@@ -1605,14 +1583,11 @@ impl InferenceProviderPool {
         self.placement.get().map(|p| p.affinity_secret)
     }
 
-    /// A new handle set (own `PlacementIo`, host map and `tier` placer) for
+    /// A new handle set (own `PlacementIo`, host map and placer) for
     /// one provider, or `None` when placement is not configured. Starts
     /// background tasks, so call it only for a provider that will install
     /// the handles.
-    fn placement_handles(
-        &self,
-        tier: placement::policy::Tier,
-    ) -> Option<inference_providers::placement_io::PlacementHandles> {
+    fn placement_handles(&self) -> Option<inference_providers::placement_io::PlacementHandles> {
         let install = self.placement.get()?;
         let metrics: Arc<dyn crate::metrics::MetricsServiceTrait> = self
             .metrics_service
@@ -1624,40 +1599,10 @@ impl InferenceProviderPool {
             &install.endpoint,
             Arc::new(placement::decision::Placer::with_tuning(
                 install.pin_secret,
-                tier,
                 self.placement_tuning.clone(),
             )),
             metrics,
         ))
-    }
-
-    /// The `(model, inference_url)` entries that get smart placement, with
-    /// each entry's tier: every entry of every model. There is no model
-    /// allow-list: a Fleet whose hosts publish no replica frames keeps an
-    /// empty snapshot, its reader issues no Valkey reads, and its requests
-    /// take the legacy path. An entry is `Long` when its declared capacity
-    /// is above the model's `context_routing::base_capacity`, the same
-    /// boundary that makes a request heavy, and `Base` otherwise. The tier
-    /// comes from capacities, not entry order, so heavy and `Long` cannot
-    /// disagree (with 3+ capacities every tier above base is `Long`).
-    fn placement_targets(
-        models: &[(String, String, Option<u32>)],
-    ) -> HashMap<(String, String), placement::policy::Tier> {
-        let mut caps: HashMap<&str, Vec<Option<u32>>> = HashMap::new();
-        for (model, _, cap) in models {
-            caps.entry(model.as_str()).or_default().push(*cap);
-        }
-        models
-            .iter()
-            .map(|(model, url, cap)| {
-                let base = context_routing::base_capacity(caps[model.as_str()].iter().copied());
-                let tier = match (base, cap) {
-                    (Some(base), Some(cap)) if *cap > base => placement::policy::Tier::Long,
-                    _ => placement::policy::Tier::Base,
-                };
-                ((model.clone(), url.clone()), tier)
-            })
-            .collect()
     }
 
     /// Attach a metrics sink for tiered-routing/fallback visibility. Set once
@@ -2212,13 +2157,13 @@ impl InferenceProviderPool {
     /// cycle. This is necessary because backends under different KMS roots
     /// return different keys for the same model and algo.
     ///
-    /// Rapid eviction: when every healthy backend's distinct fingerprint was
-    /// verified and no probe failed, the pin set is REPLACED with the observed
-    /// set — a backend that just went unhealthy or had its cert rotated is
-    /// dropped from the pin set within one refresh interval. On partial
-    /// coverage (any failure, or fewer distinct fingerprints than the reported
-    /// healthy count) we fall back to additive merging so a transient hiccup
-    /// doesn't evict verified fingerprints we just couldn't reconfirm.
+    /// Rapid eviction: when every probe of every healthy backend verified and
+    /// was channel-bound, the pin set is REPLACED with the observed set — a
+    /// backend that just went unhealthy or had its cert rotated is dropped
+    /// from the pin set within one refresh interval. On partial coverage (any
+    /// failed or unbound probe, or fewer verified probes than the reported
+    /// healthy count requires) we fall back to additive merging so a transient hiccup doesn't evict verified
+    /// fingerprints we just couldn't reconfirm.
     ///
     /// The caller owns the `fingerprint_state` Arc and decides when to
     /// transition it to `Blocked` (e.g., when `outcome.total_pinned == 0`
@@ -2639,6 +2584,7 @@ impl InferenceProviderPool {
         let mut backend_probes = Vec::new();
         let mut verified_this_round: HashSet<String> = HashSet::new();
         let mut observed_fingerprints: Vec<String> = Vec::new();
+        let mut probe_bindings: Vec<ChannelBinding> = Vec::new();
         let mut verify_failures = 0usize;
 
         for r in results {
@@ -2672,6 +2618,7 @@ impl InferenceProviderPool {
                         CHANNEL_BINDING_PATH_DISCOVERY,
                         binding,
                     );
+                    probe_bindings.push(binding);
                     if binding != ChannelBinding::Match {
                         let (observed, attested) = channel_binding_log_fields(
                             &observed_fingerprint,
@@ -2733,6 +2680,7 @@ impl InferenceProviderPool {
         let update = apply_pin_update(
             &fingerprint_state,
             &verified_this_round,
+            &probe_bindings,
             backend_count,
             failed_calls,
             verify_failures,
@@ -2794,6 +2742,26 @@ impl InferenceProviderPool {
         tracing::debug!("Stored chat_id mapping: {}", chat_id);
     }
 
+    /// Called after the embedding signature fetch or explicit unpin. A later
+    /// signature miss only needs to know whether the provider supported signing.
+    pub async fn finish_embedding(&self, id: &str) {
+        let provider = self.chat_id_mapping.write().await.remove(id);
+        if let Some(provider) = provider {
+            if !provider.supports_chat_signatures() {
+                self.unsigned_embeddings.insert(id.to_owned(), ()).await;
+            } else {
+                self.unsigned_embeddings.invalidate(id).await;
+            }
+        }
+    }
+
+    pub(crate) async fn serving_provider_lacks_signatures(&self, id: &str) -> bool {
+        match self.get_provider_by_chat_id(id).await {
+            Some(provider) => !provider.supports_chat_signatures(),
+            None => self.unsigned_embeddings.contains_key(id),
+        }
+    }
+
     /// Lookup provider by chat_id
     pub async fn get_provider_by_chat_id(
         &self,
@@ -2838,13 +2806,6 @@ impl InferenceProviderPool {
 
         // Get providers by model_id first
         let model_providers = mappings.model_to_providers.get(model_id)?.clone();
-        // Drop the long-context tier from the model's whole provider set,
-        // before the signing-key filter below: a pinned key must not reach it.
-        let model_providers = if hints.long_context_allowed {
-            model_providers
-        } else {
-            self.drop_long_context_tier(model_id, model_providers)
-        };
 
         // Filter by model_pub_key if provided
         let providers = if let Some(pub_key) = model_pub_key {
@@ -2934,7 +2895,8 @@ impl InferenceProviderPool {
                 inference_providers::ProviderTier::NonAttested => 2,
             }
         }
-        // (context_overflow, demoted, tier_rank, latency_demoted): prefer capable, healthy, NEAR, fast.
+        // (context_overflow, demoted, tier_rank, latency_demoted, capacity_rank, source_rank):
+        // prefer capable, healthy, NEAR, fast, best-fit window.
         let (mut ordered, group_len) = {
             let counts = self
                 .provider_failure_counts
@@ -2962,21 +2924,17 @@ impl InferenceProviderPool {
             }
 
             // Sort key: (context_overflow, hard_demoted, tier_rank, latency_demoted,
-            // capacity_rank, source_rank). Lower = preferred. Tier ranks above latency so backups
-            // stay backups: a slow-but-healthy NEAR still leads an attested fallback,
-            // while a slow replica still sheds to faster siblings of its own tier.
-            // The trailing capacity rank makes
-            // ordering BEST-FIT within an otherwise-equal group: for a model with
-            // two NEAR tiers (e.g. glm-5.2's 262k fleet + single-host 1M tier),
-            // short requests prefer the smaller/plentiful fleet instead of
-            // round-robining onto the long-context host, which stays their
-            // retryable-5xx failover and the primary home for oversized requests
-            // (whose context_overflow flag sorts the small fleet last). Inside the
-            // OVERFLOW group the rank inverts to biggest-capacity-first: when the
-            // (over-)estimate exceeds every declared window, the provider closest
-            // to fitting — which may well serve the real, smaller request — must
-            // be tried before a guaranteed-400 small fleet. Models whose providers
-            // all share one capacity (or declare none) order exactly as before.
+            // capacity_rank, source_rank). Lower = preferred. Tier ranks above latency
+            // so backups stay backups: a slow-but-healthy NEAR still leads an attested
+            // fallback, while a slow replica still sheds to faster siblings of its own
+            // tier. The trailing capacity rank orders BEST-FIT within an otherwise-equal
+            // group: providers of one trust tier that declare different windows (an
+            // attested third-party fallback next to another, say) are tried smallest
+            // sufficient window first. Inside the OVERFLOW group the rank inverts to
+            // biggest-window-first: when the (over-)estimate exceeds every declared
+            // window, the provider closest to fitting is tried before a guaranteed-400
+            // one. Providers sharing one window (or declaring none) order exactly as
+            // before.
             let key_of = |p: &Arc<InferenceProviderTrait>| -> (u8, u8, u8, u8, u32, u8) {
                 let ptr = Arc::as_ptr(p) as *const () as usize;
                 let failures = counts.get(&ptr).copied().unwrap_or(0);
@@ -3273,8 +3231,8 @@ impl InferenceProviderPool {
 
     /// A 400 whose body says the input exceeds THIS backend's context window
     /// (vLLM/SGLang phrasings: "maximum context length", "longer than the
-    /// model's context length", "input length ... exceeds"). With tiered
-    /// context routing, a sibling provider may have a bigger window — so,
+    /// model's context length", "input length ... exceeds"). A sibling
+    /// provider (a third-party fallback, say) may have a bigger window — so,
     /// like [`Self::is_model_not_found_error`], this escapes the 4xx
     /// fast-return and falls through to the next provider. It stays
     /// non-retryable (same provider is never re-tried, failure counter
@@ -3859,11 +3817,8 @@ impl InferenceProviderPool {
         let has_near_primary = providers
             .iter()
             .any(|provider| provider.tier() == inference_providers::ProviderTier::Near);
-        // Declared context capacities of the candidates, for the context-tier
-        // metric tags on the success counter below. `context_tier:long` means
-        // the request's estimated context requirement exceeded at least one
-        // candidate's window — i.e. tiered context routing constrained the
-        // choice (glm-5.2 >262k traffic shows up here).
+        // Declared context capacities of the candidates: the `provider_ctx`
+        // metric tag and the context-length-400 fall-through below read them.
         let ctx_caps: HashMap<usize, Option<u32>> = {
             let states = self
                 .provider_load_state
@@ -3876,95 +3831,6 @@ impl InferenceProviderPool {
                     (ptr, states.get(&ptr).and_then(|s| s.max_context_tokens))
                 })
                 .collect()
-        };
-        let context_tier_long = hints.estimated_tokens.is_some_and(|req| {
-            context_routing::exceeds_declared_capacity(u64::from(req), ctx_caps.values().copied())
-        });
-
-        // Negative-priority organizations never fall back to the OTHER NEAR
-        // context tier on a RETRYABLE error (module docs on
-        // `context_routing::pin_near_tier_for_low_priority`). Computed here
-        // from the UNPRUNED `providers`/`ctx_caps` above (so the
-        // `context_tier` tag and the context-length-400 self-heal below,
-        // which both read `ctx_caps`, are unaffected by the pin) and
-        // enforced per-attempt in the provider loop below, not by narrowing
-        // the candidate list — that would also suppress the self-heal.
-        let pinned_near_capacity = hints
-            .estimated_tokens
-            .filter(|_| hints.request_priority < 0)
-            .and_then(|estimated_tokens| {
-                let candidates: Vec<(bool, Option<u32>)> = providers
-                    .iter()
-                    .map(|p| {
-                        let is_near = p.tier() == inference_providers::ProviderTier::Near;
-                        let cap = ctx_caps
-                            .get(&(Arc::as_ptr(p) as *const () as usize))
-                            .copied()
-                            .flatten();
-                        (is_near, cap)
-                    })
-                    .collect();
-                context_routing::pin_near_tier_for_low_priority(&candidates, estimated_tokens)
-            });
-        if let Some(pinned) = pinned_near_capacity {
-            let dropped = providers
-                .iter()
-                .filter(|p| {
-                    p.tier() == inference_providers::ProviderTier::Near
-                        && ctx_caps
-                            .get(&(Arc::as_ptr(p) as *const () as usize))
-                            .copied()
-                            .flatten()
-                            .is_some_and(|cap| cap != pinned)
-                })
-                .count();
-            if dropped > 0 {
-                // Numbers only — never content (see CLAUDE.md logging rules).
-                tracing::info!(
-                    model_id = %model_id,
-                    request_priority = hints.request_priority,
-                    estimated_tokens = hints.estimated_tokens,
-                    pinned_capacity = pinned,
-                    dropped,
-                    "Pinning low-priority request to its selected NEAR context tier; \
-                     retryable errors will not fall back to the other tier"
-                );
-            }
-        }
-
-        let attempt_order = if let Some(pinned) = pinned_near_capacity {
-            if let Some(last_pinned) = providers.iter().rposition(|provider| {
-                provider.tier() == inference_providers::ProviderTier::Near
-                    && ctx_caps
-                        .get(&(Arc::as_ptr(provider) as *const () as usize))
-                        .copied()
-                        .flatten()
-                        == Some(pinned)
-            }) {
-                let mut ordered = Vec::with_capacity(providers.len());
-                let mut deferred = Vec::new();
-                for (index, provider) in providers.iter().enumerate() {
-                    let unpinned_near = provider.tier() == inference_providers::ProviderTier::Near
-                        && ctx_caps
-                            .get(&(Arc::as_ptr(provider) as *const () as usize))
-                            .copied()
-                            .flatten()
-                            .is_some_and(|capacity| capacity != pinned);
-                    if index < last_pinned && unpinned_near {
-                        deferred.push(index);
-                    } else {
-                        ordered.push(index);
-                        if index == last_pinned {
-                            ordered.append(&mut deferred);
-                        }
-                    }
-                }
-                ordered
-            } else {
-                (0..providers.len()).collect()
-            }
-        } else {
-            (0..providers.len()).collect()
         };
 
         tracing::info!(
@@ -4011,28 +3877,8 @@ impl InferenceProviderPool {
             .unwrap_or(0);
 
         loop {
-            let mut allow_larger_near = false;
-            let mut allow_any_near = false;
             // Try each provider in order until one succeeds
-            for (attempt, &provider_index) in attempt_order.iter().enumerate() {
-                let provider = &providers[provider_index];
-                if let Some(pinned) = pinned_near_capacity {
-                    if provider.tier() == inference_providers::ProviderTier::Near {
-                        if let Some(cap) = ctx_caps
-                            .get(&(Arc::as_ptr(provider) as *const () as usize))
-                            .copied()
-                            .flatten()
-                        {
-                            let is_pinned_tier = cap == pinned;
-                            let allowed_fall_through =
-                                allow_any_near || (allow_larger_near && cap > pinned);
-                            if !is_pinned_tier && !allowed_fall_through {
-                                continue;
-                            }
-                        }
-                    }
-                }
-
+            for (attempt, provider) in providers.iter().enumerate() {
                 total_attempts += 1;
                 tracing::debug!(
                     model_id = %model_id,
@@ -4120,14 +3966,7 @@ impl InferenceProviderPool {
                                     &format!("provider_tier:{}", tier.as_str()),
                                     &format!("fallback:{is_fallback}"),
                                     &format!("operation:{operation_name}"),
-                                    // Which capacity tier served, and whether the
-                                    // request was context-constrained (dashboards:
-                                    // long-tier share + who serves >262k traffic).
                                     &format!("provider_ctx:{provider_ctx}"),
-                                    &format!(
-                                        "context_tier:{}",
-                                        if context_tier_long { "long" } else { "default" }
-                                    ),
                                 ],
                             );
                         }
@@ -4199,8 +4038,8 @@ impl InferenceProviderPool {
                             // after the loop.
                             // A context-length 400 gets the same treatment — but
                             // ONLY when a sibling with a strictly larger DECLARED
-                            // window exists (glm-5.2 262k fleet → 1M tier): an
-                            // under-estimated request then self-heals, the
+                            // window exists (e.g. a third-party fallback with a
+                            // larger window): an under-estimated request then self-heals, the
                             // incapable backend having rejected before prefill.
                             // Without such a sibling (single-capacity model, or a
                             // fallback with no/equal declared window) the request
@@ -4261,20 +4100,6 @@ impl InferenceProviderPool {
                         // loop, and the terminal "All providers failed" log.
                         let retry_decision = Self::classify_retry_decision(&e);
                         let is_retryable_error = retry_decision.starts_with("retryable_");
-                        if let Some(pinned) = pinned_near_capacity {
-                            let is_pinned_tier_provider = provider.tier()
-                                == inference_providers::ProviderTier::Near
-                                && ctx_caps
-                                    .get(&(Arc::as_ptr(provider) as *const () as usize))
-                                    .copied()
-                                    .flatten()
-                                    == Some(pinned);
-                            if is_pinned_tier_provider {
-                                allow_larger_near |= context_400_fell_through;
-                                allow_any_near |= !context_400_fell_through && !is_retryable_error;
-                            }
-                        }
-
                         // For E2EE v4 requests, only retry across providers/rounds
                         // on positive pre-execution refusals (429, 503, or
                         // pre-dispatch connect/TLS failure) so ambiguous 5xx
@@ -4436,8 +4261,8 @@ impl InferenceProviderPool {
                         // smaller-window provider is an EXPECTED rejection on the way
                         // to a bigger sibling — it must not clobber an earlier
                         // retryable error from a provider that actually fits. E.g. a
-                        // long request whose 1M tier 503s (queue full) and whose base
-                        // fleet then 400s: keeping the 503 lets the outer round retry
+                        // long request whose larger-window provider 503s (queue full) and
+                        // whose smaller-window one then 400s: keeping the 503 lets the outer round retry
                         // the saturated capable tier and, if it stays saturated,
                         // surfaces a retryable 503 to the client instead of a
                         // misleading "maximum context length" 400 for a request that
@@ -4630,48 +4455,14 @@ impl InferenceProviderPool {
     async fn attestation_providers_for_model(
         &self,
         model: &str,
-        long_context_allowed: bool,
-        ephemeral: bool,
     ) -> Result<Vec<Arc<InferenceProviderTrait>>, AttestationError> {
-        // Select and filter under one guard so the boundary and providers match.
-        let mappings = self.provider_mappings.read().await;
-        let providers = mappings
+        self.provider_mappings
+            .read()
+            .await
             .model_to_providers
             .get(model)
             .cloned()
-            .ok_or_else(|| AttestationError::ProviderNotFound(model.to_owned()))?;
-
-        Ok(if long_context_allowed && ephemeral {
-            if let Some(boundary) = self.long_context_base_capacity(model) {
-                let states = self
-                    .provider_load_state
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner());
-                let long: Vec<_> = providers
-                    .iter()
-                    .filter(|provider| {
-                        let ptr = Arc::as_ptr(provider) as *const () as usize;
-                        provider.tier() == inference_providers::ProviderTier::Near
-                            && states
-                                .get(&ptr)
-                                .and_then(|state| state.max_context_tokens)
-                                .is_some_and(|capacity| capacity > boundary)
-                    })
-                    .cloned()
-                    .collect();
-                if long.is_empty() {
-                    providers
-                } else {
-                    long
-                }
-            } else {
-                providers
-            }
-        } else if long_context_allowed {
-            providers
-        } else {
-            self.drop_long_context_tier(model, providers)
-        })
+            .ok_or_else(|| AttestationError::ProviderNotFound(model.to_owned()))
     }
 
     pub async fn get_ephemeral_attestation_reports(
@@ -4680,11 +4471,8 @@ impl InferenceProviderPool {
         signing_algo: String,
         nonce: String,
         signing_address: Option<String>,
-        long_context_allowed: bool,
     ) -> Result<Vec<serde_json::Map<String, serde_json::Value>>, AttestationError> {
-        let providers = self
-            .attestation_providers_for_model(&model, long_context_allowed, true)
-            .await?;
+        let providers = self.attestation_providers_for_model(&model).await?;
         use futures::StreamExt as _;
 
         let mut collections = futures::stream::FuturesUnordered::new();
@@ -4744,10 +4532,6 @@ impl InferenceProviderPool {
     /// only lowercase `ecdsa` / `ed25519`, so callers must pass a normalized
     /// value (the attestation service does).
     ///
-    /// `long_context_allowed`: when `false`, the model's long-context tier is
-    /// left out, as it is for that organization's requests (see
-    /// `long_context_gate`).
-    ///
     /// A NEAR fleet with no serving backends is left out of the report, but any
     /// other fleet failure still fails the whole NEAR group.
     #[allow(clippy::too_many_arguments)]
@@ -4759,11 +4543,8 @@ impl InferenceProviderPool {
         signing_address: Option<String>,
         include_tls_fingerprint: bool,
         provider_filter: Option<inference_providers::ProviderFilter>,
-        long_context_allowed: bool,
     ) -> Result<Vec<serde_json::Map<String, serde_json::Value>>, AttestationError> {
-        let all_providers = self
-            .attestation_providers_for_model(&model, long_context_allowed, false)
-            .await?;
+        let all_providers = self.attestation_providers_for_model(&model).await?;
 
         let all_providers = self.drop_disabled_sources(all_providers);
 
@@ -4780,7 +4561,7 @@ impl InferenceProviderPool {
             return Err(AttestationError::ProviderNotFound(model));
         }
 
-        // A model can have multiple NEAR inference URLs/context tiers, each
+        // A model can have multiple NEAR inference URLs, each
         // backed by several CVMs. Collect the entire NEAR group at its first
         // position in the existing provider order. Never merge a partial group
         // with a fallback source, or collapse CVMs that share a signing key.
@@ -4883,15 +4664,15 @@ impl InferenceProviderPool {
     /// Set `hints.estimated_tokens` to the prompt estimate the routing sort
     /// compares against provider capacities:
     /// `ceil(countable_input × factor) + media/template overhead`. Input
-    /// only: `max_tokens` never changes the tier, and no tokenizer is called.
+    /// only: `max_tokens` is never counted, and no tokenizer is called.
     ///
     /// Runs ONLY for models whose providers declare ≥2 distinct context
-    /// capacities (e.g. glm-5.2's 262k fleet + 1M tier) — for every other
+    /// capacities (a third-party fallback with its own window) — for every other
     /// model this is a no-op and the hint keeps its original (PR #838)
     /// semantics, so their routing is unchanged. The estimate is computed
     /// here, from the full request (text + tools + media + template
     /// overhead), NOT taken from the service-side hint — keeping the richer
-    /// accounting scoped to multi-tier models only.
+    /// accounting scoped to models with differing windows only.
     async fn refine_context_requirement(
         &self,
         model_id: &str,
@@ -4915,19 +4696,11 @@ impl InferenceProviderPool {
         hints.estimated_tokens = Some(required);
 
         // Numbers only — never content (see CLAUDE.md logging rules).
-        if context_routing::is_heavy(u64::from(required), caps.iter().map(|(_, cap)| *cap)) {
-            tracing::info!(
-                model_id = %model_id,
-                required_tokens = required,
-                "Request exceeds the base tier's context window; routing to a longer-context provider"
-            );
-        } else {
-            tracing::debug!(
-                model_id = %model_id,
-                required_tokens = required,
-                "Refined context requirement for tier routing"
-            );
-        }
+        tracing::debug!(
+            model_id = %model_id,
+            required_tokens = required,
+            "Refined context requirement"
+        );
     }
 
     /// Each of `model_id`'s providers with its declared context capacity
@@ -4959,8 +4732,8 @@ impl InferenceProviderPool {
         )
     }
 
-    /// Refine `hints` for the tier sort and set `params.placement`'s size and
-    /// class from the same formula, for every model: placement uses it wherever the model's hosts publish frames.
+    /// Refine `hints` for the capacity sort and set `params.placement`'s size
+    /// from the same formula, for every model: placement uses it wherever the model's hosts publish frames.
     /// Both chat paths call this.
     async fn apply_context_routing(
         &self,
@@ -4970,18 +4743,7 @@ impl InferenceProviderPool {
     ) {
         self.refine_context_requirement(model_id, params, hints)
             .await;
-        // NEAR tiers only: the same provider set `placement_targets` draws
-        // the tier boundary from, so an attested fallback's (smaller) window
-        // never shifts the heavy class away from the Fleets' tiers.
-        let caps: Vec<Option<u32>> = self
-            .declared_capacities(model_id)
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|(provider, _)| provider.tier() == inference_providers::ProviderTier::Near)
-            .map(|(_, cap)| cap)
-            .collect();
-        params.placement = context_routing::placement_context(&caps, params);
+        params.placement = context_routing::placement_context(params);
     }
 
     pub async fn chat_completion_stream(
@@ -5028,7 +4790,6 @@ impl InferenceProviderPool {
         // context.
         self.apply_context_routing(&model_id, &mut params, &mut hints)
             .await;
-        self.reject_above_long_context_limit(&params, &hints)?;
 
         let mut params_for_provider = params.clone();
         reinsert_pubkey_pin(&mut params_for_provider, model_pub_key_str.as_deref());
@@ -5210,7 +4971,6 @@ impl InferenceProviderPool {
         // context.
         self.apply_context_routing(&model_id, &mut params, &mut hints)
             .await;
-        self.reject_above_long_context_limit(&params, &hints)?;
 
         tracing::debug!(
             model = %model_id,
@@ -5287,13 +5047,8 @@ impl InferenceProviderPool {
         request: inference_providers::SystemOneRequest,
         request_hash: String,
         model_pub_key: Option<&str>,
-        long_context_allowed: bool,
     ) -> Result<AttributedSystemOne, CompletionError> {
-        self.reject_systemone_above_long_context_limit(&request, long_context_allowed)?;
-        let hints = ChatRoutingHints {
-            long_context_allowed,
-            ..Default::default()
-        };
+        let hints = ChatRoutingHints::default();
         let served = self
             .retry_with_fallback_caps(
                 &request.model,
@@ -5942,8 +5697,11 @@ impl InferenceProviderPool {
                                 ))
                             }
                         }
+                    } else if let Some(embedding_id) =
+                        inference_providers::extract_json_response_id(&response)
+                    {
+                        self.store_chat_id_mapping(embedding_id, provider).await;
                     }
-
                     tracing::info!(model = %model, "Embeddings completed successfully");
                     return Ok(response);
                 }
@@ -6717,24 +6475,12 @@ impl InferenceProviderPool {
         let pool_load_state = self.provider_load_state.clone();
 
         // Check which models can reuse their existing provider (URL unchanged)
-        let placement_targets = Self::placement_targets(&models);
         let existing_cache = self.inference_url_providers.read().await;
         let mut reused: Vec<(String, String, Arc<InferenceProviderTrait>)> = Vec::new();
         let mut needs_creation: Vec<(String, String, Option<u32>)> = Vec::new();
 
         for (model_name, url, context_length) in &models {
-            // A catalog change can move a URL across the tier boundary; a
-            // placer's tier is fixed, so such a provider is recreated with
-            // fresh handles for its new tier (the old one, and its reader,
-            // go when it is dropped).
-            let wanted_tier = placement_targets.get(&(model_name.clone(), url.clone()));
-            let existing = existing_cache.get(url).filter(|existing| {
-                match (existing.placement_tier(), wanted_tier) {
-                    (Some(installed), Some(wanted)) => installed == *wanted,
-                    _ => true,
-                }
-            });
-            if let Some(existing) = existing {
+            if let Some(existing) = existing_cache.get(url) {
                 // Keep the declared capacity fresh on reuse too — an admin
                 // PATCH that only changes context numbers (same URLs) must
                 // take effect without provider recreation.
@@ -6770,13 +6516,11 @@ impl InferenceProviderPool {
         let endpoint_futures: Vec<_> = needs_creation
             .iter()
             .map(|(model_name, url, context_length)| {
-                // Every tier of every model gets placement, each provider
-                // with its own handle set (one writer per host map) and a
-                // placer for its tier. A handle set whose hosts never
-                // publish stays idle: no Valkey connection or reads.
-                let placement = placement_targets
-                    .get(&(model_name.clone(), url.clone()))
-                    .and_then(|tier| self.placement_handles(*tier));
+                // Every provider of every model gets placement, each with its
+                // own handle set (one writer per host map). A handle set whose
+                // hosts never publish stays idle: no Valkey connection or
+                // reads.
+                let placement = self.placement_handles();
                 let model_name = model_name.clone();
                 let url = url.clone();
                 let context_length = *context_length;
@@ -6833,11 +6577,9 @@ impl InferenceProviderPool {
                     serving_provider.set_known_backend_keys(outcome.homogeneous_pubkeys());
                     serving_provider.set_backend_hosts(outcome.backend_hosts());
                     if let Some(handles) = placement {
-                        let tier = handles.placer.tier();
                         serving_provider.set_placement(handles);
                         info!(
                             model = %model_name,
-                            tier = tier.as_str(),
                             "Smart placement installed on provider"
                         );
                     }
@@ -7466,22 +7208,11 @@ impl InferenceProviderPool {
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
-            let published: HashSet<String> = model_providers.keys().cloned().collect();
             for (model_name, providers) in
                 Self::merge_discovered_and_pinned(model_providers, &pinned_providers)
             {
                 mappings.model_to_providers.insert(model_name, providers);
             }
-            // Publish the configured long-context boundaries of the models whose
-            // providers were just replaced, under the same lock: a reader never
-            // sees one load's boundary with another load's providers.
-            let published_entries: Vec<(String, String, Option<u32>)> = models
-                .iter()
-                .filter(|(model_name, _, _)| published.contains(model_name))
-                .cloned()
-                .collect();
-            self.record_long_context_boundaries(&published_entries);
-
             if !old_provider_ptrs.is_empty() {
                 mappings.pubkey_to_providers.retain(|_, providers| {
                     providers.retain(|p| {
@@ -7620,7 +7351,6 @@ impl InferenceProviderPool {
             models.iter().map(|(name, _, _)| name.clone()).collect();
         self.load_inference_url_models(models, false).await;
         self.prune_stale_pinned(&complete_names).await;
-        self.prune_long_context_boundaries(&complete_names).await;
     }
 
     /// Remove models from provider_mappings that are not in `valid_model_names`.
@@ -7839,6 +7569,7 @@ impl InferenceProviderPool {
             .unwrap_or_else(|e| e.into_inner())
             .clear();
         self.chat_id_mapping.write().await.clear();
+        self.unsigned_embeddings.invalidate_all();
         self.provider_failure_counts
             .write()
             .unwrap_or_else(|e| e.into_inner())
@@ -8533,6 +8264,27 @@ mod tests {
     }
 
     #[test]
+    fn homogeneous_pubkeys_cover_backends_sharing_certificates() {
+        // 5 backends (3 certificates) serve one key per algorithm.
+        let identity = Some(("root-1", "app"));
+        let probes = (0..5)
+            .flat_map(|i| {
+                [
+                    backend_probe(i, "ecdsa", "0xabcd", identity),
+                    backend_probe(i, "ed25519", "efgh", identity),
+                ]
+            })
+            .collect();
+        let mut outcome = discovery_outcome_with_probes(5, probes);
+        let (update, _) = run_pin_update(None, &["a", "b", "c"], 10, 5, 0, 0);
+        outcome.replaced_state = update.replaced;
+        assert_eq!(
+            outcome.homogeneous_pubkeys(),
+            HashSet::from(["0xabcd".to_string(), "efgh".to_string()])
+        );
+    }
+
+    #[test]
     fn discovery_outcome_maps_host_to_index() {
         // Given: two verified hosts, each probed under both algos (same key
         // both times), plus one index with no verified key.
@@ -8792,6 +8544,7 @@ mod tests {
     fn run_pin_update(
         initial: Option<&[&str]>,
         observed: &[&str],
+        verified_probes: usize,
         backend_count: usize,
         failed_calls: usize,
         verify_failures: usize,
@@ -8807,6 +8560,7 @@ mod tests {
         let update = apply_pin_update(
             &state,
             &verified,
+            &vec![ChannelBinding::Match; verified_probes],
             backend_count,
             failed_calls,
             verify_failures,
@@ -8825,6 +8579,7 @@ mod tests {
         let (update, after) = run_pin_update(
             Some(&["a", "b", "c", "d", "e"]),
             &["a", "b", "c", "d", "e"],
+            10,
             5,
             0,
             0,
@@ -8843,6 +8598,7 @@ mod tests {
         let (update, after) = run_pin_update(
             Some(&["a", "b", "c", "d", "e"]),
             &["a", "b", "c", "d"],
+            8,
             4,
             0,
             0,
@@ -8862,6 +8618,7 @@ mod tests {
         let (update, after) = run_pin_update(
             Some(&["a", "b", "c", "d", "e"]),
             &["a", "b", "c", "d"],
+            8,
             5,
             1,
             0,
@@ -8876,7 +8633,7 @@ mod tests {
         // A previously-unknown backend showed up mid-cycle (perhaps the
         // count grew). One other call failed, so coverage is partial — but
         // we still pin the new fingerprint we did verify.
-        let (update, after) = run_pin_update(Some(&["a", "b"]), &["a", "b", "f"], 4, 1, 0);
+        let (update, after) = run_pin_update(Some(&["a", "b"]), &["a", "b", "f"], 6, 4, 1, 0);
         assert!(!update.replaced);
         assert_eq!(update.newly_pinned, vec!["f".to_string()]);
         assert_eq!(update.total_pinned, 3);
@@ -8884,30 +8641,63 @@ mod tests {
     }
 
     #[test]
-    fn pin_update_duplicate_observations_are_not_complete_coverage() {
-        // backend_count=5 but the proxy routed two of our calls to the same
-        // backend (e.g. registry race during a deploy). We only see 4
-        // distinct fingerprints — fall back to additive so we don't drop
-        // the missing one.
-        let (update, _after) = run_pin_update(
-            Some(&["a", "b", "c", "d", "e"]),
-            &["a", "a", "b", "c", "d"],
-            5,
-            0,
-            0,
-        );
+    fn pin_update_shared_certificates_are_complete_coverage() {
+        // 5 backends share 3 certificates; every one of the 10 probes
+        // verified, so coverage is complete and the departed "x" is evicted.
+        let (update, after) =
+            run_pin_update(Some(&["a", "b", "c", "x"]), &["a", "b", "c"], 10, 5, 0, 0);
+        assert!(update.replaced);
+        assert_eq!(update.evicted, vec!["x".to_string()]);
+        assert_eq!(after.len(), 3);
+        assert!(!after.contains("x"));
+
+        // One probe yielded no fingerprint: partial, nothing evicted.
+        let (update, after) =
+            run_pin_update(Some(&["a", "b", "c", "x"]), &["a", "b", "c"], 9, 5, 0, 0);
         assert!(!update.replaced);
-        assert_eq!(update.total_pinned, 5);
+        assert!(update.evicted.is_empty());
+        assert!(after.contains("x"));
+    }
+
+    #[test]
+    fn pin_update_unbound_probe_blocks_replacement() {
+        // Certificate renewal: the backend attests "new" but still serves
+        // "old". Evicting "old" would reject its live certificate.
+        for binding in [
+            ChannelBinding::Mismatch,
+            ChannelBinding::Unattested,
+            ChannelBinding::Missing,
+        ] {
+            let state = Arc::new(std::sync::RwLock::new(FingerprintState::Pinned(
+                HashSet::from(["old".to_string()]),
+            )));
+            let update = apply_pin_update(
+                &state,
+                &HashSet::from(["new".to_string()]),
+                &[ChannelBinding::Match, binding],
+                1,
+                0,
+                0,
+            );
+            assert!(!update.replaced, "{binding:?}");
+            assert!(update.evicted.is_empty());
+            assert_eq!(update.total_pinned, 2, "both certificates stay usable");
+        }
     }
 
     #[test]
     fn pin_update_verify_failure_blocks_replacement() {
         // Realistic per-cycle shape: 4 fan-outs, 3 verified, 1 verify
-        // failure. backend_count == verified.len() can't both hold when
-        // verify_failures > 0, so the policy must treat this as partial
-        // and keep the stale 'e' from a previous cycle pinned.
-        let (update, after) =
-            run_pin_update(Some(&["a", "b", "c", "d", "e"]), &["a", "b", "c"], 4, 0, 1);
+        // failure. Replacement requires no verify failures, so the policy must
+        // treat this as partial and keep the stale 'e' from a previous cycle.
+        let (update, after) = run_pin_update(
+            Some(&["a", "b", "c", "d", "e"]),
+            &["a", "b", "c"],
+            6,
+            4,
+            0,
+            1,
+        );
         assert!(!update.replaced);
         assert_eq!(
             update.total_pinned, 5,
@@ -8920,7 +8710,7 @@ mod tests {
     fn pin_update_zero_backend_count_is_partial() {
         // backend_count=0 means we couldn't get a count or proxy reports
         // no healthy backends — never replace.
-        let (update, after) = run_pin_update(Some(&["a", "b"]), &[], 0, 0, 0);
+        let (update, after) = run_pin_update(Some(&["a", "b"]), &[], 0, 0, 0, 0);
         assert!(!update.replaced);
         assert_eq!(after.len(), 2, "must not evict on zero-count cycle");
     }
@@ -8929,7 +8719,7 @@ mod tests {
     fn pin_update_from_bootstrap_first_full_coverage() {
         // First-ever discovery: state starts Bootstrap, all calls succeed,
         // full coverage. Result is Pinned with exactly the observed set.
-        let (update, after) = run_pin_update(None, &["a", "b", "c"], 3, 0, 0);
+        let (update, after) = run_pin_update(None, &["a", "b", "c"], 6, 3, 0, 0);
         assert!(update.replaced);
         assert_eq!(update.newly_pinned.len(), 3);
         assert!(update.evicted.is_empty());
@@ -10410,7 +10200,6 @@ mod tests {
             None,
             false,
             Some(ProviderFilter::Source(ProviderSource::Chutes)),
-            true,
         )
         .await
         .expect("attestation succeeds before the source is disabled");
@@ -10433,7 +10222,6 @@ mod tests {
                 None,
                 false,
                 Some(ProviderFilter::Source(ProviderSource::Chutes)),
-                true,
             )
             .await
             .unwrap_err();
@@ -10756,157 +10544,6 @@ mod tests {
         assert_eq!(merged.len(), 1);
     }
 
-    fn glm_two_tier_models() -> Vec<(String, String, Option<u32>)> {
-        let covered = "z-ai/glm-5.3-flash";
-        let long_context = serde_json::json!({"long_context": {
-            "inference_url": "https://long.example",
-            "max_context_tokens": 1_048_576,
-            "base_max_context_tokens": 100_000,
-        }});
-        let mut models =
-            expand_inference_endpoints("other/model", "https://other.example", None, None);
-        models.extend(expand_inference_endpoints(
-            covered,
-            "https://base.example",
-            Some(1_048_576),
-            Some(&long_context),
-        ));
-        models
-    }
-
-    /// Placement installs on every entry of a two-tier model, each with its
-    /// tier: `Long` when its declared capacity is above the model's base
-    /// capacity.
-    #[test]
-    fn placement_targets_include_long_tier() {
-        use placement::policy::Tier;
-        let covered = "z-ai/glm-5.3-flash".to_string();
-        let models = glm_two_tier_models();
-        assert_eq!(models.len(), 3, "the GLM row expands into base + long");
-
-        let targets = InferenceProviderPool::placement_targets(&models);
-        assert_eq!(
-            targets.get(&(covered.clone(), "https://base.example".to_string())),
-            Some(&Tier::Base)
-        );
-        assert_eq!(
-            targets.get(&(covered, "https://long.example".to_string())),
-            Some(&Tier::Long)
-        );
-    }
-
-    /// There is no model allow-list: every entry of every model is a
-    /// placement target, so a new model needs no code change.
-    #[test]
-    fn placement_targets_cover_every_model() {
-        use placement::policy::Tier;
-        let models = glm_two_tier_models();
-        let targets = InferenceProviderPool::placement_targets(&models);
-        assert_eq!(targets.len(), models.len());
-        for (model, url, _) in &models {
-            assert!(
-                targets.contains_key(&(model.clone(), url.clone())),
-                "{model} {url}"
-            );
-        }
-        assert_eq!(
-            targets.get(&(
-                "other/model".to_string(),
-                "https://other.example".to_string()
-            )),
-            Some(&Tier::Base)
-        );
-    }
-
-    #[test]
-    fn single_tier_model_has_base_only() {
-        use placement::policy::Tier;
-        let covered = "z-ai/glm-5.3-flash";
-        let models =
-            expand_inference_endpoints(covered, "https://base.example", Some(100_000), None);
-        let targets = InferenceProviderPool::placement_targets(&models);
-        assert_eq!(
-            targets,
-            HashMap::from([(
-                (covered.to_string(), "https://base.example".to_string()),
-                Tier::Base
-            )])
-        );
-    }
-
-    /// With three declared capacities every tier above base is `Long`, and a
-    /// request is heavy exactly when it does not fit base, so "heavy" and
-    /// "Long" come from the one boundary and cannot disagree.
-    #[test]
-    fn three_capacities_tier_and_heavy_agree() {
-        use placement::policy::Tier;
-        let covered = "z-ai/glm-5.3-flash".to_string();
-        let caps = [100_000u32, 262_144, 1_048_576];
-        let models: Vec<(String, String, Option<u32>)> = caps
-            .iter()
-            .map(|cap| {
-                (
-                    covered.clone(),
-                    format!("https://t{cap}.example"),
-                    Some(*cap),
-                )
-            })
-            .collect();
-        let targets = InferenceProviderPool::placement_targets(&models);
-        let tier = |cap: u32| targets[&(covered.clone(), format!("https://t{cap}.example"))];
-        assert_eq!(
-            [tier(100_000), tier(262_144), tier(1_048_576)],
-            [Tier::Base, Tier::Long, Tier::Long]
-        );
-
-        let declared: Vec<Option<u32>> = caps.iter().copied().map(Some).collect();
-        for (context_tokens, heavy) in [
-            (90_000, false),
-            (100_000, false),
-            (150_000, true),
-            (500_000, true),
-        ] {
-            assert_eq!(
-                context_routing::is_heavy(context_tokens, declared.iter().copied()),
-                heavy,
-                "context {context_tokens}"
-            );
-        }
-    }
-
-    /// `heavy` (placement's class) never applies to a single-tier model.
-    #[test]
-    fn context_tier_long_uses_base_capacity() {
-        let two = [Some(262_144), None, Some(1_048_576)];
-        assert!(!context_routing::is_heavy(262_144, two));
-        assert!(context_routing::is_heavy(262_145, two));
-        assert!(!context_routing::is_heavy(2_000_000, [Some(262_144)]));
-        assert!(!context_routing::is_heavy(2_000_000, [None, None]));
-    }
-
-    /// The `context_tier:long` metric tag keeps its original predicate (the
-    /// requirement exceeds at least one declared capacity), so an oversized
-    /// request on a single-capacity model is still tagged, though it is not
-    /// heavy for placement.
-    #[test]
-    fn context_tier_tag_covers_single_capacity_oversized_request() {
-        let single = [Some(262_144), Some(262_144)];
-        assert!(context_routing::exceeds_declared_capacity(262_145, single));
-        assert!(!context_routing::is_heavy(262_145, single));
-        assert!(!context_routing::exceeds_declared_capacity(262_144, single));
-        assert!(!context_routing::exceeds_declared_capacity(
-            2_000_000,
-            [None, None]
-        ));
-        let two = [Some(262_144), None, Some(1_048_576)];
-        assert!(context_routing::exceeds_declared_capacity(262_145, two));
-        assert!(!context_routing::exceeds_declared_capacity(262_144, two));
-    }
-
-    /// A catalog change that moves a reused URL across the tier boundary
-    /// (here: the long block becomes valid, so the URL is now the long
-    /// tier) recreates its provider with a placer for the new tier, instead
-    /// of keeping the tier fixed at creation.
     /// A placement Valkey endpoint that never connects: TLS without a CA is
     /// a config error, so handle sets started with it stay inert.
     fn inert_endpoint() -> inference_providers::placement_io::ValkeyEndpoint {
@@ -10919,60 +10556,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reused_provider_gets_new_tier_after_catalog_change() {
-        use placement::policy::Tier;
-        let pool = InferenceProviderPool::new(None, ExternalProvidersConfig::default());
-        pool.set_placement("router-password".to_string(), inert_endpoint());
-        let covered = "z-ai/glm-5.3-flash".to_string();
-        let base_url = "https://glm-base.invalid".to_string();
-        let long_url = "https://glm-long.invalid".to_string();
-
-        // The long URL's provider was created while it was a base-tier entry.
-        let stale: Arc<InferenceProviderTrait> = Arc::new(nearai::Provider::new(
-            nearai::Config::new(long_url.clone(), None, Some(1)),
-        ));
-        stale.set_placement(pool.placement_handles(Tier::Base).expect("handles"));
-        assert_eq!(stale.placement_tier(), Some(Tier::Base));
-        pool.inference_url_providers
-            .write()
-            .await
-            .insert(long_url.clone(), stale.clone());
-
-        pool.load_inference_url_models(
-            vec![
-                (covered.clone(), base_url, Some(100_000)),
-                (covered, long_url.clone(), Some(1_048_576)),
-            ],
-            true,
-        )
-        .await;
-
-        let cache = pool.inference_url_providers.read().await;
-        let current = cache.get(&long_url).expect("long URL provider");
-        assert!(
-            !Arc::ptr_eq(current, &stale),
-            "the stale-tier provider is replaced"
-        );
-        assert_eq!(current.placement_tier(), Some(Tier::Long));
-    }
-
-    #[tokio::test]
-    async fn long_fleet_placer_has_long_tier() {
-        use placement::policy::Tier;
-        let pool = InferenceProviderPool::new(None, ExternalProvidersConfig::default());
-        pool.set_placement("router-password".to_string(), inert_endpoint());
-        let base = pool.placement_handles(Tier::Base).expect("handles");
-        let long = pool.placement_handles(Tier::Long).expect("handles");
-        assert_eq!(base.placer.tier(), Tier::Base);
-        assert_eq!(long.placer.tier(), Tier::Long);
-    }
-
-    #[tokio::test]
     async fn placement_handles_need_the_secret() {
-        use placement::policy::Tier;
         let pool = InferenceProviderPool::new(None, ExternalProvidersConfig::default());
         assert!(!pool.has_placement());
-        assert!(pool.placement_handles(Tier::Base).is_none());
+        assert!(pool.placement_handles().is_none());
 
         assert!(pool.affinity_secret().is_none());
 
@@ -10982,8 +10569,8 @@ mod tests {
         assert_eq!(pool.affinity_secret(), Some(affinity));
         // Each call starts a separate handle set (one per Fleet), with its
         // own placer. The inert endpoint (no CA) keeps it off the network.
-        let first = pool.placement_handles(Tier::Base).expect("handles");
-        let second = pool.placement_handles(Tier::Base).expect("handles");
+        let first = pool.placement_handles().expect("handles");
+        let second = pool.placement_handles().expect("handles");
         assert!(!Arc::ptr_eq(&first.hosts, &second.hosts));
         assert!(!Arc::ptr_eq(&first.placer, &second.placer));
     }
@@ -12975,6 +12562,122 @@ mod tests {
         }
     }
 
+    /// A "model not found" 404 from one NEAR provider must fall through to another NEAR
+    /// provider of the same model within the same request.
+    #[tokio::test]
+    async fn near_model_not_found_falls_through_to_second_near_provider() {
+        use inference_providers::mock::MockProvider;
+        use inference_providers::{CompletionError, ProviderTier};
+
+        let pool = InferenceProviderPool::new(None, ExternalProvidersConfig::default());
+        let model_id = "z-ai/glm-5.1".to_string();
+
+        let missing = Arc::new(MockProvider::new_accept_all().with_tier(ProviderTier::Near));
+        missing
+            .set_error_override(Some(CompletionError::HttpError {
+                status_code: 404,
+                message: "model not found".to_string(),
+                is_external: true,
+            }))
+            .await;
+        let serving = Arc::new(MockProvider::new_accept_all().with_tier(ProviderTier::Near));
+        {
+            let mut m = pool.provider_mappings.write().await;
+            m.model_to_providers.insert(
+                model_id.clone(),
+                vec![
+                    missing.clone() as Arc<InferenceProviderTrait>,
+                    serving.clone() as Arc<InferenceProviderTrait>,
+                ],
+            );
+        }
+
+        pool.chat_completion(fallback_params(&model_id), "test-hash".to_string())
+            .await
+            .expect("model-not-found must fall through to the second NEAR provider");
+        assert!(missing.last_chat_params().await.is_some());
+        assert!(serving.last_chat_params().await.is_some());
+    }
+
+    /// A negative request priority must not change the order in which providers are tried.
+    #[tokio::test]
+    async fn request_priority_does_not_change_provider_order() {
+        use inference_providers::mock::MockProvider;
+        use inference_providers::{CompletionError, ProviderTier};
+
+        const SMALL: usize = 0;
+        const LARGE: usize = 1;
+        const THIRD_PARTY: usize = 2;
+        let model = "z-ai/glm-5.3-flash".to_string();
+
+        for (prompt_bytes, order) in [
+            (5, [SMALL, LARGE, THIRD_PARTY]),
+            (1_200_000, [LARGE, THIRD_PARTY, SMALL]),
+        ] {
+            for request_priority in [0, -2] {
+                // With the first `failing` providers down, exactly those and the next one
+                // in the order are tried.
+                for failing in 0..order.len() {
+                    let pool = InferenceProviderPool::new(None, ExternalProvidersConfig::default());
+                    let mocks = [
+                        ProviderTier::Near,
+                        ProviderTier::Near,
+                        ProviderTier::Attested3p,
+                    ]
+                    .map(|tier| Arc::new(MockProvider::new_accept_all().with_tier(tier)));
+                    for &i in &order[..failing] {
+                        mocks[i]
+                            .set_error_override(Some(CompletionError::HttpError {
+                                status_code: 503,
+                                message: "backend overloaded".to_string(),
+                                is_external: true,
+                            }))
+                            .await;
+                    }
+                    pool.provider_mappings
+                        .write()
+                        .await
+                        .model_to_providers
+                        .insert(
+                            model.clone(),
+                            [LARGE, THIRD_PARTY, SMALL]
+                                .map(|i| mocks[i].clone() as Arc<InferenceProviderTrait>)
+                                .to_vec(),
+                        );
+                    {
+                        let mut states = pool
+                            .provider_load_state
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner());
+                        for (i, capacity) in [(SMALL, 262_144), (LARGE, 1_048_576)] {
+                            states
+                                .entry(Arc::as_ptr(&mocks[i]) as *const () as usize)
+                                .or_default()
+                                .max_context_tokens = Some(capacity);
+                        }
+                    }
+
+                    let mut params = fallback_params(&model);
+                    params.request_priority = request_priority;
+                    params.messages[0].content =
+                        Some(serde_json::Value::String("a".repeat(prompt_bytes)));
+                    pool.chat_completion(params, "test-hash".to_string())
+                        .await
+                        .expect("a healthy provider remains");
+
+                    for (position, &i) in order.iter().enumerate() {
+                        assert_eq!(
+                            mocks[i].last_chat_params().await.is_some(),
+                            position <= failing,
+                            "priority={request_priority} bytes={prompt_bytes} \
+                             failing={failing} position={position}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn context_length_exceeded_matcher_covers_engine_phrasings_only() {
         for (status, msg, expect) in [
@@ -12998,7 +12701,7 @@ mod tests {
         }
     }
 
-    /// Tiered context routing: a 400 whose body says the input exceeds THIS
+    /// Context routing: a 400 whose body says the input exceeds THIS
     /// backend's context window must fall through to the next provider (a
     /// bigger-window sibling or the Chutes fallback) instead of fast-returning
     /// — an under-estimated long request self-heals. Covers both the vLLM and
@@ -13016,17 +12719,17 @@ mod tests {
             let pool = InferenceProviderPool::new(None, ExternalProvidersConfig::default());
             let model_id = "z-ai/glm-5.2".to_string();
 
-            let base = Arc::new(MockProvider::new_accept_all().with_tier(ProviderTier::Near));
-            base.set_error_override(Some(CompletionError::HttpError {
+            let small = Arc::new(MockProvider::new_accept_all().with_tier(ProviderTier::Near));
+            small.set_error_override(Some(CompletionError::HttpError {
                 status_code: 400,
                 message: message.to_string(),
                 is_external: true,
             }))
             .await;
 
-            let long = Arc::new(MockProvider::new_accept_all().with_tier(ProviderTier::Near));
-            long.when(RequestMatcher::Any)
-                .respond_with(ResponseTemplate::new("served-by-long-tier"))
+            let large = Arc::new(MockProvider::new_accept_all().with_tier(ProviderTier::Near));
+            large.when(RequestMatcher::Any)
+                .respond_with(ResponseTemplate::new("served-by-large-window"))
                 .await;
 
             {
@@ -13034,24 +12737,24 @@ mod tests {
                 m.model_to_providers.insert(
                     model_id.clone(),
                     vec![
-                        base.clone() as Arc<InferenceProviderTrait>,
-                        long.clone() as Arc<InferenceProviderTrait>,
+                        small.clone() as Arc<InferenceProviderTrait>,
+                        large.clone() as Arc<InferenceProviderTrait>,
                     ],
                 );
             }
             // The fall-through requires a sibling with a strictly larger
-            // DECLARED window — declare the two tiers' capacities.
+            // DECLARED window — declare both providers' capacities.
             {
                 let mut states = pool
                     .provider_load_state
                     .write()
                     .unwrap_or_else(|e| e.into_inner());
                 states
-                    .entry(Arc::as_ptr(&base) as *const () as usize)
+                    .entry(Arc::as_ptr(&small) as *const () as usize)
                     .or_default()
                     .max_context_tokens = Some(262_144);
                 states
-                    .entry(Arc::as_ptr(&long) as *const () as usize)
+                    .entry(Arc::as_ptr(&large) as *const () as usize)
                     .or_default()
                     .max_context_tokens = Some(1_048_576);
             }
@@ -13064,17 +12767,17 @@ mod tests {
                 });
             let body = String::from_utf8_lossy(&resp.raw_bytes);
             assert!(
-                body.contains("served-by-long-tier"),
+                body.contains("served-by-large-window"),
                 "response must come from the bigger-window sibling, got: {body}"
             );
-            // Not a health signal: the base fleet's failure counter must not move.
+            // Not a health signal: the smaller-window provider's failure counter must not move.
             let counts = pool
                 .provider_failure_counts
                 .read()
                 .unwrap_or_else(|e| e.into_inner());
-            let base_ptr = Arc::as_ptr(&base) as *const () as usize;
+            let small_ptr = Arc::as_ptr(&small) as *const () as usize;
             assert_eq!(
-                counts.get(&base_ptr).copied().unwrap_or(0),
+                counts.get(&small_ptr).copied().unwrap_or(0),
                 0,
                 "context-length 400 must not bump the failure counter"
             );
@@ -13135,12 +12838,13 @@ mod tests {
         );
     }
 
-    /// A context-length 400 falling through from the (too-small) base fleet
-    /// must not clobber an earlier RETRYABLE error from the capable tier: a
-    /// long request whose 1M tier 503s (queue full) and whose base fleet then
-    /// 400s must terminate with the retryable 503 — the request is genuinely
-    /// servable once the long tier drains — not a misleading "maximum context
-    /// length" client error that would stop the caller from retrying.
+    /// A context-length 400 falling through from the smaller-window provider
+    /// must not clobber an earlier RETRYABLE error from the capable one: a
+    /// long request whose larger-window provider 503s (queue full) and whose
+    /// smaller-window one then 400s must terminate with the retryable 503 —
+    /// the request is genuinely servable once the larger one drains — not a
+    /// misleading "maximum context length" client error that would stop the
+    /// caller from retrying.
     #[tokio::test]
     async fn context_400_fall_through_does_not_clobber_retryable_error() {
         use inference_providers::mock::MockProvider;
@@ -13149,28 +12853,30 @@ mod tests {
         let pool = InferenceProviderPool::new(None, ExternalProvidersConfig::default());
         let model_id = "z-ai/glm-5.2".to_string();
 
-        let long = Arc::new(MockProvider::new_accept_all().with_tier(ProviderTier::Near));
-        long.set_error_override(Some(CompletionError::HttpError {
-            status_code: 503,
-            message: "queue full".to_string(),
-            is_external: true,
-        }))
-        .await;
-        let base = Arc::new(MockProvider::new_accept_all().with_tier(ProviderTier::Near));
-        base.set_error_override(Some(CompletionError::HttpError {
-            status_code: 400,
-            message: "This model's maximum context length is 262144 tokens.".to_string(),
-            is_external: true,
-        }))
-        .await;
+        let large = Arc::new(MockProvider::new_accept_all().with_tier(ProviderTier::Near));
+        large
+            .set_error_override(Some(CompletionError::HttpError {
+                status_code: 503,
+                message: "queue full".to_string(),
+                is_external: true,
+            }))
+            .await;
+        let small = Arc::new(MockProvider::new_accept_all().with_tier(ProviderTier::Near));
+        small
+            .set_error_override(Some(CompletionError::HttpError {
+                status_code: 400,
+                message: "This model's maximum context length is 262144 tokens.".to_string(),
+                is_external: true,
+            }))
+            .await;
 
         {
             let mut m = pool.provider_mappings.write().await;
             m.model_to_providers.insert(
                 model_id.clone(),
                 vec![
-                    base.clone() as Arc<InferenceProviderTrait>,
-                    long.clone() as Arc<InferenceProviderTrait>,
+                    small.clone() as Arc<InferenceProviderTrait>,
+                    large.clone() as Arc<InferenceProviderTrait>,
                 ],
             );
         }
@@ -13180,17 +12886,17 @@ mod tests {
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
             states
-                .entry(Arc::as_ptr(&base) as *const () as usize)
+                .entry(Arc::as_ptr(&small) as *const () as usize)
                 .or_default()
                 .max_context_tokens = Some(262_144);
             states
-                .entry(Arc::as_ptr(&long) as *const () as usize)
+                .entry(Arc::as_ptr(&large) as *const () as usize)
                 .or_default()
                 .max_context_tokens = Some(1_048_576);
         }
 
         // ~1.2MB of text → the internally-computed requirement (~360k) puts
-        // the request in the long tier: order [long(503), base(400)].
+        // the larger-window provider first: order [large(503), small(400)].
         let mut params = fallback_params(&model_id);
         params.messages[0].content = Some(serde_json::Value::String("a".repeat(1_200_000)));
 
@@ -13199,546 +12905,22 @@ mod tests {
             .await
             .expect_err("both providers fail");
         assert!(
-            base.last_chat_params().await.is_some(),
-            "base must have been tried via the fall-through"
+            small.last_chat_params().await.is_some(),
+            "the smaller-window provider must have been tried via the fall-through"
         );
         match err {
             CompletionError::HttpError { status_code, .. } => assert_eq!(
                 status_code, 503,
-                "the capable tier's retryable 503 must be the terminal error, not the base 400"
+                "the retryable 503 must be the terminal error, not the smaller-window 400"
             ),
-            other => panic!("expected the long tier's HttpError(503), got: {other}"),
+            other => panic!("expected the larger-window provider's HttpError(503), got: {other}"),
         }
-    }
-
-    /// Best-fit capacity ordering: for a model with two NEAR tiers (262k fleet
-    /// + 1M host) and a Chutes fallback, short requests must prefer the small
-    /// fleet (the 1M host stays failover), and requests that don't fit 262k
-    /// must sort the small fleet last while keeping NEAR-before-Chutes for the
-    /// capable tiers.
-    #[tokio::test]
-    async fn context_capacity_orders_best_fit_within_tier() {
-        use inference_providers::mock::MockProvider;
-        use inference_providers::ProviderTier;
-
-        let pool = InferenceProviderPool::new(None, ExternalProvidersConfig::default());
-        let model = "z-ai/glm-5.2".to_string();
-
-        let base: Arc<InferenceProviderTrait> =
-            Arc::new(MockProvider::new().with_tier(ProviderTier::Near));
-        let long: Arc<InferenceProviderTrait> =
-            Arc::new(MockProvider::new().with_tier(ProviderTier::Near));
-        let chutes: Arc<InferenceProviderTrait> =
-            Arc::new(MockProvider::new().with_tier(ProviderTier::Attested3p));
-
-        {
-            let mut m = pool.provider_mappings.write().await;
-            m.model_to_providers.insert(
-                model.clone(),
-                vec![long.clone(), chutes.clone(), base.clone()],
-            );
-        }
-        {
-            let mut states = pool
-                .provider_load_state
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
-            states
-                .entry(Arc::as_ptr(&base) as *const () as usize)
-                .or_default()
-                .max_context_tokens = Some(262_144);
-            states
-                .entry(Arc::as_ptr(&long) as *const () as usize)
-                .or_default()
-                .max_context_tokens = Some(1_048_576);
-            states
-                .entry(Arc::as_ptr(&chutes) as *const () as usize)
-                .or_default()
-                .max_context_tokens = Some(1_048_576);
-        }
-
-        let ptr = |p: &Arc<InferenceProviderTrait>| Arc::as_ptr(p) as *const () as usize;
-
-        // Short request: base fleet first, long tier as failover, Chutes last.
-        let short = pool
-            .get_providers_with_fallback(
-                &model,
-                None,
-                &ChatRoutingHints {
-                    prefix_hash: None,
-                    estimated_tokens: Some(10_000),
-                    ..Default::default()
-                },
-            )
-            .await
-            .expect("providers");
-        assert_eq!(
-            short.iter().map(&ptr).collect::<Vec<_>>(),
-            vec![ptr(&base), ptr(&long), ptr(&chutes)],
-            "short requests: best-fit NEAR first, long tier failover, Chutes last"
-        );
-
-        // Long request (doesn't fit 262k): long tier first, Chutes next, base last.
-        let long_req = pool
-            .get_providers_with_fallback(
-                &model,
-                None,
-                &ChatRoutingHints {
-                    prefix_hash: None,
-                    estimated_tokens: Some(300_000),
-                    ..Default::default()
-                },
-            )
-            .await
-            .expect("providers");
-        assert_eq!(
-            long_req.iter().map(&ptr).collect::<Vec<_>>(),
-            vec![ptr(&long), ptr(&chutes), ptr(&base)],
-            "long requests: 1M NEAR tier first, capable Chutes fallback, overflowing fleet last"
-        );
-
-        // No estimate: pure tier/capacity order, no overflow flags.
-        let no_hint = pool
-            .get_providers_with_fallback(&model, None, &ChatRoutingHints::default())
-            .await
-            .expect("providers");
-        assert_eq!(
-            no_hint.iter().map(&ptr).collect::<Vec<_>>(),
-            vec![ptr(&base), ptr(&long), ptr(&chutes)],
-            "without an estimate the smaller fleet still leads within the NEAR tier"
-        );
-
-        // Over-estimate exceeding EVERY window (e.g. inflated heuristic on a
-        // ~950k-token request): closest-to-fitting NEAR provider first — the
-        // real request may well fit its 1M window — never the guaranteed-400
-        // small fleet.
-        let oversize = pool
-            .get_providers_with_fallback(
-                &model,
-                None,
-                &ChatRoutingHints {
-                    prefix_hash: None,
-                    estimated_tokens: Some(2_000_000),
-                    ..Default::default()
-                },
-            )
-            .await
-            .expect("providers");
-        assert_eq!(
-            oversize.iter().map(&ptr).collect::<Vec<_>>(),
-            vec![ptr(&long), ptr(&base), ptr(&chutes)],
-            "all-overflow: biggest window first within the NEAR tier"
-        );
-    }
-
-    /// `get_providers_with_fallback` must NOT prune or reorder candidates
-    /// based on `request_priority` — the negative-priority pin (module docs
-    /// on `context_routing::pin_near_tier_for_low_priority`) is enforced
-    /// per-attempt by the PROVIDER-ATTEMPT RETRY LOOP instead (see
-    /// `low_priority_retry_does_not_fall_back_across_near_tiers` and
-    /// `low_priority_context_400_still_falls_through_to_larger_near_tier`
-    /// below). Pruning here, before the retry loop's `ctx_caps` snapshot is
-    /// taken, was review finding 1 on #1117: it silently deleted the
-    /// context-length-400 self-heal for every negative-priority request,
-    /// because the dropped sibling's declared capacity was no longer visible
-    /// to `larger_ctx_sibling_exists`.
-    #[tokio::test]
-    async fn get_providers_with_fallback_ignores_request_priority() {
-        use inference_providers::mock::MockProvider;
-        use inference_providers::ProviderTier;
-
-        let pool = InferenceProviderPool::new(None, ExternalProvidersConfig::default());
-        let model = "z-ai/glm-5.3-flash".to_string();
-
-        let base: Arc<InferenceProviderTrait> =
-            Arc::new(MockProvider::new().with_tier(ProviderTier::Near));
-        let long: Arc<InferenceProviderTrait> =
-            Arc::new(MockProvider::new().with_tier(ProviderTier::Near));
-        let chutes: Arc<InferenceProviderTrait> =
-            Arc::new(MockProvider::new().with_tier(ProviderTier::Attested3p));
-
-        {
-            let mut m = pool.provider_mappings.write().await;
-            m.model_to_providers.insert(
-                model.clone(),
-                vec![long.clone(), chutes.clone(), base.clone()],
-            );
-        }
-        {
-            let mut states = pool
-                .provider_load_state
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
-            states
-                .entry(Arc::as_ptr(&base) as *const () as usize)
-                .or_default()
-                .max_context_tokens = Some(262_144);
-            states
-                .entry(Arc::as_ptr(&long) as *const () as usize)
-                .or_default()
-                .max_context_tokens = Some(1_048_576);
-            states
-                .entry(Arc::as_ptr(&chutes) as *const () as usize)
-                .or_default()
-                .max_context_tokens = Some(1_048_576);
-        }
-
-        let ptr = |p: &Arc<InferenceProviderTrait>| Arc::as_ptr(p) as *const () as usize;
-
-        // Short request (fits base) and oversized-for-base request (fits
-        // only long): both must return the SAME candidate list, in the SAME
-        // best-fit order, whether priority is -2 or 0.
-        for estimated_tokens in [10_000, 300_000] {
-            let mut orders = Vec::new();
-            for request_priority in [-2, 0] {
-                let providers = pool
-                    .get_providers_with_fallback(
-                        &model,
-                        None,
-                        &ChatRoutingHints {
-                            request_priority,
-                            estimated_tokens: Some(estimated_tokens),
-                            ..Default::default()
-                        },
-                    )
-                    .await
-                    .expect("providers");
-                orders.push(providers.iter().map(&ptr).collect::<Vec<_>>());
-            }
-            assert_eq!(
-                orders[0], orders[1],
-                "estimated_tokens={estimated_tokens}: request_priority must not \
-                 change get_providers_with_fallback's candidate list or order"
-            );
-            assert_eq!(
-                orders[0].len(),
-                3,
-                "estimated_tokens={estimated_tokens}: no candidate may be dropped here"
-            );
-        }
-    }
-
-    /// End-to-end: a negative-priority request whose selected (long) NEAR
-    /// tier 503s must NOT fall through to the base fleet — the retryable
-    /// error surfaces to the client instead of spilling onto the
-    /// interactive fleet (the 2026-09-21 incident this change fixes).
-    /// Contrasts with `context_400_fall_through_does_not_clobber_retryable_error`
-    /// above, which exercises the SAME fixture at the default (>= 0)
-    /// priority and asserts the opposite: base IS tried.
-    #[tokio::test]
-    async fn low_priority_retry_does_not_fall_back_across_near_tiers() {
-        use inference_providers::mock::MockProvider;
-        use inference_providers::{CompletionError, ProviderTier};
-
-        let pool = InferenceProviderPool::new(None, ExternalProvidersConfig::default());
-        let model_id = "z-ai/glm-5.2".to_string();
-
-        let long = Arc::new(MockProvider::new_accept_all().with_tier(ProviderTier::Near));
-        long.set_error_override(Some(CompletionError::HttpError {
-            status_code: 503,
-            message: "queue full".to_string(),
-            is_external: true,
-        }))
-        .await;
-        let base = Arc::new(MockProvider::new_accept_all().with_tier(ProviderTier::Near));
-        base.set_error_override(Some(CompletionError::HttpError {
-            status_code: 400,
-            message: "This model's maximum context length is 262144 tokens.".to_string(),
-            is_external: true,
-        }))
-        .await;
-
-        {
-            let mut m = pool.provider_mappings.write().await;
-            m.model_to_providers.insert(
-                model_id.clone(),
-                vec![
-                    base.clone() as Arc<InferenceProviderTrait>,
-                    long.clone() as Arc<InferenceProviderTrait>,
-                ],
-            );
-        }
-        {
-            let mut states = pool
-                .provider_load_state
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
-            states
-                .entry(Arc::as_ptr(&base) as *const () as usize)
-                .or_default()
-                .max_context_tokens = Some(262_144);
-            states
-                .entry(Arc::as_ptr(&long) as *const () as usize)
-                .or_default()
-                .max_context_tokens = Some(1_048_576);
-        }
-
-        // Same ~1.2MB fixture as the priority-agnostic test above: the
-        // internally-computed requirement (~360k) selects the long tier.
-        let mut params = fallback_params(&model_id);
-        params.messages[0].content = Some(serde_json::Value::String("a".repeat(1_200_000)));
-
-        let result = pool
-            .chat_completion_with_attribution_and_hints(
-                params,
-                "test-hash".to_string(),
-                ChatRoutingHints {
-                    request_priority: -2,
-                    ..Default::default()
-                },
-            )
-            .await;
-        let err = match result {
-            Err(e) => e,
-            Ok(_) => panic!("the long tier's 503 must surface, not a base success"),
-        };
-
-        assert!(
-            long.last_chat_params().await.is_some(),
-            "the size-selected (long) tier must still be tried"
-        );
-        assert!(
-            base.last_chat_params().await.is_none(),
-            "negative priority: the base tier must NEVER be tried as a fallback"
-        );
-        match err {
-            CompletionError::HttpError { status_code, .. } => {
-                assert_eq!(
-                    status_code, 503,
-                    "the long tier's retryable error must surface"
-                )
-            }
-            other => panic!("expected the long tier's HttpError(503), got: {other}"),
-        }
-    }
-
-    /// Regression test for review finding 1 on #1117: the negative-priority
-    /// pin must block only the RETRYABLE-error spill between NEAR tiers
-    /// (previous test), never the existing context-length-400 self-heal. A
-    /// request whose ESTIMATE fits the pinned (base) tier but whose ACTUAL
-    /// size does not — a byte-heuristic under-estimate — must still fall through to the
-    /// larger declared NEAR sibling, exactly as it would at priority >= 0
-    /// (`context_400_fall_through_does_not_clobber_retryable_error` above).
-    #[tokio::test]
-    async fn low_priority_context_400_still_falls_through_to_larger_near_tier() {
-        use inference_providers::mock::MockProvider;
-        use inference_providers::{CompletionError, ProviderTier};
-
-        let pool = InferenceProviderPool::new(None, ExternalProvidersConfig::default());
-        let model_id = "z-ai/glm-5.2".to_string();
-
-        let base = Arc::new(MockProvider::new_accept_all().with_tier(ProviderTier::Near));
-        base.set_error_override(Some(CompletionError::HttpError {
-            status_code: 400,
-            message: "This model's maximum context length is 262144 tokens.".to_string(),
-            is_external: true,
-        }))
-        .await;
-        // No error override: the long tier serves successfully.
-        let long = Arc::new(MockProvider::new_accept_all().with_tier(ProviderTier::Near));
-
-        {
-            let mut m = pool.provider_mappings.write().await;
-            m.model_to_providers.insert(
-                model_id.clone(),
-                vec![
-                    base.clone() as Arc<InferenceProviderTrait>,
-                    long.clone() as Arc<InferenceProviderTrait>,
-                ],
-            );
-        }
-        {
-            let mut states = pool
-                .provider_load_state
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
-            states
-                .entry(Arc::as_ptr(&base) as *const () as usize)
-                .or_default()
-                .max_context_tokens = Some(262_144);
-            states
-                .entry(Arc::as_ptr(&long) as *const () as usize)
-                .or_default()
-                .max_context_tokens = Some(1_048_576);
-        }
-        pool.provider_failure_counts
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(Arc::as_ptr(&base) as *const () as usize, 10);
-
-        // ~833KB of text -> internally-computed requirement is ~250k,
-        // comfortably inside base's 262144 window, so the pin selects base —
-        // but base still 400s on the actual (under-estimated) request.
-        let mut params = fallback_params(&model_id);
-        params.messages[0].content = Some(serde_json::Value::String("a".repeat(833_334)));
-
-        let result = pool
-            .chat_completion_with_attribution_and_hints(
-                params,
-                "test-hash".to_string(),
-                ChatRoutingHints {
-                    request_priority: -2,
-                    ..Default::default()
-                },
-            )
-            .await;
-
-        match result {
-            Ok(_) => {}
-            Err(e) => panic!(
-                "the long provider must be attempted and serve the \
-                 context-400 fall-through, got error: {e}"
-            ),
-        }
-        assert!(
-            base.last_chat_params().await.is_some(),
-            "the pinned (base) tier must still be tried first"
-        );
-        assert!(
-            long.last_chat_params().await.is_some(),
-            "the larger declared NEAR sibling must be tried after the pinned \
-             tier's context-length 400, even at negative priority"
-        );
-    }
-
-    #[tokio::test]
-    async fn low_priority_model_not_found_can_fall_through_to_other_near_tier() {
-        use inference_providers::mock::MockProvider;
-        use inference_providers::{CompletionError, ProviderTier};
-
-        let pool = InferenceProviderPool::new(None, ExternalProvidersConfig::default());
-        let model_id = "z-ai/glm-5.2".to_string();
-        let base = Arc::new(MockProvider::new_accept_all().with_tier(ProviderTier::Near));
-        base.set_error_override(Some(CompletionError::HttpError {
-            status_code: 404,
-            message: "model not found".to_string(),
-            is_external: true,
-        }))
-        .await;
-        let long = Arc::new(MockProvider::new_accept_all().with_tier(ProviderTier::Near));
-        {
-            let mut mappings = pool.provider_mappings.write().await;
-            mappings.model_to_providers.insert(
-                model_id.clone(),
-                vec![
-                    base.clone() as Arc<InferenceProviderTrait>,
-                    long.clone() as Arc<InferenceProviderTrait>,
-                ],
-            );
-        }
-        {
-            let mut states = pool
-                .provider_load_state
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
-            states
-                .entry(Arc::as_ptr(&base) as *const () as usize)
-                .or_default()
-                .max_context_tokens = Some(262_144);
-            states
-                .entry(Arc::as_ptr(&long) as *const () as usize)
-                .or_default()
-                .max_context_tokens = Some(1_048_576);
-        }
-        let mut params = fallback_params(&model_id);
-        params.messages[0].content = Some(serde_json::Value::String("a".repeat(833_334)));
-        let result = pool
-            .chat_completion_with_attribution_and_hints(
-                params,
-                "test-hash".to_string(),
-                ChatRoutingHints {
-                    request_priority: -2,
-                    ..Default::default()
-                },
-            )
-            .await;
-        if let Err(error) = result {
-            panic!("model-not-found fall-through should reach the other NEAR tier: {error}");
-        }
-        assert!(base.last_chat_params().await.is_some());
-        assert!(long.last_chat_params().await.is_some());
-    }
-
-    #[tokio::test]
-    async fn low_priority_context_400_survives_same_tier_retryable_failure() {
-        use inference_providers::mock::MockProvider;
-        use inference_providers::{CompletionError, ProviderTier};
-
-        let pool = InferenceProviderPool::new(None, ExternalProvidersConfig::default());
-        let model_id = "z-ai/glm-5.2".to_string();
-        let base_rejects = Arc::new(MockProvider::new_accept_all().with_tier(ProviderTier::Near));
-        base_rejects
-            .set_error_override(Some(CompletionError::HttpError {
-                status_code: 400,
-                message: "This model's maximum context length is 262144 tokens.".to_string(),
-                is_external: true,
-            }))
-            .await;
-        let base_busy = Arc::new(MockProvider::new_accept_all().with_tier(ProviderTier::Near));
-        base_busy
-            .set_error_override(Some(CompletionError::HttpError {
-                status_code: 503,
-                message: "queue full".to_string(),
-                is_external: true,
-            }))
-            .await;
-        let long = Arc::new(MockProvider::new_accept_all().with_tier(ProviderTier::Near));
-        {
-            let mut mappings = pool.provider_mappings.write().await;
-            mappings.model_to_providers.insert(
-                model_id.clone(),
-                vec![
-                    base_rejects.clone() as Arc<InferenceProviderTrait>,
-                    base_busy.clone() as Arc<InferenceProviderTrait>,
-                    long.clone() as Arc<InferenceProviderTrait>,
-                ],
-            );
-        }
-        {
-            let mut states = pool
-                .provider_load_state
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
-            for provider in [&base_rejects, &base_busy] {
-                states
-                    .entry(Arc::as_ptr(provider) as *const () as usize)
-                    .or_default()
-                    .max_context_tokens = Some(262_144);
-            }
-            states
-                .entry(Arc::as_ptr(&long) as *const () as usize)
-                .or_default()
-                .max_context_tokens = Some(1_048_576);
-        }
-        pool.provider_failure_counts
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(Arc::as_ptr(&base_busy) as *const () as usize, 10);
-
-        let mut params = fallback_params(&model_id);
-        params.messages[0].content = Some(serde_json::Value::String("a".repeat(833_334)));
-        let result = pool
-            .chat_completion_with_attribution_and_hints(
-                params,
-                "test-hash".to_string(),
-                ChatRoutingHints {
-                    request_priority: -2,
-                    ..Default::default()
-                },
-            )
-            .await;
-        if let Err(error) = result {
-            panic!("context fall-through should survive a busy same-tier provider: {error}");
-        }
-        assert!(base_rejects.last_chat_params().await.is_some());
-        assert!(base_busy.last_chat_params().await.is_some());
-        assert!(long.last_chat_params().await.is_some());
     }
 
     /// The requirement refinement only activates for models whose providers
     /// declare ≥2 distinct capacities — for every other model the hint is
     /// left exactly as the caller set it (byte-identical routing). For
-    /// multi-tier models the hint becomes
+    /// multi-capacity models the hint becomes
     /// ceil(countable × safety_factor) + overhead (never `max_tokens`),
     /// computed from the request itself (whatever the incoming hint was).
     #[tokio::test]
@@ -13749,14 +12931,14 @@ mod tests {
         let pool = InferenceProviderPool::new(None, ExternalProvidersConfig::default());
         let model = "z-ai/glm-5.2".to_string();
 
-        let base: Arc<InferenceProviderTrait> =
+        let small: Arc<InferenceProviderTrait> =
             Arc::new(MockProvider::new().with_tier(ProviderTier::Near));
-        let long: Arc<InferenceProviderTrait> =
+        let large: Arc<InferenceProviderTrait> =
             Arc::new(MockProvider::new().with_tier(ProviderTier::Near));
         {
             let mut m = pool.provider_mappings.write().await;
             m.model_to_providers
-                .insert(model.clone(), vec![base.clone(), long.clone()]);
+                .insert(model.clone(), vec![small.clone(), large.clone()]);
         }
 
         // 400k bytes of text → countable = 100_000 tokens; 1 message → 4
@@ -13772,7 +12954,7 @@ mod tests {
                 .provider_load_state
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
-            for p in [&base, &long] {
+            for p in [&small, &large] {
                 states
                     .entry(Arc::as_ptr(p) as *const () as usize)
                     .or_default()
@@ -13794,7 +12976,7 @@ mod tests {
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
             states
-                .entry(Arc::as_ptr(&long) as *const () as usize)
+                .entry(Arc::as_ptr(&large) as *const () as usize)
                 .or_default()
                 .max_context_tokens = Some(1_048_576);
         }
@@ -14141,64 +13323,13 @@ mod tests {
             .placement
     }
 
-    #[tokio::test]
-    async fn pool_sets_placement_context_for_two_tier_model() {
-        let model = "z-ai/glm-5.3-flash";
-        let (pool, providers) = capacity_pool(model, &[100_000, 1_048_576]).await;
-        let (base, long) = (&providers[0], &providers[1]);
-
-        // Short: fits the base tier, so it is not heavy.
-        let mut short = sized_params(model, 4_000);
-        short.max_tokens = Some(2_000);
-        let _stream = pool
-            .chat_completion_stream(short, "h1".to_string(), ChatRoutingHints::default())
-            .await
-            .expect("served");
-        let ctx = served_placement(base).await;
-        assert_eq!(ctx.prompt_tokens, Some(heuristic_requirement(4_000)));
-        assert!(!ctx.prefill_heavy);
-
-        // Heavy iff the prompt > base_capacity: 400k bytes → ~120k tokens of
-        // input, over the 100k base window.
-        let mut heavy = sized_params(model, 400_000);
-        heavy.max_tokens = Some(8_000);
-        let _stream = pool
-            .chat_completion_stream(heavy, "h2".to_string(), ChatRoutingHints::default())
-            .await
-            .expect("served");
-        let ctx = served_placement(long).await;
-        let prompt = heuristic_requirement(400_000);
-        assert_eq!(ctx.prompt_tokens, Some(prompt));
-        assert!(prompt > 100_000);
-        assert!(ctx.prefill_heavy);
-    }
-
-    #[tokio::test]
-    async fn single_tier_model_is_never_heavy() {
-        let model = "z-ai/glm-5.3-flash";
-        let (pool, providers) = capacity_pool(model, &[100_000]).await;
-
-        // Oversized for the only tier: still sized, never heavy.
-        let _stream = pool
-            .chat_completion_stream(
-                sized_params(model, 600_000),
-                "h".to_string(),
-                ChatRoutingHints::default(),
-            )
-            .await
-            .expect("served");
-        let ctx = served_placement(&providers[0]).await;
-        assert_eq!(ctx.prompt_tokens, Some(heuristic_requirement(600_000)));
-        assert!(!ctx.prefill_heavy);
-    }
-
     /// Output length never enters routing: a short prompt with a huge
-    /// `max_tokens` stays on the base tier, and is not prefill-heavy.
+    /// `max_tokens` keeps its prompt-only estimate and stays on the smaller window.
     #[tokio::test]
-    async fn max_tokens_does_not_change_tier() {
+    async fn max_tokens_does_not_change_provider_order() {
         let model = "z-ai/glm-5.3-flash";
         let (pool, providers) = capacity_pool(model, &[100_000, 1_048_576]).await;
-        let (base, long) = (&providers[0], &providers[1]);
+        let (small, large) = (&providers[0], &providers[1]);
 
         let mut params = sized_params(model, 4_000);
         params.max_tokens = Some(900_000);
@@ -14209,24 +13340,23 @@ mod tests {
         let prompt = heuristic_requirement(4_000);
         assert_eq!(hints.estimated_tokens.map(u64::from), Some(prompt));
         assert_eq!(params.placement.prompt_tokens, Some(prompt));
-        assert!(!params.placement.prefill_heavy);
 
         let _stream = pool
             .chat_completion_stream(params, "h".to_string(), ChatRoutingHints::default())
             .await
             .expect("served");
         assert!(
-            base.last_chat_params().await.is_some(),
-            "a short prompt sorts base first"
+            small.last_chat_params().await.is_some(),
+            "a short prompt sorts the smaller window first"
         );
         assert!(
-            long.last_chat_params().await.is_none(),
-            "max_tokens must not push a short prompt to the long tier"
+            large.last_chat_params().await.is_none(),
+            "max_tokens must not push a short prompt to the larger window"
         );
     }
 
     /// Routing never asks a backend for a token count (the trait has no such
-    /// method): a prompt right at the base capacity is sized by the byte
+    /// method): a prompt right at the smaller capacity is sized by the byte
     /// estimate alone, with no band or factor switch around the boundary.
     #[tokio::test]
     async fn routing_never_calls_count_tokens() {
@@ -14240,8 +13370,21 @@ mod tests {
             let prompt = heuristic_requirement(bytes);
             assert_eq!(hints.estimated_tokens.map(u64::from), Some(prompt));
             assert_eq!(params.placement.prompt_tokens, Some(prompt));
-            assert_eq!(params.placement.prefill_heavy, prompt > 100_000);
         }
+    }
+
+    /// The model's one provider takes a request of any length its window
+    /// holds: there is no size boundary that routes or refuses it.
+    #[tokio::test]
+    async fn the_only_provider_serves_a_long_request() {
+        let model = "z-ai/glm-5.3-flash";
+        let (pool, providers) = capacity_pool(model, &[1_048_576]).await;
+
+        // About 500k tokens of input.
+        pool.chat_completion(sized_params(model, 2_000_000), "h".to_string())
+            .await
+            .expect("served");
+        assert!(providers[0].last_chat_params().await.is_some());
     }
 
     /// Every model gets its placement context: there is no allow-list.
@@ -14260,7 +13403,6 @@ mod tests {
             .expect("served");
         let ctx = served_placement(&providers[1]).await;
         assert_eq!(ctx.prompt_tokens, Some(heuristic_requirement(1_200_000)));
-        assert!(ctx.prefill_heavy);
     }
 
     #[tokio::test]
@@ -14277,47 +13419,11 @@ mod tests {
             .expect("served");
         let ctx = served_placement(&providers[1]).await;
         assert_eq!(ctx.prompt_tokens, Some(heuristic_requirement(400_000)));
-        assert!(ctx.prefill_heavy);
         assert!(ctx.affinity.is_some());
         assert_eq!(
             ctx.affinity_source,
             placement::decision::AffinitySource::Header
         );
-    }
-
-    /// An attested fallback with a smaller declared window than the NEAR
-    /// base must not lower the heavy boundary: heavy is decided on the NEAR
-    /// tiers' capacities, the same set that decides each Fleet's tier.
-    #[tokio::test]
-    async fn fallback_capacity_does_not_skew_heavy() {
-        use inference_providers::mock::MockProvider;
-        use inference_providers::ProviderTier;
-
-        let model = "z-ai/glm-5.3-flash";
-        let (pool, _providers) = capacity_pool(model, &[100_000, 1_048_576]).await;
-        let fallback = Arc::new(MockProvider::new_accept_all().with_tier(ProviderTier::Attested3p));
-        pool.provider_mappings
-            .write()
-            .await
-            .model_to_providers
-            .get_mut(model)
-            .unwrap()
-            .push(fallback.clone() as Arc<InferenceProviderTrait>);
-        pool.provider_load_state
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .entry(Arc::as_ptr(&fallback) as *const () as usize)
-            .or_default()
-            .max_context_tokens = Some(50_000);
-
-        // ~72k tokens: over the fallback's 50k, within the NEAR base's 100k.
-        let mut params = sized_params(model, 240_000);
-        let mut hints = ChatRoutingHints::default();
-        pool.apply_context_routing(model, &mut params, &mut hints)
-            .await;
-        let prompt = params.placement.prompt_tokens.expect("sized");
-        assert!(prompt > 50_000 && prompt <= 100_000, "{prompt}");
-        assert!(!params.placement.prefill_heavy);
     }
 
     /// Refine and placement share one formula: the tier sort's requirement
@@ -14334,22 +13440,6 @@ mod tests {
         assert_eq!(
             hints.estimated_tokens.map(u64::from),
             params.placement.prompt_tokens
-        );
-    }
-
-    #[test]
-    fn base_capacity_is_the_smallest_of_two_or_more_declared() {
-        use context_routing::base_capacity;
-        assert_eq!(base_capacity([]), None);
-        assert_eq!(base_capacity([Some(100_000)]), None);
-        assert_eq!(base_capacity([Some(100_000), Some(100_000), None]), None);
-        assert_eq!(
-            base_capacity([None, Some(1_048_576), Some(100_000)]),
-            Some(100_000)
-        );
-        assert_eq!(
-            base_capacity([Some(262_144), Some(100_000), Some(1_048_576)]),
-            Some(100_000)
         );
     }
 
@@ -14493,7 +13583,6 @@ mod tests {
                 "operation:chat_completion".to_string(),
                 // No declared capacities and no size constraint in this setup.
                 "provider_ctx:unbounded".to_string(),
-                "context_tier:default".to_string(),
             ]
         );
 
@@ -14507,7 +13596,6 @@ mod tests {
                 "fallback:false".to_string(),
                 "operation:chat_completion".to_string(),
                 "provider_ctx:unbounded".to_string(),
-                "context_tier:default".to_string(),
             ]
         );
     }

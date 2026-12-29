@@ -49,8 +49,6 @@ pub enum AdmitAnswer {
     /// 200 with this body (its `request_id` is replaced by the request's).
     Allow(Box<AdmitAllowed>),
     AllowWithVersion(Box<AdmitAllowed>, Option<u32>),
-    /// 200 with this body and the top-level `long_context_allowed` flag set to this value.
-    AllowWithLongContext(Box<AdmitAllowed>, bool),
     /// The denial of this code, with the status the contract gives it.
     Deny(ErrorCode),
     /// A 5xx with a body that carries no contract `code`: a fault, not a denial.
@@ -204,15 +202,6 @@ impl Respond for AdmitResponder {
                     }
                     None => response,
                 }
-            }
-            AdmitAnswer::AllowWithLongContext(body, long_context_allowed) => {
-                let mut body = (**body).clone();
-                body.request_id = admitted.request_id;
-                let mut value = serde_json::to_value(&body).expect("the allow serializes");
-                value["long_context_allowed"] = json!(long_context_allowed);
-                ResponseTemplate::new(200)
-                    .insert_header("x-contract-version", "10")
-                    .set_body_json(value)
             }
             AdmitAnswer::AllowAfter(delay, body) => {
                 let mut body = (**body).clone();

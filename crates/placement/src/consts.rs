@@ -63,12 +63,7 @@ pub const AFFINITY_ABS_SLACK: f64 = 0.25;
 /// cold prefill of the prompt elsewhere. There is no evidence yet for other
 /// values.
 ///
-/// This rule now governs every pinned request. Previously, prompts at or below
-/// the base-tier window used the score+slack bound, which released warm pins
-/// (and their prefix cache) whenever the pinned slot was slightly busier than
-/// the best. The factor tunes the rule but cannot restore that old behavior for
-/// short prompts; rollback for that is the placement kill switch (routes
-/// everything legacy) or reverting the change.
+/// This rule governs every pinned request.
 pub const PIN_HOLD_FACTOR: f64 = 1.0;
 
 /// Whether smart placement is on. False routes every request through legacy
@@ -81,30 +76,8 @@ pub const PLACEMENT_ENABLED: bool = true;
 /// 10 minutes, matching OpenRouter's sticky-session TTL.
 pub const PIN_TTL_MS: u64 = 600_000;
 
-// Heavy lane (see `policy`). There is deliberately no class-line constant:
-// whether a request is heavy is the pool's decision, from its declared tier
-// capacities, and arrives as `PlaceInput::prefill_heavy`.
-
-/// The largest share of a Fleet's live replicas that may be heavy-lane
-/// members: `lane_cap = ceil(live * HEAVY_SHARE)`.
-pub const HEAVY_SHARE: f64 = 0.25;
+// Lane membership (see `policy`).
 
 /// A replica whose load (prefill backlog + pending tokens) is at least this
-/// is a heavy-lane member, whatever the class of the requests that put the
-/// load there.
+/// is a lane member: new requests avoid it while a non-member is eligible.
 pub const LANE_LOAD_TOKENS: u64 = 64_000;
-
-/// A heavy request is admitted to a base-tier replica only while that
-/// replica's load plus the request's prompt stays at or under this.
-pub const HEAVY_BACKLOG_CAP: u64 = 300_000;
-
-/// The largest prompt a base-tier replica admits as heavy work, whatever its
-/// load. Base engines accept up to 1M context, so without this a prompt that
-/// overflows the long tier would put a 500K+ prefill on a base replica and
-/// undo the long tier's isolation. Anything larger finds no candidate on base
-/// (`LegacyReason::LaneFull`). Below `HEAVY_BACKLOG_CAP`, so the base lane has
-/// no idle waiver: an idle replica always fits one prompt this size.
-pub const HEAVY_BASE_MAX_PROMPT: u64 = 200_000;
-
-/// The same admission cap for long-tier replicas, which prefill faster.
-pub const LONG_BACKLOG_CAP: u64 = 600_000;

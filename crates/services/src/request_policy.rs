@@ -1,11 +1,9 @@
 //! What the platform API decided for the current request, for the checks that used to
-//! read the organization from the database: the models it allows and its long-context
-//! policy. The API-key middleware puts it in scope for the request. It stays in memory for
-//! the request and is never logged.
+//! read the organization from the database: the models it allows. The API-key middleware
+//! puts it in scope for the request. It stays in memory for the request and is never logged.
 //!
 //! On a metered route the decision is admission's: admission already refused a model the key
-//! may not use and a request past the organization's long-context limit, so the policy in
-//! scope allows every model and the long-context tier.
+//! may not use, so the policy in scope allows every model.
 //!
 //! A task-local does not follow `tokio::spawn`: work spawned off a request must carry it,
 //! as [`crate::caller_credential::spawn_with_caller_credential`] does.
@@ -15,26 +13,9 @@ use std::future::Future;
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct LongContextPolicy {
-    pub disabled_models: HashSet<String>,
-    pub disabled_all: bool,
-    pub blocked_model_names: HashSet<String>,
-}
-
-impl LongContextPolicy {
-    /// Whether the organization may use `model_name`'s long-context tier.
-    pub fn allows(&self, model_name: &str) -> bool {
-        !self.disabled_all
-            && !self.disabled_models.contains(model_name)
-            && !self.blocked_model_names.contains(model_name)
-    }
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RequestPolicy {
     /// The canonical names the organization allows; `None` allows every model.
     pub allowed_models: Option<Arc<HashSet<String>>>,
-    pub long_context: LongContextPolicy,
 }
 
 tokio::task_local! {
@@ -89,27 +70,9 @@ mod tests {
         assert!(current_request_policy().is_none());
         let policy = Arc::new(RequestPolicy {
             allowed_models: Some(Arc::new(["m".to_string()].into())),
-            ..RequestPolicy::default()
         });
         let seen = with_request_policy(policy.clone(), async { current_request_policy() }).await;
         assert_eq!(seen, Some(policy));
         assert!(current_request_policy().is_none());
-    }
-
-    #[test]
-    fn long_context_follows_the_three_inputs() {
-        let policy = LongContextPolicy {
-            disabled_models: ["a".to_string()].into(),
-            disabled_all: false,
-            blocked_model_names: ["b".to_string()].into(),
-        };
-        assert!(policy.allows("c"));
-        assert!(!policy.allows("a"));
-        assert!(!policy.allows("b"));
-        assert!(!LongContextPolicy {
-            disabled_all: true,
-            ..LongContextPolicy::default()
-        }
-        .allows("c"));
     }
 }

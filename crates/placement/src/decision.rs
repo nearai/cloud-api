@@ -4,7 +4,7 @@
 //!
 //! A decision picks one replica slot (`host#index`), scoring every eligible
 //! slot on its own state and its own pending load. The rules run in two
-//! stages: the per-replica rules, then the heavy lane over their survivors,
+//! stages: the per-replica rules, then the lane filter over their survivors,
 //! judged against a lane view of every live replica.
 
 use std::collections::HashMap;
@@ -16,11 +16,9 @@ use rand::Rng;
 
 use crate::affinity::{pin_id, select, AffinityKey, PinId, Selection};
 use crate::consts::FRESH_MAX_MS;
-use crate::policy::{classify, lane_admits, lane_view, Class, LaneView, PriorityBand, Tier};
+use crate::policy::{lane_admits, lane_view, LaneView, PriorityBand};
 use crate::rules::{first_exclusion, saturated, Exclusion, Rule, ALL_RULES};
-use crate::score::{
-    effective_backlog, fleet_median_tps, known_idle, pending_for, replica_score, Pending,
-};
+use crate::score::{effective_backlog, fleet_median_tps, pending_for, replica_score, Pending};
 use crate::snapshot::{ReplicaView, SlotId, Snapshot};
 use crate::tuning::Tuning;
 
@@ -28,8 +26,8 @@ use crate::tuning::Tuning;
 /// [`crate::snapshot::ReplicaView`] against, plus the rest of what
 /// `Placer::place` needs to score and pick a slot.
 ///
-/// `prompt_tokens` and `prefill_heavy` come from the pool's
-/// `PlacementContext`; placement never estimates a request's size itself.
+/// `prompt_tokens` comes from the pool's `PlacementContext`; placement never
+/// estimates a request's size itself.
 /// Sizing is prompt-only: the output allowance influences nothing here.
 ///
 /// `affinity` holds an [`AffinityKey`], which has no `Debug`/`Display`, so
@@ -42,10 +40,6 @@ pub struct PlaceInput {
     /// `Rule::Context` checks against each replica's engine
     /// `max_context_tokens`.
     pub prompt_tokens: u64,
-    /// The lane class: `prompt_tokens` exceeds the base tier's capacity.
-    /// Lane admission and heavy pin writes follow it. Pin continuity does
-    /// not: every pinned request is judged by the same load test (`pin_holds`).
-    pub prefill_heavy: bool,
     /// `params.request_priority`.
     pub priority: i32,
     /// The caller-derived affinity key (e.g. from a conversation id), if
@@ -60,7 +54,6 @@ impl std::fmt::Debug for PlaceInput {
         f.debug_struct("PlaceInput")
             .field("model", &self.model)
             .field("prompt_tokens", &self.prompt_tokens)
-            .field("prefill_heavy", &self.prefill_heavy)
             .field("priority", &self.priority)
             .field("affinity", &self.affinity.is_some())
             .field("affinity_source", &self.affinity_source)
@@ -107,17 +100,8 @@ pub enum LegacyReason {
     NoneEligible,
     /// Placement had state but every eligible replica was busy or capped; the
     /// request is routed by legacy (load-blind) routing. No stage-1 survivor
-    /// and every live replica saturated (`rules::saturated`), for short and
-    /// heavy requests alike.
+    /// and every live replica saturated (`rules::saturated`).
     CapacityFull,
-    /// Placement had state but every eligible replica was busy or capped; the
-    /// request is routed by legacy (load-blind) routing. A heavy request on
-    /// base where the lane filter left no candidate.
-    LaneFull,
-    /// Placement had state but every eligible replica was busy or capped; the
-    /// request is routed by legacy (load-blind) routing. A heavy request on
-    /// long where the backlog cap left no candidate.
-    LongFull,
     /// Reserved for the caller: the chosen host isn't in its host map.
     HostUnmapped,
     /// Reserved for the caller: the chosen host's index is outside the
@@ -138,8 +122,6 @@ impl LegacyReason {
             LegacyReason::Stale => "stale",
             LegacyReason::NoneEligible => "none_eligible",
             LegacyReason::CapacityFull => "capacity_full",
-            LegacyReason::LaneFull => "lane_full",
-            LegacyReason::LongFull => "long_full",
             LegacyReason::HostUnmapped => "host_unmapped",
             LegacyReason::KeyGroup => "key_group",
             LegacyReason::Incomplete => "incomplete",
@@ -187,17 +169,11 @@ pub struct DecisionRecord {
     pub outcome: &'static str,
     /// The `LegacyReason::as_str`, for legacy decisions.
     pub reason: Option<&'static str>,
-    pub tier: Tier,
-    /// The lane class, from `PlaceInput::prefill_heavy`.
-    pub class: Class,
-    /// `RoutePolicy::as_str`, for placed decisions.
-    pub strategy: Option<&'static str>,
     /// `PriorityBand::as_str`.
     pub priority_band: &'static str,
-    /// Lane members and the lane cap, as seen by this decision (0 when it
-    /// never got as far as the lane).
+    /// Lane members, as seen by this decision (0 when it never got as far as
+    /// the lane).
     pub lane_size: u16,
-    pub lane_cap: u16,
     pub prompt_tokens: u64,
     /// Time spent in `Placer::place`, in microseconds.
     pub place_us: u32,
@@ -237,16 +213,12 @@ pub struct DecisionRecord {
 
 impl DecisionRecord {
     /// A record with the request's own fields filled in and nothing chosen.
-    fn empty(input: &PlaceInput, snap: &Snapshot, tier: Tier, outcome: &'static str) -> Self {
+    fn empty(input: &PlaceInput, snap: &Snapshot, outcome: &'static str) -> Self {
         DecisionRecord {
             outcome,
             reason: None,
-            tier,
-            class: Class::of(input.prefill_heavy),
-            strategy: None,
             priority_band: PriorityBand::of(input.priority).as_str(),
             lane_size: 0,
-            lane_cap: 0,
             prompt_tokens: input.prompt_tokens,
             place_us: 0,
             rank: None,
@@ -289,14 +261,12 @@ impl Tally {
     }
 }
 
-/// A stage-1 survivor, the pending load it is scored with, its lane load
-/// (`effective_backlog + pending.tok`), and whether that load is known to be
-/// zero (`known_idle` with nothing pending), for the lane's idle waiver.
+/// A stage-1 survivor, the pending load it is scored with, and its lane load
+/// (`effective_backlog + pending.tok`).
 struct Candidate<'a> {
     view: &'a ReplicaView,
     pending: Pending,
     load: u64,
-    idle: bool,
 }
 
 /// The load test on a request's follow pin.
@@ -310,13 +280,10 @@ struct PinTest {
 /// Pin continuity for a request pinned to `pin`: `None` when `pin` is not an
 /// admitted candidate, else whether it holds.
 ///
-/// This rule governs every pinned request. Before it, prompts at or below the
-/// base-tier window used the score+slack bound, which released a warm pin (and
-/// its prefix cache) whenever the pinned slot was slightly busier than the
-/// best; only heavy prompts were judged on load.
+/// This rule governs every pinned request.
 ///
 /// The pin holds iff `pinned_load <= best_other_load + prompt * factor`
-/// (`Tuning::pin_hold_factor`), with `load` the lane's (effective backlog
+/// (`Tuning::pin_hold_factor`), with `load` the lane load (effective backlog
 /// plus pending tokens) and `best_other_load` the lightest other admitted
 /// candidate. In words: stay on the warm replica unless waiting behind its
 /// backlog costs more than a cold prefill of the prompt on the lightest
@@ -343,42 +310,31 @@ fn pin_holds(
 }
 
 /// The pure placement decision-maker for one Fleet. Holds the deployment's
-/// pin secret, the Fleet's tier and a handle to the live [`Tuning`] — no I/O.
+/// pin secret and a handle to the live [`Tuning`] — no I/O.
 /// The handle is written by the caller (an admin setting reload); a decision
 /// reads it once, so one decision sees one consistent tuning.
 pub struct Placer {
     pin_secret: [u8; 32],
-    tier: Tier,
     tuning: Arc<ArcSwap<Tuning>>,
 }
 
 impl Placer {
     /// A placer on the default tuning, which nothing changes.
-    pub fn new(pin_secret: [u8; 32], tier: Tier) -> Self {
+    pub fn new(pin_secret: [u8; 32]) -> Self {
         Self::with_tuning(
             pin_secret,
-            tier,
             Arc::new(ArcSwap::from_pointee(Tuning::default())),
         )
     }
 
     /// A placer reading `tuning`, shared with whoever updates it.
-    pub fn with_tuning(pin_secret: [u8; 32], tier: Tier, tuning: Arc<ArcSwap<Tuning>>) -> Self {
-        Self {
-            pin_secret,
-            tier,
-            tuning,
-        }
+    pub fn with_tuning(pin_secret: [u8; 32], tuning: Arc<ArcSwap<Tuning>>) -> Self {
+        Self { pin_secret, tuning }
     }
 
     /// The live tuning handle this placer reads.
     pub fn tuning_handle(&self) -> &Arc<ArcSwap<Tuning>> {
         &self.tuning
-    }
-
-    /// The capacity tier this placer serves.
-    pub fn tier(&self) -> Tier {
-        self.tier
     }
 
     /// Decide where `input` goes on this Fleet, given the latest snapshot and
@@ -444,21 +400,18 @@ impl Placer {
             live.push((view, load));
             match exclusion {
                 None => {
-                    let idle = known_idle(&view.state.load) && pending == Pending::default();
                     candidates.push(Candidate {
                         view,
                         pending,
                         load,
-                        idle,
                     });
                 }
                 Some(Exclusion(rule)) => tally.add(rule),
             }
         }
 
-        // Stage 2: the heavy lane, admitting stage-1 survivors against a view
+        // Stage 2: the lane filter, admitting stage-1 survivors against a view
         // of every live replica.
-        let class = Class::of(input.prefill_heavy);
         let lane = {
             let survivors: Vec<&SlotId> = candidates.iter().map(|c| &c.view.slot).collect();
             lane_view(&live, &survivors, tuning.lane_load_tokens)
@@ -466,8 +419,8 @@ impl Placer {
 
         // No stage-1 survivor is a state problem (stale, not ready, over
         // context, no load counts), so `NoneEligible`, except when every live
-        // replica reported itself full: that is a capacity answer, for short
-        // and heavy requests alike. Either way the caller falls back.
+        // replica reported itself full: that is a capacity answer. Either way
+        // the caller falls back.
         if candidates.is_empty() {
             let all_full =
                 !live.is_empty() && live.iter().all(|(v, _)| saturated(v, tuning.kv_max));
@@ -480,16 +433,7 @@ impl Placer {
         }
 
         candidates.retain(|c| {
-            let is_member = lane.members.contains(&c.view.slot);
-            let admitted = lane_admits(
-                self.tier,
-                class,
-                c.load,
-                c.idle,
-                input.prompt_tokens,
-                is_member,
-                &lane,
-            );
+            let admitted = lane_admits(lane.members.contains(&c.view.slot), &lane);
             if !admitted {
                 tally.add(Rule::Lane);
             }
@@ -497,15 +441,15 @@ impl Placer {
         });
 
         if candidates.is_empty() {
-            // Only the lane excluded the survivors. `lane_admits` always
-            // admits a short request when anything survived stage 1, so this
-            // is heavy in practice; a short request would still fall back.
-            let reason = match (class, self.tier) {
-                (Class::Heavy, Tier::Long) => LegacyReason::LongFull,
-                (Class::Heavy, Tier::Base) => LegacyReason::LaneFull,
-                (Class::Short, _) => LegacyReason::NoneEligible,
-            };
-            return self.legacy_in_lane(input, snap, &lane, reason, tally.record());
+            // `lane_admits` admits every survivor when none is clean, so this
+            // does not happen; the caller would fall back all the same.
+            return self.legacy_in_lane(
+                input,
+                snap,
+                &lane,
+                LegacyReason::NoneEligible,
+                tally.record(),
+            );
         }
 
         // The snapshot's replica order is the reader's; `select`'s keyless
@@ -527,10 +471,7 @@ impl Placer {
         let best_score = scores.iter().map(|(_, s)| *s).fold(f64::INFINITY, f64::min);
 
         // Pin lookup: only when this request carries an affinity key.
-        let pin_id_opt = input
-            .affinity
-            .as_ref()
-            .map(|k| pin_id(self.tier, k, &self.pin_secret));
+        let pin_id_opt = input.affinity.as_ref().map(|k| pin_id(k, &self.pin_secret));
         // A pin written on an earlier boot of its host points at a cold
         // cache: it is ignored, and rewritten wherever this request lands.
         let mut stale_boot_pin = false;
@@ -591,15 +532,11 @@ impl Placer {
             Selection::Pinned | Selection::BestOfTwo => None,
         };
 
-        // A keyed prompt-heavy placement always (re)writes its pin: lane membership
-        // follows the prefill backlog, so once it drains, the survivor set
-        // and the HRW walk over it can change, and only a pin keeps the next
-        // turn on its warm replica. Short requests pin only on a move or a
-        // half-TTL refresh.
+        // A keyed placement writes its pin only on a move or a half-TTL
+        // refresh.
         let mut pin_write: Option<(PinId, SlotId)> = None;
         if let Some(pid) = pin_id_opt {
-            let should_write = input.prefill_heavy
-                || stale_boot_pin
+            let should_write = stale_boot_pin
                 || match selected.selection {
                     Selection::Pinned => pin_lookup
                         .as_ref()
@@ -621,12 +558,8 @@ impl Placer {
         let record = DecisionRecord {
             outcome: "place",
             reason: None,
-            tier: self.tier,
-            class,
-            strategy: Some(classify(self.tier, class, &lane, &selected.slot).as_str()),
             priority_band: PriorityBand::of(input.priority).as_str(),
             lane_size: u16::try_from(lane.size).unwrap_or(u16::MAX),
-            lane_cap: u16::try_from(lane.cap).unwrap_or(u16::MAX),
             prompt_tokens: input.prompt_tokens,
             place_us: 0,
             rank,
@@ -670,7 +603,7 @@ impl Placer {
         reason: LegacyReason,
         excluded: Option<[(Rule, u16); 5]>,
     ) -> Decision {
-        let mut record = DecisionRecord::empty(input, snap, self.tier, "legacy");
+        let mut record = DecisionRecord::empty(input, snap, "legacy");
         record.reason = Some(reason.as_str());
         if let Some(excluded) = excluded {
             record.excluded = excluded;
@@ -678,7 +611,7 @@ impl Placer {
         Decision::Legacy { reason, record }
     }
 
-    /// A `Decision::Legacy` that also carries the lane's size and cap, for a
+    /// A `Decision::Legacy` that also carries the lane's size, for a
     /// fall-back decided after the lane was built.
     fn legacy_in_lane(
         &self,
@@ -691,7 +624,6 @@ impl Placer {
         let mut decision = self.legacy(input, snap, reason, Some(excluded));
         let record = decision.record_mut();
         record.lane_size = u16::try_from(lane.size).unwrap_or(u16::MAX);
-        record.lane_cap = u16::try_from(lane.cap).unwrap_or(u16::MAX);
         decision
     }
 }
@@ -700,11 +632,9 @@ impl Placer {
 mod tests {
     use super::*;
     use crate::affinity::{hrw_rank, AffinityKey};
+    use crate::consts::LANE_LOAD_TOKENS;
     use crate::consts::{FRESH_MAX_MS, PIN_TTL_MS};
-    use crate::consts::{
-        HEAVY_BACKLOG_CAP, HEAVY_BASE_MAX_PROMPT, LANE_LOAD_TOKENS, LONG_BACKLOG_CAP,
-    };
-    use crate::policy::{Class, PriorityBand, Tier};
+    use crate::policy::PriorityBand;
     use crate::snapshot::RoutedCounts;
     use crate::testkit::{input as base_input, slot, view as ready_view, NOW};
     use rand::rngs::StdRng;
@@ -724,7 +654,7 @@ mod tests {
     }
 
     fn placer() -> Placer {
-        Placer::new([1u8; 32], Tier::Base)
+        Placer::new([1u8; 32])
     }
 
     fn keyed(key: AffinityKey) -> PlaceInput {
@@ -778,8 +708,6 @@ mod tests {
     #[test]
     fn busy_or_capped_legacy_reasons_have_stable_names() {
         assert_eq!(LegacyReason::CapacityFull.as_str(), "capacity_full");
-        assert_eq!(LegacyReason::LaneFull.as_str(), "lane_full");
-        assert_eq!(LegacyReason::LongFull.as_str(), "long_full");
     }
 
     #[test]
@@ -810,7 +738,7 @@ mod tests {
             enabled: false,
             ..Tuning::default()
         }));
-        let p = Placer::with_tuning([1u8; 32], Tier::Base, handle.clone());
+        let p = Placer::with_tuning([1u8; 32], handle.clone());
         let (reason, record) =
             legacy_reason(p.place(&base_input(), &snap, &HashMap::new(), &mut rng));
         assert_eq!(reason, LegacyReason::Disabled);
@@ -978,7 +906,7 @@ mod tests {
         let secret = [4u8; 32];
         let slots = vec![slot("gpu01", 0), slot("gpu02", 0)];
         let key = find_key_with_home(&slots, &slot("gpu02", 0));
-        let pid = pin_id(Tier::Base, &key, &secret);
+        let pid = pin_id(&key, &secret);
         let mut snap = snap_with(vec![ready_view("gpu01", 0), ready_view("gpu02", 0)]);
         // The pin names gpu01#3, a replica index gone from gpu01's frame.
         std::sync::Arc::make_mut(&mut snap.pins).insert(
@@ -987,12 +915,8 @@ mod tests {
             NOW - 1_000,
         );
         let mut rng = StdRng::seed_from_u64(1);
-        let (chosen, record, pin_write) = placed(Placer::new(secret, Tier::Base).place(
-            &keyed(key),
-            &snap,
-            &HashMap::new(),
-            &mut rng,
-        ));
+        let (chosen, record, pin_write) =
+            placed(Placer::new(secret).place(&keyed(key), &snap, &HashMap::new(), &mut rng));
         assert_eq!(chosen, slot("gpu02", 0));
         assert_eq!(record.selection, Some("home"));
         assert_eq!(record.pinned.as_deref(), Some("gpu01#3"));
@@ -1005,7 +929,7 @@ mod tests {
         let secret = [4u8; 32];
         let slots = vec![slot("gpu01", 0), slot("gpu02", 0)];
         let key = find_key_with_home(&slots, &slot("gpu02", 0));
-        let pid = pin_id(Tier::Base, &key, &secret);
+        let pid = pin_id(&key, &secret);
         let pinned_on = |boot: &str| {
             let mut snap = snap_with(vec![ready_view("gpu01", 0), ready_view("gpu02", 0)]);
             snap.host_boots = HashMap::from([
@@ -1022,12 +946,7 @@ mod tests {
         };
         let place = |snap: &Snapshot| {
             let mut rng = StdRng::seed_from_u64(1);
-            placed(Placer::new(secret, Tier::Base).place(
-                &keyed(key.clone()),
-                snap,
-                &HashMap::new(),
-                &mut rng,
-            ))
+            placed(Placer::new(secret).place(&keyed(key.clone()), snap, &HashMap::new(), &mut rng))
         };
 
         // Written on the host's current boot: honoured.
@@ -1050,8 +969,8 @@ mod tests {
         let input = keyed(AffinityKey::from_bytes([3u8; 16]));
         let snap = snap_with(vec![ready_view("gpu01", 0), ready_view("gpu02", 0)]);
 
-        let a = Placer::new([9u8; 32], Tier::Base);
-        let b = Placer::new([9u8; 32], Tier::Base);
+        let a = Placer::new([9u8; 32]);
+        let b = Placer::new([9u8; 32]);
         let mut rng_a = StdRng::seed_from_u64(1);
         let mut rng_b = StdRng::seed_from_u64(2);
         let (slot_a, _, _) = placed(a.place(&input, &snap, &HashMap::new(), &mut rng_a));
@@ -1074,12 +993,8 @@ mod tests {
         let input = keyed(key);
 
         let mut rng = StdRng::seed_from_u64(1);
-        let (slot_a, record_a, pin_write) = placed(Placer::new(secret, Tier::Base).place(
-            &input,
-            &hot_snap(),
-            &HashMap::new(),
-            &mut rng,
-        ));
+        let (slot_a, record_a, pin_write) =
+            placed(Placer::new(secret).place(&input, &hot_snap(), &HashMap::new(), &mut rng));
         assert_eq!(record_a.selection, Some("spill"));
         assert_eq!(record_a.home.as_deref(), Some("gpu01#0"));
 
@@ -1090,12 +1005,8 @@ mod tests {
         std::sync::Arc::make_mut(&mut snap_b.pins).insert(*pin_id_val.as_bytes(), pinned_slot, NOW);
 
         let mut rng_b = StdRng::seed_from_u64(2);
-        let (slot_b, record_b, _) = placed(Placer::new(secret, Tier::Base).place(
-            &input,
-            &snap_b,
-            &HashMap::new(),
-            &mut rng_b,
-        ));
+        let (slot_b, record_b, _) =
+            placed(Placer::new(secret).place(&input, &snap_b, &HashMap::new(), &mut rng_b));
         assert_eq!(slot_b, slot_a);
         assert_eq!(record_b.selection, Some("pinned"));
     }
@@ -1130,8 +1041,8 @@ mod tests {
         let secret = [2u8; 32];
         let views = vec![ready_view("gpu01", 0), ready_view("gpu02", 0)];
         let input = keyed(AffinityKey::from_bytes(key_bytes));
-        let pid = pin_id(Tier::Base, &AffinityKey::from_bytes(key_bytes), &secret);
-        let p = Placer::new(secret, Tier::Base);
+        let pid = pin_id(&AffinityKey::from_bytes(key_bytes), &secret);
+        let p = Placer::new(secret);
 
         // Pin inserted just over half the TTL ago: must refresh.
         let mut snap_old = snap_with(views.clone());
@@ -1195,7 +1106,7 @@ mod tests {
     fn record_never_contains_key_material() {
         let key_bytes = [0xABu8; 16];
         let secret = [0xCDu8; 32];
-        let pid = pin_id(Tier::Base, &AffinityKey::from_bytes(key_bytes), &secret);
+        let pid = pin_id(&AffinityKey::from_bytes(key_bytes), &secret);
         let input = keyed(AffinityKey::from_bytes(key_bytes));
 
         // Give the request a live pin so the `Pinned` path (and its
@@ -1210,7 +1121,7 @@ mod tests {
 
         let mut rng = StdRng::seed_from_u64(1);
         let (_, record, _) =
-            placed(Placer::new(secret, Tier::Base).place(&input, &snap, &HashMap::new(), &mut rng));
+            placed(Placer::new(secret).place(&input, &snap, &HashMap::new(), &mut rng));
         assert_eq!(record.selection, Some("pinned"));
         assert_no_key_material(&format!("{record:?}"), key_bytes, &pid);
 
@@ -1219,21 +1130,16 @@ mod tests {
 
         // A Legacy decision's record carries none either.
         snap.disabled = true;
-        let (_, record) = legacy_reason(Placer::new(secret, Tier::Base).place(
-            &input,
-            &snap,
-            &HashMap::new(),
-            &mut rng,
-        ));
+        let (_, record) =
+            legacy_reason(Placer::new(secret).place(&input, &snap, &HashMap::new(), &mut rng));
         assert_no_key_material(&format!("{record:?}"), key_bytes, &pid);
     }
 
-    // --- Heavy lane (Rule::Lane) and the route policy label ---
+    // --- Lane filter (Rule::Lane) ---
 
-    /// A prompt-heavy request.
-    fn heavy(prompt_tokens: u64) -> PlaceInput {
+    /// A request with a `prompt_tokens`-token prompt.
+    fn prompt(prompt_tokens: u64) -> PlaceInput {
         let mut input = base_input();
-        input.prefill_heavy = true;
         input.prompt_tokens = prompt_tokens;
         input
     }
@@ -1257,74 +1163,12 @@ mod tests {
         assert_eq!(reason, want);
         assert_eq!(record.outcome, "legacy");
         assert_eq!(record.reason, Some(want.as_str()));
-        assert_eq!(record.strategy, None);
         record
     }
 
     #[test]
-    fn eight_heavy_on_eight_base_replicas() {
-        let snap = snap_with(eight_slots());
-        let prompt = 120_000;
-        let mut mine: HashMap<SlotId, Pending> = HashMap::new();
-        let mut strategies = Vec::new();
-        for seed in 0..8 {
-            let mut rng = StdRng::seed_from_u64(seed);
-            match placer().place(&heavy(prompt), &snap, &mine, &mut rng) {
-                Decision::Place { slot, record, .. } => {
-                    let p = mine.entry(slot).or_default();
-                    p.req += 1;
-                    p.tok += prompt;
-                    strategies.push(record.strategy.unwrap());
-                }
-                Decision::Legacy { reason, record } => {
-                    assert_eq!(reason, LegacyReason::LaneFull);
-                    assert_eq!(record.excluded[4], (Rule::Lane, 8));
-                    assert_eq!((record.lane_size, record.lane_cap), (2, 2));
-                    strategies.push(reason.as_str());
-                }
-            }
-        }
-        // Two new members, each joined once more until the next prompt would
-        // take it over HEAVY_BACKLOG_CAP (3 x 120K > 300K), then legacy.
-        assert_eq!(
-            strategies,
-            [
-                "heavy_lane_admit",
-                "heavy_lane_admit",
-                "heavy_lane_join",
-                "heavy_lane_join",
-                "lane_full",
-                "lane_full",
-                "lane_full",
-                "lane_full"
-            ]
-        );
-        let members: Vec<&SlotId> = mine
-            .iter()
-            .filter(|(_, p)| p.tok >= crate::consts::LANE_LOAD_TOKENS)
-            .map(|(s, _)| s)
-            .collect();
-        assert_eq!(members.len(), 2, "ceil(8 * 0.25) lane members");
-
-        // Short requests land only on the 6 clean replicas.
-        let mut short = base_input();
-        short.prompt_tokens = 500;
-        for seed in 0..64 {
-            let mut rng = StdRng::seed_from_u64(seed);
-            let (chosen, record, _) = placed(placer().place(&short, &snap, &mine, &mut rng));
-            assert!(
-                !members.contains(&&chosen),
-                "seed {seed}: short landed on {chosen:?}"
-            );
-            assert_eq!(record.strategy, Some("short_clean"));
-            assert_eq!(record.eligible, 6);
-            assert_eq!(record.excluded[4], (Rule::Lane, 2));
-        }
-    }
-
-    #[test]
     fn misestimated_backlog_makes_member() {
-        // A 70K backlog put there by short-class requests (an underestimate,
+        // A 70K backlog put there by many small requests (an underestimate,
         // or many of them) makes gpu01#0 a lane member all the same.
         let snap = snap_with(vec![
             with_backlog("gpu01", 0, 70_000),
@@ -1334,21 +1178,14 @@ mod tests {
         ]);
         for seed in 0..32 {
             let mut rng = StdRng::seed_from_u64(seed);
-            let (chosen, record, _) =
+            let (chosen, _, _) =
                 placed(placer().place(&base_input(), &snap, &HashMap::new(), &mut rng));
             assert_ne!(chosen, slot("gpu01", 0), "seed {seed}");
-            assert_eq!(record.strategy, Some("short_clean"));
         }
-        // It also fills the 4-replica lane (cap 1), so a heavy request joins it.
-        let mut rng = StdRng::seed_from_u64(1);
-        let (chosen, record, _) =
-            placed(placer().place(&heavy(100_000), &snap, &HashMap::new(), &mut rng));
-        assert_eq!(chosen, slot("gpu01", 0));
-        assert_eq!(record.strategy, Some("heavy_lane_join"));
     }
 
     #[test]
-    fn no_clean_replica_gives_short_overflow() {
+    fn no_clean_replica_still_places_on_the_lighter_member() {
         let snap = snap_with(vec![
             with_backlog("gpu01", 0, 70_000),
             with_backlog("gpu01", 1, 400_000),
@@ -1361,83 +1198,6 @@ mod tests {
             slot("gpu01", 0),
             "the lighter member still wins on score"
         );
-        assert_eq!(record.strategy, Some("short_overflow"));
-        assert_eq!(record.excluded[4], (Rule::Lane, 0));
-    }
-
-    #[test]
-    fn long_tier_falls_back_for_heavy_when_all_over_cap() {
-        let long = Placer::new([1u8; 32], Tier::Long);
-        let snap = snap_with(vec![
-            with_backlog("long01", 0, 550_000),
-            with_backlog("long01", 1, 550_000),
-        ]);
-        let mut rng = StdRng::seed_from_u64(1);
-        let record = legacy_record(
-            long.place(&heavy(100_000), &snap, &HashMap::new(), &mut rng),
-            LegacyReason::LongFull,
-        );
-        assert_eq!(record.excluded[4], (Rule::Lane, 2));
-
-        // One replica with room: placed there, and the long tier ignores
-        // the base lane cap (both are "members").
-        let snap = snap_with(vec![
-            with_backlog("long01", 0, 550_000),
-            with_backlog("long01", 1, 400_000),
-        ]);
-        let (chosen, record, _) =
-            placed(long.place(&heavy(100_000), &snap, &HashMap::new(), &mut rng));
-        assert_eq!(chosen, slot("long01", 1));
-        assert_eq!(record.strategy, Some("heavy_long"));
-    }
-
-    #[test]
-    fn long_tier_third_oversized_prompt_in_burst_falls_back() {
-        // Two idle long replicas and three 310K prompts in a burst, each
-        // placement recorded in this node's ledger before the next. The long
-        // tier has no lane cap, only LONG_BACKLOG_CAP (600K): the first lands
-        // on an idle replica, the second can't join it (620K > 600K) and takes
-        // the other, and the third fits neither, so it falls back to legacy.
-        let long = Placer::new([1u8; 32], Tier::Long);
-        let snap = snap_with(vec![ready_view("long01", 0), ready_view("long01", 1)]);
-        let prompt = 310_000;
-        let mut mine: HashMap<SlotId, Pending> = HashMap::new();
-        let mut chosen = Vec::new();
-        for seed in 0..2 {
-            let mut rng = StdRng::seed_from_u64(seed);
-            let (slot_, record, _) = placed(long.place(&heavy(prompt), &snap, &mine, &mut rng));
-            assert_eq!(record.strategy, Some("heavy_long"));
-            assert_eq!(record.excluded[4], (Rule::Lane, seed as u16));
-            let p = mine.entry(slot_.clone()).or_default();
-            p.req += 1;
-            p.tok += prompt;
-            chosen.push(slot_);
-        }
-        assert_ne!(chosen[0], chosen[1], "one prompt per replica");
-
-        let mut rng = StdRng::seed_from_u64(2);
-        let record = legacy_record(
-            long.place(&heavy(prompt), &snap, &mine, &mut rng),
-            LegacyReason::LongFull,
-        );
-        assert_eq!(record.excluded[4], (Rule::Lane, 2));
-    }
-
-    #[test]
-    fn heavy_with_all_replicas_stale_is_none_eligible() {
-        let views = eight_slots()
-            .into_iter()
-            .map(|mut v| {
-                v.state.engine_sampled_at_ms = Some(NOW - FRESH_MAX_MS - 1);
-                v
-            })
-            .collect();
-        let snap = snap_with(views);
-        let mut rng = StdRng::seed_from_u64(1);
-        let (reason, record) =
-            legacy_reason(placer().place(&heavy(200_000), &snap, &HashMap::new(), &mut rng));
-        assert_eq!(reason, LegacyReason::NoneEligible);
-        assert_eq!(record.excluded[1], (Rule::Freshness, 8));
         assert_eq!(record.excluded[4], (Rule::Lane, 0));
     }
 
@@ -1447,7 +1207,7 @@ mod tests {
         v.state.load.kv_usage = Some(0.8);
         let snap = snap_with(vec![v]);
         let handle = Arc::new(ArcSwap::from_pointee(Tuning::default()));
-        let p = Placer::with_tuning([1u8; 32], Tier::Base, handle.clone());
+        let p = Placer::with_tuning([1u8; 32], handle.clone());
         let mut rng = StdRng::seed_from_u64(1);
 
         placed(p.place(&base_input(), &snap, &HashMap::new(), &mut rng));
@@ -1463,10 +1223,10 @@ mod tests {
     }
 
     #[test]
-    fn all_replicas_kv_full_is_capacity_full_for_any_class() {
+    fn all_replicas_kv_full_is_capacity_full() {
         // Every live replica is out of capacity (KV at the bound), so there is
-        // no survivor and the answer is `capacity_full` for a short request
-        // as much as a heavy one: legacy routing, with the reason named.
+        // no survivor and the answer is `capacity_full`: legacy routing, with
+        // the reason named.
         let mut kv_full = ready_view("gpu01", 0);
         kv_full.state.load.kv_usage = Some(crate::consts::KV_MAX);
         let mut kv_over = ready_view("gpu01", 1);
@@ -1474,18 +1234,15 @@ mod tests {
         let mut draining = ready_view("gpu02", 0);
         draining.state.lifecycle_state = crate::frame::Lifecycle::Draining;
         let snap = snap_with(vec![kv_full.clone(), kv_over, draining]);
-        for tier in [Tier::Base, Tier::Long] {
-            let mut rng = StdRng::seed_from_u64(1);
-            let p = Placer::new([1u8; 32], tier);
-            for input in [heavy(100_000), base_input()] {
-                let record = legacy_record(
-                    p.place(&input, &snap, &HashMap::new(), &mut rng),
-                    LegacyReason::CapacityFull,
-                );
-                assert_eq!(record.excluded[0], (Rule::Lifecycle, 1));
-                assert_eq!(record.excluded[2], (Rule::Capacity, 2));
-                assert_eq!(record.excluded[4], (Rule::Lane, 0));
-            }
+        let mut rng = StdRng::seed_from_u64(1);
+        for input in [prompt(100_000), base_input()] {
+            let record = legacy_record(
+                placer().place(&input, &snap, &HashMap::new(), &mut rng),
+                LegacyReason::CapacityFull,
+            );
+            assert_eq!(record.excluded[0], (Rule::Lifecycle, 1));
+            assert_eq!(record.excluded[2], (Rule::Capacity, 2));
+            assert_eq!(record.excluded[4], (Rule::Lane, 0));
         }
 
         // Deep queues with low KV are not saturation: the replica survives.
@@ -1512,7 +1269,7 @@ mod tests {
         for missing in [countless, no_backlog] {
             let snap = snap_with(vec![kv_full.clone(), missing]);
             let (reason, _) =
-                legacy_reason(placer().place(&heavy(100_000), &snap, &HashMap::new(), &mut rng));
+                legacy_reason(placer().place(&prompt(100_000), &snap, &HashMap::new(), &mut rng));
             assert_eq!(reason, LegacyReason::NoneEligible);
         }
 
@@ -1521,49 +1278,8 @@ mod tests {
         small.state.limits.max_context_tokens = Some(64_000);
         let snap = snap_with(vec![kv_full, small]);
         let (reason, _) =
-            legacy_reason(placer().place(&heavy(100_000), &snap, &HashMap::new(), &mut rng));
+            legacy_reason(placer().place(&prompt(100_000), &snap, &HashMap::new(), &mut rng));
         assert_eq!(reason, LegacyReason::NoneEligible);
-    }
-
-    #[test]
-    fn prompt_heavy_request_uses_lane() {
-        let input = heavy(120_000);
-        let mut rng = StdRng::seed_from_u64(1);
-        let (_, record, _) =
-            placed(placer().place(&input, &snap_with(eight_slots()), &HashMap::new(), &mut rng));
-        assert_eq!(record.strategy, Some("heavy_lane_admit"));
-        assert_eq!(record.class, Class::Heavy);
-        legacy_record(
-            placer().place(&input, &saturated_base(), &HashMap::new(), &mut rng),
-            LegacyReason::LaneFull,
-        );
-    }
-
-    #[test]
-    fn heavy_with_no_views_is_no_state() {
-        let mut rng = StdRng::seed_from_u64(1);
-        for tier in [Tier::Base, Tier::Long] {
-            let p = Placer::new([1u8; 32], tier);
-            let (reason, _) = legacy_reason(p.place(
-                &heavy(200_000),
-                &snap_with(vec![]),
-                &HashMap::new(),
-                &mut rng,
-            ));
-            assert_eq!(reason, LegacyReason::NoState);
-        }
-    }
-
-    #[test]
-    fn short_request_on_long_tier_overflows_not_legacy() {
-        let long = Placer::new([1u8; 32], Tier::Long);
-        let snap = snap_with(vec![
-            with_backlog("long01", 0, 10_000_000),
-            with_backlog("long01", 1, 10_000_000),
-        ]);
-        let mut rng = StdRng::seed_from_u64(1);
-        let (_, record, _) = placed(long.place(&base_input(), &snap, &HashMap::new(), &mut rng));
-        assert_eq!(record.strategy, Some("short_overflow"));
     }
 
     /// 8 slots (lane cap 2) where `gpu02#1` is the only lane member, with a
@@ -1577,7 +1293,7 @@ mod tests {
         let all: Vec<SlotId> = views.iter().map(|v| v.slot.clone()).collect();
         let key = find_key_with_home(&all, &slot("gpu01", 0));
         let mut snap = snap_with(views);
-        let pid = pin_id(Tier::Base, &key, &secret);
+        let pid = pin_id(&key, &secret);
         std::sync::Arc::make_mut(&mut snap.pins).insert(
             *pid.as_bytes(),
             pinned.clone(),
@@ -1587,43 +1303,13 @@ mod tests {
     }
 
     #[test]
-    fn pinned_heavy_conversation_returns_to_pinned_member() {
-        // The pin's 100K backlog is no more than a cold 100K prefill on an
-        // idle replica (the load bound is inclusive), so the pin holds even
-        // though its score is far outside the affinity bound.
-        let secret = [8u8; 32];
-        let (snap, key, pinned) = pinned_member_with_room(secret, 100_000);
-        let mut input = keyed(key);
-        input.prefill_heavy = true;
-        input.prompt_tokens = 100_000;
-        let mut rng = StdRng::seed_from_u64(1);
-        let (chosen, record, pin_write) =
-            placed(Placer::new(secret, Tier::Base).place(&input, &snap, &HashMap::new(), &mut rng));
-        assert_eq!(chosen, pinned);
-        assert_eq!(record.selection, Some("pinned"));
-        assert_eq!(record.strategy, Some("heavy_lane_join"));
-        assert_eq!((record.lane_size, record.lane_cap), (1, 2));
-        assert_eq!(
-            record.eligible, 8,
-            "the lane had room: idle slots were admitted"
-        );
-        let (chosen_score, best) = (record.chosen_score.unwrap(), record.best_score.unwrap());
-        assert!(
-            chosen_score > best + 1.0,
-            "the pin must be outside the score bound here: {chosen_score} vs {best}"
-        );
-        let (_, rewritten) = pin_write.expect("a heavy placement always refreshes its pin");
-        assert_eq!(rewritten, pinned);
-    }
-
-    #[test]
     fn pinned_short_conversation_still_spills_outside_bound() {
         // Same state, short request: the bound applies, so the pinned slot
         // (out of bound, and a lane member) is left for the HRW home.
         let secret = [8u8; 32];
         let (snap, key, pinned) = pinned_member_with_room(secret, 100_000);
         let mut rng = StdRng::seed_from_u64(1);
-        let (chosen, record, pin_write) = placed(Placer::new(secret, Tier::Base).place(
+        let (chosen, record, pin_write) = placed(Placer::new(secret).place(
             &keyed(key.clone()),
             &snap,
             &HashMap::new(),
@@ -1642,48 +1328,15 @@ mod tests {
         }
         views[3].state.load.prefill_backlog_tokens = Some(200_000);
         let mut snap = snap_with(views);
-        let pid = pin_id(Tier::Base, &key, &secret);
+        let pid = pin_id(&key, &secret);
         std::sync::Arc::make_mut(&mut snap.pins).insert(
             *pid.as_bytes(),
             pinned.clone(),
             NOW - 1_000,
         );
-        let (chosen, record, _) = placed(Placer::new(secret, Tier::Base).place(
-            &keyed(key),
-            &snap,
-            &HashMap::new(),
-            &mut rng,
-        ));
+        let (chosen, _, _) =
+            placed(Placer::new(secret).place(&keyed(key), &snap, &HashMap::new(), &mut rng));
         assert_ne!(chosen, pinned);
-        assert_eq!(record.strategy, Some("short_overflow"));
-    }
-
-    #[test]
-    fn heavy_home_placement_writes_pin() {
-        let secret = [8u8; 32];
-        let slots: Vec<SlotId> = eight_slots().iter().map(|v| v.slot.clone()).collect();
-        let home = slot("gpu03", 1);
-        let key = find_key_with_home(&slots, &home);
-        let snap = snap_with(eight_slots());
-        let mut input = keyed(key.clone());
-        input.prefill_heavy = true;
-        input.prompt_tokens = 150_000;
-        let mut rng = StdRng::seed_from_u64(1);
-        let (chosen, record, pin_write) =
-            placed(Placer::new(secret, Tier::Base).place(&input, &snap, &HashMap::new(), &mut rng));
-        assert_eq!(chosen, home);
-        assert_eq!(record.selection, Some("home"));
-        let (pid, pinned) = pin_write.expect("a keyed heavy Home placement writes a pin");
-        assert_eq!(pinned, home);
-        assert_eq!(pid.as_bytes(), pin_id(Tier::Base, &key, &secret).as_bytes());
-
-        // A fresh pin on the heavy Pinned path is refreshed too.
-        let mut snap = snap_with(eight_slots());
-        std::sync::Arc::make_mut(&mut snap.pins).insert(*pid.as_bytes(), home.clone(), NOW - 1_000);
-        let (_, record, pin_write) =
-            placed(Placer::new(secret, Tier::Base).place(&input, &snap, &HashMap::new(), &mut rng));
-        assert_eq!(record.selection, Some("pinned"));
-        assert!(pin_write.is_some());
     }
 
     #[test]
@@ -1694,74 +1347,11 @@ mod tests {
         let key = find_key_with_home(&slots, &home);
         let snap = snap_with(eight_slots());
         let mut rng = StdRng::seed_from_u64(1);
-        let (chosen, record, pin_write) = placed(Placer::new([8u8; 32], Tier::Base).place(
-            &keyed(key),
-            &snap,
-            &HashMap::new(),
-            &mut rng,
-        ));
+        let (chosen, record, pin_write) =
+            placed(Placer::new([8u8; 32]).place(&keyed(key), &snap, &HashMap::new(), &mut rng));
         assert_eq!(chosen, home);
         assert_eq!(record.selection, Some("home"));
         assert!(pin_write.is_none());
-    }
-
-    #[test]
-    fn oversized_heavy_prompt_is_placed_on_an_idle_long_replica() {
-        let long = Placer::new([1u8; 32], Tier::Long);
-        let snap = snap_with(vec![
-            with_backlog("long01", 0, 100_000),
-            ready_view("long01", 1),
-        ]);
-        let input = heavy(LONG_BACKLOG_CAP + 100_000);
-        let mut rng = StdRng::seed_from_u64(1);
-        let (chosen, record, _) = placed(long.place(&input, &snap, &HashMap::new(), &mut rng));
-        assert_eq!(chosen, slot("long01", 1));
-        assert_eq!(record.strategy, Some("heavy_long"));
-        assert_eq!(record.excluded[4], (Rule::Lane, 1));
-    }
-
-    #[test]
-    fn member_excluded_for_kv_still_counts_toward_lane() {
-        // 4 live replicas (lane cap 1). gpu01#0 carries a 100K backlog but is
-        // KV-full, so stage 1 drops it; it still holds the one lane slot, and
-        // a heavy request can't open a second member on an idle replica.
-        let mut full = with_backlog("gpu01", 0, 100_000);
-        full.state.load.kv_usage = Some(0.96);
-        let snap = snap_with(vec![
-            full,
-            ready_view("gpu01", 1),
-            ready_view("gpu02", 0),
-            ready_view("gpu02", 1),
-        ]);
-        let mut rng = StdRng::seed_from_u64(1);
-        let record = legacy_record(
-            placer().place(&heavy(100_000), &snap, &HashMap::new(), &mut rng),
-            LegacyReason::LaneFull,
-        );
-        assert_eq!((record.lane_size, record.lane_cap), (1, 1));
-        assert_eq!(record.excluded[2], (Rule::Capacity, 1));
-        assert_eq!(record.excluded[4], (Rule::Lane, 3));
-
-        // Short requests still see the idle survivors as clean.
-        let (_, record, _) =
-            placed(placer().place(&base_input(), &snap, &HashMap::new(), &mut rng));
-        assert_eq!(record.strategy, Some("short_clean"));
-        assert_eq!(record.eligible, 3);
-
-        // A stale member is not live: it neither holds a lane slot nor counts
-        // toward the cap.
-        let mut stale = with_backlog("gpu01", 0, 100_000);
-        stale.state.engine_sampled_at_ms = Some(NOW - FRESH_MAX_MS - 1);
-        let snap = snap_with(vec![
-            stale,
-            ready_view("gpu01", 1),
-            ready_view("gpu02", 0),
-            ready_view("gpu02", 1),
-        ]);
-        let (_, record, _) =
-            placed(placer().place(&heavy(100_000), &snap, &HashMap::new(), &mut rng));
-        assert_eq!((record.lane_size, record.lane_cap), (0, 1));
-        assert_eq!(record.strategy, Some("heavy_lane_admit"));
     }
 
     #[test]
@@ -1787,154 +1377,14 @@ mod tests {
             assert_eq!(record.excluded[2], (Rule::Capacity, 1));
         }
 
-        // Alone on the long tier it leaves nothing to place on.
-        let long = Placer::new([1u8; 32], Tier::Long);
-        unknown.slot = slot("long01", 0);
+        // Alone it leaves nothing to place on.
         let snap = snap_with(vec![unknown]);
         let mut rng = StdRng::seed_from_u64(1);
         let record = legacy_record(
-            long.place(&heavy(310_000), &snap, &HashMap::new(), &mut rng),
+            placer().place(&prompt(310_000), &snap, &HashMap::new(), &mut rng),
             LegacyReason::NoneEligible,
         );
         assert_eq!(record.excluded[2], (Rule::Capacity, 1));
-    }
-
-    #[test]
-    fn idle_waiver_requires_known_load() {
-        // A prompt over LONG_BACKLOG_CAP is admitted only on a replica whose
-        // load is known to be zero: running, queued and backlog all reported
-        // as 0. Missing any of them is not evidence of idleness, and
-        // `Rule::Capacity` drops such a replica before the lane sees it.
-        let long = Placer::new([1u8; 32], Tier::Long);
-        let mut known = ready_view("long01", 0);
-        known.state.load.prefill_backlog_tokens = Some(0);
-        let mut no_backlog = ready_view("long01", 1);
-        no_backlog.state.load.prefill_backlog_tokens = None;
-        let mut no_running = ready_view("long01", 2);
-        no_running.state.load.running = None;
-        no_running.state.load.prefill_backlog_tokens = Some(0);
-        let prompt = LONG_BACKLOG_CAP + 100_000;
-
-        let snap = snap_with(vec![known, no_backlog.clone(), no_running.clone()]);
-        for seed in 0..8 {
-            let mut rng = StdRng::seed_from_u64(seed);
-            let (chosen, record, _) =
-                placed(long.place(&heavy(prompt), &snap, &HashMap::new(), &mut rng));
-            assert_eq!(chosen, slot("long01", 0), "seed {seed}");
-            assert_eq!(record.excluded[2], (Rule::Capacity, 2));
-        }
-
-        // A known replica with any load is over the cap with this prompt.
-        let busy = with_backlog("long01", 3, 1);
-        let snap = snap_with(vec![busy, no_backlog, no_running]);
-        let mut rng = StdRng::seed_from_u64(1);
-        let record = legacy_record(
-            long.place(&heavy(prompt), &snap, &HashMap::new(), &mut rng),
-            LegacyReason::LongFull,
-        );
-        assert_eq!(record.excluded[2], (Rule::Capacity, 2));
-        assert_eq!(record.excluded[4], (Rule::Lane, 1));
-    }
-
-    /// Two long-tier replicas, `long01#0` pinned for the returned key with
-    /// `pinned_backlog`, `long01#1` with `other_backlog`. The key's HRW home is
-    /// the pinned slot, so only the pin rule can move it away.
-    fn long_pinned_pair(
-        secret: [u8; 32],
-        pinned_backlog: u64,
-        other_backlog: u64,
-    ) -> (Snapshot, AffinityKey) {
-        let pinned = slot("long01", 0);
-        let views = vec![
-            with_backlog("long01", 0, pinned_backlog),
-            with_backlog("long01", 1, other_backlog),
-        ];
-        let all: Vec<SlotId> = views.iter().map(|v| v.slot.clone()).collect();
-        let key = find_key_with_home(&all, &pinned);
-        let mut snap = snap_with(views);
-        let pid = pin_id(Tier::Long, &key, &secret);
-        std::sync::Arc::make_mut(&mut snap.pins).insert(*pid.as_bytes(), pinned, NOW - 1_000);
-        (snap, key)
-    }
-
-    fn keyed_heavy(key: AffinityKey, prompt_tokens: u64) -> PlaceInput {
-        let mut input = keyed(key);
-        input.prefill_heavy = true;
-        input.prompt_tokens = prompt_tokens;
-        input
-    }
-
-    #[test]
-    fn heavy_pin_moves_when_backlog_exceeds_cold_prefill() {
-        // The review's case: a 142K turn pinned behind a 450K backlog while
-        // the other replica is idle. The lane admits the pin (592K <= 600K),
-        // but waiting on 450K costs more than a cold 142K prefill elsewhere.
-        let secret = [8u8; 32];
-        let (snap, key) = long_pinned_pair(secret, 450_000, 0);
-        let long = Placer::new(secret, Tier::Long);
-        let mut rng = StdRng::seed_from_u64(1);
-        let (chosen, record, pin_write) =
-            placed(long.place(&keyed_heavy(key, 142_000), &snap, &HashMap::new(), &mut rng));
-        assert_eq!(chosen, slot("long01", 1));
-        assert_eq!(record.pinned.as_deref(), Some("long01#0"));
-        assert_eq!(
-            record.excluded[4],
-            (Rule::Lane, 0),
-            "the lane admitted the pin"
-        );
-        assert_ne!(record.selection, Some("pinned"));
-        let (_, rewritten) = pin_write.expect("the moved pin is rewritten");
-        assert_eq!(rewritten, slot("long01", 1));
-
-        // Pending tokens count as load too: a 450K routed-but-unreported
-        // burst on the pin moves it the same way.
-        let (mut snap, key) = long_pinned_pair(secret, 0, 0);
-        snap.replicas[0].state.load.running = Some(1);
-        let mut mine = HashMap::new();
-        mine.insert(
-            slot("long01", 0),
-            Pending {
-                req: 1,
-                tok: 450_000,
-            },
-        );
-        let (chosen, _, _) = placed(long.place(&keyed_heavy(key, 142_000), &snap, &mine, &mut rng));
-        assert_eq!(chosen, slot("long01", 1));
-    }
-
-    #[test]
-    fn heavy_pin_holds_when_backlog_below_cold_prefill() {
-        // A warm pin with a small backlog stays, although its score is far
-        // outside the affinity bound of the idle replica: 100K of waiting is
-        // cheaper than a cold 142K prefill.
-        let secret = [8u8; 32];
-        let long = Placer::new(secret, Tier::Long);
-        let mut rng = StdRng::seed_from_u64(1);
-        let (snap, key) = long_pinned_pair(secret, 100_000, 0);
-        let (chosen, record, _) = placed(long.place(
-            &keyed_heavy(key.clone(), 142_000),
-            &snap,
-            &HashMap::new(),
-            &mut rng,
-        ));
-        assert_eq!(chosen, slot("long01", 0));
-        assert_eq!(record.selection, Some("pinned"));
-        assert!(record.chosen_score.unwrap() > record.best_score.unwrap() + 1.0);
-
-        // The bound is inclusive: pinned load equal to the other's load plus
-        // the prompt still holds; one token more moves.
-        let (snap, key) = long_pinned_pair(secret, 242_000, 100_000);
-        let (chosen, _, _) = placed(long.place(
-            &keyed_heavy(key.clone(), 142_000),
-            &snap,
-            &HashMap::new(),
-            &mut rng,
-        ));
-        assert_eq!(chosen, slot("long01", 0));
-        let (snap, key) = long_pinned_pair(secret, 242_001, 100_000);
-        let (chosen, _, _) =
-            placed(long.place(&keyed_heavy(key, 142_000), &snap, &HashMap::new(), &mut rng));
-        assert_eq!(chosen, slot("long01", 1));
     }
 
     /// Two base replicas, `gpu01#0` pinned for the returned key with
@@ -1952,7 +1402,7 @@ mod tests {
         let all: Vec<SlotId> = views.iter().map(|v| v.slot.clone()).collect();
         let key = find_key_with_home(&all, &slot("gpu02", 0));
         let mut snap = snap_with(views);
-        let pid = pin_id(Tier::Base, &key, &secret);
+        let pid = pin_id(&key, &secret);
         std::sync::Arc::make_mut(&mut snap.pins).insert(
             *pid.as_bytes(),
             slot("gpu01", 0),
@@ -1975,7 +1425,7 @@ mod tests {
         let secret = [8u8; 32];
         let (snap, key) = base_pinned_pair(secret, 6_000, 0);
         let mut rng = StdRng::seed_from_u64(1);
-        let (chosen, record, _) = placed(Placer::new(secret, Tier::Base).place(
+        let (chosen, record, _) = placed(Placer::new(secret).place(
             &keyed_prompt(key, 10_000),
             &snap,
             &HashMap::new(),
@@ -1996,7 +1446,7 @@ mod tests {
         let secret = [8u8; 32];
         let (snap, key) = base_pinned_pair(secret, 30_000, 2_000);
         let mut rng = StdRng::seed_from_u64(1);
-        let (chosen, record, pin_write) = placed(Placer::new(secret, Tier::Base).place(
+        let (chosen, record, pin_write) = placed(Placer::new(secret).place(
             &keyed_prompt(key, 500),
             &snap,
             &HashMap::new(),
@@ -2017,7 +1467,7 @@ mod tests {
         let secret = [8u8; 32];
         let (snap, key) = base_pinned_pair(secret, 45_000, 0);
         let handle = Arc::new(ArcSwap::from_pointee(Tuning::default()));
-        let p = Placer::with_tuning(secret, Tier::Base, handle.clone());
+        let p = Placer::with_tuning(secret, handle.clone());
         let mut rng = StdRng::seed_from_u64(1);
         let input = keyed_prompt(key, 40_000);
         let (chosen, record, _) = placed(p.place(&input, &snap, &HashMap::new(), &mut rng));
@@ -2038,12 +1488,12 @@ mod tests {
         let secret = [4u8; 32];
         let slots = vec![slot("gpu01", 0), slot("gpu02", 0)];
         let key = find_key_with_home(&slots, &slot("gpu02", 0));
-        let pid = pin_id(Tier::Base, &key, &secret);
+        let pid = pin_id(&key, &secret);
         let mut rng = StdRng::seed_from_u64(1);
 
         // No pin at all.
         let snap = snap_with(vec![ready_view("gpu01", 0), ready_view("gpu02", 0)]);
-        let (_, record, _) = placed(Placer::new(secret, Tier::Base).place(
+        let (_, record, _) = placed(Placer::new(secret).place(
             &keyed(key.clone()),
             &snap,
             &HashMap::new(),
@@ -2061,7 +1511,7 @@ mod tests {
             NOW - 1_000,
             Some("boot-a".to_string()),
         );
-        let (chosen, record, _) = placed(Placer::new(secret, Tier::Base).place(
+        let (chosen, record, _) = placed(Placer::new(secret).place(
             &keyed(key.clone()),
             &snap,
             &HashMap::new(),
@@ -2078,143 +1528,18 @@ mod tests {
             slot("gpu01", 3),
             NOW - 1_000,
         );
-        let (chosen, record, _) = placed(Placer::new(secret, Tier::Base).place(
-            &keyed(key),
-            &snap,
-            &HashMap::new(),
-            &mut rng,
-        ));
+        let (chosen, record, _) =
+            placed(Placer::new(secret).place(&keyed(key), &snap, &HashMap::new(), &mut rng));
         assert_eq!(chosen, slot("gpu02", 0));
         assert_eq!(record.pin_outcome, "not_admitted");
         assert_eq!(record.pinned_load, None);
     }
 
-    #[test]
-    fn oversized_heavy_never_admitted_on_base() {
-        // Base engines accept 1M context, but a prompt over
-        // HEAVY_BASE_MAX_PROMPT is long-tier work: on an idle base Fleet with
-        // lane room it finds no candidate and falls back to legacy.
-        let snap = snap_with(eight_slots());
-        let mut rng = StdRng::seed_from_u64(1);
-        let record = legacy_record(
-            placer().place(
-                &heavy(HEAVY_BASE_MAX_PROMPT + 1),
-                &snap,
-                &HashMap::new(),
-                &mut rng,
-            ),
-            LegacyReason::LaneFull,
-        );
-        assert_eq!(record.excluded[4], (Rule::Lane, 8));
-        assert_eq!((record.lane_size, record.lane_cap), (0, 2));
+    // --- Capacity fall-backs and record fields ---
 
-        let (_, record, _) = placed(placer().place(
-            &heavy(HEAVY_BASE_MAX_PROMPT),
-            &snap,
-            &HashMap::new(),
-            &mut rng,
-        ));
-        assert_eq!(record.strategy, Some("heavy_lane_admit"));
-
-        // The long tier has no such limit.
-        let long = Placer::new([1u8; 32], Tier::Long);
-        let (_, record, _) = placed(long.place(
-            &heavy(HEAVY_BASE_MAX_PROMPT + 1),
-            &snap,
-            &HashMap::new(),
-            &mut rng,
-        ));
-        assert_eq!(record.strategy, Some("heavy_long"));
-    }
-
-    #[test]
-    fn heavy_pin_over_backlog_cap_moves() {
-        // The pinned member's load plus the prompt exceeds HEAVY_BACKLOG_CAP,
-        // so stage 2 excludes it and the pin can't hold: it spills to a new
-        // lane member (the lane has room) and the pin is rewritten.
-        let secret = [8u8; 32];
-        let (snap, key, pinned) = pinned_member_with_room(secret, HEAVY_BACKLOG_CAP - 50_000);
-        let mut input = keyed(key);
-        input.prefill_heavy = true;
-        input.prompt_tokens = 100_000;
-        let mut rng = StdRng::seed_from_u64(1);
-        let (chosen, record, pin_write) =
-            placed(Placer::new(secret, Tier::Base).place(&input, &snap, &HashMap::new(), &mut rng));
-        assert_ne!(chosen, pinned);
-        assert_eq!(record.excluded[4], (Rule::Lane, 1));
-        assert_eq!(record.strategy, Some("heavy_lane_admit"));
-        assert_eq!(record.selection, Some("home"));
-        assert_eq!(record.pinned.as_deref(), Some("gpu02#1"));
-        let (_, rewritten) = pin_write.expect("the moved pin is rewritten");
-        assert_eq!(rewritten, chosen);
-    }
-
-    #[test]
-    fn pinned_heavy_conversation_on_drained_replica_readmits_it() {
-        // The pinned slot drained out of the lane; another slot is a member,
-        // and the 8-slot lane (cap 2) has room, so the pinned slot is
-        // re-admitted as a new member. Its load (0) is under every other
-        // load plus the prompt, so the load-aware pin holds.
-        let pinned = slot("gpu03", 0);
-        let key = AffinityKey::from_bytes([21u8; 16]);
-        let secret = [8u8; 32];
-        let mut views = eight_slots();
-        views[0].state.load.prefill_backlog_tokens = Some(100_000); // gpu01#0
-        let mut snap = snap_with(views);
-        let pid = pin_id(Tier::Base, &key, &secret);
-        std::sync::Arc::make_mut(&mut snap.pins).insert(
-            *pid.as_bytes(),
-            pinned.clone(),
-            NOW - 1_000,
-        );
-
-        let mut input = keyed(key);
-        input.prefill_heavy = true;
-        input.prompt_tokens = 100_000;
-        let mut rng = StdRng::seed_from_u64(1);
-        let (chosen, record, _) =
-            placed(Placer::new(secret, Tier::Base).place(&input, &snap, &HashMap::new(), &mut rng));
-        assert_eq!(chosen, pinned);
-        assert_eq!(record.selection, Some("pinned"));
-        assert_eq!(record.strategy, Some("heavy_lane_admit"));
-    }
-
-    // --- Capacity fall-backs, tier-keyed pins and record fields ---
-
-    /// A heavy request on a saturated 4-slot base Fleet: every replica is a
-    /// member at the backlog cap, so a usable snapshot falls it back to legacy.
+    /// A 4-slot Fleet whose replicas all carry a backlog.
     fn saturated_base() -> Snapshot {
-        snap_with(
-            (0..4)
-                .map(|r| with_backlog("gpu01", r, HEAVY_BACKLOG_CAP))
-                .collect(),
-        )
-    }
-
-    #[test]
-    fn lane_full_record_names_tier_class_and_lane() {
-        let mut input = heavy(100_000);
-        input.priority = -1;
-        let mut rng = StdRng::seed_from_u64(1);
-        let record = legacy_record(
-            placer().place(&input, &saturated_base(), &HashMap::new(), &mut rng),
-            LegacyReason::LaneFull,
-        );
-        assert_eq!(record.tier, Tier::Base);
-        assert_eq!(record.class, Class::Heavy);
-        assert_eq!(record.priority_band, "neg");
-        assert_eq!((record.lane_size, record.lane_cap), (4, 1));
-        assert_eq!(record.prompt_tokens, 100_000);
-        assert_eq!(record.eligible, 0);
-        assert_eq!(record.slot, None);
-
-        let long = Placer::new([1u8; 32], Tier::Long);
-        let snap = snap_with(vec![with_backlog("long01", 0, LONG_BACKLOG_CAP)]);
-        let record = legacy_record(
-            long.place(&input, &snap, &HashMap::new(), &mut rng),
-            LegacyReason::LongFull,
-        );
-        assert_eq!(record.tier, Tier::Long);
+        snap_with((0..4).map(|r| with_backlog("gpu01", r, 300_000)).collect())
     }
 
     #[test]
@@ -2226,10 +1551,8 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(1);
         let (_, record, _) = placed(placer().place(&input, &snap, &HashMap::new(), &mut rng));
         assert_eq!(record.outcome, "place");
-        assert_eq!(record.tier, Tier::Base);
-        assert_eq!(record.class, Class::Short);
         assert_eq!(record.priority_band, "high");
-        assert_eq!((record.lane_size, record.lane_cap), (0, 2));
+        assert_eq!(record.lane_size, 0);
         assert_eq!(record.prompt_tokens, 4_000);
     }
 
@@ -2253,19 +1576,11 @@ mod tests {
             (not_ready(), LegacyReason::NoneEligible),
         ];
         for (snap, want) in cases {
-            for tier in [Tier::Base, Tier::Long] {
-                let mut rng = StdRng::seed_from_u64(1);
-                let d = Placer::new([1u8; 32], tier).place(
-                    &heavy(250_000),
-                    &snap,
-                    &HashMap::new(),
-                    &mut rng,
-                );
-                let (reason, record) = legacy_reason(d);
-                assert_eq!(reason, want, "{tier:?}");
-                assert_eq!(record.outcome, "legacy");
-                assert_eq!(record.strategy, None);
-            }
+            let mut rng = StdRng::seed_from_u64(1);
+            let d = placer().place(&prompt(250_000), &snap, &HashMap::new(), &mut rng);
+            let (reason, record) = legacy_reason(d);
+            assert_eq!(reason, want);
+            assert_eq!(record.outcome, "legacy");
         }
     }
 
@@ -2273,17 +1588,11 @@ mod tests {
     fn disabled_wins_over_a_capacity_fallback() {
         let mut snap = saturated_base();
         let mut rng = StdRng::seed_from_u64(1);
-        legacy_record(
-            placer().place(&heavy(100_000), &snap, &HashMap::new(), &mut rng),
-            LegacyReason::LaneFull,
-        );
-
         snap.disabled = true;
         let (reason, record) =
-            legacy_reason(placer().place(&heavy(100_000), &snap, &HashMap::new(), &mut rng));
+            legacy_reason(placer().place(&prompt(100_000), &snap, &HashMap::new(), &mut rng));
         assert_eq!(reason, LegacyReason::Disabled);
-        assert_eq!(record.tier, Tier::Base);
-        assert_eq!(record.class, Class::Heavy);
+        assert_eq!(record.outcome, "legacy");
     }
 
     #[test]
@@ -2304,78 +1613,6 @@ mod tests {
         let (_, record) =
             legacy_reason(placer().place(&input, &snap_with(vec![]), &HashMap::new(), &mut rng));
         assert_eq!(record.priority_band, "neg");
-    }
-
-    #[test]
-    fn pins_on_different_tiers_never_collide() {
-        let key = AffinityKey::from_bytes([33u8; 16]);
-        let secret = [6u8; 32];
-        let base_pid = pin_id(Tier::Base, &key, &secret);
-        let long_pid = pin_id(Tier::Long, &key, &secret);
-        assert_ne!(base_pid.as_bytes(), long_pid.as_bytes());
-
-        // A base-tier pin is invisible to the long placer, even when the
-        // pinned slot is one the long placer can see.
-        let slots = vec![slot("long01", 0), slot("long01", 1)];
-        let home = slot("long01", 0);
-        let key = find_key_with_home(&slots, &home);
-        let mut snap = snap_with(vec![ready_view("long01", 0), ready_view("long01", 1)]);
-        std::sync::Arc::make_mut(&mut snap.pins).insert(
-            *pin_id(Tier::Base, &key, &secret).as_bytes(),
-            slot("long01", 1),
-            NOW - 1_000,
-        );
-        let mut input = keyed(key.clone());
-        input.prefill_heavy = true;
-        let mut rng = StdRng::seed_from_u64(1);
-        let (chosen, record, pin_write) =
-            placed(Placer::new(secret, Tier::Long).place(&input, &snap, &HashMap::new(), &mut rng));
-        assert_eq!(chosen, home);
-        assert_eq!(record.selection, Some("home"));
-        assert_eq!(record.pinned, None);
-        // The long placer writes its own pin (heavy placements always pin),
-        // under its own tier's id: never the base pin's.
-        let (long_pid, _) = pin_write.expect("heavy placements pin");
-        assert_eq!(
-            long_pid.as_bytes(),
-            pin_id(Tier::Long, &key, &secret).as_bytes()
-        );
-        assert_ne!(
-            long_pid.as_bytes(),
-            pin_id(Tier::Base, &key, &secret).as_bytes()
-        );
-
-        // The base placer does honor it.
-        let (chosen, record, _) = placed(Placer::new(secret, Tier::Base).place(
-            &keyed(key),
-            &snap,
-            &HashMap::new(),
-            &mut rng,
-        ));
-        assert_eq!(chosen, slot("long01", 1));
-        assert_eq!(record.selection, Some("pinned"));
-    }
-
-    #[test]
-    fn lane_full_record_never_contains_key_material() {
-        let key_bytes = [0xABu8; 16];
-        let secret = [0xCDu8; 32];
-        let pid = pin_id(Tier::Base, &AffinityKey::from_bytes(key_bytes), &secret);
-        let mut snap = saturated_base();
-        std::sync::Arc::make_mut(&mut snap.pins).insert(
-            *pid.as_bytes(),
-            slot("gpu01", 0),
-            NOW - 1_000,
-        );
-        let mut input = keyed(AffinityKey::from_bytes(key_bytes));
-        input.prefill_heavy = true;
-        input.prompt_tokens = 100_000;
-        let mut rng = StdRng::seed_from_u64(1);
-        let record = legacy_record(
-            Placer::new(secret, Tier::Base).place(&input, &snap, &HashMap::new(), &mut rng),
-            LegacyReason::LaneFull,
-        );
-        assert_no_key_material(&format!("{record:?}"), key_bytes, &pid);
     }
 
     use proptest::prelude::*;
@@ -2439,7 +1676,7 @@ mod tests {
 
             let mut snap = snap_with(views);
             if has_pin && has_affinity {
-                let pid = pin_id(Tier::Base, &AffinityKey::from_bytes(key_bytes), &[1u8; 32]);
+                let pid = pin_id(&AffinityKey::from_bytes(key_bytes), &[1u8; 32]);
                 std::sync::Arc::make_mut(&mut snap.pins).insert(*pid.as_bytes(), slot("gpu0", 0), NOW - 1_000);
             }
 

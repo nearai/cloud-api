@@ -60,12 +60,6 @@ pub enum CompletionError {
     #[error("Invalid parameters: {0}")]
     InvalidParams(String),
 
-    /// The request needs more context than the model allows for its
-    /// organization, which may not use the model's long-context tier.
-    /// `limit` is the base tier's capacity in tokens.
-    #[error("{}", crate::inference_provider_pool::long_context_limit_message(*limit))]
-    ContextLengthExceeded { limit: u32 },
-
     #[error("E2EE replay nonce rejected: {0}")]
     E2eeReplay(String),
 
@@ -198,33 +192,6 @@ pub trait CompletionServiceTrait: Send + Sync {
         model_id: Uuid,
         model_name: &str,
     ) -> Result<ConcurrentRequestGuard, CompletionError>;
-
-    /// Whether `organization_id` may use the long-context tier of
-    /// `model_name` (canonical), for a direct transport route that builds its
-    /// own routing hints. From the organization's access policy alone, also
-    /// for a model without such a tier now; the pool enforces it only where a
-    /// tier boundary exists.
-    async fn long_context_allowed(&self, organization_id: Uuid, model_name: &str) -> bool;
-
-    /// [`Self::long_context_allowed`], with an internal error when the platform decides
-    /// every request and none is in scope.
-    async fn try_long_context_allowed(
-        &self,
-        organization_id: Uuid,
-        model_name: &str,
-    ) -> Result<bool, CompletionError> {
-        Ok(self.long_context_allowed(organization_id, model_name).await)
-    }
-
-    /// Fail with [`CompletionError::ContextLengthExceeded`] when `request`
-    /// needs more context than its organization may use on the model, for a
-    /// route that does other paid work before dispatch. An unknown model or a
-    /// failed model lookup fails here with dispatch's error. Dispatch checks
-    /// again.
-    async fn check_long_context_limit(
-        &self,
-        request: &CompletionRequest,
-    ) -> Result<(), CompletionError>;
 
     /// Create a streaming completion
     async fn create_chat_completion_stream(

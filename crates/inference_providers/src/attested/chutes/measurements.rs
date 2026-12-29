@@ -125,7 +125,7 @@ pub enum MeasurementError {
 }
 
 /// Fail-closed register-pin policy for Chutes boot measurements.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ChutesMeasurementPolicy {
     allowed: Vec<ExpectedMeasurement>,
 }

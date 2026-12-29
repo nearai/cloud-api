@@ -256,27 +256,34 @@ fn atc_json(domain: &str) -> Vec<u8> {
     .unwrap()
 }
 
+/// The registry project the test directory lists for `SLUG`.
+pub(super) const PROJECT: &str = "org/gpt-oss-120b";
+
 fn proxy_doc() -> serde_json::Value {
     serde_json::json!({"models": {
         SLUG: {
+            "project": PROJECT,
+            "revision": "rev-1",
+            // Everything else is the router's own and is not interpreted.
             "repo": "tinfoilsh/confidential-gpt-oss-120b",
             "tag": "v0.0.9",
             "measurement": {"type": "snp-tdx-multiplatform/v1", "registers": ["aa", "bb"]},
             "enclaves": {"h1.example": {"tls_key_fp": "fp1", "hpke_key": "hk", "predicate": "pr"}}
         },
-        "other-model": {
+        // Parses, but names no project.
+        "no-project-model": {
             "repo": "r", "tag": "t",
-            "measurement": {"type": "x", "registers": ["cc"]},
+            "measurement": {"Launch": "cc"},
             "enclaves": {}
         },
-        // Shape Tinfoil published live for an inactive model (glm-5-3-flash,
-        // 2026-10-20): empty tag, null measurement, no enclaves. It must close
-        // only itself, never the whole directory.
+        // An inactive model as Tinfoil published it: its entry has no usable
+        // `enclaves`. It must close only itself, never the whole directory.
         PLACEHOLDER_SLUG: {
+            "project": "org/placeholder",
             "repo": "tinfoilsh/confidential-glm5-3-flash",
             "tag": "",
             "measurement": null,
-            "enclaves": {},
+            "enclaves": null,
             "verification": {"configured": 0, "verified": 0, "healthy": 0, "hosts": {}}
         }
     }})
@@ -292,7 +299,6 @@ fn proxy_json() -> Vec<u8> {
 struct StubVerifier {
     spki: Mutex<[u8; 32]>,
     router_calls: AtomicUsize,
-    deny_models: Mutex<Vec<String>>,
     /// Reported through `trust_generation`.
     generation: std::sync::atomic::AtomicU64,
     /// When set, `verify_router` rejects the router (a trust switch turned off).
@@ -306,7 +312,6 @@ impl StubVerifier {
         Arc::new(Self {
             spki: Mutex::new(a),
             router_calls: AtomicUsize::new(0),
-            deny_models: Mutex::new(vec![]),
             generation: std::sync::atomic::AtomicU64::new(0),
             reject_router: std::sync::atomic::AtomicBool::new(false),
         })
@@ -326,29 +331,14 @@ impl TinfoilVerifier for StubVerifier {
             spki_sha256: *self.spki.lock().unwrap(),
             measurement_hex: "ab".repeat(48),
             tag: "tinfoilsh/confidential-model-router@v0.0.155".into(),
-            source: PinSource::Compiled,
-            rekor_log_index: None,
+            source: PinSource::SigstoreAtc,
+            rekor_log_index: Some(1),
             tcb: RouterTcb {
                 bootloader: 10,
                 tee: 0,
                 snp: 23,
                 microcode: 84,
             },
-        })
-    }
-    fn check_model(
-        &self,
-        slug: &str,
-        entry: &ProxyModelEntry,
-    ) -> Result<PinnedModel, TinfoilVerifyError> {
-        if self.deny_models.lock().unwrap().iter().any(|s| s == slug) {
-            return Err(TinfoilVerifyError::UnknownModelMeasurement);
-        }
-        Ok(PinnedModel {
-            slug: slug.into(),
-            entry: entry.clone(),
-            source: PinSource::Compiled,
-            rekor_log_index: None,
         })
     }
 }
@@ -373,7 +363,8 @@ async fn env() -> Env {
     let session =
         TinfoilRouterSession::new_with_roots(cfg.clone(), verifier.clone(), pki.roots.clone())
             .unwrap();
-    let provider = Provider::new(session.clone(), &cfg, SLUG.into(), CANON.into());
+    let provider = Provider::new(session.clone(), &cfg, SLUG.into(), CANON.into())
+        .with_project(Some(PROJECT.into()));
     Env {
         session,
         verifier,

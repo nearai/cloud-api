@@ -121,7 +121,7 @@ pub struct AdmitInput {
     pub input_bytes: u64,
     pub max_tokens: Option<u32>,
     /// The tokens the request needs from the context window, estimated from the body as the
-    /// platform's context check estimates it (`body_requirement`). `None` for an E2EE v4 envelope.
+    /// platform's context check estimates it (`body_requirement`).
     pub input_tokens_est: Option<u64>,
     /// Whether the body asked for a streamed response (`"stream": true`). Read only to say
     /// where a cancelled request was; it changes nothing the request does.
@@ -145,8 +145,7 @@ struct ModelHead {
     stream: bool,
     has_encrypted_request: bool,
     documents: RemoteDocuments,
-    /// The estimate of the counted and the measured fields (`body_requirement`'s rules); `None`
-    /// for an E2EE v4 envelope. An unrecognised field counts by the length of its raw value, so
+    /// The estimate of the counted and the measured fields (`body_requirement`'s rules). An unrecognised field counts by the length of its raw value, so
     /// whitespace inside it counts: this equals the estimate of the parsed body for a compact
     /// body only.
     tokens: Option<u64>,
@@ -258,14 +257,8 @@ impl<'de> Deserialize<'de> for ModelHead {
                     stream: stream.unwrap_or(false),
                     has_encrypted_request,
                     documents: counter.remote_documents(),
-                    // Accepted gap: the gateway cannot see the plaintext size of an E2EE v4
-                    // request, so it sends no input estimate and admission does not apply
-                    // context-length limits to it.
-                    tokens: if counter.is_encrypted_envelope() {
-                        None
-                    } else {
-                        Some(counter.requirement())
-                    },
+                    // An E2EE v4 envelope is estimated from its ciphertext length.
+                    tokens: Some(counter.requirement()),
                 })
             }
         }
@@ -1142,14 +1135,23 @@ mod tests {
         assert!(input.input_tokens_est.unwrap() > 0);
     }
 
-    /// An E2EE v4 envelope (an `encrypted_request` and no messages) carries no input estimate;
-    /// the body size and the output cap read as they do for any body.
+    /// An E2EE v4 envelope (an `encrypted_request` and no messages) is estimated from its
+    /// ciphertext length; the body size and the output cap read as they do for any body.
     #[tokio::test]
-    async fn an_encrypted_v4_envelope_has_no_input_estimate() {
+    async fn an_encrypted_v4_envelope_is_estimated_from_its_ciphertext() {
         let envelope = serde_json::json!({"model": "m", "encrypted_request": "ab".repeat(500)});
         let raw = envelope.to_string();
         let input = read_json(RouteFamily::Chat, &raw).await.unwrap();
-        assert_eq!(input.input_tokens_est, None);
+        assert_eq!(
+            input.input_tokens_est,
+            Some(services::inference_provider_pool::body_requirement(
+                &envelope
+            ))
+        );
+        assert!(
+            input.input_tokens_est.unwrap()
+                > services::inference_provider_pool::body_requirement(&serde_json::json!({}))
+        );
         assert_eq!(input.input_bytes, raw.len() as u64);
         assert_eq!(input.max_tokens, None);
 

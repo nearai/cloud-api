@@ -1,7 +1,7 @@
 //! Catalog reads: the `ModelsRepository` reads served by cloud-platform's
 //! internal catalog routes when the client is configured.
 //!
-//! - Model lists and names are cached for `CP_CATALOG_CACHE_TTL_SECS`. A failed
+//! - Model lists are cached for `CP_CATALOG_CACHE_TTL_SECS`. A failed
 //!   reload serves the last good copy, without a time limit: these are listings
 //!   and do not grant access.
 //! - Model lookups that find a model are cached the same way (a miss is not
@@ -45,7 +45,6 @@ use super::client::{
 
 const MODELS: &[&str] = &["v1", "internal", "catalog", "models"];
 const LOOKUP: &[&str] = &["v1", "internal", "catalog", "model-lookup"];
-const NAMES: &[&str] = &["v1", "internal", "catalog", "model-names"];
 const ACCESS: &[&str] = &["v1", "internal", "catalog", "model-access"];
 
 /// How long the models service's resolve cache keeps a resolved answer. It is
@@ -195,7 +194,6 @@ pub struct CatalogModels {
     metrics: Option<Arc<dyn MetricsServiceTrait>>,
     models: KeyedCache<(), Vec<ModelWithPricing>, CpError>,
     lookups: KeyedCache<(String, bool), Option<ModelWithPricing>, CpError>,
-    names: KeyedCache<(), Vec<String>, CpError>,
 }
 
 impl CatalogModels {
@@ -224,7 +222,6 @@ impl CatalogModels {
             models: KeyedCache::new(StaleUse::Forever),
             // Measured from the fetch, and reduced by the outer cache's hold.
             lookups: KeyedCache::new(StaleUse::MaxAge(max_stale.saturating_sub(outer_hold))),
-            names: KeyedCache::new(StaleUse::Forever),
         }
     }
 
@@ -301,29 +298,6 @@ impl CatalogModels {
         Ok(loaded.value)
     }
 
-    async fn remote_names(&self) -> Result<Vec<String>, CpError> {
-        let loaded = self
-            .names
-            .get_or_load((), || async {
-                let response = self
-                    .client
-                    .send(
-                        CallType::CatalogRead,
-                        Method::GET,
-                        NAMES,
-                        &[],
-                        Credential::Service,
-                        None,
-                    )
-                    .await?;
-                let names: Vec<String> = expect_ok(response)?.json()?;
-                Ok((names, self.ttl))
-            })
-            .await?;
-        self.record_stale(loaded.stale);
-        Ok(loaded.value)
-    }
-
     /// Not cached here: the models service caches each decision for one TTL, the
     /// only bound on a grant. An expired or unanswered read is an error.
     async fn remote_access(&self, organization_id: Uuid, model_id: Uuid) -> Result<bool, CpError> {
@@ -379,10 +353,6 @@ impl ModelsRepository for CatalogModels {
         Ok(self.remote_lookup(identifier, true).await?)
     }
 
-    async fn get_configured_model_names(&self) -> anyhow::Result<Vec<String>> {
-        Ok(self.remote_names().await?)
-    }
-
     async fn organization_has_model_access(
         &self,
         organization_id: Uuid,
@@ -433,15 +403,13 @@ impl services::inference_provider_pool::ExternalModelsSource for CatalogModels {
         Ok(models
             .iter()
             .filter(|m| m.provider_type != "external")
-            .flat_map(|m| {
-                m.inference_url.as_deref().map_or_else(Vec::new, |url| {
-                    services::inference_provider_pool::expand_inference_endpoints(
-                        &m.model_name,
-                        url,
-                        u32::try_from(m.context_length).ok(),
-                        m.provider_config.as_ref(),
-                    )
-                })
+            .filter_map(|m| {
+                let url = m.inference_url.as_deref()?;
+                Some((
+                    m.model_name.clone(),
+                    url.to_string(),
+                    u32::try_from(m.context_length).ok(),
+                ))
             })
             .collect())
     }
@@ -689,6 +657,35 @@ mod tests {
         check().await;
         tokio::time::sleep(Duration::from_millis(40)).await;
         check().await;
+    }
+
+    /// A row whose stored `provider_config` still carries a `long_context` block
+    /// registers one entry: its `inference_url` with its `context_length`.
+    #[tokio::test]
+    async fn a_stale_long_context_block_registers_one_provider() {
+        use services::inference_provider_pool::ExternalModelsSource;
+        let mut row = remote_json("tiered", 1_048_576);
+        row["inference_url"] = json!("https://base.example");
+        row["provider_config"] = json!({"long_context": {
+            "inference_url": "https://long.example",
+            "max_context_tokens": 1_048_576,
+            "base_max_context_tokens": 262_144
+        }});
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/internal/catalog/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([row])))
+            .mount(&server)
+            .await;
+        let catalog = adapter(&server, Duration::from_secs(30), None);
+        assert_eq!(
+            catalog.fetch_inference_url_models().await.unwrap(),
+            vec![(
+                "tiered".to_string(),
+                "https://base.example".to_string(),
+                Some(1_048_576)
+            )]
+        );
     }
 
     #[tokio::test]

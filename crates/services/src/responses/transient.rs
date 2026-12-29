@@ -28,7 +28,6 @@ struct TransientResponseStore {
 struct TransientResponseItem {
     id: Uuid,
     response_id: Uuid,
-    api_key_id: Uuid,
     item: models::ResponseOutputItem,
 }
 
@@ -268,90 +267,6 @@ impl ports::ResponseRepositoryTrait for TransientResponseRepository {
 
         Ok(Some(response.clone()))
     }
-
-    async fn delete(
-        &self,
-        id: models::ResponseId,
-        _workspace_id: WorkspaceId,
-    ) -> anyhow::Result<bool> {
-        Ok(self
-            .store
-            .responses
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Transient response store lock poisoned"))?
-            .remove(&id.0)
-            .is_some())
-    }
-
-    async fn cancel(
-        &self,
-        id: models::ResponseId,
-        _workspace_id: WorkspaceId,
-    ) -> anyhow::Result<Option<models::ResponseObject>> {
-        let mut responses = self
-            .store
-            .responses
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Transient response store lock poisoned"))?;
-        let Some(response) = responses.get_mut(&id.0) else {
-            return Ok(None);
-        };
-
-        response.status = models::ResponseStatus::Cancelled;
-        Ok(Some(response.clone()))
-    }
-
-    async fn list_by_workspace(
-        &self,
-        _workspace_id: WorkspaceId,
-        _limit: i64,
-        _offset: i64,
-    ) -> anyhow::Result<Vec<models::ResponseObject>> {
-        Ok(self
-            .store
-            .responses
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Transient response store lock poisoned"))?
-            .values()
-            .cloned()
-            .collect())
-    }
-
-    async fn list_by_conversation(
-        &self,
-        _conversation_id: ConversationId,
-        _workspace_id: WorkspaceId,
-        _limit: i64,
-    ) -> anyhow::Result<Vec<models::ResponseObject>> {
-        Ok(vec![])
-    }
-
-    async fn get_previous(
-        &self,
-        _response_id: models::ResponseId,
-        _workspace_id: WorkspaceId,
-    ) -> anyhow::Result<Option<models::ResponseObject>> {
-        Ok(None)
-    }
-
-    async fn get_latest_in_conversation(
-        &self,
-        _conversation_id: ConversationId,
-        _workspace_id: WorkspaceId,
-    ) -> anyhow::Result<Option<models::ResponseObject>> {
-        Ok(None)
-    }
-
-    async fn get_or_create_root_response(
-        &self,
-        _conversation_id: ConversationId,
-        _workspace_id: WorkspaceId,
-        _api_key_id: Uuid,
-    ) -> anyhow::Result<String> {
-        Err(anyhow::anyhow!(
-            "Conversations are not supported by stateless Responses requests"
-        ))
-    }
 }
 
 #[async_trait]
@@ -359,7 +274,7 @@ impl ports::ResponseItemRepositoryTrait for TransientResponseItemsRepository {
     async fn create(
         &self,
         response_id: models::ResponseId,
-        api_key_id: Uuid,
+        _api_key_id: Uuid,
         _conversation_id: Option<ConversationId>,
         mut item: models::ResponseOutputItem,
     ) -> anyhow::Result<models::ResponseOutputItem> {
@@ -380,7 +295,6 @@ impl ports::ResponseItemRepositoryTrait for TransientResponseItemsRepository {
             .push(TransientResponseItem {
                 id: response_item_id(&item),
                 response_id: response_id.0,
-                api_key_id,
                 item: item.clone(),
             });
 
@@ -402,35 +316,6 @@ impl ports::ResponseItemRepositoryTrait for TransientResponseItemsRepository {
             .map(|stored| stored.item.clone()))
     }
 
-    async fn update(
-        &self,
-        id: models::ResponseItemId,
-        item: models::ResponseOutputItem,
-    ) -> anyhow::Result<models::ResponseOutputItem> {
-        let mut items = self
-            .store
-            .response_items
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Transient response item store lock poisoned"))?;
-        let stored = items
-            .iter_mut()
-            .find(|stored| stored.id == id.0)
-            .ok_or_else(|| anyhow::anyhow!("Transient response item not found"))?;
-        stored.item = item.clone();
-        Ok(item)
-    }
-
-    async fn delete(&self, id: models::ResponseItemId) -> anyhow::Result<bool> {
-        let mut items = self
-            .store
-            .response_items
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Transient response item store lock poisoned"))?;
-        let original_len = items.len();
-        items.retain(|stored| stored.id != id.0);
-        Ok(items.len() != original_len)
-    }
-
     async fn list_by_response(
         &self,
         response_id: models::ResponseId,
@@ -444,31 +329,6 @@ impl ports::ResponseItemRepositoryTrait for TransientResponseItemsRepository {
             .filter(|stored| stored.response_id == response_id.0)
             .map(|stored| stored.item.clone())
             .collect())
-    }
-
-    async fn list_by_api_key(
-        &self,
-        api_key_id: Uuid,
-    ) -> anyhow::Result<Vec<models::ResponseOutputItem>> {
-        Ok(self
-            .store
-            .response_items
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Transient response item store lock poisoned"))?
-            .iter()
-            .filter(|stored| stored.api_key_id == api_key_id)
-            .map(|stored| stored.item.clone())
-            .collect())
-    }
-
-    async fn list_by_conversation(
-        &self,
-        _conversation_id: ConversationId,
-        _workspace_id: WorkspaceId,
-        _after: Option<String>,
-        _limit: i64,
-    ) -> anyhow::Result<Vec<models::ResponseOutputItem>> {
-        Ok(vec![])
     }
 }
 

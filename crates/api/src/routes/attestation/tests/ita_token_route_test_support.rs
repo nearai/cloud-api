@@ -13,7 +13,7 @@ use services::{
         },
         AttestationError, SignatureLookupResult,
     },
-    models::{ModelCaller, ModelInfo, ModelWithPricing, ModelsError, ModelsServiceTrait},
+    models::{ModelCaller, ModelWithPricing, ModelsError, ModelsServiceTrait},
 };
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
@@ -154,10 +154,6 @@ impl TestModelsService {
 
 #[async_trait]
 impl ModelsServiceTrait for TestModelsService {
-    async fn get_models(&self) -> Result<Vec<ModelInfo>, ModelsError> {
-        Ok(Vec::new())
-    }
-
     async fn get_models_with_pricing(&self) -> Result<Vec<ModelWithPricing>, ModelsError> {
         Ok(Vec::new())
     }
@@ -199,12 +195,6 @@ impl ModelsServiceTrait for TestModelsService {
     ) -> Option<String> {
         None
     }
-
-    async fn get_configured_model_names(&self) -> Result<Vec<String>, ModelsError> {
-        Ok(Vec::new())
-    }
-
-    async fn invalidate_models_cache(&self) {}
 }
 
 pub(super) fn public_ita_server(

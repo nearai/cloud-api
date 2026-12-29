@@ -958,14 +958,6 @@ pub enum ResponseOutputContent {
     },
 }
 
-/// Response deletion result
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct ResponseDeleteResult {
-    pub id: String,
-    pub object: String, // "response"
-    pub deleted: bool,
-}
-
 // ============================================
 // Response Streaming Event Types
 // ============================================
@@ -1011,16 +1003,6 @@ pub struct ResponseStreamEvent {
     pub conversation_title: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub usage: Option<Usage>,
-}
-
-/// Input item list for responses
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct ResponseInputItemList {
-    pub object: String, // "list"
-    pub data: Vec<ResponseInputItem>,
-    pub first_id: String,
-    pub last_id: String,
-    pub has_more: bool,
 }
 
 // ============================================

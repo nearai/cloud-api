@@ -211,7 +211,7 @@ pub async fn init_domain_services_with_cloud_platform(
     // reaches all three.
     //
     // The platform API decides every request: the organization's model filter,
-    // concurrency limit and long-context policy come from its answer alone, and a
+    // concurrency limit come from its answer alone, and a
     // request with no platform decision in scope fails and is counted.
     services::request_policy::require_policy(metrics_service.clone());
     let models_service = Arc::new(services::models::ModelsServiceImpl::new(
@@ -565,6 +565,14 @@ pub fn build_app_with_config(domain_services: DomainServices, config: Arc<ApiCon
     };
 
     let rate_limit_state = middleware::RateLimitState::default();
+    auth_state.documents = Some(middleware::auth::DocumentCounter {
+        pool: domain_services.inference_provider_pool.clone(),
+        limits: rate_limit_state.clone(),
+        denied_betas: config.external_providers.anthropic_denied_betas.clone(),
+        in_flight: Arc::new(tokio::sync::Semaphore::new(
+            middleware::auth::MAX_ADMISSION_COUNTS,
+        )),
+    });
 
     // Build individual route groups
     let completion_routes =

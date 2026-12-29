@@ -166,6 +166,22 @@ async fn check_rate_limit_for_api_key_in_scope(
     Ok(())
 }
 
+/// Takes one request from the key's token-counting bucket (the one the count route uses), for a
+/// count made while admitting a request. `false` when the bucket is spent.
+pub(crate) async fn take_anthropic_count(
+    state: &RateLimitState,
+    auth_key: &AuthenticatedApiKey,
+) -> bool {
+    check_rate_limit_for_api_key_in_scope(
+        state,
+        auth_key,
+        ANTHROPIC_COUNT_TOKENS_SCOPE,
+        ANTHROPIC_COUNT_TOKENS_RATE_LIMIT,
+    )
+    .await
+    .is_ok()
+}
+
 pub async fn api_key_rate_limit_middleware(
     State(state): State<RateLimitState>,
     request: Request,

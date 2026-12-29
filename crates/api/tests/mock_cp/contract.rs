@@ -151,10 +151,6 @@ async fn the_catalog_fixtures_are_read_by_the_production_adapter() {
         .expect("the alias resolves");
     expected(&by_alias);
     assert!(adapter.get_model_by_name("nobody").await.unwrap().is_none());
-    assert_eq!(
-        adapter.get_configured_model_names().await.unwrap(),
-        vec![model.model_name.clone()]
-    );
     let org = Uuid::new_v4();
     let has_access = with_caller_credential(caller, async {
         adapter.organization_has_model_access(org, model.id).await

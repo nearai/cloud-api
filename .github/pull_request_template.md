@@ -24,7 +24,7 @@ Distinguish local or mocked tests from live-service validation.
 ## Compatibility and rollout (optional)
 
 <!--
-Include relevant API/SDK compatibility, configuration, database migration, or
+Include relevant API/SDK compatibility, configuration, or
 security/privacy changes, plus deployment ordering or rollback steps if needed.
 Remove this section when none apply.
 -->

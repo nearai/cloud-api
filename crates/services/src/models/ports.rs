@@ -1,20 +1,6 @@
 use async_trait::async_trait;
 use uuid::Uuid;
 
-/// Model object (matches OpenAI API)
-/// Describes an OpenAI model offering that can be used with the API.
-#[derive(Debug, Clone)]
-pub struct ModelInfo {
-    /// The Unix timestamp (in seconds) when the model was created
-    pub created: i64,
-    /// The model identifier, which can be referenced in the API endpoints
-    pub id: String,
-    /// The object type, which is always "model"
-    pub object: String,
-    /// The organization that owns the model
-    pub owned_by: String,
-}
-
 /// Model with pricing and metadata information
 /// All costs use fixed scale of 9 (nano-dollars) and USD currency
 #[derive(Debug, Clone)]
@@ -109,8 +95,7 @@ pub struct ModelWithPricing {
 /// - an unlisted model resolves only for [`ModelCaller::Trusted`] and for an
 ///   [`ModelCaller::Organization`] that holds a grant for it;
 /// - an organization that set `allowed_models` resolves only the models it
-///   lists, on top of the two rules above (see
-///   `crate::organization_model_filter`).
+///   lists, on top of the two rules above.
 ///
 /// A model that does not resolve for the caller is reported exactly like a
 /// model that does not exist, so the caller cannot learn that it is there.
@@ -123,43 +108,11 @@ pub enum ModelCaller {
     /// unlisted models the organization holds a grant for, limited to its
     /// `allowed_models` when it set them.
     Organization(Uuid),
-    /// The platform itself: admin flows, usage recording, background jobs and
-    /// work on a model the platform chose (see [`PlatformModel`]). Every
-    /// model. Never for a model name taken from a request: a response can be
+    /// The platform itself: admin flows, usage recording and background jobs.
+    /// Every model. Never for a model name taken from a request: a response can be
     /// sent before its model is resolved, so "the request was served" proves
     /// nothing about the caller's access.
     Trusted,
-}
-
-/// A model the platform chose for its own work, such as writing the title of
-/// a conversation. It is not a name from a request.
-///
-/// A completion that runs a `PlatformModel` resolves it as
-/// [`ModelCaller::Trusted`], so the work does not depend on the grants of the
-/// organization it is done for. That is safe only because a `PlatformModel`
-/// cannot be built from a string: the constructors below are the whole list,
-/// and each reads the platform's own configuration. Do not add one that takes
-/// a name from a caller.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PlatformModel(String);
-
-impl PlatformModel {
-    /// Model used when `TITLE_GENERATION_MODEL` is not set.
-    const DEFAULT_TITLE_GENERATION_MODEL: &'static str = "Qwen/Qwen3-30B-A3B-Instruct-2507";
-
-    /// The model that writes conversation titles: `TITLE_GENERATION_MODEL`,
-    /// or the default.
-    pub fn title_generation() -> Self {
-        Self(
-            std::env::var("TITLE_GENERATION_MODEL")
-                .unwrap_or_else(|_| Self::DEFAULT_TITLE_GENERATION_MODEL.to_string()),
-        )
-    }
-
-    /// The model's name (canonical name or alias).
-    pub fn name(&self) -> &str {
-        &self.0
-    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -196,10 +149,6 @@ pub trait ModelsRepository: Send + Sync {
         identifier: &str,
     ) -> Result<Option<ModelWithPricing>, anyhow::Error>;
 
-    /// Get list of configured model names (canonical names) from database
-    /// Returns only active models that have been configured with pricing
-    async fn get_configured_model_names(&self) -> Result<Vec<String>, anyhow::Error>;
-
     /// Whether the organization holds a grant for the model that is in
     /// effect: the organization and the model must both be active.
     ///
@@ -217,9 +166,6 @@ pub trait ModelsRepository: Send + Sync {
 #[cfg_attr(test, mockall::automock)]
 #[async_trait]
 pub trait ModelsServiceTrait: Send + Sync {
-    /// Get basic model info (from inference providers)
-    async fn get_models(&self) -> Result<Vec<ModelInfo>, ModelsError>;
-
     /// Get models with pricing and metadata (from database).
     ///
     /// Every active model, unlisted ones included: this is the trusted view.
@@ -337,29 +283,4 @@ pub trait ModelsServiceTrait: Send + Sync {
     /// advisory annotations such as alias-substitution warnings —
     /// authoritative checks must use `resolve_and_get_model`.
     async fn resolve_alias_cached(&self, identifier: &str, caller: ModelCaller) -> Option<String>;
-
-    /// Get list of configured model names (canonical names) from database
-    /// Returns only active models that have been configured with pricing
-    async fn get_configured_model_names(&self) -> Result<Vec<String>, ModelsError>;
-
-    /// Invalidate any cached model list / metadata and cached access
-    /// decisions. Called by admin writes that mutate the `models` or
-    /// `model_aliases` tables.
-    async fn invalidate_models_cache(&self);
-
-    /// Forget the cached answer to "may this organization use this model",
-    /// and nothing else. Called when a grant is made or revoked: the model
-    /// list and the resolved models are not affected by a grant, and
-    /// reloading the list asks every backend for its metadata.
-    ///
-    /// The default clears everything, which is correct for an implementor
-    /// that does not keep access decisions apart.
-    async fn invalidate_model_access(&self, _organization_id: Uuid, _model_id: Uuid) {
-        self.invalidate_models_cache().await;
-    }
-
-    /// Forget the cached `allowed_models` filter of one organization, after
-    /// its settings changed. The default does nothing, which is correct for
-    /// an implementor that applies no filters.
-    async fn invalidate_organization_model_filter(&self, _organization_id: Uuid) {}
 }

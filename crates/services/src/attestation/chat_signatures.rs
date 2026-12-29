@@ -68,7 +68,7 @@ pub(super) async fn store_signatures(
 
 impl AttestationService {
     /// Return the signature visible to the caller. When there is none
-    /// and the in-memory serving provider for `chat_id`
+    /// and the serving provider for `chat_id`
     /// is known not to support per-response signatures, the result is
     /// [`SignatureLookupResult::Unavailable`] with [`SIGNATURE_UNSUPPORTED`].
     /// Otherwise, when the repository reports that the caller's own stream for
@@ -98,7 +98,11 @@ impl AttestationService {
                 miss @ (AttestationError::SignatureNotFound(_)
                 | AttestationError::StreamDisconnected),
             ) => {
-                if self.serving_provider_lacks_signatures(chat_id).await {
+                if self
+                    .inference_provider_pool
+                    .serving_provider_lacks_signatures(chat_id)
+                    .await
+                {
                     Ok(SignatureLookupResult::Unavailable {
                         error_code: SIGNATURE_UNSUPPORTED.to_string(),
                         message: SIGNATURE_UNSUPPORTED_MESSAGE.to_string(),
@@ -114,15 +118,6 @@ impl AttestationService {
             }
             Err(error) => Err(error),
         }
-    }
-
-    /// Whether the provider pool still maps `chat_id` to a provider that does
-    /// not expose per-response signatures. An unknown mapping answers `false`.
-    async fn serving_provider_lacks_signatures(&self, chat_id: &str) -> bool {
-        self.inference_provider_pool
-            .get_provider_by_chat_id(chat_id)
-            .await
-            .is_some_and(|provider| !provider.supports_chat_signatures())
     }
 
     pub(in crate::attestation) async fn store_chat_signature_from_provider_impl(

@@ -38,8 +38,8 @@ record carries the same bytes, and the platform deduplicates on the request id
 and attempt, so a resend never charges twice. A signature failure or timeout also preserves the response;
 neither path replays inference. A successful signature write is visible when
 the HTTP response completes; clients must fail verification if the receipt
-cannot be retrieved or validated. A timed-out database write may finish later,
-and an unsuccessful billing retry is logged for investigation.
+cannot be retrieved or validated. A timed-out signature write may still land
+later, and an unsuccessful billing retry is logged for investigation.
 
 Legacy responses with a missing, malformed, empty, control-character-containing,
 or longer-than-255-byte ID keep their classification/redaction behavior. They
@@ -59,17 +59,11 @@ request/response hashes can still reveal whether a candidate payload matches.
 
 ## Cloud-platform signature reads
 
-When `CLOUD_PLATFORM_URL` and `CLOUD_PLATFORM_API_KEY_FILE` are both set,
-chat-signature reads are served from cloud-platform's
-`GET /v1/internal/chat-signatures/{chat_id}` instead of the local repository.
-Unset, nothing changes. There is no other switch. When cloud-platform cannot
-answer (an error, timeout or open breaker), the read falls back to the local
-repository.
-
-This relies on the shared database: cloud-api writes `chat_signatures` locally,
-and cloud-platform reads the same table. Do not configure the client if the two
-services are ever given separate databases, unless the signature writes also go
-to cloud-platform.
+Chat-signature reads are served from cloud-platform's
+`GET /v1/internal/chat-signatures/{chat_id}`, under the caller's own key. There
+is no local store. A connect error, timeout or 5xx is retried once; when
+cloud-platform still cannot answer (or the breaker is open), the read fails with
+a server error, never "not found".
 
 ## Cloud-platform signature writes
 

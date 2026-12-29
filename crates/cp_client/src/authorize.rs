@@ -44,12 +44,6 @@ pub struct Grant {
     pub api_key_active: bool,
     pub workspace_active: bool,
     pub organization_active: bool,
-    /// Models whose long-context tier the organization turned off.
-    pub long_context_disabled_models: Vec<String>,
-    /// The tier is off for every model.
-    pub long_context_disabled_all: bool,
-    /// Models the platform blocked for the organization.
-    pub blocked_model_names: Vec<String>,
 }
 
 /// A field that must be present in the answer even when its value is `null`.
@@ -163,9 +157,6 @@ mod tests {
         assert_eq!(grant.request_priority, 2);
         assert_eq!(grant.created_by_user_id, "u");
         assert!(grant.api_key_active && grant.workspace_active && grant.organization_active);
-        assert_eq!(grant.long_context_disabled_models, vec!["a".to_string()]);
-        assert!(!grant.long_context_disabled_all);
-        assert_eq!(grant.blocked_model_names, vec!["b".to_string()]);
     }
 
     #[tokio::test]
@@ -210,9 +201,6 @@ mod tests {
             "api_key_active",
             "workspace_active",
             "organization_active",
-            "long_context_disabled_models",
-            "long_context_disabled_all",
-            "blocked_model_names",
         ] {
             let server = MockServer::start().await;
             Mock::given(any())

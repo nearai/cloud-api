@@ -2,10 +2,7 @@ use super::provider_attribution_tests::{completion_request, test_model};
 use super::*;
 use crate::inference_provider_pool::InferenceProviderPool;
 use crate::metrics::capturing::CapturingMetricsService;
-use crate::models::{
-    model_resolve_cache_with_ttl, ModelCaller, ModelWithPricing, ModelsServiceImpl,
-    ModelsServiceTrait, PlatformModel,
-};
+use crate::models::{model_resolve_cache_with_ttl, ModelCaller, ModelWithPricing};
 use crate::test_utils::MockAttestationService;
 use config::ExternalProvidersConfig;
 use std::collections::HashSet;
@@ -62,13 +59,6 @@ impl CountingModelsRepository {
             .unwrap()
             .insert(organization_id);
     }
-
-    fn revoke(&self, organization_id: Uuid) {
-        self.granted_organizations
-            .lock()
-            .unwrap()
-            .remove(&organization_id);
-    }
 }
 
 #[async_trait::async_trait]
@@ -93,10 +83,6 @@ impl ModelsRepository for CountingModelsRepository {
             anyhow::bail!("db down");
         }
         Ok(self.model.lock().unwrap().clone())
-    }
-
-    async fn get_configured_model_names(&self) -> Result<Vec<String>, anyhow::Error> {
-        Ok(vec![])
     }
 
     async fn organization_has_model_access(
@@ -178,34 +164,6 @@ async fn none_is_never_cached() {
         .await
         .unwrap()
         .is_some());
-}
-
-#[tokio::test]
-async fn models_service_invalidation_clears_the_shared_cache() {
-    let repo = CountingModelsRepository::new(Some(test_model("m")));
-    let models_service = ModelsServiceImpl::new(pool(), repo.clone());
-    let service =
-        service(repo.clone()).with_model_resolve_cache(models_service.model_resolve_cache());
-
-    service
-        .resolve_model_cached("m", ModelCaller::Trusted)
-        .await
-        .unwrap();
-    service
-        .resolve_model_cached("m", ModelCaller::Trusted)
-        .await
-        .unwrap();
-    assert_eq!(repo.resolves(), 1);
-
-    // Admin deactivation: invalidate, then the next request must re-read.
-    *repo.model.lock().unwrap() = None;
-    models_service.invalidate_models_cache().await;
-    assert!(service
-        .resolve_model_cached("m", ModelCaller::Trusted)
-        .await
-        .unwrap()
-        .is_none());
-    assert_eq!(repo.resolves(), 2);
 }
 
 #[tokio::test]
@@ -353,48 +311,6 @@ async fn an_unlisted_model_resolves_only_for_an_organization_that_holds_a_grant(
     assert_eq!(repo.access_lookups(), 2);
 }
 
-#[tokio::test]
-async fn models_service_invalidation_clears_the_shared_access_decisions() {
-    let repo = CountingModelsRepository::unlisted();
-    let models_service = ModelsServiceImpl::new(pool(), repo.clone());
-    let service =
-        service(repo.clone()).with_model_resolve_cache(models_service.model_resolve_cache());
-    let organization = Uuid::new_v4();
-    let caller = ModelCaller::Organization(organization);
-
-    // A refusal is cached.
-    assert!(service
-        .resolve_model_cached("m", caller)
-        .await
-        .unwrap()
-        .is_none());
-    repo.grant(organization);
-    assert!(service
-        .resolve_model_cached("m", caller)
-        .await
-        .unwrap()
-        .is_none());
-    assert_eq!(repo.access_lookups(), 1);
-
-    // Granting through the admin API invalidates: the grant applies at once.
-    models_service.invalidate_models_cache().await;
-    assert!(service
-        .resolve_model_cached("m", caller)
-        .await
-        .unwrap()
-        .is_some());
-
-    // So does revoking.
-    repo.revoke(organization);
-    models_service.invalidate_models_cache().await;
-    assert!(service
-        .resolve_model_cached("m", caller)
-        .await
-        .unwrap()
-        .is_none());
-    assert_eq!(repo.access_lookups(), 3);
-}
-
 /// The completion service must answer a model the organization may not use
 /// with the error it gives for a name that does not exist.
 #[tokio::test]
@@ -468,111 +384,4 @@ async fn a_granted_organization_is_served_an_unlisted_model() {
         provider.last_chat_params().await.is_some(),
         "the granted organization is served"
     );
-}
-
-/// Unlisted models by name, and no grants (the trait default refuses).
-struct UnlistedModelsRepository(Vec<ModelWithPricing>);
-
-impl UnlistedModelsRepository {
-    fn named(names: &[&str]) -> Arc<Self> {
-        Arc::new(Self(
-            names
-                .iter()
-                .map(|name| {
-                    let mut model = test_model(name);
-                    model.is_listed = false;
-                    model
-                })
-                .collect(),
-        ))
-    }
-
-    fn find(&self, name: &str) -> Option<ModelWithPricing> {
-        self.0
-            .iter()
-            .find(|model| model.model_name == name)
-            .cloned()
-    }
-}
-
-#[async_trait::async_trait]
-impl ModelsRepository for UnlistedModelsRepository {
-    async fn get_all_active_models(&self) -> Result<Vec<ModelWithPricing>, anyhow::Error> {
-        Ok(self.0.clone())
-    }
-
-    async fn get_model_by_name(
-        &self,
-        name: &str,
-    ) -> Result<Option<ModelWithPricing>, anyhow::Error> {
-        Ok(self.find(name))
-    }
-
-    async fn resolve_and_get_model(
-        &self,
-        name: &str,
-    ) -> Result<Option<ModelWithPricing>, anyhow::Error> {
-        Ok(self.find(name))
-    }
-
-    async fn get_configured_model_names(&self) -> Result<Vec<String>, anyhow::Error> {
-        Ok(self
-            .0
-            .iter()
-            .map(|model| model.model_name.clone())
-            .collect())
-    }
-}
-
-/// A model the platform chose for its own work (the title model) must not
-/// depend on the grants of the organization the work is done for. And a
-/// model name from a request must not be able to take that path.
-#[tokio::test]
-async fn a_platform_model_is_resolved_as_a_trusted_caller() {
-    let platform_model = PlatformModel::title_generation();
-    let title_model = platform_model.name().to_string();
-    let request_model = "request/unlisted";
-    // Two unlisted models nobody holds a grant for: the platform's, and one
-    // a request could name.
-    let repo = UnlistedModelsRepository::named(&[&title_model, request_model]);
-    let provider = Arc::new(inference_providers::mock::MockProvider::new_accept_all());
-    let pool = pool();
-    for model in [title_model.as_str(), request_model] {
-        pool.register_provider(model.to_string(), provider.clone())
-            .await;
-    }
-    let service = CompletionServiceImpl::new(
-        pool,
-        Arc::new(MockAttestationService),
-        Arc::new(CapturingMetricsService::new()),
-        repo,
-    );
-
-    // Named by a request, both are refused: the organization holds no grant.
-    for model in [title_model.as_str(), request_model] {
-        let Err(refused) = service
-            .create_chat_completion(completion_request(model))
-            .await
-        else {
-            panic!("{model} must be refused as a request's model");
-        };
-        assert!(matches!(refused, CompletionError::InvalidModel(_)));
-    }
-    assert!(provider.last_chat_params().await.is_none());
-
-    // Chosen by the platform, the title model is served (recording its usage needs a
-    // destination this test has none of, so only the provider's side is observed).
-    let _ = service
-        .create_platform_chat_completion(platform_model.clone(), completion_request(&title_model))
-        .await;
-    let served = provider.last_chat_params().await.expect("a served request");
-    assert_eq!(served.model, title_model);
-
-    // The platform model replaces the model the request names: that name
-    // is not resolved as trusted, and the other unlisted model is not served.
-    let _ = service
-        .create_platform_chat_completion(platform_model, completion_request(request_model))
-        .await;
-    let served = provider.last_chat_params().await.expect("a served request");
-    assert_eq!(served.model, title_model);
 }

@@ -25,7 +25,6 @@ pub const TODAY_PER_REQUEST_CALLS: &[&str] = &[
     "POST /v1/admission/admit",
     "GET /v1/internal/catalog/model-lookup",
     "GET /v1/internal/catalog/models",
-    "GET /v1/internal/catalog/model-names",
     "GET /v1/internal/catalog/model-access",
 ];
 
@@ -84,9 +83,6 @@ pub struct GrantFixture {
     pub api_key_active: bool,
     pub workspace_active: bool,
     pub organization_active: bool,
-    pub long_context_disabled_models: Vec<String>,
-    pub long_context_disabled_all: bool,
-    pub blocked_model_names: Vec<String>,
 }
 
 impl GrantFixture {
@@ -106,9 +102,6 @@ impl GrantFixture {
             api_key_active: true,
             workspace_active: true,
             organization_active: true,
-            long_context_disabled_models: vec![],
-            long_context_disabled_all: false,
-            blocked_model_names: vec![],
         }
     }
 
@@ -510,6 +503,16 @@ impl MockCp {
         self.admit_for(key, answer).await;
     }
 
+    /// [`MockCp::grant`] with `answers` as the answers the key's admit calls get, in order
+    /// (the last repeats).
+    pub async fn grant_sequence(&self, key: &str, grant: &GrantFixture, answers: Vec<AdmitAnswer>) {
+        Self::authorized(key)
+            .respond_with(ResponseTemplate::new(200).set_body_json(grant.json()))
+            .mount(&self.server)
+            .await;
+        self.admit_sequence_for(key, answers).await;
+    }
+
     /// `key` is valid, but the platform answers only after `delay`.
     pub async fn grant_after(&self, key: &str, grant: &GrantFixture, delay: Duration) {
         Self::authorized(key)
@@ -575,18 +578,6 @@ impl MockCp {
             .respond_with(
                 ResponseTemplate::new(200)
                     .set_body_json(models.iter().map(|m| m.json()).collect::<Vec<_>>()),
-            )
-            .mount(&self.server)
-            .await;
-        Mock::given(method("GET"))
-            .and(path("/v1/internal/catalog/model-names"))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_json(
-                    models
-                        .iter()
-                        .map(|m| m.model_name.clone())
-                        .collect::<Vec<_>>(),
-                ),
             )
             .mount(&self.server)
             .await;

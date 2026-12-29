@@ -50,6 +50,24 @@ pub fn response_supports_verbatim_request(response: &reqwest::Response) -> bool 
         .is_some_and(|v| v.trim() == "1")
 }
 
+enum NonChatEndpoint {
+    ImageGeneration,
+    Score,
+    Rerank,
+    Embeddings,
+}
+
+impl NonChatEndpoint {
+    fn path(&self) -> &'static str {
+        match self {
+            Self::ImageGeneration => "/v1/images/generations",
+            Self::Score => "/v1/score",
+            Self::Rerank => "/v1/rerank",
+            Self::Embeddings => "/v1/embeddings",
+        }
+    }
+}
+
 /// Request body variant sent to a NEAR backend: raw client wire bytes when
 /// verbatim forwarding is active, or serialized `ChatCompletionParams` otherwise.
 enum ChatRequestBody<'a> {
@@ -1345,13 +1363,14 @@ impl Fleet {
     #[allow(clippy::too_many_arguments)]
     async fn send_non_chat_pinned(
         &self,
-        path: &str,
+        endpoint: NonChatEndpoint,
         headers: &reqwest::header::HeaderMap,
         body: bytes::Bytes,
         pinned_pub_key: Option<&str>,
         routing_seed: &str,
         timeout: Duration,
     ) -> Result<(reqwest::Response, Option<usize>), CompletionError> {
+        let path = endpoint.path();
         if ephemeral::requested(headers) {
             return self
                 .send_ephemeral(path, headers.clone(), body, timeout)
@@ -1371,8 +1390,11 @@ impl Fleet {
                 .send()
         };
 
-        // Non-pinned or single-endpoint (non-rotation) path.
-        if pinned_pub_key.is_none() || self.rotation_count() == 0 {
+        // Embedding receipts live on the serving backend. Use an index even
+        // without a model key so a reconnect cannot move the signature GET.
+        let needs_index =
+            pinned_pub_key.is_some() || matches!(endpoint, NonChatEndpoint::Embeddings);
+        if !needs_index || self.rotation_count() == 0 {
             let url = format!("{}{}", self.config.base_url, path);
             let response = send_once(&self.client, &url).await.map_err(|e| {
                 if e.is_timeout() && !e.is_connect() {
@@ -1396,6 +1418,9 @@ impl Fleet {
             return Err(classify_upstream_http_error(status_code, &error_text));
         }
 
+        // Unkeyed embeddings used to make a single POST. Indexed routing
+        // must not replay them after a potentially completed inference.
+        let pre_execution_only = is_v4 || pinned_pub_key.is_none();
         let primary_lease = self
             .acquire_systemone_index(routing_seed, pinned_pub_key)
             .ok_or_else(|| CompletionError::HttpError {
@@ -1485,10 +1510,7 @@ impl Fleet {
             let response = match send_res {
                 Ok(r) => r,
                 Err(err) => {
-                    // For E2EE v4, do NOT blindly retry across replicas after an
-                    // ambiguous post-dispatch transport error (nonce may already
-                    // have been executed).
-                    if is_v4 {
+                    if pre_execution_only {
                         return Err(err);
                     }
                     last_error = Some(err);
@@ -1514,14 +1536,7 @@ impl Fleet {
                 return Err(last_error.unwrap_or(err));
             }
 
-            // On guaranteed pre-execution backpressure (429/503), fail over to
-            // the next same-key sibling; on non-v4, also allow 5xx failover.
-            let should_failover = if is_v4 {
-                status_code == 429 || status_code == 503
-            } else {
-                Fleet::is_rotation_retryable_status(status_code)
-            };
-            if should_failover {
+            if Fleet::is_rotation_retryable_status_for(status_code, pre_execution_only) {
                 last_error = Some(err);
                 continue;
             }
@@ -1538,11 +1553,7 @@ impl Fleet {
     /// Move encryption values out of `extra` and onto HTTP headers, returning the
     /// `x_model_pub_key` pin that was removed.
     ///
-    /// The pin is deliberately not forwarded upstream because it is routing-only. Only
-    /// chat paths consume the return value, using it with `acquire_index` and
-    /// `fallback_indices_for` to select a backend holding that key. Other endpoints call
-    /// this for its header side effect alone; they use the canonical SNI without
-    /// backend-index affinity, so there is no pin for them to honour.
+    /// Chat and non-chat dispatch use the pin to select a backend holding the key.
     fn prepare_encryption_headers(
         &self,
         headers: &mut reqwest::header::HeaderMap,
@@ -1763,12 +1774,10 @@ impl Fleet {
         status_code == 408 || status_code == 429 || (500..=599).contains(&status_code)
     }
 
-    /// For E2EE v4, restrict cross-replica retries strictly to guaranteed
-    /// pre-execution backpressure (`429`/`503`) so an ambiguous post-dispatch
-    /// failure (such as a post-inference signing 500 or read timeout) never
-    /// causes a second replica sharing the model key to execute the request again.
-    fn is_rotation_retryable_status_for(status_code: u16, is_e2ee_v4: bool) -> bool {
-        if is_e2ee_v4 {
+    /// E2EE v4 and unkeyed embeddings only retry guaranteed pre-execution
+    /// backpressure. A signing failure can arrive after inference has run.
+    fn is_rotation_retryable_status_for(status_code: u16, pre_execution_only: bool) -> bool {
+        if pre_execution_only {
             status_code == 429 || status_code == 503
         } else {
             Self::is_rotation_retryable_status(status_code)
@@ -3434,7 +3443,7 @@ impl InferenceProvider for Fleet {
         };
         let (response, served_index) = self
             .send_non_chat_pinned(
-                "/v1/images/generations",
+                NonChatEndpoint::ImageGeneration,
                 &headers,
                 body_bytes,
                 pinned_pub_key.as_deref(),
@@ -3719,7 +3728,7 @@ impl InferenceProvider for Fleet {
         };
         let (response, served_index) = self
             .send_non_chat_pinned(
-                "/v1/score",
+                NonChatEndpoint::Score,
                 &headers,
                 body_bytes,
                 pinned_pub_key.as_deref(),
@@ -3771,7 +3780,7 @@ impl InferenceProvider for Fleet {
         };
         let (response, served_index) = self
             .send_non_chat_pinned(
-                "/v1/rerank",
+                NonChatEndpoint::Rerank,
                 &headers,
                 body_bytes,
                 pinned_pub_key.as_deref(),
@@ -3815,7 +3824,7 @@ impl InferenceProvider for Fleet {
         let routing_seed = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&body));
         let (response, served_index) = self
             .send_non_chat_pinned(
-                "/v1/embeddings",
+                NonChatEndpoint::Embeddings,
                 &headers,
                 body,
                 pinned_pub_key.as_deref(),
@@ -3847,6 +3856,13 @@ impl InferenceProvider for Fleet {
             };
             self.track_ephemeral_receipt(&headers, &id, served_index)
                 .map_err(to_embedding_error)?;
+        } else if let Some(index) = served_index {
+            if let Some(id) = crate::extract_json_response_id(&raw_bytes) {
+                self.signature_rotation
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(id, index as u64);
+            }
         }
         Ok(raw_bytes)
     }
@@ -4058,9 +4074,6 @@ impl InferenceProvider for Provider {
     }
     fn set_placement(&self, handles: crate::placement_io::PlacementHandles) {
         self.fleet.set_placement(handles)
-    }
-    fn placement_tier(&self) -> Option<placement::policy::Tier> {
-        self.fleet.placement_tier()
     }
     fn chat_signature_algorithms(&self, chat_id: &str) -> &'static [&'static str] {
         self.fleet.chat_signature_algorithms(chat_id)
@@ -5048,7 +5061,6 @@ mod tests {
         // The typed channel carries a real key; it is never serialized.
         params.placement = crate::PlacementContext {
             prompt_tokens: Some(7),
-            prefill_heavy: true,
             affinity: Some(placement::affinity::AffinityKey::from_bytes([0x5a; 16])),
             affinity_source: placement::decision::AffinitySource::Header,
             legacy_session_affinity: None,
@@ -7581,7 +7593,6 @@ mod tests {
         use placement::affinity::{pin_id, AffinityKey, PinTable};
         use placement::decision::{AffinitySource, Placer};
         use placement::frame::{Lifecycle, Load, ReplicaState};
-        use placement::policy::Tier;
         use placement::snapshot::{ReplicaView, RoutedCounts, Snapshot};
         use placement::SlotId;
         use std::collections::HashMap;
@@ -7773,7 +7784,7 @@ mod tests {
             io.snapshot.store(Arc::new(snap));
             let hosts = Arc::new(ArcSwap::from_pointee(BackendHosts::default()));
             provider.fleet.set_placement(PlacementHandles {
-                placer: Arc::new(Placer::new(PIN_SECRET, Tier::Base)),
+                placer: Arc::new(Placer::new(PIN_SECRET)),
                 io: io.clone(),
                 hosts: hosts.clone(),
             });
@@ -7827,7 +7838,6 @@ mod tests {
                 request_id: "req-1".to_string(),
                 org_id: "org-1".to_string(),
                 prompt_tokens: 0,
-                prefill_heavy: false,
                 affinity: None,
                 affinity_source: AffinitySource::None,
                 legacy_session_affinity: None,
@@ -8031,7 +8041,6 @@ mod tests {
                 h.metrics
                     .histogram_tags(crate::placement_io::METRIC_TTFT_MS),
                 vec![vec![
-                    "strategy:legacy".to_string(),
                     "selection:legacy".to_string(),
                     "size:unknown".to_string(),
                     "model:acme/any-new-model".to_string(),
@@ -8140,7 +8149,7 @@ mod tests {
             let metrics = Arc::new(FakeMetrics::default());
             let (io, _writes) = PlacementIo::for_test(metrics);
             let handles = PlacementHandles {
-                placer: Arc::new(Placer::new(PIN_SECRET, Tier::Base)),
+                placer: Arc::new(Placer::new(PIN_SECRET)),
                 io,
                 hosts: Arc::new(ArcSwap::from_pointee(BackendHosts::default())),
             };
@@ -8175,9 +8184,6 @@ mod tests {
                 decision.2,
                 vec![
                     "outcome:place".to_string(),
-                    "tier:base".to_string(),
-                    "class:short".to_string(),
-                    "strategy:short_clean".to_string(),
                     "priority_band:normal".to_string(),
                     "selection:best_of_two".to_string(),
                     "model:z-ai/glm-5.3-flash".to_string(),
@@ -8445,7 +8451,7 @@ mod tests {
 
                 let duration = h.metrics.histogram_tags(METRIC_DURATION_MS);
                 assert_eq!(duration.len(), 1, "{chunks} chunks");
-                assert_eq!(duration[0][2], "size:le8k");
+                assert_eq!(duration[0][1], "size:le8k");
                 assert_eq!(h.metrics.histogram_tags(METRIC_TTFT_MS).len(), 1);
                 let itl = h.metrics.histogram_tags(METRIC_ITL_MS);
                 if chunks >= 2 {
@@ -8601,7 +8607,7 @@ mod tests {
         #[test]
         fn pin_write_is_recorded() {
             let key = AffinityKey::from_bytes([5u8; 16]);
-            let pid_hex = pin_id(Tier::Base, &key, &PIN_SECRET).to_hex();
+            let pid_hex = pin_id(&key, &PIN_SECRET).to_hex();
             let id: [u8; 16] = hex::decode(&pid_hex).unwrap().try_into().unwrap();
             // An existing pin to a host that is no longer eligible: the placer
             // re-homes the session and rewrites the pin.
@@ -8749,19 +8755,13 @@ mod tests {
                 let input = placement::decision::PlaceInput {
                     model: "z-ai/glm-5.3-flash".into(),
                     prompt_tokens: 100,
-                    prefill_heavy: false,
                     priority: 0,
                     affinity: None,
                     affinity_source: AffinitySource::None,
                     now_ms: now,
                 };
                 let mut rng = StdRng::seed_from_u64(1);
-                match Placer::new(PIN_SECRET, Tier::Base).place(
-                    &input,
-                    &snap,
-                    &HashMap::new(),
-                    &mut rng,
-                ) {
+                match Placer::new(PIN_SECRET).place(&input, &snap, &HashMap::new(), &mut rng) {
                     Decision::Place { slot, .. } => assert_eq!(slot.host, GOLDEN_HOST),
                     Decision::Legacy { reason, .. } => panic!("legacy: {}", reason.as_str()),
                 }
@@ -9048,10 +9048,10 @@ mod tests {
             }
 
             /// The stream path records TTFT and duration once per streamed
-            /// request, by strategy and selection (`legacy` when unplaced,
+            /// request, by selection (`legacy` when unplaced,
             /// nothing on a Fleet whose hosts publish no frames).
             #[tokio::test]
-            async fn stream_latency_is_recorded_by_strategy() {
+            async fn stream_latency_is_recorded_by_selection() {
                 use crate::placement_io::{METRIC_DURATION_MS, METRIC_TTFT_MS};
                 let stream_once = |provider: Provider, model: &'static str| async move {
                     let stream = provider
@@ -9072,9 +9072,8 @@ mod tests {
                 for name in [METRIC_TTFT_MS, METRIC_DURATION_MS] {
                     let samples = h.metrics.histogram_tags(name);
                     assert_eq!(samples.len(), 1, "{name}");
-                    assert_eq!(samples[0][0], "strategy:short_clean", "{name}");
-                    assert!(samples[0][1].starts_with("selection:"), "{name}");
-                    assert_ne!(samples[0][1], "selection:unknown", "{name}");
+                    assert!(samples[0][0].starts_with("selection:"), "{name}");
+                    assert_ne!(samples[0][0], "selection:unknown", "{name}");
                 }
 
                 let upstream = mock_upstream(None).await;
@@ -9090,7 +9089,6 @@ mod tests {
                     assert_eq!(
                         h.metrics.histogram_tags(name),
                         vec![vec![
-                            "strategy:legacy".to_string(),
                             "selection:legacy".to_string(),
                             "size:unknown".to_string(),
                             "model:z-ai/glm-5.3-flash".to_string(),
@@ -9124,26 +9122,11 @@ mod tests {
                     let _: Vec<_> = stream.try_collect().await.expect("sse stream");
                 };
 
-                for (built_ms, tokens, strategy, size) in [
-                    (
-                        fresh_ms(),
-                        Some(20_000),
-                        "strategy:short_clean",
-                        "size:le32k",
-                    ),
-                    (fresh_ms(), None, "strategy:short_clean", "size:unknown"),
-                    (
-                        now_ms() - 60_000,
-                        Some(150_000),
-                        "strategy:legacy",
-                        "size:gt100k",
-                    ),
-                    (
-                        now_ms() - 60_000,
-                        Some(5_000),
-                        "strategy:legacy",
-                        "size:le8k",
-                    ),
+                for (built_ms, tokens, placed, size) in [
+                    (fresh_ms(), Some(20_000), true, "size:le32k"),
+                    (fresh_ms(), None, true, "size:unknown"),
+                    (now_ms() - 60_000, Some(150_000), false, "size:gt100k"),
+                    (now_ms() - 60_000, Some(5_000), false, "size:le8k"),
                 ] {
                     let upstream = mock_upstream(None).await;
                     let h = harness_on(
@@ -9156,8 +9139,12 @@ mod tests {
                     for name in [METRIC_TTFT_MS, METRIC_DURATION_MS] {
                         let samples = h.metrics.histogram_tags(name);
                         assert_eq!(samples.len(), 1, "{name} {tokens:?}");
-                        assert_eq!(samples[0][0], strategy, "{name} {tokens:?}");
-                        assert_eq!(samples[0][2], size, "{name} {tokens:?}");
+                        assert_eq!(
+                            samples[0][0] == "selection:legacy",
+                            !placed,
+                            "{name} {tokens:?}"
+                        );
+                        assert_eq!(samples[0][1], size, "{name} {tokens:?}");
                     }
                 }
             }
@@ -9221,16 +9208,15 @@ mod tests {
                 }
             }
 
-            /// Every replica h-a (backend 2) publishes is a full heavy-lane
-            /// member: a heavy request fits none of them.
+            /// Every replica h-a (backend 2) publishes is out of KV capacity:
+            /// a request fits none of them.
             fn saturated_snapshot(built_ms: u64) -> Snapshot {
                 Snapshot {
                     built_ms,
                     replicas: (0..4)
                         .map(|r| {
                             let mut view = ready_replica("h-a", r, built_ms);
-                            view.state.load.prefill_backlog_tokens =
-                                Some(placement::consts::HEAVY_BACKLOG_CAP);
+                            view.state.load.kv_usage = Some(placement::consts::KV_MAX);
                             view
                         })
                         .collect(),
@@ -9238,22 +9224,21 @@ mod tests {
                 }
             }
 
-            /// A request the pool classed heavy.
-            fn heavy_params() -> ChatCompletionParams {
+            /// A request with a large prompt.
+            fn large_params() -> ChatCompletionParams {
                 let mut params = params("z-ai/glm-5.3-flash");
                 params.placement = crate::PlacementContext {
                     prompt_tokens: Some(100_000),
-                    prefill_heavy: true,
                     ..Default::default()
                 };
                 params
             }
 
             /// Every replica full on a complete, fresh picture: the placer
-            /// answers Legacy(`lane_full`), the reason stays `lane_full` (not
+            /// answers Legacy(`capacity_full`), the reason stays `capacity_full` (not
             /// demoted), and the request is served on the legacy path.
             #[tokio::test]
-            async fn lane_full_serves_legacy_with_reason_tag() {
+            async fn capacity_full_serves_legacy_with_reason_tag() {
                 let upstream = mock_upstream(None).await;
                 let h = harness_on(
                     upstream_provider(&upstream),
@@ -9261,9 +9246,9 @@ mod tests {
                     4,
                     saturated_snapshot(fresh_ms()),
                 );
-                send_both(&h.provider, heavy_params()).await;
+                send_both(&h.provider, large_params()).await;
 
-                assert_eq!(h.metrics.decisions_tagged("reason:lane_full"), 2);
+                assert_eq!(h.metrics.decisions_tagged("reason:capacity_full"), 2);
                 assert_eq!(h.metrics.decisions_tagged("reason:host_stale"), 0);
                 assert_eq!(h.metrics.decisions_tagged("reason:incomplete"), 0);
                 assert_eq!(h.metrics.decisions_tagged("outcome:legacy"), 2);
@@ -9272,18 +9257,18 @@ mod tests {
                 assert_eq!(hints(&requests), vec![None; 2]);
             }
 
-            /// A full lane on a picture with a stale-framed host still runs
+            /// Every replica full on a picture with a stale-framed host still runs
             /// the legacy path and is served.
             #[tokio::test]
-            async fn lane_full_with_stale_host_is_served_as_legacy() {
+            async fn capacity_full_with_stale_host_is_served_as_legacy() {
                 let upstream = mock_upstream(None).await;
                 let mut snap = saturated_snapshot(fresh_ms());
                 snap.host_reported_ms = HashMap::from([("h-a".to_string(), now_ms() - 60_000)]);
                 let h = harness_on(upstream_provider(&upstream), &[("h-a", 2)], 4, snap);
-                send_both(&h.provider, heavy_params()).await;
+                send_both(&h.provider, large_params()).await;
 
                 assert_eq!(h.metrics.decisions_tagged("reason:host_stale"), 2);
-                assert_eq!(h.metrics.decisions_tagged("reason:lane_full"), 0);
+                assert_eq!(h.metrics.decisions_tagged("reason:capacity_full"), 0);
                 assert_eq!(h.metrics.decisions_tagged("outcome:legacy"), 2);
                 assert_eq!(h.metrics.decisions_tagged("outcome:place"), 0);
                 let requests = upstream.received_requests().await.unwrap();
@@ -9298,7 +9283,7 @@ mod tests {
                 let mut snap = saturated_snapshot(fresh_ms());
                 snap.disabled = true;
                 let h = harness_on(upstream_provider(&upstream), &[("h-a", 2)], 4, snap);
-                send_both(&h.provider, heavy_params()).await;
+                send_both(&h.provider, large_params()).await;
 
                 assert_eq!(h.metrics.decisions_tagged("reason:disabled"), 2);
                 let requests = upstream.received_requests().await.unwrap();
@@ -9309,7 +9294,7 @@ mod tests {
             /// An incomplete host map, or one built for another backend
             /// count, runs the legacy path, which serves the request.
             #[tokio::test]
-            async fn full_lane_with_incomplete_host_map_is_served_as_legacy() {
+            async fn full_fleet_with_incomplete_host_map_is_served_as_legacy() {
                 let upstream = mock_upstream(None).await;
                 // Only h-a is mapped, of 4 backends.
                 let partial = install(
@@ -9318,9 +9303,9 @@ mod tests {
                     4,
                     saturated_snapshot(fresh_ms()),
                 );
-                send_both(&partial.provider, heavy_params()).await;
+                send_both(&partial.provider, large_params()).await;
                 assert_eq!(partial.metrics.decisions_tagged("reason:incomplete"), 2);
-                assert_eq!(partial.metrics.decisions_tagged("reason:lane_full"), 0);
+                assert_eq!(partial.metrics.decisions_tagged("reason:capacity_full"), 0);
                 assert_eq!(partial.metrics.decisions_tagged("outcome:legacy"), 2);
 
                 // A complete map pushed for 3 backends while the Fleet has 4.
@@ -9330,7 +9315,7 @@ mod tests {
                     3,
                     saturated_snapshot(fresh_ms()),
                 );
-                send_both(&stale_count.provider, heavy_params()).await;
+                send_both(&stale_count.provider, large_params()).await;
                 assert_eq!(stale_count.metrics.decisions_tagged("reason:incomplete"), 2);
                 assert_eq!(stale_count.metrics.decisions_tagged("outcome:legacy"), 2);
 
@@ -9614,7 +9599,6 @@ mod tests {
             };
             params.placement = crate::PlacementContext {
                 prompt_tokens: Some(120_000),
-                prefill_heavy: true,
                 affinity: Some(key.clone()),
                 affinity_source: AffinitySource::Prefix,
                 legacy_session_affinity: None,
@@ -9628,22 +9612,21 @@ mod tests {
             assert_eq!(req.request_id, ids.request_id.to_string());
             assert_eq!(req.org_id, ids.org_id.to_string());
             assert_eq!(req.prompt_tokens, 120_000);
-            assert!(req.prefill_heavy);
-            let fingerprint = |k: &AffinityKey| pin_id(Tier::Base, k, &PIN_SECRET).to_hex();
+            let fingerprint = |k: &AffinityKey| pin_id(k, &PIN_SECRET).to_hex();
             assert_eq!(
                 req.affinity.as_ref().map(fingerprint),
                 Some(fingerprint(&key))
             );
             assert_eq!(req.affinity_source, AffinitySource::Prefix);
 
-            // No pool context: an unknown size, short, and no affinity. A
+            // No pool context: an unknown size and no affinity. A
             // source without a key is dropped.
             params.placement = crate::PlacementContext {
                 affinity_source: AffinitySource::Header,
                 ..Default::default()
             };
             let req = PlacementRequest::from_params(&params);
-            assert_eq!((req.prompt_tokens, req.prefill_heavy), (0, false));
+            assert_eq!(req.prompt_tokens, 0);
             assert!(req.affinity.is_none());
             assert_eq!(req.affinity_source, AffinitySource::None);
         }
@@ -10049,7 +10032,7 @@ mod tests {
             let res = provider
                 .fleet
                 .send_non_chat_pinned(
-                    "/v1/score",
+                    NonChatEndpoint::Score,
                     &reqwest::header::HeaderMap::new(),
                     bytes::Bytes::from_static(b"{}"),
                     None,

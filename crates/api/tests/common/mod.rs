@@ -32,10 +32,6 @@ pub fn test_config() -> ApiConfig {
             format: "compact".to_string(),
             modules: std::collections::HashMap::new(),
         },
-        dstack_client: config::DstackClientConfig {
-            url: std::env::var("DSTACK_CLIENT_URL")
-                .unwrap_or_else(|_| "http://localhost:8000".to_string()),
-        },
         auth: config::AuthConfig {
             legacy_session_affinity_key: "mock_legacy_session_affinity_key".to_string(),
         },

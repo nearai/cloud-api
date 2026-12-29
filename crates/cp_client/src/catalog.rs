@@ -1,7 +1,7 @@
 //! Catalog reads: the `ModelsRepository` reads served by cloud-platform's
 //! internal catalog routes when the client is configured.
 //!
-//! - Model lists and names are cached for `CP_CATALOG_CACHE_TTL_SECS`. A failed
+//! - Model lists are cached for `CP_CATALOG_CACHE_TTL_SECS`. A failed
 //!   reload serves the last good copy, without a time limit: these are listings
 //!   and do not grant access.
 //! - Model lookups that find a model are cached the same way (a miss is not
@@ -45,7 +45,6 @@ use super::client::{
 
 const MODELS: &[&str] = &["v1", "internal", "catalog", "models"];
 const LOOKUP: &[&str] = &["v1", "internal", "catalog", "model-lookup"];
-const NAMES: &[&str] = &["v1", "internal", "catalog", "model-names"];
 const ACCESS: &[&str] = &["v1", "internal", "catalog", "model-access"];
 
 /// How long the models service's resolve cache keeps a resolved answer. It is
@@ -195,7 +194,6 @@ pub struct CatalogModels {
     metrics: Option<Arc<dyn MetricsServiceTrait>>,
     models: KeyedCache<(), Vec<ModelWithPricing>, CpError>,
     lookups: KeyedCache<(String, bool), Option<ModelWithPricing>, CpError>,
-    names: KeyedCache<(), Vec<String>, CpError>,
 }
 
 impl CatalogModels {
@@ -224,7 +222,6 @@ impl CatalogModels {
             models: KeyedCache::new(StaleUse::Forever),
             // Measured from the fetch, and reduced by the outer cache's hold.
             lookups: KeyedCache::new(StaleUse::MaxAge(max_stale.saturating_sub(outer_hold))),
-            names: KeyedCache::new(StaleUse::Forever),
         }
     }
 
@@ -301,29 +298,6 @@ impl CatalogModels {
         Ok(loaded.value)
     }
 
-    async fn remote_names(&self) -> Result<Vec<String>, CpError> {
-        let loaded = self
-            .names
-            .get_or_load((), || async {
-                let response = self
-                    .client
-                    .send(
-                        CallType::CatalogRead,
-                        Method::GET,
-                        NAMES,
-                        &[],
-                        Credential::Service,
-                        None,
-                    )
-                    .await?;
-                let names: Vec<String> = expect_ok(response)?.json()?;
-                Ok((names, self.ttl))
-            })
-            .await?;
-        self.record_stale(loaded.stale);
-        Ok(loaded.value)
-    }
-
     /// Not cached here: the models service caches each decision for one TTL, the
     /// only bound on a grant. An expired or unanswered read is an error.
     async fn remote_access(&self, organization_id: Uuid, model_id: Uuid) -> Result<bool, CpError> {
@@ -377,10 +351,6 @@ impl ModelsRepository for CatalogModels {
         identifier: &str,
     ) -> anyhow::Result<Option<ModelWithPricing>> {
         Ok(self.remote_lookup(identifier, true).await?)
-    }
-
-    async fn get_configured_model_names(&self) -> anyhow::Result<Vec<String>> {
-        Ok(self.remote_names().await?)
     }
 
     async fn organization_has_model_access(

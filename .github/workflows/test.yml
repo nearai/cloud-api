@@ -163,7 +163,6 @@ jobs:
         # This job has no `environment:`, so the "Cloud API test env" secrets
         # were never available here; keep the variables set (some config
         # loaders panic when unset) but empty, without referencing secrets.
-        MODEL_DISCOVERY_SERVER_URL: ""
         MODEL_DISCOVERY_API_KEY: ""
         DEV: "true"
 

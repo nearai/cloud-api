@@ -21,8 +21,7 @@ Two independent axes determine behavior:
 The normal `GET /v1/models` list includes decision models alongside other models.
 Consumers inspect the top-level `output_modalities` (and `input_modalities`).
 The legacy `architecture` object and admin metadata use camelCase
-`inputModalities` and `outputModalities`. No schema migration or
-separate model list is needed.
+`inputModalities` and `outputModalities`. No separate model list is needed.
 
 The provider interface adds a System One capability. The pool filters providers
 by that capability and retains its existing retry, fallback, health, and trust

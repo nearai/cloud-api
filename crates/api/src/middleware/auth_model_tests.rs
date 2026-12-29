@@ -1,7 +1,7 @@
 use super::*;
 use async_trait::async_trait;
 use jiff::Timestamp;
-use services::models::{ModelCaller, ModelInfo, ModelWithPricing, ModelsError};
+use services::models::{ModelCaller, ModelWithPricing, ModelsError};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use uuid::Uuid;
 
@@ -37,10 +37,6 @@ impl Catalog {
 
 #[async_trait]
 impl ModelsServiceTrait for Catalog {
-    async fn get_models(&self) -> Result<Vec<ModelInfo>, ModelsError> {
-        self.read();
-        Ok(Vec::new())
-    }
     async fn get_models_with_pricing(&self) -> Result<Vec<ModelWithPricing>, ModelsError> {
         self.read();
         self.models
@@ -78,11 +74,6 @@ impl ModelsServiceTrait for Catalog {
         self.read();
         None
     }
-    async fn get_configured_model_names(&self) -> Result<Vec<String>, ModelsError> {
-        self.read();
-        Ok(Vec::new())
-    }
-    async fn invalidate_models_cache(&self) {}
 }
 
 fn model(name: &str) -> ModelWithPricing {

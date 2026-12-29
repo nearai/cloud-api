@@ -8,7 +8,7 @@ use axum::{
 };
 use futures::StreamExt;
 use jiff::Timestamp;
-use services::models::{ModelInfo, ModelWithPricing, ModelsError};
+use services::models::{ModelWithPricing, ModelsError};
 use services::organization::{Organization, OrganizationId};
 use services::workspace::{ApiKey, ApiKeyId, Workspace, WorkspaceId};
 use std::io;
@@ -27,9 +27,6 @@ struct Catalog;
 
 #[async_trait]
 impl ModelsServiceTrait for Catalog {
-    async fn get_models(&self) -> Result<Vec<ModelInfo>, ModelsError> {
-        Ok(Vec::new())
-    }
     async fn get_models_with_pricing(&self) -> Result<Vec<ModelWithPricing>, ModelsError> {
         Ok(Vec::new())
     }
@@ -71,10 +68,6 @@ impl ModelsServiceTrait for Catalog {
     ) -> Option<String> {
         None
     }
-    async fn get_configured_model_names(&self) -> Result<Vec<String>, ModelsError> {
-        Ok(Vec::new())
-    }
-    async fn invalidate_models_cache(&self) {}
 }
 
 fn model(name: &str) -> ModelWithPricing {

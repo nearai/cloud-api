@@ -47,8 +47,8 @@ pub use request::{
     AttemptOutcome, AttemptSink, CancelKind, NoAttemptSink, RecordError, RequestUsage, UsageTicket,
 };
 pub use signatures::{
-    expect_signature, settle_signature, store_signatures_directly, SignatureQueueRepository,
-    SignatureTicket,
+    expect_signature, settle_signature, store_signatures_directly, stores_directly,
+    SignatureQueueRepository, SignatureTicket,
 };
 pub use sink::{
     Destination, MemorySink, SinkError, SnsSink, SpillSink, SqsSpill, TopicArns, UsageSink,

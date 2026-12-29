@@ -7667,7 +7667,7 @@ mod tests {
                 request_id: "req-1".to_string(),
                 org_id: "org-1".to_string(),
                 prompt_tokens: 0,
-                    affinity: None,
+                affinity: None,
                 affinity_source: AffinitySource::None,
                 legacy_session_affinity: None,
                 priority: 0,
@@ -8590,12 +8590,7 @@ mod tests {
                     now_ms: now,
                 };
                 let mut rng = StdRng::seed_from_u64(1);
-                match Placer::new(PIN_SECRET).place(
-                    &input,
-                    &snap,
-                    &HashMap::new(),
-                    &mut rng,
-                ) {
+                match Placer::new(PIN_SECRET).place(&input, &snap, &HashMap::new(), &mut rng) {
                     Decision::Place { slot, .. } => assert_eq!(slot.host, GOLDEN_HOST),
                     Decision::Legacy { reason, .. } => panic!("legacy: {}", reason.as_str()),
                 }
@@ -8923,7 +8918,7 @@ mod tests {
                     assert_eq!(
                         h.metrics.histogram_tags(name),
                         vec![vec![
-                                    "selection:legacy".to_string(),
+                            "selection:legacy".to_string(),
                             "size:unknown".to_string(),
                             "model:z-ai/glm-5.3-flash".to_string(),
                         ]],

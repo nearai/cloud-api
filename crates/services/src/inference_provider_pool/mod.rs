@@ -1055,7 +1055,7 @@ struct PoolPlacement {
     password: String,
     /// Where the placement Valkey is (config, not secret).
     endpoint: inference_providers::placement_io::ValkeyEndpoint,
-    /// Keys each tier's placer's follow pins (see `Placer::new`).
+    /// Keys the placers' follow pins (see `Placer::new`).
     pin_secret: [u8; 32],
     /// Keys request affinity in the completion service. Derived here, once,
     /// with the pin secret, so the two can never disagree.
@@ -1583,14 +1583,11 @@ impl InferenceProviderPool {
         self.placement.get().map(|p| p.affinity_secret)
     }
 
-    /// A new handle set (own `PlacementIo`, host map and `tier` placer) for
+    /// A new handle set (own `PlacementIo`, host map and placer) for
     /// one provider, or `None` when placement is not configured. Starts
     /// background tasks, so call it only for a provider that will install
     /// the handles.
-    fn placement_handles(
-        &self,
-        tier: placement::policy::Tier,
-    ) -> Option<inference_providers::placement_io::PlacementHandles> {
+    fn placement_handles(&self) -> Option<inference_providers::placement_io::PlacementHandles> {
         let install = self.placement.get()?;
         let metrics: Arc<dyn crate::metrics::MetricsServiceTrait> = self
             .metrics_service
@@ -1602,24 +1599,10 @@ impl InferenceProviderPool {
             &install.endpoint,
             Arc::new(placement::decision::Placer::with_tuning(
                 install.pin_secret,
-                tier,
                 self.placement_tuning.clone(),
             )),
             metrics,
         ))
-    }
-
-    /// The `(model, inference_url)` entries that get smart placement: every
-    /// entry of every model. There is no model allow-list: a Fleet whose hosts
-    /// publish no replica frames keeps an empty snapshot, its reader issues no
-    /// Valkey reads, and its requests take the legacy path.
-    fn placement_targets(
-        models: &[(String, String, Option<u32>)],
-    ) -> HashMap<(String, String), placement::policy::Tier> {
-        models
-            .iter()
-            .map(|(model, url, _)| ((model.clone(), url.clone()), placement::policy::Tier::Base))
-            .collect()
     }
 
     /// Attach a metrics sink for tiered-routing/fallback visibility. Set once
@@ -6498,24 +6481,12 @@ impl InferenceProviderPool {
         let pool_load_state = self.provider_load_state.clone();
 
         // Check which models can reuse their existing provider (URL unchanged)
-        let placement_targets = Self::placement_targets(&models);
         let existing_cache = self.inference_url_providers.read().await;
         let mut reused: Vec<(String, String, Arc<InferenceProviderTrait>)> = Vec::new();
         let mut needs_creation: Vec<(String, String, Option<u32>)> = Vec::new();
 
         for (model_name, url, context_length) in &models {
-            // A catalog change can move a URL across the tier boundary; a
-            // placer's tier is fixed, so such a provider is recreated with
-            // fresh handles for its new tier (the old one, and its reader,
-            // go when it is dropped).
-            let wanted_tier = placement_targets.get(&(model_name.clone(), url.clone()));
-            let existing = existing_cache.get(url).filter(|existing| {
-                match (existing.placement_tier(), wanted_tier) {
-                    (Some(installed), Some(wanted)) => installed == *wanted,
-                    _ => true,
-                }
-            });
-            if let Some(existing) = existing {
+            if let Some(existing) = existing_cache.get(url) {
                 // Keep the declared capacity fresh on reuse too — an admin
                 // PATCH that only changes context numbers (same URLs) must
                 // take effect without provider recreation.
@@ -6551,13 +6522,11 @@ impl InferenceProviderPool {
         let endpoint_futures: Vec<_> = needs_creation
             .iter()
             .map(|(model_name, url, context_length)| {
-                // Every tier of every model gets placement, each provider
-                // with its own handle set (one writer per host map) and a
-                // placer for its tier. A handle set whose hosts never
-                // publish stays idle: no Valkey connection or reads.
-                let placement = placement_targets
-                    .get(&(model_name.clone(), url.clone()))
-                    .and_then(|tier| self.placement_handles(*tier));
+                // Every provider of every model gets placement, each with its
+                // own handle set (one writer per host map). A handle set whose
+                // hosts never publish stays idle: no Valkey connection or
+                // reads.
+                let placement = self.placement_handles();
                 let model_name = model_name.clone();
                 let url = url.clone();
                 let context_length = *context_length;
@@ -6614,11 +6583,9 @@ impl InferenceProviderPool {
                     serving_provider.set_known_backend_keys(outcome.homogeneous_pubkeys());
                     serving_provider.set_backend_hosts(outcome.backend_hosts());
                     if let Some(handles) = placement {
-                        let tier = handles.placer.tier();
                         serving_provider.set_placement(handles);
                         info!(
                             model = %model_name,
-                            tier = tier.as_str(),
                             "Smart placement installed on provider"
                         );
                     }
@@ -10583,59 +10550,6 @@ mod tests {
         assert_eq!(merged.len(), 1);
     }
 
-    fn two_models() -> Vec<(String, String, Option<u32>)> {
-        vec![
-            ("other/model".into(), "https://other.example".into(), None),
-            (
-                "z-ai/glm-5.3-flash".into(),
-                "https://base.example".into(),
-                Some(1_048_576),
-            ),
-        ]
-    }
-
-    /// There is no model allow-list: every entry of every model is a
-    /// placement target, so a new model needs no code change.
-    #[test]
-    fn placement_targets_cover_every_model() {
-        use placement::policy::Tier;
-        let models = two_models();
-        let targets = InferenceProviderPool::placement_targets(&models);
-        assert_eq!(targets.len(), models.len());
-        for (model, url, _) in &models {
-            assert!(
-                targets.contains_key(&(model.clone(), url.clone())),
-                "{model} {url}"
-            );
-        }
-        assert_eq!(
-            targets.get(&(
-                "other/model".to_string(),
-                "https://other.example".to_string()
-            )),
-            Some(&Tier::Base)
-        );
-    }
-
-    #[test]
-    fn single_tier_model_has_base_only() {
-        use placement::policy::Tier;
-        let covered = "z-ai/glm-5.3-flash";
-        let models = vec![(
-            covered.to_string(),
-            "https://base.example".to_string(),
-            Some(100_000),
-        )];
-        let targets = InferenceProviderPool::placement_targets(&models);
-        assert_eq!(
-            targets,
-            HashMap::from([(
-                (covered.to_string(), "https://base.example".to_string()),
-                Tier::Base
-            )])
-        );
-    }
-
     /// A placement Valkey endpoint that never connects: TLS without a CA is
     /// a config error, so handle sets started with it stay inert.
     fn inert_endpoint() -> inference_providers::placement_io::ValkeyEndpoint {
@@ -10648,22 +10562,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn long_fleet_placer_has_long_tier() {
-        use placement::policy::Tier;
-        let pool = InferenceProviderPool::new(None, ExternalProvidersConfig::default());
-        pool.set_placement("router-password".to_string(), inert_endpoint());
-        let base = pool.placement_handles(Tier::Base).expect("handles");
-        let long = pool.placement_handles(Tier::Long).expect("handles");
-        assert_eq!(base.placer.tier(), Tier::Base);
-        assert_eq!(long.placer.tier(), Tier::Long);
-    }
-
-    #[tokio::test]
     async fn placement_handles_need_the_secret() {
-        use placement::policy::Tier;
         let pool = InferenceProviderPool::new(None, ExternalProvidersConfig::default());
         assert!(!pool.has_placement());
-        assert!(pool.placement_handles(Tier::Base).is_none());
+        assert!(pool.placement_handles().is_none());
 
         assert!(pool.affinity_secret().is_none());
 
@@ -10673,8 +10575,8 @@ mod tests {
         assert_eq!(pool.affinity_secret(), Some(affinity));
         // Each call starts a separate handle set (one per Fleet), with its
         // own placer. The inert endpoint (no CA) keeps it off the network.
-        let first = pool.placement_handles(Tier::Base).expect("handles");
-        let second = pool.placement_handles(Tier::Base).expect("handles");
+        let first = pool.placement_handles().expect("handles");
+        let second = pool.placement_handles().expect("handles");
         assert!(!Arc::ptr_eq(&first.hosts, &second.hosts));
         assert!(!Arc::ptr_eq(&first.placer, &second.placer));
     }
@@ -13309,7 +13211,7 @@ mod tests {
     }
 
     /// Output length never enters routing: a short prompt with a huge
-    /// `max_tokens` stays on the base tier, and is not prefill-heavy.
+    /// `max_tokens` keeps its prompt-only estimate and stays on the base tier.
     #[tokio::test]
     async fn max_tokens_does_not_change_tier() {
         let model = "z-ai/glm-5.3-flash";
@@ -13325,7 +13227,6 @@ mod tests {
         let prompt = heuristic_requirement(4_000);
         assert_eq!(hints.estimated_tokens.map(u64::from), Some(prompt));
         assert_eq!(params.placement.prompt_tokens, Some(prompt));
-        assert!(!params.placement.prefill_heavy);
 
         let _stream = pool
             .chat_completion_stream(params, "h".to_string(), ChatRoutingHints::default())

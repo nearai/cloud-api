@@ -18,9 +18,7 @@ use crate::affinity::{pin_id, select, AffinityKey, PinId, Selection};
 use crate::consts::FRESH_MAX_MS;
 use crate::policy::{lane_admits, lane_view, LaneView, PriorityBand};
 use crate::rules::{first_exclusion, saturated, Exclusion, Rule, ALL_RULES};
-use crate::score::{
-    effective_backlog, fleet_median_tps, pending_for, replica_score, Pending,
-};
+use crate::score::{effective_backlog, fleet_median_tps, pending_for, replica_score, Pending};
 use crate::snapshot::{ReplicaView, SlotId, Snapshot};
 use crate::tuning::Tuning;
 
@@ -473,10 +471,7 @@ impl Placer {
         let best_score = scores.iter().map(|(_, s)| *s).fold(f64::INFINITY, f64::min);
 
         // Pin lookup: only when this request carries an affinity key.
-        let pin_id_opt = input
-            .affinity
-            .as_ref()
-            .map(|k| pin_id(k, &self.pin_secret));
+        let pin_id_opt = input.affinity.as_ref().map(|k| pin_id(k, &self.pin_secret));
         // A pin written on an earlier boot of its host points at a cold
         // cache: it is ignored, and rewritten wherever this request lands.
         let mut stale_boot_pin = false;
@@ -637,10 +632,8 @@ impl Placer {
 mod tests {
     use super::*;
     use crate::affinity::{hrw_rank, AffinityKey};
+    use crate::consts::LANE_LOAD_TOKENS;
     use crate::consts::{FRESH_MAX_MS, PIN_TTL_MS};
-    use crate::consts::{
-        LANE_LOAD_TOKENS,
-    };
     use crate::policy::PriorityBand;
     use crate::snapshot::RoutedCounts;
     use crate::testkit::{input as base_input, slot, view as ready_view, NOW};
@@ -922,12 +915,8 @@ mod tests {
             NOW - 1_000,
         );
         let mut rng = StdRng::seed_from_u64(1);
-        let (chosen, record, pin_write) = placed(Placer::new(secret).place(
-            &keyed(key),
-            &snap,
-            &HashMap::new(),
-            &mut rng,
-        ));
+        let (chosen, record, pin_write) =
+            placed(Placer::new(secret).place(&keyed(key), &snap, &HashMap::new(), &mut rng));
         assert_eq!(chosen, slot("gpu02", 0));
         assert_eq!(record.selection, Some("home"));
         assert_eq!(record.pinned.as_deref(), Some("gpu01#3"));
@@ -957,12 +946,7 @@ mod tests {
         };
         let place = |snap: &Snapshot| {
             let mut rng = StdRng::seed_from_u64(1);
-            placed(Placer::new(secret).place(
-                &keyed(key.clone()),
-                snap,
-                &HashMap::new(),
-                &mut rng,
-            ))
+            placed(Placer::new(secret).place(&keyed(key.clone()), snap, &HashMap::new(), &mut rng))
         };
 
         // Written on the host's current boot: honoured.
@@ -1009,12 +993,8 @@ mod tests {
         let input = keyed(key);
 
         let mut rng = StdRng::seed_from_u64(1);
-        let (slot_a, record_a, pin_write) = placed(Placer::new(secret).place(
-            &input,
-            &hot_snap(),
-            &HashMap::new(),
-            &mut rng,
-        ));
+        let (slot_a, record_a, pin_write) =
+            placed(Placer::new(secret).place(&input, &hot_snap(), &HashMap::new(), &mut rng));
         assert_eq!(record_a.selection, Some("spill"));
         assert_eq!(record_a.home.as_deref(), Some("gpu01#0"));
 
@@ -1025,12 +1005,8 @@ mod tests {
         std::sync::Arc::make_mut(&mut snap_b.pins).insert(*pin_id_val.as_bytes(), pinned_slot, NOW);
 
         let mut rng_b = StdRng::seed_from_u64(2);
-        let (slot_b, record_b, _) = placed(Placer::new(secret).place(
-            &input,
-            &snap_b,
-            &HashMap::new(),
-            &mut rng_b,
-        ));
+        let (slot_b, record_b, _) =
+            placed(Placer::new(secret).place(&input, &snap_b, &HashMap::new(), &mut rng_b));
         assert_eq!(slot_b, slot_a);
         assert_eq!(record_b.selection, Some("pinned"));
     }
@@ -1154,12 +1130,8 @@ mod tests {
 
         // A Legacy decision's record carries none either.
         snap.disabled = true;
-        let (_, record) = legacy_reason(Placer::new(secret).place(
-            &input,
-            &snap,
-            &HashMap::new(),
-            &mut rng,
-        ));
+        let (_, record) =
+            legacy_reason(Placer::new(secret).place(&input, &snap, &HashMap::new(), &mut rng));
         assert_no_key_material(&format!("{record:?}"), key_bytes, &pid);
     }
 
@@ -1213,7 +1185,7 @@ mod tests {
     }
 
     #[test]
-    fn no_clean_replica_gives_short_overflow() {
+    fn no_clean_replica_still_places_on_the_lighter_member() {
         let snap = snap_with(vec![
             with_backlog("gpu01", 0, 70_000),
             with_backlog("gpu01", 1, 400_000),
@@ -1362,12 +1334,8 @@ mod tests {
             pinned.clone(),
             NOW - 1_000,
         );
-        let (chosen, _, _) = placed(Placer::new(secret).place(
-            &keyed(key),
-            &snap,
-            &HashMap::new(),
-            &mut rng,
-        ));
+        let (chosen, _, _) =
+            placed(Placer::new(secret).place(&keyed(key), &snap, &HashMap::new(), &mut rng));
         assert_ne!(chosen, pinned);
     }
 
@@ -1379,12 +1347,8 @@ mod tests {
         let key = find_key_with_home(&slots, &home);
         let snap = snap_with(eight_slots());
         let mut rng = StdRng::seed_from_u64(1);
-        let (chosen, record, pin_write) = placed(Placer::new([8u8; 32]).place(
-            &keyed(key),
-            &snap,
-            &HashMap::new(),
-            &mut rng,
-        ));
+        let (chosen, record, pin_write) =
+            placed(Placer::new([8u8; 32]).place(&keyed(key), &snap, &HashMap::new(), &mut rng));
         assert_eq!(chosen, home);
         assert_eq!(record.selection, Some("home"));
         assert!(pin_write.is_none());
@@ -1564,12 +1528,8 @@ mod tests {
             slot("gpu01", 3),
             NOW - 1_000,
         );
-        let (chosen, record, _) = placed(Placer::new(secret).place(
-            &keyed(key),
-            &snap,
-            &HashMap::new(),
-            &mut rng,
-        ));
+        let (chosen, record, _) =
+            placed(Placer::new(secret).place(&keyed(key), &snap, &HashMap::new(), &mut rng));
         assert_eq!(chosen, slot("gpu02", 0));
         assert_eq!(record.pin_outcome, "not_admitted");
         assert_eq!(record.pinned_load, None);
@@ -1579,11 +1539,7 @@ mod tests {
 
     /// A 4-slot Fleet whose replicas all carry a backlog.
     fn saturated_base() -> Snapshot {
-        snap_with(
-            (0..4)
-                .map(|r| with_backlog("gpu01", r, 300_000))
-                .collect(),
-        )
+        snap_with((0..4).map(|r| with_backlog("gpu01", r, 300_000)).collect())
     }
 
     #[test]

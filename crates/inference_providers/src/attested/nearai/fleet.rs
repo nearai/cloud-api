@@ -1293,8 +1293,7 @@ impl Fleet {
                 // made on: on a partial or stale picture it is demoted with the
                 // same precedence and tags a `Place` gets below.
                 Decision::Legacy {
-                    reason:
-                        LegacyReason::CapacityFull,
+                    reason: LegacyReason::CapacityFull,
                     mut record,
                 } if incomplete || self.host_map_stale() => {
                     // A host map built for another backend count is as
@@ -1303,8 +1302,7 @@ impl Fleet {
                     Err(record)
                 }
                 Decision::Legacy {
-                    reason:
-                        LegacyReason::CapacityFull,
+                    reason: LegacyReason::CapacityFull,
                     mut record,
                 } if host_stale => {
                     demote_as(&mut record, HOST_STALE_REASON);

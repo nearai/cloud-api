@@ -303,9 +303,9 @@ mod tests {
     const SECRET: [u8; 32] = [9u8; 32];
 
     /// A stable fingerprint for comparing keys (`AffinityKey` deliberately
-    /// has no `PartialEq`/`Debug`): the key's base-tier pin id.
+    /// has no `PartialEq`/`Debug`): the key's pin id.
     fn key_hex(key: &AffinityKey) -> String {
-        placement::affinity::pin_id(placement::policy::Tier::Base, key, &[0u8; 32]).to_hex()
+        placement::affinity::pin_id(key, &[0u8; 32]).to_hex()
     }
 
     fn msg(role: MessageRole, content: &str) -> ChatMessage {

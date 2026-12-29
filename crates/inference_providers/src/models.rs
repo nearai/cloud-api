@@ -1867,11 +1867,7 @@ mod tests {
         };
         let body = serde_json::to_value(&params).unwrap();
         assert!(body.get("placement").is_none());
-        for key in [
-            "prompt_tokens",
-            "affinity",
-            "legacy_session_affinity",
-        ] {
+        for key in ["prompt_tokens", "affinity", "legacy_session_affinity"] {
             assert!(body.get(key).is_none(), "{key} leaked");
         }
         // The redacting Debug never prints the key.

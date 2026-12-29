@@ -80,19 +80,10 @@ pub(super) fn report_decision(
     metrics.record_count(
         METRIC_DECISIONS,
         1,
-        &[
-            outcome,
-            band,
-            detail_tag(record),
-            &request.model_tag,
-        ],
+        &[outcome, band, detail_tag(record), &request.model_tag],
     );
     metrics.record_histogram(METRIC_LANE_SIZE, f64::from(record.lane_size), &[]);
-    metrics.record_histogram(
-        METRIC_PLACE_DURATION_US,
-        f64::from(record.place_us),
-        &[],
-    );
+    metrics.record_histogram(METRIC_PLACE_DURATION_US, f64::from(record.place_us), &[]);
     metrics.record_count(
         METRIC_AFFINITY,
         1,
@@ -198,13 +189,7 @@ fn logs_at_debug(record: &DecisionRecord) -> bool {
     record.outcome == "legacy"
         && matches!(
             record.reason,
-            Some(
-                "no_state"
-                    | "stale"
-                    | "disabled"
-                    | "host_stale"
-                    | "capacity_full"
-            )
+            Some("no_state" | "stale" | "disabled" | "host_stale" | "capacity_full")
         )
 }
 
@@ -334,10 +319,8 @@ mod tests {
     #[test]
     fn busy_decisions_log_at_debug() {
         let mut record = no_state_record();
-        for reason in ["capacity_full"] {
-            record.reason = Some(reason);
-            assert!(logs_at_debug(&record), "{reason}");
-        }
+        record.reason = Some("capacity_full");
+        assert!(logs_at_debug(&record));
     }
 
     #[test]
@@ -355,8 +338,7 @@ mod tests {
 mod observability_tests {
     use super::*;
     use crate::placement_io::{
-        PlacementIo, PlacementMetrics, METRIC_DECISIONS, METRIC_LANE_SIZE,
-        METRIC_PLACE_DURATION_US,
+        PlacementIo, PlacementMetrics, METRIC_DECISIONS, METRIC_LANE_SIZE, METRIC_PLACE_DURATION_US,
     };
     use arc_swap::ArcSwap;
     use placement::affinity::pin_id;
@@ -550,10 +532,7 @@ mod observability_tests {
             ]]
         );
         let histograms = metrics.histograms.lock().unwrap();
-        for (name, value) in [
-            (METRIC_LANE_SIZE, 4.0),
-            (METRIC_PLACE_DURATION_US, 37.0),
-        ] {
+        for (name, value) in [(METRIC_LANE_SIZE, 4.0), (METRIC_PLACE_DURATION_US, 37.0)] {
             let found: Vec<_> = histograms.iter().filter(|(n, _, _)| n == name).collect();
             assert_eq!(found.len(), 1, "{name}");
             assert_eq!(found[0].1, value, "{name}");

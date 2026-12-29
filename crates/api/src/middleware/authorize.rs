@@ -73,7 +73,7 @@ impl AuthRejection {
         self
     }
 
-    fn retry_after(mut self, secs: Option<u64>) -> Self {
+    pub(super) fn retry_after(mut self, secs: Option<u64>) -> Self {
         self.retry_after_secs = secs;
         self
     }

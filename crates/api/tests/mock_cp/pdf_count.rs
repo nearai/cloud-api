@@ -353,7 +353,7 @@ async fn a_spent_count_bucket_gives_the_original_refusal_without_a_count() {
 }
 
 #[tokio::test]
-async fn a_count_over_the_bound_in_flight_gives_the_original_refusal_at_once() {
+async fn a_count_over_the_bound_in_flight_is_a_503_to_retry_at_once() {
     const BOUND: usize = 8;
     let gate = Arc::new(tokio::sync::Semaphore::new(0));
     let (stack, upstream) = gated_stack(200, Some(gate.clone())).await;
@@ -377,7 +377,9 @@ async fn a_count_over_the_bound_in_flight_gives_the_original_refusal_at_once() {
             .add_header("x-api-key", &key)
             .add_header("anthropic-version", "2023-06-01")
             .await;
-        assert_eq!(response.status_code().as_u16(), 402, "{}", response.text());
+        assert_eq!(response.status_code().as_u16(), 503, "{}", response.text());
+        assert_eq!(response.header("retry-after"), "2");
+        assert!(!response.text().contains("redit"), "not a credit refusal");
         assert_eq!(upstream.counts().len(), BOUND, "no further count");
         gate.add_permits(BOUND + 1);
     };

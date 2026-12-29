@@ -12568,6 +12568,122 @@ mod tests {
         }
     }
 
+    /// A "model not found" 404 from one NEAR provider must fall through to another NEAR
+    /// provider of the same model within the same request.
+    #[tokio::test]
+    async fn near_model_not_found_falls_through_to_second_near_provider() {
+        use inference_providers::mock::MockProvider;
+        use inference_providers::{CompletionError, ProviderTier};
+
+        let pool = InferenceProviderPool::new(None, ExternalProvidersConfig::default());
+        let model_id = "z-ai/glm-5.1".to_string();
+
+        let missing = Arc::new(MockProvider::new_accept_all().with_tier(ProviderTier::Near));
+        missing
+            .set_error_override(Some(CompletionError::HttpError {
+                status_code: 404,
+                message: "model not found".to_string(),
+                is_external: true,
+            }))
+            .await;
+        let serving = Arc::new(MockProvider::new_accept_all().with_tier(ProviderTier::Near));
+        {
+            let mut m = pool.provider_mappings.write().await;
+            m.model_to_providers.insert(
+                model_id.clone(),
+                vec![
+                    missing.clone() as Arc<InferenceProviderTrait>,
+                    serving.clone() as Arc<InferenceProviderTrait>,
+                ],
+            );
+        }
+
+        pool.chat_completion(fallback_params(&model_id), "test-hash".to_string())
+            .await
+            .expect("model-not-found must fall through to the second NEAR provider");
+        assert!(missing.last_chat_params().await.is_some());
+        assert!(serving.last_chat_params().await.is_some());
+    }
+
+    /// A negative request priority must not change the order in which providers are tried.
+    #[tokio::test]
+    async fn request_priority_does_not_change_provider_order() {
+        use inference_providers::mock::MockProvider;
+        use inference_providers::{CompletionError, ProviderTier};
+
+        const SMALL: usize = 0;
+        const LARGE: usize = 1;
+        const THIRD_PARTY: usize = 2;
+        let model = "z-ai/glm-5.3-flash".to_string();
+
+        for (prompt_bytes, order) in [
+            (5, [SMALL, LARGE, THIRD_PARTY]),
+            (1_200_000, [LARGE, THIRD_PARTY, SMALL]),
+        ] {
+            for request_priority in [0, -2] {
+                // With the first `failing` providers down, exactly those and the next one
+                // in the order are tried.
+                for failing in 0..order.len() {
+                    let pool = InferenceProviderPool::new(None, ExternalProvidersConfig::default());
+                    let mocks = [
+                        ProviderTier::Near,
+                        ProviderTier::Near,
+                        ProviderTier::Attested3p,
+                    ]
+                    .map(|tier| Arc::new(MockProvider::new_accept_all().with_tier(tier)));
+                    for &i in &order[..failing] {
+                        mocks[i]
+                            .set_error_override(Some(CompletionError::HttpError {
+                                status_code: 503,
+                                message: "backend overloaded".to_string(),
+                                is_external: true,
+                            }))
+                            .await;
+                    }
+                    pool.provider_mappings
+                        .write()
+                        .await
+                        .model_to_providers
+                        .insert(
+                            model.clone(),
+                            [LARGE, THIRD_PARTY, SMALL]
+                                .map(|i| mocks[i].clone() as Arc<InferenceProviderTrait>)
+                                .to_vec(),
+                        );
+                    {
+                        let mut states = pool
+                            .provider_load_state
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner());
+                        for (i, capacity) in [(SMALL, 262_144), (LARGE, 1_048_576)] {
+                            states
+                                .entry(Arc::as_ptr(&mocks[i]) as *const () as usize)
+                                .or_default()
+                                .max_context_tokens = Some(capacity);
+                        }
+                    }
+
+                    let mut params = fallback_params(&model);
+                    params.request_priority = request_priority;
+                    params.messages[0].content =
+                        Some(serde_json::Value::String("a".repeat(prompt_bytes)));
+                    pool.chat_completion(params, "test-hash".to_string())
+                        .await
+                        .expect("a healthy provider remains");
+
+                    for (position, &i) in order.iter().enumerate() {
+                        assert_eq!(
+                            mocks[i].last_chat_params().await.is_some(),
+                            position <= failing,
+                            "priority={request_priority} bytes={prompt_bytes} \
+                             failing={failing} position={position}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn context_length_exceeded_matcher_covers_engine_phrasings_only() {
         for (status, msg, expect) in [

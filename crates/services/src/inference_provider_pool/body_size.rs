@@ -170,7 +170,10 @@ impl RequirementCounter {
             | CountedField::ToolChoice
             | CountedField::State
             | CountedField::Questions => self.counts.text += summary.ser_len,
-            CountedField::Assets => self.counts.media += summary.elements.unwrap_or(0) as u64,
+            // System One sends `assets` as an object, one entry per asset.
+            CountedField::Assets => {
+                self.counts.media += summary.elements.or(summary.entries).unwrap_or(0) as u64
+            }
             CountedField::EncryptedRequest => {
                 self.encrypted_len = summary.string.map(|(len, _)| len);
             }
@@ -411,6 +414,8 @@ struct Summary {
     part: Counts,
     /// For an array: its length.
     elements: Option<usize>,
+    /// For an object: its number of keys.
+    entries: Option<usize>,
     /// For an array: what its elements add read as messages, and read as Responses `input`
     /// entries.
     as_messages: Fold,
@@ -611,6 +616,7 @@ impl<'de> Visitor<'de> for SummaryVisitor {
             }
         };
         Ok(Summary {
+            entries: Some(count),
             ser_len,
             content: part,
             part,
@@ -766,7 +772,10 @@ mod tests {
                 size.text_bytes += serialized_len(value);
             }
         }
-        size.media_parts += items(body.get("assets")).len() as u64;
+        size.media_parts += match body.get("assets") {
+            Some(Value::Object(assets)) => assets.len(),
+            assets => items(assets).len(),
+        } as u64;
         if size.messages == 0 {
             if let Some(encrypted) = body.get("encrypted_request").and_then(|v| v.as_str()) {
                 size.text_bytes += (encrypted.len() / 2).saturating_sub(128);
@@ -1057,7 +1066,12 @@ mod tests {
                 json!({"state": {"a": [1, 2, {"b": null}]}, "questions": ["q1", {"id": 1}], "assets": [1, 2, 3]})
                     .to_string(),
             ),
-            ("assets not a list", json!({"assets": "x", "tools": 5}).to_string()),
+            (
+                "system one asset map",
+                json!({"state": "s", "assets": {"a": {"format": "png", "data_base64": "AAAA"}, "b": {"format": "png", "data_base64": "AAAA"}}})
+                    .to_string(),
+            ),
+            ("assets not a collection", json!({"assets": "x", "tools": 5}).to_string()),
             ("null fields are absent", json!({"messages": null, "tools": null, "state": null, "system": null, "assets": null, "input": null}).to_string()),
             (
                 "encrypted request alone",
@@ -1189,6 +1203,14 @@ mod tests {
 
     fn document(source: Value) -> Value {
         json!({"type": "document", "source": source})
+    }
+
+    #[test]
+    fn each_system_one_asset_adds_the_flat_media_cost() {
+        let asset = json!({"format": "png", "data_base64": "A".repeat(4000)});
+        let none = raw(&json!({"state": "s"}));
+        let two = raw(&json!({"state": "s", "assets": {"a": asset, "b": asset}}));
+        assert_eq!(two - none, 2 * media_part_tokens());
     }
 
     #[test]

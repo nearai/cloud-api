@@ -99,7 +99,6 @@ pub(crate) fn input() -> PlaceInput {
     PlaceInput {
         model: TEST_MODEL.into(),
         prompt_tokens: 100,
-        prefill_heavy: false,
         priority: 0,
         affinity: None,
         affinity_source: AffinitySource::None,

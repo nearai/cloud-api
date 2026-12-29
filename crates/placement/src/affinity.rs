@@ -17,7 +17,6 @@ use hmac::{Hmac, KeyInit, Mac};
 use rand::{Rng, RngExt};
 use sha2::{Digest, Sha256};
 
-use crate::policy::Tier;
 use crate::snapshot::SlotId;
 use crate::tuning::Tuning;
 
@@ -56,17 +55,19 @@ impl PinId {
 
 type HmacSha256 = Hmac<Sha256>;
 
-/// Derive a [`PinId`] for `key` on `tier`: `HMAC(pin_secret, tier ‖ 0x00 ‖
-/// key)`. The tier is in the MAC input so the base and long placers never
-/// read or overwrite each other's pins, though both share one pins stream.
-pub fn pin_id(tier: Tier, key: &AffinityKey, pin_secret: &[u8; 32]) -> PinId {
+/// The label mixed into every pin id. It equals the base-tier label of the
+/// earlier derivation, so existing pins keep their ids.
+const PIN_ID_LABEL: &[u8] = b"base";
+
+/// Derive a [`PinId`] for `key`: `HMAC(pin_secret, "base" ‖ 0x00 ‖ key)`.
+pub fn pin_id(key: &AffinityKey, pin_secret: &[u8; 32]) -> PinId {
     // HMAC zero-pads a short key to the block size, so padding the 32-byte
     // secret ourselves yields the identical MAC through the infallible
     // `new` constructor (no panic path).
     let mut padded = hmac::digest::Key::<HmacSha256>::default();
     padded[..pin_secret.len()].copy_from_slice(pin_secret);
     let mut mac = HmacSha256::new(&padded);
-    mac.update(tier.as_str().as_bytes());
+    mac.update(PIN_ID_LABEL);
     mac.update(&[0u8]);
     mac.update(&key.0);
     let digest = mac.finalize().into_bytes();
@@ -378,7 +379,6 @@ pub fn select(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::policy::Tier;
     use crate::testkit::slot;
     use rand::rngs::StdRng;
     use rand::SeedableRng;
@@ -760,33 +760,29 @@ mod tests {
         let secret = [9u8; 32];
         let key1 = AffinityKey::from_bytes([1u8; 16]);
         let key2 = AffinityKey::from_bytes([2u8; 16]);
-        let id1 = pin_id(Tier::Base, &key1, &secret);
-        let id1_again = pin_id(Tier::Base, &key1, &secret);
-        let id2 = pin_id(Tier::Base, &key2, &secret);
+        let id1 = pin_id(&key1, &secret);
+        let id1_again = pin_id(&key1, &secret);
+        let id2 = pin_id(&key2, &secret);
         assert_eq!(id1.as_bytes(), id1_again.as_bytes());
         assert_ne!(id1.as_bytes(), id2.as_bytes());
         assert_eq!(id1.to_hex().len(), 32);
     }
 
     #[test]
-    fn pin_id_is_keyed_by_tier() {
-        let secret = [9u8; 32];
-        let key = AffinityKey::from_bytes([1u8; 16]);
-        let base = pin_id(Tier::Base, &key, &secret);
-        let long = pin_id(Tier::Long, &key, &secret);
-        assert_ne!(base.as_bytes(), long.as_bytes());
-        // HMAC(secret, tier || 0x00 || key), truncated to 16 bytes.
-        let mut mac = HmacSha256::new_from_slice(&secret).unwrap();
-        mac.update(b"long\x00");
-        mac.update(&[1u8; 16]);
-        assert_eq!(long.as_bytes()[..], mac.finalize().into_bytes()[..16]);
+    fn pin_id_matches_ids_written_base_tier_ids() {
+        // HMAC-SHA256(secret, "base" || 0x00 || key)[..16], as the earlier
+        // tier-keyed derivation produced for the base tier (values from that code).
+        let id = pin_id(&AffinityKey::from_bytes([1u8; 16]), &[9u8; 32]);
+        assert_eq!(id.to_hex(), "d5776daaeb79ef2c137dcaf621e5c5d8");
+        let id = pin_id(&AffinityKey::from_bytes([7u8; 16]), &[0xabu8; 32]);
+        assert_eq!(id.to_hex(), "4f73c93615797ab69b340450e2faeb6c");
     }
 
     #[test]
     fn pin_table_expires_by_ttl() {
         let mut table = PinTable::default();
         let ttl = Tuning::default().pin_ttl_ms;
-        let id = pin_id(Tier::Base, &AffinityKey::from_bytes([3u8; 16]), &[1u8; 32]);
+        let id = pin_id(&AffinityKey::from_bytes([3u8; 16]), &[1u8; 32]);
         table.insert(*id.as_bytes(), slot("gpu09", 1), 1_000);
         assert_eq!(table.get(&id, 1_000), Some((&slot("gpu09", 1), 1_000)));
         assert_eq!(

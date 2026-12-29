@@ -168,17 +168,17 @@ pub(super) struct RouteLease {
 const COUNT_POLL_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Stream-latency reporting for one request: the placement metrics sink,
-/// the request's static `strategy`/`selection`/`size` tags and its model tag.
+/// the request's static `selection`/`size` tags and its model tag.
 struct LeaseLatency {
     handles: Arc<PlacementHandles>,
-    tags: [&'static str; 3],
+    tags: [&'static str; 2],
     model_tag: String,
 }
 
 impl LeaseLatency {
     fn new(
         handles: &Arc<PlacementHandles>,
-        tags: [&'static str; 3],
+        tags: [&'static str; 2],
         request: &PlacementRequest,
     ) -> Self {
         Self {
@@ -189,12 +189,11 @@ impl LeaseLatency {
     }
 
     fn record(&self, name: &str, ms: f64) {
-        let [strategy, selection, size] = self.tags;
-        self.handles.io.metrics().record_histogram(
-            name,
-            ms,
-            &[strategy, selection, size, &self.model_tag],
-        );
+        let [selection, size] = self.tags;
+        self.handles
+            .io
+            .metrics()
+            .record_histogram(name, ms, &[selection, size, &self.model_tag]);
     }
 }
 
@@ -1094,14 +1093,6 @@ impl Fleet {
     /// Each handle set belongs to exactly one Fleet (its hosts `ArcSwap` must
     /// have one writer). Installing handles already installed elsewhere is a
     /// wiring bug: it is refused (this Fleet stays on the legacy path).
-    /// The installed placer's tier, if placement is installed.
-    pub(super) fn placement_tier(&self) -> Option<placement::policy::Tier> {
-        self.placement
-            .load()
-            .as_ref()
-            .map(|handles| handles.placer.tier())
-    }
-
     pub(super) fn set_placement(&self, handles: PlacementHandles) {
         if !handles.io.claim_install() {
             tracing::warn!(
@@ -1245,7 +1236,6 @@ impl Fleet {
             // The pool's typed placement context: placement never
             // re-estimates the request size.
             prompt_tokens: request.prompt_tokens,
-            prefill_heavy: request.prefill_heavy,
             priority: request.priority,
             affinity: request.affinity.clone(),
             affinity_source: request.affinity_source,
@@ -1304,7 +1294,7 @@ impl Fleet {
                 // same precedence and tags a `Place` gets below.
                 Decision::Legacy {
                     reason:
-                        LegacyReason::CapacityFull | LegacyReason::LaneFull | LegacyReason::LongFull,
+                        LegacyReason::CapacityFull,
                     mut record,
                 } if incomplete || self.host_map_stale() => {
                     // A host map built for another backend count is as
@@ -1314,7 +1304,7 @@ impl Fleet {
                 }
                 Decision::Legacy {
                     reason:
-                        LegacyReason::CapacityFull | LegacyReason::LaneFull | LegacyReason::LongFull,
+                        LegacyReason::CapacityFull,
                     mut record,
                 } if host_stale => {
                     demote_as(&mut record, HOST_STALE_REASON);
@@ -1715,7 +1705,6 @@ fn demote(record: &mut DecisionRecord, reason: LegacyReason) {
 fn demote_as(record: &mut DecisionRecord, reason: &'static str) {
     record.outcome = "legacy";
     record.reason = Some(reason);
-    record.strategy = None;
     record.selection = None;
     record.rank = None;
     // The candidate was rejected: nothing below may describe a slot this
@@ -1766,7 +1755,6 @@ mod demote_tests {
     use super::*;
     use placement::decision::{AffinitySource, Placer};
     use placement::frame::{Lifecycle, Load, ReplicaState};
-    use placement::policy::Tier;
     use placement::score::Pending;
     use placement::snapshot::ReplicaView;
 
@@ -1806,19 +1794,13 @@ mod demote_tests {
         let input = PlaceInput {
             model: "z-ai/glm-5.3-flash".to_string(),
             prompt_tokens: 10,
-            prefill_heavy: false,
             priority: 0,
             affinity: None,
             affinity_source: AffinitySource::None,
             now_ms: NOW,
         };
         let pending = HashMap::from([(slot("host-a", 1), Pending { req: 1, tok: 42 })]);
-        match Placer::new([1u8; 32], Tier::Base).place(
-            &input,
-            &snapshot,
-            &pending,
-            &mut rand::rng(),
-        ) {
+        match Placer::new([1u8; 32]).place(&input, &snapshot, &pending, &mut rand::rng()) {
             Decision::Place { record, .. } => record,
             Decision::Legacy { .. } => {
                 panic!("one ready replica places")
@@ -1833,7 +1815,6 @@ mod demote_tests {
         let mut record = placed_record();
         assert_eq!(record.slot.as_deref(), Some("host-a#1"));
         assert_eq!(record.replica, Some(1));
-        assert!(record.strategy.is_some());
         assert_eq!(record.pending_tok, 42);
         assert_eq!(record.chosen_backlog_tokens, Some(1_234));
 
@@ -1845,7 +1826,6 @@ mod demote_tests {
         // request never used.
         assert_eq!(record.outcome, "legacy");
         assert_eq!(record.reason, Some(LegacyReason::HostUnmapped.as_str()));
-        assert_eq!(record.strategy, None);
         assert_eq!(record.selection, None);
         assert_eq!(record.pending_tok, 0);
         assert_eq!(record.rank, None);

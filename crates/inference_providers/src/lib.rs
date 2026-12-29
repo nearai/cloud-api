@@ -943,12 +943,6 @@ pub trait InferenceProvider {
     /// it every request takes the existing routing path.
     fn set_placement(&self, _handles: placement_io::PlacementHandles) {}
 
-    /// The tier of the installed smart-placement placer, `None` when
-    /// placement is not installed on this provider.
-    fn placement_tier(&self) -> Option<placement::policy::Tier> {
-        None
-    }
-
     async fn get_attestation_report(
         &self,
         model: String,

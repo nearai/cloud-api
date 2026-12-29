@@ -6,12 +6,11 @@
 
 use crate::placement_io::{
     PlacementHandles, METRIC_AFFINITY, METRIC_CHOSEN_BACKLOG, METRIC_DECISIONS, METRIC_EXCLUDED,
-    METRIC_LANE_CAP, METRIC_LANE_SIZE, METRIC_PLACE_DURATION_US,
+    METRIC_LANE_SIZE, METRIC_PLACE_DURATION_US,
 };
 use crate::ChatCompletionParams;
 use placement::affinity::AffinityKey;
 use placement::decision::{AffinitySource, DecisionRecord};
-use placement::policy::{Class, Tier};
 use placement::rules::Rule;
 
 /// Routing-only placement inputs: the pool's typed `params.placement`, the
@@ -27,8 +26,6 @@ pub(super) struct PlacementRequest {
     pub(super) org_id: String,
     /// The pool's estimate (input only; 0 when the pool gave none).
     pub(super) prompt_tokens: u64,
-    /// The pool's class: the prompt exceeds the base tier.
-    pub(super) prefill_heavy: bool,
     pub(super) affinity: Option<AffinityKey>,
     pub(super) affinity_source: AffinitySource,
     pub(super) legacy_session_affinity: Option<AffinityKey>,
@@ -55,7 +52,6 @@ impl PlacementRequest {
                 .map(|context| context.org_id.to_string())
                 .unwrap_or_default(),
             prompt_tokens: placement.prompt_tokens.unwrap_or(0),
-            prefill_heavy: placement.prefill_heavy,
             affinity: placement.affinity.clone(),
             // A source without a key would mislabel the decision record.
             affinity_source: if placement.affinity.is_some() {
@@ -80,28 +76,22 @@ pub(super) fn report_decision(
 ) {
     let metrics = handles.io.metrics();
     let outcome = outcome_tag(record.outcome);
-    let tier = tier_tag(record.tier);
-    let class = class_tag(record.class);
     let band = band_tag(record.priority_band);
     metrics.record_count(
         METRIC_DECISIONS,
         1,
         &[
             outcome,
-            tier,
-            class,
-            strategy_tag(record.strategy),
             band,
             detail_tag(record),
             &request.model_tag,
         ],
     );
-    metrics.record_histogram(METRIC_LANE_SIZE, f64::from(record.lane_size), &[tier]);
-    metrics.record_histogram(METRIC_LANE_CAP, f64::from(record.lane_cap), &[tier]);
+    metrics.record_histogram(METRIC_LANE_SIZE, f64::from(record.lane_size), &[]);
     metrics.record_histogram(
         METRIC_PLACE_DURATION_US,
         f64::from(record.place_us),
-        &[tier],
+        &[],
     );
     metrics.record_count(
         METRIC_AFFINITY,
@@ -130,12 +120,9 @@ pub(super) fn report_decision(
                 request_id = %request.request_id,
                 org_id = %request.org_id,
                 model = %request.model,
-                tier = record.tier.as_str(),
-                class = record.class.as_str(),
                 priority_band = record.priority_band,
                 prompt_tokens = record.prompt_tokens,
                 outcome = record.outcome,
-                strategy = record.strategy.unwrap_or(""),
                 selection = record.selection.unwrap_or(""),
                 reason = record.reason.unwrap_or(""),
                 slot = record.slot.as_deref().unwrap_or(""),
@@ -149,7 +136,6 @@ pub(super) fn report_decision(
                 eligible = record.eligible,
                 excluded = %excluded,
                 lane_size = record.lane_size,
-                lane_cap = record.lane_cap,
                 chosen_score = ?record.chosen_score,
                 home_score = ?record.home_score,
                 best_score = ?record.best_score,
@@ -168,28 +154,27 @@ pub(super) fn report_decision(
     }
 }
 
-/// `strategy:`/`selection:`/`size:` tags for the provider's latency
-/// histograms: the placed decision's labels, or `legacy` for a request
-/// placement did not place, and the request's size bucket ([`size_tag`]).
+/// `selection:`/`size:` tags for the provider's latency histograms: the
+/// placed decision's selection, or `legacy` for a request placement did not
+/// place, and the request's size bucket ([`size_tag`]).
 pub(super) fn latency_tags(
     record: Option<&DecisionRecord>,
     size: &'static str,
-) -> [&'static str; 3] {
+) -> [&'static str; 2] {
     match record {
         Some(record) => [
-            strategy_tag(record.strategy),
             match record.selection {
                 Some(selection) => selection_tag(selection),
                 None => "selection:none",
             },
             size,
         ],
-        None => ["strategy:legacy", "selection:legacy", size],
+        None => ["selection:legacy", size],
     }
 }
 
 /// `size:` bucket of the pool's prompt-token estimate (decimal thousands;
-/// the last boundary is the long tier's 100K), `unknown` when the pool gave
+/// the last boundary is 100K), `unknown` when the pool gave
 /// none.
 pub(super) fn size_tag(prompt_tokens: Option<u64>) -> &'static str {
     match prompt_tokens {
@@ -207,8 +192,8 @@ pub(super) fn size_tag(prompt_tokens: Option<u64>) -> &'static str {
 /// logged at debug;
 /// they would otherwise repeat on every such request while the shared state
 /// is down, unconfigured or the switch is on. The decision metric still
-/// counts each. So are `capacity_full`, `lane_full` and `long_full`: with the
-/// fleet busy they repeat on every request, and the metric is the signal.
+/// counts each. So is `capacity_full`: with the fleet busy it repeats on
+/// every request, and the metric is the signal.
 fn logs_at_debug(record: &DecisionRecord) -> bool {
     record.outcome == "legacy"
         && matches!(
@@ -219,8 +204,6 @@ fn logs_at_debug(record: &DecisionRecord) -> bool {
                     | "disabled"
                     | "host_stale"
                     | "capacity_full"
-                    | "lane_full"
-                    | "long_full"
             )
         )
 }
@@ -243,39 +226,12 @@ fn selection_tag(selection: &str) -> &'static str {
     }
 }
 
-fn tier_tag(tier: Tier) -> &'static str {
-    match tier {
-        Tier::Base => "tier:base",
-        Tier::Long => "tier:long",
-    }
-}
-
-fn class_tag(class: Class) -> &'static str {
-    match class {
-        Class::Short => "class:short",
-        Class::Heavy => "class:heavy",
-    }
-}
-
 fn band_tag(band: &str) -> &'static str {
     match band {
         "neg" => "priority_band:neg",
         "normal" => "priority_band:normal",
         "high" => "priority_band:high",
         _ => "priority_band:unknown",
-    }
-}
-
-/// A legacy decision has no strategy (`none`).
-fn strategy_tag(strategy: Option<&str>) -> &'static str {
-    match strategy {
-        None => "strategy:none",
-        Some("short_clean") => "strategy:short_clean",
-        Some("short_overflow") => "strategy:short_overflow",
-        Some("heavy_long") => "strategy:heavy_long",
-        Some("heavy_lane_join") => "strategy:heavy_lane_join",
-        Some("heavy_lane_admit") => "strategy:heavy_lane_admit",
-        Some(_) => "strategy:unknown",
     }
 }
 
@@ -291,8 +247,6 @@ fn detail_tag(record: &DecisionRecord) -> &'static str {
             "host_unmapped" => "reason:host_unmapped",
             "key_group" => "reason:key_group",
             "incomplete" => "reason:incomplete",
-            "lane_full" => "reason:lane_full",
-            "long_full" => "reason:long_full",
             "capacity_full" => "reason:capacity_full",
             "host_stale" => "reason:host_stale",
             _ => "reason:unknown",
@@ -325,7 +279,6 @@ fn rule_tag(rule: Rule) -> &'static str {
 mod tests {
     use super::logs_at_debug;
     use placement::decision::{AffinitySource, Decision, DecisionRecord, PlaceInput, Placer};
-    use placement::policy::Tier;
     use placement::snapshot::Snapshot;
     use std::collections::HashMap;
 
@@ -333,14 +286,13 @@ mod tests {
         let input = PlaceInput {
             model: "z-ai/glm-5.3-flash".to_string(),
             prompt_tokens: 10,
-            prefill_heavy: false,
             priority: 0,
             affinity: None,
             affinity_source: AffinitySource::None,
             now_ms: 10_000,
         };
         let mut rng = rand::rng();
-        match Placer::new([1u8; 32], Tier::Base).place(&input, snap, &HashMap::new(), &mut rng) {
+        match Placer::new([1u8; 32]).place(&input, snap, &HashMap::new(), &mut rng) {
             Decision::Legacy { record, .. } => record,
             Decision::Place { .. } => {
                 panic!("an empty snapshot is always legacy")
@@ -382,7 +334,7 @@ mod tests {
     #[test]
     fn busy_decisions_log_at_debug() {
         let mut record = no_state_record();
-        for reason in ["capacity_full", "lane_full", "long_full"] {
+        for reason in ["capacity_full"] {
             record.reason = Some(reason);
             assert!(logs_at_debug(&record), "{reason}");
         }
@@ -403,13 +355,12 @@ mod tests {
 mod observability_tests {
     use super::*;
     use crate::placement_io::{
-        PlacementIo, PlacementMetrics, METRIC_DECISIONS, METRIC_LANE_CAP, METRIC_LANE_SIZE,
+        PlacementIo, PlacementMetrics, METRIC_DECISIONS, METRIC_LANE_SIZE,
         METRIC_PLACE_DURATION_US,
     };
     use arc_swap::ArcSwap;
     use placement::affinity::pin_id;
     use placement::decision::{AffinitySource, Decision, LegacyReason, PlaceInput, Placer};
-    use placement::policy::RoutePolicy;
     use placement::snapshot::Snapshot;
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
@@ -442,7 +393,7 @@ mod observability_tests {
     fn handles(metrics: Arc<FakeMetrics>) -> PlacementHandles {
         let (io, _writes) = PlacementIo::for_test(metrics);
         PlacementHandles {
-            placer: Arc::new(Placer::new([1u8; 32], Tier::Base)),
+            placer: Arc::new(Placer::new([1u8; 32])),
             io,
             hosts: Arc::new(ArcSwap::from_pointee(crate::BackendHosts::default())),
         }
@@ -455,7 +406,6 @@ mod observability_tests {
             request_id: "req-1".to_string(),
             org_id: "org-1".to_string(),
             prompt_tokens: 10,
-            prefill_heavy: false,
             affinity_source: if affinity.is_some() {
                 AffinitySource::Header
             } else {
@@ -472,14 +422,13 @@ mod observability_tests {
         let input = PlaceInput {
             model: "z-ai/glm-5.3-flash".to_string(),
             prompt_tokens: 10,
-            prefill_heavy: false,
             priority: 0,
             affinity: None,
             affinity_source: AffinitySource::None,
             now_ms: 10_000,
         };
         let mut rng = rand::rng();
-        let mut record = match Placer::new([1u8; 32], Tier::Base).place(
+        let mut record = match Placer::new([1u8; 32]).place(
             &input,
             &Snapshot::default(),
             &HashMap::new(),
@@ -493,23 +442,19 @@ mod observability_tests {
     }
 
     /// A legacy decision for a request every replica was too busy or capped
-    /// to take, as the placer records it (no strategy).
-    fn capacity_legacy(tier: Tier, reason: LegacyReason) -> DecisionRecord {
+    /// to take, as the placer records it.
+    fn capacity_legacy(reason: LegacyReason) -> DecisionRecord {
         let mut record = legacy(reason.as_str());
-        record.tier = tier;
-        record.class = Class::Heavy;
         record.priority_band = "neg";
         record.lane_size = 4;
-        record.lane_cap = 2;
         record.place_us = 37;
         record
     }
 
-    fn placed(strategy: &'static str, selection: &'static str) -> DecisionRecord {
+    fn placed(selection: &'static str) -> DecisionRecord {
         let mut record = legacy("no_state");
         record.outcome = "place";
         record.reason = None;
-        record.strategy = Some(strategy);
         record.selection = Some(selection);
         record
     }
@@ -525,7 +470,7 @@ mod observability_tests {
     /// Every value the placer can emit maps to its own static tag, never to
     /// an `unknown` fallback.
     #[test]
-    fn every_outcome_reason_selection_strategy_is_static_tag() {
+    fn every_outcome_reason_selection_is_static_tag() {
         for outcome in ["place", "legacy"] {
             assert!(!outcome_tag(outcome).ends_with("unknown"), "{outcome}");
         }
@@ -540,8 +485,6 @@ mod observability_tests {
             LegacyReason::KeyGroup,
             LegacyReason::Incomplete,
             LegacyReason::CapacityFull,
-            LegacyReason::LaneFull,
-            LegacyReason::LongFull,
         ]
         .map(LegacyReason::as_str);
         for reason in legacy_reasons.into_iter().chain(["host_stale"]) {
@@ -551,41 +494,21 @@ mod observability_tests {
 
         for selection in ["pinned", "home", "spill", "best_of_two"] {
             assert_eq!(
-                detail_tag(&placed("short_clean", selection)),
+                detail_tag(&placed(selection)),
                 format!("selection:{selection}")
             );
         }
 
-        for strategy in [
-            RoutePolicy::ShortClean,
-            RoutePolicy::ShortOverflow,
-            RoutePolicy::HeavyLong,
-            RoutePolicy::HeavyLaneJoin,
-            RoutePolicy::HeavyLaneAdmit,
-        ] {
-            assert_eq!(
-                strategy_tag(Some(strategy.as_str())),
-                format!("strategy:{}", strategy.as_str())
-            );
-        }
-        assert_eq!(strategy_tag(None), "strategy:none");
-
-        for tier in [Tier::Base, Tier::Long] {
-            assert_eq!(tier_tag(tier), format!("tier:{}", tier.as_str()));
-        }
-        for class in [Class::Short, Class::Heavy] {
-            assert_eq!(class_tag(class), format!("class:{}", class.as_str()));
-        }
         for band in ["neg", "normal", "high"] {
             assert_eq!(band_tag(band), format!("priority_band:{band}"));
         }
         assert_eq!(
-            latency_tags(Some(&placed("heavy_long", "home")), "size:gt100k"),
-            ["strategy:heavy_long", "selection:home", "size:gt100k"]
+            latency_tags(Some(&placed("home")), "size:gt100k"),
+            ["selection:home", "size:gt100k"]
         );
         assert_eq!(
             latency_tags(None, "size:unknown"),
-            ["strategy:legacy", "selection:legacy", "size:unknown"]
+            ["selection:legacy", "size:unknown"]
         );
     }
 
@@ -606,25 +529,21 @@ mod observability_tests {
         }
     }
 
-    /// `outcome:legacy` plus the reason, tier and class tags: the "every
-    /// replica busy or capped" metric. No refusal counter exists.
-    fn assert_capacity_legacy_tags(tier: Tier, reason: LegacyReason) {
+    /// `outcome:legacy` plus the reason tag: the "every replica busy or
+    /// capped" metric. No refusal counter exists.
+    fn assert_capacity_legacy_tags(reason: LegacyReason) {
         let metrics = Arc::new(FakeMetrics::default());
         report_decision(
             &handles(metrics.clone()),
-            &capacity_legacy(tier, reason),
+            &capacity_legacy(reason),
             &request(None),
         );
 
-        let tier_tag = format!("tier:{}", tier.as_str());
         let counts = metrics.counts.lock().unwrap();
         assert_eq!(
             tags_of(&counts, METRIC_DECISIONS),
             vec![vec![
                 "outcome:legacy".to_string(),
-                tier_tag.clone(),
-                "class:heavy".to_string(),
-                "strategy:none".to_string(),
                 "priority_band:neg".to_string(),
                 format!("reason:{}", reason.as_str()),
                 "model:z-ai/glm-5.3-flash".to_string(),
@@ -633,29 +552,18 @@ mod observability_tests {
         let histograms = metrics.histograms.lock().unwrap();
         for (name, value) in [
             (METRIC_LANE_SIZE, 4.0),
-            (METRIC_LANE_CAP, 2.0),
             (METRIC_PLACE_DURATION_US, 37.0),
         ] {
             let found: Vec<_> = histograms.iter().filter(|(n, _, _)| n == name).collect();
             assert_eq!(found.len(), 1, "{name}");
             assert_eq!(found[0].1, value, "{name}");
-            assert_eq!(found[0].2, vec![tier_tag.clone()], "{name}");
+            assert!(found[0].2.is_empty(), "{name}");
         }
     }
 
     #[test]
     fn capacity_full_legacy_metric_tags_exact() {
-        assert_capacity_legacy_tags(Tier::Base, LegacyReason::CapacityFull);
-    }
-
-    #[test]
-    fn lane_full_legacy_metric_tags_exact() {
-        assert_capacity_legacy_tags(Tier::Base, LegacyReason::LaneFull);
-    }
-
-    #[test]
-    fn long_full_legacy_metric_tags_exact() {
-        assert_capacity_legacy_tags(Tier::Long, LegacyReason::LongFull);
+        assert_capacity_legacy_tags(LegacyReason::CapacityFull);
     }
 
     #[derive(Clone)]
@@ -689,8 +597,8 @@ mod observability_tests {
     fn decision_log_has_no_key_material() {
         let secret = [0x5Au8; 32];
         let key = AffinityKey::from_bytes([0xAB; 16]);
-        let pin_hex = pin_id(Tier::Base, &key, &secret).to_hex();
-        let mut record = placed("short_clean", "pinned");
+        let pin_hex = pin_id(&key, &secret).to_hex();
+        let mut record = placed("pinned");
         record.slot = Some("host-a#1".to_string());
         record.home = Some("host-a#0".to_string());
         record.pinned = Some("host-a#1".to_string());
@@ -704,12 +612,9 @@ mod observability_tests {
         for field in [
             "request_id=req-1",
             "org_id=org-1",
-            "tier=\"base\"",
-            "class=\"short\"",
             "priority_band=\"normal\"",
             "prompt_tokens=10",
             "outcome=\"place\"",
-            "strategy=\"short_clean\"",
             "selection=\"pinned\"",
             "slot=\"host-a#1\"",
             "home=\"host-a#0\"",
@@ -720,7 +625,6 @@ mod observability_tests {
             "pinned_load=",
             "best_other_load=",
             "lane_size=",
-            "lane_cap=",
             "pending_tok=",
             "chosen_backlog_tokens=",
             "snapshot_age_ms=",
@@ -751,16 +655,14 @@ mod observability_tests {
             legacy("stale"),
             legacy("disabled"),
             legacy("host_stale"),
-            capacity_legacy(Tier::Long, LegacyReason::LongFull),
-            capacity_legacy(Tier::Base, LegacyReason::LaneFull),
-            capacity_legacy(Tier::Base, LegacyReason::CapacityFull),
+            capacity_legacy(LegacyReason::CapacityFull),
         ];
         for record in &debug_records {
             let out = captured(|| report_decision(&h, record, &request(None)));
             assert!(out.contains("DEBUG"), "{:?}: {out}", record.reason);
             assert!(!out.contains("INFO"), "{:?}: {out}", record.reason);
         }
-        for record in [legacy("incomplete"), placed("short_clean", "home")] {
+        for record in [legacy("incomplete"), placed("home")] {
             let out = captured(|| report_decision(&h, &record, &request(None)));
             assert!(out.contains("INFO"), "{out}");
         }

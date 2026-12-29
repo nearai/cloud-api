@@ -110,18 +110,16 @@ pub const METRIC_SNAPSHOT_AGE_MS: &str = "cloud_api.placement.snapshot_age_ms";
 pub const METRIC_FRAME_AGE_MS: &str = "cloud_api.placement.frame_age_ms";
 /// One per reader cycle that found [`KILL_SWITCH_KEY`] present.
 pub const METRIC_KILL_SWITCH_CYCLES: &str = "cloud_api.placement.kill_switch_cycles";
-/// One per placement decision, tagged `outcome`, `tier`,
-/// `class`, `strategy`, `priority_band` plus `selection:{..}` (place) or
+/// One per placement decision, tagged `outcome`, `priority_band` plus `selection:{..}` (place) or
 /// `reason:{..}` (legacy), and `model`. Never host or request
 /// ids. A Fleet no host of which has ever published records none.
 pub const METRIC_DECISIONS: &str = "cloud_api.placement.decisions";
-/// Heavy-lane members and cap as seen by each decision, tagged `tier`.
+/// Lane members as seen by each decision.
 /// Histograms (no gauge primitive); dashboards read the max over the window.
 pub const METRIC_LANE_SIZE: &str = "cloud_api.placement.lane_size";
-pub const METRIC_LANE_CAP: &str = "cloud_api.placement.lane_cap";
-/// Time spent in `Placer::place`, in microseconds, tagged `tier`.
+/// Time spent in `Placer::place`, in microseconds.
 pub const METRIC_PLACE_DURATION_US: &str = "cloud_api.placement.place_duration_us";
-/// Request sent to first streamed chunk, tagged `strategy` and `selection`
+/// Request sent to first streamed chunk, tagged `selection`
 /// (`legacy` for a request placement did not place), `size` and `model`.
 pub const METRIC_TTFT_MS: &str = "cloud_api.placement.ttft_ms";
 /// Request sent to end of stream, same tags as [`METRIC_TTFT_MS`].
@@ -1326,7 +1324,6 @@ mod tests {
     use placement::consts::FRESH_MAX_MS;
     use placement::decision::{AffinitySource, Decision, LegacyReason, PlaceInput, Placer};
     use placement::frame::{self, HostReport, Lifecycle, Load, ReplicaState, SIGNING_DOMAIN};
-    use placement::policy::Tier;
     use placement::snapshot::HostKey;
     use rand::rngs::StdRng;
     use rand::SeedableRng;
@@ -1492,21 +1489,20 @@ mod tests {
     }
 
     fn pid(seed: u8) -> placement::affinity::PinId {
-        pin_id(Tier::Base, &AffinityKey::from_bytes([seed; 16]), &[3u8; 32])
+        pin_id(&AffinityKey::from_bytes([seed; 16]), &[3u8; 32])
     }
 
     fn place(snap: &Snapshot, now_ms: u64) -> Decision {
         let input = PlaceInput {
             model: "z-ai/glm-5.3-flash".into(),
             prompt_tokens: 100,
-            prefill_heavy: false,
             priority: 0,
             affinity: None,
             affinity_source: AffinitySource::None,
             now_ms,
         };
         let mut rng = StdRng::seed_from_u64(1);
-        Placer::new([0u8; 32], Tier::Base).place(&input, snap, &HashMap::new(), &mut rng)
+        Placer::new([0u8; 32]).place(&input, snap, &HashMap::new(), &mut rng)
     }
 
     fn legacy_reason(d: Decision) -> LegacyReason {
@@ -1547,7 +1543,7 @@ mod tests {
         let (io, _rx) = PlacementIo::for_test(metrics);
         let hosts = Arc::new(ArcSwap::from_pointee(BackendHosts::default()));
         let handles = PlacementHandles {
-            placer: Arc::new(Placer::new([0u8; 32], Tier::Base)),
+            placer: Arc::new(Placer::new([0u8; 32])),
             io,
             hosts: hosts.clone(),
         };
@@ -2776,7 +2772,6 @@ mod tests {
             .unwrap();
 
         let pin = pin_id(
-            Tier::Base,
             &AffinityKey::from_bytes(*uuid::Uuid::new_v4().as_bytes()),
             &[1u8; 32],
         );

@@ -368,7 +368,6 @@ fn build_image_usage_request(
     record: ImageUsageRecord<'_>,
 ) -> services::usage::RecordUsageServiceRequest {
     services::usage::RecordUsageServiceRequest {
-        inference_id: Some(services::usage::database_row_id(record.provider_request_id)),
         provider_request_id: Some(record.provider_request_id.to_string()),
         stop_reason: Some(services::usage::StopReason::Completed),
         image_count: Some(record.image_count),
@@ -395,11 +394,11 @@ fn build_image_usage_request(
 pub(super) async fn record_usage_before_response(
     request: services::usage::RecordUsageServiceRequest,
     operation_label: &str,
-    usage_ticket: Option<services::usage_sink::UsageTicket>,
+    usage_ticket: services::usage_sink::UsageTicket,
     model_name: &str,
 ) -> Result<(), Response> {
     let organization_id = request.organization_id;
-    let Some(inference_id) = request.inference_id.filter(|_| request.dedupe_on_conflict) else {
+    let Some(inference_id) = request.inference_id else {
         tracing::error!(
             operation = operation_label,
             %organization_id,
@@ -408,6 +407,7 @@ pub(super) async fn record_usage_before_response(
         return Err(usage_recording_error());
     };
 
+    let counted_ticket = usage_ticket.clone();
     // Decided and built once: both attempts send the same bytes.
     let planned = tokio::time::timeout(
         Duration::from_secs(USAGE_RECORDING_TIMEOUT_SECS),
@@ -417,7 +417,7 @@ pub(super) async fn record_usage_before_response(
     let plan = match planned {
         Ok(Ok(plan)) => plan,
         _ => {
-            services::usage_sink::count_unpublished("plan_failed");
+            counted_ticket.count_unpublished("plan_failed");
             tracing::error!(
                 operation = operation_label,
                 %organization_id,
@@ -447,7 +447,7 @@ pub(super) async fn record_usage_before_response(
             // then the spill queue), so the response is delivered and its charge lands when
             // that publish ends; sending the same bytes again would only add a copy.
             Err(_) => {
-                services::usage_sink::count_still_publishing();
+                counted_ticket.count_still_publishing();
                 return Ok(());
             }
         };
@@ -470,6 +470,27 @@ pub(super) async fn record_usage_before_response(
         }
     }
     Err(usage_recording_error())
+}
+
+/// The ticket of the admitted request in scope, or the 500 that refuses a metered request
+/// that has none. Called before the provider is.
+#[allow(
+    clippy::result_large_err,
+    reason = "Shared route helper returns a complete HTTP error response"
+)]
+pub(super) fn require_usage_ticket(
+    organization_id: Uuid,
+) -> Result<services::usage_sink::UsageTicket, Response> {
+    services::usage_sink::require_ticket(organization_id).ok_or_else(|| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            ResponseJson(ErrorResponse::new(
+                "Usage was not admitted".to_string(),
+                "server_error".to_string(),
+            )),
+        )
+            .into_response()
+    })
 }
 
 fn usage_recording_error() -> Response {

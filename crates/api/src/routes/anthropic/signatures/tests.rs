@@ -164,7 +164,7 @@ async fn unusable_start_ids_stream_immediately_and_bill_without_receipts() {
                 Ok(upstream_tail)
             }));
         let context = billing_context(&usage).await;
-        let request_id = context.usage_ticket.as_ref().unwrap().request_id();
+        let request_id = context.usage_ticket.request_id();
         // The tail is deliberately unavailable. The response must be ready
         // immediately, without waiting for the 30-second peek timeout.
         let response = build_upstream_response(
@@ -511,7 +511,7 @@ async fn multiline_events_keep_signature_and_billing_ids_in_sync_and_ignore_trai
     let store = Arc::new(ReceiptStore::default());
     let usage = RecordingUsageService::new();
     let context = billing_context(&usage).await;
-    let request_id = context.usage_ticket.as_ref().unwrap().request_id();
+    let request_id = context.usage_ticket.request_id();
     let response = build_upstream_response(
         AnthropicRawResponse {
             status: StatusCode::OK,

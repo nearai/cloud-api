@@ -163,6 +163,10 @@ impl RequestUsage {
         self.facts.request_id
     }
 
+    pub(super) fn router(&self) -> &Arc<UsageSinkRouter> {
+        &self.router
+    }
+
     pub(super) fn facts(&self) -> &AdmissionFacts {
         &self.facts
     }
@@ -517,6 +521,26 @@ impl UsageTicket {
         &self.0
     }
 
+    /// Counts a usage record that was not published because a route's own cap ended it first
+    /// (`plan_failed`, `write_timeout`), under the exhausted-publish metric.
+    pub fn count_unpublished(&self, reason: &str) {
+        self.0.router.metrics.record_count(
+            super::METRIC_PUBLISH_EXHAUSTED,
+            1,
+            &[&format!("result:{reason}")],
+        );
+    }
+
+    /// Counts a route that stopped waiting for its records (its own time limit) while their
+    /// publish goes on in the background, as `published{result:route_stopped_waiting}`.
+    pub fn count_still_publishing(&self) {
+        self.0.router.metrics.record_count(
+            super::METRIC_PUBLISHED,
+            1,
+            &["result:route_stopped_waiting"],
+        );
+    }
+
     /// The client went away after the provider had answered; see
     /// [`RequestUsage::owe_estimate`].
     pub fn mark_cancelled(&self, kind: CancelKind, model: &str, input_tokens: u64) {
@@ -560,11 +584,11 @@ pub fn note_served_chat(chat_id: &str) {
 
 /// [`note_served_chat`] for a route that holds the request's usage itself, outside its scope.
 pub fn note_served_chat_of(usage: &RequestUsage, chat_id: &str) {
-    if let Some(router) = super::installed() {
-        router
-            .signatures
-            .note_served(usage.organization_id(), chat_id, usage.response_request());
-    }
+    usage.router().signatures.note_served(
+        usage.organization_id(),
+        chat_id,
+        usage.response_request(),
+    );
 }
 
 /// The request in scope is about to be sent to its provider: a cancel after this point is
@@ -654,6 +678,26 @@ pub fn attempt_timeout_ms(source: inference_providers::ProviderSource) -> Option
 /// with no usage destination installed.
 pub fn ticket() -> Option<UsageTicket> {
     current_request_usage().map(UsageTicket)
+}
+
+/// The ticket of the request in scope, for work that bills it and has not yet called a
+/// provider. A metered request always has one; without it the work must be refused, and this
+/// logs the refusal (ids only) so the caller only has to return its internal error.
+pub fn require_ticket(organization_id: uuid::Uuid) -> Option<UsageTicket> {
+    let ticket = ticket();
+    if ticket.is_none() {
+        log_missing_ticket(organization_id);
+    }
+    ticket
+}
+
+/// Logs a metered request refused for want of a ticket.
+pub fn log_missing_ticket(organization_id: uuid::Uuid) {
+    tracing::error!(
+        %organization_id,
+        error_kind = "usage_not_admitted",
+        "Metered request has no admitted usage; refused before provider dispatch"
+    );
 }
 
 #[cfg(test)]

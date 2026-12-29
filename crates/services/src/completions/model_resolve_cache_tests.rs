@@ -378,7 +378,8 @@ async fn a_granted_organization_is_served_an_unlisted_model() {
     assert!(provider.last_chat_params().await.is_none());
     let request = completion_request("m");
     repo.grant(request.organization_id);
-    // Served by the provider; recording its usage needs a destination this test has none of.
+    // Served by the provider; its usage is for another organization than the ticket's, so
+    // recording it fails, which this test does not look at.
     let _ = service.create_chat_completion(request).await;
     assert!(
         provider.last_chat_params().await.is_some(),

@@ -126,6 +126,13 @@ impl ResponseServiceImpl {
             .and_then(|_| request.validate_stateless())
             .map_err(errors::ResponseError::InvalidParams)?;
         let reasoning_effort = Self::parse_reasoning_effort(request.reasoning.as_ref())?;
+        // Refuse here, before the worker is spawned, so a request without a ticket gets the
+        // same 500 as every other metered route rather than a stream that fails.
+        if crate::usage_sink::require_ticket(organization_id).is_none() {
+            return Err(errors::ResponseError::InternalError(
+                "Usage was not admitted".to_string(),
+            ));
+        }
 
         // Reuse the lookup needed for image dispatch, but perform it before
         // starting the stream or tools so endpoint errors remain HTTP 400s.
@@ -290,10 +297,6 @@ impl ResponseServiceImpl {
         while let Some(event) = completion_stream.next().await {
             match event {
                 Ok(sse_event) => {
-                    // Record the round's billing identity before emitting any
-                    // event derived from this chunk.
-                    Self::capture_provider_id(&sse_event, ctx);
-
                     // Parse the SSE event for content, reasoning, and tool calls
                     let (delta_text_opt, delta_reasoning_opt) = Self::extract_deltas(&sse_event);
 
@@ -991,11 +994,13 @@ impl ResponseServiceImpl {
             );
         }
 
-        // The round's usage is recorded against the admitted request (or written to the
-        // database by a process with no usage destination); decided here and carried to the
-        // write.
-        let usage_ticket = crate::usage_sink::ticket();
-        let minted_inference_id = usage_ticket.as_ref().map(|ticket| ticket.request_id());
+        // The round's usage is recorded against the admitted request, taken here before the
+        // provider is called and carried to the write.
+        let usage_ticket = crate::usage_sink::require_ticket(process_context.organization_id)
+            .ok_or_else(|| {
+                errors::ResponseError::InternalError("Usage was not admitted".to_string())
+            })?;
+        let minted_inference_id = usage_ticket.request_id();
 
         // `session_hint` stays None: /responses does not read or forward
         // `x-session-id` (unlike /chat/completions).
@@ -1017,8 +1022,7 @@ impl ResponseServiceImpl {
             metadata: process_context.request.metadata.clone(),
             store: process_context.request.store,
             body_hash: process_context.body_hash.clone(),
-            response_id: None,
-            usage: usage_ticket,
+            usage: Some(usage_ticket),
             skip_provider_chat_signature: false,
             original_request: None,
             raw_body: None,
@@ -1027,7 +1031,7 @@ impl ResponseServiceImpl {
             extra,
         };
 
-        ctx.begin_completion_minted(minted_inference_id);
+        ctx.begin_completion(minted_inference_id);
         let mut completion_stream = process_context
             .completion_service
             .create_chat_completion_stream(completion_request)
@@ -1891,16 +1895,6 @@ impl ResponseServiceImpl {
         };
 
         (clean_text, reasoning_result, tag_transition)
-    }
-
-    /// Record the provider completion ID that keys this round's usage row.
-    fn capture_provider_id(
-        event: &inference_providers::SSEEvent,
-        ctx: &crate::responses::service_helpers::ResponseStreamContext,
-    ) {
-        if let Some(inference_providers::StreamChunk::Chat(chat_chunk)) = &event.chunk {
-            ctx.billing.record_provider_id(&chat_chunk.id);
-        }
     }
 
     /// Capture usage from SSE chunk and update ctx (overwrite per chunk; last chunk wins for this stream).

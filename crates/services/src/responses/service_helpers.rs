@@ -130,20 +130,14 @@ impl ResponseStreamContext {
         self.output_item_index += 1;
     }
 
-    /// Start a new inference while retaining usage from earlier rounds. Usage
-    /// chunks are cumulative within one provider stream, not across rounds.
-    #[cfg(test)]
-    pub fn begin_completion(&mut self) {
-        self.begin_completion_minted(None);
-    }
-
-    /// [`Self::begin_completion`] for a round whose usage record was minted for the queue
-    /// sink under `minted`.
-    pub fn begin_completion_minted(&mut self, minted: Option<uuid::Uuid>) {
+    /// Start a new inference, whose usage record was minted under `minted`, while retaining
+    /// usage from earlier rounds. Usage chunks are cumulative within one provider stream,
+    /// not across rounds.
+    pub fn begin_completion(&mut self, minted: uuid::Uuid) {
         self.completed_input_tokens = self.total_input_tokens;
         self.completed_output_tokens = self.total_output_tokens;
         self.completed_cached_tokens = self.total_cached_tokens;
-        self.billing.begin_round_minted(minted);
+        self.billing.begin_round(minted);
     }
 
     /// Replace the current round's usage without counting repeated chunks twice.
@@ -792,10 +786,10 @@ mod tests {
     fn usage_accumulates_rounds_without_counting_repeated_chunks_twice() {
         let tracker = UsageTracker::new();
         let mut ctx = make_ctx(tracker.clone());
-        ctx.begin_completion();
+        ctx.begin_completion(uuid::Uuid::new_v4());
         ctx.update_usage(5, 2, 1);
         ctx.update_usage(10, 4, 2);
-        ctx.begin_completion();
+        ctx.begin_completion(uuid::Uuid::new_v4());
         ctx.update_usage(20, 3, 5);
         ctx.update_usage(20, 8, 5);
         assert_eq!(ctx.total_input_tokens, 30);
@@ -806,7 +800,7 @@ mod tests {
         assert_eq!(snapshot.output_tokens, 12);
         // A later provider failure before its first usage chunk must not erase
         // any usage already captured from successful or partial rounds.
-        ctx.begin_completion();
+        ctx.begin_completion(uuid::Uuid::new_v4());
         assert_eq!(tracker.snapshot().total_tokens, 42);
     }
 

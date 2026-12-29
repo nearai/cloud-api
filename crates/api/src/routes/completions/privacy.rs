@@ -255,11 +255,9 @@ async fn settle_privacy_usage(
         inference_id: Some(identity.inference_id),
         provider_request_id: identity.response_id.clone(),
         stop_reason: Some(services::usage::StopReason::Completed),
-        response_id: None,
         image_count: None,
         discount: None,
         provider_attribution: services::usage::ProviderAttribution::default(),
-        dedupe_on_conflict: true,
     };
 
     record_usage_before_response(
@@ -415,6 +413,12 @@ pub async fn privacy_classify(
     let mut extra = std::collections::HashMap::new();
     insert_encryption_headers(&encryption_headers, &mut extra);
 
+    // Taken before the provider is called: a request without one is refused.
+    let usage_ticket = match require_usage_ticket(organization_id) {
+        Ok(ticket) => ticket,
+        Err(response) => return response,
+    };
+
     match app_state
         .completion_service
         .try_privacy_classify(
@@ -433,7 +437,7 @@ pub async fn privacy_classify(
             let token_sum_i64: i64 = services::auto_redact::parse_usage_entries(&response_bytes)
                 .iter()
                 .fold(0i64, |acc, e| acc.saturating_add(e.input_tokens));
-            let identity = PrivacyIdentity::from_response(&response_bytes);
+            let identity = PrivacyIdentity::from_response(&response_bytes, usage_ticket);
             signatures::finalize(
                 app_state,
                 api_key,
@@ -711,6 +715,12 @@ pub async fn privacy_redact(
         }
     };
 
+    // Taken before the provider is called: a request without one is refused.
+    let usage_ticket = match require_usage_ticket(organization_id) {
+        Ok(ticket) => ticket,
+        Err(response) => return response,
+    };
+
     let response_bytes = match app_state
         .completion_service
         .try_privacy_classify(
@@ -765,7 +775,7 @@ pub async fn privacy_redact(
     let token_sum_i64: i64 = per_index_tokens
         .values()
         .fold(0i64, |acc, t| acc.saturating_add(*t));
-    let identity = PrivacyIdentity::from_response(&response_bytes);
+    let identity = PrivacyIdentity::from_response(&response_bytes, usage_ticket);
 
     let data: Vec<serde_json::Value> = redacted
         .into_iter()

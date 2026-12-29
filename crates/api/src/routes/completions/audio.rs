@@ -235,6 +235,12 @@ pub async fn audio_transcriptions(
         extra,
     };
 
+    // Taken before the provider is called: a request without one is refused.
+    let usage_ticket = match require_usage_ticket(organization_id) {
+        Ok(ticket) => ticket,
+        Err(response) => return response,
+    };
+
     // Call completion service which handles concurrent request limiting
     let result = app_state
         .completion_service
@@ -279,10 +285,7 @@ pub async fn audio_transcriptions(
                 }
             };
 
-            let usage_ticket = services::usage_sink::ticket();
-            let inference_id = usage_ticket
-                .as_ref()
-                .map_or_else(uuid::Uuid::new_v4, |ticket| ticket.request_id());
+            let inference_id = usage_ticket.request_id();
             let usage_request = services::usage::RecordUsageServiceRequest {
                 input_tokens: duration_seconds, // Bill by duration in seconds
                 inference_id: Some(inference_id),

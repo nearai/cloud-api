@@ -68,7 +68,6 @@ pub(super) fn convert_text_request_to_service(
         metadata: None,
         store: None,
         body_hash: body_hash.hash.clone(),
-        response_id: None, // Direct text completions API calls don't have a response_id
         usage: services::usage_sink::ticket(),
         skip_provider_chat_signature: false,
         original_request: None,
@@ -332,10 +331,10 @@ pub(super) async fn completions_inner(
     // into the legacy completion format, so a provider signature cannot
     // verify the bytes returned to the client.
     // The id the usage is recorded under, and the `Inference-Id` of the response.
-    let request_usage_id = service_request
-        .usage
-        .as_ref()
-        .map(|ticket| ticket.request_id());
+    let request_usage_id = match super::require_usage_ticket(api_key.organization.id.0) {
+        Ok(ticket) => ticket.request_id(),
+        Err(response) => return response,
+    };
     service_request.skip_provider_chat_signature = true;
 
     if request.stream == Some(true) {
@@ -591,11 +590,9 @@ pub(super) async fn completions_inner(
                     .header(header::CONNECTION, "keep-alive");
 
                 let mut exposed_headers: Vec<&str> = Vec::new();
-                if let Some(uuid) = inference_id {
-                    response_builder =
-                        response_builder.header(HEADER_INFERENCE_ID, uuid.to_string());
-                    exposed_headers.push(HEADER_INFERENCE_ID);
-                }
+                response_builder =
+                    response_builder.header(HEADER_INFERENCE_ID, inference_id.to_string());
+                exposed_headers.push(HEADER_INFERENCE_ID);
                 if let Some(serving) = serving {
                     response_builder =
                         response_builder.header(HEADER_SERVING_PROVIDER, serving.label());
@@ -641,7 +638,7 @@ pub(super) async fn completions_inner(
         match completion_result {
             Ok(response_with_bytes) => {
                 let chat_id = response_with_bytes.response.id.clone();
-                let inference_id = request_usage_id.unwrap_or_default();
+                let inference_id = request_usage_id;
                 let completion = chat_response_to_text_response(response_with_bytes.response);
 
                 let body_bytes = match serde_json::to_vec(&completion) {

@@ -153,6 +153,12 @@ pub async fn image_generations(
             .then(|| body_hash.body_bytes.clone()),
     };
 
+    // Taken before the provider is called: a request without one is refused.
+    let usage_ticket = match super::require_usage_ticket(api_key.organization.id.0) {
+        Ok(ticket) => ticket,
+        Err(response) => return response,
+    };
+
     // Call the inference provider pool
     match app_state
         .inference_provider_pool
@@ -215,12 +221,7 @@ pub async fn image_generations(
                 }
             };
 
-            let usage_ticket = services::usage_sink::ticket();
-            let inference_id = match &usage_ticket {
-                Some(ticket) => ticket.request_id(),
-                None if provider_request_id.trim().is_empty() => Uuid::new_v4(),
-                None => services::usage::database_row_id(&provider_request_id),
-            };
+            let inference_id = usage_ticket.request_id();
 
             let mut usage_request = build_image_usage_request(ImageUsageRecord {
                 organization_id,
@@ -684,6 +685,12 @@ pub async fn image_edits(
         response_format,
     };
 
+    // Taken before the provider is called: a request without one is refused.
+    let usage_ticket = match super::require_usage_ticket(api_key.organization.id.0) {
+        Ok(ticket) => ticket,
+        Err(response) => return response,
+    };
+
     // Call the inference provider pool
     match app_state
         .inference_provider_pool
@@ -737,12 +744,7 @@ pub async fn image_edits(
                 }
             };
 
-            let usage_ticket = services::usage_sink::ticket();
-            let inference_id = match &usage_ticket {
-                Some(ticket) => ticket.request_id(),
-                None if provider_request_id.trim().is_empty() => Uuid::new_v4(),
-                None => services::usage::database_row_id(&provider_request_id),
-            };
+            let inference_id = usage_ticket.request_id();
 
             let mut usage_request = build_image_usage_request(ImageUsageRecord {
                 organization_id,
@@ -834,7 +836,7 @@ async fn sign_and_record_usage(
     operation: &'static str,
     request: services::usage::RecordUsageServiceRequest,
     operation_label: &'static str,
-    usage_ticket: Option<services::usage_sink::UsageTicket>,
+    usage_ticket: services::usage_sink::UsageTicket,
     model_name: &str,
 ) -> Result<bool, Response> {
     let model_name = model_name.to_string();

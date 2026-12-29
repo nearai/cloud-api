@@ -142,6 +142,8 @@ impl NativeResponsesService {
             .map_err(|_| NativeResponsesError::InvalidRequest(CLIENT_TOOLS_ERROR))?;
         validate(&body).map_err(NativeResponsesError::InvalidRequest)?;
         normalize_max_tool_calls(&mut body).map_err(NativeResponsesError::InvalidRequest)?;
+        let ticket = crate::usage_sink::require_ticket(context.organization_id)
+            .ok_or(NativeResponsesError::Internal("Usage was not admitted"))?;
         // Computed once from the request as sent upstream, before the body moves.
         let input_estimate = crate::inference_provider_pool::body_input_tokens(&body);
         let guard = self
@@ -179,12 +181,9 @@ impl NativeResponsesService {
                 }
                 _ => NativeResponsesError::Provider("Native OpenAI Responses request failed"),
             })?;
-        let ticket = crate::usage_sink::ticket();
         let billing = Billing {
             attestation_service: self.attestation_service.clone(),
-            inference_id: ticket
-                .as_ref()
-                .map_or_else(Uuid::new_v4, |ticket| ticket.request_id()),
+            inference_id: ticket.request_id(),
             ticket,
             request_hash: context.request_hash,
             gateway_profile: context.gateway_profile,
@@ -248,10 +247,10 @@ fn normalize_max_tool_calls(body: &mut Value) -> Result<(), &'static str> {
 
 struct Billing {
     attestation_service: Arc<dyn AttestationServiceTrait>,
-    /// The request id (a fresh id for a process with no usage destination).
+    /// The request id.
     inference_id: Uuid,
-    /// The usage of the admitted request, when it goes to the usage destination.
-    ticket: Option<crate::usage_sink::UsageTicket>,
+    /// The usage of the admitted request.
+    ticket: crate::usage_sink::UsageTicket,
     request_hash: String,
     gateway_profile: Option<crate::attestation::GatewayProfile>,
     organization_id: Uuid,

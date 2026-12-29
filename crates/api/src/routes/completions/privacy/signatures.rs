@@ -4,42 +4,34 @@ use super::*;
 pub(super) struct PrivacyIdentity {
     pub response_id: Option<String>,
     pub inference_id: Uuid,
-    /// The admitted request's usage; `inference_id` is then its request id.
-    pub usage: Option<services::usage_sink::UsageTicket>,
+    /// The admitted request's usage; `inference_id` is its request id.
+    pub usage: services::usage_sink::UsageTicket,
 }
 
 impl PrivacyIdentity {
-    /// The identity of a response: its usage is recorded against the admitted request in
-    /// scope, under the request id.
-    pub fn from_response(bytes: &[u8]) -> Self {
-        Self::from_response_with(bytes, services::usage_sink::ticket())
-    }
-
-    fn from_response_with(bytes: &[u8], usage: Option<services::usage_sink::UsageTicket>) -> Self {
-        #[derive(serde::Deserialize)]
-        struct Identity {
-            id: Option<String>,
-        }
-        let response_id = serde_json::from_slice::<Identity>(bytes)
-            .ok()
-            .and_then(|value| value.id)
-            // Usage stores provider_request_id in VARCHAR(255). Do not let
-            // malformed metadata break otherwise usable classification data.
-            .filter(|id| !id.is_empty() && id.len() <= 255 && !id.chars().any(char::is_control));
-        // A process with no usage destination keys its database row as before.
-        let inference_id = match &usage {
-            Some(ticket) => ticket.request_id(),
-            None => response_id
-                .as_deref()
-                .map(services::usage::database_row_id)
-                .unwrap_or_else(Uuid::new_v4),
-        };
+    /// The identity of a response: its usage is recorded against the admitted request
+    /// `usage` belongs to, under the request id.
+    pub fn from_response(bytes: &[u8], usage: services::usage_sink::UsageTicket) -> Self {
         Self {
-            response_id,
-            inference_id,
+            response_id: upstream_response_id(bytes),
+            inference_id: usage.request_id(),
             usage,
         }
     }
+}
+
+/// The provider's id for a response, when it is fit to key a receipt by.
+fn upstream_response_id(bytes: &[u8]) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Identity {
+        id: Option<String>,
+    }
+    serde_json::from_slice::<Identity>(bytes)
+        .ok()
+        .and_then(|value| value.id)
+        // Usage stores provider_request_id in VARCHAR(255). Do not let
+        // malformed metadata break otherwise usable classification data.
+        .filter(|id| !id.is_empty() && id.len() <= 255 && !id.chars().any(char::is_control))
 }
 
 pub(super) struct PrivacyResponse {
@@ -142,13 +134,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn identity_preserves_upstream_id_and_keys_the_database_row_by_it_without_a_destination() {
-        let id = "privacy-upstream-123";
-        let identity =
-            PrivacyIdentity::from_response(br#"{ "data":[], "id":"privacy-upstream-123" }"#);
-        assert_eq!(identity.response_id.as_deref(), Some(id));
-        assert!(identity.usage.is_none());
-        assert_eq!(identity.inference_id, services::usage::database_row_id(id));
+    fn identity_preserves_the_upstream_id() {
+        assert_eq!(
+            upstream_response_id(br#"{ "data":[], "id":"privacy-upstream-123" }"#).as_deref(),
+            Some("privacy-upstream-123")
+        );
     }
 
     #[test]
@@ -163,9 +153,7 @@ mod tests {
             br#"{"id":"first","id":"second"}"#.to_vec(),
             serde_json::to_vec(&serde_json::json!({"id":"x".repeat(256)})).unwrap(),
         ] {
-            let identity = PrivacyIdentity::from_response(&body);
-            assert!(identity.response_id.is_none());
-            assert_eq!(identity.inference_id.get_version_num(), 4);
+            assert!(upstream_response_id(&body).is_none());
         }
     }
 }

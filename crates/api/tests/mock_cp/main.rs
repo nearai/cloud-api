@@ -23,6 +23,7 @@ mod internal_usage;
 mod pdf_count;
 mod privacy_settlement;
 mod records;
+mod refused_without_ticket;
 mod removed_routes;
 mod request_id;
 mod request_priority;

@@ -20,7 +20,7 @@ pub enum Rule {
     Freshness,
     Capacity,
     Context,
-    /// Stage 2: the heavy lane. Evaluated by `Placer::place` over the
+    /// Stage 2: the lane filter. Evaluated by `Placer::place` over the
     /// stage-1 survivors, never by [`Rule::check`].
     Lane,
 }

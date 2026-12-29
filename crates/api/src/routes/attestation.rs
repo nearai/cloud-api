@@ -75,11 +75,9 @@ impl From<AppState> for AttestationRouteState {
 ///   propagated to callers as 429 responses.
 ///
 /// `pins` is a provider-neutral transparency endpoint: per attested backup
-/// provider (`tinfoil`, `chutes`) it lists the compiled pins and any runtime
-/// trust the provider accepts, such as Tinfoil's admin-added model pins with
-/// their Sigstore provenance (no raw bundles, no customer data), so anyone can
-/// see which trust inputs are live. It is cheap: the body is rendered once per
-/// set of trust versions.
+/// provider (`tinfoil`, `chutes`) it lists the trust inputs that are live
+/// (no raw bundles, no customer data), so anyone can see them. It is cheap:
+/// the body is rendered once per set of trust versions.
 ///
 /// Any route added here must be justified the same way and reflected in the
 /// classification table in the module docs above. `GET /v1/attestation/report`

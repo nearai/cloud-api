@@ -1332,7 +1332,6 @@ mod tests {
         repository.grant(organization, unlisted_id);
         let policy = Arc::new(crate::request_policy::RequestPolicy {
             allowed_models: Some(Arc::new([UNLISTED.to_string()].into())),
-            ..Default::default()
         });
 
         crate::request_policy::with_request_policy(policy, async {

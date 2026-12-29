@@ -109,40 +109,6 @@ pub async fn systemone(
     if let Err(message) = request.prepare_for_inference() {
         return error(StatusCode::BAD_REQUEST, message);
     }
-    let long_context_allowed = match state
-        .completion_service
-        .try_long_context_allowed(api_key.organization.id.0, &model.model_name)
-        .await
-    {
-        Ok(allowed) => allowed,
-        Err(_) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse::new(
-                    "Internal error".to_string(),
-                    "internal_server_error".to_string(),
-                )),
-            )
-                .into_response();
-        }
-    };
-    if let Some(limit) = state
-        .inference_provider_pool
-        .systemone_long_context_limit_exceeded(&request, long_context_allowed)
-    {
-        tracing::info!(
-            model = %model.model_name,
-            limit,
-            "Rejected a System One request above the organization's long-context limit"
-        );
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(ErrorResponse::from(
-                services::completions::CompletionError::ContextLengthExceeded { limit },
-            )),
-        )
-            .into_response();
-    }
     let api_key_id = match Uuid::parse_str(&api_key.api_key.id.0) {
         Ok(id) => id,
         Err(_) => return error(StatusCode::INTERNAL_SERVER_ERROR, "Invalid billing context"),
@@ -176,7 +142,6 @@ pub async fn systemone(
             request,
             body_hash.hash.clone(),
             encryption.model_pub_key.as_deref(),
-            long_context_allowed,
         ))
         .await
         {

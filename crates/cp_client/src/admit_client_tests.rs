@@ -412,52 +412,27 @@ async fn the_repeat_call_waits_for_its_own_deadline_not_the_attempt_budget() {
     );
 }
 
-/// The long-context permission is a top-level field of the 200 body, read next to the
-/// allow; a body without it, or with `null`, is unrestricted, and a field of the wrong type is unusable.
+/// A top-level field of the 200 body that the client does not read, such as the retired
+/// `long_context_allowed`, is ignored whatever its value or type.
 #[tokio::test]
-async fn the_long_context_permission_is_read_from_the_body_and_defaults_to_allowed() {
-    let with = |field: Option<Value>| {
+async fn unread_top_level_fields_of_the_allow_are_ignored() {
+    for field in [json!(false), json!(true), Value::Null, json!("no")] {
         let mut body = allowed_body(REQUEST_ID);
-        if let Some(value) = field {
-            body["long_context_allowed"] = value;
-        }
-        ResponseTemplate::new(200).set_body_json(body)
-    };
-    for (field, expected) in [
-        (Some(json!(false)), false),
-        (Some(json!(true)), true),
-        (Some(Value::Null), true),
-        (None, true),
-    ] {
+        body["long_context_allowed"] = field.clone();
         let server = MockServer::start().await;
-        serve(&server, vec![with(field.clone())]).await;
+        serve(
+            &server,
+            vec![ResponseTemplate::new(200).set_body_json(body)],
+        )
+        .await;
         let outcome = admit_client(&server, tunables(1, 500, 1500))
             .admit(&call("m"))
             .await
             .unwrap();
-        let AdmitOutcome::Allowed {
-            allowed,
-            long_context_allowed,
-            ..
-        } = outcome
-        else {
+        let AdmitOutcome::Allowed { allowed, .. } = outcome else {
             panic!("allowed");
         };
-        assert_eq!(long_context_allowed, expected, "{field:?}");
-        assert_eq!(allowed.catalog_version, 7, "the allow decodes as before");
-    }
-
-    let server = MockServer::start().await;
-    serve(&server, vec![with(Some(json!("no")))]).await;
-    match admit_client(&server, tunables(1, 500, 1500))
-        .admit(&call("m"))
-        .await
-    {
-        Err(AdmitError::Unusable { kind, grant }) => {
-            assert_eq!(kind, "decode");
-            assert!(grant.is_some(), "its hold is released");
-        }
-        other => panic!("{other:?}"),
+        assert_eq!(allowed.catalog_version, 7, "{field:?}");
     }
 }
 

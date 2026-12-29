@@ -11,8 +11,8 @@ pub mod routes;
 pub mod runtime_settings;
 pub mod telemetry;
 
-use runtime_settings::new_tinfoil_trust_handle;
 pub use runtime_settings::RuntimeSettings;
+use runtime_settings::{new_attested_pins_handle, new_tinfoil_trust_handle};
 
 use crate::ohttp_gateway::{OhttpAttestation, OhttpGateway};
 use crate::routes::ohttp::{ohttp_config, ohttp_relay};
@@ -215,7 +215,7 @@ pub async fn init_domain_services_with_cloud_platform(
     // reaches all three.
     //
     // The platform API decides every request: the organization's model filter,
-    // concurrency limit and long-context policy come from its answer alone, and a
+    // concurrency limit come from its answer alone, and a
     // request with no platform decision in scope fails and is counted.
     services::request_policy::require_policy(metrics_service.clone());
     let models_service = Arc::new(services::models::ModelsServiceImpl::new(
@@ -248,6 +248,7 @@ pub async fn init_domain_services_with_cloud_platform(
             runtime_settings::start(
                 &inference_provider_pool,
                 new_tinfoil_trust_handle(),
+                new_attested_pins_handle(),
                 &cloud_platform,
                 metrics_service.clone(),
             )
@@ -379,9 +380,11 @@ pub async fn init_inference_providers(
     // first verification. A cloud-platform that is down leaves the fail-closed
     // initial value (and the process not ready) until the retried load succeeds.
     let tinfoil_trust = new_tinfoil_trust_handle();
+    let attested_pins = new_attested_pins_handle();
     let runtime = runtime_settings::start(
         &pool,
         tinfoil_trust.clone(),
+        attested_pins.clone(),
         cloud_platform,
         metrics_service.clone(),
     )
@@ -434,6 +437,7 @@ pub async fn init_inference_providers(
     pool.set_attested_3p_reconciler(Arc::new(attested_3p_startup::Attested3pProviders::new(
         config.external_providers.clone(),
         tinfoil_trust,
+        attested_pins,
         metrics_service,
     )));
     pool.sync_attested_3p_providers(models_source.as_ref())
@@ -565,6 +569,14 @@ pub fn build_app_with_config(domain_services: DomainServices, config: Arc<ApiCon
     };
 
     let rate_limit_state = middleware::RateLimitState::default();
+    auth_state.documents = Some(middleware::auth::DocumentCounter {
+        pool: domain_services.inference_provider_pool.clone(),
+        limits: rate_limit_state.clone(),
+        denied_betas: config.external_providers.anthropic_denied_betas.clone(),
+        in_flight: Arc::new(tokio::sync::Semaphore::new(
+            middleware::auth::MAX_ADMISSION_COUNTS,
+        )),
+    });
 
     // Build individual route groups
     let completion_routes =
@@ -1001,8 +1013,12 @@ pub fn build_attestation_routes(
 
     // One section per attested backup provider; add new providers here.
     let pins_sources: Vec<Arc<dyn services::attestation::pins_view::ProviderPinsSource>> = vec![
-        Arc::new(services::attestation::tinfoil_pins_view::TinfoilPinsSource::new(admin_settings)),
-        Arc::new(services::attestation::chutes_pins_view::ChutesPinsSource),
+        Arc::new(
+            services::attestation::tinfoil_pins_view::TinfoilPinsSource::new(
+                admin_settings.clone(),
+            ),
+        ),
+        Arc::new(services::attestation::chutes_pins_view::ChutesPinsSource::new(admin_settings)),
     ];
     let public_routes =
         attestation::build_public_attestation_routes(attestation_route_state, pins_sources);

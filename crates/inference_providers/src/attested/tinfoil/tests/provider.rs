@@ -7,6 +7,7 @@ use super::*;
 fn provider_with_timeout(e: &Env, secs: i64) -> Provider {
     let cfg = Config::new("tk_test_key".into(), secs);
     Provider::new(e.session.clone(), &cfg, SLUG.into(), CANON.into())
+        .with_project(Some(PROJECT.into()))
 }
 
 async fn rotate_to_unattested_cert(e: &Env) {
@@ -246,7 +247,7 @@ async fn oversized_models_document_is_rejected_without_failing_the_verify() {
     *e.server.models_body.lock().unwrap() =
         Some(vec![b' '; super::super::session::MAX_DOC_BYTES + 1]);
     e.session.verify_now().await.unwrap();
-    assert!(e.session.model_status(SLUG).is_ok());
+    assert!(e.session.model_status(SLUG, Some(PROJECT)).is_ok());
     assert_eq!(e.session.published_context_window(SLUG), None);
 }
 
@@ -387,7 +388,7 @@ async fn proxy_reread_fetch_failure_escalates_to_full_verify_and_fails_closed() 
         e.session.fingerprint_state(),
         FingerprintState::Blocked
     ));
-    assert!(e.session.model_status(SLUG).is_err());
+    assert!(e.session.model_status(SLUG, Some(PROJECT)).is_err());
     assert_eq!(
         e.session.last_verify_error(),
         Some(TinfoilVerifyError::Fetch)
@@ -397,10 +398,10 @@ async fn proxy_reread_fetch_failure_escalates_to_full_verify_and_fails_closed() 
 #[tokio::test]
 async fn reread_proxy_when_unverified_runs_full_verify() {
     let e = env().await;
-    assert!(e.session.model_status(SLUG).is_err());
+    assert!(e.session.model_status(SLUG, Some(PROJECT)).is_err());
     e.session.reread_proxy().await;
     assert_eq!(e.verifier.router_calls.load(Ordering::SeqCst), 1);
-    assert!(e.session.model_status(SLUG).is_ok());
+    assert!(e.session.model_status(SLUG, Some(PROJECT)).is_ok());
 }
 
 #[tokio::test]
@@ -409,8 +410,10 @@ async fn declared_ctx_above_the_published_window_fails_closed() {
     // Registered while unverified: the provider exists, the check applies later.
     let cfg = Config::new("tk_test_key".into(), 5);
     let over = Provider::new(e.session.clone(), &cfg, SLUG.into(), CANON.into())
+        .with_project(Some(PROJECT.into()))
         .with_declared_ctx(200_000);
     let fits = Provider::new(e.session.clone(), &cfg, SLUG.into(), CANON.into())
+        .with_project(Some(PROJECT.into()))
         .with_declared_ctx(131_072);
     let msg = expect_http(
         over.chat_completion(params(false, None), "h".into()).await,
@@ -446,6 +449,7 @@ async fn failed_models_fetch_on_reverify_keeps_the_last_published_window() {
     let e = env().await;
     let cfg = Config::new("tk_test_key".into(), 5);
     let over = Provider::new(e.session.clone(), &cfg, SLUG.into(), CANON.into())
+        .with_project(Some(PROJECT.into()))
         .with_declared_ctx(200_000);
     e.session.verify_now().await.unwrap();
     let published = e.session.published_context_window(SLUG).unwrap();
@@ -476,6 +480,7 @@ async fn unknown_published_window_leaves_the_declared_ctx_standing() {
     e.session.verify_now().await.unwrap();
     let cfg = Config::new("tk_test_key".into(), 5);
     Provider::new(e.session.clone(), &cfg, SLUG.into(), CANON.into())
+        .with_project(Some(PROJECT.into()))
         .with_declared_ctx(200_000)
         .chat_completion(params(false, None), "h".into())
         .await
@@ -545,7 +550,7 @@ async fn trust_version_change_triggers_router_reverify() {
     session.verify_now().await.unwrap();
     assert_eq!(
         session.verified_router_source(),
-        Some(PinSource::Compiled),
+        Some(PinSource::SigstoreAtc),
         "a verified router exposes its trust source"
     );
     tokio::time::pause();

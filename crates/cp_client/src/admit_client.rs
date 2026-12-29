@@ -53,7 +53,7 @@ pub struct AdmitCall<'a> {
     /// The output cap the caller asked for.
     pub max_tokens: Option<u32>,
     /// The tokens the request needs from the model's context window, estimated from the body;
-    /// admission decides the long-context limit with it.
+    /// admission decides the context limit with it.
     pub input_tokens_est: Option<u64>,
 }
 
@@ -64,28 +64,12 @@ pub enum AdmitOutcome {
     Allowed {
         allowed: Box<AdmitAllowed>,
         contract_version: Option<u32>,
-        /// Whether the request may be served from a long-context tier ([`AdmitExtras`]).
-        long_context_allowed: bool,
     },
     /// A coded denial other than `admission_unavailable`, with the status it came with.
     Denied {
         denial: Box<AdmitDenied>,
         status: StatusCode,
     },
-}
-
-/// Fields of the 200 body that cloud-api reads next to [`AdmitAllowed`] and that the events
-/// crate does not define. They are decoded from the same body by a second, separate pass,
-/// so `AdmitAllowed` (with its own route decoding) is not wrapped or flattened.
-#[derive(serde::Deserialize)]
-struct AdmitExtras {
-    /// Whether the platform lets this request be served from a long-context tier of the
-    /// model: `false` when the organization's long-context limit rules it out. It decides
-    /// the request's policy, so the pool drops the long-context tier before routing. Absent
-    /// or `null` means `true` (no restriction): a platform that does not send the field, before
-    /// a rollout or after a rollback, must not shut every organization out of that tier.
-    #[serde(default)]
-    long_context_allowed: Option<bool>,
 }
 
 /// Why no decision is available. Never carries anything from the request or the answer.
@@ -285,15 +269,9 @@ fn classify(response: &CpResponse, request_id: Uuid) -> Attempt {
         if !allowed.route_is_consistent() {
             return Attempt::Unusable("inconsistent_route", Some(Box::new(allowed)));
         }
-        // A field of the wrong type is not read as absent: the answer is unusable and its
-        // grant is released.
-        let Ok(extras) = response.json::<AdmitExtras>() else {
-            return Attempt::Unusable("decode", Some(Box::new(allowed)));
-        };
         return Attempt::Decided(AdmitOutcome::Allowed {
             allowed: Box::new(allowed),
             contract_version: response.contract_version,
-            long_context_allowed: extras.long_context_allowed.unwrap_or(true),
         });
     }
     match response.json::<AdmitDenied>() {

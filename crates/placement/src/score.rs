@@ -12,19 +12,11 @@ use crate::frame::Load;
 use crate::snapshot::{ReplicaView, RoutedCounts};
 
 /// A replica's prefill backlog in tokens: the reported
-/// `prefill_backlog_tokens`. The one value both the score and the heavy lane
+/// `prefill_backlog_tokens`. The one value both the score and the lane
 /// read. A replica that omits it never reaches either: `Rule::Capacity`
 /// excludes it, so a missing backlog is never read as an empty one.
 pub fn effective_backlog(load: &Load) -> u64 {
     load.prefill_backlog_tokens.unwrap_or(0)
-}
-
-/// Whether a replica's load is *known* to be zero: `running`, `queued` and
-/// `prefill_backlog_tokens` all reported, and all 0. A missing field is not
-/// evidence of idleness, so it never qualifies (see `policy::lane_admits`'s
-/// idle waiver).
-pub fn known_idle(load: &Load) -> bool {
-    load.running == Some(0) && load.queued == Some(0) && load.prefill_backlog_tokens == Some(0)
 }
 
 /// Requests/tokens not yet reflected in a replica's own reported load: the
@@ -198,11 +190,11 @@ mod tests {
         light_running.state.load.running = Some(10);
         light_running.state.load.queued = Some(0);
 
-        let mut heavy_backlog = light_running.clone();
-        heavy_backlog.state.load.prefill_backlog_tokens = Some(40_000);
+        let mut loaded = light_running.clone();
+        loaded.state.load.prefill_backlog_tokens = Some(40_000);
 
         let low = replica_score(&light_running, Pending::default(), 1.0);
-        let high = replica_score(&heavy_backlog, Pending::default(), 1.0);
+        let high = replica_score(&loaded, Pending::default(), 1.0);
         assert!((low - 0.25).abs() < 1e-9, "low={low}");
         assert!((high - 2.75).abs() < 1e-9, "high={high}");
         assert!(
@@ -416,19 +408,5 @@ mod tests {
         load.queued = Some(3);
         load.prefill_backlog_tokens = None;
         assert_eq!(effective_backlog(&load), 0);
-    }
-
-    #[test]
-    fn missing_backlog_is_never_known_idle() {
-        let mut load = view_ready().state.load;
-        assert!(known_idle(&load));
-        load.prefill_backlog_tokens = None;
-        assert!(!known_idle(&load));
-        load.prefill_backlog_tokens = Some(0);
-        load.queued = None;
-        assert!(!known_idle(&load));
-        load.queued = Some(0);
-        load.running = None;
-        assert!(!known_idle(&load));
     }
 }

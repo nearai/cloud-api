@@ -203,14 +203,20 @@ pub struct Provider {
 enum Verification {
     #[default]
     Empty,
-    Success(std::time::Instant, verifier_port::VerifiedInstanceInfo),
+    /// The verdict, with the pins generation read before it was computed.
+    Success(std::time::Instant, u64, verifier_port::VerifiedInstanceInfo),
     // Only reachable by callers already holding a detached slot.
     RateLimited(CompletionError),
 }
 impl Verification {
-    fn fresh(&self) -> Option<&verifier_port::VerifiedInstanceInfo> {
+    /// The verdict, if it is young enough and was reached under the pins generation `current`.
+    fn fresh(&self, current: u64) -> Option<&verifier_port::VerifiedInstanceInfo> {
         match self {
-            Self::Success(start, info) if start.elapsed() < VERIFICATION_TTL => Some(info),
+            Self::Success(start, generation, info)
+                if *generation == current && start.elapsed() < VERIFICATION_TTL =>
+            {
+                Some(info)
+            }
             _ => None,
         }
     }
@@ -612,6 +618,9 @@ impl Provider {
         let mut last_err_retryable = false;
         for off in 0..n {
             let inst = candidates[(start + off) % n];
+            // Read before verifying: a verdict is stored under the generation it started
+            // with, so one reached under older pins can never look current.
+            let generation = self.verifier.pins_generation();
             let e2e_pubkey = inst.e2e_pubkey.trim();
             let key = (inst.instance_id.clone(), e2e_pubkey.to_owned());
             let slot = {
@@ -622,7 +631,9 @@ impl Provider {
                     entries.retain(|_, slot| {
                         // Keep in-flight verifications and waiters attached to the same slot.
                         Arc::strong_count(slot) > 1
-                            || slot.try_lock().is_ok_and(|value| value.fresh().is_some())
+                            || slot
+                                .try_lock()
+                                .is_ok_and(|value| value.fresh(generation).is_some())
                     });
                     entries.entry(key.clone()).or_default().clone()
                 }
@@ -631,7 +642,7 @@ impl Provider {
             if let Verification::RateLimited(error) = &*verified {
                 return Err(error.clone());
             }
-            let info = if let Some(info) = verified.fresh() {
+            let info = if let Some(info) = verified.fresh(generation) {
                 info.clone()
             } else {
                 let (started, boot_nonce, response) = match &fresh_evidence {
@@ -682,7 +693,7 @@ impl Provider {
                     .await
                 {
                     Ok(info) => {
-                        *verified = Verification::Success(*started, info.clone());
+                        *verified = Verification::Success(*started, generation, info.clone());
                         info
                     }
                     Err(e) => {
@@ -2151,6 +2162,10 @@ mod tests {
 
     #[async_trait]
     impl ChutesInstanceVerifier for StubVerifier {
+        fn pins_generation(&self) -> u64 {
+            0
+        }
+
         async fn attest_instance(
             &self,
             _evidence: &InstanceEvidence,

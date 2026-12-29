@@ -42,6 +42,7 @@ use inference_providers::attested::chutes::verifier_port::{
 
 use inference_providers::attested::chutes::measurements::REGISTER_LEN;
 
+use super::attested_pins::AttestedPinsHandle;
 use super::measurement::MeasurementPolicy;
 use super::verification::{AttestationVerificationError, AttestationVerifier};
 
@@ -109,15 +110,16 @@ pub struct ChutesVerifiedInstance {
 /// register-pin [`ChutesMeasurementPolicy`].
 pub struct ChutesBackendVerifier {
     inner: AttestationVerifier,
-    measurement_policy: ChutesMeasurementPolicy,
+    /// The served pins; read on every verification, so a revocation applies at once.
+    pins: AttestedPinsHandle,
 }
 
 impl ChutesBackendVerifier {
-    /// Build a verifier from a vetted golden-measurement snapshot.
-    pub fn new(measurement_policy: ChutesMeasurementPolicy, pccs_url: Option<String>) -> Self {
+    /// Build a verifier that reads the current served pins on each verification.
+    pub fn new(pins: AttestedPinsHandle, pccs_url: Option<String>) -> Self {
         Self {
             inner: shared_stage_verifier(pccs_url),
-            measurement_policy,
+            pins,
         }
     }
 
@@ -140,15 +142,18 @@ impl ChutesBackendVerifier {
         chute_id: &str,
         config_id: Option<&str>,
     ) -> Result<ChutesVerifiedInstance, ChutesVerifyError> {
-        // Fail-closed up front: refuse if no golden measurements are configured.
-        self.measurement_policy.assert_enforceable()?;
+        // One read of the pins serves the whole verification. Fail-closed up front: refuse
+        // if no golden measurements are configured (before the first load, or all revoked).
+        let pins = self.pins.load_full();
+        let measurement_policy = &pins.value.chutes_policy;
+        measurement_policy.assert_enforceable()?;
 
         // 1. DCAP quote.
         let q = verify_quote(&self.inner, evidence).await?;
 
         // 2-3. Pin, then binding, then what goes to NVIDIA.
         let (measurement_config, gpu) = bind_quote(
-            &self.measurement_policy,
+            measurement_policy,
             &q,
             evidence,
             boot_nonce,
@@ -297,6 +302,10 @@ pub(super) async fn verify_gpu(
 /// and flattens the typed error to a safe string (no secrets/plaintext).
 #[async_trait::async_trait]
 impl ChutesInstanceVerifier for ChutesBackendVerifier {
+    fn pins_generation(&self) -> u64 {
+        self.pins.load().version
+    }
+
     async fn attest_instance(
         &self,
         evidence: &InstanceEvidence,
@@ -319,38 +328,10 @@ impl ChutesInstanceVerifier for ChutesBackendVerifier {
     }
 }
 
-/// The vetted snapshot of Chutes' golden measurements, compiled in from
-/// `chutes_golden_measurements.json` (see [`super::chutes_pins`]).
-///
-/// Within one software release the hardware rows share MRTD (firmware), RTMR1
-/// (kernel), RTMR2 (cmdline/initrd) and the runtime RTMR3 (running app/IMA
-/// layer); they differ only in RTMR0, the per-hardware VM-config register. A
-/// different release is a distinct identity and its own family.
-///
-/// Resync rule (since #1192): a row is pinned only if it is published at
-/// `GET https://api.chutes.ai/servers/tee/measurements` **and** a quote that
-/// passed the Intel signature chain, TCB floor, debug-bit check, report_data
-/// bindings and NVIDIA NRAS showed the same five registers. The daily
-/// `chutes-measurements-sync` workflow applies this rule and opens a PR; a
-/// person reviews and merges it. The feed is unsigned, so being published is
-/// never enough on its own. Rows are never removed automatically, and a row
-/// whose runtime RTMR3 is all zeros (app unmeasured, v1.0–v1.2) is never
-/// pinned.
-///
-/// Cost of this rule: a published row that no verified quote has shown yet
-/// fails closed until it is pinned and released.
-///
-/// History: #849, #865 and #918 pinned full published families; #1192
-/// switched to live-observed rows only and added v1.4.0 / v1.4.1.
-///
-/// Errors only if the compiled-in file does not parse (CI rules this out).
-pub fn vetted_golden_measurements() -> Result<ChutesMeasurementPolicy, serde_json::Error> {
-    Ok(super::chutes_pins::PinsFile::compiled()?.to_policy())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use inference_providers::attested::chutes::measurements::ChutesMeasurementPolicy;
     use inference_providers::attested::chutes::measurements::ExpectedMeasurement;
 
     fn dummy_evidence(quote: &str) -> InstanceEvidence {
@@ -361,6 +342,24 @@ mod tests {
             certificate: "Y2VydA==".to_string(),
             ..Default::default()
         }
+    }
+
+    fn served_policy() -> ChutesMeasurementPolicy {
+        crate::attestation::attested_pins::fixture::served_pins()
+            .chutes
+            .to_policy()
+    }
+
+    fn verifier_with(chutes_policy: ChutesMeasurementPolicy) -> ChutesBackendVerifier {
+        let pins = crate::attestation::attested_pins::empty_pins_handle();
+        pins.store(std::sync::Arc::new(crate::admin_settings::Versioned {
+            version: 1,
+            value: crate::attestation::attested_pins::PinsSnapshot {
+                chutes_policy,
+                ..Default::default()
+            },
+        }));
+        ChutesBackendVerifier::new(pins, None)
     }
 
     fn glm_policy() -> ChutesMeasurementPolicy {
@@ -379,7 +378,7 @@ mod tests {
     #[tokio::test]
     async fn empty_measurement_policy_fails_closed_before_network() {
         // No golden values configured -> reject immediately, never touching DCAP.
-        let v = ChutesBackendVerifier::new(ChutesMeasurementPolicy::new(vec![]), None);
+        let v = verifier_with(ChutesMeasurementPolicy::new(vec![]));
         let err = v
             .verify_instance(
                 &dummy_evidence("BAACAIE="),
@@ -397,7 +396,7 @@ mod tests {
     async fn port_attest_instance_maps_error_to_string() {
         // Through the dependency-inversion port, a fail-closed rejection surfaces
         // as an Err(String) (no panic, no secrets) — the provider treats it fatal.
-        let v = ChutesBackendVerifier::new(ChutesMeasurementPolicy::new(vec![]), None);
+        let v = verifier_with(ChutesMeasurementPolicy::new(vec![]));
         let err = ChutesInstanceVerifier::attest_instance(
             &v,
             &dummy_evidence("BAACAIE="),
@@ -430,7 +429,7 @@ mod tests {
 
     #[tokio::test]
     async fn verify_instance_still_rejects_empty_policy_first() {
-        let v = ChutesBackendVerifier::new(ChutesMeasurementPolicy::new(vec![]), None);
+        let v = verifier_with(ChutesMeasurementPolicy::new(vec![]));
         let err = v
             .verify_instance(
                 &dummy_evidence("!!! not base64 !!!"),
@@ -449,7 +448,7 @@ mod tests {
     async fn malformed_quote_fails_in_transform_before_network() {
         // Past the policy guard, a non-base64 quote fails in the transform
         // (still before any DCAP network call).
-        let v = ChutesBackendVerifier::new(glm_policy(), None);
+        let v = verifier_with(glm_policy());
         let err = v
             .verify_instance(
                 &dummy_evidence("!!! not base64 !!!"),
@@ -622,7 +621,7 @@ mod tests {
         // Accept the v1.3.0 software identity on `rtmr0`, asserting the matched
         // row is `name`. Drives the full register set through `verify()`.
         fn accepts(rtmr0: &str, name: &str) {
-            let policy = vetted_golden_measurements().expect("compiled pins parse");
+            let policy = served_policy();
             let matched = policy
                 .verify(
                     &reg(MRTD),
@@ -643,8 +642,7 @@ mod tests {
             // only exercised positively by the per-SKU tests below. `verify()`
             // runs `assert_enforceable()` per-request, so an InvalidGolden row
             // would otherwise only surface in production as a fail-closed reject.
-            vetted_golden_measurements()
-                .expect("compiled pins parse")
+            served_policy()
                 .assert_enforceable()
                 .expect("all pinned golden rows must be valid 48-byte hex");
         }
@@ -690,7 +688,7 @@ mod tests {
             name: &str,
             version: &str,
         ) {
-            let policy = vetted_golden_measurements().expect("compiled pins parse");
+            let policy = served_policy();
             let matched = policy
                 .verify(
                     &reg(mrtd),
@@ -895,13 +893,7 @@ mod tests {
         }
 
         fn rejects(rtmr0: &str, rtmr1: &str, rtmr2: &str, rtmr3: &str) {
-            rejects_with(
-                &vetted_golden_measurements().expect("compiled pins parse"),
-                rtmr0,
-                rtmr1,
-                rtmr2,
-                rtmr3,
-            );
+            rejects_with(&served_policy(), rtmr0, rtmr1, rtmr2, rtmr3);
         }
 
         fn rejects_with(
@@ -1005,7 +997,7 @@ mod tests {
             // final v1.3.1 family on the assumption they'd persist; Chutes instead
             // re-measured them, and never published `8xb200`@7c028a01… for the
             // final release. The stale combination must no longer verify.
-            let policy = vetted_golden_measurements().expect("compiled pins parse");
+            let policy = served_policy();
             let err = policy
                 .verify(
                     &reg(MRTD_V131),
@@ -1023,7 +1015,7 @@ mod tests {
             // The -rc1 and final v1.3.1 identities must not cross-match: an -rc1
             // boot/kernel (RTMR1/2) stapled to the final runtime RTMR3 matches no
             // single published row — partial matches are rejected (fail-closed).
-            let policy = vetted_golden_measurements().expect("compiled pins parse");
+            let policy = served_policy();
             let err = policy
                 .verify(
                     &reg(MRTD_V131),
@@ -1054,7 +1046,7 @@ mod tests {
             // — a genuine, signature-verified, nonce-bound quote — was rejected with
             // "observed measurements match no accepted Chutes config". These are its
             // live-observed registers; they must now verify.
-            let policy = vetted_golden_measurements().expect("compiled pins parse");
+            let policy = served_policy();
             let matched = policy
                 .verify(
                     &reg(MRTD),
@@ -1070,7 +1062,7 @@ mod tests {
 
         #[test]
         fn still_accepts_h200_the_original_glm_config() {
-            let policy = vetted_golden_measurements().expect("compiled pins parse");
+            let policy = served_policy();
             let matched = policy
                 .verify(
                     &reg(MRTD),
@@ -1089,7 +1081,7 @@ mod tests {
             // matches no published row — fail-closed, never a soft pass.
             let mut bogus_rtmr0 = reg(RTMR0_H200);
             bogus_rtmr0[0] ^= 0xff;
-            let policy = vetted_golden_measurements().expect("compiled pins parse");
+            let policy = served_policy();
             let err = policy
                 .verify(
                     &reg(MRTD),

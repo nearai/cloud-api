@@ -12591,7 +12591,7 @@ mod tests {
         }
     }
 
-    /// Tiered context routing: a 400 whose body says the input exceeds THIS
+    /// Context routing: a 400 whose body says the input exceeds THIS
     /// backend's context window must fall through to the next provider (a
     /// bigger-window sibling or the Chutes fallback) instead of fast-returning
     /// — an under-estimated long request self-heals. Covers both the vLLM and
@@ -12609,17 +12609,17 @@ mod tests {
             let pool = InferenceProviderPool::new(None, ExternalProvidersConfig::default());
             let model_id = "z-ai/glm-5.2".to_string();
 
-            let base = Arc::new(MockProvider::new_accept_all().with_tier(ProviderTier::Near));
-            base.set_error_override(Some(CompletionError::HttpError {
+            let small = Arc::new(MockProvider::new_accept_all().with_tier(ProviderTier::Near));
+            small.set_error_override(Some(CompletionError::HttpError {
                 status_code: 400,
                 message: message.to_string(),
                 is_external: true,
             }))
             .await;
 
-            let long = Arc::new(MockProvider::new_accept_all().with_tier(ProviderTier::Near));
-            long.when(RequestMatcher::Any)
-                .respond_with(ResponseTemplate::new("served-by-long-tier"))
+            let large = Arc::new(MockProvider::new_accept_all().with_tier(ProviderTier::Near));
+            large.when(RequestMatcher::Any)
+                .respond_with(ResponseTemplate::new("served-by-large-window"))
                 .await;
 
             {
@@ -12627,24 +12627,24 @@ mod tests {
                 m.model_to_providers.insert(
                     model_id.clone(),
                     vec![
-                        base.clone() as Arc<InferenceProviderTrait>,
-                        long.clone() as Arc<InferenceProviderTrait>,
+                        small.clone() as Arc<InferenceProviderTrait>,
+                        large.clone() as Arc<InferenceProviderTrait>,
                     ],
                 );
             }
             // The fall-through requires a sibling with a strictly larger
-            // DECLARED window — declare the two tiers' capacities.
+            // DECLARED window — declare both providers' capacities.
             {
                 let mut states = pool
                     .provider_load_state
                     .write()
                     .unwrap_or_else(|e| e.into_inner());
                 states
-                    .entry(Arc::as_ptr(&base) as *const () as usize)
+                    .entry(Arc::as_ptr(&small) as *const () as usize)
                     .or_default()
                     .max_context_tokens = Some(262_144);
                 states
-                    .entry(Arc::as_ptr(&long) as *const () as usize)
+                    .entry(Arc::as_ptr(&large) as *const () as usize)
                     .or_default()
                     .max_context_tokens = Some(1_048_576);
             }
@@ -12657,17 +12657,17 @@ mod tests {
                 });
             let body = String::from_utf8_lossy(&resp.raw_bytes);
             assert!(
-                body.contains("served-by-long-tier"),
+                body.contains("served-by-large-window"),
                 "response must come from the bigger-window sibling, got: {body}"
             );
-            // Not a health signal: the base fleet's failure counter must not move.
+            // Not a health signal: the smaller-window provider's failure counter must not move.
             let counts = pool
                 .provider_failure_counts
                 .read()
                 .unwrap_or_else(|e| e.into_inner());
-            let base_ptr = Arc::as_ptr(&base) as *const () as usize;
+            let small_ptr = Arc::as_ptr(&small) as *const () as usize;
             assert_eq!(
-                counts.get(&base_ptr).copied().unwrap_or(0),
+                counts.get(&small_ptr).copied().unwrap_or(0),
                 0,
                 "context-length 400 must not bump the failure counter"
             );
@@ -12728,12 +12728,13 @@ mod tests {
         );
     }
 
-    /// A context-length 400 falling through from the (too-small) base fleet
-    /// must not clobber an earlier RETRYABLE error from the capable tier: a
-    /// long request whose 1M tier 503s (queue full) and whose base fleet then
-    /// 400s must terminate with the retryable 503 — the request is genuinely
-    /// servable once the long tier drains — not a misleading "maximum context
-    /// length" client error that would stop the caller from retrying.
+    /// A context-length 400 falling through from the smaller-window provider
+    /// must not clobber an earlier RETRYABLE error from the capable one: a
+    /// long request whose larger-window provider 503s (queue full) and whose
+    /// smaller-window one then 400s must terminate with the retryable 503 —
+    /// the request is genuinely servable once the larger one drains — not a
+    /// misleading "maximum context length" client error that would stop the
+    /// caller from retrying.
     #[tokio::test]
     async fn context_400_fall_through_does_not_clobber_retryable_error() {
         use inference_providers::mock::MockProvider;
@@ -12742,28 +12743,30 @@ mod tests {
         let pool = InferenceProviderPool::new(None, ExternalProvidersConfig::default());
         let model_id = "z-ai/glm-5.2".to_string();
 
-        let long = Arc::new(MockProvider::new_accept_all().with_tier(ProviderTier::Near));
-        long.set_error_override(Some(CompletionError::HttpError {
-            status_code: 503,
-            message: "queue full".to_string(),
-            is_external: true,
-        }))
-        .await;
-        let base = Arc::new(MockProvider::new_accept_all().with_tier(ProviderTier::Near));
-        base.set_error_override(Some(CompletionError::HttpError {
-            status_code: 400,
-            message: "This model's maximum context length is 262144 tokens.".to_string(),
-            is_external: true,
-        }))
-        .await;
+        let large = Arc::new(MockProvider::new_accept_all().with_tier(ProviderTier::Near));
+        large
+            .set_error_override(Some(CompletionError::HttpError {
+                status_code: 503,
+                message: "queue full".to_string(),
+                is_external: true,
+            }))
+            .await;
+        let small = Arc::new(MockProvider::new_accept_all().with_tier(ProviderTier::Near));
+        small
+            .set_error_override(Some(CompletionError::HttpError {
+                status_code: 400,
+                message: "This model's maximum context length is 262144 tokens.".to_string(),
+                is_external: true,
+            }))
+            .await;
 
         {
             let mut m = pool.provider_mappings.write().await;
             m.model_to_providers.insert(
                 model_id.clone(),
                 vec![
-                    base.clone() as Arc<InferenceProviderTrait>,
-                    long.clone() as Arc<InferenceProviderTrait>,
+                    small.clone() as Arc<InferenceProviderTrait>,
+                    large.clone() as Arc<InferenceProviderTrait>,
                 ],
             );
         }
@@ -12773,17 +12776,17 @@ mod tests {
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
             states
-                .entry(Arc::as_ptr(&base) as *const () as usize)
+                .entry(Arc::as_ptr(&small) as *const () as usize)
                 .or_default()
                 .max_context_tokens = Some(262_144);
             states
-                .entry(Arc::as_ptr(&long) as *const () as usize)
+                .entry(Arc::as_ptr(&large) as *const () as usize)
                 .or_default()
                 .max_context_tokens = Some(1_048_576);
         }
 
         // ~1.2MB of text → the internally-computed requirement (~360k) puts
-        // the request in the long tier: order [long(503), base(400)].
+        // the larger-window provider first: order [large(503), small(400)].
         let mut params = fallback_params(&model_id);
         params.messages[0].content = Some(serde_json::Value::String("a".repeat(1_200_000)));
 
@@ -12792,22 +12795,22 @@ mod tests {
             .await
             .expect_err("both providers fail");
         assert!(
-            base.last_chat_params().await.is_some(),
-            "base must have been tried via the fall-through"
+            small.last_chat_params().await.is_some(),
+            "the smaller-window provider must have been tried via the fall-through"
         );
         match err {
             CompletionError::HttpError { status_code, .. } => assert_eq!(
                 status_code, 503,
-                "the capable tier's retryable 503 must be the terminal error, not the base 400"
+                "the retryable 503 must be the terminal error, not the smaller-window 400"
             ),
-            other => panic!("expected the long tier's HttpError(503), got: {other}"),
+            other => panic!("expected the larger-window provider's HttpError(503), got: {other}"),
         }
     }
 
     /// The requirement refinement only activates for models whose providers
     /// declare ≥2 distinct capacities — for every other model the hint is
     /// left exactly as the caller set it (byte-identical routing). For
-    /// multi-tier models the hint becomes
+    /// multi-capacity models the hint becomes
     /// ceil(countable × safety_factor) + overhead (never `max_tokens`),
     /// computed from the request itself (whatever the incoming hint was).
     #[tokio::test]
@@ -12818,14 +12821,14 @@ mod tests {
         let pool = InferenceProviderPool::new(None, ExternalProvidersConfig::default());
         let model = "z-ai/glm-5.2".to_string();
 
-        let base: Arc<InferenceProviderTrait> =
+        let small: Arc<InferenceProviderTrait> =
             Arc::new(MockProvider::new().with_tier(ProviderTier::Near));
-        let long: Arc<InferenceProviderTrait> =
+        let large: Arc<InferenceProviderTrait> =
             Arc::new(MockProvider::new().with_tier(ProviderTier::Near));
         {
             let mut m = pool.provider_mappings.write().await;
             m.model_to_providers
-                .insert(model.clone(), vec![base.clone(), long.clone()]);
+                .insert(model.clone(), vec![small.clone(), large.clone()]);
         }
 
         // 400k bytes of text → countable = 100_000 tokens; 1 message → 4
@@ -12841,7 +12844,7 @@ mod tests {
                 .provider_load_state
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
-            for p in [&base, &long] {
+            for p in [&small, &large] {
                 states
                     .entry(Arc::as_ptr(p) as *const () as usize)
                     .or_default()
@@ -12863,7 +12866,7 @@ mod tests {
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
             states
-                .entry(Arc::as_ptr(&long) as *const () as usize)
+                .entry(Arc::as_ptr(&large) as *const () as usize)
                 .or_default()
                 .max_context_tokens = Some(1_048_576);
         }
@@ -13211,12 +13214,12 @@ mod tests {
     }
 
     /// Output length never enters routing: a short prompt with a huge
-    /// `max_tokens` keeps its prompt-only estimate and stays on the base tier.
+    /// `max_tokens` keeps its prompt-only estimate and stays on the smaller window.
     #[tokio::test]
-    async fn max_tokens_does_not_change_tier() {
+    async fn max_tokens_does_not_change_provider_order() {
         let model = "z-ai/glm-5.3-flash";
         let (pool, providers) = capacity_pool(model, &[100_000, 1_048_576]).await;
-        let (base, long) = (&providers[0], &providers[1]);
+        let (small, large) = (&providers[0], &providers[1]);
 
         let mut params = sized_params(model, 4_000);
         params.max_tokens = Some(900_000);
@@ -13233,17 +13236,17 @@ mod tests {
             .await
             .expect("served");
         assert!(
-            base.last_chat_params().await.is_some(),
-            "a short prompt sorts base first"
+            small.last_chat_params().await.is_some(),
+            "a short prompt sorts the smaller window first"
         );
         assert!(
-            long.last_chat_params().await.is_none(),
-            "max_tokens must not push a short prompt to the long tier"
+            large.last_chat_params().await.is_none(),
+            "max_tokens must not push a short prompt to the larger window"
         );
     }
 
     /// Routing never asks a backend for a token count (the trait has no such
-    /// method): a prompt right at the base capacity is sized by the byte
+    /// method): a prompt right at the smaller capacity is sized by the byte
     /// estimate alone, with no band or factor switch around the boundary.
     #[tokio::test]
     async fn routing_never_calls_count_tokens() {

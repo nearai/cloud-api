@@ -187,7 +187,10 @@ async fn model_flow_fails_closed_on_incompatible_provider_evidence() -> TestResu
         .expect_err("incompatible evidence must fail");
 
     // Then: the service returns an explicit evidence/provider error and does not attest misleading tokens.
-    assert!(matches!(error, AttestationError::ItaInvalidEvidence { .. }));
+    assert!(matches!(
+        error,
+        AttestationError::ItaUnsupportedProviderEvidence
+    ));
     assert_eq!(server.requests().len(), 1);
     Ok(())
 }
@@ -358,4 +361,92 @@ fn expected_ita_report_data(runtime_data: &[u8]) -> Vec<u8> {
     hasher.update(b"verifier-valueiat-bytes");
     hasher.update(runtime_data);
     hasher.finalize().to_vec()
+}
+
+const NONCE_BODY: &str =
+    r#"{"val":"dmVyaWZpZXItdmFsdWU=","iat":"aWF0LWJ5dGVz","signature":"dmVyaWZpZXItc2lnbmF0dXJl"}"#;
+
+async fn error_for_verifier_400(
+    steps: Vec<FakeStep>,
+    query: ItaTokenQuery,
+) -> Result<AttestationError, Box<dyn std::error::Error>> {
+    let server = FakeIta::start(steps).await?;
+    let service =
+        service_for_fake_ita(&server, 0, RecordingGatewayQuoteCollector::default(), None)?;
+    Ok(service
+        .get_ita_attestation_token(query)
+        .await
+        .expect_err("a verifier 400 must fail"))
+}
+
+#[tokio::test]
+async fn attest_400_blames_the_caller_only_when_the_caller_sent_policy() -> TestResult {
+    let attest_400 = || {
+        vec![
+            FakeStep::json(200, NONCE_BODY),
+            FakeStep::json(400, r#"{"message":"bad request"}"#),
+        ]
+    };
+
+    let without_policy = error_for_verifier_400(attest_400(), query(None)).await?;
+    assert!(
+        matches!(without_policy, AttestationError::ItaInvalidEvidence { .. }),
+        "{without_policy:?}"
+    );
+
+    for policy in [
+        ItaTokenQuery {
+            policy_must_match: Some(false),
+            ..query(None)
+        },
+        ItaTokenQuery {
+            token_signing_alg: Some(config::ItaTokenSigningAlg::Rs256),
+            ..query(None)
+        },
+    ] {
+        let with_policy = error_for_verifier_400(attest_400(), policy).await?;
+        assert!(
+            matches!(with_policy, AttestationError::ItaRequestRejected { .. }),
+            "{with_policy:?}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn nonce_400_is_never_blamed_on_the_caller() -> TestResult {
+    let policy = ItaTokenQuery {
+        policy_must_match: Some(true),
+        ..query(None)
+    };
+    let error = error_for_verifier_400(vec![FakeStep::json(400, "{}")], policy).await?;
+    assert!(
+        matches!(error, AttestationError::ItaBadUpstream { .. }),
+        "{error:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn provider_errors_keep_their_kind_through_the_service_error() {
+    use inference_providers::models::AttestationError as Provider;
+
+    assert!(matches!(
+        AttestationError::from(Provider::SigningAddressNotFound("0xabc".into())),
+        AttestationError::SigningAddressNotFound(address) if address == "0xabc"
+    ));
+    assert!(matches!(
+        AttestationError::from(Provider::ProviderNotFound("m".into())),
+        AttestationError::NoProviderForModel(model) if model == "m"
+    ));
+    for other in [
+        Provider::FetchError("x".into()),
+        Provider::InvalidResponse("x".into()),
+        Provider::Unknown("x".into()),
+    ] {
+        assert!(matches!(
+            AttestationError::from(other),
+            AttestationError::ProviderError(_)
+        ));
+    }
 }

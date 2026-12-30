@@ -561,17 +561,13 @@ impl InferenceProvider for ExternalProvider {
     /// Get attestation report - not supported for external providers
     async fn get_attestation_report(
         &self,
-        _model: String,
+        model: String,
         _signing_algo: Option<String>,
         _nonce: Option<String>,
         _signing_address: Option<String>,
         _include_tls_fingerprint: bool,
     ) -> Result<serde_json::Map<String, serde_json::Value>, AttestationError> {
-        Err(AttestationError::FetchError(
-            "TEE attestation is not supported for external providers. \
-             External providers run outside of our Trusted Execution Environment."
-                .to_string(),
-        ))
+        Err(AttestationError::NotSupported(model))
     }
 
     /// Image generation via external provider
@@ -1189,11 +1185,8 @@ mod tests {
 
         assert!(result.is_err());
         match result {
-            Err(AttestationError::FetchError(msg)) => {
-                assert!(msg.contains("TEE attestation is not supported"));
-                assert!(msg.contains("external providers"));
-            }
-            _ => panic!("Expected AttestationError::FetchError"),
+            Err(AttestationError::NotSupported(model)) => assert_eq!(model, "gpt-4"),
+            _ => panic!("Expected AttestationError::NotSupported"),
         }
     }
 

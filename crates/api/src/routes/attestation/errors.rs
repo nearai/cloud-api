@@ -10,7 +10,7 @@ pub(super) fn signature_error_response(
 ) -> (StatusCode, ResponseJson<ErrorResponse>) {
     let message = error.to_string();
     match &error {
-        AttestationError::SignatureNotFound(_) => {
+        AttestationError::SignatureNotFound(_) | AttestationError::SigningAddressNotFound(_) => {
             error_response(StatusCode::NOT_FOUND, message, "not_found_error", None)
         }
         AttestationError::InvalidParameter(detail) => error_response(
@@ -27,6 +27,8 @@ pub(super) fn signature_error_response(
             None,
         ),
         AttestationError::ProviderError(_)
+        | AttestationError::NoProviderForModel(_)
+        | AttestationError::AttestationNotSupported(_)
         | AttestationError::RepositoryError(_)
         | AttestationError::InternalError(_)
         | AttestationError::ItaUnavailable { .. }
@@ -34,6 +36,8 @@ pub(super) fn signature_error_response(
         | AttestationError::ItaTimeout
         | AttestationError::ItaBadUpstream { .. }
         | AttestationError::ItaInvalidEvidence { .. }
+        | AttestationError::ItaUnsupportedProviderEvidence
+        | AttestationError::ItaRequestRejected { .. }
         | AttestationError::OwnerConflict
         | AttestationError::StreamDisconnected => error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -62,13 +66,21 @@ pub(super) fn attestation_report_error_response(
             "invalid_request_error",
             None,
         ),
-        AttestationError::ProviderError(_) => error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
+        AttestationError::AttestationNotSupported(_) => error_response(
+            StatusCode::BAD_REQUEST,
             message,
-            "provider_error",
-            None,
+            "invalid_request_error",
+            Some("model"),
         ),
-        AttestationError::SignatureNotFound(_) => {
+        AttestationError::ProviderError(_) | AttestationError::NoProviderForModel(_) => {
+            error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                message,
+                "provider_error",
+                None,
+            )
+        }
+        AttestationError::SignatureNotFound(_) | AttestationError::SigningAddressNotFound(_) => {
             error_response(StatusCode::NOT_FOUND, message, "not_found_error", None)
         }
         AttestationError::RepositoryError(_)
@@ -78,6 +90,8 @@ pub(super) fn attestation_report_error_response(
         | AttestationError::ItaTimeout
         | AttestationError::ItaBadUpstream { .. }
         | AttestationError::ItaInvalidEvidence { .. }
+        | AttestationError::ItaUnsupportedProviderEvidence
+        | AttestationError::ItaRequestRejected { .. }
         | AttestationError::OwnerConflict
         | AttestationError::StreamDisconnected => error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -106,14 +120,33 @@ pub(super) fn ita_token_error_response(error: AttestationError) -> Response {
             "invalid_request_error",
             None,
         )),
-        AttestationError::ProviderError(_) | AttestationError::ItaInvalidEvidence { .. } => {
+        AttestationError::AttestationNotSupported(_) => error_tuple_into_response(error_response(
+            StatusCode::BAD_REQUEST,
+            message,
+            "invalid_request_error",
+            Some("model"),
+        )),
+        AttestationError::ItaUnsupportedProviderEvidence
+        | AttestationError::ItaRequestRejected { .. } => error_tuple_into_response(error_response(
+            StatusCode::BAD_REQUEST,
+            message,
+            "invalid_request_error",
+            None,
+        )),
+        AttestationError::ProviderError(_) | AttestationError::NoProviderForModel(_) => {
             error_tuple_into_response(error_response(
-                StatusCode::BAD_REQUEST,
+                StatusCode::SERVICE_UNAVAILABLE,
                 message,
-                "invalid_request_error",
+                "service_unavailable",
                 None,
             ))
         }
+        AttestationError::ItaInvalidEvidence { .. } => error_tuple_into_response(error_response(
+            StatusCode::BAD_GATEWAY,
+            message,
+            "bad_gateway",
+            None,
+        )),
         AttestationError::ItaRateLimited { retry_after } => {
             let mut response = error_tuple_into_response(error_response(
                 StatusCode::TOO_MANY_REQUESTS,
@@ -148,12 +181,14 @@ pub(super) fn ita_token_error_response(error: AttestationError) -> Response {
             "timeout_error",
             None,
         )),
-        AttestationError::SignatureNotFound(_) => error_tuple_into_response(error_response(
-            StatusCode::NOT_FOUND,
-            message,
-            "not_found_error",
-            None,
-        )),
+        AttestationError::SignatureNotFound(_) | AttestationError::SigningAddressNotFound(_) => {
+            error_tuple_into_response(error_response(
+                StatusCode::NOT_FOUND,
+                message,
+                "not_found_error",
+                None,
+            ))
+        }
         AttestationError::RepositoryError(_)
         | AttestationError::InternalError(_)
         | AttestationError::OwnerConflict
@@ -230,3 +265,7 @@ fn invalid_parameter_name(message: &str) -> Option<&'static str> {
         None
     }
 }
+
+#[cfg(test)]
+#[path = "errors_tests.rs"]
+mod tests;

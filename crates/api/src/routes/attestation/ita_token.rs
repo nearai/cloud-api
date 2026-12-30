@@ -32,10 +32,11 @@ use services::models::ModelCaller;
     ),
     responses(
         (status = 200, description = "ITA attestation token retrieved", body = ItaTokenResponse),
-        (status = 400, description = "Invalid parameters", body = ErrorResponse),
+        (status = 400, description = "Invalid parameters, unknown model, a model that cannot be attested, a model whose provider offers no compatible evidence, or a policy parameter the verifier refused", body = ErrorResponse),
+        (status = 404, description = "No backend serving the model has the requested signing_address", body = ErrorResponse),
         (status = 429, description = "ITA rate limit exceeded", body = ErrorResponse),
-        (status = 502, description = "Bad ITA upstream response", body = ErrorResponse),
-        (status = 503, description = "ITA attestation unavailable", body = ErrorResponse),
+        (status = 502, description = "Bad ITA upstream response, or collected evidence that cannot be used", body = ErrorResponse),
+        (status = 503, description = "ITA attestation unavailable, or no provider can attest the model", body = ErrorResponse),
         (status = 504, description = "ITA request timed out", body = ErrorResponse)
     ),
     security(()),

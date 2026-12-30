@@ -3,13 +3,13 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use uuid::Uuid;
 
-use super::client_error_mapping::map_ita_client_error;
+use super::client_error_mapping::{map_ita_client_error, ItaCall};
 use super::{
     build_gateway_attest_request, build_gateway_runtime_data, build_model_attest_request,
     build_tdx_report_data, derive_gpu_nonce, ItaAttestRequest, ItaAttestationToken,
-    ItaAttestationType, ItaGatewayEvidenceInput, ItaGatewayRuntimeDataInput, ItaGatewaySigningAlg,
-    ItaModelAliasResolved, ItaModelEvidenceInput, ItaModelToken, ItaTokenQuery, ItaTokenResponse,
-    ItaTokenType, ItaVerifierNonce,
+    ItaAttestationType, ItaEvidenceError, ItaGatewayEvidenceInput, ItaGatewayRuntimeDataInput,
+    ItaGatewaySigningAlg, ItaModelAliasResolved, ItaModelEvidenceInput, ItaModelToken,
+    ItaTokenQuery, ItaTokenResponse, ItaTokenType, ItaVerifierNonce,
 };
 use crate::{
     attestation::{
@@ -64,7 +64,7 @@ impl ModelAttestationCollector for ProviderPoolModelAttestationCollector {
             )
             .await
             .map(|report| vec![report])
-            .map_err(|e| AttestationError::ProviderError(e.to_string()))
+            .map_err(AttestationError::from)
     }
 }
 
@@ -103,10 +103,15 @@ impl AttestationService {
             None
         };
 
+        let attest_call = ItaCall::Attest {
+            caller_set_policy: query.policy_ids.is_some()
+                || query.policy_must_match.is_some()
+                || query.token_signing_alg.is_some(),
+        };
         let nonce_response = client
             .get_nonce(&Uuid::new_v4().to_string())
             .await
-            .map_err(map_ita_client_error)?;
+            .map_err(|e| map_ita_client_error(e, ItaCall::Nonce))?;
         let verifier_nonce = nonce_response.nonce;
 
         let gateway_attestation = self
@@ -131,7 +136,7 @@ impl AttestationService {
         let gateway_attest_response = client
             .attest(&Uuid::new_v4().to_string(), &gateway_request)
             .await
-            .map_err(map_ita_client_error)?;
+            .map_err(|e| map_ita_client_error(e, attest_call))?;
         let gateway = ItaAttestationToken {
             token: gateway_attest_response.token,
             token_type: ItaTokenType::Jwt,
@@ -146,7 +151,7 @@ impl AttestationService {
             let model_attest_response = client
                 .attest(&Uuid::new_v4().to_string(), &plan.attest_request)
                 .await
-                .map_err(map_ita_client_error)?;
+                .map_err(|e| map_ita_client_error(e, attest_call))?;
             models.push(ItaModelToken {
                 model: plan.canonical_model,
                 attestation: ItaAttestationToken {
@@ -275,8 +280,13 @@ fn ita_gateway_signing_algo(algo: Option<ItaGatewaySigningAlg>) -> &'static str 
     }
 }
 
-fn map_ita_evidence_error(error: impl std::fmt::Display) -> AttestationError {
-    AttestationError::ItaInvalidEvidence {
-        reason: error.to_string(),
+fn map_ita_evidence_error(error: ItaEvidenceError) -> AttestationError {
+    match error {
+        ItaEvidenceError::UnsupportedProviderEvidence => {
+            AttestationError::ItaUnsupportedProviderEvidence
+        }
+        other => AttestationError::ItaInvalidEvidence {
+            reason: other.to_string(),
+        },
     }
 }

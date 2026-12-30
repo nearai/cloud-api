@@ -3354,6 +3354,7 @@ impl InferenceProviderPool {
             AttestationError::InvalidResponse(_) => "invalid_response",
             AttestationError::SigningAddressNotFound(_) => "signing_address_not_found",
             AttestationError::ProviderNotFound(_) => "provider_not_found",
+            AttestationError::NotSupported(_) => "not_supported",
             AttestationError::Unknown(_) => "unknown",
         }
     }
@@ -4443,13 +4444,37 @@ impl InferenceProviderPool {
                         error_kind = Self::attestation_error_kind(&error),
                         "Provider returned error for ITA attestation request, trying next"
                     );
-                    last_error = Some(error);
+                    last_error = Some(Self::more_telling_attestation_error(last_error, error));
                 }
             }
         }
-        Err(last_error
-            .map(|error| AttestationError::FetchError(error.to_string()))
-            .unwrap_or_else(|| AttestationError::ProviderNotFound(model)))
+        Err(last_error.unwrap_or(AttestationError::ProviderNotFound(model)))
+    }
+
+    /// Pick the error to report when several providers were tried. A fetch
+    /// failure on our side outranks "no provider", "no such signer" and "cannot
+    /// be attested", so a later provider that merely lacks the signer or
+    /// never attests cannot hide it.
+    /// "No provider" outranks "no such signer": a provider
+    /// with nothing serving may be the one that holds the signer.
+    fn more_telling_attestation_error(
+        kept: Option<AttestationError>,
+        next: AttestationError,
+    ) -> AttestationError {
+        fn rank(error: &AttestationError) -> u8 {
+            match error {
+                AttestationError::NotSupported(_) => 0,
+                AttestationError::SigningAddressNotFound(_) => 1,
+                AttestationError::ProviderNotFound(_) => 2,
+                AttestationError::FetchError(_)
+                | AttestationError::InvalidResponse(_)
+                | AttestationError::Unknown(_) => 3,
+            }
+        }
+        match kept {
+            Some(kept) if rank(&kept) > rank(&next) => kept,
+            _ => next,
+        }
     }
 
     async fn attestation_providers_for_model(
@@ -4495,8 +4520,9 @@ impl InferenceProviderPool {
                 Ok(Some(result)) => result,
                 Ok(None) => break,
                 Err(_) => {
-                    last_error = Some(AttestationError::FetchError(
-                        "Ephemeral discovery timed out".into(),
+                    last_error = Some(Self::more_telling_attestation_error(
+                        last_error,
+                        AttestationError::FetchError("Ephemeral discovery timed out".into()),
                     ));
                     break;
                 }
@@ -4512,7 +4538,9 @@ impl InferenceProviderPool {
                         report
                     }));
                 }
-                Err(error) => last_error = Some(error),
+                Err(error) => {
+                    last_error = Some(Self::more_telling_attestation_error(last_error, error));
+                }
             }
         }
 
@@ -4653,12 +4681,10 @@ impl InferenceProviderPool {
                 error_kind = Self::attestation_error_kind(&error),
                 "Provider attestation collection failed, trying the next source"
             );
-            last_error = Some(error);
+            last_error = Some(Self::more_telling_attestation_error(last_error, error));
         }
 
-        Err(last_error
-            .map(|e| AttestationError::FetchError(e.to_string()))
-            .unwrap_or_else(|| AttestationError::ProviderNotFound(model)))
+        Err(last_error.unwrap_or(AttestationError::ProviderNotFound(model)))
     }
 
     /// Set `hints.estimated_tokens` to the prompt estimate the routing sort

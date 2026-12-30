@@ -5,7 +5,6 @@ pub mod auto_redact;
 pub mod caller_credential;
 pub mod common;
 pub mod completions;
-pub mod conversations;
 pub mod detached;
 mod key_fingerprint;
 pub use key_fingerprint::key_fingerprint;

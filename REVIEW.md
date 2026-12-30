@@ -19,7 +19,7 @@ Post nothing below Medium.
 ## Always check
 
 1. **Privacy**: every added or changed log, metric label, `Debug` output, or `#[instrument]` against `.claude/rules/privacy-logging.md`. A confirmed leak is Critical. Also check that no request or response content reaches an outbound call other than the inference provider (zero-retention section of that file), and that a new content field is in the canary test.
-2. **Tenancy and auth**: every read or write of org/workspace data is scoped to the caller; session-auth and API-key routes stay separate.
+2. **Tenancy and auth**: every read or write of org/workspace data is scoped to the caller; service-token routes (`/v1/internal/*`) and API-key routes stay separate.
 3. **Correctness**: production paths against `.claude/rules/rust-correctness.md` (panics, untrusted input, fail-closed, async, races).
 4. **Rolling deploys**: changes the previous release cannot read, per "Rolling deploys" in `.claude/rules/rust-correctness.md`.
 5. **Tests**: new risky behavior has a test that would fail if it broke, per `.claude/rules/testing.md`.

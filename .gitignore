@@ -7,7 +7,6 @@ config/examples/production.yaml
 .env
 .env.test
 !env.example
-.GIT_REV
 oci.tar
 .idea
 # Everything under .claude/ is ignored (worktrees, local settings, scratch) except the

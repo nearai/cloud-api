@@ -5,30 +5,11 @@
 # Advisories to ignore (with justification)
 ignore = [
     # rsa timing side-channel (Marvin Attack) - no fix available.
-    # We only use HS256 (HMAC) for JWT, not RSA algorithms, so this doesn't affect us.
+    # rsa appears in Cargo.lock only as an optional RustCrypto backend of dcap-qvl-webpki
+    # (via dcap-qvl). services builds dcap-qvl with the ring backend, so rsa is not
+    # compiled into any cloud-api binary; cargo-audit scans the lockfile entry.
     # https://rustsec.org/advisories/RUSTSEC-2023-0071
     "RUSTSEC-2023-0071",
-
-    # paste is unmaintained - transitive dependency from dstack-sdk -> alloy -> alloy-primitives.
-    # This is informational only (no security issue). We cannot update it directly.
-    # Tracking: waiting for upstream crates to migrate to pastey.
-    # https://rustsec.org/advisories/RUSTSEC-2024-0436
-    "RUSTSEC-2024-0436",
-
-    # derivative is unmaintained - transitive dependency from dstack-sdk -> alloy -> ruint -> ark-ff.
-    # This is informational only (no security issue). We cannot update it directly.
-    # Tracking: waiting for upstream crates to migrate to derive_more or similar.
-    # https://rustsec.org/advisories/RUSTSEC-2024-0388
-    "RUSTSEC-2024-0388",
-
-    # proc-macro-error2 is unmaintained - build-time transitive dependency from
-    # dstack-sdk -> alloy -> alloy-sol-types -> alloy-sol-macro (proc-macro).
-    # This is informational only (no security issue) and a build-time-only dep.
-    # We cannot update it directly; the original proc-macro-error is also unmaintained.
-    # Tracking: nearai/cloud-api#732 - waiting for alloy-sol-macro to migrate away.
-    # https://rustsec.org/advisories/RUSTSEC-2026-0173
-    "RUSTSEC-2026-0173",
-
 ]
 
 # Treat unmaintained crates as warnings (not errors)

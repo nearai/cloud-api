@@ -61,16 +61,11 @@ jsonschema = { version = "0.46", default-features = false }
 wiremock = "0.6"
 serde_json = "1.0"
 url = "2.5"
-tokio-test = "0.4"
 sha2 = "0.11"
 base64 = "0.23.1"
 dotenvy = "0.15.7"
-k256 = { version = "0.14", features = ["ecdsa", "arithmetic"] }
-sha3 = "0.12"
-hmac = "0.13"
 ed25519-dalek = { version = "3.0", features = ["rand_core"] }
-rand = "0.10"
-services = { path = "../services", features = ["test-mocks"] }
+services = { path = "../services" }
 
 # DB-free end-to-end tier: the app runs against a mock cloud-platform (wiremock) and an
 # in-memory usage queue, with no database pool. See tests/mock_cp/README.md.

@@ -163,7 +163,6 @@ pub trait ModelsRepository: Send + Sync {
     }
 }
 
-#[cfg_attr(test, mockall::automock)]
 #[async_trait]
 pub trait ModelsServiceTrait: Send + Sync {
     /// Get models with pricing and metadata (from database).

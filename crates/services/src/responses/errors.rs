@@ -6,52 +6,21 @@ pub enum ResponseError {
     InternalError(String),
     #[error(transparent)]
     Completion(#[from] crate::completions::CompletionError),
-    #[error("Unknown tool: {0}. Please use one of the declared tool names")]
-    UnknownTool(String),
-    #[error("Tool call is missing a tool name. Please ensure all tool calls include a valid 'name' field.")]
-    EmptyToolName,
     #[error("Stream interrupted")]
     StreamInterrupted,
-
-    /// The referenced conversation does not exist in the caller's workspace.
-    /// Unknown and foreign conversation IDs are deliberately indistinguishable
-    /// (non-enumerating 404).
-    #[error("Conversation not found")]
-    ConversationNotFound,
-
-    /// The referenced previous response does not exist in the caller's
-    /// workspace. Unknown and foreign response IDs are deliberately
-    /// indistinguishable (non-enumerating 404).
-    #[error("Previous response not found")]
-    PreviousResponseNotFound,
-
-    // ============================================
-    // Function Tool Errors
-    // ============================================
-    #[error("Function call required: {name} (call_id: {call_id})")]
-    FunctionCallRequired { name: String, call_id: String },
-
-    #[error("Function call not found: {0}")]
-    FunctionCallNotFound(String),
 }
 
 impl ResponseError {
     pub fn http_status_code(&self) -> u16 {
         match self {
-            ResponseError::InvalidParams(_)
-            | ResponseError::UnknownTool(_)
-            | ResponseError::EmptyToolName
-            | ResponseError::FunctionCallRequired { .. } => 400,
-            ResponseError::FunctionCallNotFound(_)
-            | ResponseError::ConversationNotFound
-            | ResponseError::PreviousResponseNotFound => 404,
+            ResponseError::InvalidParams(_) => 400,
             ResponseError::Completion(error) => completion_http_status_code(error),
             ResponseError::InternalError(_) | ResponseError::StreamInterrupted => 500,
         }
     }
 
     /// Whether this failure was caused by the client's request (bad params,
-    /// unknown tool, the org's own rate limit, provider-rejected params mapped
+    /// the org's own rate limit, provider-rejected params mapped
     /// to `InvalidParams` upstream) rather than by our infrastructure.
     ///
     /// Deliberately variant-based, not "status is 4xx":
@@ -60,13 +29,7 @@ impl ResponseError {
     /// 408 is an upstream timeout — those must keep logging at ERROR.
     pub fn is_client_caused(&self) -> bool {
         match self {
-            ResponseError::InvalidParams(_)
-            | ResponseError::UnknownTool(_)
-            | ResponseError::EmptyToolName
-            | ResponseError::FunctionCallRequired { .. }
-            | ResponseError::FunctionCallNotFound(_)
-            | ResponseError::ConversationNotFound
-            | ResponseError::PreviousResponseNotFound => true,
+            ResponseError::InvalidParams(_) => true,
             ResponseError::Completion(error) => matches!(
                 error,
                 crate::completions::CompletionError::InvalidModel(_)
@@ -86,32 +49,8 @@ impl ResponseError {
                 None,
             ),
             ResponseError::Completion(error) => completion_response_error(error),
-            ResponseError::UnknownTool(msg) => response_error(
-                &format!("Unknown tool: {msg}"),
-                "invalid_request_error",
-                None,
-            ),
-            ResponseError::EmptyToolName => response_error(
-                "Tool call is missing a tool name",
-                "invalid_request_error",
-                None,
-            ),
             ResponseError::StreamInterrupted => {
                 response_error("Stream interrupted", "stream_error", None)
-            }
-            ResponseError::ConversationNotFound => {
-                response_error("Conversation not found", "not_found", None)
-            }
-            ResponseError::PreviousResponseNotFound => {
-                response_error("Previous response not found", "not_found", None)
-            }
-            ResponseError::FunctionCallRequired { name, call_id } => response_error(
-                &format!("Function call required: {name} (call_id: {call_id})"),
-                "function_call_required",
-                None,
-            ),
-            ResponseError::FunctionCallNotFound(msg) => {
-                response_error(msg, "not_found", Some("function_call_not_found"))
             }
         }
     }

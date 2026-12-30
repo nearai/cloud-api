@@ -147,34 +147,14 @@ fn cloud_platform_from_env(
     (cloud_platform, authorize_config)
 }
 
-/// Initialize domain services with a provided inference provider pool
-/// This allows tests to inject mock providers without changing core implementations.
+/// Initialize domain services with a provided inference provider pool and a cloud-platform
+/// client passed in instead of read from the environment, so a test can point it at a mock
+/// server without touching process-wide variables.
 ///
 /// `runtime` is the already-started settings from [`init_inference_providers`], whose
 /// consumers were registered after the runtime configuration loaded. `None` (the test
 /// harnesses, which have no such consumers) registers and loads an equivalent set here
 /// against the pool's handles.
-pub async fn init_domain_services_with_pool(
-    config: &ApiConfig,
-    inference_provider_pool: Arc<services::inference_provider_pool::InferenceProviderPool>,
-    metrics_service: Arc<dyn services::metrics::MetricsServiceTrait>,
-    runtime: Option<RuntimeSettings>,
-) -> DomainServices {
-    let (cloud_platform, authorize_config) = cloud_platform_from_env(metrics_service.clone());
-    init_domain_services_with_cloud_platform(
-        config,
-        inference_provider_pool,
-        metrics_service,
-        runtime,
-        cloud_platform,
-        &authorize_config,
-    )
-    .await
-}
-
-/// [`init_domain_services_with_pool`] with the cloud-platform client passed in instead of
-/// read from the environment, so a test can point it at a mock server without touching
-/// process-wide variables.
 #[allow(clippy::too_many_arguments)]
 pub async fn init_domain_services_with_cloud_platform(
     config: &ApiConfig,

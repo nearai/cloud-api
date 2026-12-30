@@ -1,13 +1,11 @@
 mod features;
 pub mod ports;
 pub mod provider_attribution;
-pub mod reporting;
 pub mod text_pricing;
 
 pub use features::admission_error_type;
 pub use ports::*;
 pub use provider_attribution::*;
-pub use reporting::*;
 pub use text_pricing::*;
 use uuid::Uuid;
 
@@ -82,68 +80,6 @@ mod tests {
             super::UsageDiscount::from_fraction(0.99995),
             Err(UsageError::ValidationError(_))
         ));
-    }
-
-    #[test]
-    fn usage_discount_rounds_half_up_in_nano_dollars() {
-        // The GLM 5.3 Flash list rates (nano-dollars per token) at 20% off.
-        assert_eq!(discount(0.2).apply(150).unwrap(), 120);
-        assert_eq!(discount(0.2).apply(500).unwrap(), 400);
-        assert_eq!(discount(0.2).apply(35).unwrap(), 28);
-        // 15% off 35 = 29.75 → 30; half up: 50% of 1 = 0.5 → 1, 50% of 3 = 1.5 → 2.
-        assert_eq!(discount(0.15).apply(35).unwrap(), 30);
-        assert_eq!(discount(0.5).apply(1).unwrap(), 1);
-        assert_eq!(discount(0.5).apply(3).unwrap(), 2);
-        assert_eq!(discount(0.2).apply(0).unwrap(), 0);
-        // Large amounts do not overflow the intermediate product.
-        assert_eq!(
-            discount(0.2).apply(i64::MAX).unwrap(),
-            7_378_697_629_483_820_646
-        );
-        assert!(matches!(
-            discount(0.2).apply(-1),
-            Err(UsageError::ValidationError(_))
-        ));
-    }
-
-    #[test]
-    fn usage_discount_records_list_amounts_in_billing_details() {
-        let discounted = discount(0.2)
-            .apply_to_costs(100_000_000, 100_000_000, None)
-            .unwrap();
-        assert_eq!(discounted.input_cost, 80_000_000);
-        assert_eq!(discounted.output_cost, 80_000_000);
-        assert_eq!(discounted.total_cost, 160_000_000);
-        assert_eq!(
-            discounted.billing_details,
-            serde_json::json!({
-                "discount": {
-                    "discount_to_user": 0.2,
-                    "basis_points": 2000,
-                    "list_input_cost": 100_000_000i64,
-                    "list_output_cost": 100_000_000i64,
-                    "list_total_cost": 200_000_000i64,
-                }
-            })
-        );
-    }
-
-    #[test]
-    fn usage_discount_merges_into_an_existing_pricing_snapshot() {
-        let snapshot = serde_json::json!({ "actual_tier": "default", "context_band": "short" });
-        let discounted = discount(0.25)
-            .apply_to_costs(400, 0, Some(snapshot))
-            .unwrap();
-        assert_eq!(discounted.input_cost, 300);
-        assert_eq!(discounted.output_cost, 0);
-        assert_eq!(discounted.total_cost, 300);
-        assert_eq!(discounted.billing_details["actual_tier"], "default");
-        assert_eq!(discounted.billing_details["context_band"], "short");
-        assert_eq!(discounted.billing_details["discount"]["basis_points"], 2500);
-        assert_eq!(
-            discounted.billing_details["discount"]["list_total_cost"],
-            400
-        );
     }
 
     #[test]

@@ -54,9 +54,9 @@ ported streaming, billing, privacy and usage route tests send every request thro
 
 ## Seams
 
-- The only production change is `api::init_domain_services_with_cloud_platform`: the same
-  constructor as `init_domain_services_with_pool`, with the platform client and the admission
-  timeout passed in instead of read from the environment.
+- The only production seam is `api::init_domain_services_with_cloud_platform`:
+  `init_domain_services` calls it after reading the platform client and the admission timeout
+  from the environment, and the tests pass both in.
 
 ## The admit fixture
 

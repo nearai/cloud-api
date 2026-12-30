@@ -1,6 +1,5 @@
 use super::provider_attribution::ProviderAttribution;
 use super::text_pricing::TextServiceTier;
-pub use crate::usage::reporting::{InferenceUsageHistoryQuery, InferenceUsageReportRow};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -432,27 +431,7 @@ pub struct UsageDiscount {
     basis_points: u16,
 }
 
-/// Costs after [`UsageDiscount::apply_to_costs`], plus the `billing_details`
-/// document carrying the list amounts.
-#[derive(Debug, Clone, PartialEq)]
-pub struct DiscountedCosts {
-    pub input_cost: i64,
-    pub output_cost: i64,
-    pub total_cost: i64,
-    pub billing_details: serde_json::Value,
-}
-
 impl UsageDiscount {
-    /// Organization discounts accept whole basis points, including fully discounted usage.
-    pub fn from_basis_points(basis_points: u16) -> Result<Self, UsageError> {
-        if basis_points == 0 || basis_points > 10_000 {
-            return Err(UsageError::ValidationError(
-                "discount_basis_points must be between 1 and 10000".into(),
-            ));
-        }
-        Ok(Self { basis_points })
-    }
-
     /// Parse a fraction of the list price such as `0.2` (20% off).
     ///
     /// Returns `Ok(None)` for `0` (no discount). Rejects non-finite values,
@@ -497,101 +476,6 @@ impl UsageDiscount {
     pub fn fraction(&self) -> f64 {
         self.basis_points as f64 / DISCOUNT_BASIS_POINTS_PER_UNIT as f64
     }
-
-    /// Discount one non-negative nano-dollar amount, rounding half up.
-    pub fn apply(&self, list_amount: i64) -> Result<i64, UsageError> {
-        if list_amount < 0 {
-            return Err(UsageError::ValidationError(
-                "amounts must be non-negative before discounting".into(),
-            ));
-        }
-        let keep = DISCOUNT_BASIS_POINTS_PER_UNIT - i128::from(self.basis_points);
-        let discounted = (i128::from(list_amount) * keep + DISCOUNT_BASIS_POINTS_PER_UNIT / 2)
-            / DISCOUNT_BASIS_POINTS_PER_UNIT;
-        i64::try_from(discounted).map_err(|_| {
-            UsageError::CostCalculationOverflow(format!(
-                "Discounted amount overflow: {list_amount} at {} bp",
-                self.basis_points
-            ))
-        })
-    }
-
-    /// Discount the priced input and output amounts, recompute the total from
-    /// the discounted parts, and record the list amounts under
-    /// `billing_details.discount`, merged into any existing pricing snapshot.
-    ///
-    /// Each component is rounded on its own, so `total_cost` can differ by one
-    /// nano-dollar from rounding the list total once. Any pricing snapshot
-    /// already in `billing_details` (for example a profiled row's
-    /// `rounding.rounded_total`) keeps its list-price figures; the `discount`
-    /// block is what explains the net amounts on the row.
-    pub fn apply_to_costs(
-        &self,
-        list_input_cost: i64,
-        list_output_cost: i64,
-        billing_details: Option<serde_json::Value>,
-    ) -> Result<DiscountedCosts, UsageError> {
-        let input_cost = self.apply(list_input_cost)?;
-        let output_cost = self.apply(list_output_cost)?;
-        let total_cost = input_cost.checked_add(output_cost).ok_or_else(|| {
-            UsageError::CostCalculationOverflow(format!(
-                "Discounted total overflow: {input_cost} + {output_cost}"
-            ))
-        })?;
-        let list_total_cost = list_input_cost
-            .checked_add(list_output_cost)
-            .ok_or_else(|| {
-                UsageError::CostCalculationOverflow(format!(
-                    "List total overflow: {list_input_cost} + {list_output_cost}"
-                ))
-            })?;
-        let discount = serde_json::json!({
-            "discount_to_user": self.fraction(),
-            "basis_points": self.basis_points,
-            "list_input_cost": list_input_cost,
-            "list_output_cost": list_output_cost,
-            "list_total_cost": list_total_cost,
-        });
-        let billing_details = match billing_details {
-            Some(serde_json::Value::Object(mut snapshot)) => {
-                snapshot.insert("discount".to_string(), discount);
-                serde_json::Value::Object(snapshot)
-            }
-            // The column is constrained to JSON objects, so a non-object
-            // snapshot cannot come from the database; keep it rather than
-            // drop it if a caller ever passes one.
-            Some(other) => serde_json::json!({ "snapshot": other, "discount": discount }),
-            None => serde_json::json!({ "discount": discount }),
-        };
-        Ok(DiscountedCosts {
-            input_cost,
-            output_cost,
-            total_cost,
-            billing_details,
-        })
-    }
-}
-
-/// Immutable portion of a usage charge paid by one credit type.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct CreditAllocation {
-    #[serde(rename = "type")]
-    pub credit_type: String,
-    pub amount: i64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub source: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub organization_limit_id: Option<Uuid>,
-    pub policy_version: String,
-}
-
-/// Cost breakdown for a request
-/// All costs use fixed scale of 9 (nano-dollars) and USD currency
-#[derive(Debug, Clone)]
-pub struct CostBreakdown {
-    pub input_cost: i64,
-    pub output_cost: i64,
-    pub total_cost: i64,
 }
 
 // ============================================
@@ -600,31 +484,19 @@ pub struct CostBreakdown {
 
 #[derive(Debug, Clone)]
 pub enum UsageError {
-    ModelNotFound(String),
     InternalError(String),
-    LimitExceeded(String),
-    CapacityExceeded,
-    Unauthorized(String),
-    NotFound(String),
     CostCalculationOverflow(String),
     ValidationError(String),
-    ReportingTimeout,
 }
 
 impl std::fmt::Display for UsageError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            UsageError::ModelNotFound(msg) => write!(f, "Model not found: {msg}"),
             UsageError::InternalError(msg) => write!(f, "Internal error: {msg}"),
-            UsageError::LimitExceeded(msg) => write!(f, "Limit exceeded: {msg}"),
-            UsageError::CapacityExceeded => write!(f, "Too many unsettled executions"),
-            UsageError::Unauthorized(msg) => write!(f, "Unauthorized: {msg}"),
-            UsageError::NotFound(msg) => write!(f, "Not found: {msg}"),
             UsageError::CostCalculationOverflow(msg) => {
                 write!(f, "Cost calculation overflow: {msg}")
             }
             UsageError::ValidationError(msg) => write!(f, "Validation error: {msg}"),
-            UsageError::ReportingTimeout => write!(f, "Usage reporting query timed out"),
         }
     }
 }

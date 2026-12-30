@@ -441,15 +441,9 @@ enum BillingVerdict {
 
 fn usage_error_kind(error: &UsageError) -> &'static str {
     match error {
-        UsageError::ModelNotFound(_) => "model_not_found",
         UsageError::CostCalculationOverflow(_) => "cost_overflow",
         UsageError::ValidationError(_) => "validation",
         UsageError::InternalError(_) => "internal",
-        UsageError::ReportingTimeout => "timeout",
-        UsageError::LimitExceeded(_) => "limit_exceeded",
-        UsageError::CapacityExceeded => "capacity_exceeded",
-        UsageError::Unauthorized(_) => "unauthorized",
-        UsageError::NotFound(_) => "not_found",
     }
 }
 

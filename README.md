@@ -7,7 +7,6 @@ A Rust-based cloud API for AI model inference. Part of the NEAR AI platform alon
 ### Prerequisites
 
 - **Rust** (the version pinned in `rust-toolchain.toml`)
-- **Docker & Docker Compose** (for local development)
 
 ### Development Setup
 
@@ -17,15 +16,16 @@ A Rust-based cloud API for AI model inference. Part of the NEAR AI platform alon
    cd cloud-api
    ```
 
-2. **Start services with Docker Compose**:
+2. **Configure**:
    ```bash
-   docker-compose up -d
+   cp env.example .env
    ```
 
-   This starts:
-   - NEAR AI Cloud API on port 3000
+   The server does not start without the variables listed in
+   [`docs/local-development.md`](docs/local-development.md#2-configure-and-run),
+   which include a reachable cloud-platform and its service key.
 
-3. **Run without Docker**:
+3. **Run**:
    ```bash
    make dev
    ```

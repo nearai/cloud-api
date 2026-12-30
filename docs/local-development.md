@@ -13,43 +13,60 @@ real inference backends.
 ## 1. Prerequisites
 
 - Rust (toolchain pinned in `rust-toolchain.toml`)
-- Docker & Docker Compose
 - A Bash-compatible shell with `curl` and `jq` (the §4 walkthrough uses
   Bash array syntax)
 
-## 2. Bring up the stack
+## 2. Configure and run
+
+There is no self-contained local stack: the server needs a cloud-platform to
+authenticate keys and serve the model catalog.
 
 ```bash
 cp env.example .env
-# CLOUD_PLATFORM_URL and CLOUD_PLATFORM_API_KEY_FILE are required: the
-# server authenticates every API key through cloud-platform.
+```
 
+The server does not start until all of these are set in `.env` or the
+environment:
+
+| Variable | Value |
+| --- | --- |
+| `CLOUD_PLATFORM_URL` | cloud-platform base URL: `https`, or `http` to a loopback host |
+| `CLOUD_PLATFORM_API_KEY_FILE` | file holding this service's cloud-platform key, readable by its owner only (`0400` or `0600`) |
+| `LEGACY_SESSION_AFFINITY_KEY` or `..._FILE` | any non-empty value for local use |
+| `USAGE_EVENTS_USAGE_TOPIC_ARN` | SNS topic for usage records |
+| `USAGE_EVENTS_USAGE_PRIORITY_TOPIC_ARN` | SNS priority topic for usage records |
+| `USAGE_EVENTS_SPILL_QUEUE_URL` | SQS queue for records a topic refuses |
+| `USAGE_EVENTS_CREDENTIALS_URL` | instance-metadata-compatible credentials endpoint: `https`, or `http` to a loopback address |
+| `USAGE_EVENTS_REGION` | for example `us-east-1` |
+| `USAGE_EVENTS_ENV` | `dev` |
+| `USAGE_EVENTS_HOST_ID` | a host name, not an IP address |
+| `USAGE_EVENTS_INSTANCE_ID` | a stable instance name |
+| `USAGE_EVENTS_BUILD` | 40 lowercase hex characters |
+| `USAGE_EVENTS_DP` | lowercase letters, digits and dashes, at most 16, starting with a letter |
+
+Outside a CVM/TEE, also set `DEV=true`. Without it, startup fails because
+signing keys cannot be derived from dstack. Release builds ignore `DEV`.
+
+The topics, queue and credentials endpoint are not contacted at startup, so
+placeholder values are enough to start the server; publishing usage records
+then fails. In debug builds `USAGE_EVENTS_TEST_ENDPOINT_URL` sends the SNS and
+SQS calls to a local stand-in instead of AWS.
+
+```bash
 make dev
 ```
 
-`make dev` runs the API on the host (fast rebuilds) on `http://localhost:3000`. Useful endpoints once it's up:
+`make dev` runs the API on `http://localhost:3000`. `/v1/health` answers 503
+until the runtime configuration has been loaded from cloud-platform. Useful
+endpoints once it's up:
 
 | Path                          | Purpose                              |
 | ----------------------------- | ------------------------------------ |
-| `GET  /health`                | Liveness probe                       |
+| `GET  /v1/health`             | Readiness probe                      |
 | `GET  /docs`                  | Scalar UI (interactive)              |
 | `GET  /api-docs/openapi.json` | Machine-readable OpenAPI spec        |
 | `GET  /v1/models`             | Public model catalog                 |
 | `POST /v1/chat/completions`   | OpenAI-compatible inference          |
-
-To pull down everything:
-
-```bash
-docker compose down
-```
-
-### Running everything in Docker
-
-`docker compose up -d` brings up the Datadog agent and the API
-in containers. It's slower to iterate on (full image rebuild per change)
-but useful for reproducing a containerized environment. Set `DD_API_KEY`
-in `.env` if you want the Datadog agent to actually report; otherwise the
-agent will start, complain in logs, and the API will still work.
 
 ## 3. Auth flows for manual testing
 
@@ -115,11 +132,8 @@ verify request/response shapes — no local server required.
 ### Option B — local OpenAI-compatible server
 
 Run vLLM, SGLang, or any OpenAI-compatible mock locally on `:8002`, then
-make the catalog served by cloud-platform (or the mock in
-`crates/api/tests/mock_cp/`) contain a row whose inference URL targets it.
-Use `http://localhost:8002` when cloud-api runs on the host (the default
-`make dev` flow) and `http://host.docker.internal:8002` when it runs inside
-the docker-compose stack.
+make the catalog served by cloud-platform
+contain a row whose inference URL targets it.
 
 Provider refresh runs every 300s by default
 (`EXTERNAL_PROVIDER_REFRESH_INTERVAL`). Lower it while iterating.
@@ -131,7 +145,7 @@ Provider refresh runs every 300s by default
 | `GET  /v1/models`                           | public   | OpenAI-compatible model catalog with pricing metadata       |
 | `POST /v1/chat/completions`                 | API key  | OpenAI-compatible. Add `"stream": true` for SSE             |
 | `POST /v1/responses`                        | API key  | Stateless `store: false` inference; client-managed function/custom tools and namespaces |
-| `GET  /v1/attestation/report`               | API key  | TEE attestation (503 outside a CVM unless `DEV=true` in debug builds) |
+| `GET  /v1/attestation/report`               | API key  | TEE attestation (canned data with `DEV=true` in debug builds)        |
 | `GET  /v1/attestation/ita-token`            | public   | Intel Trust Authority JWT wrapper (requires ITA env vars)   |
 | `GET  /v1/signature/{chat_id}`              | API key  | Per-completion and `resp_*` signature lookup                |
 
@@ -244,13 +258,10 @@ input. The `/v1/files` endpoints are not registered and answer `404`.
 No backends are wired up — see §5. Bump `LOG_LEVEL=debug` to see
 provider refresh attempts.
 
-**`/v1/attestation/report` returns 503**
-Expected when running outside a CVM/TEE — attestation calls into the
-dstack guest agent over `/var/run/dstack.sock`, which is only present
-in the TEE. For schema-level testing, debug builds (i.e. anything but
-`cargo build --release`) honor `DEV=true`, which short-circuits the
-dstack call and returns canned attestation data so the endpoint
-returns 200.
+**Startup fails with "Failed to derive signing keys from dstack"**
+The dstack guest agent (`/var/run/dstack.sock`) is only present in a TEE. In a
+debug build (anything but `cargo build --release`) set `DEV=true`: the server
+then uses ephemeral signing keys and returns canned attestation data.
 
 **`/v1/attestation/ita-token` returns 503**
 The Intel Trust Authority endpoint is public, but it is disabled by

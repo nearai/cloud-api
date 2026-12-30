@@ -24,7 +24,6 @@ Nothing under `/v1/admin` is served: it answers the generic `404`. Account, orga
 ```bash
 cargo build
 cargo run --bin api                     # run the API server locally
-docker-compose up -d                    # local stack
 cargo fmt                               # format
 cargo fmt --all -- --check              # CI format check
 cargo clippy --all-targets --all-features -- -D warnings   # CI lint

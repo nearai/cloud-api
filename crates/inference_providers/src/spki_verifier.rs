@@ -277,17 +277,6 @@ impl SharedTlsRoots {
     }
 }
 
-/// Build a `rustls::ClientConfig` using native root certificates and a custom
-/// `SpkiFingerprintVerifier` that pins to the given fingerprint state.
-///
-/// Convenience wrapper — loads root certs each call. For creating many clients,
-/// use `SharedTlsRoots::load()` once and call `.build_config()` per client.
-pub fn build_rustls_config_with_verifier(
-    state: Arc<RwLock<FingerprintState>>,
-) -> rustls::ClientConfig {
-    SharedTlsRoots::load().build_config(state)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

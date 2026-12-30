@@ -9,6 +9,7 @@ use jsonwebtoken::{decode, decode_header, jwk::JwkSet, Algorithm, DecodingKey, V
 use sha2::Digest;
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::dstack_snp::{DstackSnpContext, DstackSnpVerifier};
 use super::measurement::MeasurementPolicy;
@@ -137,6 +138,9 @@ pub struct AttestationVerifier {
     report_data_verifier: Arc<dyn ReportDataVerifier>,
     /// Optional PCCS URL override for Intel collateral fetching.
     pccs_url: Option<String>,
+    /// Time at which TDX quotes and collateral must be valid: the system clock,
+    /// except in tests that verify a captured quote.
+    clock: fn() -> SystemTime,
     /// AMD SEV-SNP v5 verifier for NEAR's own dstack model backends (`None` for
     /// third-party providers so they never allocate a KDS client/cache).
     dstack_snp: Option<DstackSnpVerifier>,
@@ -186,6 +190,7 @@ impl AttestationVerifier {
             policy,
             report_data_verifier,
             pccs_url,
+            clock: SystemTime::now,
             dstack_snp,
         }
     }
@@ -418,9 +423,19 @@ impl AttestationVerifier {
                     "failed to build collateral client: {e:#}"
                 ))
             })?;
-        let verified_report = collateral_client
-            .fetch_and_verify(&quote_bytes)
+        let collateral = collateral_client
+            .fetch(&quote_bytes)
             .await
+            .map_err(|e| AttestationVerificationError::TdxVerificationFailed(format!("{e:#}")))?;
+        let now = (self.clock)()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|e| {
+                AttestationVerificationError::TdxVerificationFailed(format!(
+                    "failed to get current time: {e}"
+                ))
+            })?
+            .as_secs();
+        let verified_report = dcap_qvl::verify::verify(&quote_bytes, &collateral, now)
             .map_err(|e| AttestationVerificationError::TdxVerificationFailed(format!("{e:#}")))?;
 
         // TCB floor: reject when the policy requires UpToDate; otherwise warn
@@ -3037,5 +3052,103 @@ mod tests {
             err,
             AttestationVerificationError::ImageHashMismatch(_)
         ));
+    }
+
+    /// Serve captured Intel collateral the way a PCCS does.
+    async fn mock_pccs(collateral: &serde_json::Value) -> wiremock::MockServer {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let field = |name: &str| collateral[name].as_str().expect(name);
+        let chain = |name: &str| field(name).replace('\n', "%0A");
+        // Intel signs the exact JSON text, so insert it unparsed.
+        let signed = |key: &str, name: &str| {
+            format!(
+                r#"{{"{key}":{},"signature":"{}"}}"#,
+                field(name),
+                field(&format!("{name}_signature"))
+            )
+        };
+        let pck_crl = hex::decode(field("pck_crl")).expect("pck_crl hex");
+
+        let server = MockServer::start().await;
+        for (endpoint, response) in [
+            (
+                "/sgx/certification/v4/pckcrl",
+                ResponseTemplate::new(200)
+                    .insert_header(
+                        "SGX-PCK-CRL-Issuer-Chain",
+                        chain("pck_crl_issuer_chain").as_str(),
+                    )
+                    .set_body_bytes(pck_crl),
+            ),
+            (
+                "/sgx/certification/v4/rootcacrl",
+                ResponseTemplate::new(200).set_body_string(field("root_ca_crl")),
+            ),
+            (
+                "/tdx/certification/v4/tcb",
+                ResponseTemplate::new(200)
+                    .insert_header(
+                        "TCB-Info-Issuer-Chain",
+                        chain("tcb_info_issuer_chain").as_str(),
+                    )
+                    .set_body_string(signed("tcbInfo", "tcb_info")),
+            ),
+            (
+                "/tdx/certification/v4/qe/identity",
+                ResponseTemplate::new(200)
+                    .insert_header(
+                        "SGX-Enclave-Identity-Issuer-Chain",
+                        chain("qe_identity_issuer_chain").as_str(),
+                    )
+                    .set_body_string(signed("enclaveIdentity", "qe_identity")),
+            ),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(endpoint))
+                .respond_with(response)
+                .expect(1..)
+                .mount(&server)
+                .await;
+        }
+        server
+    }
+
+    /// A real TDX quote passes every check offline, and the OS image allowlist
+    /// decides the outcome. The clock is fixed because collateral expires.
+    #[tokio::test]
+    async fn captured_tdx_quote_enforces_os_image_allowlist() {
+        const CAPTURED_AT: u64 = 1_798_671_958; // 2026-12-30T23:05:58Z
+        const OS_IMAGE_HASH: &str =
+            "4597735f1a38ad8ec9f781356b88737fc052062deb7c9aaa4be89bf1b35643ca";
+
+        let report: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(include_str!("fixtures/tdx_report.json")).unwrap();
+        let nonce = report["request_nonce"].as_str().unwrap();
+        let collateral =
+            serde_json::from_str(include_str!("fixtures/tdx_collateral.json")).unwrap();
+        let pccs = mock_pccs(&collateral).await;
+        let verifier = |allowed: &str| {
+            let mut verifier =
+                AttestationVerifier::new(HashSet::from([allowed.into()]), Some(pccs.uri()), true);
+            verifier.clock = || UNIX_EPOCH + std::time::Duration::from_secs(CAPTURED_AT);
+            verifier
+        };
+
+        let verified = verifier(OS_IMAGE_HASH)
+            .verify_attestation_report(&report, nonce)
+            .await
+            .expect("a listed OS image must be accepted");
+        assert_eq!(verified.os_image_hash.as_deref(), Some(OS_IMAGE_HASH));
+
+        let err = verifier(&"00".repeat(32))
+            .verify_attestation_report(&report, nonce)
+            .await
+            .expect_err("an unlisted OS image must be rejected");
+        assert!(
+            matches!(err, AttestationVerificationError::ImageHashMismatch(_)),
+            "expected ImageHashMismatch, got {err:?}"
+        );
     }
 }

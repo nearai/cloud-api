@@ -30,6 +30,11 @@ pub enum AttestationError {
     #[error("No provider is available for model '{0}'")]
     NoProviderForModel(String),
 
+    /// The model can never be attested, so asking for its attestation is a
+    /// request the caller should not make.
+    #[error("Attestation is not available for model '{0}'")]
+    AttestationNotSupported(String),
+
     #[error("Internal error: {0}")]
     InternalError(String),
 
@@ -82,6 +87,7 @@ impl From<inference_providers::models::AttestationError> for AttestationError {
                 AttestationError::SigningAddressNotFound(address)
             }
             Provider::ProviderNotFound(model) => AttestationError::NoProviderForModel(model),
+            Provider::NotSupported(model) => AttestationError::AttestationNotSupported(model),
             other @ (Provider::FetchError(_)
             | Provider::InvalidResponse(_)
             | Provider::Unknown(_)) => AttestationError::ProviderError(other.to_string()),
@@ -102,6 +108,7 @@ impl AttestationError {
             AttestationError::UnknownModel(_) => "unknown_model",
             AttestationError::SigningAddressNotFound(_) => "signing_address_not_found",
             AttestationError::NoProviderForModel(_) => "no_provider_for_model",
+            AttestationError::AttestationNotSupported(_) => "attestation_not_supported",
             AttestationError::InternalError(_) => "internal_error",
             AttestationError::ItaUnavailable { .. } => "ita_unavailable",
             AttestationError::ItaRateLimited { .. } => "ita_rate_limited",

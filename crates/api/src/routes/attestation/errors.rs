@@ -28,6 +28,7 @@ pub(super) fn signature_error_response(
         ),
         AttestationError::ProviderError(_)
         | AttestationError::NoProviderForModel(_)
+        | AttestationError::AttestationNotSupported(_)
         | AttestationError::RepositoryError(_)
         | AttestationError::InternalError(_)
         | AttestationError::ItaUnavailable { .. }
@@ -64,6 +65,12 @@ pub(super) fn attestation_report_error_response(
             message,
             "invalid_request_error",
             None,
+        ),
+        AttestationError::AttestationNotSupported(_) => error_response(
+            StatusCode::BAD_REQUEST,
+            message,
+            "invalid_request_error",
+            Some("model"),
         ),
         AttestationError::ProviderError(_) | AttestationError::NoProviderForModel(_) => {
             error_response(
@@ -112,6 +119,12 @@ pub(super) fn ita_token_error_response(error: AttestationError) -> Response {
             message,
             "invalid_request_error",
             None,
+        )),
+        AttestationError::AttestationNotSupported(_) => error_tuple_into_response(error_response(
+            StatusCode::BAD_REQUEST,
+            message,
+            "invalid_request_error",
+            Some("model"),
         )),
         AttestationError::ItaUnsupportedProviderEvidence
         | AttestationError::ItaRequestRejected { .. } => error_tuple_into_response(error_response(

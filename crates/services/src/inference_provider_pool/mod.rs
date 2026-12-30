@@ -3354,6 +3354,7 @@ impl InferenceProviderPool {
             AttestationError::InvalidResponse(_) => "invalid_response",
             AttestationError::SigningAddressNotFound(_) => "signing_address_not_found",
             AttestationError::ProviderNotFound(_) => "provider_not_found",
+            AttestationError::NotSupported(_) => "not_supported",
             AttestationError::Unknown(_) => "unknown",
         }
     }
@@ -4451,19 +4452,21 @@ impl InferenceProviderPool {
     }
 
     /// Pick the error to report when several providers were tried. A fetch
-    /// failure on our side outranks "no provider" and "no such signer", so a
-    /// later provider that merely lacks the signer cannot hide it.
+    /// failure on our side outranks "no provider", "no such signer" and "cannot
+    /// be attested", so a later provider that merely lacks the signer or
+    /// never attests cannot hide it.
     fn more_telling_attestation_error(
         kept: Option<AttestationError>,
         next: AttestationError,
     ) -> AttestationError {
         fn rank(error: &AttestationError) -> u8 {
             match error {
-                AttestationError::SigningAddressNotFound(_) => 0,
-                AttestationError::ProviderNotFound(_) => 1,
+                AttestationError::NotSupported(_) => 0,
+                AttestationError::SigningAddressNotFound(_) => 1,
+                AttestationError::ProviderNotFound(_) => 2,
                 AttestationError::FetchError(_)
                 | AttestationError::InvalidResponse(_)
-                | AttestationError::Unknown(_) => 2,
+                | AttestationError::Unknown(_) => 3,
             }
         }
         match kept {

@@ -391,3 +391,36 @@ async fn a_model_without_providers_is_provider_not_found() {
         "{error:?}"
     );
 }
+
+fn never_attestable() -> Arc<MockProvider> {
+    third_party(AttestationError::NotSupported(MODEL.into()))
+}
+
+#[tokio::test]
+async fn a_provider_that_never_attests_does_not_hide_a_failure() {
+    let pool = pool_with(vec![fetch_failing(), never_attestable()]).await;
+    let error = fetch(&pool, None, None).await.unwrap_err();
+    assert!(
+        matches!(error, AttestationError::FetchError(_)),
+        "{error:?}"
+    );
+
+    let error = pool
+        .get_single_attestation_report(MODEL.into(), None, None, None, false)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, AttestationError::FetchError(_)),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_model_that_never_attests_is_reported_as_not_supported() {
+    let pool = pool_with(vec![never_attestable()]).await;
+    let error = fetch(&pool, None, None).await.unwrap_err();
+    assert!(
+        matches!(error, AttestationError::NotSupported(_)),
+        "{error:?}"
+    );
+}

@@ -1529,6 +1529,11 @@ pub enum AttestationError {
     SigningAddressNotFound(String),
     #[error("No provider found that supports attestation reports for model: {0}")]
     ProviderNotFound(String),
+    /// The model can never be attested (it does not run in a trusted
+    /// environment). A request for its attestation is the caller's mistake,
+    /// unlike a fetch or verification failure.
+    #[error("Attestation is not supported for model: {0}")]
+    NotSupported(String),
     #[error("Unknown error")]
     Unknown(String),
 }

@@ -22,6 +22,7 @@ fn every_variant() -> Vec<AttestationError> {
             retry_after: Some("7".into()),
         },
         AttestationError::ItaTimeout,
+        AttestationError::AttestationNotSupported("m".into()),
         AttestationError::ItaBadUpstream {
             reason: "upstream".into(),
         },
@@ -45,6 +46,7 @@ fn every_variant() -> Vec<AttestationError> {
             | AttestationError::UnknownModel(_)
             | AttestationError::SigningAddressNotFound(_)
             | AttestationError::NoProviderForModel(_)
+            | AttestationError::AttestationNotSupported(_)
             | AttestationError::InternalError(_)
             | AttestationError::ItaUnavailable { .. }
             | AttestationError::ItaRateLimited { .. }
@@ -79,6 +81,7 @@ fn expected(error: &AttestationError) -> (u16, u16) {
         AttestationError::UnknownModel(_) => (BAD_REQUEST, BAD_REQUEST),
         AttestationError::SigningAddressNotFound(_) => (NOT_FOUND, NOT_FOUND),
         AttestationError::NoProviderForModel(_) => (UNAVAILABLE, UNAVAILABLE),
+        AttestationError::AttestationNotSupported(_) => (BAD_REQUEST, BAD_REQUEST),
         AttestationError::InternalError(_) => (INTERNAL, INTERNAL),
         AttestationError::ItaUnavailable { .. } => (INTERNAL, UNAVAILABLE),
         AttestationError::ItaRateLimited { .. } => (INTERNAL, TOO_MANY),

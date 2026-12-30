@@ -28,8 +28,8 @@ cargo fmt                               # format
 cargo fmt --all -- --check              # CI format check
 cargo clippy --all-targets --all-features -- -D warnings   # CI lint
 bash scripts/check_dep_guards.sh        # CI dependency guards
-cargo nextest run --lib --bins          # unit tests
-cargo nextest run -E 'not binary(e2e_mock_cp)'   # every test except the e2e tier
+cargo nextest run -E 'not binary(e2e_mock_cp)'   # every test except the e2e tier (add --lib --bins for unit tests only)
+cargo test --doc                        # doctests (nextest does not run them)
 cargo nextest run --test integration_tests   # provider tests (mock provider; USE_REAL_VLLM=true for a real vLLM)
 cargo nextest run -p api --test e2e_mock_cp  # mock cloud-platform e2e (must be nextest: process-wide state)
 python3 scripts/check_zdr_logging.py         # logging tripwire (CI lint)

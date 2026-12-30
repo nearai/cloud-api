@@ -1,12 +1,12 @@
 # NEAR AI Cloud API
 
-A Rust-based cloud API for AI model inference and organization administration. Part of the NEAR AI platform alongside the Chat API.
+A Rust-based cloud API for AI model inference. Part of the NEAR AI platform alongside the Chat API.
 
 ## Quick Start
 
 ### Prerequisites
 
-- **Rust** (latest stable version)
+- **Rust** (the version pinned in `rust-toolchain.toml`)
 - **Docker & Docker Compose** (for local development)
 
 ### Development Setup
@@ -54,34 +54,34 @@ make test-integration
 make test
 ```
 
-### vLLM Integration Tests
+### Provider integration tests
 
-The vLLM integration tests require a running vLLM instance. Configure using environment variables:
+The provider integration tests use a mock provider by default. To run them
+against a real vLLM server:
 
 ```bash
-# Configure vLLM endpoint
+export USE_REAL_VLLM=true
 export VLLM_BASE_URL=http://localhost:8002
 export VLLM_API_KEY=your_vllm_api_key_here  # Optional
 export VLLM_TEST_TIMEOUT_SECS=30  # Optional
 
-# Run vLLM integration tests
 cargo nextest run --test integration_tests
 ```
 
-If not set, tests will use default values but may fail if vLLM is not running at the default URL.
-
 ## Configuration
 
-The application uses YAML configuration files located in the `config/` directory.
+The application is configured with environment variables or a `.env` file. See
+[`env.example`](env.example) and
+[`docs/local-development.md`](docs/local-development.md).
 
 ## Security
 
 This project uses [cargo-audit](https://github.com/RustSec/cargo-audit) to check for security vulnerabilities in dependencies. The audit runs automatically:
 
-- On every push/PR that modifies `Cargo.toml` or `Cargo.lock`
+- On every pull request and push to `main`
 - Daily at midnight UTC to catch newly published advisories
 
-Failed audits will block PRs. To run locally:
+A failed audit is reported on the pull request but is not a required check. To run locally:
 
 ```bash
 cargo install cargo-audit
@@ -134,8 +134,8 @@ reference, response history, or File input. Both transports normalize omitted
 or null `store` to `false` and reject `store: true`. Clients must send any
 inference history needed for a request themselves. After alias resolution,
 canonical `openai/` models use one native provider Responses inference; other
-models use the typed adapter, with a bounded inference loop for hosted web
-search. Both paths keep no response/item history. Clients execute
+models use the typed adapter, which does not execute search: declaring
+`web_search` or `web_context_search` there returns 400. Both paths keep no response/item history. Clients execute
 `function` and `custom` tools, including tools grouped in a `namespace`, then
 replay the calls and results in their next request. See the [Responses compatibility and
 replay guide](docs/local-development.md#stateless-responses-and-attestation-retention)

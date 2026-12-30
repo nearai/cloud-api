@@ -2,7 +2,7 @@
 
 This guide walks through running the cloud-api locally and exercising the
 HTTP surface end-to-end with `curl`. It complements the quick-start in the
-top-level [`README.md`](../README.md) by covering the mock-auth flow, the
+top-level [`README.md`](../README.md) by covering the
 API-key path to an inference request, and how to point local cloud-api at
 real inference backends.
 

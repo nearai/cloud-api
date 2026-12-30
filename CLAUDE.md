@@ -10,7 +10,7 @@ Guidance for Claude Code and other agents working in this repository. Topic rule
 
 This service runs in a Trusted Execution Environment, and customer trust depends on never exposing customer data. **IMPORTANT: before adding or changing any log, metric label, or `Debug` output, follow `.claude/rules/privacy-logging.md`.** It defines what may be logged (IDs, counts, latencies, error codes) and what never may (credentials and customer content). Customer content also never goes in an outbound call other than to the inference provider; `scripts/check_zdr_logging.py` and the canary test in `crates/api/tests/mock_cp/` enforce it.
 
-Also: API keys and session tokens are SHA-256 hashed before storage, customer data is encrypted at rest and in transit, authentication flows use HTTPS/TLS, and secrets never go into the repository.
+Also: this service has no database, client traffic uses HTTPS/TLS, and secrets never go into the repository.
 
 ## Project overview
 
@@ -30,7 +30,7 @@ cargo fmt --all -- --check              # CI format check
 cargo clippy --all-targets --all-features -- -D warnings   # CI lint
 bash scripts/check_dep_guards.sh        # CI dependency guards
 cargo nextest run --lib --bins          # unit tests
-cargo nextest run --test integration_tests   # vLLM integration (needs a vLLM server)
+cargo nextest run --test integration_tests   # provider tests (mock provider; USE_REAL_VLLM=true for a real vLLM)
 cargo nextest run -p api --test e2e_mock_cp  # mock cloud-platform e2e (must be nextest: process-wide state)
 python3 scripts/check_zdr_logging.py         # logging tripwire (CI lint)
 python3 -B -m unittest discover -s scripts/tests   # tests for the CI scripts
@@ -47,26 +47,17 @@ crates/
 ├── services/             # domain logic; each domain declares its traits in ports.rs
 ├── cp_client/            # cloud-platform HTTP client and the adapters over its routes
 ├── config/               # environment-based configuration
-└── inference_providers/  # inference backend abstraction (vLLM and attested providers)
+├── inference_providers/  # inference backend abstraction (vLLM, attested and external providers)
+├── anthropic_compat/     # pure OpenAI Chat Completions <-> Anthropic Messages translation
+├── placement/            # smart-routing decision logic (replica choice from signed host load)
+└── tinfoil_provenance/   # offline Sigstore verification of Tinfoil release attestations
 ```
 
 The layering rules and the existing seams to extend are in `.claude/rules/architecture.md`.
 
-### Multi-tenancy
-
-```
-Organization (tenant root)
-├── Members (owner, admin, member)
-├── Workspaces
-│   ├── API keys (workspace-scoped)
-│   └── Settings
-├── Usage limits (org-level enforcement)
-└── Rate limits
-```
-
 ### Authentication
 
-**API keys** authenticate inference: `/v1/chat/completions`, `/v1/responses/*`, attestation. `Authorization: Bearer sk-live-...` or `sk-test-...`; SHA-256 hashed, workspace-scoped, with last-used tracking and optional expiry. This service accepts no session or admin credential.
+**API keys** authenticate inference: `/v1/chat/completions`, `/v1/responses/*`, attestation. `Authorization: Bearer sk-...`. Keys are workspace-scoped; cloud-platform issues and checks them. This service accepts no session or admin credential.
 
 ### Inference
 
@@ -111,11 +102,11 @@ The model catalog is read from cloud-platform, and each catalog row carries the 
 
 ### Configuration
 
-Static config: environment variables or a `.env` file (see `env.example`), structs in `crates/config/src/types.rs`, YAML templates in `config/`. Runtime-changeable config is served by cloud-platform in its runtime configuration and applied to registered setting keys: `.claude/rules/architecture.md`.
+Static config: environment variables or a `.env` file (see `env.example`), structs in `crates/config/src/types.rs`. Runtime-changeable config is served by cloud-platform in its runtime configuration and applied to registered setting keys: `.claude/rules/architecture.md`.
 
 ### Observability
 
-Structured logging with `tracing`; production runs at `info` with per-module levels (`LOG_MODULE_API=info`, `LOG_MODULE_SERVICES=debug`). Metrics go out through OpenTelemetry (OTLP exporter), with Datadog integration available.
+Structured logging with `tracing`, with per-module levels (`LOG_MODULE_API`, `LOG_MODULE_SERVICES`). Metrics and traces go out through OpenTelemetry (OTLP exporter).
 
 ### External billing service
 
@@ -142,6 +133,6 @@ The list in `crates/api/src/openapi_deprecation.rs` marks operations as `depreca
 
 ## Troubleshooting
 
-- **vLLM integration tests fail**: set `VLLM_BASE_URL` (and `VLLM_API_KEY` if needed) and check the model is served.
+- **Integration tests fail with `USE_REAL_VLLM` set**: set `VLLM_BASE_URL` (and `VLLM_API_KEY` if needed) and check the model is served.
 - **Server won't start**: check required variables in `env.example`, then the startup logs for the specific error.
 - **Model discovery not working**: check `CLOUD_PLATFORM_URL` is reachable, the catalog has a row for the model, and `INFERENCE_API_KEY` is correct.

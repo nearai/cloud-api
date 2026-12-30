@@ -10,14 +10,9 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use async_trait::async_trait;
 use uuid::Uuid;
 
-use crate::{
-    conversations::models::ConversationId,
-    responses::{models, ports},
-    workspace::WorkspaceId,
-};
+use crate::{responses::models, workspace::WorkspaceId};
 
 #[derive(Default)]
 struct TransientResponseStore {
@@ -26,23 +21,22 @@ struct TransientResponseStore {
 }
 
 struct TransientResponseItem {
-    id: Uuid,
     response_id: Uuid,
     item: models::ResponseOutputItem,
 }
 
-struct TransientResponseRepository {
+pub(super) struct TransientResponseRepository {
     store: Arc<TransientResponseStore>,
 }
 
-struct TransientResponseItemsRepository {
+pub(super) struct TransientResponseItemsRepository {
     store: Arc<TransientResponseStore>,
 }
 
 /// Build repository implementations that live only for one Responses request.
 pub(super) fn repositories() -> (
-    Arc<dyn ports::ResponseRepositoryTrait>,
-    Arc<dyn ports::ResponseItemRepositoryTrait>,
+    Arc<TransientResponseRepository>,
+    Arc<TransientResponseItemsRepository>,
 ) {
     let store = Arc::new(TransientResponseStore::default());
 
@@ -110,14 +104,6 @@ fn initial_response(request: models::CreateResponseRequest) -> (Uuid, models::Re
             metadata: Some(request.metadata.unwrap_or_else(|| serde_json::json!({}))),
         },
     )
-}
-
-fn response_item_id(item: &models::ResponseOutputItem) -> Uuid {
-    item.id()
-        .rsplit('_')
-        .next()
-        .and_then(|id| Uuid::parse_str(id).ok())
-        .unwrap_or_else(Uuid::new_v4)
 }
 
 fn decorate_response_item(
@@ -211,9 +197,8 @@ fn decorate_response_item(
     }
 }
 
-#[async_trait]
-impl ports::ResponseRepositoryTrait for TransientResponseRepository {
-    async fn create(
+impl TransientResponseRepository {
+    pub(super) async fn create(
         &self,
         _workspace_id: WorkspaceId,
         _api_key_id: Uuid,
@@ -228,21 +213,7 @@ impl ports::ResponseRepositoryTrait for TransientResponseRepository {
         Ok(response)
     }
 
-    async fn get_by_id(
-        &self,
-        id: models::ResponseId,
-        _workspace_id: WorkspaceId,
-    ) -> anyhow::Result<Option<models::ResponseObject>> {
-        Ok(self
-            .store
-            .responses
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Transient response store lock poisoned"))?
-            .get(&id.0)
-            .cloned())
-    }
-
-    async fn update(
+    pub(super) async fn update(
         &self,
         id: models::ResponseId,
         _workspace_id: WorkspaceId,
@@ -269,13 +240,11 @@ impl ports::ResponseRepositoryTrait for TransientResponseRepository {
     }
 }
 
-#[async_trait]
-impl ports::ResponseItemRepositoryTrait for TransientResponseItemsRepository {
-    async fn create(
+impl TransientResponseItemsRepository {
+    pub(super) async fn create(
         &self,
         response_id: models::ResponseId,
         _api_key_id: Uuid,
-        _conversation_id: Option<ConversationId>,
         mut item: models::ResponseOutputItem,
     ) -> anyhow::Result<models::ResponseOutputItem> {
         let response = self
@@ -293,7 +262,6 @@ impl ports::ResponseItemRepositoryTrait for TransientResponseItemsRepository {
             .lock()
             .map_err(|_| anyhow::anyhow!("Transient response item store lock poisoned"))?
             .push(TransientResponseItem {
-                id: response_item_id(&item),
                 response_id: response_id.0,
                 item: item.clone(),
             });
@@ -301,22 +269,7 @@ impl ports::ResponseItemRepositoryTrait for TransientResponseItemsRepository {
         Ok(item)
     }
 
-    async fn get_by_id(
-        &self,
-        id: models::ResponseItemId,
-        _workspace_id: WorkspaceId,
-    ) -> anyhow::Result<Option<models::ResponseOutputItem>> {
-        Ok(self
-            .store
-            .response_items
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Transient response item store lock poisoned"))?
-            .iter()
-            .find(|stored| stored.id == id.0)
-            .map(|stored| stored.item.clone()))
-    }
-
-    async fn list_by_response(
+    pub(super) async fn list_by_response(
         &self,
         response_id: models::ResponseId,
     ) -> anyhow::Result<Vec<models::ResponseOutputItem>> {
@@ -335,7 +288,6 @@ impl ports::ResponseItemRepositoryTrait for TransientResponseItemsRepository {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ports::ResponseItemRepositoryTrait;
 
     #[test]
     fn initial_response_preserves_the_requested_tool_choice() {
@@ -407,7 +359,6 @@ mod tests {
             .create(
                 models::ResponseId(response_id),
                 Uuid::new_v4(),
-                None,
                 stream_item.clone(),
             )
             .await
@@ -469,7 +420,7 @@ mod tests {
         };
 
         response_items
-            .create(response_id.clone(), api_key_id, None, message)
+            .create(response_id.clone(), api_key_id, message)
             .await
             .unwrap();
 

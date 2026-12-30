@@ -797,16 +797,6 @@ impl TokenUsage {
     }
 }
 
-/// Audio output data (for Qwen3-Omni and similar models)
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AudioOutput {
-    /// Base64-encoded audio data
-    pub data: String,
-    /// MIME type of the audio (e.g., "audio/wav", "audio/mp3")
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub mime_type: Option<String>,
-}
-
 /// Validated E2EE v4 SSE frame kind, populated exclusively by the v4 SSE parser.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum V4SseFrameKind {
@@ -1405,9 +1395,6 @@ pub struct ImageEditParams {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub response_format: Option<String>,
 }
-
-/// Image edit response (reuses same structure as image generation)
-pub type ImageEditResponse = ImageGenerationResponse;
 
 /// Image edit response with raw bytes (for TEE verification)
 pub type ImageEditResponseWithBytes = ImageGenerationResponseWithBytes;

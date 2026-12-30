@@ -270,9 +270,4 @@ pub trait CompletionServiceTrait: Send + Sync {
         model_name: &str,
         caller: crate::models::ModelCaller,
     ) -> Result<Option<crate::models::ModelWithPricing>, anyhow::Error>;
-
-    /// Get the inference provider pool for direct access
-    fn get_inference_provider_pool(
-        &self,
-    ) -> std::sync::Arc<crate::inference_provider_pool::InferenceProviderPool>;
 }

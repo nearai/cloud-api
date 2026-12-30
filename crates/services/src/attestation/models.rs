@@ -160,17 +160,6 @@ impl SignatureKind {
             SignatureKind::Gateway => "gateway",
         }
     }
-
-    /// Parse the database string representation. Returns `None` for unknown
-    /// values so an unexpected row degrades to "kind unknown" instead of
-    /// failing the whole signature lookup.
-    pub fn from_db_str(s: &str) -> Option<Self> {
-        match s {
-            "provider_tee" => Some(SignatureKind::ProviderTee),
-            "gateway" => Some(SignatureKind::Gateway),
-            _ => None,
-        }
-    }
 }
 
 /// The organization and workspace of the API key that created a signature.

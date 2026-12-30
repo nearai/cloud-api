@@ -1635,29 +1635,6 @@ impl ChatCompletionRequest {
 
         Ok(())
     }
-
-    /// Check if request contains image content (for size limit selection)
-    pub fn has_image_content(&self) -> bool {
-        self.messages.iter().any(|m| {
-            matches!(
-                &m.content,
-                Some(MessageContent::Parts(parts))
-                    if parts.iter().any(|p| matches!(p, MessageContentPart::ImageUrl { .. }))
-            )
-        })
-    }
-
-    /// Check if request contains audio content (for size limit selection)
-    /// Checks for both OpenAI format (input_audio) and vLLM format (audio_url)
-    pub fn has_audio_content(&self) -> bool {
-        self.messages.iter().any(|m| {
-            matches!(
-                &m.content,
-                Some(MessageContent::Parts(parts))
-                    if parts.iter().any(|p| matches!(p, MessageContentPart::InputAudio { .. } | MessageContentPart::AudioUrl { .. }))
-            )
-        })
-    }
 }
 
 impl CompletionRequest {
@@ -3114,9 +3091,6 @@ mod tests {
         // Image content is now allowed for multimodal passthrough
         let result = request.validate();
         assert!(result.is_ok());
-        // Test helper method
-        assert!(request.has_image_content());
-        assert!(!request.has_audio_content());
     }
 
     #[test]
@@ -3155,9 +3129,6 @@ mod tests {
         // Audio content is now allowed for multimodal passthrough
         let result = request.validate();
         assert!(result.is_ok());
-        // Test helper method
-        assert!(!request.has_image_content());
-        assert!(request.has_audio_content());
     }
 
     #[test]
@@ -3191,9 +3162,6 @@ mod tests {
         // File content is now allowed for multimodal passthrough
         let result = request.validate();
         assert!(result.is_ok());
-        // File content doesn't count as image or audio
-        assert!(!request.has_image_content());
-        assert!(!request.has_audio_content());
     }
 
     #[test]

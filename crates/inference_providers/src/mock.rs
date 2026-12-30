@@ -838,6 +838,7 @@ pub struct MockProvider {
     anthropic_raw_handler: Option<AnthropicRawHandler>,
     embeddings_raw_handler: Option<EmbeddingsRawHandler>,
     attestation_reports_handler: Option<AttestationReportsHandler>,
+    attestation_error: Option<AttestationError>,
     systemone_handler: Option<SystemOneHandler>,
     privacy_classify_handler: Option<PrivacyClassifyHandler>,
     /// List of available mock models
@@ -1071,6 +1072,12 @@ impl MockProvider {
         }
     }
 
+    /// Make every single-report call fail with this error.
+    pub fn with_attestation_error(mut self, error: AttestationError) -> Self {
+        self.attestation_error = Some(error);
+        self
+    }
+
     /// Supply a fleet report collection for provider-pool tests.
     pub fn with_attestation_reports_handler(
         self,
@@ -1161,6 +1168,7 @@ impl MockProvider {
             anthropic_raw_handler: None,
             embeddings_raw_handler: None,
             attestation_reports_handler: None,
+            attestation_error: None,
             systemone_handler: None,
             privacy_classify_handler: None,
         }
@@ -1208,6 +1216,7 @@ impl MockProvider {
             anthropic_raw_handler: None,
             embeddings_raw_handler: None,
             attestation_reports_handler: None,
+            attestation_error: None,
             systemone_handler: None,
             privacy_classify_handler: None,
         }
@@ -1253,6 +1262,7 @@ impl MockProvider {
             anthropic_raw_handler: None,
             embeddings_raw_handler: None,
             attestation_reports_handler: None,
+            attestation_error: None,
             systemone_handler: None,
             privacy_classify_handler: None,
         }
@@ -2348,6 +2358,9 @@ impl crate::InferenceProvider for MockProvider {
             return Err(AttestationError::FetchError(
                 "Mock attestation failure (simulating blocked backend)".to_string(),
             ));
+        }
+        if let Some(error) = &self.attestation_error {
+            return Err(error.clone());
         }
         // Same check as inference-proxy: only the exact lowercase names pass.
         if !matches!(signing_algo.as_deref(), None | Some("ecdsa" | "ed25519")) {

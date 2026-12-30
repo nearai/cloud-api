@@ -163,9 +163,7 @@ async fn gateway_attestation_fails_when_every_near_fleet_has_no_serving_backends
         .await
         .unwrap_err();
     match error {
-        AttestationError::FetchError(message) => {
-            assert!(message.contains("No provider found"), "{message}")
-        }
+        AttestationError::ProviderNotFound(model) => assert_eq!(model, MODEL),
         other => panic!("unexpected error kind: {other:?}"),
     }
 }
@@ -310,4 +308,86 @@ async fn gateway_attestation_default_plural_method_keeps_single_report_providers
     let reports = fetch(&pool, None, None).await.unwrap();
     assert_eq!(reports.len(), 1);
     assert_eq!(reports[0]["model"], MODEL);
+}
+
+fn third_party(error: AttestationError) -> Arc<MockProvider> {
+    Arc::new(
+        MockProvider::new()
+            .with_tier(ProviderTier::Attested3p)
+            .with_provider_source(ProviderSource::Chutes)
+            .with_attestation_error(error.clone())
+            .with_attestation_reports_handler(move |_, _, _, _, _| Err(error.clone())),
+    )
+}
+
+fn signer_missing() -> Arc<MockProvider> {
+    third_party(AttestationError::SigningAddressNotFound("wanted".into()))
+}
+
+fn fetch_failing() -> Arc<MockProvider> {
+    third_party(AttestationError::FetchError("backend timed out".into()))
+}
+
+#[tokio::test]
+async fn a_fetch_failure_is_not_hidden_by_a_later_missing_signer() {
+    let pool = pool_with(vec![fetch_failing(), signer_missing()]).await;
+    let error = fetch(&pool, None, Some("wanted".into())).await.unwrap_err();
+    assert!(
+        matches!(error, AttestationError::FetchError(_)),
+        "{error:?}"
+    );
+
+    let error = pool
+        .get_single_attestation_report(MODEL.into(), None, None, Some("wanted".into()), false)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, AttestationError::FetchError(_)),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_missing_signer_is_reported_when_no_provider_failed() {
+    let pool = pool_with(vec![signer_missing(), signer_missing()]).await;
+    let error = fetch(&pool, None, Some("wanted".into())).await.unwrap_err();
+    assert!(
+        matches!(error, AttestationError::SigningAddressNotFound(_)),
+        "{error:?}"
+    );
+
+    let error = pool
+        .get_single_attestation_report(MODEL.into(), None, None, Some("wanted".into()), false)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, AttestationError::SigningAddressNotFound(_)),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_earlier_missing_signer_does_not_hide_a_later_fetch_failure() {
+    let pool = pool_with(vec![signer_missing(), fetch_failing()]).await;
+    let error = pool
+        .get_single_attestation_report(MODEL.into(), None, None, Some("wanted".into()), false)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, AttestationError::FetchError(_)),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_model_without_providers_is_provider_not_found() {
+    let pool = pool_with(vec![]).await;
+    let error = pool
+        .get_single_attestation_report(MODEL.into(), None, None, None, false)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, AttestationError::ProviderNotFound(_)),
+        "{error:?}"
+    );
 }

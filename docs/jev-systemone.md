@@ -51,7 +51,7 @@ precedence). The existing per-model `providerConfig.api_key` override also works
 Use that override for an OpenRouter credential; do not put secrets in checked-in
 model configuration.
 
-Register through the existing admin model API. Relevant fields:
+Register the model in the platform's model catalog. Relevant fields:
 
 ```json
 {
@@ -76,7 +76,7 @@ Register through the existing admin model API. Relevant fields:
 
 This is an **inactive configuration example**, not a deployment or pricing
 recommendation. Set verified context/output limits and token prices before
-activation, following the existing admin pricing gate. Prices are integer
+activation. Prices are integer
 nano-USD per token. TypeSafe currently reports free output tokens; configure a
 zero output price explicitly (and the required `allowFree` acknowledgement)
 instead of treating every decision model's output as free. Confirm the current

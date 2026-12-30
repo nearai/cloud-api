@@ -20,7 +20,6 @@ Thumbs.db
 
 # Docker files (not needed in the image)
 Dockerfile
-docker-compose*.yml
 .dockerignore
 
 # Documentation

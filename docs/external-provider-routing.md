@@ -26,7 +26,7 @@ provider's ZDR endpoints, without fallback:
 ```
 
 The initial policy surface supports only the extra JSON `provider` object.
-The admin write path and provider loader reject unknown external-config fields,
+The provider loader rejects unknown external-config fields,
 policies on other backends, empty or non-object provider policies, and other
 enforced top-level keys (including typed or backend-normalized fields such as
 `model`, `messages`, `reasoning_effort`, and `top_k`).

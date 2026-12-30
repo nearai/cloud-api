@@ -4455,6 +4455,8 @@ impl InferenceProviderPool {
     /// failure on our side outranks "no provider", "no such signer" and "cannot
     /// be attested", so a later provider that merely lacks the signer or
     /// never attests cannot hide it.
+    /// "No provider" outranks "no such signer": a provider
+    /// with nothing serving may be the one that holds the signer.
     fn more_telling_attestation_error(
         kept: Option<AttestationError>,
         next: AttestationError,

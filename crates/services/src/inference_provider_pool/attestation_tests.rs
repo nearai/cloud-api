@@ -424,3 +424,23 @@ async fn a_model_that_never_attests_is_reported_as_not_supported() {
         "{error:?}"
     );
 }
+
+#[tokio::test]
+async fn a_provider_with_nothing_serving_outranks_a_missing_signer() {
+    let missing = || third_party(AttestationError::SigningAddressNotFound("0xabc".into()));
+    let none_serving = || third_party(AttestationError::ProviderNotFound(MODEL.into()));
+    for providers in [
+        vec![missing(), none_serving()],
+        vec![none_serving(), missing()],
+    ] {
+        let pool = pool_with(providers).await;
+        let error = pool
+            .get_single_attestation_report(MODEL.into(), None, None, None, false)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, AttestationError::ProviderNotFound(_)),
+            "{error:?}"
+        );
+    }
+}

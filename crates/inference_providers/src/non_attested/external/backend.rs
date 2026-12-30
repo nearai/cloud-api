@@ -141,7 +141,7 @@ pub trait ExternalBackend: Send + Sync {
     /// The backend is responsible for:
     /// - Translating ImageEditParams to provider-specific format
     /// - Making the HTTP request
-    /// - Parsing the response and translating it back to our ImageEditResponse format
+    /// - Parsing the response and translating it back to our ImageEditResponseWithBytes format
     ///
     /// Default implementation returns an error indicating image editing is not supported.
     async fn image_edit(

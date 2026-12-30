@@ -7,6 +7,5 @@ yanked = "warn"
 unmaintained = "workspace"
 unsound = "workspace"
 unused-ignored-advisory = "warn"
-ignore = [
-    { id = "RUSTSEC-2023-0071", reason = "rsa is listed in Cargo.lock only as an optional RustCrypto backend of dcap-qvl-webpki (via dcap-qvl). services builds dcap-qvl with the ring backend, so rsa is not compiled into any cloud-api binary. cargo-deny therefore warns that this ignore was not encountered." },
-]
+# .cargo/audit.toml ignores RUSTSEC-2023-0071 because rsa is only in the lock file. Not ignored here: this check must fail if rsa is ever compiled in.
+ignore = []

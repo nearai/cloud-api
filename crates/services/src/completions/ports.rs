@@ -178,7 +178,6 @@ pub struct ModelCapabilities {
 
 // Port/Trait definitions (no implementations!)
 
-#[cfg_attr(test, mockall::automock)]
 #[async_trait]
 pub trait CompletionServiceTrait: Send + Sync {
     /// Acquire one organization/model concurrency slot for a direct transport

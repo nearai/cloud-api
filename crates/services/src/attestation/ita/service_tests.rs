@@ -187,7 +187,10 @@ async fn model_flow_fails_closed_on_incompatible_provider_evidence() -> TestResu
         .expect_err("incompatible evidence must fail");
 
     // Then: the service returns an explicit evidence/provider error and does not attest misleading tokens.
-    assert!(matches!(error, AttestationError::ItaInvalidEvidence { .. }));
+    assert!(matches!(
+        error,
+        AttestationError::ItaUnsupportedProviderEvidence
+    ));
     assert_eq!(server.requests().len(), 1);
     Ok(())
 }

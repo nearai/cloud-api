@@ -185,8 +185,9 @@ impl From<services::attestation::models::AttestationReport> for AttestationRespo
         (status = 200, description = "Attestation report retrieved", body = AttestationResponse),
         (status = 400, description = "Invalid nonce, signing_algo or provider, or unknown model (a model the caller may not use is reported as unknown)", body = ErrorResponse),
         (status = 401, description = "An API key was sent and is invalid", body = ErrorResponse),
+        (status = 404, description = "No backend serving the model has the requested signing_address", body = ErrorResponse),
         (status = 429, description = "Too many anonymous requests in progress; retry after `Retry-After` seconds or send an API key", body = ErrorResponse),
-        (status = 503, description = "Service unavailable", body = ErrorResponse)
+        (status = 503, description = "No provider can attest the model, or a provider failed", body = ErrorResponse)
     ),
     security(
         (),

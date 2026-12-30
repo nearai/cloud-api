@@ -1,6 +1,19 @@
 use crate::attestation::{ita::ItaClientError, AttestationError};
 
-pub(in crate::attestation::ita) fn map_ita_client_error(error: ItaClientError) -> AttestationError {
+/// Which verifier call failed. A verifier 400 means different things for each.
+#[derive(Debug, Clone, Copy)]
+pub(in crate::attestation::ita) enum ItaCall {
+    /// Requesting a verifier nonce: the caller sends nothing the verifier sees.
+    Nonce,
+    /// Submitting evidence. `caller_set_policy` is true when the caller sent
+    /// `policy_ids`, `policy_must_match` or `token_signing_alg`.
+    Attest { caller_set_policy: bool },
+}
+
+pub(in crate::attestation::ita) fn map_ita_client_error(
+    error: ItaClientError,
+    call: ItaCall,
+) -> AttestationError {
     match error {
         ItaClientError::MissingCredentials | ItaClientError::InvalidConfig { .. } => {
             AttestationError::ItaUnavailable {
@@ -12,21 +25,27 @@ pub(in crate::attestation::ita) fn map_ita_client_error(error: ItaClientError) -
         }
         ItaClientError::Timeout => AttestationError::ItaTimeout,
         ItaClientError::NonRetryableStatus { status, detail } if status.as_u16() == 400 => {
-            AttestationError::ItaInvalidEvidence {
-                reason: append_detail(
-                    format!("ITA rejected evidence with status {status}"),
-                    detail,
-                ),
+            let reason = append_detail(
+                format!("ITA rejected the request with status {status}"),
+                detail,
+            );
+            match call {
+                // The caller's policy parameters can make the verifier refuse.
+                ItaCall::Attest {
+                    caller_set_policy: true,
+                } => AttestationError::ItaRequestRejected { reason },
+                // Nothing the caller sent reaches the verifier here, so the
+                // evidence we built or the nonce request is at fault.
+                ItaCall::Attest {
+                    caller_set_policy: false,
+                } => AttestationError::ItaInvalidEvidence { reason },
+                ItaCall::Nonce => AttestationError::ItaBadUpstream { reason },
             }
         }
-        ItaClientError::NonRetryableStatus { status, detail } => {
-            // 400 detail describes the caller's evidence and belongs in the
-            // response; for auth/infra statuses the body is ITA account text
-            // (request ids, tenant hints) — log it for operators, keep the
-            // client-facing reason to the bare status.
-            if let Some(detail) = &detail {
-                tracing::warn!(status = %status, detail = %detail, "ITA returned non-retryable status");
-            }
+        ItaClientError::NonRetryableStatus { status, .. } => {
+            // For auth/infra statuses the body is account text, so only the
+            // bare status is logged and returned.
+            tracing::warn!(status = %status, "ITA returned non-retryable status");
             AttestationError::ItaBadUpstream {
                 reason: format!("ITA returned status {status}"),
             }

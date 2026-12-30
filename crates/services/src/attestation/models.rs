@@ -22,6 +22,14 @@ pub enum AttestationError {
     #[error("Model '{0}' not found. It's not a valid model name or alias.")]
     UnknownModel(String),
 
+    /// No backend serving the model has the requested signing address.
+    #[error("Signing address not found: {0}")]
+    SigningAddressNotFound(String),
+
+    /// No provider is registered, or none is serving, for the model.
+    #[error("No provider is available for model '{0}'")]
+    NoProviderForModel(String),
+
     #[error("Internal error: {0}")]
     InternalError(String),
 
@@ -37,8 +45,19 @@ pub enum AttestationError {
     #[error("ITA upstream error: {reason}")]
     ItaBadUpstream { reason: String },
 
+    /// Evidence the service collected cannot be used (malformed, bound to the
+    /// wrong nonce, report data mismatch). A failure on our side.
     #[error("ITA evidence is invalid: {reason}")]
     ItaInvalidEvidence { reason: String },
+
+    /// The model's provider does not offer evidence the verifier accepts.
+    #[error("The model's provider does not offer ITA-compatible evidence")]
+    ItaUnsupportedProviderEvidence,
+
+    /// The verifier refused the request, and the caller had supplied policy
+    /// parameters that can cause that.
+    #[error("ITA rejected the request: {reason}")]
+    ItaRequestRejected { reason: String },
 
     /// A signature with the same id and algorithm is already stored for
     /// another owner, or with no owner. The existing row is left unchanged.
@@ -53,6 +72,23 @@ pub enum AttestationError {
     StreamDisconnected,
 }
 
+impl From<inference_providers::models::AttestationError> for AttestationError {
+    /// Keep what the provider layer knows: a missing signer and a missing
+    /// provider are told apart from a failed fetch.
+    fn from(error: inference_providers::models::AttestationError) -> Self {
+        use inference_providers::models::AttestationError as Provider;
+        match error {
+            Provider::SigningAddressNotFound(address) => {
+                AttestationError::SigningAddressNotFound(address)
+            }
+            Provider::ProviderNotFound(model) => AttestationError::NoProviderForModel(model),
+            other @ (Provider::FetchError(_)
+            | Provider::InvalidResponse(_)
+            | Provider::Unknown(_)) => AttestationError::ProviderError(other.to_string()),
+        }
+    }
+}
+
 impl AttestationError {
     /// A constant label for logs. The variants' messages can carry ids or
     /// upstream error text, so logs use this instead of the error itself.
@@ -64,12 +100,16 @@ impl AttestationError {
             AttestationError::ClientError(_) => "client_error",
             AttestationError::InvalidParameter(_) => "invalid_parameter",
             AttestationError::UnknownModel(_) => "unknown_model",
+            AttestationError::SigningAddressNotFound(_) => "signing_address_not_found",
+            AttestationError::NoProviderForModel(_) => "no_provider_for_model",
             AttestationError::InternalError(_) => "internal_error",
             AttestationError::ItaUnavailable { .. } => "ita_unavailable",
             AttestationError::ItaRateLimited { .. } => "ita_rate_limited",
             AttestationError::ItaTimeout => "ita_timeout",
             AttestationError::ItaBadUpstream { .. } => "ita_bad_upstream",
             AttestationError::ItaInvalidEvidence { .. } => "ita_invalid_evidence",
+            AttestationError::ItaUnsupportedProviderEvidence => "ita_unsupported_provider_evidence",
+            AttestationError::ItaRequestRejected { .. } => "ita_request_rejected",
             AttestationError::OwnerConflict => "owner_conflict",
             AttestationError::StreamDisconnected => "stream_disconnected",
         }

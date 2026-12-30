@@ -288,7 +288,7 @@ impl AttestationService {
                                     signing_address,
                                 )
                                 .await
-                                .map_err(|e| AttestationError::ProviderError(e.to_string()));
+                                .map_err(AttestationError::from);
                         }
                         pool.get_attestation_report(
                             canonical,
@@ -303,7 +303,7 @@ impl AttestationService {
                             provider_filter,
                         )
                         .await
-                        .map_err(|e| AttestationError::ProviderError(e.to_string()))
+                        .map_err(AttestationError::from)
                     } else {
                         Ok(vec![])
                     }

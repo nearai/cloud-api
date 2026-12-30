@@ -6,10 +6,12 @@ Cloud API uses a provider usage summary when one arrives, including after a
 terminal choice chunk. If a stream ends without one, a client disconnect with
 no provider error records an estimate with stop reason `client_disconnect`;
 a completed stream records an estimate with stop reason `incomplete`. A
-provider or transport error (`last_error`) records no usage when no summary
-arrived.
+provider or transport error on a stream that had started (a response ID or
+output text arrived) records the same estimate, with a stop reason taken from
+the error. An error before that records no usage.
 
-If more output arrives after the last provider usage snapshot, the record
+If more output arrives after the last provider usage snapshot and there is no
+provider or transport error, the record
 keeps the reported prompt and cache tokens and uses the greater of the
 reported output count and the output estimate below. A usage snapshot that
 covers the last observed output remains authoritative, including when the
@@ -17,7 +19,9 @@ client disconnects before the terminal marker.
 
 A missing provider response ID does not discard observed usage. Such records
 receive an independent inference ID and leave the provider request ID absent.
-An empty stream without provider usage creates no estimated record.
+A stream with no response ID, output text or provider usage creates no record
+of its own. If the client dropped it after dispatch, the request's final bills
+the input estimate.
 
 The input estimate includes message text, tool definitions, `tool_choice`,
 prior `tool_calls`, and a fixed 1,024 tokens per non-text content part by
@@ -41,9 +45,9 @@ stream the provider had started that is cut short with no usage report (the
 client left, or the provider failed) is always billed at least the stream's own input estimate (the same
 number whether it is cut before or after its first chunk), because the provider
 charges for the input. A stream that withholds its
-estimate (a client-encrypted request, see above) is billed none. Invalid values fail configuration loading.
+estimate (a client-encrypted request, see above) is billed none.
 
-The native Anthropic streaming endpoint uses the same switch and output
+The native Anthropic streaming endpoint uses the same output
 heuristic for text, thinking, and tool JSON deltas after its last output
 usage snapshot. Reported input and cache counts are preserved. A final
 output usage snapshot remains authoritative, even if the connection closes

@@ -448,8 +448,10 @@ fn allowed(candidates: usize) -> AdmitAllowed {
 fn machine_issued_keys_have_no_user_in_either_authorization_path() {
     let mut admitted = allowed(1);
     admitted.identity.created_by_user_id = None;
-    let mut grant: Grant = serde_json::from_str(&full_answer(serde_json::json!({}))).unwrap();
-    grant.created_by_user_id = None;
+    let mut answer: serde_json::Value =
+        serde_json::from_str(&full_answer(serde_json::json!({}))).unwrap();
+    answer["created_by_user_id"] = serde_json::Value::Null;
+    let grant: Grant = serde_json::from_value(answer).unwrap();
 
     let metered = authenticated_from_admit(&admitted);
     let unmetered = authenticated_from(grant).unwrap().unwrap();

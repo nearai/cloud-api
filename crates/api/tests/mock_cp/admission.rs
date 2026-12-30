@@ -32,6 +32,9 @@ async fn machine_issued_key_preserves_usage_attribution() {
     let response = stack.chat(&api_key, hello()).await;
 
     assert_eq!(response.status_code(), 200);
+    let forwarded = stack.provider.last_chat_params().await.unwrap();
+    assert!(forwarded.user.is_none());
+
     let record = &stack.published(1).await[0];
     assert_eq!(
         record["header"]["org_id"],
@@ -54,6 +57,12 @@ async fn an_admitted_key_reaches_the_provider_with_the_platforms_identity() {
 
     let response = stack.chat(&api_key, hello()).await;
     assert_eq!(response.status_code(), 200, "{}", response.text());
+
+    let forwarded = stack.provider.last_chat_params().await.unwrap();
+    assert_eq!(
+        forwarded.user,
+        grant.created_by_user_id.map(|id| id.to_string())
+    );
 
     // One admission call: cloud-api's service token on the call, the caller's own key in the
     // body, and the identity it returned is the one usage is attributed to.

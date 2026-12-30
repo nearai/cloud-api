@@ -36,7 +36,6 @@ async fn interrupted_reasoning_and_custom_arguments_keep_the_original_failure() 
     let mut ctx = ResponseStreamContext::new(
         response_id.clone(),
         key,
-        None,
         response.id.clone(),
         None,
         response.created_at,
@@ -177,7 +176,6 @@ async fn completion_rounds_record_billing_identity_and_detect_missing_usage() {
     let mut ctx = ResponseStreamContext::new(
         ResponseServiceImpl::extract_response_uuid(&response).unwrap(),
         key,
-        None,
         response.id.clone(),
         None,
         response.created_at,
@@ -209,7 +207,7 @@ async fn completion_rounds_record_billing_identity_and_detect_missing_usage() {
         chunks: Vec<Result<inference_providers::SSEEvent, inference_providers::CompletionError>>,
         ctx: &mut ResponseStreamContext,
         emitter: &mut EventEmitter,
-        items: &Arc<dyn ports::ResponseItemRepositoryTrait>,
+        items: &Arc<transient::TransientResponseItemsRepository>,
         request: &models::CreateResponseRequest,
     ) -> crate::responses::service_helpers::ProcessStreamResult {
         let mut stream: Pin<
@@ -304,7 +302,6 @@ async fn failed_response_keeps_identity_sequence_partial_output_and_usage() {
         let mut ctx = ResponseStreamContext::new(
             ResponseServiceImpl::extract_response_uuid(&response).unwrap(),
             api_key,
-            None,
             response.id.clone(),
             None,
             response.created_at,

@@ -65,7 +65,6 @@ opentelemetry_sdk = { version = "0.33", features = ["trace"] }
 zeroize = "1.9"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt"] }
 futures-util = "0.3"
-tokio-test = "0.4"
 dotenvy = "0.15.7"
 serial_test = "4.0"
 wiremock = "0.6"

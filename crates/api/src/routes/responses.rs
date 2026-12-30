@@ -295,13 +295,7 @@ fn map_response_error_to_status(error: &ServiceResponseError) -> StatusCode {
         ServiceResponseError::Completion(error) => {
             crate::routes::common::map_domain_error_to_status(error)
         }
-        ServiceResponseError::UnknownTool(_) => StatusCode::BAD_REQUEST,
-        ServiceResponseError::EmptyToolName => StatusCode::BAD_REQUEST,
         ServiceResponseError::StreamInterrupted => StatusCode::INTERNAL_SERVER_ERROR,
-        ServiceResponseError::ConversationNotFound => StatusCode::NOT_FOUND,
-        ServiceResponseError::PreviousResponseNotFound => StatusCode::NOT_FOUND,
-        ServiceResponseError::FunctionCallRequired { .. } => StatusCode::BAD_REQUEST,
-        ServiceResponseError::FunctionCallNotFound(_) => StatusCode::NOT_FOUND,
     }
 }
 
@@ -331,33 +325,9 @@ impl From<ServiceResponseError> for ErrorResponse {
                 format!("Internal server error: {msg}"),
                 "internal_server_error".to_string(),
             ),
-            ServiceResponseError::UnknownTool(msg) => ErrorResponse::new(
-                format!("Unknown tool: {msg}"),
-                "invalid_request_error".to_string(),
-            ),
-            ServiceResponseError::EmptyToolName => ErrorResponse::new(
-                "Tool call is missing a tool name".to_string(),
-                "invalid_request_error".to_string(),
-            ),
             ServiceResponseError::StreamInterrupted => {
                 ErrorResponse::new("Stream interrupted".to_string(), "stream_error".to_string())
             }
-            ServiceResponseError::ConversationNotFound => ErrorResponse::new(
-                "Conversation not found".to_string(),
-                "not_found_error".to_string(),
-            ),
-            ServiceResponseError::PreviousResponseNotFound => ErrorResponse::new(
-                "Previous response not found".to_string(),
-                "not_found_error".to_string(),
-            ),
-            ServiceResponseError::FunctionCallRequired { name, call_id } => ErrorResponse::new(
-                format!("Function call required: {name} (call_id: {call_id})"),
-                "function_call_required".to_string(),
-            ),
-            ServiceResponseError::FunctionCallNotFound(msg) => ErrorResponse::new(
-                format!("Function call not found: {msg}"),
-                "not_found_error".to_string(),
-            ),
         }
     }
 }

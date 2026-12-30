@@ -3,7 +3,6 @@
 //! This module contains helper types that make the main service code more readable
 //! by grouping related state and providing focused utility functions.
 
-use crate::conversations::models::ConversationId;
 use crate::responses::{errors, models};
 use futures::channel::mpsc::UnboundedSender;
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -60,7 +59,6 @@ impl UsageTracker {
 pub struct ResponseStreamContext {
     pub response_id: models::ResponseId,
     pub api_key_id: Uuid,
-    pub conversation_id: Option<ConversationId>,
     pub sequence_number: u64,
     pub output_item_index: usize,
     /// Cumulative usage across completed and current inference rounds.
@@ -89,7 +87,6 @@ impl ResponseStreamContext {
     pub fn new(
         response_id: models::ResponseId,
         api_key_id: Uuid,
-        conversation_id: Option<ConversationId>,
         response_id_str: String,
         previous_response_id: Option<String>,
         created_at: i64,
@@ -99,7 +96,6 @@ impl ResponseStreamContext {
         Self {
             response_id,
             api_key_id,
-            conversation_id,
             sequence_number: 0,
             output_item_index: 0,
             total_input_tokens: 0,
@@ -597,7 +593,7 @@ impl EventEmitter {
         reasoning_id: &str,
         content: &str,
         response_items_repository: &std::sync::Arc<
-            dyn crate::responses::ports::ResponseItemRepositoryTrait,
+            crate::responses::transient::TransientResponseItemsRepository,
         >,
     ) -> Result<(), errors::ResponseError> {
         let item = models::ResponseOutputItem::Reasoning {
@@ -614,12 +610,7 @@ impl EventEmitter {
 
         // Use the decorated item in both the stream and final response.
         let item = match response_items_repository
-            .create(
-                ctx.response_id.clone(),
-                ctx.api_key_id,
-                ctx.conversation_id,
-                item.clone(),
-            )
+            .create(ctx.response_id.clone(), ctx.api_key_id, item.clone())
             .await
         {
             Ok(stored) => stored,
@@ -727,7 +718,6 @@ mod tests {
         ResponseStreamContext::new(
             models::ResponseId(uuid::Uuid::new_v4()),
             uuid::Uuid::new_v4(),
-            None,
             "resp_abc".to_string(),
             None,
             0,

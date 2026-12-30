@@ -1,13 +1,12 @@
 use std::{collections::HashSet, pin::Pin, sync::Arc};
 
-use async_trait::async_trait;
 use futures::Stream;
 use uuid::Uuid;
 
 use crate::common::encryption_headers;
 use crate::completions::ports::CompletionServiceTrait;
 use crate::responses::tools;
-use crate::responses::{errors, models, ports, transient};
+use crate::responses::{errors, models, transient};
 
 #[cfg(test)]
 #[path = "failure_tests.rs"]
@@ -29,8 +28,8 @@ struct ProcessStreamContext {
     client_pub_key: Option<String>,
     model_pub_key: Option<String>,
     encryption_version: Option<String>,
-    response_repository: Arc<dyn ports::ResponseRepositoryTrait>,
-    response_items_repository: Arc<dyn ports::ResponseItemRepositoryTrait>,
+    response_repository: Arc<transient::TransientResponseRepository>,
+    response_items_repository: Arc<transient::TransientResponseItemsRepository>,
     completion_service: Arc<dyn CompletionServiceTrait>,
 }
 
@@ -54,42 +53,6 @@ impl ResponseServiceImpl {
 
 /// Event stream returned by the typed Responses adapter.
 pub type ResponseEventStream = Pin<Box<dyn Stream<Item = models::ResponseStreamEvent> + Send>>;
-
-#[async_trait]
-impl ports::ResponseServiceTrait for ResponseServiceImpl {
-    async fn create_response_stream(
-        &self,
-        request: models::CreateResponseRequest,
-        user_id: crate::UserId,
-        api_key_id: String,
-        request_id: uuid::Uuid,
-        organization_id: uuid::Uuid,
-        workspace_id: uuid::Uuid,
-        request_priority: inference_providers::models::RequestPriority,
-        body_hash: String,
-        signing_algo: Option<String>,
-        client_pub_key: Option<String>,
-        model_pub_key: Option<String>,
-        encryption_version: Option<String>,
-    ) -> Result<ResponseEventStream, errors::ResponseError> {
-        self.create_response_stream_with_billing(
-            request,
-            user_id,
-            api_key_id,
-            request_id,
-            organization_id,
-            workspace_id,
-            request_priority,
-            body_hash,
-            signing_algo,
-            client_pub_key,
-            model_pub_key,
-            encryption_version,
-        )
-        .await
-        .map(|(stream, _billing)| stream)
-    }
-}
 
 impl ResponseServiceImpl {
     /// Start a typed stateless response and return its event stream with the
@@ -272,7 +235,7 @@ impl ResponseServiceImpl {
         >,
         emitter: &mut crate::responses::service_helpers::EventEmitter,
         ctx: &mut crate::responses::service_helpers::ResponseStreamContext,
-        response_items_repository: &Arc<dyn ports::ResponseItemRepositoryTrait>,
+        response_items_repository: &Arc<transient::TransientResponseItemsRepository>,
         request: &models::CreateResponseRequest,
         organization_id: Uuid,
     ) -> Result<crate::responses::service_helpers::ProcessStreamResult, errors::ResponseError> {
@@ -514,12 +477,7 @@ impl ResponseServiceImpl {
                     model: ctx.model.clone(),
                 };
                 if response_items_repository
-                    .create(
-                        ctx.response_id.clone(),
-                        ctx.api_key_id,
-                        ctx.conversation_id,
-                        partial,
-                    )
+                    .create(ctx.response_id.clone(), ctx.api_key_id, partial)
                     .await
                     .is_err()
                 {
@@ -610,7 +568,7 @@ impl ResponseServiceImpl {
         emitter: &mut crate::responses::service_helpers::EventEmitter,
         ctx: &mut crate::responses::service_helpers::ResponseStreamContext,
         message_item_id: &str,
-        response_items_repository: &Arc<dyn ports::ResponseItemRepositoryTrait>,
+        response_items_repository: &Arc<transient::TransientResponseItemsRepository>,
         clean_text: String,
     ) -> Result<(), errors::ResponseError> {
         let annotations: Vec<models::TextAnnotation> = Vec::new();
@@ -636,12 +594,7 @@ impl ResponseServiceImpl {
         // CRITICAL: Store to database FIRST before emitting events
         // This ensures the message is persisted even if client disconnected and emit calls fail
         if let Err(e) = response_items_repository
-            .create(
-                ctx.response_id.clone(),
-                ctx.api_key_id,
-                ctx.conversation_id,
-                item.clone(),
-            )
+            .create(ctx.response_id.clone(), ctx.api_key_id, item.clone())
             .await
         {
             tracing::warn!("Failed to store message item: {}", e);
@@ -696,13 +649,9 @@ impl ResponseServiceImpl {
         // Extract response_id from the created response
         let response_id = Self::extract_response_uuid(&initial_response)?;
 
-        // Stateless validation guarantees no conversation reference is present.
-        let conversation_id = None;
-
         let mut ctx = crate::responses::service_helpers::ResponseStreamContext::new(
             response_id.clone(),
             api_key_uuid,
-            conversation_id,
             initial_response.id.clone(),
             initial_response.previous_response_id.clone(),
             initial_response.created_at,
@@ -1054,7 +1003,7 @@ impl ResponseServiceImpl {
     async fn emit_client_function_calls(
         ctx: &mut crate::responses::service_helpers::ResponseStreamContext,
         emitter: &mut crate::responses::service_helpers::EventEmitter,
-        response_items_repository: &Arc<dyn ports::ResponseItemRepositoryTrait>,
+        response_items_repository: &Arc<transient::TransientResponseItemsRepository>,
         tool_calls: Vec<crate::responses::service_helpers::ClientManagedFunctionCall>,
     ) -> Result<(), errors::ResponseError> {
         for tool_call in tool_calls {
@@ -1079,12 +1028,7 @@ impl ResponseServiceImpl {
             };
 
             let function_call = response_items_repository
-                .create(
-                    ctx.response_id.clone(),
-                    ctx.api_key_id,
-                    ctx.conversation_id,
-                    function_call,
-                )
+                .create(ctx.response_id.clone(), ctx.api_key_id, function_call)
                 .await
                 .map_err(|e| {
                     errors::ResponseError::InternalError(format!(
@@ -1173,7 +1117,7 @@ impl ResponseServiceImpl {
     /// from the client. The IDs are kept only for this request and ensure that
     /// historical assistant messages are never returned as new output.
     async fn store_input_as_response_items(
-        response_items_repository: &Arc<dyn ports::ResponseItemRepositoryTrait>,
+        response_items_repository: &Arc<transient::TransientResponseItemsRepository>,
         response_id: models::ResponseId,
         api_key_id: uuid::Uuid,
         input: &models::ResponseInput,
@@ -1204,7 +1148,7 @@ impl ResponseServiceImpl {
                 };
 
                 let stored_item = response_items_repository
-                    .create(response_id.clone(), api_key_id, None, message_item)
+                    .create(response_id.clone(), api_key_id, message_item)
                     .await
                     .map_err(|e| {
                         errors::ResponseError::InternalError(format!(
@@ -1255,7 +1199,7 @@ impl ResponseServiceImpl {
                                 output: output.clone(),
                             };
                             let stored_item = response_items_repository
-                                .create(response_id.clone(), api_key_id, None, fco_item)
+                                .create(response_id.clone(), api_key_id, fco_item)
                                 .await
                                 .map_err(|e| {
                                     errors::ResponseError::InternalError(format!(
@@ -1325,7 +1269,7 @@ impl ResponseServiceImpl {
                     };
 
                     let stored_item = response_items_repository
-                        .create(response_id.clone(), api_key_id, None, message_item)
+                        .create(response_id.clone(), api_key_id, message_item)
                         .await
                         .map_err(|e| {
                             errors::ResponseError::InternalError(format!(
@@ -2004,7 +1948,6 @@ mod tests {
             let mut ctx = ResponseStreamContext::new(
                 response_id.clone(),
                 api_key_id,
-                None,
                 response.id,
                 None,
                 0,
@@ -2233,7 +2176,6 @@ mod tests {
             .create(
                 response_id.clone(),
                 api_key_id,
-                None,
                 models::ResponseOutputItem::Message {
                     id: generated_item_id.clone(),
                     response_id: String::new(),

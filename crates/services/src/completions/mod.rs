@@ -2937,12 +2937,6 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
     ) -> Result<Option<crate::models::ModelWithPricing>, anyhow::Error> {
         self.resolve_model_cached(model_name, caller).await
     }
-
-    fn get_inference_provider_pool(
-        &self,
-    ) -> std::sync::Arc<crate::inference_provider_pool::InferenceProviderPool> {
-        self.inference_provider_pool.clone()
-    }
 }
 
 pub use ports::*;

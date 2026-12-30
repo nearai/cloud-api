@@ -56,7 +56,7 @@ rustls = { version = "0.23.46", default-features = false, features = ["ring", "s
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
 # The admit contract fixtures, for the mock platform's answers.
-cloud-platform-events = { git = "https://github.com/nearai/cloud-platform-events", tag = "v3.4.1", features = ["fixtures"] }
+cloud-platform-events = { git = "https://github.com/nearai/cloud-platform-events", tag = "v3.5.0", features = ["fixtures"] }
 opentelemetry_sdk = { version = "0.33", features = ["rt-tokio", "trace", "testing"] }
 axum-test = "21"
 # Validates published v3 records against the JSON Schema the events crate generates.

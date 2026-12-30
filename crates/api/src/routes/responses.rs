@@ -1180,7 +1180,7 @@ async fn create_legacy_response(
         match service
             .create_response_stream_with_billing(
                 request,
-                services::UserId(api_key.api_key.created_by_user_id.0),
+                api_key.api_key.created_by_user_id.clone(),
                 api_key.api_key.id.0.clone(),
                 correlation.request_id,
                 api_key.organization.id.0,
@@ -1248,7 +1248,7 @@ async fn create_legacy_response(
         match service
             .create_response_stream_with_billing(
                 request,
-                services::UserId(api_key.api_key.created_by_user_id.0),
+                api_key.api_key.created_by_user_id.clone(),
                 api_key.api_key.id.0.clone(),
                 correlation.request_id,
                 api_key.organization.id.0,

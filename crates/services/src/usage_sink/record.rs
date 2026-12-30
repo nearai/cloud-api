@@ -11,7 +11,7 @@
 use std::sync::Arc;
 
 use cloud_platform_events as ev;
-use ev::admit::AdmitAllowed;
+use ev::admit::AdmitAllowedV2 as AdmitAllowed;
 use ev::manifest::{self, RecordKind};
 use ev::money;
 use ev::registry::{
@@ -278,7 +278,7 @@ fn candidate_of<'a>(
 
 /// Whether the `not_billed` final of a request admitted with `allowed` at attempt 0 can be
 /// built: its first route candidate exists and its price index resolves.
-pub fn not_billed_final_is_buildable(allowed: &ev::admit::AdmitAllowed) -> bool {
+pub fn not_billed_final_is_buildable(allowed: &AdmitAllowed) -> bool {
     allowed.route.first().is_some_and(|candidate| {
         allowed
             .admission

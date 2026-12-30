@@ -30,7 +30,7 @@ pub(crate) fn session_hint_from_headers(headers: &header::HeaderMap) -> Option<S
 )]
 pub(crate) fn convert_chat_request_to_service(
     request: &ChatCompletionRequest,
-    user_id: Uuid,
+    user_id: Option<Uuid>,
     api_key_id: String,
     organization_id: Uuid,
     workspace_id: Uuid,
@@ -91,7 +91,7 @@ pub(crate) fn convert_chat_request_to_service(
         top_p: request.top_p,
         stop: request.stop.clone().map(|s| s.into_vec()),
         stream: request.stream,
-        user_id: user_id.into(),
+        user_id: user_id.map(Into::into),
         n: request.n,
         service_tier: request.service_tier,
         api_key_id,
@@ -302,7 +302,7 @@ pub(super) async fn chat_completions_inner(
     // Note: Names are not passed - high-cardinality data is tracked via database, not metrics
     let mut service_request = convert_chat_request_to_service(
         &request,
-        api_key.api_key.created_by_user_id.0,
+        api_key.api_key.created_by_user_id.as_ref().map(|id| id.0),
         api_key.api_key.id.0.clone(),
         api_key.organization.id.0,
         api_key.workspace.id.0,

@@ -62,7 +62,7 @@ fn allowed_body(request_id: Uuid) -> Value {
         api_key_id: Id(Uuid::from_u128(2)),
         identity: Identity {
             workspace_id: Id(Uuid::from_u128(3)),
-            created_by_user_id: Id(Uuid::from_u128(4)),
+            created_by_user_id: Some(Id(Uuid::from_u128(4))),
         },
         dispatch: Dispatch::default(),
         admission: AdmissionGrant {

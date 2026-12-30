@@ -419,7 +419,7 @@ fn allowed(candidates: usize) -> AdmitAllowed {
         api_key_id: Id(Uuid::parse_str(KEY).unwrap()),
         identity: Identity {
             workspace_id: Id(Uuid::parse_str(WORKSPACE).unwrap()),
-            created_by_user_id: Id(Uuid::from_u128(4)),
+            created_by_user_id: Some(Id(Uuid::from_u128(4))),
         },
         dispatch: Dispatch {
             request_priority: -2,
@@ -444,6 +444,31 @@ fn allowed(candidates: usize) -> AdmitAllowed {
     }
 }
 
+#[test]
+fn machine_issued_keys_have_no_user_in_either_authorization_path() {
+    let mut admitted = allowed(1);
+    admitted.identity.created_by_user_id = None;
+    let mut grant: Grant = serde_json::from_str(&full_answer(serde_json::json!({}))).unwrap();
+    grant.created_by_user_id = None;
+
+    let metered = authenticated_from_admit(&admitted);
+    let unmetered = authenticated_from(grant).unwrap().unwrap();
+
+    for key in [metered, unmetered] {
+        assert!(key.api_key.created_by_user_id.is_none());
+        assert!(key.workspace.created_by_user_id.is_none());
+        assert!(key.organization.owner_id.is_none());
+    }
+}
+
+#[test]
+fn invalid_creator_id_is_rejected() {
+    let mut grant: Grant = serde_json::from_str(&full_answer(serde_json::json!({}))).unwrap();
+    grant.created_by_user_id = Some(String::new());
+
+    assert!(authenticated_from(grant).is_none());
+}
+
 /// The key context of an admitted request comes from the answer alone: ids from its identity,
 /// the priority from its dispatch fields, and a policy that leaves model access to admission.
 #[test]
@@ -454,7 +479,10 @@ fn an_admitted_key_context_comes_from_the_answer_alone() {
     assert_eq!(one.api_key.id.0, KEY);
     assert_eq!(one.workspace.id.0.to_string(), WORKSPACE);
     assert_eq!(one.api_key.workspace_id.0.to_string(), WORKSPACE);
-    assert_eq!(one.api_key.created_by_user_id.0, Uuid::from_u128(4));
+    assert_eq!(
+        one.api_key.created_by_user_id.unwrap().0,
+        Uuid::from_u128(4)
+    );
     assert_eq!(one.organization.request_priority, -2);
     assert_eq!(one.organization.allowed_models(), None);
     assert!(!one.organization.fallback_enabled(), "no fallback flag");

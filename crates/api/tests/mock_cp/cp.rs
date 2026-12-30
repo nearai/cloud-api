@@ -79,7 +79,7 @@ pub struct GrantFixture {
     pub allowed_models: Option<Vec<String>>,
     pub fallback_enabled: bool,
     pub request_priority: i32,
-    pub created_by_user_id: Uuid,
+    pub created_by_user_id: Option<Uuid>,
     pub api_key_active: bool,
     pub workspace_active: bool,
     pub organization_active: bool,
@@ -98,7 +98,7 @@ impl GrantFixture {
             allowed_models: None,
             fallback_enabled: true,
             request_priority: 0,
-            created_by_user_id: Uuid::new_v4(),
+            created_by_user_id: Some(Uuid::new_v4()),
             api_key_active: true,
             workspace_active: true,
             organization_active: true,
@@ -130,7 +130,7 @@ impl GrantFixture {
             crate::admit::route(candidates),
         );
         body.identity.workspace_id = cp_client::admit::Id(self.workspace_id);
-        body.identity.created_by_user_id = cp_client::admit::Id(self.created_by_user_id);
+        body.identity.created_by_user_id = self.created_by_user_id.map(cp_client::admit::Id);
         body.dispatch.request_priority = self.request_priority;
         body.dispatch.fallback_enabled = self.fallback_enabled;
         body

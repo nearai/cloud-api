@@ -90,7 +90,7 @@ pub(super) fn completion_request(model: &str) -> ports::CompletionRequest {
         stream: Some(false),
         n: None,
         service_tier: None,
-        user_id: crate::UserId(Uuid::new_v4()),
+        user_id: Some(crate::UserId(Uuid::new_v4())),
         api_key_id: Uuid::new_v4().to_string(),
         organization_id: Uuid::new_v4(),
         workspace_id: Uuid::new_v4(),

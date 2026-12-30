@@ -603,7 +603,7 @@ fn code_label(code: ErrorCode) -> &'static str {
 }
 
 /// The key context of an admitted request, built from the admit answer alone: the
-/// organization, key, workspace and creating user from its identity, the scheduling priority
+/// organization, key, workspace and optional creating user from its identity, the scheduling priority
 /// from its dispatch fields. Model access, concurrency and the context limit were decided by
 /// admission, so the policy in scope allows every model. A fallback to another provider is
 /// allowed only when the answer's dispatch fields say the organization allows it; the route's
@@ -615,7 +615,10 @@ fn authenticated_from_admit(allowed: &AdmitAllowed) -> AuthenticatedApiKey {
 
     let organization_id = allowed.org_id.0;
     let workspace_id = allowed.identity.workspace_id.0;
-    let creator = services::auth::UserId(allowed.identity.created_by_user_id.0);
+    let creator = allowed
+        .identity
+        .created_by_user_id
+        .map(|id| services::auth::UserId(id.0));
     let epoch = jiff::Timestamp::UNIX_EPOCH;
     let mut settings = serde_json::Map::new();
     settings.insert(
@@ -676,7 +679,13 @@ fn authenticated_from(grant: Grant) -> Option<Result<AuthenticatedApiKey, AuthRe
     let organization_id = uuid::Uuid::parse_str(&grant.organization_id).ok()?;
     let workspace_id = uuid::Uuid::parse_str(&grant.workspace_id).ok()?;
     let api_key_id = uuid::Uuid::parse_str(&grant.api_key_id).ok()?;
-    let creator = services::auth::UserId(uuid::Uuid::parse_str(&grant.created_by_user_id).ok()?);
+    let creator = grant
+        .created_by_user_id
+        .as_deref()
+        .map(uuid::Uuid::parse_str)
+        .transpose()
+        .ok()?
+        .map(services::auth::UserId);
     if !grant.api_key_active {
         return Some(Err(invalid_key()));
     }

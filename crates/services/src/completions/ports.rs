@@ -100,8 +100,8 @@ pub struct CompletionRequest {
     pub stream: Option<bool>,
     pub n: Option<i64>,
     pub service_tier: Option<inference_providers::ChatServiceTier>,
-    pub user_id: UserId,    // For provider user field
-    pub api_key_id: String, // For usage tracking (ID only, no name)
+    pub user_id: Option<UserId>, // For provider user field
+    pub api_key_id: String,      // For usage tracking (ID only, no name)
     pub organization_id: Uuid,
     pub workspace_id: Uuid,
     pub metadata: Option<serde_json::Value>,

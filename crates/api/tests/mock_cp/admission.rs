@@ -22,6 +22,32 @@ fn error_type(response: &axum_test::TestResponse) -> String {
 }
 
 #[tokio::test]
+async fn machine_issued_key_preserves_usage_attribution() {
+    let stack = Stack::start().await;
+    let api_key = key("machine");
+    let mut grant = GrantFixture::tenant();
+    grant.created_by_user_id = None;
+    stack.cp.grant(&api_key, &grant).await;
+
+    let response = stack.chat(&api_key, hello()).await;
+
+    assert_eq!(response.status_code(), 200);
+    let record = &stack.published(1).await[0];
+    assert_eq!(
+        record["header"]["org_id"],
+        grant.organization_id.to_string()
+    );
+    assert_eq!(
+        record["payload"]["workspace_id"],
+        grant.workspace_id.to_string()
+    );
+    assert_eq!(
+        record["payload"]["api_key_id"],
+        grant.api_key_id.to_string()
+    );
+}
+
+#[tokio::test]
 async fn an_admitted_key_reaches_the_provider_with_the_platforms_identity() {
     let stack = Stack::start().await;
     let (api_key, grant) = stack.tenant("admitted").await;
@@ -30,8 +56,7 @@ async fn an_admitted_key_reaches_the_provider_with_the_platforms_identity() {
     assert_eq!(response.status_code(), 200, "{}", response.text());
 
     // One admission call: cloud-api's service token on the call, the caller's own key in the
-    // body, and the identity it returned is the one usage is attributed to. The answer names
-    // no workspace, so the record carries none.
+    // body, and the identity it returned is the one usage is attributed to.
     assert_eq!(
         stack.cp.bearers("POST", "/v1/admission/admit").await,
         vec![crate::cp::SERVICE_TOKEN.to_string()]

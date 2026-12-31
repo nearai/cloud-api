@@ -21,7 +21,7 @@ pub enum ReasoningTextPart {
 }
 
 pub(super) mod summary {
-    use super::{Deserialize, Deserializer, ReasoningSummaryPart, Serialize, Serializer};
+    use super::*;
 
     pub fn serialize<S: Serializer>(text: &str, serializer: S) -> Result<S::Ok, S::Error> {
         let parts: Vec<_> = (!text.is_empty())
@@ -52,7 +52,7 @@ pub(super) mod summary {
 }
 
 pub(super) mod content {
-    use super::{Deserialize, Deserializer, ReasoningTextPart, Serialize, Serializer};
+    use super::*;
 
     pub fn serialize<S: Serializer>(text: &str, serializer: S) -> Result<S::Ok, S::Error> {
         let parts: Vec<_> = (!text.is_empty())

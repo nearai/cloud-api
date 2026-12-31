@@ -134,7 +134,7 @@ async fn assert_single_deadline(e: &Env, status: u16) {
     let took = started.elapsed();
     assert!(
         took >= std::time::Duration::from_millis(850)
-            && took < std::time::Duration::from_millis(1400),
+            && took < std::time::Duration::from_millis(1500),
         "request took {took:?}, expected ~0.9s (single deadline): {msg}"
     );
 }

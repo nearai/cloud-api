@@ -540,7 +540,7 @@ async fn a_repeat_still_in_flight_holds_the_only_permit_against_the_next() {
     Mock::given(any())
         .respond_with(SlowRepeat {
             slow,
-            hold: Duration::from_millis(500),
+            hold: Duration::from_millis(800),
             calls: Default::default(),
         })
         .mount(&server)

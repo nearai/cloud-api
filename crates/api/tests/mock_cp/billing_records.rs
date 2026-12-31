@@ -735,13 +735,13 @@ async fn a_pre_response_route_delivers_when_its_publish_outlasts_its_limit() {
     let stack = stack().await;
     let (key, _) = stack.tenant("slowtopic").await;
     // The route's 5 s limit, shortened.
-    api::routes::completions::set_usage_recording_limit(std::time::Duration::from_millis(200));
+    api::routes::completions::set_usage_recording_limit(std::time::Duration::from_millis(300));
     // Longer than that limit, shorter than one topic call's own bound.
-    stack.usage.delay_ms.store(900, Ordering::SeqCst);
+    stack.usage.delay_ms.store(1_200, Ordering::SeqCst);
     let started = std::time::Instant::now();
     let response = ImageGeneration.send(&stack, &key).await;
     assert_eq!(response.status_code(), 200, "{}", response.text());
-    assert!(started.elapsed() < std::time::Duration::from_millis(900));
+    assert!(started.elapsed() < std::time::Duration::from_millis(1_200));
     for _ in 0..100 {
         if !stack.usage.sent().is_empty() {
             break;

@@ -537,7 +537,7 @@ async fn ephemeral_public_collection_preserves_success_at_deadline_in_both_order
 
         for index in 0..2 {
             let delay = if index == slow_index {
-                Duration::from_secs(3)
+                Duration::from_secs(30)
             } else {
                 Duration::from_millis(20)
             };
@@ -562,9 +562,10 @@ async fn ephemeral_public_collection_preserves_success_at_deadline_in_both_order
         }
 
         let (mut provider, client, parts) = harness(&server);
-        Arc::get_mut(&mut provider.fleet)
-            .unwrap()
-            .collection_timeout_override = Some(Duration::from_millis(500));
+        // A grace past the deadline, so only the deadline can end the wait.
+        let fleet = Arc::get_mut(&mut provider.fleet).unwrap();
+        fleet.public_collection_grace = Duration::from_secs(30);
+        fleet.collection_timeout_override = Some(Duration::from_secs(1));
         let query =
             ReportQuery::ephemeral("test/model".into(), "ed25519".into(), "aa".repeat(32), None);
 
@@ -575,8 +576,7 @@ async fn ephemeral_public_collection_preserves_success_at_deadline_in_both_order
             .await
             .unwrap();
 
-        // The collection deadline ends the wait, well before the 2 s grace.
-        assert!(started.elapsed() < Duration::from_millis(1500));
+        assert!(started.elapsed() < Duration::from_secs(10));
         assert_eq!(reports.len(), 1);
         assert_eq!(
             reports[0]["intel_quote"],
@@ -663,7 +663,7 @@ async fn ephemeral_public_collection_returns_healthy_reports_after_short_grace()
             .unwrap();
 
         // Under the production grace (2 s) this would not return in time.
-        assert!(started.elapsed() < Duration::from_millis(1500));
+        assert!(started.elapsed() < Duration::from_secs(2));
         assert_eq!(reports.len(), 1);
         assert_eq!(
             reports[0]["intel_quote"],

@@ -224,6 +224,10 @@ pub(super) struct Fleet {
     /// Epoch-ms of the last `UnknownKey` warning, so a client stuck on a stale
     /// attestation cannot flood the log from the request hot path.
     last_unknown_key_warn_ms: AtomicU64,
+    /// Once one public ephemeral report is in, how long the others still have.
+    pub(super) public_collection_grace: std::time::Duration,
+    /// Replaces the control timeout as the collection deadline; only tests set it.
+    pub(super) collection_timeout_override: Option<std::time::Duration>,
     /// Provider config (base_url, api_key, timeouts).
     pub(super) config: Config,
     /// General-purpose client for non-completion requests (attestation, models).
@@ -301,6 +305,8 @@ impl Fleet {
             count_generation: Mutex::new(0),
             rotation_parts,
             indexed_routing_discovered: AtomicBool::new(false),
+            public_collection_grace: std::time::Duration::from_secs(2),
+            collection_timeout_override: None,
             prefix_router,
             index_clients,
             channel_binding_failed_at,

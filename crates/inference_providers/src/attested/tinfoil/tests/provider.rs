@@ -4,8 +4,9 @@ use super::*;
 
 // ------------------------------------------------------- review-fix coverage
 
-fn provider_with_timeout(e: &Env, secs: i64) -> Provider {
-    let cfg = Config::new("tk_test_key".into(), secs);
+fn provider_with_timeout(e: &Env, timeout: std::time::Duration) -> Provider {
+    let mut cfg = Config::new("tk_test_key".into(), 1);
+    cfg.timeout = timeout;
     Provider::new(e.session.clone(), &cfg, SLUG.into(), CANON.into())
         .with_project(Some(PROJECT.into()))
 }
@@ -81,7 +82,7 @@ async fn request_timeout_maps_to_503_timeout() {
     let e = env().await;
     e.session.verify_now().await.unwrap();
     e.server.chat_delay_ms.store(3000, Ordering::SeqCst);
-    let p = provider_with_timeout(&e, 1);
+    let p = provider_with_timeout(&e, std::time::Duration::from_millis(500));
     let started = std::time::Instant::now();
     let msg = expect_http(
         p.chat_completion(params(false, None), "h".into()).await,
@@ -103,7 +104,7 @@ async fn stalled_error_body_is_bounded_by_the_request_timeout() {
         body: vec![b'x'; 100],
     };
     e.server.chat_stall_body.store(true, Ordering::SeqCst);
-    let p = provider_with_timeout(&e, 1);
+    let p = provider_with_timeout(&e, std::time::Duration::from_millis(500));
     let started = std::time::Instant::now();
     let msg = expect_http(
         p.chat_completion(params(false, None), "h".into()).await,
@@ -113,8 +114,8 @@ async fn stalled_error_body_is_bounded_by_the_request_timeout() {
     assert!(started.elapsed() < std::time::Duration::from_secs(4));
 }
 
-/// Headers arrive after 1.8s of a 2s timeout, then the body stalls: the whole
-/// request must fail at about 2s (one deadline), not ~3.8s (a fresh timeout for
+/// Headers arrive after 0.7s of a 0.9s timeout, then the body stalls: the whole
+/// request must fail at about 0.9s (one deadline), not ~1.6s (a fresh timeout for
 /// the body). The upper bound leaves headroom for slow CI runners. Real time, like the sibling timeout tests (real TLS sockets).
 async fn assert_single_deadline(e: &Env, status: u16) {
     *e.server.chat.lock().unwrap() = ChatReply {
@@ -122,9 +123,9 @@ async fn assert_single_deadline(e: &Env, status: u16) {
         content_type: "application/json",
         body: vec![b'x'; 100],
     };
-    e.server.chat_delay_ms.store(1800, Ordering::SeqCst);
+    e.server.chat_delay_ms.store(700, Ordering::SeqCst);
     e.server.chat_stall_body.store(true, Ordering::SeqCst);
-    let p = provider_with_timeout(e, 2);
+    let p = provider_with_timeout(e, std::time::Duration::from_millis(900));
     let started = std::time::Instant::now();
     let msg = expect_http(
         p.chat_completion(params(false, None), "h".into()).await,
@@ -132,9 +133,9 @@ async fn assert_single_deadline(e: &Env, status: u16) {
     );
     let took = started.elapsed();
     assert!(
-        took >= std::time::Duration::from_millis(1900)
-            && took < std::time::Duration::from_millis(3200),
-        "request took {took:?}, expected ~2s (single deadline): {msg}"
+        took >= std::time::Duration::from_millis(850)
+            && took < std::time::Duration::from_millis(1400),
+        "request took {took:?}, expected ~0.9s (single deadline): {msg}"
     );
 }
 

@@ -1,3 +1,8 @@
+#![expect(
+    clippy::string_slice,
+    reason = "test-only scanner; every offset comes from a match in the same string"
+)]
+
 pub(super) fn assert_production_logs_exclude_forbidden_expressions() {
     let sources = [
         (

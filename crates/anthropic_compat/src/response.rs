@@ -186,10 +186,10 @@ fn strip_json_code_fence(content: &str) -> String {
     let Some(rest) = trimmed.strip_prefix("```") else {
         return content.to_string();
     };
-    let Some(line_end) = rest.find('\n') else {
+    let Some((_, body)) = rest.split_once('\n') else {
         return content.to_string();
     };
-    let Some(inner) = rest[line_end + 1..].trim_end().strip_suffix("```") else {
+    let Some(inner) = body.trim_end().strip_suffix("```") else {
         return content.to_string();
     };
     inner.trim().to_string()

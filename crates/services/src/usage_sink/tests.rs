@@ -418,6 +418,10 @@ async fn posts(server: &wiremock::MockServer) -> Vec<(String, String)> {
 /// One `PublishBatch` call: signed with the endpoint's credentials (never the environment's)
 /// for the destination's topic, each entry's result read from the answer.
 #[tokio::test]
+#[expect(
+    unsafe_code,
+    reason = "sets environment variables that the SDK must ignore"
+)]
 async fn the_topic_client_signs_with_the_endpoint_credentials_and_reads_each_entry() {
     use wiremock::matchers::method;
     use wiremock::{Mock, ResponseTemplate};

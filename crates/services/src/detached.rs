@@ -42,7 +42,7 @@ where
 
 /// Counts as a running tracked task until dropped. For work handed to another thread: take it
 /// before the hand-off, so a drain started in between still waits.
-pub struct Hold(#[allow(dead_code)] Live);
+pub struct Hold(Live);
 
 /// Starts counting now; see [`Hold`].
 pub fn hold() -> Hold {

@@ -24,7 +24,10 @@ pub(crate) fn session_hint_from_headers(headers: &header::HeaderMap) -> Option<S
 }
 
 // Convert HTTP ChatCompletionRequest to service CompletionRequest
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "takes the request and each identity and hash field of its caller"
+)]
 pub(crate) fn convert_chat_request_to_service(
     request: &ChatCompletionRequest,
     user_id: Uuid,
@@ -278,7 +281,6 @@ pub async fn chat_completions(
 // Split from `chat_completions` only to correctly scope the tracing span:
 // using span.enter() in an async fn risks the guard outliving an .await yield,
 // causing other tasks on the same thread to inherit this span's context.
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn chat_completions_inner(
     app_state: crate::routes::api::AppState,
     api_key: crate::middleware::auth::AuthenticatedApiKey,
@@ -1391,7 +1393,7 @@ pub(super) async fn chat_completions_inner(
 
                 response_builder
                     .body(Body::from_stream(byte_stream))
-                    .unwrap()
+                    .expect("every response header is a fixed name with a valid value")
             }
             Err(domain_error) => chat_completion_error_response(domain_error, &encryption_headers),
         }
@@ -1565,7 +1567,9 @@ pub(super) async fn chat_completions_inner(
                         .header("Access-Control-Expose-Headers", exposed_headers.join(", "));
                 }
 
-                response_builder.body(Body::from(body_bytes)).unwrap()
+                response_builder
+                    .body(Body::from(body_bytes))
+                    .expect("every response header is a fixed name with a valid value")
             }
             Err(domain_error) => chat_completion_error_response(domain_error, &encryption_headers),
         }

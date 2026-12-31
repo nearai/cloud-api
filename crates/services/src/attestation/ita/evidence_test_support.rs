@@ -87,7 +87,7 @@ pub(super) fn canonical_pem_chain_b64(certs: &[&[u8]]) -> String {
         let mut offset = 0;
         while offset < encoded.len() {
             let line_end = (offset + 64).min(encoded.len());
-            pem.push_str(&encoded[offset..line_end]);
+            pem.push_str(encoded.get(offset..line_end).unwrap());
             pem.push('\n');
             offset = line_end;
         }

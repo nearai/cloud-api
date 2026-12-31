@@ -2996,19 +2996,21 @@ impl InferenceProviderPool {
         let mut sanitized = scrub_python_object_reprs(error);
 
         // Remove URLs (http://..., https://...)
-        let url_regex = Regex::new(r"https?://[^\s)]+").unwrap();
+        let url_regex = Regex::new(r"https?://[^\s)]+").expect("the literal pattern is valid");
         sanitized = url_regex
             .replace_all(&sanitized, "[URL_REDACTED]")
             .to_string();
 
         // Remove standalone IP addresses with ports (e.g., 192.168.0.1:8000)
-        let ip_port_regex = Regex::new(r"\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}:\d+\b").unwrap();
+        let ip_port_regex = Regex::new(r"\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}:\d+\b")
+            .expect("the literal pattern is valid");
         sanitized = ip_port_regex
             .replace_all(&sanitized, "[IP_REDACTED]")
             .to_string();
 
         // Remove standalone IP addresses (e.g., 192.168.0.1)
-        let ip_regex = Regex::new(r"\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b").unwrap();
+        let ip_regex =
+            Regex::new(r"\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b").expect("the literal pattern is valid");
         sanitized = ip_regex
             .replace_all(&sanitized, "[IP_REDACTED]")
             .to_string();
@@ -3311,7 +3313,10 @@ impl InferenceProviderPool {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one retry loop parameterised by operation, routing and provider call"
+    )]
     async fn retry_with_fallback_inner<T, F, Fut>(
         &self,
         model_id: &str,
@@ -4153,7 +4158,6 @@ impl InferenceProviderPool {
     ///
     /// A NEAR fleet with no serving backends is left out of the report, but any
     /// other fleet failure still fails the whole NEAR group.
-    #[allow(clippy::too_many_arguments)]
     pub async fn get_attestation_report(
         &self,
         model: String,

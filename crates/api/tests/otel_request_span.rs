@@ -2,6 +2,11 @@
 //! carry only the route template and allowlisted fields, it stays open until
 //! the response body is finished, and an inbound `traceparent` is ignored.
 
+#![allow(
+    clippy::unwrap_used,
+    reason = "test helpers fail the test by panicking"
+)]
+
 use api::middleware::request_correlation_middleware;
 use api::telemetry::{tracer_provider_with_processor, SPAN_ATTRIBUTE_ALLOWLIST};
 use axum::{body::Body, http::Request, middleware::from_fn, routing::get, Router};

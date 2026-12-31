@@ -13,8 +13,12 @@ fn apply_rerank_response_options(
         response.results.sort_by(|a, b| {
             b.relevance_score
                 .as_number()
-                .unwrap()
-                .total_cmp(&a.relevance_score.as_number().unwrap())
+                .expect("checked above: every score is a number")
+                .total_cmp(
+                    &a.relevance_score
+                        .as_number()
+                        .expect("checked above: every score is a number"),
+                )
         });
     }
 

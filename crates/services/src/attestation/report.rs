@@ -115,7 +115,10 @@ fn normalize_signing_algo(signing_algo: Option<&str>) -> Result<Option<String>, 
 }
 
 impl AttestationService {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument is one query parameter of the attestation report"
+    )]
     pub(in crate::attestation) async fn get_attestation_report_impl(
         &self,
         model: Option<String>,

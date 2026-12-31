@@ -474,7 +474,7 @@ impl Provider {
                 if invalidated {
                     self.verified
                         .lock()
-                        .unwrap()
+                        .unwrap_or_else(|e| e.into_inner())
                         .retain(|(id, _), _| id != instance_id);
                 }
                 tracing::warn!(
@@ -624,7 +624,7 @@ impl Provider {
             let e2e_pubkey = inst.e2e_pubkey.trim();
             let key = (inst.instance_id.clone(), e2e_pubkey.to_owned());
             let slot = {
-                let mut entries = self.verified.lock().unwrap();
+                let mut entries = self.verified.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(slot) = entries.get(&key) {
                     slot.clone()
                 } else {
@@ -662,7 +662,8 @@ impl Provider {
                                 if limited {
                                     // Detach this round before waking waiters. An invalidated
                                     // slot must never remove a newer round for the same key.
-                                    let mut entries = self.verified.lock().unwrap();
+                                    let mut entries =
+                                        self.verified.lock().unwrap_or_else(|e| e.into_inner());
                                     if entries
                                         .get(&key)
                                         .is_some_and(|current| Arc::ptr_eq(current, &slot))
@@ -925,9 +926,8 @@ fn split_leading_think_block(s: &str) -> Option<(String, String)> {
     let inner_start = after_ws.strip_prefix(OPEN)?;
     // Require a matching close tag; an unclosed tag means we can't know where the
     // reasoning ends, so we leave the content untouched (never lose content).
-    let close_idx = inner_start.find(CLOSE)?;
-    let reasoning = inner_start[..close_idx].to_string();
-    let remaining = &inner_start[close_idx + CLOSE.len()..];
+    let (reasoning, remaining) = inner_start.split_once(CLOSE)?;
+    let reasoning = reasoning.to_string();
     // Drop the whitespace that separated the think block from the actual answer.
     let answer = remaining.trim_start().to_string();
     Some((reasoning, answer))
@@ -1011,11 +1011,7 @@ fn ambiguous_tail_len(buf: &str, needle: &str) -> usize {
     // starts with that same slice, trivially). Must land on a char boundary so the
     // held-back tail is valid UTF-8.
     for k in (1..=max).rev() {
-        if !needle.is_char_boundary(k) {
-            continue;
-        }
-        let prefix = &needle[..k];
-        if buf.len() >= k && buf.is_char_boundary(buf.len() - k) && buf.ends_with(prefix) {
+        if needle.get(..k).is_some_and(|prefix| buf.ends_with(prefix)) {
             return k;
         }
     }
@@ -1211,14 +1207,12 @@ impl ThinkStreamState {
     fn feed_in_think(&mut self, incoming: &str) -> (String, Option<String>) {
         self.pending.push_str(incoming);
 
-        if let Some(close_idx) = self.pending.find(THINK_CLOSE) {
+        if let Some((before, after)) = self.pending.split_once(THINK_CLOSE) {
             // Close tag found: text before it is the tail of the reasoning; text after
             // (with the whitespace that separated the block from the answer trimmed,
             // matching the non-stream version) begins the visible content.
-            let reasoning: String = self.pending[..close_idx].to_string();
-            let after = self.pending[close_idx + THINK_CLOSE.len()..]
-                .trim_start()
-                .to_string();
+            let reasoning = before.to_string();
+            let after = after.trim_start().to_string();
             self.pending.clear();
             self.phase = ThinkPhase::Done;
             let reasoning = (!reasoning.is_empty()).then_some(reasoning);
@@ -1229,8 +1223,7 @@ impl ThinkStreamState {
         // `</think>`, holding that suffix for the next chunk.
         let tail = ambiguous_tail_len(&self.pending, THINK_CLOSE);
         let split = self.pending.len() - tail;
-        let reasoning = self.pending[..split].to_string();
-        self.pending.drain(..split);
+        let reasoning: String = self.pending.drain(..split).collect();
         let reasoning = (!reasoning.is_empty()).then_some(reasoning);
         (String::new(), reasoning)
     }

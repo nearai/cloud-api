@@ -78,7 +78,12 @@ impl Tokens {
     fn new() -> Self {
         let client_request_id = uuid::Uuid::new_v4().to_string();
         Self {
-            run: uuid::Uuid::new_v4().simple().to_string()[..12].to_string(),
+            run: uuid::Uuid::new_v4()
+                .simple()
+                .to_string()
+                .chars()
+                .take(12)
+                .collect(),
             issued: Mutex::new(vec![client_request_id.clone()]),
             client_request_id,
         }

@@ -319,7 +319,7 @@ impl MemorySink {
     pub fn sent(&self) -> Vec<String> {
         self.sent
             .lock()
-            .unwrap()
+            .expect("no code panics while holding this lock")
             .iter()
             .map(|(_, body)| body.clone())
             .collect()
@@ -329,7 +329,7 @@ impl MemorySink {
     pub fn sent_to(&self, destination: Destination) -> Vec<String> {
         self.sent
             .lock()
-            .unwrap()
+            .expect("no code panics while holding this lock")
             .iter()
             .filter(|(to, _)| *to == destination)
             .map(|(_, body)| body.clone())
@@ -338,7 +338,10 @@ impl MemorySink {
 
     /// The bodies the spill queue accepted.
     pub fn spilled(&self) -> Vec<String> {
-        self.spilled.lock().unwrap().clone()
+        self.spilled
+            .lock()
+            .expect("no code panics while holding this lock")
+            .clone()
     }
 
     async fn send_one(&self, destination: Destination, body: &str) -> Result<(), SinkError> {
@@ -346,7 +349,7 @@ impl MemorySink {
         self.attempts.fetch_add(1, Ordering::SeqCst);
         self.offered
             .lock()
-            .unwrap()
+            .expect("no code panics while holding this lock")
             .push((destination, body.to_string()));
         let delay = self.delay_ms.load(Ordering::SeqCst);
         if delay > 0 {
@@ -356,7 +359,10 @@ impl MemorySink {
             return Err(SinkError);
         }
         {
-            let mut pending = self.fail_matching.lock().unwrap();
+            let mut pending = self
+                .fail_matching
+                .lock()
+                .expect("no code panics while holding this lock");
             if pending.as_deref().is_some_and(|text| body.contains(text)) {
                 *pending = None;
                 return Err(SinkError);
@@ -377,7 +383,7 @@ impl MemorySink {
         }
         self.sent
             .lock()
-            .unwrap()
+            .expect("no code panics while holding this lock")
             .push((destination, body.to_string()));
         Ok(())
     }
@@ -414,7 +420,10 @@ impl SpillSink for MemorySink {
         {
             return Err(SinkError);
         }
-        self.spilled.lock().unwrap().push(body.to_string());
+        self.spilled
+            .lock()
+            .expect("no code panics while holding this lock")
+            .push(body.to_string());
         Ok(())
     }
 }

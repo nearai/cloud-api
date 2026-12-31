@@ -103,7 +103,10 @@ pub fn count_url(parts: &UrlParts) -> Option<Url> {
 struct CountResponse {
     healthy: usize,
     #[serde(default)]
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "the field is part of the endpoint response but not read"
+    )]
     total: usize,
 }
 

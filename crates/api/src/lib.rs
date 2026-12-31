@@ -129,6 +129,10 @@ pub async fn init_domain_services(
 /// The cloud-platform client and the admission settings, read from the environment.
 /// Cloud-platform is configured by CLOUD_PLATFORM_URL and CLOUD_PLATFORM_API_KEY_FILE,
 /// both required.
+#[expect(
+    clippy::panic,
+    reason = "invalid startup configuration aborts the process before it serves"
+)]
 fn cloud_platform_from_env(
     metrics_service: Arc<dyn services::metrics::MetricsServiceTrait>,
 ) -> (
@@ -155,7 +159,6 @@ fn cloud_platform_from_env(
 /// consumers were registered after the runtime configuration loaded. `None` (the test
 /// harnesses, which have no such consumers) registers and loads an equivalent set here
 /// against the pool's handles.
-#[allow(clippy::too_many_arguments)]
 pub async fn init_domain_services_with_cloud_platform(
     config: &ApiConfig,
     inference_provider_pool: Arc<services::inference_provider_pool::InferenceProviderPool>,
@@ -214,7 +217,7 @@ pub async fn init_domain_services_with_cloud_platform(
             config.ita.clone(),
         )
         .await
-        .unwrap(),
+        .expect("the attestation service must initialize before the server can start"),
     );
 
     // Runtime settings: the production path registers and loads them in
@@ -1696,7 +1699,10 @@ mod tests {
     async fn no_store_response_layer_covers_extractor_rejections() {
         #[derive(serde::Deserialize)]
         struct RequestPayload {
-            #[allow(dead_code)]
+            #[expect(
+                dead_code,
+                reason = "the payload field only shapes what the extractor test deserializes"
+            )]
             model: String,
         }
 

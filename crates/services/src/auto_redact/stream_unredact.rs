@@ -85,7 +85,7 @@ impl StreamUnredact {
         let mut buf = std::mem::take(&mut self.tail);
         buf.push_str(chunk);
 
-        let substituted = self.substitute(&buf);
+        let mut substituted = self.substitute(&buf);
         let hold = self.hold_size();
         if substituted.len() <= hold {
             self.tail = substituted;
@@ -97,8 +97,8 @@ impl StreamUnredact {
         while !substituted.is_char_boundary(split_at) {
             split_at -= 1;
         }
-        self.tail = substituted[split_at..].to_string();
-        substituted[..split_at].to_string()
+        self.tail = substituted.split_off(split_at);
+        substituted
     }
 
     /// Emit any pending tail at end of stream. Unknown dummy-shaped

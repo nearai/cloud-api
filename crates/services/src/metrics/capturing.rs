@@ -26,7 +26,10 @@ impl CapturingMetricsService {
     }
 
     pub fn get_metrics(&self) -> Vec<RecordedMetric> {
-        self.metrics.lock().unwrap().clone()
+        self.metrics
+            .lock()
+            .expect("no code panics while holding this lock")
+            .clone()
     }
 }
 
@@ -41,7 +44,10 @@ impl Default for CapturingMetricsService {
 #[async_trait]
 impl MetricsServiceTrait for CapturingMetricsService {
     fn record_latency(&self, name: &str, duration: Duration, tags: &[&str]) {
-        let mut metrics = self.metrics.lock().unwrap();
+        let mut metrics = self
+            .metrics
+            .lock()
+            .expect("no code panics while holding this lock");
         metrics.push(RecordedMetric {
             name: name.to_string(),
             value: MetricValue::Latency(duration),
@@ -50,7 +56,10 @@ impl MetricsServiceTrait for CapturingMetricsService {
     }
 
     fn record_count(&self, name: &str, value: i64, tags: &[&str]) {
-        let mut metrics = self.metrics.lock().unwrap();
+        let mut metrics = self
+            .metrics
+            .lock()
+            .expect("no code panics while holding this lock");
         metrics.push(RecordedMetric {
             name: name.to_string(),
             value: MetricValue::Count(value),
@@ -59,7 +68,10 @@ impl MetricsServiceTrait for CapturingMetricsService {
     }
 
     fn record_histogram(&self, name: &str, value: f64, tags: &[&str]) {
-        let mut metrics = self.metrics.lock().unwrap();
+        let mut metrics = self
+            .metrics
+            .lock()
+            .expect("no code panics while holding this lock");
         metrics.push(RecordedMetric {
             name: name.to_string(),
             value: MetricValue::Histogram(value),

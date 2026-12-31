@@ -108,9 +108,9 @@ mod tests {
 
     #[derive(Deserialize)]
     struct Probe {
-        #[allow(dead_code)]
+        #[expect(dead_code, reason = "the field only shapes what the test deserializes")]
         model: String,
-        #[allow(dead_code)]
+        #[expect(dead_code, reason = "the field only shapes what the test deserializes")]
         messages: Vec<String>,
     }
 

@@ -60,7 +60,7 @@ impl InferenceProviderPool {
         result
     }
 
-    pub(super) async fn load_external_providers_inner(
+    async fn load_external_providers_inner(
         &self,
         models: Vec<(String, serde_json::Value)>,
     ) -> Result<(), String> {
@@ -261,5 +261,52 @@ impl InferenceProviderPool {
 
     pub(super) async fn external_provider_reload_generation(&self) -> u64 {
         *self.external_provider_reload_generation.lock().await
+    }
+
+    /// Apply one periodic external-provider snapshot and stale cleanup only if
+    /// no admin-triggered external reload completed after the snapshot began.
+    /// The generation lock covers both replacement and cleanup, so an admin
+    /// reload cannot be removed by the tail end of an older refresh cycle.
+    pub(super) async fn apply_periodic_provider_refresh(
+        &self,
+        external_models: Option<Vec<(String, serde_json::Value)>>,
+        valid_model_names: &std::collections::HashSet<String>,
+        expected_generation: u64,
+    ) -> Result<bool, String> {
+        let generation = self.external_provider_reload_generation.lock().await;
+        if *generation != expected_generation {
+            debug!(
+                expected_generation,
+                current_generation = *generation,
+                "Skipping stale periodic provider refresh after an admin reload"
+            );
+            return Ok(false);
+        }
+
+        // A successful but empty catalog while the pool holds providers is treated like
+        // a failed read: keep the mappings. A cold start with an empty catalog stays empty.
+        if valid_model_names.is_empty()
+            && !self
+                .provider_mappings
+                .read()
+                .await
+                .model_to_providers
+                .is_empty()
+        {
+            warn!(
+                failure_kind = "empty_catalog",
+                "Catalog returned no models; keeping existing providers"
+            );
+            return Ok(false);
+        }
+
+        let load_result = if let Some(models) = external_models {
+            self.load_external_providers_inner(models).await
+        } else {
+            Ok(())
+        };
+        self.remove_stale_providers(valid_model_names).await;
+        drop(generation);
+        load_result.map(|()| true)
     }
 }

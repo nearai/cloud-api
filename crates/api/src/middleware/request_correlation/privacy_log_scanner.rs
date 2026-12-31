@@ -193,8 +193,8 @@ pub(super) fn assert_production_logs_exclude_forbidden_expressions() {
     }
 }
 
-/// Path and text of every `.rs` file under `dir`, except the files that hold
-/// only tests (`tests.rs` and `*_tests.rs`).
+/// Path and text of every `.rs` file under `dir`, except test files, named as
+/// `.claude/rules/testing.md` says.
 fn read_production_sources(dir: &std::path::Path, label: &str) -> Vec<(String, String)> {
     let mut sources = Vec::new();
     for entry in std::fs::read_dir(dir).expect("read production source directory") {
@@ -207,10 +207,7 @@ fn read_production_sources(dir: &std::path::Path, label: &str) -> Vec<(String, S
             .is_dir()
         {
             sources.extend(read_production_sources(&entry.path(), &label));
-        } else if file_name.ends_with(".rs")
-            && file_name != "tests.rs"
-            && !file_name.ends_with("_tests.rs")
-        {
+        } else if file_name.ends_with(".rs") && !is_test_file(&file_name) {
             let source = std::fs::read_to_string(entry.path()).expect("read production source");
             sources.push((label, source));
         }
@@ -218,23 +215,18 @@ fn read_production_sources(dir: &std::path::Path, label: &str) -> Vec<(String, S
     sources
 }
 
+fn is_test_file(file_name: &str) -> bool {
+    file_name == "tests.rs"
+        || file_name.ends_with("_tests.rs")
+        || file_name.contains("test_support")
+}
+
 fn assert_directory_is_covered(dir: &std::path::Path, label: &str, sources: &[(&str, &str)]) {
-    for entry in std::fs::read_dir(dir).expect("read production source directory") {
-        let entry = entry.expect("production source entry");
-        let file_name = entry.file_name().into_string().expect("utf-8 file name");
-        let label = format!("{label}/{file_name}");
-        if entry
-            .file_type()
-            .expect("production source entry type")
-            .is_dir()
-        {
-            assert_directory_is_covered(&entry.path(), &label, sources);
-        } else if file_name.ends_with(".rs") {
-            assert!(
-                sources.iter().any(|(path, _)| *path == label),
-                "{label} is not covered by the production log privacy scan; add it to `sources`"
-            );
-        }
+    for (label, _) in read_production_sources(dir, label) {
+        assert!(
+            sources.iter().any(|(path, _)| *path == label),
+            "{label} is not covered by the production log privacy scan; add it to `sources`"
+        );
     }
 }
 

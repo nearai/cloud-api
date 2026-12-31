@@ -7,7 +7,6 @@
 
 use std::sync::{Arc, OnceLock};
 
-use super::context_routing;
 use super::{ChatRoutingHints, InferenceProviderPool, InferenceProviderTrait};
 use inference_providers::{ChatCompletionParams, RoutingContext};
 
@@ -242,8 +241,8 @@ impl InferenceProviderPool {
             return;
         }
 
-        let estimate = context_routing::estimate_input(params);
-        let required = context_routing::requirement(&estimate).min(u32::MAX as u64) as u32;
+        let estimate = estimate_input(params);
+        let required = requirement(&estimate).min(u32::MAX as u64) as u32;
         hints.estimated_tokens = Some(required);
 
         // Numbers only — never content (see CLAUDE.md logging rules).
@@ -294,7 +293,7 @@ impl InferenceProviderPool {
     ) {
         self.refine_context_requirement(model_id, params, hints)
             .await;
-        params.routing = context_routing::routing_context(params);
+        params.routing = routing_context(params);
     }
 }
 

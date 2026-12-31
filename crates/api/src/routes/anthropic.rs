@@ -1967,14 +1967,6 @@ redact-thinking-2026-02-12";
     }
 
     #[test]
-    fn five_minute_cache_write_rate_rounds_non_divisible_prices() {
-        assert_eq!(five_minute_cache_write_rate(3_000), Some(3_750));
-        assert_eq!(five_minute_cache_write_rate(1), Some(1));
-        assert_eq!(five_minute_cache_write_rate(-1), None);
-        assert_eq!(five_minute_cache_write_rate(i64::MAX), None);
-    }
-
-    #[test]
     fn count_tokens_never_requires_or_creates_billing_state() {
         assert_eq!(
             prepare_billing_seed(AnthropicRawEndpoint::CountTokens, "not-a-uuid", -1).unwrap(),

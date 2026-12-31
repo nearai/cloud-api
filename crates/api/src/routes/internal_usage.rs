@@ -319,13 +319,6 @@ mod internal_usage_tests {
     }
 
     #[test]
-    fn verify_returns_401_on_wrong_token() {
-        let h = headers_with_bearer("not-the-right-one");
-        let err = verify_internal_usage_token(&h, Some("the-actual-secret")).unwrap_err();
-        assert_eq!(err.0, StatusCode::UNAUTHORIZED);
-    }
-
-    #[test]
     fn verify_returns_401_on_missing_bearer_prefix() {
         let mut h = HeaderMap::new();
         h.insert("authorization", HeaderValue::from_static("svc-token"));

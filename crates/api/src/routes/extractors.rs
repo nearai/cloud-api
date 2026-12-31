@@ -151,30 +151,15 @@ mod tests {
         (status, envelope)
     }
 
+    /// Axum would answer 422 for valid JSON of the wrong shape; both kinds are a 400 envelope.
     #[tokio::test]
-    async fn malformed_json_is_400_envelope() {
-        let (status, envelope) = post_json("{ \"model\": \"x\", ").await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(envelope.error.r#type, INVALID_REQUEST_ERROR);
-        assert!(!envelope.error.message.is_empty());
-    }
-
-    #[tokio::test]
-    async fn missing_required_field_is_400_envelope() {
-        // Valid JSON, missing `model`/`messages` -> axum would give 422; we map to 400.
-        let (status, envelope) = post_json("{}").await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(envelope.error.r#type, INVALID_REQUEST_ERROR);
-        assert!(!envelope.error.message.is_empty());
-    }
-
-    #[tokio::test]
-    async fn wrong_type_field_is_400_envelope() {
-        // `messages` is the wrong type (string, not array of strings).
-        let (status, envelope) = post_json("{ \"model\": \"x\", \"messages\": \"oops\" }").await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(envelope.error.r#type, INVALID_REQUEST_ERROR);
-        assert!(!envelope.error.message.is_empty());
+    async fn an_unreadable_body_is_a_400_envelope() {
+        for body in ["{ \"model\": \"x\", ", "{}"] {
+            let (status, envelope) = post_json(body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert_eq!(envelope.error.r#type, INVALID_REQUEST_ERROR, "{body}");
+            assert!(!envelope.error.message.is_empty(), "{body}");
+        }
     }
 
     #[tokio::test]

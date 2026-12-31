@@ -125,37 +125,31 @@ mod tests {
         assert_eq!(body.error.code, None);
     }
 
+    /// Bad input is a 400 naming the parameter, worded as chat completions words it.
     #[test]
-    fn invalid_report_nonce_is_400_with_param() {
-        let (status, ResponseJson(body)) =
-            attestation_report_error_response(AttestationError::InvalidParameter(
-                "Nonce must be exactly 32 bytes, got 1 bytes".to_string(),
-            ));
+    fn bad_report_input_is_a_400_naming_the_parameter() {
+        for (error, message, param) in [
+            (
+                AttestationError::InvalidParameter(
+                    "Nonce must be exactly 32 bytes, got 1 bytes".to_string(),
+                ),
+                "Invalid parameter: Nonce must be exactly 32 bytes, got 1 bytes",
+                "nonce",
+            ),
+            (
+                AttestationError::UnknownModel("test-org/no-such-model".to_string()),
+                "Model 'test-org/no-such-model' not found. It's not a valid model name or alias.",
+                "model",
+            ),
+        ] {
+            let (status, ResponseJson(body)) = attestation_report_error_response(error);
 
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(
-            body.error.message,
-            "Invalid parameter: Nonce must be exactly 32 bytes, got 1 bytes"
-        );
-        assert_eq!(body.error.r#type, "invalid_request_error");
-        assert_eq!(body.error.param.as_deref(), Some("nonce"));
-        assert_eq!(body.error.code, None);
-    }
-
-    #[test]
-    fn unknown_report_model_is_400_like_chat_completions() {
-        let (status, ResponseJson(body)) = attestation_report_error_response(
-            AttestationError::UnknownModel("test-org/no-such-model".to_string()),
-        );
-
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(
-            body.error.message,
-            "Model 'test-org/no-such-model' not found. It's not a valid model name or alias."
-        );
-        assert_eq!(body.error.r#type, "invalid_request_error");
-        assert_eq!(body.error.param.as_deref(), Some("model"));
-        assert_eq!(body.error.code, None);
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{param}");
+            assert_eq!(body.error.message, message);
+            assert_eq!(body.error.r#type, "invalid_request_error", "{param}");
+            assert_eq!(body.error.param.as_deref(), Some(param));
+            assert_eq!(body.error.code, None, "{param}");
+        }
     }
 
     #[test]

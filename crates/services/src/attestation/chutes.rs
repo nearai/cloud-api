@@ -991,41 +991,39 @@ mod tests {
             );
         }
 
+        /// Registers must all come from one published row; a mix of releases fails closed.
         #[test]
-        fn rejects_stale_rc1_hardware_carried_onto_final_software() {
-            // The previous snapshot carried the -rc1 Blackwell RTMR0s into the
-            // final v1.3.1 family on the assumption they'd persist; Chutes instead
-            // re-measured them, and never published `8xb200`@7c028a01… for the
-            // final release. The stale combination must no longer verify.
+        fn rejects_registers_mixed_across_releases() {
             let policy = served_policy();
-            let err = policy
-                .verify(
+            for (name, rtmr0, rtmr1, rtmr2, rtmr3) in [
+                // `8xb200`@7c028a01… was re-measured, never published for the final release.
+                (
+                    "rc1 hardware on final software",
+                    RC1_RTMR0_B200,
+                    FINAL_RTMR1,
+                    FINAL_RTMR2,
+                    FINAL_RTMR3,
+                ),
+                (
+                    "rc1 boot and kernel with the final runtime",
+                    RC1_RTMR0_B200,
+                    RC1_RTMR1,
+                    RC1_RTMR2,
+                    FINAL_RTMR3,
+                ),
+            ] {
+                let result = policy.verify(
                     &reg(MRTD_V131),
-                    &reg(RC1_RTMR0_B200),
-                    &reg(FINAL_RTMR1),
-                    &reg(FINAL_RTMR2),
-                    &reg(FINAL_RTMR3),
-                )
-                .unwrap_err();
-            assert!(matches!(err, MeasurementError::NoMatch { .. }));
-        }
-
-        #[test]
-        fn rejects_rc1_software_with_final_v131_rtmr3() {
-            // The -rc1 and final v1.3.1 identities must not cross-match: an -rc1
-            // boot/kernel (RTMR1/2) stapled to the final runtime RTMR3 matches no
-            // single published row — partial matches are rejected (fail-closed).
-            let policy = served_policy();
-            let err = policy
-                .verify(
-                    &reg(MRTD_V131),
-                    &reg(RC1_RTMR0_B200),
-                    &reg(RC1_RTMR1),
-                    &reg(RC1_RTMR2),
-                    &reg(FINAL_RTMR3),
-                )
-                .unwrap_err();
-            assert!(matches!(err, MeasurementError::NoMatch { .. }));
+                    &reg(rtmr0),
+                    &reg(rtmr1),
+                    &reg(rtmr2),
+                    &reg(rtmr3),
+                );
+                assert!(
+                    matches!(result, Err(MeasurementError::NoMatch { .. })),
+                    "{name}"
+                );
+            }
         }
 
         #[test]
@@ -1039,40 +1037,17 @@ mod tests {
             accepts(RTMR0_B300, "8xb300");
         }
 
+        /// The v1.3.0 rows that have served production: the original 8xh200, and the RTX PRO
+        /// 6000 configuration that was once rejected with "observed measurements match no
+        /// accepted Chutes config".
         #[test]
-        fn accepts_rtx_pro_6000_the_config_qwen3_32b_runs_on() {
-            // Regression guard: before the v1.3.0-family expansion only 8xh200 was
-            // pinned, so a Qwen3-32B-TEE instance scheduled on RTX PRO 6000 hardware
-            // — a genuine, signature-verified, nonce-bound quote — was rejected with
-            // "observed measurements match no accepted Chutes config". These are its
-            // live-observed registers; they must now verify.
-            let policy = served_policy();
-            let matched = policy
-                .verify(
-                    &reg(MRTD),
-                    &reg(RTMR0_RTX_PRO_6000),
-                    &reg(RTMR1),
-                    &reg(RTMR2),
-                    &reg(RTMR3),
-                )
-                .expect("RTX PRO 6000 v1.3.0 must be accepted after the family expansion");
-            assert_eq!(matched.name, "8xRTX_PRO_6000");
-            assert_eq!(matched.version, "1.3.0");
-        }
-
-        #[test]
-        fn still_accepts_h200_the_original_glm_config() {
-            let policy = served_policy();
-            let matched = policy
-                .verify(
-                    &reg(MRTD),
-                    &reg(RTMR0_H200),
-                    &reg(RTMR1),
-                    &reg(RTMR2),
-                    &reg(RTMR3),
-                )
-                .expect("the original 8xh200 v1.3.0 row must keep matching");
-            assert_eq!(matched.name, "8xh200");
+        fn accepts_the_v130_rows_that_served_production() {
+            for (matched_name, rtmr0) in [
+                ("8xh200", RTMR0_H200),
+                ("8xRTX_PRO_6000", RTMR0_RTX_PRO_6000),
+            ] {
+                accepts_family(rtmr0, MRTD, RTMR1, RTMR2, RTMR3, matched_name, "1.3.0");
+            }
         }
 
         #[test]

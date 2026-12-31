@@ -7326,75 +7326,79 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn max_model_metadata_by_model_prefers_exact_backend_model_id_match() {
-        let model_id = "test/model".to_string();
-        let pool = InferenceProviderPool::new(None, ExternalProvidersConfig::default());
-        let provider = Arc::new(inference_providers::mock::MockProvider::with_models(vec![
-            provider_model("test/other", Some(131_072), Some(16_384)),
-            provider_model(&model_id, Some(32_768), Some(4_096)),
-        ]));
+    async fn max_model_metadata_by_model_takes_the_largest_limits_of_the_matching_models() {
+        use inference_providers::mock::MockProvider;
+        const MODEL: &str = "test/model";
+        let serving =
+            |models| -> Arc<InferenceProviderTrait> { Arc::new(MockProvider::with_models(models)) };
+        struct Row<'a> {
+            name: &'a str,
+            /// The first is registered, the others pinned.
+            providers: Vec<Arc<InferenceProviderTrait>>,
+            context_length: i32,
+            max_output_length: i32,
+        }
+        let rows = [
+            Row {
+                name: "maximum of each limit across providers",
+                providers: vec![
+                    serving(vec![provider_model(MODEL, Some(32_768), Some(8_192))]),
+                    serving(vec![provider_model(MODEL, Some(65_536), Some(4_096))]),
+                ],
+                context_length: 65_536,
+                max_output_length: 8_192,
+            },
+            Row {
+                name: "a provider that fails to list models is skipped",
+                providers: vec![
+                    serving(vec![provider_model(MODEL, Some(32_768), Some(4_096))]),
+                    Arc::new(FailingModelsProvider),
+                ],
+                context_length: 32_768,
+                max_output_length: 4_096,
+            },
+            Row {
+                name: "a single model under another id still counts",
+                providers: vec![serving(vec![provider_model(
+                    "backend/internal",
+                    Some(65_536),
+                    Some(8_192),
+                )])],
+                context_length: 65_536,
+                max_output_length: 8_192,
+            },
+            Row {
+                name: "the exact id wins over a larger other model",
+                providers: vec![serving(vec![
+                    provider_model("test/other", Some(131_072), Some(16_384)),
+                    provider_model(MODEL, Some(32_768), Some(4_096)),
+                ])],
+                context_length: 32_768,
+                max_output_length: 4_096,
+            },
+        ];
+        for row in rows {
+            let pool = InferenceProviderPool::new(None, ExternalProvidersConfig::default());
+            let mut providers = row.providers.into_iter();
+            pool.register_provider(MODEL.to_string(), providers.next().unwrap())
+                .await;
+            for provider in providers {
+                pool.register_pinned_provider(MODEL.to_string(), provider, None)
+                    .await;
+            }
 
-        pool.register_provider(model_id.clone(), provider).await;
-        let metadata = pool.max_model_metadata_by_model().await;
+            let metadata = pool.max_model_metadata_by_model().await;
 
-        assert_eq!(
-            metadata.get(&model_id),
-            Some(&BackendModelMetadata {
-                context_length: Some(32_768),
-                max_output_length: Some(4_096),
-            })
-        );
-    }
-
-    #[tokio::test]
-    async fn max_model_metadata_by_model_uses_single_model_fallback() {
-        let model_id = "test/canonical".to_string();
-        let pool = InferenceProviderPool::new(None, ExternalProvidersConfig::default());
-        let provider = Arc::new(inference_providers::mock::MockProvider::with_models(vec![
-            provider_model("backend/internal", Some(65_536), Some(8_192)),
-        ]));
-
-        pool.register_provider(model_id.clone(), provider).await;
-        let metadata = pool.max_model_metadata_by_model().await;
-
-        assert_eq!(
-            metadata.get(&model_id),
-            Some(&BackendModelMetadata {
-                context_length: Some(65_536),
-                max_output_length: Some(8_192),
-            })
-        );
-    }
-
-    #[tokio::test]
-    async fn max_model_metadata_by_model_uses_max_across_two_providers() {
-        let model_id = "test/model".to_string();
-        let pool = InferenceProviderPool::new(None, ExternalProvidersConfig::default());
-        pool.register_provider(
-            model_id.clone(),
-            Arc::new(inference_providers::mock::MockProvider::with_models(vec![
-                provider_model(&model_id, Some(32_768), Some(8_192)),
-            ])),
-        )
-        .await;
-        pool.register_pinned_provider(
-            model_id.clone(),
-            Arc::new(inference_providers::mock::MockProvider::with_models(vec![
-                provider_model(&model_id, Some(65_536), Some(4_096)),
-            ])),
-            None,
-        )
-        .await;
-
-        let metadata = pool.max_model_metadata_by_model().await;
-
-        assert_eq!(
-            metadata.get(&model_id),
-            Some(&BackendModelMetadata {
-                context_length: Some(65_536),
-                max_output_length: Some(8_192),
-            })
-        );
+            assert_eq!(
+                metadata.get(MODEL),
+                Some(&BackendModelMetadata {
+                    context_length: Some(row.context_length),
+                    max_output_length: Some(row.max_output_length),
+                }),
+                "{}",
+                row.name
+            );
+        }
     }
 
     #[tokio::test]
@@ -7412,31 +7416,6 @@ mod tests {
         let metadata = pool.max_model_metadata_by_model().await;
 
         assert!(!metadata.contains_key(&model_id));
-    }
-
-    #[tokio::test]
-    async fn max_model_metadata_by_model_provider_errors_do_not_prevent_other_providers() {
-        let model_id = "test/model".to_string();
-        let pool = InferenceProviderPool::new(None, ExternalProvidersConfig::default());
-        pool.register_provider(
-            model_id.clone(),
-            Arc::new(inference_providers::mock::MockProvider::with_models(vec![
-                provider_model(&model_id, Some(32_768), Some(4_096)),
-            ])),
-        )
-        .await;
-        pool.register_pinned_provider(model_id.clone(), Arc::new(FailingModelsProvider), None)
-            .await;
-
-        let metadata = pool.max_model_metadata_by_model().await;
-
-        assert_eq!(
-            metadata.get(&model_id),
-            Some(&BackendModelMetadata {
-                context_length: Some(32_768),
-                max_output_length: Some(4_096),
-            })
-        );
     }
 
     #[test]
@@ -8016,21 +7995,49 @@ mod tests {
         assert!(after.contains("a"));
     }
 
+    /// A cycle with any failure cannot prove the backend that owns 'e' is gone, so the new
+    /// observations are merged instead of replacing the set.
     #[test]
-    fn pin_update_partial_cycle_keeps_existing_fingerprints() {
-        // One backend failed mid-cycle (failed_calls=1). We observed 4 of 5
-        // healthy. Cannot safely evict the missing one — additive merge.
-        let (update, after) = run_pin_update(
-            Some(&["a", "b", "c", "d", "e"]),
-            &["a", "b", "c", "d"],
-            8,
-            5,
-            1,
-            0,
-        );
-        assert!(!update.replaced);
-        assert_eq!(update.total_pinned, 5, "no eviction on partial cycle");
-        assert!(after.contains("e"));
+    fn pin_update_incomplete_cycle_keeps_existing_fingerprints() {
+        struct Cycle<'a> {
+            name: &'a str,
+            observed: &'a [&'a str],
+            verified_probes: usize,
+            backend_count: usize,
+            failed_calls: usize,
+            verify_failures: usize,
+        }
+        let cycles = [
+            Cycle {
+                name: "a backend call failed",
+                observed: &["a", "b", "c", "d"],
+                verified_probes: 8,
+                backend_count: 5,
+                failed_calls: 1,
+                verify_failures: 0,
+            },
+            Cycle {
+                name: "a verification failed",
+                observed: &["a", "b", "c"],
+                verified_probes: 6,
+                backend_count: 4,
+                failed_calls: 0,
+                verify_failures: 1,
+            },
+        ];
+        for cycle in cycles {
+            let (update, after) = run_pin_update(
+                Some(&["a", "b", "c", "d", "e"]),
+                cycle.observed,
+                cycle.verified_probes,
+                cycle.backend_count,
+                cycle.failed_calls,
+                cycle.verify_failures,
+            );
+            assert!(!update.replaced, "{}", cycle.name);
+            assert_eq!(update.total_pinned, 5, "{}", cycle.name);
+            assert!(after.contains("e"), "{}", cycle.name);
+        }
     }
 
     #[test]
@@ -8088,27 +8095,6 @@ mod tests {
             assert!(update.evicted.is_empty());
             assert_eq!(update.total_pinned, 2, "both certificates stay usable");
         }
-    }
-
-    #[test]
-    fn pin_update_verify_failure_blocks_replacement() {
-        // Realistic per-cycle shape: 4 fan-outs, 3 verified, 1 verify
-        // failure. Replacement requires no verify failures, so the policy must
-        // treat this as partial and keep the stale 'e' from a previous cycle.
-        let (update, after) = run_pin_update(
-            Some(&["a", "b", "c", "d", "e"]),
-            &["a", "b", "c"],
-            6,
-            4,
-            0,
-            1,
-        );
-        assert!(!update.replaced);
-        assert_eq!(
-            update.total_pinned, 5,
-            "stale 'e' is kept; we couldn't verify the cycle was complete"
-        );
-        assert!(after.contains("e"));
     }
 
     #[test]
@@ -8932,48 +8918,70 @@ mod tests {
 
     // ==================== Provider Tests ====================
 
+    /// Each backend takes its own API key. A model whose key is missing is skipped without
+    /// failing the others.
     #[tokio::test]
-    async fn test_load_external_provider_openai() {
-        let pool = InferenceProviderPool::new(
-            None,
+    async fn load_external_providers_registers_the_models_that_have_a_key() {
+        let openai = serde_json::json!({"backend": "openai_compatible", "base_url": "https://api.openai.com/v1"});
+        let anthropic =
+            serde_json::json!({"backend": "anthropic", "base_url": "https://api.anthropic.com/v1"});
+        let gemini = serde_json::json!({"backend": "gemini", "base_url": "https://generativelanguage.googleapis.com/v1beta"});
+        struct Row<'a> {
+            name: &'a str,
+            keys: ExternalProvidersConfig,
+            models: Vec<(&'a str, &'a serde_json::Value)>,
+            loaded: &'a [&'a str],
+            skipped: &'a [&'a str],
+        }
+        let keys = |openai: Option<&str>, anthropic: Option<&str>, gemini: Option<&str>| {
             ExternalProvidersConfig {
-                openai_api_key: Some("sk-test-key".to_string()),
-                anthropic_api_key: None,
-                gemini_api_key: None,
+                openai_api_key: openai.map(str::to_string),
+                anthropic_api_key: anthropic.map(str::to_string),
+                gemini_api_key: gemini.map(str::to_string),
                 timeout_seconds: 60,
                 refresh_interval_secs: 0,
                 ..Default::default()
+            }
+        };
+        let rows = [
+            Row {
+                name: "every key",
+                keys: keys(Some("sk-test"), Some("sk-ant-test"), Some("AIza-test")),
+                models: vec![
+                    ("gpt-4", &openai),
+                    ("claude-3", &anthropic),
+                    ("gemini-pro", &gemini),
+                ],
+                loaded: &["gpt-4", "claude-3", "gemini-pro"],
+                skipped: &[],
             },
-        );
-
-        let result = pool.load_external_providers(vec![
-            ("gpt-4".to_string(), serde_json::json!({"backend": "openai_compatible", "base_url": "https://api.openai.com/v1"})),
-        ]).await;
-
-        assert!(result.is_ok());
-        assert!(pool.has_provider("gpt-4").await);
-    }
-
-    #[tokio::test]
-    async fn test_load_external_provider_anthropic() {
-        let pool = InferenceProviderPool::new(
-            None,
-            ExternalProvidersConfig {
-                openai_api_key: None,
-                anthropic_api_key: Some("sk-ant-test".to_string()),
-                gemini_api_key: None,
-                timeout_seconds: 60,
-                refresh_interval_secs: 0,
-                ..Default::default()
+            Row {
+                name: "openai key only",
+                keys: keys(Some("sk-test"), None, None),
+                models: vec![("gpt-4", &openai), ("claude-3", &anthropic)],
+                loaded: &["gpt-4"],
+                skipped: &["claude-3"],
             },
-        );
+        ];
+        for row in rows {
+            let name = row.name;
+            let pool = InferenceProviderPool::new(None, row.keys);
+            let models = row
+                .models
+                .into_iter()
+                .map(|(model, config)| (model.to_string(), config.clone()))
+                .collect();
 
-        let result = pool.load_external_providers(vec![
-            ("claude-3-opus".to_string(), serde_json::json!({"backend": "anthropic", "base_url": "https://api.anthropic.com/v1"})),
-        ]).await;
+            let result = pool.load_external_providers(models).await;
 
-        assert!(result.is_ok());
-        assert!(pool.has_provider("claude-3-opus").await);
+            assert!(result.is_ok(), "{name}: {result:?}");
+            for model in row.loaded {
+                assert!(pool.has_provider(model).await, "{name}: {model}");
+            }
+            for model in row.skipped {
+                assert!(!pool.has_provider(model).await, "{name}: {model}");
+            }
+        }
     }
 
     #[tokio::test]
@@ -9226,56 +9234,6 @@ mod tests {
 
         assert!(pool.has_provider("vllm-model").await);
         assert!(!pool.has_provider("unknown-model").await);
-    }
-
-    #[tokio::test]
-    async fn test_load_external_providers_batch() {
-        let pool = InferenceProviderPool::new(
-            None,
-            ExternalProvidersConfig {
-                openai_api_key: Some("sk-test".to_string()),
-                anthropic_api_key: Some("sk-ant-test".to_string()),
-                gemini_api_key: Some("AIza-test".to_string()),
-                timeout_seconds: 60,
-                refresh_interval_secs: 0,
-                ..Default::default()
-            },
-        );
-
-        let result = pool.load_external_providers(vec![
-            ("gpt-4".to_string(), serde_json::json!({"backend": "openai_compatible", "base_url": "https://api.openai.com/v1"})),
-            ("claude-3".to_string(), serde_json::json!({"backend": "anthropic", "base_url": "https://api.anthropic.com/v1"})),
-            ("gemini-pro".to_string(), serde_json::json!({"backend": "gemini", "base_url": "https://generativelanguage.googleapis.com/v1beta"})),
-        ]).await;
-
-        assert!(result.is_ok());
-        assert!(pool.has_provider("gpt-4").await);
-        assert!(pool.has_provider("claude-3").await);
-        assert!(pool.has_provider("gemini-pro").await);
-    }
-
-    #[tokio::test]
-    async fn test_load_external_providers_partial_failure() {
-        let pool = InferenceProviderPool::new(
-            None,
-            ExternalProvidersConfig {
-                openai_api_key: Some("sk-test".to_string()),
-                anthropic_api_key: None,
-                gemini_api_key: None,
-                timeout_seconds: 60,
-                refresh_interval_secs: 0,
-                ..Default::default()
-            },
-        );
-
-        let result = pool.load_external_providers(vec![
-            ("gpt-4".to_string(), serde_json::json!({"backend": "openai_compatible", "base_url": "https://api.openai.com/v1"})),
-            ("claude-3".to_string(), serde_json::json!({"backend": "anthropic", "base_url": "https://api.anthropic.com/v1"})),
-        ]).await;
-
-        assert!(result.is_ok());
-        assert!(pool.has_provider("gpt-4").await);
-        assert!(!pool.has_provider("claude-3").await);
     }
 
     #[tokio::test]
@@ -9691,39 +9649,40 @@ mod tests {
         (pool, providers)
     }
 
+    /// Among attested third parties the best capacity fit leads; at equal capacity Chutes
+    /// precedes Tinfoil on every call.
     #[tokio::test]
-    async fn equal_capacity_chutes_always_precedes_tinfoil() {
-        use inference_providers::ProviderSource::{Chutes, Tinfoil};
-        // Tinfoil registered first so a mixed rotation would surface it first.
-        let (pool, p) = attested_3p_pool(
-            "m-src-a",
-            &[(Tinfoil, Some(200_000)), (Chutes, Some(200_000))],
-        )
-        .await;
-        for _ in 0..8 {
-            let order = pool
-                .get_providers_with_fallback("m-src-a", None, &ChatRoutingHints::default())
-                .await
-                .unwrap();
-            assert!(Arc::ptr_eq(&order[0], &p[1]), "Chutes must lead");
-            assert!(Arc::ptr_eq(&order[1], &p[0]));
+    async fn attested_3p_order_is_best_fit_then_chutes() {
+        use inference_providers::ProviderSource::{self, Chutes, Tinfoil};
+        struct Row<'a> {
+            name: &'a str,
+            providers: &'a [(ProviderSource, Option<u32>)],
+            /// Indices into `providers`.
+            order: [usize; 2],
         }
-    }
-
-    #[tokio::test]
-    async fn tinfoil_with_smaller_sufficient_ctx_still_precedes_chutes() {
-        use inference_providers::ProviderSource::{Chutes, Tinfoil};
-        let (pool, p) = attested_3p_pool(
-            "m-src-b",
-            &[(Chutes, Some(1_000_000)), (Tinfoil, Some(128_000))],
-        )
-        .await;
-        for _ in 0..4 {
-            let order = pool
-                .get_providers_with_fallback("m-src-b", None, &ChatRoutingHints::default())
-                .await
-                .unwrap();
-            assert!(Arc::ptr_eq(&order[0], &p[1]), "best-fit Tinfoil leads");
+        // The expected leader is registered second, so a mixed rotation would show.
+        let rows = [
+            Row {
+                name: "equal capacity",
+                providers: &[(Tinfoil, Some(200_000)), (Chutes, Some(200_000))],
+                order: [1, 0],
+            },
+            Row {
+                name: "smaller sufficient context",
+                providers: &[(Chutes, Some(1_000_000)), (Tinfoil, Some(128_000))],
+                order: [1, 0],
+            },
+        ];
+        for row in rows {
+            let (pool, p) = attested_3p_pool("m-src", row.providers).await;
+            for _ in 0..8 {
+                let order = pool
+                    .get_providers_with_fallback("m-src", None, &ChatRoutingHints::default())
+                    .await
+                    .unwrap();
+                assert!(Arc::ptr_eq(&order[0], &p[row.order[0]]), "{}", row.name);
+                assert!(Arc::ptr_eq(&order[1], &p[row.order[1]]), "{}", row.name);
+            }
         }
     }
 
@@ -10779,60 +10738,41 @@ mod tests {
         );
     }
 
+    /// String-form errors are retried (1 attempt + 3 rounds) only when the request cannot have
+    /// reached the model: a connection failure, or a connect-level timeout. An inference
+    /// timeout would hit the same wall again.
     #[tokio::test(start_paused = true)]
-    async fn test_connection_error_retries_with_exponential_backoff() {
-        let (pool, model_id) = pool_with_mock_provider().await;
+    async fn string_errors_are_retried_only_for_connection_failures() {
+        let mut failures = Vec::new();
+        for (error, attempts) in [
+            ("error sending request: connection refused", 4),
+            (
+                "error sending request for url (https://x): operation timed out (connect)",
+                4,
+            ),
+            ("error sending request: operation timed out", 1),
+            ("Failed to parse JSON response", 1),
+        ] {
+            let (pool, model_id) = pool_with_mock_provider().await;
+            let attempt_count = Arc::new(std::sync::atomic::AtomicU32::new(0));
+            let count_clone = attempt_count.clone();
 
-        let attempt_count = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
-        let count_clone = attempt_count.clone();
+            let result: Result<ServedProviderResult<()>, _> = pool
+                .retry_with_fallback(&model_id, "test_op", None, move |_provider| {
+                    let count = count_clone.clone();
+                    async move {
+                        count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        Err(CompletionError::CompletionError(error.to_string()))
+                    }
+                })
+                .await;
 
-        let result: Result<ServedProviderResult<()>, _> = pool
-            .retry_with_fallback(&model_id, "test_op", None, move |_provider| {
-                let count = count_clone.clone();
-                async move {
-                    count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    Err(CompletionError::CompletionError(
-                        "error sending request: connection refused".to_string(),
-                    ))
-                }
-            })
-            .await;
-
-        assert!(result.is_err());
-        // Should have tried 4 times (1 provider × 4 rounds with exponential backoff)
-        assert_eq!(
-            attempt_count.load(std::sync::atomic::Ordering::Relaxed),
-            4,
-            "Connection errors should be retried with exponential backoff"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_non_connection_error_does_not_retry() {
-        let (pool, model_id) = pool_with_mock_provider().await;
-
-        let attempt_count = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
-        let count_clone = attempt_count.clone();
-
-        let result: Result<ServedProviderResult<()>, _> = pool
-            .retry_with_fallback(&model_id, "test_op", None, move |_provider| {
-                let count = count_clone.clone();
-                async move {
-                    count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    Err(CompletionError::CompletionError(
-                        "Failed to parse JSON response".to_string(),
-                    ))
-                }
-            })
-            .await;
-
-        assert!(result.is_err());
-        // Non-connection errors should NOT be retried
-        assert_eq!(
-            attempt_count.load(std::sync::atomic::Ordering::Relaxed),
-            1,
-            "Non-connection errors should not be retried"
-        );
+            let got = attempt_count.load(std::sync::atomic::Ordering::Relaxed);
+            if result.is_ok() || got != attempts {
+                failures.push(format!("{error}: {got} attempts, ok={}", result.is_ok()));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     /// Per-call timeouts surface as `CompletionError::Timeout` and must NOT
@@ -10875,68 +10815,6 @@ mod tests {
             }
             other => panic!("Expected CompletionError::Timeout, got: {:?}", other),
         }
-    }
-
-    /// Connect-level timeouts surface as string-form errors containing both
-    /// "operation timed out" and "connect". They must remain retryable — the
-    /// request hadn't reached the backend yet, so a retry has a real shot at
-    /// succeeding (different bucket, fresh attestation).
-    #[tokio::test(start_paused = true)]
-    async fn test_connect_timeout_string_is_retryable() {
-        let (pool, model_id) = pool_with_mock_provider().await;
-
-        let attempt_count = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
-        let count_clone = attempt_count.clone();
-
-        let result: Result<ServedProviderResult<()>, _> = pool
-            .retry_with_fallback(&model_id, "test_op", None, move |_provider| {
-                let count = count_clone.clone();
-                async move {
-                    count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    Err(CompletionError::CompletionError(
-                        "error sending request for url (https://x): operation timed out (connect)"
-                            .to_string(),
-                    ))
-                }
-            })
-            .await;
-
-        assert!(result.is_err());
-        assert_eq!(
-            attempt_count.load(std::sync::atomic::Ordering::Relaxed),
-            4,
-            "connect-timeout should retry the full 4 rounds (1 initial + 3 retries)"
-        );
-    }
-
-    /// A timeout that arrives via `CompletionError::CompletionError(msg)` (e.g. an
-    /// external provider that didn't get the new variant treatment) is also
-    /// non-retryable — same logic applies regardless of which variant wraps it.
-    #[tokio::test]
-    async fn test_string_form_timeout_does_not_retry() {
-        let (pool, model_id) = pool_with_mock_provider().await;
-
-        let attempt_count = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
-        let count_clone = attempt_count.clone();
-
-        let result: Result<ServedProviderResult<()>, _> = pool
-            .retry_with_fallback(&model_id, "test_op", None, move |_provider| {
-                let count = count_clone.clone();
-                async move {
-                    count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    Err(CompletionError::CompletionError(
-                        "error sending request: operation timed out".to_string(),
-                    ))
-                }
-            })
-            .await;
-
-        assert!(result.is_err());
-        assert_eq!(
-            attempt_count.load(std::sync::atomic::Ordering::Relaxed),
-            1,
-            "String-form 'operation timed out' errors must not be retried"
-        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -12340,49 +12218,59 @@ mod tests {
         (pool, as_trait(&p[0]), as_trait(&p[1]), as_trait(&p[2]))
     }
 
+    /// Latency demotion compares a provider only with its own tier, and never drops a NEAR
+    /// provider behind a third party.
     #[tokio::test]
-    async fn latency_demoted_near_still_precedes_healthy_attested_3p() {
-        use inference_providers::ProviderTier::{Attested3p, Near};
-        // Slow NEAR registered FIRST so registration order contradicts the
-        // expected order: only latency demotion can put near_fast ahead.
-        let (pool, p) =
-            tiered_pool("m-lat-1", &[(Near, None), (Near, None), (Attested3p, None)]).await;
-        let (near_slow, near_fast, chutes) = (as_trait(&p[0]), as_trait(&p[1]), as_trait(&p[2]));
-        // near_slow is latency-demoted within NEAR (3000 > 2*200 && > 500).
-        pool.seed_ttft(&near_fast, 200.0);
-        pool.seed_ttft(&near_slow, 3000.0);
-        pool.seed_ttft(&chutes, 100.0);
-        for _ in 0..4 {
-            let order = pool
-                .get_providers_with_fallback("m-lat-1", None, &ChatRoutingHints::default())
-                .await
-                .unwrap();
-            assert_eq!(order.len(), 3);
-            assert!(Arc::ptr_eq(&order[0], &near_fast));
-            assert!(
-                Arc::ptr_eq(&order[1], &near_slow),
-                "latency-demoted NEAR must still precede a healthy 3P"
-            );
-            assert!(Arc::ptr_eq(&order[2], &chutes));
+    async fn latency_demotion_reorders_only_within_a_tier() {
+        use inference_providers::ProviderTier::{self, Attested3p, Near};
+        struct Row<'a> {
+            name: &'a str,
+            /// (tier, time to first token in ms), in registration order.
+            providers: &'a [(ProviderTier, f64)],
+            /// Indices into `providers`.
+            order: &'a [usize],
         }
-    }
-
-    #[tokio::test]
-    async fn slow_near_replica_still_demoted_behind_fast_near_sibling() {
-        use inference_providers::ProviderTier::Near;
-        // Slow replica registered first (see test above).
-        let (pool, p) = tiered_pool("m-lat-2", &[(Near, None), (Near, None)]).await;
-        let (near_slow, near_fast) = (as_trait(&p[0]), as_trait(&p[1]));
-        pool.seed_ttft(&near_fast, 200.0);
-        pool.seed_ttft(&near_slow, 3000.0);
-        for _ in 0..4 {
-            let order = pool
-                .get_providers_with_fallback("m-lat-2", None, &ChatRoutingHints::default())
-                .await
-                .unwrap();
-            assert_eq!(order.len(), 2);
-            assert!(Arc::ptr_eq(&order[0], &near_fast));
-            assert!(Arc::ptr_eq(&order[1], &near_slow));
+        // The slow NEAR provider is registered first, so only demotion can put it second.
+        let rows = [
+            Row {
+                name: "slow NEAR replica behind its fast sibling",
+                providers: &[(Near, 3000.0), (Near, 200.0)],
+                order: &[1, 0],
+            },
+            // With one global baseline (100ms) both NEAR providers would be demoted, tie
+            // and rotate.
+            Row {
+                name: "the baseline is per tier",
+                providers: &[(Near, 3000.0), (Near, 700.0), (Attested3p, 100.0)],
+                order: &[1, 0, 2],
+            },
+            Row {
+                name: "demoted NEAR still precedes a healthy 3P",
+                providers: &[(Near, 3000.0), (Near, 200.0), (Attested3p, 100.0)],
+                order: &[1, 0, 2],
+            },
+        ];
+        for row in rows {
+            let name = row.name;
+            let specs: Vec<_> = row.providers.iter().map(|(t, _)| (*t, None)).collect();
+            let (pool, p) = tiered_pool("m-lat", &specs).await;
+            let providers: Vec<_> = p.iter().map(as_trait).collect();
+            for (provider, (_, ttft)) in providers.iter().zip(row.providers) {
+                pool.seed_ttft(provider, *ttft);
+            }
+            for _ in 0..4 {
+                let order = pool
+                    .get_providers_with_fallback("m-lat", None, &ChatRoutingHints::default())
+                    .await
+                    .unwrap();
+                assert_eq!(order.len(), row.order.len(), "{name}");
+                for (position, index) in row.order.iter().enumerate() {
+                    assert!(
+                        Arc::ptr_eq(&order[position], &providers[*index]),
+                        "{name}: position {position}"
+                    );
+                }
+            }
         }
     }
 
@@ -12419,31 +12307,6 @@ mod tests {
                 .unwrap();
             assert!(Arc::ptr_eq(&order[0], &warm_near));
             assert!(Arc::ptr_eq(&order[1], &cold_3p));
-        }
-    }
-
-    #[tokio::test]
-    async fn fast_3p_does_not_latency_demote_near_baseline_is_per_tier() {
-        use inference_providers::ProviderTier::{Attested3p, Near};
-        // Slow NEAR (3000ms) registered before a faster NEAR (700ms), plus a
-        // 100ms backup. With a GLOBAL baseline (100ms) both NEAR providers are
-        // latency-demoted, tie, and rotate. With a per-tier baseline (700ms)
-        // only the 3000ms one is demoted, so the 700ms NEAR leads every call.
-        let (pool, p) =
-            tiered_pool("m-lat-3", &[(Near, None), (Near, None), (Attested3p, None)]).await;
-        let (near_slow, near_mid, chutes) = (as_trait(&p[0]), as_trait(&p[1]), as_trait(&p[2]));
-        pool.seed_ttft(&near_slow, 3000.0);
-        pool.seed_ttft(&near_mid, 700.0);
-        pool.seed_ttft(&chutes, 100.0);
-        for _ in 0..4 {
-            let order = pool
-                .get_providers_with_fallback("m-lat-3", None, &ChatRoutingHints::default())
-                .await
-                .unwrap();
-            assert_eq!(order.len(), 3);
-            assert!(Arc::ptr_eq(&order[0], &near_mid));
-            assert!(Arc::ptr_eq(&order[1], &near_slow));
-            assert!(Arc::ptr_eq(&order[2], &chutes));
         }
     }
 

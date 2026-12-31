@@ -1537,31 +1537,20 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_os_image_hash_in_boot_window_is_rejected() {
-        let err = extract_err(&[
-            runtime_event("os-image-hash", &hexb(b"a")),
-            runtime_event("os-image-hash", &hexb(b"b")),
-            ready(),
-        ]);
-        assert!(
-            matches!(&err, AttestationVerificationError::InvalidFormat(m)
-            if m.contains("duplicate os-image-hash")),
-            "{err:?}"
-        );
-    }
-
-    #[test]
-    fn duplicate_compose_hash_in_boot_window_is_rejected() {
-        let err = extract_err(&[
-            runtime_event("compose-hash", &hexb(b"a")),
-            runtime_event("compose-hash", &hexb(b"b")),
-            ready(),
-        ]);
-        assert!(
-            matches!(&err, AttestationVerificationError::InvalidFormat(m)
-            if m.contains("duplicate compose-hash")),
-            "{err:?}"
-        );
+    fn duplicate_measurement_in_boot_window_is_rejected() {
+        for event in ["os-image-hash", "compose-hash"] {
+            let err = extract_err(&[
+                runtime_event(event, &hexb(b"a")),
+                runtime_event(event, &hexb(b"b")),
+                ready(),
+            ]);
+            let expected = format!("duplicate {event}");
+            assert!(
+                matches!(&err, AttestationVerificationError::InvalidFormat(m)
+                if m.contains(&expected)),
+                "{event}: {err:?}"
+            );
+        }
     }
 
     #[test]
@@ -2260,21 +2249,32 @@ mod tests {
     }
 
     #[test]
-    fn format_failure_summary_includes_gpu_count_and_checks() {
-        let agg = AggregatedGpuDiagnostics {
-            total_gpus: 8,
-            failed_gpus: 2,
-            failed_checks: vec![
-                "x-nvidia-gpu-driver-rim-fetched".into(),
-                "x-nvidia-gpu-vbios-rim-fetched".into(),
-            ],
-            ..Default::default()
-        };
-        let s = format_failure_summary(&agg);
-        assert_eq!(
-            s,
-            "NVIDIA attestation verdict failed; 2/8 GPU(s) failed; failed check kinds: 2"
-        );
+    fn format_failure_summary_counts_gpus_and_failure_kinds() {
+        for (agg, summary) in [
+            (
+                AggregatedGpuDiagnostics {
+                    total_gpus: 8,
+                    failed_gpus: 8,
+                    gpu_errors: vec!["NONCE_NOT_MATCHING".into()],
+                    ..Default::default()
+                },
+                "NVIDIA attestation verdict failed; 8/8 GPU(s) failed; gpu error kinds: 1",
+            ),
+            (
+                AggregatedGpuDiagnostics {
+                    total_gpus: 8,
+                    failed_gpus: 2,
+                    failed_checks: vec![
+                        "x-nvidia-gpu-driver-rim-fetched".into(),
+                        "x-nvidia-gpu-vbios-rim-fetched".into(),
+                    ],
+                    ..Default::default()
+                },
+                "NVIDIA attestation verdict failed; 2/8 GPU(s) failed; failed check kinds: 2",
+            ),
+        ] {
+            assert_eq!(format_failure_summary(&agg), summary);
+        }
     }
 
     #[test]
@@ -2410,21 +2410,6 @@ mod tests {
         let empty = NrasGpuError::default();
         assert_eq!(empty.short_label(), "unknown_error");
         assert!(!empty.is_present());
-    }
-
-    #[test]
-    fn format_failure_summary_includes_gpu_errors() {
-        let agg = AggregatedGpuDiagnostics {
-            total_gpus: 8,
-            failed_gpus: 8,
-            gpu_errors: vec!["NONCE_NOT_MATCHING".into()],
-            ..Default::default()
-        };
-        let s = format_failure_summary(&agg);
-        assert_eq!(
-            s,
-            "NVIDIA attestation verdict failed; 8/8 GPU(s) failed; gpu error kinds: 1"
-        );
     }
 
     #[test]

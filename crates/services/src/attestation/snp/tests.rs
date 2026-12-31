@@ -47,60 +47,22 @@ fn verifies_captured_router_report() {
     );
 }
 #[test]
-fn rejects_flipped_signature_byte() {
-    let (mut r, v) = fixture();
-    r[0x2A0] ^= 1;
-    assert_eq!(
-        verify_fixture(
-            &SnpEvidence {
-                report: &r,
-                vcek_der: &v
-            },
-            &lax()
-        )
-        .unwrap_err(),
-        SnpError::Signature
-    );
+fn rejects_a_report_with_any_byte_flipped_after_signing() {
+    for (name, offset) in [("signature", 0x2A0), ("measurement", 0x90)] {
+        let (mut r, v) = fixture();
+        r[offset] ^= 1;
+        let evidence = SnpEvidence {
+            report: &r,
+            vcek_der: &v,
+        };
+        assert_eq!(
+            verify_fixture(&evidence, &lax()).unwrap_err(),
+            SnpError::Signature,
+            "{name}"
+        );
+    }
 }
-#[test]
-fn rejects_flipped_measurement_byte() {
-    let (mut r, v) = fixture();
-    r[0x90] ^= 1;
-    assert_eq!(
-        verify_fixture(
-            &SnpEvidence {
-                report: &r,
-                vcek_der: &v
-            },
-            &lax()
-        )
-        .unwrap_err(),
-        SnpError::Signature
-    );
-}
-#[test]
-fn rejects_tcb_below_floor() {
-    let (r, v) = fixture();
-    let p = SnpPolicy {
-        min_tcb: Tcb {
-            bootloader: 255,
-            tee: 255,
-            snp: 255,
-            microcode: 255,
-        },
-    };
-    assert_eq!(
-        verify_fixture(
-            &SnpEvidence {
-                report: &r,
-                vcek_der: &v
-            },
-            &p
-        )
-        .unwrap_err(),
-        SnpError::Tcb
-    );
-}
+
 #[test]
 fn rejects_tcb_below_floor_in_single_component() {
     let (r, v) = fixture();
@@ -499,31 +461,23 @@ fn synthetic_chain_is_not_accepted_by_the_public_entry() {
 }
 
 #[test]
-fn synthetic_debug_policy_bit_is_rejected_after_valid_signature() {
+fn synthetic_unsafe_policy_bits_are_rejected_after_valid_signature() {
     let chain = synth_chain(Product::Milan, (2040, 1, 1));
-    let rs = ReportSpec {
-        policy: 0x30000 | POLICY_DEBUG_BIT,
-        ..Default::default()
-    };
-    let (r, v) = synth_evidence(&chain, &rs, &VcekSpec::matching(&rs));
-    assert_eq!(
-        run(&chain, &r, &v, zero_tcb(), fixed_now()).unwrap_err(),
-        SnpError::Debug
-    );
-}
-
-#[test]
-fn synthetic_migrate_ma_policy_bit_is_rejected() {
-    let chain = synth_chain(Product::Milan, (2040, 1, 1));
-    let rs = ReportSpec {
-        policy: 0x30000 | POLICY_MIGRATE_MA_BIT,
-        ..Default::default()
-    };
-    let (r, v) = synth_evidence(&chain, &rs, &VcekSpec::matching(&rs));
-    assert_eq!(
-        run(&chain, &r, &v, zero_tcb(), fixed_now()).unwrap_err(),
-        SnpError::MigrateMa
-    );
+    for (bit, expected) in [
+        (POLICY_DEBUG_BIT, SnpError::Debug),
+        (POLICY_MIGRATE_MA_BIT, SnpError::MigrateMa),
+    ] {
+        let rs = ReportSpec {
+            policy: 0x30000 | bit,
+            ..Default::default()
+        };
+        let (r, v) = synth_evidence(&chain, &rs, &VcekSpec::matching(&rs));
+        assert_eq!(
+            run(&chain, &r, &v, zero_tcb(), fixed_now()).unwrap_err(),
+            expected,
+            "policy bit {bit:#x}"
+        );
+    }
 }
 
 #[test]

@@ -84,11 +84,20 @@ mod tests {
 
     #[test]
     fn five_minute_cache_write_rate_rounds_half_up() {
-        assert_eq!(five_minute_cache_write_rate(4), Some(5));
-        assert_eq!(five_minute_cache_write_rate(250), Some(313));
-        assert_eq!(five_minute_cache_write_rate(251), Some(314));
-        assert_eq!(five_minute_cache_write_rate(-1), None);
-        assert_eq!(five_minute_cache_write_rate(i64::MAX), None);
+        for (input_cost, rate) in [
+            (4, Some(5)),
+            (1, Some(1)),
+            (250, Some(313)),
+            (251, Some(314)),
+            (-1, None),
+            (i64::MAX, None),
+        ] {
+            assert_eq!(
+                five_minute_cache_write_rate(input_cost),
+                rate,
+                "{input_cost}"
+            );
+        }
     }
 
     /// `POST /v1/internal/usage` derives `inference_id` from a caller-visible id with UUID v5,

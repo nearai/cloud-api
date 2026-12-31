@@ -889,9 +889,6 @@ pub struct MockProvider {
     /// `signing_algo` of every [`InferenceProvider::get_attestation_report`]
     /// call, in call order, so tests can assert what the gateway forwarded.
     attestation_signing_algos: Arc<std::sync::Mutex<Vec<Option<String>>>>,
-    /// What [`InferenceProvider::poll_backend_count`] reports; defaults to
-    /// `Skipped`. Set via [`MockProvider::with_count_poll`].
-    count_poll: crate::CountPoll,
     /// The tracing context each inference call saw, in call order, so tests
     /// can assert which tenant ids a self-hosted backend would receive.
     tracing_calls: Arc<std::sync::Mutex<Vec<TracingCall>>>,
@@ -986,12 +983,6 @@ impl MockProvider {
                 signing_algo,
             })
         }
-    }
-
-    /// Set what this mock's backend-count poll reports.
-    pub fn with_count_poll(mut self, poll: crate::CountPoll) -> Self {
-        self.count_poll = poll;
-        self
     }
 
     /// Inspect native Privacy requests and return exact response bytes in tests.
@@ -1156,7 +1147,6 @@ impl MockProvider {
             supports_streaming: true,
             supports_client_e2ee: true,
             supports_chat_signatures: true,
-            count_poll: crate::CountPoll::Skipped,
             signature_script: None,
             unpinned_chat_ids: Arc::new(std::sync::Mutex::new(Vec::new())),
             pinned_chat_ids: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -1204,7 +1194,6 @@ impl MockProvider {
             supports_streaming: true,
             supports_client_e2ee: true,
             supports_chat_signatures: true,
-            count_poll: crate::CountPoll::Skipped,
             signature_script: None,
             unpinned_chat_ids: Arc::new(std::sync::Mutex::new(Vec::new())),
             pinned_chat_ids: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -1250,7 +1239,6 @@ impl MockProvider {
             supports_streaming: true,
             supports_client_e2ee: true,
             supports_chat_signatures: true,
-            count_poll: crate::CountPoll::Skipped,
             signature_script: None,
             unpinned_chat_ids: Arc::new(std::sync::Mutex::new(Vec::new())),
             pinned_chat_ids: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -1682,10 +1670,6 @@ impl crate::InferenceProvider for MockProvider {
 
     fn supports_chat_signatures(&self) -> bool {
         self.supports_chat_signatures
-    }
-
-    async fn poll_backend_count(&self, _client: &reqwest::Client) -> crate::CountPoll {
-        self.count_poll
     }
 
     fn pin_chat_connection(&self, _request_hash: &str, chat_id: &str) {

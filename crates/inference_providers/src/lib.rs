@@ -613,24 +613,6 @@ pub struct BackendHosts {
     pub count: usize,
 }
 
-/// Outcome of [`InferenceProvider::poll_backend_count`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CountPoll {
-    /// Not polled: no placement, no host that has published, or no rotation.
-    Skipped,
-    /// The count read failed; nothing changed.
-    Failed,
-    Unchanged,
-    /// The count is unchanged but the host map was built for another count:
-    /// the rediscovery a change asked for has not landed yet.
-    HostMapStale,
-    /// The healthy count moved from `old` to `new`, and `new` is stored.
-    Changed {
-        old: usize,
-        new: usize,
-    },
-}
-
 /// One discovery cycle's results for a provider (see
 /// [`InferenceProvider::apply_discovery`]).
 pub struct DiscoveryPush {
@@ -941,27 +923,15 @@ pub trait InferenceProvider {
     /// host as legacy and fails open).
     fn set_backend_hosts(&self, _hosts: BackendHosts) {}
 
-    /// Re-read the healthy backend count (`GET /backends/count`) with
-    /// `client`, for a provider whose placement hosts have published, and
-    /// store it at once when it changed. Model-proxy maps rotation index
-    /// `-i<N>` over its live healthy set, so a changed count means the host
-    /// map from the last discovery may point indices at the wrong hosts;
-    /// storing the count makes that map stale, and placement legacy, until
-    /// the next discovery. Default: [`CountPoll::Skipped`].
-    async fn poll_backend_count(&self, _client: &reqwest::Client) -> CountPoll {
-        CountPoll::Skipped
-    }
-
     /// The version of this provider's backend count: every applied
-    /// discovery push and every count change [`Self::poll_backend_count`]
-    /// stores advances it. Read it before a discovery cycle starts and pass
+    /// discovery push advances it. Read it before a discovery cycle starts and pass
     /// it back in [`DiscoveryPush::generation`].
     fn count_generation(&self) -> u64 {
         0
     }
 
     /// Apply a discovery cycle's count, key map and host map, unless the
-    /// count moved on since the cycle began (a newer poll or push): then the
+    /// count moved on since the cycle began (a newer push): then the
     /// whole push is discarded and `false` returned, so a slow cycle never
     /// replaces a newer count with the one it read. Default: apply
     /// unconditionally.

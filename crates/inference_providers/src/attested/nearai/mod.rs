@@ -2635,10 +2635,6 @@ impl InferenceProvider for Fleet {
         Fleet::set_known_backend_keys(self, keys);
     }
 
-    async fn poll_backend_count(&self, client: &reqwest::Client) -> crate::CountPoll {
-        self.poll_count(client).await
-    }
-
     fn count_generation(&self) -> u64 {
         self.current_count_generation()
     }
@@ -4062,9 +4058,6 @@ impl InferenceProvider for Provider {
     }
     fn set_backend_hosts(&self, hosts: crate::BackendHosts) {
         self.fleet.set_backend_hosts(hosts)
-    }
-    async fn poll_backend_count(&self, client: &reqwest::Client) -> crate::CountPoll {
-        self.fleet.poll_backend_count(client).await
     }
     fn count_generation(&self) -> u64 {
         self.fleet.count_generation()
@@ -9358,205 +9351,6 @@ mod tests {
                 );
             }
 
-            /// The fast healthy-count poll: the count endpoint of
-            /// `glm.mock.test` is `mock.test/backends/count`, resolved to a
-            /// mock that also stands in as the provider's upstream.
-            mod count_poll {
-                use super::*;
-                use crate::CountPoll;
-
-                fn count_client(server: &MockServer) -> reqwest::Client {
-                    reqwest::Client::builder()
-                        .resolve("mock.test", *server.address())
-                        .build()
-                        .unwrap()
-                }
-
-                /// Answers `/backends/count` with `healthy`, or 503 for `None`.
-                async fn count_server(healthy: Option<usize>) -> MockServer {
-                    let server = MockServer::start().await;
-                    let response = match healthy {
-                        Some(n) => ResponseTemplate::new(200)
-                            .set_body_json(serde_json::json!({ "healthy": n, "total": n })),
-                        None => ResponseTemplate::new(503),
-                    };
-                    Mock::given(method("GET"))
-                        .and(path("/backends/count"))
-                        .respond_with(response)
-                        .mount(&server)
-                        .await;
-                    server
-                }
-
-                /// A placing 4-backend Fleet (h-a on backend 2) over `server`.
-                fn placing(server: &MockServer) -> Harness {
-                    harness_on(
-                        upstream_provider(server),
-                        &[("h-a", 2)],
-                        4,
-                        snapshot("h-a", fresh_ms(), PinTable::default()),
-                    )
-                }
-
-                fn acquire(h: &Harness) -> crate::attested::nearai::fleet::RouteLease {
-                    h.provider
-                        .fleet
-                        .acquire_index_placed(
-                            &messages_avoiding(2),
-                            None,
-                            &request("z-ai/glm-5.3-flash"),
-                        )
-                        .expect("rotation active")
-                }
-
-                /// A count change is stored at once, so the host map built
-                /// for the old count no longer places: no stale index is used
-                /// while rediscovery runs.
-                #[tokio::test]
-                async fn count_change_makes_fleet_legacy_immediately() {
-                    let server = count_server(Some(5)).await;
-                    let h = placing(&server);
-                    assert_eq!(acquire(&h).index(), 2, "places before the change");
-
-                    let poll = h.provider.poll_backend_count(&count_client(&server)).await;
-                    assert_eq!(poll, CountPoll::Changed { old: 4, new: 5 });
-                    assert_eq!(h.provider.fleet.backend_count(), 5);
-                    assert_eq!(acquire(&h).replica(), None, "legacy lease");
-                    assert_eq!(h.metrics.decisions_tagged("outcome:place"), 1);
-                    assert_eq!(h.metrics.decisions_tagged("outcome:legacy"), 1);
-                }
-
-                #[tokio::test]
-                async fn count_read_failure_changes_nothing() {
-                    let server = count_server(None).await;
-                    let h = placing(&server);
-                    let poll = h.provider.poll_backend_count(&count_client(&server)).await;
-                    assert_eq!(poll, CountPoll::Failed);
-                    assert_eq!(h.provider.fleet.backend_count(), 4);
-                    assert_eq!(acquire(&h).index(), 2, "still places");
-
-                    // The same count again is no change either.
-                    let server = count_server(Some(4)).await;
-                    let h = placing(&server);
-                    let poll = h.provider.poll_backend_count(&count_client(&server)).await;
-                    assert_eq!(poll, CountPoll::Unchanged);
-                    assert_eq!(acquire(&h).index(), 2);
-                }
-
-                /// Only Fleets whose hosts have published are polled: no
-                /// request at all for one without placement or without an
-                /// attested replica-report key.
-                #[tokio::test]
-                async fn count_poll_skipped_for_unpublished_fleets() {
-                    let server = count_server(Some(5)).await;
-                    let client = count_client(&server);
-
-                    let h = placing(&server);
-                    unpublish(&h);
-                    assert_eq!(
-                        h.provider.poll_backend_count(&client).await,
-                        CountPoll::Skipped
-                    );
-                    assert_eq!(h.provider.fleet.backend_count(), 4);
-
-                    let bare = upstream_provider(&server);
-                    assert_eq!(bare.poll_backend_count(&client).await, CountPoll::Skipped);
-
-                    assert!(server.received_requests().await.unwrap().is_empty());
-                }
-
-                /// `h`'s current host map, re-pushed by a discovery cycle
-                /// with `count`, `keys` attested hosts and `complete`.
-                fn push(
-                    h: &Harness,
-                    generation: u64,
-                    count: usize,
-                    keyed: bool,
-                    complete: bool,
-                ) -> crate::DiscoveryPush {
-                    let hosts = h.provider.fleet.backend_hosts();
-                    crate::DiscoveryPush {
-                        generation,
-                        count,
-                        keys: HashMap::new(),
-                        known_keys: std::collections::HashSet::new(),
-                        hosts: BackendHosts {
-                            index_by_host: hosts.index_by_host.clone(),
-                            keys: if keyed {
-                                hosts.keys.clone()
-                            } else {
-                                Default::default()
-                            },
-                            count,
-                        },
-                        complete,
-                    }
-                }
-
-                /// A discovery cycle that began before a poll saw the new
-                /// count pushes the old count and host map late: it is
-                /// discarded, and the polled count stands. The poll keeps
-                /// reporting the stale host map until a current push lands.
-                #[tokio::test]
-                async fn older_discovery_push_cannot_overwrite_newer_polled_count() {
-                    let server = count_server(Some(5)).await;
-                    let client = count_client(&server);
-                    let h = placing(&server);
-                    let started = h.provider.count_generation();
-
-                    assert_eq!(
-                        h.provider.poll_backend_count(&client).await,
-                        CountPoll::Changed { old: 4, new: 5 }
-                    );
-                    assert!(!h.provider.apply_discovery(push(&h, started, 4, true, true)));
-                    assert_eq!(h.provider.fleet.backend_count(), 5);
-                    assert_eq!(h.provider.fleet.backend_hosts().count, 4);
-                    assert_eq!(acquire(&h).replica(), None, "still legacy");
-
-                    // The count holds but the host map is from the old one.
-                    assert_eq!(
-                        h.provider.poll_backend_count(&client).await,
-                        CountPoll::HostMapStale
-                    );
-
-                    // A cycle started after the poll lands, and places again.
-                    let current = h.provider.count_generation();
-                    assert!(h.provider.apply_discovery(push(&h, current, 5, true, true)));
-                    assert_eq!(h.provider.fleet.backend_hosts().count, 5);
-                    assert_eq!(
-                        h.provider.poll_backend_count(&client).await,
-                        CountPoll::Unchanged
-                    );
-                    // A push older than that one is discarded too.
-                    assert!(!h.provider.apply_discovery(push(&h, current, 5, true, true)));
-                }
-
-                /// A failed discovery cycle that saw no replica-report key
-                /// keeps the last attested registry, so a publishing model
-                /// keeps reporting its outage. A complete cycle that saw
-                /// none clears it.
-                #[tokio::test]
-                async fn failed_discovery_keeps_last_registry() {
-                    let server = count_server(Some(4)).await;
-                    let h = placing(&server);
-                    let generation = h.provider.count_generation();
-                    assert!(h
-                        .provider
-                        .apply_discovery(push(&h, generation, 4, false, false)));
-                    assert!(!h.provider.fleet.backend_hosts().keys.by_host.is_empty());
-                    assert_eq!(acquire(&h).index(), 2, "still places");
-
-                    let generation = h.provider.count_generation();
-                    assert!(h
-                        .provider
-                        .apply_discovery(push(&h, generation, 4, false, true)));
-                    assert!(h.provider.fleet.backend_hosts().keys.by_host.is_empty());
-                    let before = h.metrics.counts.lock().unwrap().len();
-                    assert_eq!(acquire(&h).replica(), None);
-                    assert_eq!(h.metrics.counts.lock().unwrap().len(), before, "silent");
-                }
-            }
-
             /// A placed host id that is not a valid header value sends
             /// neither hint: the replica hint never goes out without its
             /// host.
@@ -9763,6 +9557,29 @@ mod tests {
                 .fallback_indices_for_with_policy(0, Some("key-a"), true),
             vec![2]
         );
+    }
+
+    /// A discovery cycle that began before another push was applied is
+    /// discarded, so a slow cycle never replaces a newer count.
+    #[test]
+    fn older_discovery_push_cannot_overwrite_newer_one() {
+        let provider = rotation_provider(4);
+        let push = |generation, count| crate::DiscoveryPush {
+            generation,
+            count,
+            keys: HashMap::new(),
+            known_keys: std::collections::HashSet::new(),
+            hosts: crate::BackendHosts::default(),
+            complete: true,
+        };
+        let started = provider.count_generation();
+        assert!(provider.apply_discovery(push(started, 5)));
+        assert!(!provider.apply_discovery(push(started, 4)));
+        assert_eq!(provider.fleet.backend_count(), 5);
+
+        let current = provider.count_generation();
+        assert!(provider.apply_discovery(push(current, 4)));
+        assert_eq!(provider.fleet.backend_count(), 4);
     }
 
     #[test]

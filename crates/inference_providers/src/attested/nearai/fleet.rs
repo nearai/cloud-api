@@ -164,9 +164,6 @@ pub(super) struct RouteLease {
     prefix_loads: Arc<Mutex<PrefixLoads>>,
 }
 
-/// Timeout for one fast healthy-count read (`Fleet::poll_count`).
-const COUNT_POLL_TIMEOUT: Duration = Duration::from_secs(3);
-
 /// Stream-latency reporting for one request: the placement metrics sink,
 /// the request's static `selection`/`size` tags and its model tag.
 struct LeaseLatency {
@@ -276,9 +273,8 @@ pub(super) struct Fleet {
     /// rotation-SNI fan-out. Read with `Relaxed` (best-effort).
     pub(super) last_backend_count: AtomicUsize,
     /// Version of `last_backend_count` against discovery pushes: advanced by
-    /// every applied push and every count change the fast poll stores, and
-    /// held while either writes, so a push read before a newer count is
-    /// discarded (`apply_discovery_push`).
+    /// every applied push and held while it writes, so a push read before a
+    /// newer one is discarded (`apply_discovery_push`).
     pub(super) count_generation: Mutex<u64>,
     /// Pre-parsed rotation parts from the provider's base_url. `None` for URLs
     /// that don't fit the rotation scheme (one-label host, IP literal, …) — then
@@ -1437,40 +1433,6 @@ impl Fleet {
                 now_ms.saturating_sub(*reported) > FRESH_MAX_MS
                     || *reported > now_ms.saturating_add(MAX_FUTURE_SKEW_MS)
             })
-    }
-
-    /// See `InferenceProvider::poll_backend_count`. Only a Fleet with
-    /// placement installed and a host that has published is polled: the
-    /// count matters to placement's host map alone (discovery keeps the
-    /// legacy rotation's count fresh). The count is capped like discovery's.
-    pub(super) async fn poll_count(&self, client: &Client) -> crate::CountPoll {
-        let publishing = self
-            .placement
-            .load()
-            .as_ref()
-            .is_some_and(|handles| handles.any_host_publishes());
-        let Some(parts) = self.rotation_parts.as_ref().filter(|_| publishing) else {
-            return crate::CountPoll::Skipped;
-        };
-        match rotation::fetch_backend_count(client, parts, COUNT_POLL_TIMEOUT).await {
-            rotation::CountFetch::Ok(healthy) => {
-                let new = healthy.min(rotation::MAX_FANOUT);
-                let mut generation = lock(&self.count_generation);
-                let old = self.backend_count();
-                if new != old {
-                    self.store_backend_count(new);
-                    *generation += 1;
-                    crate::CountPoll::Changed { old, new }
-                } else if self.backend_hosts.load().count != new {
-                    crate::CountPoll::HostMapStale
-                } else {
-                    crate::CountPoll::Unchanged
-                }
-            }
-            rotation::CountFetch::NoneRegistered | rotation::CountFetch::Err(_) => {
-                crate::CountPoll::Failed
-            }
-        }
     }
 
     /// See `InferenceProvider::count_generation`.

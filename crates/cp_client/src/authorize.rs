@@ -21,7 +21,7 @@ use super::client::{CallType, CpClient, CpError, Credential};
 
 const PATH: &[&str] = &["v1", "check_api_key"];
 
-/// What the platform API granted to an allowed request: every field of its answer.
+/// What the platform API granted to an allowed request.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Grant {
     pub organization_id: String,
@@ -36,8 +36,6 @@ pub struct Grant {
     /// Canonical names of the models the organization allows; `None` allows every model.
     #[serde(deserialize_with = "present")]
     pub allowed_models: Option<Vec<String>>,
-    /// Whether the organization lets a request fall back to another provider.
-    pub fallback_enabled: bool,
     pub request_priority: i32,
     /// The user that created the key.
     pub created_by_user_id: String,
@@ -119,7 +117,7 @@ mod tests {
             "valid": true,
             "organization_id": "o", "workspace_id": "w", "api_key_id": "k",
             "spend_limit": 500, "concurrent_limit": 3, "allowed_models": ["m"],
-            "fallback_enabled": false, "request_priority": 2,
+            "request_priority": 2,
             "created_by_user_id": "u",
             "api_key_active": true, "workspace_active": true, "organization_active": true,
             "long_context_disabled_models": ["a"], "long_context_disabled_all": false,
@@ -153,7 +151,6 @@ mod tests {
         assert_eq!(grant.spend_limit, Some(500));
         assert_eq!(grant.concurrent_limit, Some(3));
         assert_eq!(grant.allowed_models, Some(vec!["m".to_string()]));
-        assert!(!grant.fallback_enabled);
         assert_eq!(grant.request_priority, 2);
         assert_eq!(grant.created_by_user_id, "u");
         assert!(grant.api_key_active && grant.workspace_active && grant.organization_active);
@@ -195,7 +192,6 @@ mod tests {
             "spend_limit",
             "concurrent_limit",
             "allowed_models",
-            "fallback_enabled",
             "request_priority",
             "created_by_user_id",
             "api_key_active",

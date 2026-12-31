@@ -532,10 +532,7 @@ pub enum ResponseOutputItem {
         created_at: i64,
         status: ResponseItemStatus,
         role: String,
-        // Input variants are only held in request memory; a response body
-        // carries output content.
-        #[schema(value_type = Vec<ResponseOutputContent>)]
-        content: Vec<ResponseContentItem>,
+        content: Vec<ResponseOutputContent>,
         model: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         metadata: Option<serde_json::Value>,
@@ -598,27 +595,6 @@ pub enum ResponseOutputItem {
         status: String,
         model: String,
     },
-    /// Result of a client-executed function call.
-    /// Stored when the client submits a FunctionCallOutput input item.
-    #[serde(rename = "function_call_output")]
-    FunctionCallOutput {
-        id: String,
-        #[serde(default)]
-        #[schema(required = true)]
-        response_id: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        previous_response_id: Option<String>,
-        #[serde(default)]
-        #[schema(required = true)]
-        next_response_ids: Vec<String>,
-        #[serde(default)]
-        #[schema(required = true)]
-        created_at: i64,
-        /// The call_id from the FunctionCall this is a response to
-        call_id: String,
-        /// Result of the function execution
-        output: String,
-    },
 }
 
 impl ResponseOutputItem {
@@ -628,7 +604,6 @@ impl ResponseOutputItem {
             ResponseOutputItem::Message { id, .. } => id,
             ResponseOutputItem::Reasoning { id, .. } => id,
             ResponseOutputItem::FunctionCall { id, .. } => id,
-            ResponseOutputItem::FunctionCallOutput { id, .. } => id,
         }
     }
 
@@ -643,7 +618,6 @@ impl ResponseOutputItem {
                 "cancelled" => ResponseItemStatus::Cancelled,
                 _ => ResponseItemStatus::InProgress,
             },
-            ResponseOutputItem::FunctionCallOutput { .. } => ResponseItemStatus::Completed,
         }
     }
 
@@ -653,7 +627,6 @@ impl ResponseOutputItem {
             ResponseOutputItem::Message { response_id, .. } => Some(response_id),
             ResponseOutputItem::Reasoning { response_id, .. } => Some(response_id),
             ResponseOutputItem::FunctionCall { response_id, .. } => Some(response_id),
-            ResponseOutputItem::FunctionCallOutput { response_id, .. } => Some(response_id),
         }
     }
 }
@@ -678,38 +651,6 @@ pub enum TextAnnotation {
         end_index: usize,
         title: String,
         url: String,
-    },
-}
-
-/// Unified content item that can represent both user inputs and assistant outputs
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-#[serde(tag = "type")]
-pub enum ResponseContentItem {
-    // ===== INPUT VARIANTS (from user) =====
-    #[serde(rename = "input_text")]
-    InputText { text: String },
-
-    #[serde(rename = "input_image")]
-    InputImage {
-        image_url: ResponseImageUrl,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        detail: Option<String>,
-    },
-
-    #[serde(rename = "input_file")]
-    InputFile {
-        file_id: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        detail: Option<String>,
-    },
-
-    // ===== OUTPUT VARIANTS (from assistant) =====
-    #[serde(rename = "output_text")]
-    OutputText {
-        text: String,
-        annotations: Vec<TextAnnotation>,
-        #[serde(default)]
-        logprobs: Vec<serde_json::Value>,
     },
 }
 

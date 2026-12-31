@@ -1,0 +1,225 @@
+name: PR review
+
+# Advisory model reviews, one comment per reviewer. Not a required check and not an approval.
+# Three jobs keep the model key and the write token apart: `gate` decides (no secret, no
+# checkout), `review` runs the model (key, read-only token), `post` comments (write token, no key).
+# This file, the prompts and the scripts come from the default branch. The PR head is checked
+# out under pr-head/ as data only and is never executed.
+
+on:
+  pull_request_target: # zizmor: ignore[dangerous-triggers] PR head is read as data only; same-repo PRs only.
+    types: [opened, reopened, ready_for_review]
+    branches: [main]
+  issue_comment: # zizmor: ignore[dangerous-triggers] gate checks the commenter's write permission first.
+    types: [created]
+
+permissions: {}
+
+jobs:
+  gate:
+    if: >-
+      github.event_name == 'pull_request_target' ||
+      (github.event.issue.pull_request &&
+       (contains(github.event.comment.body, '@claude review') ||
+        contains(github.event.comment.body, '@claude code review')))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+      pr: ${{ steps.check.outputs.pr }}
+      head: ${{ steps.check.outputs.head }}
+      base: ${{ steps.check.outputs.base }}
+      minutes: ${{ steps.check.outputs.minutes }}
+      reviewers: ${{ steps.check.outputs.reviewers }}
+    steps:
+      - id: check
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        with:
+          script: |
+            const comment = context.payload.comment;
+            if (comment) {
+              if (comment.user.type === 'Bot') return core.notice('Skipped: the commenter is a bot.');
+              const phrases = ['@claude review', '@claude code review'];
+              if (!comment.body.split(/\r?\n/).some((line) => phrases.includes(line))) {
+                return core.notice('Skipped: no line is exactly a review request.');
+              }
+              const { data: access } = await github.rest.repos.getCollaboratorPermissionLevel(
+                { ...context.repo, username: comment.user.login });
+              if (!['admin', 'write', 'maintain'].includes(access.permission)) {
+                return core.notice('Skipped: the commenter has no write permission.');
+              }
+            }
+            const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number: context.issue.number });
+            if (pr.state !== 'open' || pr.draft || pr.user.type === 'Bot' || pr.base.ref !== 'main' ||
+                pr.head.repo?.full_name !== `${context.repo.owner}/${context.repo.repo}`) {
+              return core.notice('Skipped: needs an open, non-draft, non-bot, same-repository PR against main.');
+            }
+            // The only limit on a review is time, by changed lines.
+            const size = pr.additions + pr.deletions;
+            core.setOutput('pr', String(pr.number));
+            core.setOutput('head', pr.head.sha);
+            core.setOutput('base', pr.base.sha);
+            core.setOutput('minutes', String(size <= 1500 ? 10 : size <= 4000 ? 15 : 20));
+            // One reviewer per .github/pr-review/<name>.md.
+            core.setOutput('reviewers', JSON.stringify(['correctness', 'design', 'simplicity', 'goal', 'need']));
+            core.setOutput('run', 'true');
+
+  review:
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        reviewer: ${{ fromJSON(needs.gate.outputs.reviewers) }}
+    concurrency:
+      group: pr-review-${{ needs.gate.outputs.pr }}-${{ matrix.reviewer }}
+      cancel-in-progress: true
+    environment: pr-review
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.gate.outputs.head }}
+          path: pr-head
+          fetch-depth: 0
+          persist-credentials: false
+
+      # Diff first, with attributes from the base so the PR cannot hide a file from it. Then remove
+      # everything in the PR copy that a tool could load as configuration or follow elsewhere.
+      - name: Prepare the PR as data
+        env:
+          BASE: ${{ needs.gate.outputs.base }}
+          HEAD: ${{ needs.gate.outputs.head }}
+        run: |
+          set -euo pipefail
+          mkdir pr-data
+          git -C pr-head --attr-source="$BASE" diff --no-ext-diff --no-textconv --no-color "$BASE...$HEAD" > pr-data/diff.patch
+          find pr-head -depth \( -type l -o -iname .git -o -iname .claude -o -iname .mcp.json -o -iname .claude.json \
+            -o -iname CLAUDE.md -o -iname CLAUDE.local.md -o -iname REVIEW.md -o -iname .gitmodules \
+            -o -iname .ripgreprc -o -iname .gitignore -o -iname .ignore -o -iname .rgignore \) -exec rm -rf {} +
+
+      - name: Write the PR text to files
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        env:
+          PR: ${{ needs.gate.outputs.pr }}
+        with:
+          script: |
+            const fs = require('fs');
+            const number = Number(process.env.PR);
+            const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number: number });
+            fs.writeFileSync('pr-data/pr.json', JSON.stringify({ title: pr.title, body: pr.body }, null, 1));
+            const all = (list) => github.paginate(list,
+              { ...context.repo, pull_number: number, issue_number: number, per_page: 100 });
+            const comments = [
+              ...await all(github.rest.issues.listComments),
+              ...await all(github.rest.pulls.listReviews),
+              ...await all(github.rest.pulls.listReviewComments),
+            ].filter((c) => c.body && c.user?.type !== 'Bot')
+              .map((c) => ({ author: c.user?.login, path: c.path, line: c.line, body: c.body }));
+            fs.writeFileSync('pr-data/comments.json', JSON.stringify(comments, null, 1));
+
+      # SHA256 is from the release manifest (see code.claude.com/docs/en/setup).
+      - name: Install verified Claude CLI
+        id: cli
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          version=2.1.339
+          sha256=d75a18d2410ad9e4975803acf90135def745fa25a676baf84387265e82254bfe
+          install_dir=$(mktemp -d "${RUNNER_TEMP}/claude.XXXXXX")
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://downloads.claude.ai/claude-code-releases/${version}/linux-x64/claude" \
+            --output "$install_dir/claude"
+          printf '%s  %s\n' "$sha256" "$install_dir/claude" | sha256sum --check --strict
+          chmod 755 "$install_dir/claude"
+          printf 'path=%s/claude\n' "$install_dir" >> "$GITHUB_OUTPUT"
+
+      # The only step that sees the key. The CLI runs directly, so no GitHub token is near the
+      # model. A run that ends without an answer gets one short turn with no tools.
+      - name: Review
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.PR_REVIEW_API_KEY }}
+          ANTHROPIC_BASE_URL: https://cloud-api.near.ai
+          ANTHROPIC_MODEL: deepseek-ai/deepseek-flash-latest
+          ANTHROPIC_DEFAULT_HAIKU_MODEL: deepseek-ai/deepseek-flash-latest
+          ANTHROPIC_DEFAULT_SONNET_MODEL: deepseek-ai/deepseek-flash-latest
+          ANTHROPIC_DEFAULT_OPUS_MODEL: deepseek-ai/deepseek-flash-latest
+          CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1'
+          CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS: '1'
+          DISABLE_UPDATES: '1'
+          CLI: ${{ steps.cli.outputs.path }}
+          MINUTES: ${{ needs.gate.outputs.minutes }}
+          REVIEWER: ${{ matrix.reviewer }}
+          SETTINGS: >-
+            {"permissions": {"deny": [
+              "Read(**/.git/**)", "Read(//**/.git/**)", "Read(//proc/**)", "Read(//etc/**)", "Read(//var/**)",
+              "Read(//tmp/**)", "Read(//run/**)", "Read(//root/**)", "Read(//home/runner/.*)",
+              "Read(//home/runner/.*/**)", "Read(//home/runner/work/_*/**)",
+              "Read(//home/runner/actions-runner/**)", "Read(//home/runner/runners/**)"]}}
+        run: |
+          # A timed-out or failed run must not end the step before the finishing turn.
+          set +e -uo pipefail
+          flags=(--restricted --strict-mcp-config --disable-slash-commands --permission-mode dontAsk
+                 --settings "$SETTINGS" --output-format json)
+          answer="$RUNNER_TEMP/answer/$REVIEWER.json"
+          timeout --kill-after=10s "${MINUTES}m" "$CLI" \
+            -p "Follow .github/pr-review/common.md and .github/pr-review/${REVIEWER}.md." \
+            --tools Read,Grep,Glob "${flags[@]}" < /dev/null > "$RUNNER_TEMP/review.json"
+          if ! python3 -I scripts/post_pr_review.py extract "$answer" "$RUNNER_TEMP/review.json"; then
+            timeout --kill-after=10s 3m "$CLI" --continue \
+              -p "Stop reading. Give your final answer now, in the required format, from what you have read." \
+              --tools "" "${flags[@]}" < /dev/null > "$RUNNER_TEMP/finish.json"
+            python3 -I scripts/post_pr_review.py extract "$answer" "$RUNNER_TEMP/finish.json" || true
+          fi
+
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: pr-review-${{ matrix.reviewer }}
+          path: ${{ runner.temp }}/answer/${{ matrix.reviewer }}.json
+          if-no-files-found: ignore
+          overwrite: true
+          retention-days: 1
+
+  post:
+    needs: [gate, review]
+    if: ${{ !cancelled() && needs.gate.outputs.run == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read # to see whether a newer run replaced a review job
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: scripts
+
+      # One <reviewer>.json each, all in one folder. A missing one is reported by the script.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        continue-on-error: true
+        with:
+          pattern: pr-review-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/answers
+
+      - name: Post the reviews
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ needs.gate.outputs.pr }}
+          HEAD_SHA: ${{ needs.gate.outputs.head }}
+          REVIEWERS: ${{ needs.gate.outputs.reviewers }}
+        run: python3 -I scripts/post_pr_review.py post "$RUNNER_TEMP/answers"

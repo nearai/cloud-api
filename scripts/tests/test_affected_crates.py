@@ -115,7 +115,8 @@ class Select(unittest.TestCase):
             self.assertIn("rust=true", ac.render(result), path)
 
     def test_rust_gate_is_false_only_for_no_code_changes(self):
-        for paths in [["docs/x.md"], ["README.md", ".claude/rules/testing.md"], [".github/workflows/deploy.yml"]]:
+        for paths in [["docs/x.md"], ["README.md", ".claude/rules/testing.md"], [".github/workflows/deploy.yml"],
+                      [".github/pr-review/goal.md"]]:
             self.assertIn("rust=false", ac.render(packages(*paths)), paths)
         for paths in [["Dockerfile"], [], ["Cargo.lock"], ["crates/api/src/lib.rs"]]:
             self.assertIn("rust=true", ac.render(packages(*paths)), paths)

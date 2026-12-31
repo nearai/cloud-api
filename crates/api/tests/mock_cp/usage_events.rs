@@ -185,19 +185,31 @@ async fn the_record_names_the_provider_of_the_candidate_it_is_priced_at() {
 }
 
 /// A Responses call is answered only once its usage round is confirmed by the publish
-/// result: the response carries the `Inference-Id` of a record that reached the topic.
+/// result: the response carries the `Inference-Id` of a record that reached the topic. Its
+/// output is the new answer only, never the history the caller sent.
 #[tokio::test]
-async fn a_confirmed_responses_round_returns_the_id_of_its_published_record() {
+async fn a_confirmed_responses_round_returns_its_answer_and_the_id_of_its_record() {
     let stack = Stack::start().await;
     let (key, _grant) = stack.tenant("responses-confirm").await;
     let response = stack
         .post(
             &key,
             "/v1/responses",
-            json!({"model": MODEL, "input": "Hi", "stream": false, "max_output_tokens": 10}),
+            json!({"model": MODEL, "stream": false, "max_output_tokens": 10, "input": [
+                {"role": "user", "content": "Hi"},
+                {"role": "assistant", "content": "earlier answer"},
+                {"type": "function_call", "call_id": "call_1", "name": "lookup", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "call_1", "output": "42"},
+                {"role": "user", "content": "And now?"},
+            ]}),
         )
         .await;
     assert_eq!(response.status_code(), 200, "{}", response.text());
+    let body: Value = response.json();
+    let output = body["output"].as_array().unwrap();
+    assert_eq!(output.len(), 1, "{body}");
+    assert_eq!(output[0]["type"], "message");
+    assert!(!body["output"].to_string().contains("earlier answer"));
     let inference_id = response
         .header("inference-id")
         .to_str()

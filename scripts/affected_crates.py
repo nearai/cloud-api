@@ -27,6 +27,7 @@ import tomllib
 NO_CODE = (
     re.compile(r"^docs/"),
     re.compile(r"^\.claude/"),
+    re.compile(r"^\.github/pr-review/"),
     re.compile(r"^[^/]+\.md$"),
     re.compile(r"^scripts/(tests/|[^/]+\.py$)"),
     # Other workflows; this workflow is matched by EVERYTHING first.

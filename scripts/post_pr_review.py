@@ -4,8 +4,9 @@
 `extract OUT CLI_JSON` runs where the model key is: it writes the answer to OUT, withholding one
 that carries the key or a known token shape. It exits 1 when there is no answer.
 
-`post OUT` runs where the write token is: it treats OUT as untrusted text, neutralises anything
-that would link, embed, notify or render as HTML, and posts it as a PR review comment.
+`post DIR` runs where the write token is: for each reviewer it treats DIR/<reviewer>.json as
+untrusted text, neutralises anything that would link, embed, notify or render as HTML, and posts
+it as a PR review comment. It exits 1 if any review is missing or could not be posted.
 """
 import base64
 import json
@@ -23,7 +24,13 @@ TOKENS = re.compile(
 )
 
 
+def visible(text: str) -> str:
+    """Without invisible and direction-changing characters, which could split what is matched."""
+    return "".join(c for c in text if c in "\n\t" or unicodedata.category(c) not in ("Cc", "Cf"))
+
+
 def has_secret(text: str, key: str = "") -> bool:
+    text = visible(text)
     if TOKENS.search(text):
         return True
     if len(key) < 8:
@@ -47,8 +54,7 @@ def read_answer(path: str) -> str:
         data = next((m for m in reversed(data) if isinstance(m, dict) and m.get("type") == "result"), None)
     if not isinstance(data, dict) or data.get("subtype") != "success" or data.get("is_error"):
         return ""
-    text = str(data.get("result") or "").strip()
-    return text if "**Verdict:**" in text else ""
+    return str(data.get("result") or "").strip()
 
 
 def extract(out: str, source: str, key: str) -> int:
@@ -63,8 +69,7 @@ def extract(out: str, source: str, key: str) -> int:
 
 
 def sanitize(text: str) -> str:
-    # Invisible and direction-changing characters first, so they cannot split what follows.
-    text = "".join(c for c in text if c in "\n\t" or unicodedata.category(c) not in ("Cc", "Cf"))
+    text = visible(text)
     text = text.replace("<", "\u2039")  # no HTML or autolinks, and still readable inside code spans
     text = re.sub(r"&(?=#?\w+;)", "&amp;", text)  # no entity that decodes to "@" or "#"
     text = re.sub(r"(?i)(?:[a-z][a-z0-9+.-]*://|www\.|mailto:|xmpp:)[^\s)\]`]*", "[link removed]", text)
@@ -91,31 +96,40 @@ def github(method: str, path: str, payload: dict | None = None) -> dict:
     request = urllib.request.Request(
         f"{os.environ['GITHUB_API_URL']}/repos/{os.environ['GITHUB_REPOSITORY']}/{path}",
         data=None if payload is None else json.dumps(payload).encode(),
-        headers={"Authorization": f"Bearer {os.environ['GH_TOKEN']}", "Accept": "application/vnd.github+json"},
+        headers={"Authorization": f"Bearer {os.environ['GH_TOKEN']}", "Accept": "application/vnd.github+json",
+                 "Content-Type": "application/json"},
         method=method,
     )
     with urllib.request.urlopen(request, timeout=30) as response:
         return json.load(response)
 
 
-def post(out: str, env: dict, call=github) -> int:
-    try:
-        result = json.loads(pathlib.Path(out).read_text())
-    except (OSError, ValueError):
-        result = None
-    if not isinstance(result, dict):
-        if env["REVIEW_RESULT"] == "cancelled":
-            print("Skipped: the review was replaced by a newer one.")
-            return 0
-        result = {}
+def post(directory: str, env: dict, call=github) -> int:
+    # `needs.review.result` hides a cancelled leg behind a failed one, so read the jobs. A cancelled
+    # leg means a newer run replaced this one: that run posts, this one says nothing.
+    jobs = call("GET", f"actions/runs/{env['GITHUB_RUN_ID']}/jobs?filter=latest&per_page=100")["jobs"]
+    if any(job["name"].startswith("review (") and job["conclusion"] == "cancelled" for job in jobs):
+        print("Skipped: the review was replaced by a newer one.")
+        return 0
     number, head = int(env["PR"]), env["HEAD_SHA"]
     pr = call("GET", f"pulls/{number}")
     if pr["state"] != "open" or pr["head"]["sha"] != head:
         print("Skipped: the PR is closed or its head moved.")
         return 0
-    body, reviewed = review_body(env["REVIEWER"], head, result)
-    call("POST", f"pulls/{number}/reviews", {"commit_id": head, "event": "COMMENT", "body": body})
-    return 0 if reviewed else 1
+    status = 0
+    for reviewer in json.loads(env["REVIEWERS"]):
+        try:
+            result = json.loads(pathlib.Path(directory, f"{reviewer}.json").read_text())
+        except (OSError, ValueError):
+            result = None
+        body, reviewed = review_body(reviewer, head, result if isinstance(result, dict) else {})
+        try:
+            call("POST", f"pulls/{number}/reviews", {"commit_id": head, "event": "COMMENT", "body": body})
+        except Exception as error:  # the other reviewers still post
+            print(f"Posting {reviewer} failed: {type(error).__name__} {getattr(error, 'code', '')}")
+            reviewed = False
+        status = status if reviewed else 1
+    return status
 
 
 def main(argv: list[str]) -> int:
@@ -123,7 +137,7 @@ def main(argv: list[str]) -> int:
         return extract(argv[1], argv[2], os.environ.get("ANTHROPIC_API_KEY", ""))
     if len(argv) == 2 and argv[0] == "post":
         return post(argv[1], dict(os.environ))
-    print("usage: post_pr_review.py extract OUT CLI_JSON | post OUT", file=sys.stderr)
+    print("usage: post_pr_review.py extract OUT CLI_JSON | post DIR", file=sys.stderr)
     return 2
 
 

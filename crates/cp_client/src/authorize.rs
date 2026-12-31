@@ -39,8 +39,9 @@ pub struct Grant {
     /// Whether the organization lets a request fall back to another provider.
     pub fallback_enabled: bool,
     pub request_priority: i32,
-    /// The user that created the key.
-    pub created_by_user_id: String,
+    /// The creating user, absent for a machine-issued key.
+    #[serde(deserialize_with = "present")]
+    pub created_by_user_id: Option<String>,
     pub api_key_active: bool,
     pub workspace_active: bool,
     pub organization_active: bool,
@@ -155,7 +156,7 @@ mod tests {
         assert_eq!(grant.allowed_models, Some(vec!["m".to_string()]));
         assert!(!grant.fallback_enabled);
         assert_eq!(grant.request_priority, 2);
-        assert_eq!(grant.created_by_user_id, "u");
+        assert_eq!(grant.created_by_user_id.as_deref(), Some("u"));
         assert!(grant.api_key_active && grant.workspace_active && grant.organization_active);
     }
 

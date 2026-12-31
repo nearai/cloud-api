@@ -4,7 +4,7 @@
 
 use crate::admit::AdmitAnswer;
 use crate::common::E2E_QWEN_MODEL_NAME as MODEL;
-use crate::cp::{key, signed_completion_calls, GrantFixture};
+use crate::cp::{key, signature_fixture, signed_completion_calls, GrantFixture};
 use crate::stack::Stack;
 use cp_client::admit::ErrorCode;
 use serde_json::{json, Value};
@@ -22,6 +22,35 @@ fn error_type(response: &axum_test::TestResponse) -> String {
 }
 
 #[tokio::test]
+async fn machine_issued_key_preserves_usage_attribution() {
+    let stack = Stack::start().await;
+    let api_key = key("machine");
+    let mut grant = GrantFixture::tenant();
+    grant.created_by_user_id = None;
+    stack.cp.grant(&api_key, &grant).await;
+
+    let response = stack.chat(&api_key, hello()).await;
+
+    assert_eq!(response.status_code(), 200);
+    let forwarded = stack.provider.last_chat_params().await.unwrap();
+    assert!(forwarded.user.is_none());
+
+    let record = &stack.published(1).await[0];
+    assert_eq!(
+        record["header"]["org_id"],
+        grant.organization_id.to_string()
+    );
+    assert_eq!(
+        record["payload"]["workspace_id"],
+        grant.workspace_id.to_string()
+    );
+    assert_eq!(
+        record["payload"]["api_key_id"],
+        grant.api_key_id.to_string()
+    );
+}
+
+#[tokio::test]
 async fn an_admitted_key_reaches_the_provider_with_the_platforms_identity() {
     let stack = Stack::start().await;
     let (api_key, grant) = stack.tenant("admitted").await;
@@ -29,9 +58,14 @@ async fn an_admitted_key_reaches_the_provider_with_the_platforms_identity() {
     let response = stack.chat(&api_key, hello()).await;
     assert_eq!(response.status_code(), 200, "{}", response.text());
 
+    let forwarded = stack.provider.last_chat_params().await.unwrap();
+    assert_eq!(
+        forwarded.user,
+        grant.created_by_user_id.map(|id| id.to_string())
+    );
+
     // One admission call: cloud-api's service token on the call, the caller's own key in the
-    // body, and the identity it returned is the one usage is attributed to. The answer names
-    // no workspace, so the record carries none.
+    // body, and the identity it returned is the one usage is attributed to.
     assert_eq!(
         stack.cp.bearers("POST", "/v1/admission/admit").await,
         vec![crate::cp::SERVICE_TOKEN.to_string()]
@@ -212,19 +246,26 @@ async fn a_model_the_key_may_not_use_is_refused_as_today_and_never_dispatched() 
 async fn routes_that_are_not_metered_ask_for_the_identity_scope() {
     let stack = Stack::start().await;
     let broke = key("broke");
-    // Out of credit on the full check, but still a valid key on the identity scope.
+    let mut grant = GrantFixture::tenant();
+    grant.created_by_user_id = None;
+
+    stack.cp.identity_only(&broke, &grant).await;
+    stack.cp.refuse_credit(&broke).await;
     stack
         .cp
-        .identity_only(&broke, &GrantFixture::tenant())
+        .signature_for_caller(&broke, "chatcmpl-stored", signature_fixture("gateway"))
         .await;
-    stack.cp.refuse_credit(&broke).await;
 
     let response = stack
         .server
-        .get("/v1/models")
+        .get("/v1/signature/chatcmpl-stored?signing_algo=ecdsa")
         .add_header("Authorization", format!("Bearer {broke}"))
         .await;
+    let checks = stack.cp.calls("POST", "/v1/check_api_key").await;
+
     assert_eq!(response.status_code(), 200, "{}", response.text());
+    assert_eq!(checks.len(), 1);
+    assert_eq!(checks[0].url.query(), Some("scope=identity"));
     assert_eq!(stack.chat(&broke, hello()).await.status_code(), 402);
 }
 

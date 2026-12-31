@@ -126,7 +126,7 @@ impl Tenant {
     }
 
     fn authenticated(&self) -> AuthenticatedApiKey {
-        let owner = services::auth::UserId(Uuid::nil());
+        let owner = Some(services::auth::UserId(Uuid::nil()));
         AuthenticatedApiKey {
             gateway_profile: None,
             api_key: ApiKey {

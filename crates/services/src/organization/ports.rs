@@ -26,7 +26,7 @@ pub struct Organization {
     pub id: OrganizationId,
     pub name: String,
     pub description: Option<String>,
-    pub owner_id: UserId,
+    pub owner_id: Option<UserId>,
     pub settings: serde_json::Value,
     pub is_active: bool,
     pub created_at: Timestamp,

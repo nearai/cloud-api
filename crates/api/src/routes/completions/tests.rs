@@ -34,7 +34,7 @@ fn chat_token_limits_are_normalized_before_dispatch() {
         request.validate_request().unwrap();
         let service = convert_chat_request_to_service(
             &request,
-            Uuid::nil(),
+            Some(Uuid::nil()),
             Uuid::nil().to_string(),
             Uuid::nil(),
             Uuid::nil(),
@@ -1677,7 +1677,7 @@ fn convert_forwards_penalties_into_extra() {
     let svc = convert_text_request_to_service(
         &req,
         "p".to_string(),
-        Uuid::nil(),
+        Some(Uuid::nil()),
         "key".to_string(),
         Uuid::nil(),
         Uuid::nil(),
@@ -1878,7 +1878,7 @@ fn text_completions_conversion_strips_internal_encryption_markers() {
     let service_req = text::convert_text_request_to_service(
         &req,
         "hello".to_string(),
-        Uuid::new_v4(),
+        Some(Uuid::new_v4()),
         Uuid::new_v4().to_string(),
         Uuid::new_v4(),
         Uuid::new_v4(),

@@ -134,8 +134,8 @@ pub(crate) fn facts(
     tier: cloud_platform_events::registry::Tier,
 ) -> AdmissionFacts {
     use cloud_platform_events::admit::{
-        AdmissionGrant, AdmitAllowed, Decision, Dispatch, MeterPrice, RouteCandidate, RouteLimits,
-        Status,
+        AdmissionGrant, AdmitAllowedV2 as AdmitAllowed, Decision, Dispatch, MeterPrice,
+        RouteCandidate, RouteLimits, Status,
     };
     use cloud_platform_events::registry::{Meter, Product, ScopeKind};
     use cloud_platform_events::v3::ScopeRef;
@@ -179,9 +179,9 @@ pub(crate) fn facts(
             tier,
             org_id: ORG.into(),
             api_key_id: KEY.into(),
-            identity: cloud_platform_events::admit::Identity {
+            identity: cloud_platform_events::admit::IdentityV2 {
                 workspace_id: WORKSPACE.into(),
-                created_by_user_id: Uuid::nil().into(),
+                created_by_user_id: Some(Uuid::nil().into()),
             },
             dispatch: Dispatch::default(),
             admission: AdmissionGrant {

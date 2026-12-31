@@ -18,7 +18,7 @@ struct ProcessStreamContext {
     model: Option<crate::models::ModelWithPricing>,
     /// `request.reasoning.effort`, parsed before the stream starts.
     reasoning_effort: Option<models::ReasoningEffort>,
-    user_id: crate::UserId,
+    user_id: Option<crate::UserId>,
     request_id: uuid::Uuid,
     organization_id: uuid::Uuid,
     workspace_id: uuid::Uuid,
@@ -65,7 +65,7 @@ impl ResponseServiceImpl {
     pub async fn create_response_stream_with_billing(
         &self,
         request: models::CreateResponseRequest,
-        user_id: crate::UserId,
+        user_id: Option<crate::UserId>,
         api_key_id: String,
         request_id: uuid::Uuid,
         organization_id: uuid::Uuid,

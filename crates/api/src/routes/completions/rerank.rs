@@ -360,23 +360,16 @@ pub async fn rerank(
                 )
             };
 
-            // Record usage synchronously - this is billing-critical and must succeed
-            // If usage recording fails, we must fail the request to prevent revenue loss
-            if services::usage_sink::record(usage_request, usage_ticket, &model.model_name)
-                .await
-                .is_err()
+            if let Err(response) = record_usage_before_response(
+                usage_request,
+                "rerank",
+                usage_ticket,
+                &model.model_name,
+                app_state.usage_recording_limit,
+            )
+            .await
             {
-                tracing::error!(
-                    "Failed to record rerank usage - blocking request to ensure billing accuracy"
-                );
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    ResponseJson(ErrorResponse::new(
-                        "Failed to record usage - please retry".to_string(),
-                        "server_error".to_string(),
-                    )),
-                )
-                    .into_response();
+                return response;
             }
 
             if api_key.gateway_profile.is_some() {

@@ -271,24 +271,16 @@ pub async fn audio_transcriptions(
                 )
             };
 
-            // Publish usage synchronously - fail the request if publishing fails
-            if services::usage_sink::record(usage_request, usage_ticket, &model.model_name)
-                .await
-                .is_err()
+            if let Err(response) = record_usage_before_response(
+                usage_request,
+                "audio transcription",
+                usage_ticket,
+                &model.model_name,
+                app_state.usage_recording_limit,
+            )
+            .await
             {
-                tracing::error!(
-                    %organization_id,
-                    %workspace_id,
-                    "Failed to publish audio transcription usage"
-                );
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    ResponseJson(ErrorResponse::new(
-                        "Failed to record usage - please retry".to_string(),
-                        "server_error".to_string(),
-                    )),
-                )
-                    .into_response();
+                return response;
             }
 
             tracing::info!(

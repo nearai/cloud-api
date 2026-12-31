@@ -1,12 +1,11 @@
 //! The usage record each non-chat route publishes: the unit it bills, the id it carries and
 //! what the route does when the record cannot be published.
 //!
-//! The per-route differences pinned here are deliberate:
+//! What is pinned here is deliberate:
 //! - Every record is keyed by the request: its `request_id` is the response's `Inference-Id`,
 //!   at the admitted attempt. No provider id travels in a record.
-//! - Audio, rerank and embeddings fail closed when the record cannot be published (neither on
-//!   its topic nor on the spill queue). Image generation and edit, score, privacy classify and
-//!   redact and System One retry once before returning a billable response.
+//! - A route that records before it answers waits a bounded time for the record, tries once
+//!   more when it is refused, and fails the request when it is refused again.
 //! - A completed provider response that reports no billable unit is a 502, and the request
 //!   ends with one `not_billed` final.
 //! - The auto-redact classify pass has no record of its own: a record is priced from the
@@ -87,14 +86,17 @@ enum Route {
 
 use Route::*;
 
-const RETRIES_ONCE: [Route; 5] = [
+/// Every route that records its usage before it answers.
+const RECORDS_FIRST: [Route; 8] = [
     ImageGeneration,
     ImageEdit,
     Score,
     PrivacyClassify,
     PrivacyRedact,
+    Audio,
+    Rerank,
+    Embeddings,
 ];
-const FAILS_CLOSED: [Route; 3] = [Audio, Rerank, Embeddings];
 
 impl Route {
     async fn send(self, stack: &Stack, key: &str) -> axum_test::TestResponse {
@@ -400,18 +402,16 @@ async fn an_image_and_an_audio_line_are_published_whether_or_not_admit_priced_th
     assert_eq!(still_counted, 2, "a priced line is not counted");
 }
 
-/// One refused record, with the spill queue down too: the routes that retry answer 200 with
-/// the one record published by the second attempt; the routes that fail closed answer 500 and
-/// publish nothing.
+/// One refused record, with the spill queue down too: every route answers 200 with the one
+/// record published by the second attempt.
 #[tokio::test]
-async fn a_refused_record_is_retried_once_or_fails_the_route_closed() {
+async fn a_refused_record_is_retried_once() {
     let stack = stack().await;
     let (key, _) = stack.tenant("refused").await;
     stack.usage.spill_down.store(true, Ordering::SeqCst);
 
-    let mut published = 0;
     let mut attempts = stack.usage_offers();
-    for route in RETRIES_ONCE {
+    for (sent, route) in RECORDS_FIRST.into_iter().enumerate() {
         stack.usage.fail_next_usage.store(1, Ordering::SeqCst);
         let response = route.send(&stack, &key).await;
         assert_eq!(
@@ -420,28 +420,13 @@ async fn a_refused_record_is_retried_once_or_fails_the_route_closed() {
             "{route:?}: {}",
             response.text()
         );
-        published += 1;
-        stack.published(published).await;
+        stack.published(sent + 1).await;
         crate::request_id::assert_request_id_headers(&response);
         let now = stack.usage_offers();
         assert_eq!(now - attempts, 2, "{route:?}: one refusal, one retry");
         attempts = now;
     }
-    for route in FAILS_CLOSED {
-        stack.usage.fail_next_usage.store(1, Ordering::SeqCst);
-        let response = route.send(&stack, &key).await;
-        assert_eq!(
-            response.status_code(),
-            500,
-            "{route:?}: {}",
-            response.text()
-        );
-        crate::request_id::assert_request_id_headers(&response);
-        let now = stack.usage_offers();
-        assert_eq!(now - attempts, 1, "{route:?}: no retry");
-        attempts = now;
-    }
-    stack.published_exactly(published).await;
+    stack.published_exactly(RECORDS_FIRST.len()).await;
 }
 
 /// A refused record goes to the spill queue: the route answers 200 at once, with no retry.
@@ -449,7 +434,7 @@ async fn a_refused_record_is_retried_once_or_fails_the_route_closed() {
 async fn a_refused_record_is_spilled_and_the_route_succeeds() {
     let stack = stack().await;
     let (key, _) = stack.tenant("spill").await;
-    for route in RETRIES_ONCE.into_iter().chain(FAILS_CLOSED) {
+    for route in RECORDS_FIRST {
         let before = stack.usage_offers();
         let spilled = stack.usage.spilled().len();
         stack.usage.fail_next_usage.store(1, Ordering::SeqCst);
@@ -475,14 +460,14 @@ async fn a_refused_record_is_spilled_and_the_route_succeeds() {
     }
 }
 
-/// Two refused records: the routes that retry once give up with a 500.
+/// Two refused records: the route gives up with a 500 and nothing is billed.
 #[tokio::test]
 async fn a_record_refused_twice_fails_the_route() {
     let stack = stack().await;
     let (key, _) = stack.tenant("refusedtwice").await;
     stack.usage.spill_down.store(true, Ordering::SeqCst);
     let mut attempts = 0;
-    for route in RETRIES_ONCE {
+    for route in RECORDS_FIRST {
         stack.usage.fail_next_usage.store(2, Ordering::SeqCst);
         let response = route.send(&stack, &key).await;
         assert_eq!(
@@ -744,24 +729,51 @@ async fn a_pre_response_route_delivers_when_its_publish_outlasts_its_limit() {
         std::time::Duration::from_secs(5)
     );
     let stack = Stack::start_with(StackOptions {
-        models: vec![CatalogModelFixture::listed(IMAGE, 0, 0)],
+        models: [IMAGE, RERANKER, EMBEDDING, AUDIO]
+            .map(|model| CatalogModelFixture::listed(model, 0, 0))
+            .to_vec(),
         usage_recording_limit: std::time::Duration::from_millis(300),
         ..StackOptions::default()
     })
     .await;
+    stack
+        .pool
+        .register_provider(AUDIO.to_string(), provider_as_trait(&stack.provider))
+        .await;
     let (key, _) = stack.tenant("slowtopic").await;
     // Longer than that limit, shorter than one topic call's own bound.
     stack.usage.delay_ms.store(1_200, Ordering::SeqCst);
-    let response = ImageGeneration.send(&stack, &key).await;
-    assert_eq!(response.status_code(), 200, "{}", response.text());
-    assert!(
-        stack.usage.sent().is_empty(),
-        "the response did not wait for the record to be published"
-    );
-    let records = stack.published_exactly(1).await;
-    assert_eq!(records[0]["payload"]["status"], "ok");
-    assert_eq!(
-        records[0]["payload"]["request_id"],
-        response.header("inference-id").to_str().unwrap()
-    );
+    let routes = [ImageGeneration, Rerank, Embeddings, Audio];
+    let mut ids = Vec::new();
+    for route in routes {
+        let response = route.send(&stack, &key).await;
+        assert_eq!(
+            response.status_code(),
+            200,
+            "{route:?}: {}",
+            response.text()
+        );
+        let id = response
+            .header("inference-id")
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            stack
+                .usage
+                .sent()
+                .iter()
+                .all(
+                    |record| crate::records::checked(record)["payload"]["request_id"]
+                        != id.as_str()
+                ),
+            "{route:?} did not wait for its record to be published"
+        );
+        ids.push(id);
+    }
+    let records = stack.published_exactly(routes.len()).await;
+    for (record, id) in records.iter().zip(&ids) {
+        assert_eq!(record["payload"]["request_id"], id.as_str());
+        assert_eq!(record["payload"]["status"], "ok");
+    }
 }

@@ -61,7 +61,7 @@ pub use report_data::{ReportDataVerifier, StrictBoundReportDataVerifier};
 pub use tls_cert_tracker::{TlsCertSnapshot, TlsCertTracker};
 pub use verification::{
     AttestationVerificationError, AttestationVerifier, BackendAttestationVerifier,
-    ReplicaReportKey, VerifiedAttestation,
+    VerifiedAttestation,
 };
 
 use crate::{

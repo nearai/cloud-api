@@ -45,6 +45,5 @@ pub fn test_config() -> ApiConfig {
         },
         external_providers: config::ExternalProvidersConfig::default(),
         ita: config::ItaAttestationConfig::default(),
-        placement: config::PlacementConfig::default(),
     }
 }

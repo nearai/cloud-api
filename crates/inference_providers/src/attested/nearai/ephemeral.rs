@@ -1,5 +1,4 @@
 use super::fleet::Fleet;
-use super::placement_report::PlacementRequest;
 
 use crate::{AttestationError, CompletionError};
 use reqwest::{header::HeaderMap, Response};
@@ -10,7 +9,7 @@ use std::time::{Duration, Instant};
 pub(super) struct DispatchOptions<'a> {
     pub timeout: Duration,
     pub streaming: bool,
-    pub placement: Option<(&'a [crate::ChatMessage], &'a PlacementRequest)>,
+    pub messages: Option<&'a [crate::ChatMessage]>,
 }
 
 pub const STALE_MODEL_KEY: &str = "stale_model_key";
@@ -359,7 +358,7 @@ impl Fleet {
             DispatchOptions {
                 timeout,
                 streaming: false,
-                placement: None,
+                messages: None,
             },
         )
         .await
@@ -376,7 +375,7 @@ impl Fleet {
         let DispatchOptions {
             timeout,
             streaming,
-            placement,
+            messages,
         } = options;
         let pinned = headers
             .get("x-model-pub-key")
@@ -393,12 +392,9 @@ impl Fleet {
         let index = self
             .ephemeral_route(&request.model, &pinned)
             .ok_or_else(stale_model_key)?;
-        let lease = index.map(|index| match placement {
-            Some((messages, request)) => self.reserve_ephemeral_index(index, messages, request),
+        let lease = index.map(|index| match messages {
+            Some(messages) => self.reserve_index(self.route_key(messages), index),
             None => self.reserve_index(0, index),
-        });
-        let headers = lease.as_ref().map_or(headers.clone(), |lease| {
-            Self::with_replica_hint(&headers, lease)
         });
         let (client, url) = match index {
             Some(index) => {
@@ -1173,7 +1169,7 @@ mod tests {
                 DispatchOptions {
                     timeout: Duration::from_millis(100),
                     streaming: true,
-                    placement: None,
+                    messages: None,
                 },
             )
             .await
@@ -1471,7 +1467,7 @@ mod tests {
                 DispatchOptions {
                     timeout: Duration::from_millis(100),
                     streaming: true,
-                    placement: None,
+                    messages: None,
                 },
             )
             .await;

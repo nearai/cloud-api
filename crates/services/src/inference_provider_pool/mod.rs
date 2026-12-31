@@ -40,7 +40,7 @@ impl From<&'static str> for BudgetOperation {
     }
 }
 
-use crate::attestation::{AttestationVerifier, BackendAttestationVerifier, ReplicaReportKey};
+use crate::attestation::{AttestationVerifier, BackendAttestationVerifier};
 use crate::common::encryption_headers;
 use config::ExternalProvidersConfig;
 use inference_providers::nearai;
@@ -498,10 +498,6 @@ struct BackendProbe {
     algo: String,
     pubkey: String,
     identity: Option<TeeIdentity>,
-    /// The host's attested per-boot replica-report signing key, if the
-    /// verified attestation carried one. Only ever `Some` from a verified
-    /// probe — `backend_probes` holds verified probes exclusively.
-    replica_key: Option<ReplicaReportKey>,
 }
 
 /// KMS root id and app id. Equal identities derive the same model keypair.
@@ -714,107 +710,6 @@ impl DiscoveryOutcome {
         }
         groups
     }
-
-    /// Verified `host_id -> backend index` map plus attested keys, built only
-    /// from probes carrying a verified replica-report key. The two algos per
-    /// index carry the same key, so this dedups per index before folding into
-    /// the host map. A host observed at two different indices is ambiguous
-    /// (e.g. a stale index binding mid-rotation), so it is dropped from both
-    /// the map and the key registry: its frames are then never accepted and
-    /// the model goes legacy until the next discovery resolves it.
-    fn backend_hosts(&self) -> inference_providers::BackendHosts {
-        let mut index_by_host: HashMap<String, usize> = HashMap::new();
-        let mut keys: HashMap<String, Vec<placement::snapshot::HostKey>> = HashMap::new();
-        let mut seen_indices: HashSet<usize> = HashSet::new();
-        let mut duplicates: HashSet<String> = HashSet::new();
-
-        for probe in &self.backend_probes {
-            let Some(replica_key) = probe.replica_key.as_ref() else {
-                continue;
-            };
-
-            // Parse the key before consuming the index: a malformed key on
-            // one algo's probe then falls through to the sibling probe at
-            // the same index instead of masking it. This also keeps us from
-            // creating an empty `keys` entry for a host whose only probe
-            // failed to parse, since the `keys` entry is only inserted below
-            // once a key has successfully parsed.
-            let key_bytes = match hex::decode(&replica_key.public_key_hex) {
-                Ok(bytes) => bytes,
-                Err(_) => {
-                    debug!(
-                        host_id = %replica_key.host_id,
-                        key_id = %replica_key.key_id,
-                        why = "hex_decode",
-                        "replica-report key failed to parse; probe excluded from the placement registry"
-                    );
-                    continue;
-                }
-            };
-            let Ok(key_bytes) = <[u8; 32]>::try_from(key_bytes.as_slice()) else {
-                debug!(
-                    host_id = %replica_key.host_id,
-                    key_id = %replica_key.key_id,
-                    why = "length",
-                    "replica-report key failed to parse; probe excluded from the placement registry"
-                );
-                continue;
-            };
-            let verifying_key = match ed25519_dalek::VerifyingKey::from_bytes(&key_bytes) {
-                Ok(key) => key,
-                Err(_) => {
-                    debug!(
-                        host_id = %replica_key.host_id,
-                        key_id = %replica_key.key_id,
-                        why = "point",
-                        "replica-report key failed to parse; probe excluded from the placement registry"
-                    );
-                    continue;
-                }
-            };
-
-            if !seen_indices.insert(probe.index) {
-                continue;
-            }
-
-            if let Some(first_index) = index_by_host.get(&replica_key.host_id).copied() {
-                if first_index != probe.index {
-                    debug!(
-                        host_id = %replica_key.host_id,
-                        first_index,
-                        second_index = probe.index,
-                        "duplicate_host: host reported at two backend indices, dropping it"
-                    );
-                    duplicates.insert(replica_key.host_id.clone());
-                }
-            } else {
-                index_by_host.insert(replica_key.host_id.clone(), probe.index);
-            }
-
-            let host_keys = keys.entry(replica_key.host_id.clone()).or_default();
-            if host_keys
-                .iter()
-                .any(|existing| existing.key_id == replica_key.key_id)
-            {
-                continue;
-            }
-            host_keys.push(placement::snapshot::HostKey {
-                key_id: replica_key.key_id.clone(),
-                key: verifying_key,
-            });
-        }
-
-        for host in &duplicates {
-            index_by_host.remove(host);
-            keys.remove(host);
-        }
-
-        inference_providers::BackendHosts {
-            index_by_host,
-            keys: placement::snapshot::KeyRegistry { by_host: keys },
-            count: self.backend_count,
-        }
-    }
 }
 
 fn tee_identity(report: &serde_json::Map<String, serde_json::Value>) -> Option<TeeIdentity> {
@@ -838,15 +733,11 @@ fn tee_identity(report: &serde_json::Map<String, serde_json::Value>) -> Option<T
 /// Signing key and TEE identity reported by a verified discovery probe. These
 /// report fields are not checked by the attestation verifier, so they are only
 /// taken from a probe whose connection presented the attested certificate.
-/// `replica_key` is the replica-report key from that same verified report; it
-/// is kept under the same gate so placement only trusts keys attested over the
-/// connection that carried the report.
 fn backend_probe(
     binding: ChannelBinding,
     report: &serde_json::Map<String, serde_json::Value>,
     index: usize,
     algo: &str,
-    replica_key: Option<&ReplicaReportKey>,
 ) -> Option<BackendProbe> {
     if binding != ChannelBinding::Match {
         return None;
@@ -857,7 +748,6 @@ fn backend_probe(
         algo: algo.to_string(),
         pubkey: pubkey.to_string(),
         identity: tee_identity(report),
-        replica_key: replica_key.cloned(),
     })
 }
 
@@ -959,19 +849,6 @@ impl ProviderMappings {
     }
 }
 
-/// What the pool needs to start placement for a provider. Holds the Valkey
-/// password, so it intentionally has no `Debug`.
-struct PoolPlacement {
-    password: String,
-    /// Where the placement Valkey is (config, not secret).
-    endpoint: inference_providers::placement_io::ValkeyEndpoint,
-    /// Keys the placers' follow pins (see `Placer::new`).
-    pin_secret: [u8; 32],
-    /// Keys request affinity in the completion service. Derived here, once,
-    /// with the pin secret, so the two can never disagree.
-    affinity_secret: [u8; 32],
-}
-
 #[derive(Clone)]
 pub struct InferenceProviderPool {
     /// Optional API key for authenticating with inference backends
@@ -1040,15 +917,6 @@ pub struct InferenceProviderPool {
     /// Shared with each `PoolBackendVerifier`, so a verifier created before the
     /// sink is attached still reports to it.
     metrics_service: Arc<std::sync::OnceLock<Arc<dyn crate::metrics::MetricsServiceTrait>>>,
-    /// Smart-placement install state, set once at startup when the placement
-    /// secret is configured ([`Self::set_placement`]). Applied to every
-    /// covered base-tier provider this pool creates, at startup and on later
-    /// discovery refreshes alike. Unset: every provider stays legacy.
-    placement: Arc<std::sync::OnceLock<PoolPlacement>>,
-    /// The live placement tuning every placer of this pool reads. Written by
-    /// `placement_settings::PlacementSettingsService`; the defaults until it
-    /// loads a stored setting, and for good when placement is off.
-    placement_tuning: Arc<arc_swap::ArcSwap<placement::Tuning>>,
     /// Attested third-party sources an admin has switched off (admin setting
     /// `attested_3p`). Chat routing and attestation reports skip them. Empty here; the
     /// runtime settings seed it closed until the first served value is applied.
@@ -1426,10 +1294,6 @@ impl InferenceProviderPool {
             pinned_models: Arc::new(std::sync::RwLock::new(std::collections::HashSet::new())),
             pinned_providers: Arc::new(std::sync::RwLock::new(HashMap::new())),
             metrics_service: Arc::new(std::sync::OnceLock::new()),
-            placement: Arc::new(std::sync::OnceLock::new()),
-            placement_tuning: Arc::new(arc_swap::ArcSwap::from_pointee(
-                placement::Tuning::default(),
-            )),
             attested_3p_disabled: Arc::new(arc_swap::ArcSwap::from_pointee(
                 inference_providers::DisabledSources::default(),
             )),
@@ -1457,62 +1321,6 @@ impl InferenceProviderPool {
             .into_iter()
             .filter(|p| !disabled.contains(p.provider_source()))
             .collect()
-    }
-
-    /// The handle to the live placement tuning (see the field).
-    pub fn placement_tuning(&self) -> Arc<arc_swap::ArcSwap<placement::Tuning>> {
-        self.placement_tuning.clone()
-    }
-
-    /// Enable smart placement: `password` authenticates to the placement
-    /// Valkey at `endpoint`, and the pin and affinity secrets are derived
-    /// from it (`secrets_from`). Call once at startup, before models load,
-    /// and only when both are configured. A second call is a no-op.
-    pub fn set_placement(
-        &self,
-        password: String,
-        endpoint: inference_providers::placement_io::ValkeyEndpoint,
-    ) {
-        let (affinity_secret, pin_secret) = crate::completions::affinity::secrets_from(&password);
-        let _ = self.placement.set(PoolPlacement {
-            password,
-            endpoint,
-            pin_secret,
-            affinity_secret,
-        });
-    }
-
-    /// Whether [`Self::set_placement`] was called.
-    pub fn has_placement(&self) -> bool {
-        self.placement.get().is_some()
-    }
-
-    /// The affinity secret derived by [`Self::set_placement`], or `None`
-    /// when placement is off. The single source for the completion service.
-    pub fn affinity_secret(&self) -> Option<[u8; 32]> {
-        self.placement.get().map(|p| p.affinity_secret)
-    }
-
-    /// A new handle set (own `PlacementIo`, host map and placer) for
-    /// one provider, or `None` when placement is not configured. Starts
-    /// background tasks, so call it only for a provider that will install
-    /// the handles.
-    fn placement_handles(&self) -> Option<inference_providers::placement_io::PlacementHandles> {
-        let install = self.placement.get()?;
-        let metrics: Arc<dyn crate::metrics::MetricsServiceTrait> = self
-            .metrics_service
-            .get()
-            .cloned()
-            .unwrap_or_else(|| Arc::new(crate::metrics::MockMetricsService));
-        Some(inference_providers::placement_io::PlacementHandles::start(
-            install.password.clone(),
-            &install.endpoint,
-            Arc::new(placement::decision::Placer::with_tuning(
-                install.pin_secret,
-                self.placement_tuning.clone(),
-            )),
-            metrics,
-        ))
     }
 
     /// Attach a metrics sink for tiered-routing/fallback visibility. Set once
@@ -2434,13 +2242,7 @@ impl InferenceProviderPool {
                     }
                     // Keys are KMS-root-derived: replicas under different roots
                     // serve different keys for the same model and algorithm.
-                    if let Some(probe) = backend_probe(
-                        binding,
-                        &report,
-                        backend_index,
-                        &algo,
-                        verified.replica_report_key.as_ref(),
-                    ) {
+                    if let Some(probe) = backend_probe(binding, &report, backend_index, &algo) {
                         if probe.identity.is_none() {
                             warn!(
                                 model = %model_name,
@@ -4547,8 +4349,8 @@ impl InferenceProviderPool {
         )
     }
 
-    /// Refine `hints` for the capacity sort and set `params.placement`'s size
-    /// from the same formula, for every model: placement uses it wherever the model's hosts publish frames.
+    /// Refine `hints` for the capacity sort and set `params.routing`'s size
+    /// from the same formula, for every model: it gates TTFT learning.
     /// Both chat paths call this.
     async fn apply_context_routing(
         &self,
@@ -4558,7 +4360,7 @@ impl InferenceProviderPool {
     ) {
         self.refine_context_requirement(model_id, params, hints)
             .await;
-        params.placement = context_routing::placement_context(params);
+        params.routing = context_routing::routing_context(params);
     }
 
     pub async fn chat_completion_stream(
@@ -4601,7 +4403,7 @@ impl InferenceProviderPool {
                 .contains_key(encryption_headers::CLIENT_PUB_KEY);
 
         // Turn the rough input estimate into the prompt-size requirement
-        // (no-op for single-capacity models), and give placement its typed
+        // (no-op for single-capacity models), and set the typed routing
         // context.
         self.apply_context_routing(&model_id, &mut params, &mut hints)
             .await;
@@ -4782,7 +4584,7 @@ impl InferenceProviderPool {
             .contains_key(encryption_headers::CLIENT_PUB_KEY);
 
         // Turn the rough input estimate into the prompt-size requirement
-        // (no-op for single-capacity models), and give placement its typed
+        // (no-op for single-capacity models), and set the typed routing
         // context.
         self.apply_context_routing(&model_id, &mut params, &mut hints)
             .await;
@@ -6331,11 +6133,6 @@ impl InferenceProviderPool {
         let endpoint_futures: Vec<_> = needs_creation
             .iter()
             .map(|(model_name, url, context_length)| {
-                // Every provider of every model gets placement, each with its
-                // own handle set (one writer per host map). A handle set whose
-                // hosts never publish stays idle: no Valkey connection or
-                // reads.
-                let placement = self.placement_handles();
                 let model_name = model_name.clone();
                 let url = url.clone();
                 let context_length = *context_length;
@@ -6390,14 +6187,6 @@ impl InferenceProviderPool {
                     serving_provider.set_backend_count(outcome.backend_count);
                     serving_provider.set_backend_keys(outcome.key_index_map());
                     serving_provider.set_known_backend_keys(outcome.homogeneous_pubkeys());
-                    serving_provider.set_backend_hosts(outcome.backend_hosts());
-                    if let Some(handles) = placement {
-                        serving_provider.set_placement(handles);
-                        info!(
-                            model = %model_name,
-                            "Smart placement installed on provider"
-                        );
-                    }
 
                     // Store the configured context length so latency routing can
                     // filter out providers that can't serve oversized requests.
@@ -6765,7 +6554,6 @@ impl InferenceProviderPool {
                     count: outcome.backend_count,
                     keys: outcome.key_index_map(),
                     known_keys: outcome.homogeneous_pubkeys(),
-                    hosts: outcome.backend_hosts(),
                     complete: outcome.replaced_state,
                 });
                 if !applied {
@@ -7698,35 +7486,6 @@ mod tests {
             algo: algo.to_string(),
             pubkey: pubkey.to_string(),
             identity: identity.map(|(root_id, app_id)| (root_id.to_string(), app_id.to_string())),
-            replica_key: None,
-        }
-    }
-
-    fn backend_probe_with_key(
-        index: usize,
-        algo: &str,
-        pubkey: &str,
-        replica_key: ReplicaReportKey,
-    ) -> BackendProbe {
-        BackendProbe {
-            index,
-            algo: algo.to_string(),
-            pubkey: pubkey.to_string(),
-            identity: None,
-            replica_key: Some(replica_key),
-        }
-    }
-
-    fn fake_replica_report_key(
-        signing_key: &ed25519_dalek::SigningKey,
-        host_id: &str,
-    ) -> ReplicaReportKey {
-        let verifying_key = signing_key.verifying_key();
-        ReplicaReportKey {
-            key_id: placement::frame::key_id(&verifying_key),
-            public_key_hex: hex::encode(verifying_key.to_bytes()),
-            boot_id: "boot-1".to_string(),
-            host_id: host_id.to_string(),
         }
     }
 
@@ -8082,186 +7841,6 @@ mod tests {
         assert_eq!(
             outcome.homogeneous_pubkeys(),
             HashSet::from(["0xabcd".to_string(), "efgh".to_string()])
-        );
-    }
-
-    #[test]
-    fn discovery_outcome_maps_host_to_index() {
-        // Given: two verified hosts, each probed under both algos (same key
-        // both times), plus one index with no verified key.
-        let key_a = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
-        let key_b = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
-        let replica_key_a = fake_replica_report_key(&key_a, "host-a");
-        let replica_key_b = fake_replica_report_key(&key_b, "host-b");
-        let outcome = discovery_outcome_with_probes(
-            3,
-            vec![
-                backend_probe_with_key(0, "ecdsa", "key-a", replica_key_a.clone()),
-                backend_probe_with_key(0, "ed25519", "key-a", replica_key_a.clone()),
-                backend_probe_with_key(1, "ecdsa", "key-b", replica_key_b.clone()),
-                backend_probe_with_key(1, "ed25519", "key-b", replica_key_b.clone()),
-                backend_probe(2, "ecdsa", "key-c", None),
-                backend_probe(2, "ed25519", "key-c", None),
-            ],
-        );
-
-        // When: the verified host map is built for providers.
-        let hosts = outcome.backend_hosts();
-
-        // Then: only the two verified hosts are mapped, index 2 (no key) is
-        // absent, and each host has exactly one attested key despite two probes.
-        assert_eq!(hosts.index_by_host.get("host-a"), Some(&0));
-        assert_eq!(hosts.index_by_host.get("host-b"), Some(&1));
-        assert_eq!(hosts.index_by_host.len(), 2);
-        assert_eq!(hosts.keys.by_host.get("host-a").map(Vec::len), Some(1));
-        assert_eq!(hosts.keys.by_host.get("host-b").map(Vec::len), Some(1));
-        assert_eq!(hosts.count, 3);
-        assert_eq!(
-            hosts.keys.by_host.get("host-a").unwrap()[0].key,
-            key_a.verifying_key()
-        );
-    }
-
-    #[test]
-    fn backend_hosts_registry_verifies_the_proxy_golden_frame() {
-        // Given: the proxy's attested replica-report key (the golden
-        // fixture's key [7u8; 32]) observed at one backend.
-        let key = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
-        let outcome = discovery_outcome_with_probes(
-            1,
-            vec![backend_probe_with_key(
-                0,
-                "ecdsa",
-                "key-a",
-                fake_replica_report_key(&key, "host-a"),
-            )],
-        );
-        let golden: placement::frame::Envelope = serde_json::from_str(include_str!(
-            "../../../placement/tests/fixtures/host_frame_v1.json"
-        ))
-        .unwrap();
-
-        // When: the pool's host map feeds ingest.
-        let hosts = outcome.backend_hosts();
-        let views = placement::snapshot::Ingest::new()
-            // Any clock after the fixture's engine time: this test is about
-            // key discovery, not freshness.
-            .accept("host-a", &golden, &hosts.keys, u64::MAX)
-            .expect("proxy-sealed frame verifies against the discovered key");
-
-        // Then: one view per replica the host frame carries.
-        assert_eq!(hosts.index_by_host.get("host-a"), Some(&0));
-        assert_eq!(
-            views.iter().map(|v| v.slot.replica).collect::<Vec<_>>(),
-            vec![0, 1]
-        );
-    }
-
-    #[test]
-    fn malformed_key_falls_through_to_sibling_probe_at_same_index() {
-        // Given: two probes at the same index (the two algos), the first
-        // carrying a key that fails to parse and the second carrying a
-        // valid key for the same host.
-        let key = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
-        let mut bad_key = fake_replica_report_key(&key, "host-a");
-        bad_key.public_key_hex = "not-hex".to_string();
-        let good_key = fake_replica_report_key(&key, "host-a");
-        let outcome = discovery_outcome_with_probes(
-            1,
-            vec![
-                backend_probe_with_key(0, "ecdsa", "key-a", bad_key),
-                backend_probe_with_key(0, "ed25519", "key-a", good_key),
-            ],
-        );
-
-        // When.
-        let hosts = outcome.backend_hosts();
-
-        // Then: the malformed probe does not mask its sibling — the host
-        // ends up mapped, with the valid key in the registry.
-        assert_eq!(hosts.index_by_host.get("host-a"), Some(&0));
-        let keys = hosts.keys.by_host.get("host-a").expect("host key present");
-        assert_eq!(keys.len(), 1);
-        assert_eq!(keys[0].key, key.verifying_key());
-    }
-
-    #[test]
-    fn duplicate_host_is_dropped() {
-        // Given: the same attested host_id is reported at two different
-        // backend indices in the same discovery cycle (e.g. a stale index
-        // binding mid-rotation), next to an unambiguous host.
-        let key_a = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
-        let key_b = ed25519_dalek::SigningKey::from_bytes(&[8u8; 32]);
-        let replica_key = fake_replica_report_key(&key_a, "host-a");
-        let outcome = discovery_outcome_with_probes(
-            3,
-            vec![
-                backend_probe_with_key(1, "ecdsa", "key-a", replica_key.clone()),
-                backend_probe_with_key(0, "ecdsa", "key-a", replica_key.clone()),
-                backend_probe_with_key(
-                    2,
-                    "ecdsa",
-                    "key-b",
-                    fake_replica_report_key(&key_b, "host-b"),
-                ),
-            ],
-        );
-
-        // When.
-        let hosts = outcome.backend_hosts();
-
-        // Then: the ambiguous host is gone from both the map and the key
-        // registry, regardless of probe order; the other host is kept.
-        assert_eq!(hosts.index_by_host.get("host-a"), None);
-        assert!(!hosts.keys.by_host.contains_key("host-a"));
-        assert_eq!(hosts.index_by_host.get("host-b"), Some(&2));
-        assert!(hosts.keys.by_host.contains_key("host-b"));
-        assert_eq!(hosts.index_by_host.len(), 1);
-    }
-
-    #[test]
-    fn two_hosts_claiming_one_index_keep_only_the_first() {
-        // Given: two different attested hosts reported at the same backend
-        // index (the index-to-backend binding moved mid-cycle).
-        let key_a = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
-        let key_b = ed25519_dalek::SigningKey::from_bytes(&[8u8; 32]);
-        let outcome = discovery_outcome_with_probes(
-            2,
-            vec![
-                backend_probe_with_key(
-                    0,
-                    "ecdsa",
-                    "key-a",
-                    fake_replica_report_key(&key_a, "host-a"),
-                ),
-                backend_probe_with_key(
-                    0,
-                    "ed25519",
-                    "key-b",
-                    fake_replica_report_key(&key_b, "host-b"),
-                ),
-            ],
-        );
-
-        // When.
-        let hosts = outcome.backend_hosts();
-
-        // Then: the index maps to one host only, and the other host has no
-        // attested key, so its frames never ingest and placement can never
-        // pick it (the reader skips it; the Fleet sees an incomplete map
-        // until discovery settles, and falls back).
-        assert_eq!(hosts.index_by_host.get("host-a"), Some(&0));
-        assert_eq!(hosts.index_by_host.get("host-b"), None);
-        assert!(!hosts.keys.by_host.contains_key("host-b"));
-        let keys = hosts
-            .keys
-            .by_host
-            .get("host-a")
-            .expect("host-a key present");
-        assert_eq!(keys.len(), 1);
-        assert_eq!(
-            keys[0].key_id,
-            placement::frame::key_id(&key_a.verifying_key())
         );
     }
 
@@ -9180,7 +8759,7 @@ mod tests {
             .await;
 
         let params = inference_providers::ChatCompletionParams {
-            placement: Default::default(),
+            routing: Default::default(),
             request_priority: 0,
             model: model_id,
             messages: vec![inference_providers::ChatMessage {
@@ -9259,7 +8838,7 @@ mod tests {
         pool.register_provider(model_id.clone(), mock_provider.clone())
             .await;
         let params = inference_providers::ChatCompletionParams {
-            placement: Default::default(),
+            routing: Default::default(),
             request_priority: 0,
             model: model_id,
             messages: vec![inference_providers::ChatMessage {
@@ -10343,37 +9922,6 @@ mod tests {
         // the partial-batch safety the admin PATCH path depends on.
         assert!(!merged.contains_key("other-pinned"));
         assert_eq!(merged.len(), 1);
-    }
-
-    /// A placement Valkey endpoint that never connects: TLS without a CA is
-    /// a config error, so handle sets started with it stay inert.
-    fn inert_endpoint() -> inference_providers::placement_io::ValkeyEndpoint {
-        inference_providers::placement_io::ValkeyEndpoint {
-            host: "203.0.113.7".to_string(),
-            port: 6379,
-            tls: true,
-            ca_pem: None,
-        }
-    }
-
-    #[tokio::test]
-    async fn placement_handles_need_the_secret() {
-        let pool = InferenceProviderPool::new(None, ExternalProvidersConfig::default());
-        assert!(!pool.has_placement());
-        assert!(pool.placement_handles().is_none());
-
-        assert!(pool.affinity_secret().is_none());
-
-        pool.set_placement("router-password".to_string(), inert_endpoint());
-        assert!(pool.has_placement());
-        let (affinity, _) = crate::completions::affinity::secrets_from("router-password");
-        assert_eq!(pool.affinity_secret(), Some(affinity));
-        // Each call starts a separate handle set (one per Fleet), with its
-        // own placer. The inert endpoint (no CA) keeps it off the network.
-        let first = pool.placement_handles().expect("handles");
-        let second = pool.placement_handles().expect("handles");
-        assert!(!Arc::ptr_eq(&first.hosts, &second.hosts));
-        assert!(!Arc::ptr_eq(&first.placer, &second.placer));
     }
 
     /// The refresh failure-counter prune (review round 3, Pierre's blocking) must
@@ -11901,7 +11449,7 @@ mod tests {
 
     fn fallback_params(model: &str) -> inference_providers::ChatCompletionParams {
         inference_providers::ChatCompletionParams {
-            placement: Default::default(),
+            routing: Default::default(),
             request_priority: 0,
             model: model.to_string(),
             messages: vec![inference_providers::ChatMessage {
@@ -12988,14 +12536,14 @@ mod tests {
         ((bytes / 4) as f64 * context_routing::safety_factor()).ceil() as u64 + 4
     }
 
-    async fn served_placement(
+    async fn served_routing(
         provider: &inference_providers::mock::MockProvider,
-    ) -> inference_providers::PlacementContext {
+    ) -> inference_providers::RoutingContext {
         provider
             .last_chat_params()
             .await
             .expect("provider was called")
-            .placement
+            .routing
     }
 
     /// Output length never enters routing: a short prompt with a huge
@@ -13014,7 +12562,7 @@ mod tests {
             .await;
         let prompt = heuristic_requirement(4_000);
         assert_eq!(hints.estimated_tokens.map(u64::from), Some(prompt));
-        assert_eq!(params.placement.prompt_tokens, Some(prompt));
+        assert_eq!(params.routing.prompt_tokens, Some(prompt));
 
         let _stream = pool
             .chat_completion_stream(params, "h".to_string(), ChatRoutingHints::default())
@@ -13044,7 +12592,7 @@ mod tests {
                 .await;
             let prompt = heuristic_requirement(bytes);
             assert_eq!(hints.estimated_tokens.map(u64::from), Some(prompt));
-            assert_eq!(params.placement.prompt_tokens, Some(prompt));
+            assert_eq!(params.routing.prompt_tokens, Some(prompt));
         }
     }
 
@@ -13062,9 +12610,9 @@ mod tests {
         assert!(providers[0].last_chat_params().await.is_some());
     }
 
-    /// Every model gets its placement context: there is no allow-list.
+    /// Every model gets its routing context: there is no allow-list.
     #[tokio::test]
-    async fn any_model_gets_placement_context() {
+    async fn any_model_gets_routing_context() {
         let model = "acme/any-new-model";
         let (pool, providers) = capacity_pool(model, &[262_144, 1_048_576]).await;
 
@@ -13076,35 +12624,35 @@ mod tests {
             )
             .await
             .expect("served");
-        let ctx = served_placement(&providers[1]).await;
+        let ctx = served_routing(&providers[1]).await;
         assert_eq!(ctx.prompt_tokens, Some(heuristic_requirement(1_200_000)));
     }
 
     #[tokio::test]
-    async fn non_streaming_path_sets_placement_context() {
+    async fn non_streaming_path_sets_routing_context() {
         let model = "z-ai/glm-5.3-flash";
         let (pool, providers) = capacity_pool(model, &[100_000, 1_048_576]).await;
 
         let mut params = sized_params(model, 400_000);
         // The service's affinity survives the pool's context.
-        params.placement.affinity = Some(placement::affinity::AffinityKey::from_bytes([1; 16]));
-        params.placement.affinity_source = placement::decision::AffinitySource::Header;
+        params.routing.legacy_session_affinity =
+            Some(inference_providers::AffinityKey::from_bytes([1; 16]));
         pool.chat_completion(params, "h".to_string())
             .await
             .expect("served");
-        let ctx = served_placement(&providers[1]).await;
+        let ctx = served_routing(&providers[1]).await;
         assert_eq!(ctx.prompt_tokens, Some(heuristic_requirement(400_000)));
-        assert!(ctx.affinity.is_some());
         assert_eq!(
-            ctx.affinity_source,
-            placement::decision::AffinitySource::Header
+            ctx.legacy_session_affinity
+                .map(|key| key.legacy_route_key()),
+            Some(0x0101_0101_0101_0101)
         );
     }
 
-    /// Refine and placement share one formula: the tier sort's requirement
-    /// is the placement context's `prompt_tokens`.
+    /// Refine and the routing context share one formula: the tier sort's
+    /// requirement is the context's `prompt_tokens`.
     #[tokio::test]
-    async fn refine_and_placement_share_one_requirement() {
+    async fn refine_and_routing_context_share_one_requirement() {
         let model = "z-ai/glm-5.3-flash";
         let (pool, _providers) = capacity_pool(model, &[100_000, 1_048_576]).await;
         let mut params = sized_params(model, 400_000);
@@ -13114,7 +12662,7 @@ mod tests {
             .await;
         assert_eq!(
             hints.estimated_tokens.map(u64::from),
-            params.placement.prompt_tokens
+            params.routing.prompt_tokens
         );
     }
 

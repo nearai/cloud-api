@@ -81,10 +81,6 @@ pub(super) async fn handle(
                 };
                 error(status, message)
             }
-            NativeResponsesError::RateLimited => error(
-                StatusCode::TOO_MANY_REQUESTS,
-                "Concurrent request limit exceeded",
-            ),
             NativeResponsesError::Provider(message) => error(StatusCode::BAD_GATEWAY, message),
             NativeResponsesError::Internal(message) => {
                 error(StatusCode::INTERNAL_SERVER_ERROR, message)

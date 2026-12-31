@@ -421,21 +421,12 @@ fn body_of(chunks: Vec<&'static str>) -> ResponsesRawBody {
     ))
 }
 
-/// Returns the stream, its billing id, and the concurrency slot counter.
-fn usage_stream(
-    usage: &std::rc::Rc<ScriptedUsage>,
-    body: ResponsesRawBody,
-) -> (UsageStream, Uuid, Arc<AtomicU32>) {
+/// Returns the stream and its billing id.
+fn usage_stream(usage: &std::rc::Rc<ScriptedUsage>, body: ResponsesRawBody) -> (UsageStream, Uuid) {
     let billing = billing(usage, InferenceType::ChatCompletionStream);
     let inference_id = billing.inference_id;
-    let slots = Arc::new(AtomicU32::new(1));
-    let stream = UsageStream::new(
-        body,
-        billing,
-        ConcurrentRequestGuard::new(slots.clone()),
-        tokio::runtime::Handle::current(),
-    );
-    (stream, inference_id, slots)
+    let stream = UsageStream::new(body, billing, tokio::runtime::Handle::current());
+    (stream, inference_id)
 }
 
 /// All bytes the client receives, and how many error items ended the body.
@@ -471,7 +462,7 @@ fn upstream_wire() -> String {
 #[tokio::test(start_paused = true)]
 async fn streaming_success_releases_terminal_event_only_after_usage_is_recorded() {
     let usage = ScriptedUsage::new(WriteOutcome::Slow(Duration::from_secs(1)));
-    let (mut stream, inference_id, slots) = usage_stream(
+    let (mut stream, inference_id) = usage_stream(
         &usage,
         body_of(vec![CREATED, DELTA, COMPLETED_EVENT_LINE, COMPLETED_DATA]),
     );
@@ -479,7 +470,6 @@ async fn streaming_success_releases_terminal_event_only_after_usage_is_recorded(
     let mut client = advance_to_billing_wait(&mut stream).await;
     assert_eq!(client, [CREATED, DELTA].concat().as_bytes());
     assert!(usage.committed().is_empty());
-    assert_eq!(slots.load(Ordering::Acquire), 0, "slot released at EOF");
 
     let (rest, errors) = drain(&mut stream).await;
     assert_eq!(errors, 0);
@@ -516,7 +506,7 @@ async fn streaming_success_releases_terminal_event_only_after_usage_is_recorded(
 async fn streaming_slow_usage_write_commits_and_then_releases_success() {
     let delay = Duration::from_secs(30);
     let usage = ScriptedUsage::new(WriteOutcome::Slow(delay));
-    let (mut stream, inference_id, _slots) = usage_stream(
+    let (mut stream, inference_id) = usage_stream(
         &usage,
         body_of(vec![CREATED, DELTA, COMPLETED_EVENT_LINE, COMPLETED_DATA]),
     );
@@ -546,7 +536,7 @@ async fn streaming_slow_usage_write_commits_and_then_releases_success() {
 #[tokio::test(start_paused = true)]
 async fn client_disconnect_while_awaiting_usage_records_exactly_once() {
     let usage = ScriptedUsage::new(WriteOutcome::Slow(Duration::from_secs(30)));
-    let (mut stream, inference_id, _slots) = usage_stream(
+    let (mut stream, inference_id) = usage_stream(
         &usage,
         body_of(vec![CREATED, DELTA, COMPLETED_EVENT_LINE, COMPLETED_DATA]),
     );
@@ -579,11 +569,10 @@ async fn client_disconnect_before_upstream_eof_keeps_observed_usage() {
         )
         .chain(futures_util::stream::pending()),
     );
-    let (mut stream, inference_id, slots) = usage_stream(&usage, body);
+    let (mut stream, inference_id) = usage_stream(&usage, body);
     assert_eq!(stream.next().await.unwrap().unwrap(), CREATED.as_bytes());
     assert!(futures::poll!(stream.next()).is_pending());
     drop(stream);
-    assert_eq!(slots.load(Ordering::Acquire), 0);
     tokio::time::timeout(Duration::from_secs(5), async {
         while usage.committed().is_empty() {
             // sleep: poll interval of a timeout-bounded wait.
@@ -613,7 +602,7 @@ async fn provider_error_without_usage_keeps_its_own_frame() {
     const ERROR: &str = "event: error\ndata: {\"type\":\"error\",\"sequence_number\":1,\"code\":\"server_error\",\"message\":\"synthetic\"}\n\n";
     // A failing usage destination proves no write gates this frame.
     let usage = ScriptedUsage::new(WriteOutcome::PublishFails);
-    let (mut stream, _inference_id, _slots) = usage_stream(&usage, body_of(vec![CREATED, ERROR]));
+    let (mut stream, _inference_id) = usage_stream(&usage, body_of(vec![CREATED, ERROR]));
     let (client, errors) = drain(&mut stream).await;
     assert_eq!(errors, 0);
     assert_eq!(client, [CREATED, ERROR].concat().as_bytes());
@@ -625,7 +614,7 @@ const COMPLETED_NO_USAGE: &str = "event: response.completed\ndata: {\"type\":\"r
 #[tokio::test]
 async fn terminal_event_without_usage_is_never_released() {
     let usage = ScriptedUsage::new(WriteOutcome::Succeed);
-    let (mut stream, _inference_id, _slots) =
+    let (mut stream, _inference_id) =
         usage_stream(&usage, body_of(vec![CREATED, COMPLETED_NO_USAGE]));
     let (client, errors) = drain(&mut stream).await;
     assert_eq!(errors, 1);
@@ -652,9 +641,7 @@ async fn non_streaming_records_usage_under_the_returned_billing_id() {
     let usage = ScriptedUsage::new(WriteOutcome::Succeed);
     let billing = billing(&usage, InferenceType::ChatCompletion);
     let expected = billing.inference_id;
-    let slots = Arc::new(AtomicU32::new(1));
-    let guard = ConcurrentRequestGuard::new(slots.clone());
-    let response = account(json_upstream(completed_json()), false, billing, guard)
+    let response = account(json_upstream(completed_json()), false, billing)
         .await
         .unwrap();
     assert_eq!(response.inference_id, expected);
@@ -662,7 +649,6 @@ async fn non_streaming_records_usage_under_the_returned_billing_id() {
     let committed = usage.committed();
     assert_eq!(committed.len(), 1);
     assert_eq!(committed[0].payload.request_id.0, expected);
-    assert_eq!(slots.load(Ordering::Acquire), 0);
 }
 
 #[tokio::test]
@@ -670,8 +656,7 @@ async fn non_streaming_publish_failure_reports_unknown_outcome_not_failure() {
     let usage = ScriptedUsage::new(WriteOutcome::PublishFails);
     let billing = billing(&usage, InferenceType::ChatCompletion);
     let inference_id = billing.inference_id;
-    let guard = ConcurrentRequestGuard::new(Arc::new(AtomicU32::new(1)));
-    let result = account(json_upstream(completed_json()), false, billing, guard).await;
+    let result = account(json_upstream(completed_json()), false, billing).await;
     assert!(matches!(
         result,
         Err(NativeResponsesError::BillingOutcome {
@@ -688,7 +673,7 @@ async fn assert_ambiguous_stream_withholds_terminal(
     outcome: WriteOutcome,
 ) -> std::rc::Rc<ScriptedUsage> {
     let usage = ScriptedUsage::new(outcome);
-    let (mut stream, inference_id, _slots) = usage_stream(
+    let (mut stream, inference_id) = usage_stream(
         &usage,
         body_of(vec![CREATED, DELTA, COMPLETED_EVENT_LINE, COMPLETED_DATA]),
     );
@@ -714,9 +699,8 @@ async fn non_streaming_verdict_wait_is_bounded_and_the_detached_write_still_comm
     let usage = ScriptedUsage::new(WriteOutcome::OutlastsVerdictWait);
     let billing = billing(&usage, InferenceType::ChatCompletion);
     let inference_id = billing.inference_id;
-    let guard = ConcurrentRequestGuard::new(Arc::new(AtomicU32::new(1)));
     let started = tokio::time::Instant::now();
-    let result = account(json_upstream(completed_json()), false, billing, guard).await;
+    let result = account(json_upstream(completed_json()), false, billing).await;
     assert_eq!(started.elapsed(), BILLING_VERDICT_WAIT);
     assert!(matches!(
         result,
@@ -745,7 +729,7 @@ async fn non_streaming_verdict_wait_is_bounded_and_the_detached_write_still_comm
 #[tokio::test(start_paused = true)]
 async fn streaming_verdict_wait_is_bounded_and_the_detached_write_still_commits() {
     let usage = ScriptedUsage::new(WriteOutcome::OutlastsVerdictWait);
-    let (mut stream, inference_id, _slots) = usage_stream(
+    let (mut stream, inference_id) = usage_stream(
         &usage,
         body_of(vec![CREATED, DELTA, COMPLETED_EVENT_LINE, COMPLETED_DATA]),
     );
@@ -795,7 +779,6 @@ async fn interrupted_stream_bills_observed_usage_against_its_reservation() {
         let mut stream = UsageStream::new(
             Box::pin(futures_util::stream::iter(events)),
             billing(&usage, InferenceType::ChatCompletionStream),
-            ConcurrentRequestGuard::new(Arc::new(AtomicU32::new(1))),
             tokio::runtime::Handle::current(),
         );
         assert!(stream.next().await.unwrap().is_ok());
@@ -915,13 +898,7 @@ async fn a_native_stream_signs_under_the_key_of_the_request_that_started_it() {
     // The handler returns the body inside the request's scope; the server polls it after.
     let response =
         crate::caller_credential::with_caller_credential("caller-key".to_string(), async {
-            account(
-                upstream,
-                true,
-                billing,
-                ConcurrentRequestGuard::new(Arc::new(AtomicU32::new(1))),
-            )
-            .await
+            account(upstream, true, billing).await
         })
         .await
         .unwrap();
@@ -997,31 +974,23 @@ async fn disconnect_after_visible_text_bills_the_terminal_usage_that_arrives_lat
     let mut billing = billing(&usage, InferenceType::ChatCompletionStream);
     billing.attestation_service = probe.clone();
     let inference_id = billing.inference_id;
-    let slots = Arc::new(AtomicU32::new(1));
-    let mut stream = UsageStream::new(
-        body,
-        billing,
-        ConcurrentRequestGuard::new(slots.clone()),
-        tokio::runtime::Handle::current(),
-    );
+    let mut stream = UsageStream::new(body, billing, tokio::runtime::Handle::current());
     tx.send(chunk(CREATED)).unwrap();
     tx.send(chunk(DELTA)).unwrap();
     stream.next().await.unwrap().unwrap();
     stream.next().await.unwrap().unwrap();
     drop(stream);
 
-    // The upstream is still being read, and the slot is still held.
+    // The upstream is still being read.
     // sleep: paused clock; the upstream is still inside the drain bound.
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert!(!tx.is_closed(), "the upstream read continues");
-    assert_eq!(slots.load(Ordering::Acquire), 1);
     assert!(usage.committed().is_empty());
 
     tx.send(chunk(COMPLETED_EVENT_LINE)).unwrap();
     tx.send(chunk(COMPLETED_DATA)).unwrap();
     settle_detached().await;
     assert!(tx.is_closed(), "upstream dropped once usage is known");
-    assert_eq!(slots.load(Ordering::Acquire), 0);
     let committed = usage.committed();
     assert_eq!(committed.len(), 1, "one record");
     assert_eq!(committed[0].payload.request_id.0, inference_id);
@@ -1037,7 +1006,7 @@ async fn disconnect_after_visible_text_bills_the_terminal_usage_that_arrives_lat
 async fn disconnect_with_an_endless_upstream_bills_an_estimate_at_the_bound() {
     let usage = ScriptedUsage::new(WriteOutcome::Succeed);
     let (tx, body) = live_upstream();
-    let (mut stream, inference_id, slots) = usage_stream(&usage, body);
+    let (mut stream, inference_id) = usage_stream(&usage, body);
     tx.send(chunk(CREATED)).unwrap();
     tx.send(chunk(DELTA_16)).unwrap();
     stream.next().await.unwrap().unwrap();
@@ -1047,14 +1016,12 @@ async fn disconnect_with_an_endless_upstream_bills_an_estimate_at_the_bound() {
     // sleep: paused clock; the upstream is still inside the drain bound.
     tokio::time::sleep(DISCONNECT_DRAIN_BOUND - Duration::from_secs(1)).await;
     assert!(!tx.is_closed());
-    assert_eq!(slots.load(Ordering::Acquire), 1, "held during the read");
     assert!(usage.committed().is_empty());
 
     // sleep: paused clock; crosses the drain bound.
     tokio::time::sleep(Duration::from_secs(2)).await;
     settle_detached().await;
     assert!(tx.is_closed(), "upstream dropped at the bound");
-    assert_eq!(slots.load(Ordering::Acquire), 0);
     let committed = usage.committed();
     assert_eq!(committed.len(), 1);
     assert_eq!(committed[0].payload.request_id.0, inference_id);
@@ -1072,7 +1039,7 @@ async fn a_completed_event_without_usage_bills_an_estimate_after_a_disconnect() 
     for seen_by_client in [true, false] {
         let usage = ScriptedUsage::new(WriteOutcome::Succeed);
         let (tx, body) = live_upstream();
-        let (mut stream, _id, slots) = usage_stream(&usage, body);
+        let (mut stream, _id) = usage_stream(&usage, body);
         tx.send(chunk(CREATED)).unwrap();
         tx.send(chunk(DELTA_16)).unwrap();
         stream.next().await.unwrap().unwrap();
@@ -1087,7 +1054,6 @@ async fn a_completed_event_without_usage_bills_an_estimate_after_a_disconnect() 
         }
         settle_detached().await;
         assert!(tx.is_closed());
-        assert_eq!(slots.load(Ordering::Acquire), 0);
         let committed = billed(&usage);
         assert_eq!(committed.len(), 1);
         assert_eq!(tokens_of(&committed[0]), (100, 4));
@@ -1099,11 +1065,10 @@ async fn disconnect_before_the_first_event_bills_the_input_only_when_the_bound_p
     // The bound passes with nothing received.
     let usage = ScriptedUsage::new(WriteOutcome::Succeed);
     let (tx, body) = live_upstream();
-    let (stream, _id, slots) = usage_stream(&usage, body);
+    let (stream, _id) = usage_stream(&usage, body);
     drop(stream);
     settle_detached().await;
     assert!(tx.is_closed());
-    assert_eq!(slots.load(Ordering::Acquire), 0);
     let committed = billed(&usage);
     assert_eq!(committed.len(), 1);
     assert_eq!(tokens_of(&committed[0]), (100, 0));
@@ -1116,14 +1081,13 @@ async fn disconnect_before_the_first_event_bills_the_input_only_when_the_bound_p
     ] {
         let usage = ScriptedUsage::new(WriteOutcome::Succeed);
         let (tx, body) = live_upstream();
-        let (stream, _id, slots) = usage_stream(&usage, body);
+        let (stream, _id) = usage_stream(&usage, body);
         if let Some(item) = end {
             tx.send(item).unwrap();
         }
         drop(tx);
         drop(stream);
         settle_detached().await;
-        assert_eq!(slots.load(Ordering::Acquire), 0);
         assert!(billed(&usage).is_empty(), "nothing started: not billed");
     }
 }
@@ -1155,19 +1119,17 @@ async fn an_upstream_error_or_end_after_the_start_bills_an_estimate() {
     ];
     for (items, reason, expected) in cases {
         let usage = ScriptedUsage::new(WriteOutcome::Succeed);
-        let (mut stream, _id, slots) =
-            usage_stream(&usage, Box::pin(futures_util::stream::iter(items)));
+        let (mut stream, _id) = usage_stream(&usage, Box::pin(futures_util::stream::iter(items)));
         let (_, errors) = drain(&mut stream).await;
         assert_eq!(errors, 1);
         let records = usage.installed.published().await;
         assert_eq!(records.len(), 1);
         assert_eq!(tokens_of(&records[0]), expected);
         assert_eq!(records[0].payload.stop_reason, Some(reason));
-        assert_eq!(slots.load(Ordering::Acquire), 0);
     }
     // Any `*.delta` event with a string delta counts as visible bytes.
     let usage = ScriptedUsage::new(WriteOutcome::Succeed);
-    let (mut stream, _id, _slots) = usage_stream(&usage, body_of(vec![CREATED, REASONING_DELTA]));
+    let (mut stream, _id) = usage_stream(&usage, body_of(vec![CREATED, REASONING_DELTA]));
     drain(&mut stream).await;
     let records = usage.installed.published().await;
     assert_eq!(tokens_of(&records[0]), (100, 4));
@@ -1181,19 +1143,16 @@ async fn a_stream_cut_before_any_event_and_provider_failures_stay_unbilled() {
         vec![],
     ] {
         let usage = ScriptedUsage::new(WriteOutcome::Succeed);
-        let (mut stream, _id, slots) =
-            usage_stream(&usage, Box::pin(futures_util::stream::iter(items)));
+        let (mut stream, _id) = usage_stream(&usage, Box::pin(futures_util::stream::iter(items)));
         drain(&mut stream).await;
         settle_detached().await;
         assert!(billed(&usage).is_empty());
-        assert_eq!(slots.load(Ordering::Acquire), 0);
     }
     // A provider failure that reports no usage, and an error event.
     const ERROR_EVENT: &str = "event: error\ndata: {\"type\":\"error\",\"sequence_number\":1,\"code\":\"server_error\",\"message\":\"synthetic\"}\n\n";
     for tail in [FAILED, ERROR_EVENT] {
         let usage = ScriptedUsage::new(WriteOutcome::Succeed);
-        let (mut stream, _id, _slots) =
-            usage_stream(&usage, body_of(vec![CREATED, DELTA_16, tail]));
+        let (mut stream, _id) = usage_stream(&usage, body_of(vec![CREATED, DELTA_16, tail]));
         drain(&mut stream).await;
         settle_detached().await;
         assert!(
@@ -1204,7 +1163,7 @@ async fn a_stream_cut_before_any_event_and_provider_failures_stay_unbilled() {
     // The same failure arriving after a disconnect.
     let usage = ScriptedUsage::new(WriteOutcome::Succeed);
     let (tx, body) = live_upstream();
-    let (mut stream, _id, _slots) = usage_stream(&usage, body);
+    let (mut stream, _id) = usage_stream(&usage, body);
     tx.send(chunk(CREATED)).unwrap();
     stream.next().await.unwrap().unwrap();
     drop(stream);

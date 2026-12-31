@@ -181,7 +181,6 @@ async fn unusable_start_ids_stream_immediately_and_bill_without_receipts() {
             true,
             Some(context),
             None,
-            None,
             Some(receipt_context(&store)),
         )
         .now_or_never()
@@ -250,7 +249,6 @@ async fn json_billing_errors_are_logged_with_their_kind() {
             false,
             Some(billing_context(&usage).await),
             None,
-            None,
             Some(receipt_context(&store)),
         )
         .await;
@@ -285,7 +283,6 @@ async fn raw_sse_hash_includes_prelude_tools_and_terminal_for_arbitrary_chunks()
             prelude: Default::default(),
             inner_done: false,
             billing: None,
-            concurrent_slot: None,
             runtime_handle: tokio::runtime::Handle::current(),
         };
         usage_stream.peek_message_id().await;
@@ -489,7 +486,6 @@ async fn json_signs_verbatim_success_only_and_keeps_billing_id() {
             false,
             None,
             None,
-            None,
             Some(receipt_context(&store)),
         )
         .await;
@@ -525,7 +521,6 @@ async fn multiline_events_keep_signature_and_billing_ids_in_sync_and_ignore_trai
         AnthropicRawEndpoint::Messages,
         true,
         Some(context),
-        None,
         None,
         Some(receipt_context(&store)),
     )
@@ -577,7 +572,6 @@ async fn signed_stream_disconnect_and_error_still_bill_without_creating_receipts
             true,
             Some(billing_context(&usage).await),
             None,
-            None,
             Some(receipt_context(&store)),
         )
         .await;
@@ -624,7 +618,6 @@ async fn disconnect_preserves_usage_already_peeked_in_a_partial_event() {
         true,
         Some(billing_context(&usage).await),
         None,
-        None,
         Some(receipt_context(&store)),
     )
     .await;
@@ -662,7 +655,6 @@ async fn json_missing_or_invalid_id_never_invents_a_receipt_id() {
             },
             AnthropicRawEndpoint::Messages,
             false,
-            None,
             None,
             None,
             Some(receipt_context(&store)),

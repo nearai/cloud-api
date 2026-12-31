@@ -118,22 +118,6 @@ pub async fn systemone(
     let Some(usage_ticket) = services::usage_sink::require_ticket(api_key.organization.id.0) else {
         return error(StatusCode::INTERNAL_SERVER_ERROR, "Usage was not admitted");
     };
-    let slot = match state
-        .completion_service
-        .acquire_concurrent_slot(api_key.organization.id.0, model.id, &model.model_name)
-        .await
-    {
-        Ok(slot) => slot,
-        Err(services::completions::CompletionError::RateLimitExceeded(message)) => {
-            return error(StatusCode::TOO_MANY_REQUESTS, &message);
-        }
-        Err(err) => {
-            return error(
-                common::map_domain_error_to_status(&err),
-                "Failed to acquire concurrency slot",
-            )
-        }
-    };
     // System One backends receive no tenant ids: the inference call and the
     // signature fetch in `finalize` both run with the tracing context cleared.
     let validation_hint = request.validation_hint();
@@ -159,7 +143,6 @@ pub async fn systemone(
     let request_id = services::request_id::current_request_id();
     let finalize = services::detached::spawn_tracked(without_tracing_context(
         services::caller_credential::with_carried(caller_credential, request_id, async move {
-            let _slot = slot;
             let decision_id = &served.decision_id;
             let inference_id = usage_ticket.request_id();
             let usage = &served.response.response.usage;

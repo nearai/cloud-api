@@ -32,4 +32,4 @@ A test earns its place only if it fails when the behavior it covers breaks. Exer
 - Use the lowest tier that proves the behavior.
 - Extend a table or scenario before adding a test: one path, one test, and no repeat of a lower tier's cases in a higher one.
 - A flow whose steps depend on each other is one test with ordered steps.
-- `#[ignore = "needs ..."]` says what the test needs; no `#[should_panic]` (assert on the error). `scripts/check_test_rules.py` checks these, `#[serial]` and sleeps in the CI Lint job.
+- `#[ignore = "needs ..."]` says what the test needs; no `#[should_panic]` (assert on the error). `scripts/check_test_rules.py` checks these, `#[serial]` and sleeps in the CI Lint job. It finds test code by name, so call a separate test module file `tests.rs`, `*_tests.rs` or `*test_support*.rs`, and keep an inline test module last in its file.

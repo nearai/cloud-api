@@ -1,93 +1,65 @@
-//! Chat Completions over OpenAI's Responses API for GPT-6 Astra.
+//! Chat Completions over OpenAI's Responses API.
 //!
-//! OpenAI's `/v1/chat/completions` rejects function tools while a model
-//! reasons, and GPT-6 Astra models do not accept `reasoning_effort: "none"`,
-//! so every Astra chat request that carries `tools` would fail there. Those
-//! requests are sent to `/v1/responses` instead (stateless, `store: false`),
-//! and the response, or the SSE stream, is translated back to chat format.
+//! Every chat request bound for an OpenAI host (`api.openai.com` or Azure
+//! OpenAI, see [`is_openai_source`]) is sent to `{base_url}/responses` as a
+//! stateless request (`store: false`), streaming or not, with or without
+//! tools. The response, or the SSE stream, is translated back to chat format.
+//! Other OpenAI-compatible hosts keep using `/chat/completions`.
+//!
+//! Chat parameters map as follows:
+//! - `messages` become `input` items; `tools`, `tool_choice` and
+//!   `parallel_tool_calls` keep their meaning; `response_format` and
+//!   `verbosity` go under `text`; `reasoning_effort` becomes
+//!   `reasoning.effort`; `max_tokens` / `max_completion_tokens` become
+//!   `max_output_tokens` (raised to the Responses minimum when lower);
+//!   `service_tier` is forwarded and the tier that served the request is
+//!   reported back.
+//! - Forwarded unchanged when the client sends them, with the same meaning
+//!   on Responses: `user`, `safety_identifier`, `prompt_cache_key` and
+//!   `prompt_cache_retention`. The typed `user` field set by the service is
+//!   not sent upstream.
+//! - Dropped because Responses has no equivalent: `frequency_penalty`,
+//!   `presence_penalty`, `seed`, `prediction`, and the open-model sampling
+//!   knobs (`top_k`, `min_p`, ...). The request still runs, without them.
+//! - Rejected with a 400 naming the field: `stop`, `n` other than 1,
+//!   `logprobs` / `top_logprobs`, a non-empty `logit_bias`, non-text
+//!   `modalities`, `audio`, `web_search_options`, `functions` /
+//!   `function_call`, `prompt_cache_options`, the stateful Responses keys
+//!   (`previous_response_id`, `conversation`, `background`), non-function
+//!   tools, and content parts other than text, image and file.
+//! - Any other key is dropped.
+//!
+//! Text from separate output message items (for example a commentary message
+//! followed by the final answer) is joined with a blank line, streaming or
+//! not.
 
-use super::{is_openai_source, BackendConfig, OpenAiCompatibleBackend, CATALOG_MODEL_NAME_KEY};
+use super::{is_openai_source, BackendConfig, OpenAiCompatibleBackend};
 use crate::chunk_builder::ChunkContext;
 use crate::sse_parser::{BufferedSSEParser, SSEEventParser};
 use crate::{
     ChatCompletionParams, ChatCompletionResponse, ChatCompletionResponseChoice,
     ChatCompletionResponseWithBytes, ChatResponseMessage, CompletionError, CompletionTokensDetails,
     FinishReason, FunctionCall, MessageRole, StreamChunk, StreamingResult, TokenUsage, ToolCall,
-    ToolChoice,
 };
 use futures_util::StreamExt;
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use std::collections::HashMap;
 
 use super::super::backend::ExternalBackend;
+
+mod request;
+use request::build_request;
 
 /// Cap on an upstream error body we read into memory.
 const MAX_ERROR_BODY_BYTES: usize = 1024 * 1024;
 /// Cap on a non-streaming upstream response body.
 const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+/// Put between the text of two separate output message items.
+const MESSAGE_SEPARATOR: &str = "\n\n";
 
-/// Chat-only sampling knobs the Responses API rejects. Dropped from `extra`.
-const DROPPED_EXTRA_KEYS: &[&str] = &[
-    "frequency_penalty",
-    "presence_penalty",
-    "seed",
-    "logit_bias",
-    "top_k",
-    "repetition_penalty",
-    "min_p",
-    "top_a",
-    "stream_options",
-    "n",
-    "stop",
-    "max_tokens",
-    "max_completion_tokens",
-    crate::CACHE_SALT_FIELD,
-];
-
-/// Keys of `extra` that are translated or validated rather than forwarded.
-const TRANSLATED_EXTRA_KEYS: &[&str] = &[
-    "reasoning_effort",
-    "reasoning",
-    "verbosity",
-    "response_format",
-    "logprobs",
-    "top_logprobs",
-    "modalities",
-];
-
-/// True for `gpt-6-astra` and `gpt-6.<digits>-astra`, each optionally followed
-/// by `-<suffix>` (a dated snapshot).
-fn is_gpt_6_astra(name: &str) -> bool {
-    let name = name.rsplit('/').next().unwrap_or(name);
-    let Some(rest) = name.strip_prefix("gpt-6") else {
-        return false;
-    };
-    let rest = match rest.strip_prefix('.') {
-        Some(after_dot) => {
-            let trimmed = after_dot.trim_start_matches(|c: char| c.is_ascii_digit());
-            if trimmed.len() == after_dot.len() {
-                return false;
-            }
-            trimmed
-        }
-        None => rest,
-    };
-    match rest.strip_prefix("-astra") {
-        Some(tail) => tail.is_empty() || tail.starts_with('-'),
-        None => false,
-    }
-}
-
-/// Whether a chat request must go through `/v1/responses`.
-pub(super) fn routes_via_responses(
-    params: &ChatCompletionParams,
-    base_url: &str,
-    model: &str,
-    catalog_model: Option<&str>,
-) -> bool {
-    params.tools.as_ref().is_some_and(|t| !t.is_empty())
-        && is_openai_source(base_url)
-        && (is_gpt_6_astra(model) || catalog_model.is_some_and(is_gpt_6_astra))
+/// Whether a chat request for this backend goes through `/responses`.
+pub(super) fn routes(config: &BackendConfig) -> bool {
+    is_openai_source(&config.base_url)
 }
 
 fn bad_request(message: &str) -> CompletionError {
@@ -107,351 +79,6 @@ fn upstream_failure(message: Option<&str>) -> CompletionError {
             .to_string(),
         is_external: true,
     }
-}
-
-// ---------------------------------------------------------------------------
-// Request translation
-// ---------------------------------------------------------------------------
-
-fn convert_part(part: &Value) -> Result<Value, CompletionError> {
-    const UNSUPPORTED: &str = "unsupported content part type for this model";
-    let obj = part.as_object().ok_or_else(|| bad_request(UNSUPPORTED))?;
-    match obj.get("type").and_then(Value::as_str) {
-        Some("text") => {
-            let text = obj
-                .get("text")
-                .and_then(Value::as_str)
-                .ok_or_else(|| bad_request("invalid text content part"))?;
-            Ok(json!({"type": "input_text", "text": text}))
-        }
-        Some("image_url") => {
-            let (url, nested_detail) = match obj.get("image_url") {
-                Some(Value::String(url)) => (url.as_str(), None),
-                Some(Value::Object(image)) => (
-                    image
-                        .get("url")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| bad_request("invalid image content part"))?,
-                    image.get("detail").and_then(Value::as_str),
-                ),
-                _ => return Err(bad_request("invalid image content part")),
-            };
-            // The API layer keeps `detail` beside `image_url`; raw OpenAI
-            // requests nest it inside.
-            let detail = obj.get("detail").and_then(Value::as_str).or(nested_detail);
-            Ok(json!({
-                "type": "input_image",
-                "image_url": url,
-                "detail": detail.unwrap_or("auto"),
-            }))
-        }
-        Some("file") => {
-            // The API layer sends `{"type":"file","file_id":..}`; raw OpenAI
-            // requests nest the fields in a `file` object.
-            let file = match obj.get("file") {
-                Some(Value::Object(file)) => file,
-                None => obj,
-                Some(_) => return Err(bad_request("invalid file content part")),
-            };
-            let mut out = Map::new();
-            out.insert("type".to_string(), json!("input_file"));
-            for key in ["file_data", "file_id", "filename"] {
-                if let Some(value) = file.get(key).filter(|v| !v.is_null()) {
-                    out.insert(key.to_string(), value.clone());
-                }
-            }
-            if out.len() == 1 {
-                return Err(bad_request("invalid file content part"));
-            }
-            Ok(Value::Object(out))
-        }
-        _ => Err(bad_request(UNSUPPORTED)),
-    }
-}
-
-/// Convert chat content (string or parts array) to Responses input content.
-fn convert_content(content: Option<&Value>) -> Result<Value, CompletionError> {
-    match content {
-        None | Some(Value::Null) => Ok(Value::String(String::new())),
-        Some(Value::String(text)) => Ok(Value::String(text.clone())),
-        Some(Value::Array(parts)) => Ok(Value::Array(
-            parts
-                .iter()
-                .map(convert_part)
-                .collect::<Result<Vec<_>, _>>()?,
-        )),
-        Some(_) => Err(bad_request("invalid message content")),
-    }
-}
-
-/// Assistant text as a plain string; non-text parts are rejected.
-fn assistant_text(content: Option<&Value>) -> Result<String, CompletionError> {
-    match content {
-        None | Some(Value::Null) => Ok(String::new()),
-        Some(Value::String(text)) => Ok(text.clone()),
-        Some(Value::Array(parts)) => {
-            let mut out = String::new();
-            for part in parts {
-                if part.get("type").and_then(Value::as_str) != Some("text") {
-                    return Err(bad_request(
-                        "unsupported assistant content part type for this model",
-                    ));
-                }
-                if let Some(text) = part.get("text").and_then(Value::as_str) {
-                    out.push_str(text);
-                }
-            }
-            Ok(out)
-        }
-        Some(_) => Err(bad_request("invalid message content")),
-    }
-}
-
-fn convert_messages(params: &ChatCompletionParams) -> Result<Vec<Value>, CompletionError> {
-    let mut input = Vec::with_capacity(params.messages.len());
-    for message in &params.messages {
-        match message.role {
-            MessageRole::System | MessageRole::User => {
-                let role = if message.role == MessageRole::System {
-                    "system"
-                } else {
-                    "user"
-                };
-                input.push(json!({
-                    "role": role,
-                    "content": convert_content(message.content.as_ref())?,
-                }));
-            }
-            MessageRole::Assistant => {
-                let text = assistant_text(message.content.as_ref())?;
-                if !text.is_empty() {
-                    input.push(json!({"role": "assistant", "content": text}));
-                }
-                for call in message.tool_calls.iter().flatten() {
-                    let call_id = call
-                        .id
-                        .as_deref()
-                        .ok_or_else(|| bad_request("tool call is missing an id"))?;
-                    let name = call
-                        .function
-                        .name
-                        .as_deref()
-                        .ok_or_else(|| bad_request("tool call is missing a function name"))?;
-                    input.push(json!({
-                        "type": "function_call",
-                        "call_id": call_id,
-                        "name": name,
-                        "arguments": call.function.arguments.as_deref().unwrap_or("{}"),
-                    }));
-                }
-            }
-            MessageRole::Tool => {
-                let call_id = message
-                    .tool_call_id
-                    .as_deref()
-                    .ok_or_else(|| bad_request("tool message is missing tool_call_id"))?;
-                input.push(json!({
-                    "type": "function_call_output",
-                    "call_id": call_id,
-                    "output": convert_content(message.content.as_ref())?,
-                }));
-            }
-        }
-    }
-    Ok(input)
-}
-
-fn convert_tools(params: &ChatCompletionParams) -> Result<Vec<Value>, CompletionError> {
-    let mut tools = Vec::new();
-    for tool in params.tools.iter().flatten() {
-        if tool.type_ != "function" {
-            return Err(bad_request("unsupported tool type for this model"));
-        }
-        // Responses defaults `strict` to true and Chat Completions to false;
-        // keep the chat meaning unless the client asked for strict explicitly.
-        let strict = tool.function.strict.unwrap_or(false);
-        let mut out = Map::new();
-        out.insert("type".to_string(), json!("function"));
-        out.insert("name".to_string(), json!(tool.function.name));
-        if let Some(description) = &tool.function.description {
-            out.insert("description".to_string(), json!(description));
-        }
-        out.insert("parameters".to_string(), tool.function.parameters.clone());
-        out.insert("strict".to_string(), json!(strict));
-        tools.push(Value::Object(out));
-    }
-    Ok(tools)
-}
-
-fn convert_response_format(format: &Value) -> Result<Value, CompletionError> {
-    const INVALID: &str = "unsupported response_format for this model";
-    match format.get("type").and_then(Value::as_str) {
-        Some("text") => Ok(json!({"type": "text"})),
-        Some("json_object") => Ok(json!({"type": "json_object"})),
-        Some("json_schema") => {
-            let schema = format
-                .get("json_schema")
-                .and_then(Value::as_object)
-                .ok_or_else(|| bad_request(INVALID))?;
-            let name = schema
-                .get("name")
-                .and_then(Value::as_str)
-                .ok_or_else(|| bad_request(INVALID))?;
-            let body = schema.get("schema").ok_or_else(|| bad_request(INVALID))?;
-            let mut out = Map::new();
-            out.insert("type".to_string(), json!("json_schema"));
-            out.insert("name".to_string(), json!(name));
-            out.insert("schema".to_string(), body.clone());
-            for key in ["strict", "description"] {
-                if let Some(value) = schema.get(key).filter(|v| !v.is_null()) {
-                    out.insert(key.to_string(), value.clone());
-                }
-            }
-            Ok(Value::Object(out))
-        }
-        _ => Err(bad_request(INVALID)),
-    }
-}
-
-/// Apply `f` to a top-level object field of the request body, creating (or
-/// replacing a non-object value with) an empty object first.
-fn with_object_field(
-    body: &mut Map<String, Value>,
-    key: &str,
-    f: impl FnOnce(&mut Map<String, Value>),
-) {
-    let slot = body
-        .entry(key.to_string())
-        .or_insert_with(|| Value::Object(Map::new()));
-    if !slot.is_object() {
-        *slot = Value::Object(Map::new());
-    }
-    if let Value::Object(map) = slot {
-        f(map);
-    }
-}
-
-/// Translate chat params to a stateless Responses request body (without `model`).
-fn build_request(params: &ChatCompletionParams, stream: bool) -> Result<Value, CompletionError> {
-    if !matches!(params.n, None | Some(1)) {
-        return Err(bad_request(
-            "n other than 1 is not supported for this model",
-        ));
-    }
-    if params.stop.as_ref().is_some_and(|s| !s.is_empty()) {
-        return Err(bad_request("stop is not supported for this model"));
-    }
-    // The chat route leaves these in `extra`; internal callers use the typed
-    // fields. Check both.
-    let extra = |key: &str| params.extra.get(key).filter(|v| !v.is_null());
-    if params.logprobs == Some(true)
-        || params.top_logprobs.is_some()
-        || extra("logprobs").is_some_and(|v| v != &Value::Bool(false))
-        || extra("top_logprobs").is_some()
-    {
-        return Err(bad_request("logprobs is not supported for this model"));
-    }
-    let text_only = |modalities: &[Value]| modalities == [json!("text")];
-    if params
-        .modalities
-        .as_ref()
-        .is_some_and(|m| m.len() != 1 || m.first().map(String::as_str) != Some("text"))
-        || extra("modalities").is_some_and(|v| !v.as_array().is_some_and(|m| text_only(m)))
-    {
-        return Err(bad_request("modalities is not supported for this model"));
-    }
-
-    let mut body = Map::new();
-
-    // Forward unknown extras verbatim; the typed fields below overwrite any
-    // collision so a client cannot smuggle in `store`, `input`, etc.
-    let mut dropped = 0usize;
-    for (key, value) in &params.extra {
-        if DROPPED_EXTRA_KEYS.contains(&key.as_str()) {
-            dropped += 1;
-        } else if !TRANSLATED_EXTRA_KEYS.contains(&key.as_str()) {
-            body.insert(key.clone(), value.clone());
-        }
-    }
-    if dropped > 0 {
-        tracing::debug!(dropped, "Dropped chat-only params from Responses request");
-    }
-
-    body.insert("input".to_string(), Value::Array(convert_messages(params)?));
-    body.insert("tools".to_string(), Value::Array(convert_tools(params)?));
-    body.insert("store".to_string(), json!(false));
-    body.insert("stream".to_string(), json!(stream));
-
-    match &params.tool_choice {
-        Some(ToolChoice::String(choice)) => {
-            body.insert("tool_choice".to_string(), json!(choice));
-        }
-        Some(ToolChoice::Function { function, .. }) => {
-            body.insert(
-                "tool_choice".to_string(),
-                json!({"type": "function", "name": function.name}),
-            );
-        }
-        None => {}
-    }
-    if let Some(parallel) = params.parallel_tool_calls {
-        body.insert("parallel_tool_calls".to_string(), json!(parallel));
-    }
-    if let Some(temperature) = params.temperature {
-        body.insert("temperature".to_string(), json!(temperature));
-    }
-    if let Some(top_p) = params.top_p {
-        body.insert("top_p".to_string(), json!(top_p));
-    }
-    if let Some(max) = params.max_completion_tokens.or(params.max_tokens) {
-        body.insert("max_output_tokens".to_string(), json!(max));
-    }
-    if let Some(tier) = &params.service_tier {
-        let tier = serde_json::to_value(tier).map_err(|_| bad_request("invalid service_tier"))?;
-        body.insert("service_tier".to_string(), tier);
-    }
-
-    // reasoning: `reasoning_effort` fills `reasoning.effort` unless the
-    // `reasoning` object already has one.
-    if let Some(reasoning) = params.extra.get("reasoning") {
-        let Value::Object(reasoning) = reasoning else {
-            return Err(bad_request("invalid reasoning"));
-        };
-        body.insert("reasoning".to_string(), Value::Object(reasoning.clone()));
-    }
-    if let Some(effort) = params.extra.get("reasoning_effort") {
-        let Value::String(effort) = effort else {
-            return Err(bad_request("invalid reasoning_effort"));
-        };
-        with_object_field(&mut body, "reasoning", |r| {
-            r.entry("effort".to_string())
-                .or_insert_with(|| json!(effort));
-        });
-    }
-    if let Some(verbosity) = params.extra.get("verbosity") {
-        let Value::String(verbosity) = verbosity else {
-            return Err(bad_request("invalid verbosity"));
-        };
-        with_object_field(&mut body, "text", |t| {
-            t.insert("verbosity".to_string(), json!(verbosity));
-        });
-    }
-    if let Some(format) = params.extra.get("response_format") {
-        let format = convert_response_format(format)?;
-        with_object_field(&mut body, "text", |t| {
-            t.insert("format".to_string(), format);
-        });
-    }
-
-    let body = Value::Object(body);
-    // Forwarded extras must not turn this into a stateful request
-    // (`previous_response_id`, `conversation`, `background`).
-    if !crate::responses_raw::is_stateless(&body) {
-        return Err(bad_request(
-            "stateful Responses parameters are not supported on chat completions",
-        ));
-    }
-    Ok(body)
 }
 
 // ---------------------------------------------------------------------------
@@ -479,10 +106,16 @@ fn convert_usage(usage: &Value) -> Result<TokenUsage, CompletionError> {
         Some(total) => total,
         None => prompt.checked_add(completion).ok_or_else(missing)?,
     };
-    let cached = match usage.get("input_tokens_details") {
-        Some(details) => count(details, "cached_tokens")?,
-        None => None,
-    };
+    // Kept whole: billing reads `cached_tokens` and `cache_write_tokens`.
+    let input_details = usage
+        .get("input_tokens_details")
+        .filter(|d| d.is_object())
+        .cloned();
+    if let Some(details) = &input_details {
+        for key in ["cached_tokens", "cache_write_tokens"] {
+            count(details, key)?;
+        }
+    }
     let reasoning = match usage.get("output_tokens_details") {
         Some(details) => count(details, "reasoning_tokens")?,
         None => None,
@@ -491,7 +124,7 @@ fn convert_usage(usage: &Value) -> Result<TokenUsage, CompletionError> {
         prompt_tokens: prompt,
         completion_tokens: completion,
         total_tokens: total,
-        prompt_tokens_details: cached.map(|c| json!({"cached_tokens": c})),
+        prompt_tokens_details: input_details,
         completion_tokens_details: reasoning.map(|r| CompletionTokensDetails {
             reasoning_tokens: Some(r),
             ..Default::default()
@@ -516,7 +149,9 @@ fn finish_reason(resp: &Value, saw_tool_call: bool) -> FinishReason {
             .and_then(|d| d.get("reason"))
             .and_then(Value::as_str)
         {
-            Some("max_output_tokens") => return FinishReason::Length,
+            Some("max_output_tokens" | "reasoning_deadline_exceeded") => {
+                return FinishReason::Length
+            }
             Some("content_filter") => return FinishReason::ContentFilter,
             _ => {}
         }
@@ -564,6 +199,7 @@ fn convert_response(resp: &Value) -> Result<ChatCompletionResponse, CompletionEr
     {
         match item.get("type").and_then(Value::as_str) {
             Some("message") => {
+                let mut item_text = String::new();
                 for part in item
                     .get("content")
                     .and_then(Value::as_array)
@@ -573,7 +209,7 @@ fn convert_response(resp: &Value) -> Result<ChatCompletionResponse, CompletionEr
                     match part.get("type").and_then(Value::as_str) {
                         Some("output_text") => {
                             if let Some(t) = part.get("text").and_then(Value::as_str) {
-                                text.push_str(t);
+                                item_text.push_str(t);
                             }
                         }
                         Some("refusal") => {
@@ -583,6 +219,14 @@ fn convert_response(resp: &Value) -> Result<ChatCompletionResponse, CompletionEr
                         }
                         _ => {}
                     }
+                }
+                // Separate message items (commentary, then the answer) are
+                // kept apart by a blank line.
+                if !item_text.is_empty() {
+                    if !text.is_empty() {
+                        text.push_str(MESSAGE_SEPARATOR);
+                    }
+                    text.push_str(&item_text);
                 }
             }
             Some("function_call") => {
@@ -673,6 +317,10 @@ pub(super) struct ResponsesChatState {
     /// Responses `output_index` -> chat tool-call index.
     tool_indexes: HashMap<u64, i64>,
     saw_tool_call: bool,
+    /// `output_index` of the message item that last streamed text, once any
+    /// text was streamed. A delta without `output_index` counts as the same
+    /// item.
+    text_output_index: Option<Option<u64>>,
 }
 
 pub(super) struct ResponsesChatEventParser;
@@ -720,10 +368,29 @@ impl SSEEventParser for ResponsesChatEventParser {
                 chunk
             }
             "response.output_text.delta" => {
+                Self::context(state)?;
+                let Some(delta) = event
+                    .get("delta")
+                    .and_then(Value::as_str)
+                    .filter(|d| !d.is_empty())
+                else {
+                    return Ok(None);
+                };
+                let output_index = event.get("output_index").and_then(Value::as_u64);
+                let new_item = match state.text_output_index {
+                    None => false,
+                    Some(previous) => {
+                        output_index.is_some() && previous.is_some() && previous != output_index
+                    }
+                };
+                if output_index.is_some() || state.text_output_index.is_none() {
+                    state.text_output_index = Some(output_index);
+                }
                 let ctx = Self::context(state)?;
-                match event.get("delta").and_then(Value::as_str) {
-                    Some(delta) if !delta.is_empty() => ctx.text_chunk(delta.to_string()),
-                    _ => return Ok(None),
+                if new_item {
+                    ctx.text_chunk(format!("{MESSAGE_SEPARATOR}{delta}"))
+                } else {
+                    ctx.text_chunk(delta.to_string())
                 }
             }
             "response.refusal.delta" => {
@@ -792,7 +459,13 @@ impl SSEEventParser for ResponsesChatEventParser {
                         .ok_or_else(|| invalid("missing usage"))?,
                 )?;
                 let reason = finish_reason(resp, state.saw_tool_call);
-                ctx.finish_chunk(Some(reason), usage)
+                let mut chunk = ctx.finish_chunk(Some(reason), usage);
+                // The tier that served the request, which billing uses.
+                chunk.service_tier = resp
+                    .get("service_tier")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                chunk
             }
             "response.failed" => {
                 let resp = event.get("response").unwrap_or(&Value::Null);
@@ -894,17 +567,6 @@ pub(super) async fn chat_completion_stream(
     let parser: ResponsesChatSseParser<_> =
         BufferedSSEParser::new(response.body, ResponsesChatState::default());
     Ok(Box::pin(parser))
-}
-
-/// Whether `config` carries a catalog model name that makes this request route
-/// through Responses. Used by the call sites in the parent module.
-pub(super) fn routes(params: &ChatCompletionParams, config: &BackendConfig, model: &str) -> bool {
-    routes_via_responses(
-        params,
-        &config.base_url,
-        model,
-        config.extra.get(CATALOG_MODEL_NAME_KEY).map(String::as_str),
-    )
 }
 
 #[cfg(test)]

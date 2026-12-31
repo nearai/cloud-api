@@ -222,8 +222,8 @@
         "attestationSupported": false,
         "inputModalities": ["text", "image"],
         "outputModalities": ["text"],
-        "supportedSamplingParameters": ["temperature", "top_p", "frequency_penalty", "presence_penalty", "stop", "seed", "max_tokens", "logit_bias"],
-        "supportedFeatures": ["tools", "json_mode", "structured_outputs", "logprobs", "reasoning"],
+        "supportedSamplingParameters": ["temperature", "top_p", "max_tokens"],
+        "supportedFeatures": ["tools", "json_mode", "structured_outputs", "reasoning"],
         "verifiable": false
       },
       "textPricing": {
@@ -251,8 +251,8 @@
         "attestationSupported": false,
         "inputModalities": ["text", "image"],
         "outputModalities": ["text"],
-        "supportedSamplingParameters": ["temperature", "top_p", "frequency_penalty", "presence_penalty", "stop", "seed", "max_tokens", "logit_bias"],
-        "supportedFeatures": ["tools", "json_mode", "structured_outputs", "logprobs", "reasoning"],
+        "supportedSamplingParameters": ["temperature", "top_p", "max_tokens"],
+        "supportedFeatures": ["tools", "json_mode", "structured_outputs", "reasoning"],
         "verifiable": false
       },
       "textPricing": {
@@ -280,8 +280,8 @@
         "attestationSupported": false,
         "inputModalities": ["text", "image"],
         "outputModalities": ["text"],
-        "supportedSamplingParameters": ["temperature", "top_p", "frequency_penalty", "presence_penalty", "stop", "seed", "max_tokens", "logit_bias"],
-        "supportedFeatures": ["tools", "json_mode", "structured_outputs", "logprobs", "reasoning"],
+        "supportedSamplingParameters": ["temperature", "top_p", "max_tokens"],
+        "supportedFeatures": ["tools", "json_mode", "structured_outputs", "reasoning"],
         "verifiable": false
       },
       "textPricing": {

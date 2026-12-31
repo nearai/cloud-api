@@ -568,12 +568,15 @@ async fn ephemeral_public_collection_preserves_success_at_deadline_in_both_order
         let query =
             ReportQuery::ephemeral("test/model".into(), "ed25519".into(), "aa".repeat(32), None);
 
+        let started = std::time::Instant::now();
         let reports = provider
             .fleet
             .collect_indexed_reports(&parts, &client, &client, &query, None)
             .await
             .unwrap();
 
+        // The collection deadline ends the wait, well before the 2 s grace.
+        assert!(started.elapsed() < Duration::from_millis(1500));
         assert_eq!(reports.len(), 1);
         assert_eq!(
             reports[0]["intel_quote"],
@@ -606,7 +609,10 @@ async fn ephemeral_public_collection_without_success_returns_collection_error() 
         .collect_indexed_reports(&parts, &client, &client, &query, None)
         .await;
 
-    assert!(matches!(result, Err(AttestationError::FetchError(_))));
+    assert!(
+        matches!(&result, Err(AttestationError::FetchError(m)) if m.contains("timed out")),
+        "{result:?}"
+    );
 }
 
 #[tokio::test]

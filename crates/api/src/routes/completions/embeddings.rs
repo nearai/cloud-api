@@ -267,8 +267,6 @@ pub async fn embeddings(
     match app_state
         .completion_service
         .try_embeddings(
-            organization_id,
-            model_id,
             &model_name,
             crate::routes::common::strip_client_engine_control(body),
             extra,
@@ -425,7 +423,7 @@ pub async fn embeddings(
             }
             let (status_code, error_type, message) = match e {
                 services::completions::ports::CompletionError::RateLimitExceeded(msg) => {
-                    tracing::warn!("Concurrent request limit exceeded for embeddings");
+                    tracing::warn!("Provider rate limited embeddings");
                     (StatusCode::TOO_MANY_REQUESTS, "rate_limit_error", msg)
                 }
                 services::completions::ports::CompletionError::ProviderError {

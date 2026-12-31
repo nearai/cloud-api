@@ -166,8 +166,8 @@ mod rerank_response_options_tests {
 ///
 /// Ranks documents by relevance to a query using a reranker model.
 ///
-/// **Concurrent Request Limits:** Each organization has a per-model concurrent request limit (default: 64).
-/// When the limit is reached, new requests will fail with 429 status code. Wait for in-flight requests to complete before retrying.
+/// **Concurrent Request Limits:** A request over the organization's concurrent request limit
+/// fails with 429 status code. Wait for in-flight requests to complete before retrying.
 #[utoipa::path(
     post,
     path = "/v1/rerank",
@@ -292,14 +292,7 @@ pub async fn rerank(
         Err(response) => return response,
     };
 
-    // Call completion service which handles concurrent request limiting
-    // Each organization has a per-model concurrent request limit (default: 64 concurrent requests).
-    // This prevents resource exhaustion and ensures fair usage. Returns 429 if limit exceeded.
-    match app_state
-        .completion_service
-        .try_rerank(organization_id, model_id, &request.model, params)
-        .await
-    {
+    match app_state.completion_service.try_rerank(params).await {
         Ok(mut response) => {
             let mut stored = true;
             if encryption_headers.is_e2ee_v4() {
@@ -438,7 +431,7 @@ pub async fn rerank(
             }
             let (status_code, error_type, message) = match e {
                 services::completions::ports::CompletionError::RateLimitExceeded(msg) => {
-                    tracing::warn!("Concurrent request limit exceeded for rerank");
+                    tracing::warn!("Provider rate limited rerank");
                     (StatusCode::TOO_MANY_REQUESTS, "rate_limit_error", msg)
                 }
                 services::completions::ports::CompletionError::ProviderError {

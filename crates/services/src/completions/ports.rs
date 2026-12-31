@@ -2,32 +2,7 @@ use crate::UserId;
 use async_trait::async_trait;
 use inference_providers::StreamingResult;
 use serde::{Deserialize, Serialize};
-use std::sync::{
-    atomic::{AtomicU32, Ordering},
-    Arc,
-};
 use uuid::Uuid;
-
-/// RAII lease for one organization/model concurrency slot.
-///
-/// Routes that bypass the typed completion request path can hold this guard
-/// until their upstream response body completes or is dropped.
-#[derive(Debug)]
-pub struct ConcurrentRequestGuard {
-    counter: Arc<AtomicU32>,
-}
-
-impl ConcurrentRequestGuard {
-    pub(crate) fn new(counter: Arc<AtomicU32>) -> Self {
-        Self { counter }
-    }
-}
-
-impl Drop for ConcurrentRequestGuard {
-    fn drop(&mut self) {
-        self.counter.fetch_sub(1, Ordering::Release);
-    }
-}
 
 // Domain types defined directly here (following dependency inversion)
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -180,15 +155,6 @@ pub struct ModelCapabilities {
 
 #[async_trait]
 pub trait CompletionServiceTrait: Send + Sync {
-    /// Acquire one organization/model concurrency slot for a direct transport
-    /// route. The returned lease releases the slot when dropped.
-    async fn acquire_concurrent_slot(
-        &self,
-        organization_id: Uuid,
-        model_id: Uuid,
-        model_name: &str,
-    ) -> Result<ConcurrentRequestGuard, CompletionError>;
-
     /// Create a streaming completion
     async fn create_chat_completion_stream(
         &self,
@@ -202,61 +168,38 @@ pub trait CompletionServiceTrait: Send + Sync {
         request: CompletionRequest,
     ) -> Result<inference_providers::ChatCompletionResponseWithBytes, CompletionError>;
 
-    /// Execute an audio transcription request with concurrent request limiting
+    /// Execute an audio transcription request
     async fn audio_transcription(
         &self,
-        organization_id: uuid::Uuid,
-        model_id: uuid::Uuid,
-        model_name: &str,
         params: inference_providers::AudioTranscriptionParams,
         request_hash: String,
     ) -> Result<inference_providers::AudioTranscriptionResponse, CompletionError>;
 
-    /// Execute a rerank request with proper concurrent request limiting.
-    ///
-    /// Each organization has a per-model concurrent request limit (default: 64).
-    /// This method acquires a concurrent slot before calling the inference provider.
-    /// If the limit is exceeded, returns CompletionError::RateLimitExceeded (429 HTTP status).
-    /// Slots are automatically released after the provider call (success or error).
+    /// Execute a rerank request.
     async fn try_rerank(
         &self,
-        organization_id: Uuid,
-        model_id: Uuid,
-        model_name: &str,
         params: inference_providers::RerankParams,
     ) -> Result<inference_providers::RerankResponse, CompletionError>;
 
-    /// Execute an embeddings request as a raw passthrough with concurrent request limiting.
+    /// Execute an embeddings request as a raw passthrough.
     async fn try_embeddings(
         &self,
-        organization_id: Uuid,
-        model_id: Uuid,
         model_name: &str,
         body: bytes::Bytes,
         extra: std::collections::HashMap<String, serde_json::Value>,
     ) -> Result<bytes::Bytes, CompletionError>;
 
-    /// Execute a privacy classification request as a raw passthrough with concurrent request limiting.
+    /// Execute a privacy classification request as a raw passthrough.
     async fn try_privacy_classify(
         &self,
-        organization_id: Uuid,
-        model_id: Uuid,
         model_name: &str,
         body: bytes::Bytes,
         extra: std::collections::HashMap<String, serde_json::Value>,
     ) -> Result<bytes::Bytes, CompletionError>;
 
-    /// Execute a score request with proper concurrent request limiting.
-    ///
-    /// Each organization has a per-model concurrent request limit (default: 64).
-    /// This method acquires a concurrent slot before calling the inference provider.
-    /// If the limit is exceeded, returns CompletionError::RateLimitExceeded (429 HTTP status).
-    /// Slots are automatically released after the provider call (success or error).
+    /// Execute a score request.
     async fn try_score(
         &self,
-        organization_id: Uuid,
-        model_id: Uuid,
-        model_name: &str,
         request_hash: String,
         params: inference_providers::ScoreParams,
     ) -> Result<inference_providers::ScoreResponse, CompletionError>;

@@ -697,24 +697,33 @@ mod tests {
         assert_eq!(parsed.len(), 1, "Expected 1 parsed event");
     }
 
+    /// Packet boundaries are arbitrary: a line split over packets is buffered, and multi-byte
+    /// UTF-8 does not desync the buffer (which once panicked in production).
     #[tokio::test]
-    async fn test_sse_parser_partial_line_buffering() {
-        // Test that partial lines are correctly buffered across packets
-        let packet1 = "data: {\"id\":\"1\",\"object\":\"chat.completion.chunk\",";
-        let packet2 = "\"created\":1234567890,\"model\":\"test\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"},\"finish_reason\":null}]}\n\n";
+    async fn sse_parser_yields_one_chunk_whatever_the_packets_hold() {
+        const HEAD: &str = r#"data: {"id":"1","object":"chat.completion.chunk","#;
+        const TAIL: &str = "\"created\":1234567890,\"model\":\"test\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"},\"finish_reason\":null}]}\n\n";
+        const MULTIBYTE: &str = "data: {\"id\":\"1\",\"object\":\"chat.completion.chunk\",\"created\":1234567890,\"model\":\"test\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"你好世界\"},\"finish_reason\":null}]}\n\n";
+        let rows: [(&str, &[&str]); 2] = [
+            ("line split over two packets", &[HEAD, TAIL]),
+            ("multi-byte characters", &[MULTIBYTE]),
+        ];
+        for (name, packets) in rows {
+            let stream = futures_util::stream::iter(
+                packets
+                    .iter()
+                    .map(|packet| Ok::<_, reqwest::Error>(bytes::Bytes::from(*packet))),
+            );
 
-        let mock_stream = futures_util::stream::iter(vec![
-            Ok::<_, reqwest::Error>(bytes::Bytes::from(packet1)),
-            Ok(bytes::Bytes::from(packet2)),
-        ]);
+            let events: Vec<_> = new_sse_parser(stream, true).collect().await;
 
-        let parser = new_sse_parser(mock_stream, true);
-        let events: Vec<_> = parser.collect().await;
-
-        // 1 data event + 1 blank-line control event
-        assert_eq!(events.len(), 2, "Expected 2 events, got {}", events.len());
-        assert!(events[0].is_ok());
-        assert!(events[0].as_ref().unwrap().chunk.is_some());
+            // 1 data event + 1 blank-line control event
+            assert_eq!(events.len(), 2, "{name}");
+            assert!(
+                events[0].as_ref().is_ok_and(|e| e.chunk.is_some()),
+                "{name}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -777,29 +786,6 @@ mod tests {
         assert!(events[0].is_ok(), "Event should be Ok");
         assert!(events[0].as_ref().unwrap().chunk.is_some());
         assert!(events[1].as_ref().unwrap().chunk.is_none());
-    }
-
-    #[tokio::test]
-    async fn test_sse_parser_multibyte_utf8_no_panic() {
-        // Regression test: the old dual-buffer approach (String + Vec<u8>) panicked
-        // when SSE data contained multi-byte UTF-8 characters, because
-        // String::from_utf8_lossy could change byte counts relative to the raw
-        // bytes buffer, causing an "index out of range for slice" panic.
-        //
-        // This test uses Chinese characters (3 bytes each in UTF-8) to trigger
-        // the length discrepancy that caused the crash in production.
-        let packet = "data: {\"id\":\"1\",\"object\":\"chat.completion.chunk\",\"created\":1234567890,\"model\":\"test\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"你好世界\"},\"finish_reason\":null}]}\n\n";
-
-        let mock_stream =
-            futures_util::stream::iter(vec![Ok::<_, reqwest::Error>(bytes::Bytes::from(packet))]);
-
-        let parser = new_sse_parser(mock_stream, true);
-        let events: Vec<_> = parser.collect().await;
-
-        // 1 data event + 1 blank-line control event
-        assert_eq!(events.len(), 2, "Expected 2 events, got {}", events.len());
-        assert!(events[0].is_ok());
-        assert!(events[0].as_ref().unwrap().chunk.is_some());
     }
 
     #[tokio::test]

@@ -584,18 +584,16 @@ mod tests {
 
     #[tokio::test]
     async fn only_the_flag_decides_a_disconnect() {
-        let error = miss(miss_body(json!({
-            "stop_reason": "client_disconnect",
-            "client_disconnected": false
-        })))
-        .await;
-        assert!(matches!(error, AttestationError::SignatureNotFound(_)));
-    }
-
-    #[tokio::test]
-    async fn a_miss_without_the_flag_is_not_a_disconnect() {
-        let error = miss(miss_body(json!({"stop_reason": "client_disconnect"}))).await;
-        assert!(matches!(error, AttestationError::SignatureNotFound(_)));
+        for extra in [
+            json!({"stop_reason": "client_disconnect"}),
+            json!({"stop_reason": "client_disconnect", "client_disconnected": false}),
+        ] {
+            let error = miss(miss_body(extra.clone())).await;
+            assert!(
+                matches!(error, AttestationError::SignatureNotFound(_)),
+                "{extra}: {error:?}"
+            );
+        }
     }
 
     #[tokio::test]

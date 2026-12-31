@@ -5095,12 +5095,10 @@ mod tests {
         assert!(provider.fleet.index_clients[0].lock().unwrap().is_none());
     }
 
-    /// Fix 2 + security guard: when a verifier always fails AND no fingerprints
-    /// have been pinned yet (Bootstrap state), get_or_verify_index_client must
-    /// return Err — using the fallback_client in Bootstrap state would accept any
-    /// WebPKI cert and silently bypass SPKI attestation in a TEE environment.
+    /// With no pinned fingerprint (never verified, or explicitly blocked) a failed verification
+    /// must be an error: the fallback client would accept any WebPKI certificate.
     #[tokio::test]
-    async fn test_fallback_err_in_bootstrap_state() {
+    async fn failed_verification_without_pins_never_falls_back() {
         use std::sync::Arc;
         struct AlwaysFailVerifier;
         #[async_trait::async_trait]
@@ -5109,36 +5107,43 @@ mod tests {
                 &self,
                 _base_url: &str,
             ) -> Result<reqwest::Client, crate::BackendVerifyError> {
-                Err("simulated attestation timeout".to_string().into())
+                Err("simulated attestation failure".to_string().into())
             }
         }
+        type SetUp = fn(&Provider);
+        let rows: [(&str, SetUp); 2] = [
+            ("bootstrap", |_| {}),
+            ("blocked", Provider::block_connections),
+        ];
 
-        let provider = Provider::new_with_verifier(
-            Config {
-                base_url: "http://localhost".to_string(),
-                api_key: None,
-                completion_timeout_seconds: 30,
-                control_timeout_seconds: 30,
-            },
-            Arc::new(std::sync::RwLock::new(
-                crate::spki_verifier::FingerprintState::Bootstrap,
-            )),
-            Arc::new(AlwaysFailVerifier),
-        );
+        for (name, set_up) in rows {
+            let provider = Provider::new_with_verifier(
+                Config {
+                    base_url: "http://localhost".to_string(),
+                    api_key: None,
+                    completion_timeout_seconds: 30,
+                    control_timeout_seconds: 30,
+                },
+                Arc::new(std::sync::RwLock::new(
+                    crate::spki_verifier::FingerprintState::Bootstrap,
+                )),
+                Arc::new(AlwaysFailVerifier),
+            );
+            set_up(&provider);
+            assert_eq!(provider.pinned_fingerprint_count(), 0, "{name}");
+            assert!(
+                provider.fleet.index_clients[0].lock().unwrap().is_none(),
+                "{name}"
+            );
 
-        // Bucket starts empty and no fingerprints are pinned.
-        assert!(provider.fleet.index_clients[0].lock().unwrap().is_none());
-        assert_eq!(provider.pinned_fingerprint_count(), 0);
+            let result = provider.fleet.get_or_verify_index_client(0).await;
 
-        // All attempts fail in Bootstrap state → must return Err (not fallback).
-        let result = provider.fleet.get_or_verify_index_client(0).await;
-        assert!(
-            result.is_err(),
-            "expected Err in Bootstrap state, got: {result:?}"
-        );
-
-        // Bucket remains empty.
-        assert!(provider.fleet.index_clients[0].lock().unwrap().is_none());
+            assert!(result.is_err(), "{name}: {result:?}");
+            assert!(
+                provider.fleet.index_clients[0].lock().unwrap().is_none(),
+                "{name}"
+            );
+        }
     }
 
     /// Fix 2: when a verifier always fails but at least one fingerprint has already
@@ -5187,51 +5192,6 @@ mod tests {
         assert!(
             provider.fleet.index_clients[0].lock().unwrap().is_none(),
             "fallback should not be stored in bucket"
-        );
-    }
-
-    /// Fix 2 + security guard: in Blocked state (explicit attestation failure),
-    /// `pinned_fingerprint_count()` returns 0, so the code takes the same safe
-    /// path as Bootstrap and returns Err rather than the fallback client.
-    #[tokio::test]
-    async fn test_fallback_err_in_blocked_state() {
-        use std::sync::Arc;
-        struct AlwaysFailVerifier;
-        #[async_trait::async_trait]
-        impl crate::BackendVerifier for AlwaysFailVerifier {
-            async fn create_verified_client(
-                &self,
-                _base_url: &str,
-            ) -> Result<reqwest::Client, crate::BackendVerifyError> {
-                Err("simulated attestation failure".to_string().into())
-            }
-        }
-
-        let provider = Provider::new_with_verifier(
-            Config {
-                base_url: "http://localhost".to_string(),
-                api_key: None,
-                completion_timeout_seconds: 30,
-                control_timeout_seconds: 30,
-            },
-            Arc::new(std::sync::RwLock::new(
-                crate::spki_verifier::FingerprintState::Bootstrap,
-            )),
-            Arc::new(AlwaysFailVerifier),
-        );
-
-        // Transition to Blocked state (attestation explicitly failed).
-        provider.block_connections();
-        assert_eq!(provider.pinned_fingerprint_count(), 0);
-
-        // Bucket starts empty.
-        assert!(provider.fleet.index_clients[0].lock().unwrap().is_none());
-
-        // Blocked state has pinned_count == 0 → same safe path as Bootstrap → Err.
-        let result = provider.fleet.get_or_verify_index_client(0).await;
-        assert!(
-            result.is_err(),
-            "expected Err in Blocked state, got: {result:?}"
         );
     }
 
@@ -7301,36 +7261,25 @@ mod tests {
         })
     }
 
+    /// A 404 is the signing-race signal: the first fetch misses, the retry hits.
     #[tokio::test]
-    async fn get_signature_returns_signature_on_200() {
+    async fn get_signature_fetches_once_and_retries_a_404() {
         use crate::InferenceProvider;
         use std::sync::atomic::Ordering;
-        let (addr, handle, counter) = spawn_signature_mock(vec![200]).await;
-        let provider = mock_provider(addr);
-        let sig = provider
-            .get_signature("chat-1", Some("ecdsa".to_string()))
-            .await
-            .expect("200 should yield a signature");
-        assert_eq!(sig.signing_algo, "ecdsa");
-        assert_eq!(sig.signing_address, "0xabc");
-        assert_eq!(counter.load(Ordering::SeqCst), 1, "exactly one fetch");
-        handle.abort();
-    }
+        for (statuses, fetches) in [(vec![200], 1), (vec![404, 200], 2)] {
+            let (addr, handle, counter) = spawn_signature_mock(statuses).await;
+            let provider = mock_provider(addr);
 
-    #[tokio::test]
-    async fn get_signature_retries_on_404_then_succeeds() {
-        use crate::InferenceProvider;
-        use std::sync::atomic::Ordering;
-        // 404 is the signing-race signal: the first fetch misses, the retry hits.
-        let (addr, handle, counter) = spawn_signature_mock(vec![404, 200]).await;
-        let provider = mock_provider(addr);
-        let sig = provider
-            .get_signature("chat-1", Some("ecdsa".to_string()))
-            .await
-            .expect("404 then 200 should succeed on retry");
-        assert_eq!(sig.signing_algo, "ecdsa");
-        assert_eq!(counter.load(Ordering::SeqCst), 2, "one 404, then a retry");
-        handle.abort();
+            let sig = provider
+                .get_signature("chat-1", Some("ecdsa".to_string()))
+                .await
+                .unwrap_or_else(|e| panic!("{fetches} fetches: {e:?}"));
+
+            assert_eq!(sig.signing_algo, "ecdsa", "{fetches} fetches");
+            assert_eq!(sig.signing_address, "0xabc", "{fetches} fetches");
+            assert_eq!(counter.load(Ordering::SeqCst), fetches);
+            handle.abort();
+        }
     }
 
     #[tokio::test]

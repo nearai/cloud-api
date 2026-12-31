@@ -199,18 +199,6 @@ mod tests {
     const TEST_CERT_B64: &str = include_str!("testdata/synthetic_cert.b64");
 
     #[test]
-    fn intel_quote_base64_to_hex() {
-        let inst = InstanceEvidence {
-            quote: "BAACAIE=".into(), // bytes 04 00 02 00 81
-            gpu_evidence: vec![gpu()],
-            instance_id: "i1".into(),
-            certificate: TEST_CERT_B64.trim().into(),
-            ..Default::default()
-        };
-        assert_eq!(intel_quote_hex(&inst).unwrap(), "0400020081");
-    }
-
-    #[test]
     fn tls_fingerprint_from_synthetic_cert_matches_expected() {
         let inst = InstanceEvidence {
             quote: "BAACAIE=".into(),

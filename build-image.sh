@@ -41,7 +41,6 @@ BUILDER_NAME="cloud-api-buildkit-$$-${RANDOM}"
 docker buildx create --driver-opt image="${BUILDKIT_IMAGE}" --name "${BUILDER_NAME}" >/dev/null
 trap 'docker buildx rm "${BUILDER_NAME}" >/dev/null 2>&1 || true' EXIT
 touch pinned-packages-builder.txt pinned-packages-runtime.txt
-git rev-parse HEAD > .GIT_REV
 # Unique tag so two builds co-located on one daemon cannot collide (and one's
 # `docker rmi` cannot yank an image the other is still reading).
 TEMP_TAG="cloud-api-temp:$(date +%s)-$$-${RANDOM}"
@@ -58,7 +57,6 @@ docker buildx build --builder "${BUILDER_NAME}" --no-cache --platform linux/amd6
 
 if [ "$?" -ne 0 ]; then
     echo "Build failed"
-    rm .GIT_REV
     exit 1
 fi
 
@@ -94,5 +92,3 @@ echo "Package information extracted to pinned-packages-runtime.resolved.txt ($(w
 
 # Clean up the temporary image from Docker daemon
 docker rmi "$TEMP_TAG" 2>/dev/null || true
-
-rm .GIT_REV

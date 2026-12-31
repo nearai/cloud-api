@@ -93,6 +93,7 @@ class Select(unittest.TestCase):
     def test_unmapped_paths_and_empty_diffs_run_everything(self):
         self.assertTrue(packages("Dockerfile")["full"])
         self.assertTrue(packages("crates/not_a_crate/src/lib.rs")["full"])
+        self.assertTrue(packages(".github/scripts/helper.py")["full"])
         self.assertTrue(ac.select([], GRAPH)["full"])
 
     def test_guard_inputs_that_are_not_python_run_everything(self):

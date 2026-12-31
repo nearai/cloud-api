@@ -1619,6 +1619,26 @@ mod tests {
     }
 
     #[test]
+    fn image_hash_outside_enforced_allowlist_is_rejected() {
+        let v = AttestationVerifier::new(HashSet::from([hexb(b"allowlisted-image")]), None, false);
+        let events = vec![
+            runtime_event("os-image-hash", &hexb(b"other-image")),
+            ready(),
+        ];
+        let data = v
+            .verify_rtmr3_and_extract(&event_log_report(&events), &replay_rtmr3(&events))
+            .unwrap();
+        let err = v
+            .check_os_image_hash(data.os_image_hash.as_deref())
+            .unwrap_err();
+        assert!(
+            matches!(&err, AttestationVerificationError::ImageHashMismatch(m)
+                if m.contains("not in allowed list")),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
     fn realistic_prod_ordered_log_passes() {
         let events = vec![
             runtime_event("system-preparing", ""),

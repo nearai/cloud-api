@@ -777,43 +777,6 @@ mod tests {
         assert_eq!(response.response.usage.reasoning_tokens(), Some(25));
     }
 
-    // ==================== URL Building Tests ====================
-
-    #[test]
-    fn test_chat_completion_url() {
-        let base_url = "https://api.openai.com/v1";
-        let url = format!("{}/chat/completions", base_url);
-
-        assert_eq!(url, "https://api.openai.com/v1/chat/completions");
-    }
-
-    #[test]
-    fn test_chat_completion_url_different_providers() {
-        let providers = vec![
-            (
-                "https://api.openai.com/v1",
-                "https://api.openai.com/v1/chat/completions",
-            ),
-            (
-                "https://api.together.xyz/v1",
-                "https://api.together.xyz/v1/chat/completions",
-            ),
-            (
-                "https://api.groq.com/openai/v1",
-                "https://api.groq.com/openai/v1/chat/completions",
-            ),
-            (
-                "https://api.fireworks.ai/inference/v1",
-                "https://api.fireworks.ai/inference/v1/chat/completions",
-            ),
-        ];
-
-        for (base_url, expected) in providers {
-            let url = format!("{}/chat/completions", base_url);
-            assert_eq!(url, expected);
-        }
-    }
-
     // ==================== Backend Type Tests ====================
 
     #[test]
@@ -855,39 +818,6 @@ mod tests {
         let json = serde_json::to_string(&options).unwrap();
         assert!(json.contains("\"include_usage\":true"));
         assert!(json.contains("\"continuous_usage_stats\":true"));
-    }
-
-    // ==================== Image Generation URL Tests ====================
-
-    #[test]
-    fn test_image_generation_url() {
-        let base_url = "https://api.openai.com/v1";
-        let url = format!("{}/images/generations", base_url);
-
-        assert_eq!(url, "https://api.openai.com/v1/images/generations");
-    }
-
-    #[test]
-    fn test_image_generation_url_different_providers() {
-        let providers = vec![
-            (
-                "https://api.openai.com/v1",
-                "https://api.openai.com/v1/images/generations",
-            ),
-            (
-                "https://api.together.xyz/v1",
-                "https://api.together.xyz/v1/images/generations",
-            ),
-            (
-                "https://api.fireworks.ai/inference/v1",
-                "https://api.fireworks.ai/inference/v1/images/generations",
-            ),
-        ];
-
-        for (base_url, expected) in providers {
-            let url = format!("{}/images/generations", base_url);
-            assert_eq!(url, expected);
-        }
     }
 
     #[test]
@@ -972,19 +902,75 @@ mod tests {
         }]
     }
 
-    /// Reproduces the exact failure mode: OpenAI gpt-5.5 with tools +
-    /// `reasoning_effort` is rejected by `/v1/chat/completions`. The strip
-    /// must drop the field so the request succeeds.
+    /// OpenAI proper and Azure reject function tools together with `reasoning_effort` on this
+    /// route. Other providers and tool-less requests keep it; other extras always survive.
     #[test]
-    fn test_strip_reasoning_effort_openai_with_tools() {
-        let mut params = make_chat_params(Some(bash_tool()), Some("low"));
-        normalize_reasoning_effort_for_openai_tools(
-            &mut params,
-            "https://api.openai.com/v1",
-            "gpt-5.5",
-            None,
-        );
-        assert!(!params.extra.contains_key("reasoning_effort"));
+    fn reasoning_effort_is_stripped_only_for_openai_requests_with_tools() {
+        const OPENAI: &str = "https://api.openai.com/v1";
+        // (name, base url, tools, reasoning_effort sent, reasoning_effort forwarded)
+        for (name, base_url, tools, effort, forwarded) in [
+            ("openai", OPENAI, Some(bash_tool()), Some("low"), None),
+            (
+                "azure",
+                "https://my-resource.openai.azure.com",
+                Some(bash_tool()),
+                Some("medium"),
+                None,
+            ),
+            ("no tools", OPENAI, None, Some("low"), Some("low")),
+            (
+                "empty tools",
+                OPENAI,
+                Some(vec![]),
+                Some("low"),
+                Some("low"),
+            ),
+            (
+                "together",
+                "https://api.together.xyz/v1",
+                Some(bash_tool()),
+                Some("low"),
+                Some("low"),
+            ),
+            (
+                "groq",
+                "https://api.groq.com/openai/v1",
+                Some(bash_tool()),
+                Some("low"),
+                Some("low"),
+            ),
+            (
+                "fireworks",
+                "https://api.fireworks.ai/inference/v1",
+                Some(bash_tool()),
+                Some("low"),
+                Some("low"),
+            ),
+            (
+                "anyscale",
+                "https://api.anyscale.com/v1",
+                Some(bash_tool()),
+                Some("low"),
+                Some("low"),
+            ),
+            ("no effort sent", OPENAI, Some(bash_tool()), None, None),
+        ] {
+            let mut params = make_chat_params(tools, effort);
+            params
+                .extra
+                .insert("verbosity".to_string(), serde_json::json!("high"));
+            normalize_reasoning_effort_for_openai_tools(&mut params, base_url, "gpt-5.5", None);
+            assert_eq!(
+                params.extra.get("reasoning_effort"),
+                forwarded.map(serde_json::Value::from).as_ref(),
+                "{name}"
+            );
+            assert_eq!(
+                params.extra.get("verbosity"),
+                Some(&serde_json::json!("high")),
+                "{name}"
+            );
+        }
     }
 
     #[test]
@@ -1118,109 +1104,6 @@ mod tests {
         );
     }
 
-    /// `reasoning_effort` on OpenAI without tools is fine — model still
-    /// honors the effort selector. Don't strip.
-    #[test]
-    fn test_strip_reasoning_effort_openai_no_tools_keeps_field() {
-        let mut params = make_chat_params(None, Some("low"));
-        normalize_reasoning_effort_for_openai_tools(
-            &mut params,
-            "https://api.openai.com/v1",
-            "gpt-5.5",
-            None,
-        );
-        assert_eq!(
-            params.extra.get("reasoning_effort"),
-            Some(&serde_json::Value::String("low".to_string()))
-        );
-    }
-
-    /// Empty tools array is treated as no tools — keep `reasoning_effort`.
-    /// Guards against a client that always sends `tools: []`.
-    #[test]
-    fn test_strip_reasoning_effort_empty_tools_keeps_field() {
-        let mut params = make_chat_params(Some(vec![]), Some("low"));
-        normalize_reasoning_effort_for_openai_tools(
-            &mut params,
-            "https://api.openai.com/v1",
-            "gpt-5.5",
-            None,
-        );
-        assert_eq!(
-            params.extra.get("reasoning_effort"),
-            Some(&serde_json::Value::String("low".to_string()))
-        );
-    }
-
-    /// Non-OpenAI providers (Together, Groq, Fireworks, Anyscale, …) may
-    /// accept the combo. Scope of the workaround is OpenAI proper only.
-    #[test]
-    fn test_strip_reasoning_effort_non_openai_provider_keeps_field() {
-        for base_url in &[
-            "https://api.together.xyz/v1",
-            "https://api.groq.com/openai/v1",
-            "https://api.fireworks.ai/inference/v1",
-            "https://api.anyscale.com/v1",
-        ] {
-            let mut params = make_chat_params(Some(bash_tool()), Some("low"));
-            normalize_reasoning_effort_for_openai_tools(&mut params, base_url, "gpt-5.5", None);
-            assert_eq!(
-                params.extra.get("reasoning_effort"),
-                Some(&serde_json::Value::String("low".to_string())),
-                "should not strip for non-OpenAI provider {}",
-                base_url
-            );
-        }
-    }
-
-    /// Azure OpenAI hosts the same models with the same restriction.
-    #[test]
-    fn test_strip_reasoning_effort_azure_openai_strips() {
-        let mut params = make_chat_params(Some(bash_tool()), Some("medium"));
-        normalize_reasoning_effort_for_openai_tools(
-            &mut params,
-            "https://my-resource.openai.azure.com",
-            "gpt-5.5",
-            None,
-        );
-        assert!(!params.extra.contains_key("reasoning_effort"));
-    }
-
-    /// No `reasoning_effort` in the request → no-op, no log noise.
-    #[test]
-    fn test_strip_reasoning_effort_no_field_present() {
-        let mut params = make_chat_params(Some(bash_tool()), None);
-        normalize_reasoning_effort_for_openai_tools(
-            &mut params,
-            "https://api.openai.com/v1",
-            "gpt-5.5",
-            None,
-        );
-        assert!(!params.extra.contains_key("reasoning_effort"));
-    }
-
-    /// Other extras (e.g. `verbosity`, `parallel_tool_calls`) must survive
-    /// when `reasoning_effort` is stripped.
-    #[test]
-    fn test_strip_reasoning_effort_preserves_other_extras() {
-        let mut params = make_chat_params(Some(bash_tool()), Some("low"));
-        params.extra.insert(
-            "verbosity".to_string(),
-            serde_json::Value::String("high".to_string()),
-        );
-        normalize_reasoning_effort_for_openai_tools(
-            &mut params,
-            "https://api.openai.com/v1",
-            "gpt-5.5",
-            None,
-        );
-        assert!(!params.extra.contains_key("reasoning_effort"));
-        assert_eq!(
-            params.extra.get("verbosity"),
-            Some(&serde_json::Value::String("high".to_string()))
-        );
-    }
-
     // ===== unsupported sampling-param stripping (nearai/cloud-api#697) =====
 
     /// Insert every non-OpenAI sampling knob from the issue into `extra`.
@@ -1241,54 +1124,26 @@ mod tests {
         params
     }
 
-    /// The exact repro from #697: OpenAI proper rejects `top_k`/`min_p`/
-    /// `top_a`/`repetition_penalty`. All four must be stripped before
-    /// forwarding so the request is a 200 with the knobs ignored, not a 400.
+    /// OpenAI proper and Azure reject these knobs with a 400. Other providers, look-alike
+    /// hosts included, often apply them, so they are forwarded there.
     #[test]
-    fn test_strip_sampling_params_openai_strips_all() {
-        let mut params = with_sampling_extras();
-        strip_unsupported_sampling_params(&mut params, "https://api.openai.com/v1", "gpt-4.1");
-        for key in OPENAI_UNSUPPORTED_SAMPLING_PARAMS {
-            assert!(
-                !params.extra.contains_key(*key),
-                "{key} should be stripped for OpenAI upstream"
-            );
-        }
-    }
-
-    /// Azure OpenAI hosts the same models with the same rejection behaviour.
-    #[test]
-    fn test_strip_sampling_params_azure_strips_all() {
-        let mut params = with_sampling_extras();
-        strip_unsupported_sampling_params(
-            &mut params,
-            "https://my-resource.openai.azure.com",
-            "gpt-4.1",
-        );
-        for key in OPENAI_UNSUPPORTED_SAMPLING_PARAMS {
-            assert!(
-                !params.extra.contains_key(*key),
-                "{key} should be stripped for Azure OpenAI upstream"
-            );
-        }
-    }
-
-    /// Other openai-compatible providers (Together, Groq, Fireworks, OpenRouter)
-    /// often accept/apply these knobs — never strip there.
-    #[test]
-    fn test_strip_sampling_params_non_openai_keeps_all() {
-        for base_url in &[
-            "https://api.together.xyz/v1",
-            "https://api.groq.com/openai/v1",
-            "https://api.fireworks.ai/inference/v1",
-            "https://openrouter.ai/api/v1",
+    fn unsupported_sampling_params_are_stripped_only_for_openai_upstreams() {
+        for (base_url, forwarded) in [
+            ("https://api.openai.com/v1", false),
+            ("https://my-resource.openai.azure.com", false),
+            ("https://api.together.xyz/v1", true),
+            ("https://api.groq.com/openai/v1", true),
+            ("https://api.fireworks.ai/inference/v1", true),
+            ("https://openrouter.ai/api/v1", true),
+            ("https://api.openai.com.evil.example/v1", true),
         ] {
             let mut params = with_sampling_extras();
-            strip_unsupported_sampling_params(&mut params, base_url, "some-model");
+            strip_unsupported_sampling_params(&mut params, base_url, "gpt-4.1");
             for key in OPENAI_UNSUPPORTED_SAMPLING_PARAMS {
-                assert!(
+                assert_eq!(
                     params.extra.contains_key(*key),
-                    "{key} must be preserved for non-OpenAI provider {base_url}"
+                    forwarded,
+                    "{key} for {base_url}"
                 );
             }
         }
@@ -1432,24 +1287,6 @@ mod tests {
             params.n = Some(1);
             strip_unsupported_sampling_params(&mut params, base_url, "some-model");
             assert_eq!(params.n, Some(1), "n must be preserved for {base_url}");
-        }
-    }
-
-    /// A look-alike host must keep the sampling knobs (we only strip for the
-    /// genuine OpenAI upstream that rejects them).
-    #[test]
-    fn test_strip_sampling_params_lookalike_host_keeps_all() {
-        let mut params = with_sampling_extras();
-        strip_unsupported_sampling_params(
-            &mut params,
-            "https://api.openai.com.evil.example/v1",
-            "some-model",
-        );
-        for key in OPENAI_UNSUPPORTED_SAMPLING_PARAMS {
-            assert!(
-                params.extra.contains_key(*key),
-                "{key} must be preserved for look-alike host"
-            );
         }
     }
 }

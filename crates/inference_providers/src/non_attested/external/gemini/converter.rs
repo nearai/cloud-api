@@ -2045,104 +2045,46 @@ mod tests {
         assert_eq!(map_finish_reason(None), None);
     }
 
-    // Regression: Google may omit response fields when no usable output is
-    // produced (typically MAX_TOKENS / SAFETY / RECITATION). The strict schema
-    // previously rejected these payloads and surfaced as 502s. The four tests
-    // below cover every shape we have observed or that the reviewer flagged.
-
-    /// Payload captured from `gemini-3-flash-preview`: `content` is `{}`.
+    /// Google omits fields when there is no usable output (MAX_TOKENS, SAFETY, RECITATION).
+    /// Every observed shape must parse; a strict schema turned them into 502s.
     #[test]
-    fn test_parse_response_with_empty_content_on_max_tokens() {
-        let json = r#"{
-            "candidates": [{
-                "content": {},
-                "finishReason": "MAX_TOKENS",
-                "index": 0
-            }],
-            "usageMetadata": {
-                "promptTokenCount": 5,
-                "totalTokenCount": 5
+    fn parse_responses_without_output() {
+        // (content field, finish reason, role of the parsed content)
+        for (content, finish_reason, role) in [
+            (r#""content": {},"#, "MAX_TOKENS", Some("")),
+            (
+                r#""content": {"role": "model"},"#,
+                "MAX_TOKENS",
+                Some("model"),
+            ),
+            ("", "SAFETY", None),
+            (r#""content": null,"#, "SAFETY", None),
+        ] {
+            let json = format!(
+                r#"{{"candidates": [{{{content}"finishReason": "{finish_reason}", "index": 0}}],
+                "usageMetadata": {{"promptTokenCount": 5, "totalTokenCount": 5}}}}"#
+            );
+
+            let response: GeminiResponse = serde_json::from_str(&json).unwrap();
+            let candidate = &response.candidates[0];
+            assert_eq!(
+                candidate.finish_reason.as_deref(),
+                Some(finish_reason),
+                "{json}"
+            );
+            assert_eq!(
+                candidate.content.as_ref().map(|c| c.role.as_str()),
+                role,
+                "{json}"
+            );
+            if let Some(content) = &candidate.content {
+                assert!(content.parts.is_empty(), "{json}");
+                let (text, tool_calls) = extract_response_content(&content.parts);
+                assert!(text.is_none(), "{json}");
+                assert!(tool_calls.is_none(), "{json}");
             }
-        }"#;
-
-        let response: GeminiResponse = serde_json::from_str(json).unwrap();
-        let content = response.candidates[0].content.as_ref().unwrap();
-        assert_eq!(content.role, "");
-        assert!(content.parts.is_empty());
-        let (text, tool_calls) = extract_response_content(&content.parts);
-        assert!(text.is_none());
-        assert!(tool_calls.is_none());
+        }
     }
-
-    /// Payload captured from `gemini-2.5-flash`: `parts` omitted, `role` present.
-    #[test]
-    fn test_parse_response_with_role_only_content_on_max_tokens() {
-        let json = r#"{
-            "candidates": [{
-                "content": {"role": "model"},
-                "finishReason": "MAX_TOKENS",
-                "index": 0
-            }],
-            "usageMetadata": {
-                "promptTokenCount": 5,
-                "totalTokenCount": 5
-            }
-        }"#;
-
-        let response: GeminiResponse = serde_json::from_str(json).unwrap();
-        let content = response.candidates[0].content.as_ref().unwrap();
-        assert_eq!(content.role, "model");
-        assert!(content.parts.is_empty());
-        let (text, tool_calls) = extract_response_content(&content.parts);
-        assert!(text.is_none());
-        assert!(tool_calls.is_none());
-    }
-
-    /// Reviewer-flagged variant: `content` field absent entirely on the
-    /// candidate (observed in safety-blocked responses).
-    #[test]
-    fn test_parse_response_with_missing_content_field() {
-        let json = r#"{
-            "candidates": [{
-                "finishReason": "SAFETY",
-                "index": 0
-            }],
-            "usageMetadata": {
-                "promptTokenCount": 8,
-                "totalTokenCount": 8
-            }
-        }"#;
-
-        let response: GeminiResponse = serde_json::from_str(json).unwrap();
-        assert!(response.candidates[0].content.is_none());
-        assert_eq!(
-            response.candidates[0].finish_reason.as_deref(),
-            Some("SAFETY")
-        );
-    }
-
-    /// `content: null` — the explicit-null form.
-    #[test]
-    fn test_parse_response_with_null_content() {
-        let json = r#"{
-            "candidates": [{
-                "content": null,
-                "finishReason": "SAFETY",
-                "index": 0
-            }],
-            "usageMetadata": {
-                "promptTokenCount": 8,
-                "totalTokenCount": 8
-            }
-        }"#;
-
-        let response: GeminiResponse = serde_json::from_str(json).unwrap();
-        assert!(response.candidates[0].content.is_none());
-    }
-
-    // Usage accounting. Google reports thinking outside `candidatesTokenCount`
-    // and bills it at the output rate, so `completion_tokens` has to carry
-    // both or we pay Google for tokens we never charge for.
 
     fn token_usage(json: serde_json::Value) -> TokenUsage {
         serde_json::from_value::<GeminiUsageMetadata>(json)
@@ -2150,138 +2092,74 @@ mod tests {
             .to_token_usage()
     }
 
-    /// Counts from a `gemini-2.5-pro` response to a short arithmetic prompt:
-    /// 26 visible tokens, 2,706 thinking tokens.
+    /// Google reports thinking outside `candidatesTokenCount` and tool-use prompt tokens
+    /// outside `promptTokenCount`, and bills both. `promptTokenCount` already includes the
+    /// cached part.
     #[test]
-    fn test_usage_counts_thinking_as_completion_tokens() {
-        let usage = token_usage(serde_json::json!({
-            "promptTokenCount": 71,
-            "candidatesTokenCount": 26,
-            "thoughtsTokenCount": 2706,
-            "totalTokenCount": 2803
-        }));
+    fn usage_counts_every_token_google_bills_once() {
+        use serde_json::json;
 
-        assert_eq!(usage.prompt_tokens, 71);
-        assert_eq!(usage.completion_tokens, 26 + 2706);
-        assert_eq!(usage.total_tokens, 2803);
-        assert_eq!(usage.reasoning_tokens(), Some(2706));
-        assert_eq!(usage.cached_tokens(), 0);
-        assert!(usage.prompt_tokens_details.is_none());
-    }
-
-    /// `promptTokenCount` already includes the cached part, so the cached
-    /// count is reported as a subset and never added on top.
-    #[test]
-    fn test_usage_reports_cached_tokens_without_double_counting() {
-        let usage = token_usage(serde_json::json!({
-            "promptTokenCount": 5000,
-            "cachedContentTokenCount": 4096,
-            "candidatesTokenCount": 10,
-            "totalTokenCount": 5010
-        }));
-
-        assert_eq!(usage.prompt_tokens, 5000);
-        assert_eq!(usage.cached_tokens(), 4096);
-        assert_eq!(usage.completion_tokens, 10);
-        assert_eq!(usage.total_tokens, 5010);
-        assert!(usage.completion_tokens_details.is_none());
-    }
-
-    #[test]
-    fn test_usage_with_thinking_and_cache_together() {
-        let usage = token_usage(serde_json::json!({
-            "promptTokenCount": 5000,
-            "cachedContentTokenCount": 4096,
-            "candidatesTokenCount": 10,
-            "thoughtsTokenCount": 300,
-            "totalTokenCount": 5310
-        }));
-
-        assert_eq!(usage.prompt_tokens, 5000);
-        assert_eq!(usage.cached_tokens(), 4096);
-        assert_eq!(usage.completion_tokens, 310);
-        assert_eq!(usage.total_tokens, 5310);
-        assert_eq!(usage.reasoning_tokens(), Some(300));
-    }
-
-    /// A model that neither thinks nor hits the cache: same numbers as
-    /// before, and no detail objects on the wire.
-    #[test]
-    fn test_usage_without_thinking_or_cache_is_unchanged() {
-        let usage = token_usage(serde_json::json!({
-            "promptTokenCount": 10,
-            "candidatesTokenCount": 5,
-            "totalTokenCount": 15
-        }));
-
-        assert_eq!(
-            serde_json::to_value(&usage).unwrap(),
-            serde_json::json!({
-                "prompt_tokens": 10,
-                "completion_tokens": 5,
-                "total_tokens": 15
-            })
-        );
-
-        // Explicit zeros behave like absent fields.
-        let zeros = token_usage(serde_json::json!({
-            "promptTokenCount": 10,
-            "candidatesTokenCount": 5,
-            "thoughtsTokenCount": 0,
-            "cachedContentTokenCount": 0,
-            "totalTokenCount": 15
-        }));
-        assert!(zeros.prompt_tokens_details.is_none());
-        assert!(zeros.completion_tokens_details.is_none());
-    }
-
-    /// Thinking cut off by `MAX_TOKENS` before any visible output: Google
-    /// omits `candidatesTokenCount` but still bills the thoughts.
-    #[test]
-    fn test_usage_bills_thinking_when_no_visible_output() {
-        let usage = token_usage(serde_json::json!({
-            "promptTokenCount": 8,
-            "thoughtsTokenCount": 120,
-            "totalTokenCount": 128
-        }));
-
-        assert_eq!(usage.completion_tokens, 120);
-        assert_eq!(usage.total_tokens, 128);
-        assert_eq!(usage.reasoning_tokens(), Some(120));
-    }
-
-    #[test]
-    fn test_usage_treats_negative_counts_as_zero() {
-        let usage = token_usage(serde_json::json!({
-            "promptTokenCount": -1,
-            "cachedContentTokenCount": -2,
-            "candidatesTokenCount": -3,
-            "thoughtsTokenCount": -4,
-            "toolUsePromptTokenCount": -5
-        }));
-
-        assert_eq!(usage.prompt_tokens, 0);
-        assert_eq!(usage.completion_tokens, 0);
-        assert_eq!(usage.total_tokens, 0);
-        assert!(usage.prompt_tokens_details.is_none());
-        assert!(usage.completion_tokens_details.is_none());
-    }
-
-    /// Tool-use prompt tokens sit outside `promptTokenCount` and are billed
-    /// as input. Counts from Google's URL-context example.
-    #[test]
-    fn test_usage_adds_tool_use_prompt_tokens_to_prompt() {
-        let usage = token_usage(serde_json::json!({
-            "promptTokenCount": 27,
-            "toolUsePromptTokenCount": 10309,
-            "candidatesTokenCount": 45,
-            "thoughtsTokenCount": 31,
-            "totalTokenCount": 10412
-        }));
-
-        assert_eq!(usage.prompt_tokens, 27 + 10309);
-        assert_eq!(usage.completion_tokens, 45 + 31);
-        assert_eq!(usage.total_tokens, 10412);
+        for (name, metadata, expected) in [
+            (
+                "thinking",
+                json!({"promptTokenCount": 71, "candidatesTokenCount": 26,
+                       "thoughtsTokenCount": 2706, "totalTokenCount": 2803}),
+                json!({"prompt_tokens": 71, "completion_tokens": 2732, "total_tokens": 2803,
+                       "completion_tokens_details": {"reasoning_tokens": 2706}}),
+            ),
+            (
+                "cache",
+                json!({"promptTokenCount": 5000, "cachedContentTokenCount": 4096,
+                       "candidatesTokenCount": 10, "totalTokenCount": 5010}),
+                json!({"prompt_tokens": 5000, "completion_tokens": 10, "total_tokens": 5010,
+                       "prompt_tokens_details": {"cached_tokens": 4096}}),
+            ),
+            (
+                "thinking and cache",
+                json!({"promptTokenCount": 5000, "cachedContentTokenCount": 4096,
+                       "candidatesTokenCount": 10, "thoughtsTokenCount": 300,
+                       "totalTokenCount": 5310}),
+                json!({"prompt_tokens": 5000, "completion_tokens": 310, "total_tokens": 5310,
+                       "prompt_tokens_details": {"cached_tokens": 4096},
+                       "completion_tokens_details": {"reasoning_tokens": 300}}),
+            ),
+            (
+                "neither",
+                json!({"promptTokenCount": 10, "candidatesTokenCount": 5, "totalTokenCount": 15}),
+                json!({"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}),
+            ),
+            (
+                "explicit zeros",
+                json!({"promptTokenCount": 10, "candidatesTokenCount": 5, "thoughtsTokenCount": 0,
+                       "cachedContentTokenCount": 0, "totalTokenCount": 15}),
+                json!({"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}),
+            ),
+            // Cut off by MAX_TOKENS while thinking: no `candidatesTokenCount`, still billed.
+            (
+                "thinking with no visible output",
+                json!({"promptTokenCount": 8, "thoughtsTokenCount": 120, "totalTokenCount": 128}),
+                json!({"prompt_tokens": 8, "completion_tokens": 120, "total_tokens": 128,
+                       "completion_tokens_details": {"reasoning_tokens": 120}}),
+            ),
+            (
+                "negative counts",
+                json!({"promptTokenCount": -1, "cachedContentTokenCount": -2,
+                       "candidatesTokenCount": -3, "thoughtsTokenCount": -4,
+                       "toolUsePromptTokenCount": -5}),
+                json!({"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}),
+            ),
+            (
+                "tool-use prompt tokens",
+                json!({"promptTokenCount": 27, "toolUsePromptTokenCount": 10309,
+                       "candidatesTokenCount": 45, "thoughtsTokenCount": 31,
+                       "totalTokenCount": 10412}),
+                json!({"prompt_tokens": 10336, "completion_tokens": 76, "total_tokens": 10412,
+                       "completion_tokens_details": {"reasoning_tokens": 31}}),
+            ),
+        ] {
+            let usage = token_usage(metadata);
+            assert_eq!(serde_json::to_value(&usage).unwrap(), expected, "{name}");
+        }
     }
 
     fn parse_usage(state: &mut GeminiParserState, event: serde_json::Value) -> TokenUsage {

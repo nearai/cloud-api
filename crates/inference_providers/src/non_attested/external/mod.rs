@@ -789,129 +789,86 @@ mod tests {
     // ==================== ProviderConfig Deserialization Tests ====================
 
     #[test]
-    fn test_provider_config_deserialization_openai() {
-        let json = r#"{"backend": "openai_compatible", "base_url": "https://api.openai.com/v1"}"#;
-        let config: ProviderConfig = serde_json::from_str(json).unwrap();
-
-        match config {
-            ProviderConfig::OpenAiCompatible {
-                base_url,
-                organization_id,
-                model_name,
-                ..
-            } => {
-                assert_eq!(base_url, "https://api.openai.com/v1");
-                assert!(organization_id.is_none());
-                assert!(model_name.is_none());
-            }
-            _ => panic!("Expected OpenAiCompatible variant"),
-        }
-    }
-
-    #[test]
-    fn test_provider_config_deserialization_openai_with_org() {
-        let json = r#"{
-            "backend": "openai_compatible",
-            "base_url": "https://api.openai.com/v1",
-            "organization_id": "org-123"
-        }"#;
-        let config: ProviderConfig = serde_json::from_str(json).unwrap();
-
-        match config {
-            ProviderConfig::OpenAiCompatible {
-                base_url,
-                organization_id,
-                model_name,
-                ..
-            } => {
-                assert_eq!(base_url, "https://api.openai.com/v1");
-                assert_eq!(organization_id, Some("org-123".to_string()));
-                assert!(model_name.is_none());
-            }
-            _ => panic!("Expected OpenAiCompatible variant"),
-        }
-    }
-
-    #[test]
-    fn test_provider_config_deserialization_openai_with_model_name() {
-        let json = r#"{
-            "backend": "openai_compatible",
-            "base_url": "https://api.openai.com/v1",
-            "model_name": "gpt-5.2"
-        }"#;
-        let config: ProviderConfig = serde_json::from_str(json).unwrap();
-
-        match config {
-            ProviderConfig::OpenAiCompatible {
-                base_url,
-                organization_id,
-                model_name,
-                ..
-            } => {
-                assert_eq!(base_url, "https://api.openai.com/v1");
-                assert!(organization_id.is_none());
-                assert_eq!(model_name, Some("gpt-5.2".to_string()));
-            }
-            _ => panic!("Expected OpenAiCompatible variant"),
-        }
-    }
-
-    #[test]
-    fn test_provider_config_deserialization_anthropic() {
-        let json = r#"{"backend": "anthropic", "base_url": "https://api.anthropic.com/v1"}"#;
-        let config: ProviderConfig = serde_json::from_str(json).unwrap();
-
-        match config {
-            ProviderConfig::Anthropic {
-                base_url,
-                version,
-                model_name,
-            } => {
-                assert_eq!(base_url, "https://api.anthropic.com/v1");
-                assert_eq!(version, "2023-06-01"); // Default version
-                assert!(model_name.is_none());
-            }
-            _ => panic!("Expected Anthropic variant"),
-        }
-    }
-
-    #[test]
-    fn test_provider_config_deserialization_anthropic_with_version() {
-        let json = r#"{
-            "backend": "anthropic",
-            "base_url": "https://api.anthropic.com/v1",
-            "version": "2024-01-01"
-        }"#;
-        let config: ProviderConfig = serde_json::from_str(json).unwrap();
-
-        match config {
-            ProviderConfig::Anthropic {
-                base_url,
-                version,
-                model_name,
-            } => {
-                assert_eq!(base_url, "https://api.anthropic.com/v1");
-                assert_eq!(version, "2024-01-01");
-                assert!(model_name.is_none());
-            }
-            _ => panic!("Expected Anthropic variant"),
-        }
-    }
-
-    #[test]
-    fn test_provider_config_deserialization_gemini() {
-        let json = r#"{"backend": "gemini", "base_url": "https://generativelanguage.googleapis.com/v1beta"}"#;
-        let config: ProviderConfig = serde_json::from_str(json).unwrap();
-
-        match config {
-            ProviderConfig::Gemini {
-                base_url,
-                model_name,
-            } => {
-                assert_eq!(base_url, "https://generativelanguage.googleapis.com/v1beta");
-                assert!(model_name.is_none());
-            }
-            _ => panic!("Expected Gemini variant"),
+    fn provider_config_deserializes_each_backend() {
+        const OPENAI: &str = "https://api.openai.com/v1";
+        const ANTHROPIC: &str = "https://api.anthropic.com/v1";
+        const GEMINI: &str = "https://generativelanguage.googleapis.com/v1beta";
+        // (backend, config fields after it, base_url, organization or version, model_name)
+        for (backend, fields, url, org_or_version, model) in [
+            ("openai_compatible", "", OPENAI, None, None),
+            (
+                "openai_compatible",
+                r#","organization_id":"org-123""#,
+                OPENAI,
+                Some("org-123"),
+                None,
+            ),
+            (
+                "openai_compatible",
+                r#","model_name":"gpt-5.2""#,
+                OPENAI,
+                None,
+                Some("gpt-5.2"),
+            ),
+            (
+                "openai_compatible",
+                "",
+                "https://api.together.xyz/v1",
+                None,
+                None,
+            ),
+            (
+                "openai_compatible",
+                "",
+                "https://api.groq.com/openai/v1",
+                None,
+                None,
+            ),
+            (
+                "openai_compatible",
+                "",
+                "https://api.fireworks.ai/inference/v1",
+                None,
+                None,
+            ),
+            // The version defaults when absent.
+            ("anthropic", "", ANTHROPIC, Some("2023-06-01"), None),
+            (
+                "anthropic",
+                r#","version":"2024-01-01""#,
+                ANTHROPIC,
+                Some("2024-01-01"),
+                None,
+            ),
+            ("gemini", "", GEMINI, None, None),
+        ] {
+            let json = format!(r#"{{"backend":"{backend}","base_url":"{url}"{fields}}}"#);
+            let config: ProviderConfig = serde_json::from_str(&json).unwrap();
+            let got = match config {
+                ProviderConfig::OpenAiCompatible {
+                    base_url,
+                    organization_id,
+                    model_name,
+                    ..
+                } => ("openai_compatible", base_url, organization_id, model_name),
+                ProviderConfig::Anthropic {
+                    base_url,
+                    version,
+                    model_name,
+                } => ("anthropic", base_url, Some(version), model_name),
+                ProviderConfig::Gemini {
+                    base_url,
+                    model_name,
+                } => ("gemini", base_url, None, model_name),
+                other => panic!("{json}: unexpected {other:?}"),
+            };
+            let want = (
+                backend,
+                url.to_string(),
+                org_or_version.map(str::to_string),
+                model.map(str::to_string),
+            );
+            assert_eq!(got, want, "{json}");
         }
     }
 
@@ -931,134 +888,81 @@ mod tests {
 
     // ==================== ExternalProvider Creation Tests ====================
 
+    /// A `model_name` in the provider config is what the provider is sent; the catalog name is
+    /// kept for capability decisions on the OpenAI-compatible backend.
     #[test]
-    fn test_create_external_provider_openai() {
-        let config = ExternalProviderConfig {
-            model_name: "gpt-4".to_string(),
-            provider_config: ProviderConfig::OpenAiCompatible {
+    fn create_external_provider_uses_the_config_model_name_when_set() {
+        let openai = |organization_id: Option<&str>, model_name: Option<&str>| {
+            ProviderConfig::OpenAiCompatible {
                 base_url: "https://api.openai.com/v1".to_string(),
-                organization_id: Some("org-123".to_string()),
+                organization_id: organization_id.map(str::to_string),
                 enforced_request_body: None,
-                model_name: None,
+                model_name: model_name.map(str::to_string),
                 extra_request_body: None,
-            },
-            api_key: "sk-test-key".to_string(),
-            timeout_seconds: 60,
+            }
         };
-
-        let provider = ExternalProvider::new(config);
-
-        assert_eq!(provider.model_name(), "gpt-4");
-        assert_eq!(provider.backend_type(), "openai_compatible");
-    }
-
-    #[test]
-    fn test_create_external_provider_openai_with_model_name_override() {
-        // Test that model_name in provider config overrides the database model name
-        let config = ExternalProviderConfig {
-            model_name: "openai/gpt-5.2".to_string(), // Our internal model ID
-            provider_config: ProviderConfig::OpenAiCompatible {
-                base_url: "https://api.openai.com/v1".to_string(),
-                organization_id: None,
-                enforced_request_body: None,
-                model_name: Some("gpt-5.2".to_string()), // What OpenAI expects
-                extra_request_body: None,
-            },
-            api_key: "sk-test-key".to_string(),
-            timeout_seconds: 60,
+        let anthropic = |model_name: Option<&str>| ProviderConfig::Anthropic {
+            base_url: "https://api.anthropic.com/v1".to_string(),
+            version: "2024-01-01".to_string(),
+            model_name: model_name.map(str::to_string),
         };
-
-        let provider = ExternalProvider::new(config);
-
-        // The provider should use the config model_name, not the database model name
-        assert_eq!(provider.model_name(), "gpt-5.2");
-        assert_eq!(provider.backend_type(), "openai_compatible");
-        assert_eq!(
-            provider
-                .config
-                .extra
-                .get(openai_compatible::CATALOG_MODEL_NAME_KEY)
-                .map(String::as_str),
-            Some("openai/gpt-5.2")
-        );
-    }
-
-    #[test]
-    fn test_create_external_provider_anthropic() {
-        let config = ExternalProviderConfig {
-            model_name: "claude-3-opus-20240229".to_string(),
-            provider_config: ProviderConfig::Anthropic {
-                base_url: "https://api.anthropic.com/v1".to_string(),
-                version: "2024-01-01".to_string(),
-                model_name: None,
-            },
-            api_key: "sk-ant-test".to_string(),
-            timeout_seconds: 120,
+        let gemini = |model_name: Option<&str>| ProviderConfig::Gemini {
+            base_url: "https://generativelanguage.googleapis.com/v1beta".to_string(),
+            model_name: model_name.map(str::to_string),
         };
+        // (catalog model, provider config, model sent, backend)
+        for (catalog, provider_config, sent, backend) in [
+            (
+                "gpt-4",
+                openai(Some("org-123"), None),
+                "gpt-4",
+                "openai_compatible",
+            ),
+            (
+                "openai/gpt-5.2",
+                openai(None, Some("gpt-5.2")),
+                "gpt-5.2",
+                "openai_compatible",
+            ),
+            (
+                "claude-3-opus-20240229",
+                anthropic(None),
+                "claude-3-opus-20240229",
+                "anthropic",
+            ),
+            (
+                "anthropic/claude-3-opus",
+                anthropic(Some("claude-3-opus-20240229")),
+                "claude-3-opus-20240229",
+                "anthropic",
+            ),
+            ("gemini-1.5-pro", gemini(None), "gemini-1.5-pro", "gemini"),
+            (
+                "google/gemini-1.5-pro",
+                gemini(Some("gemini-1.5-pro")),
+                "gemini-1.5-pro",
+                "gemini",
+            ),
+        ] {
+            let provider = ExternalProvider::new(ExternalProviderConfig {
+                model_name: catalog.to_string(),
+                provider_config,
+                api_key: "test-key".to_string(),
+                timeout_seconds: 60,
+            });
 
-        let provider = ExternalProvider::new(config);
-
-        assert_eq!(provider.model_name(), "claude-3-opus-20240229");
-        assert_eq!(provider.backend_type(), "anthropic");
-    }
-
-    #[test]
-    fn test_create_external_provider_anthropic_with_model_name_override() {
-        // Test that model_name in provider config overrides the database model name
-        let config = ExternalProviderConfig {
-            model_name: "anthropic/claude-3-opus".to_string(), // Our internal model ID
-            provider_config: ProviderConfig::Anthropic {
-                base_url: "https://api.anthropic.com/v1".to_string(),
-                version: "2024-01-01".to_string(),
-                model_name: Some("claude-3-opus-20240229".to_string()), // What Anthropic expects
-            },
-            api_key: "sk-ant-test".to_string(),
-            timeout_seconds: 120,
-        };
-
-        let provider = ExternalProvider::new(config);
-
-        // The provider should use the config model_name, not the database model name
-        assert_eq!(provider.model_name(), "claude-3-opus-20240229");
-        assert_eq!(provider.backend_type(), "anthropic");
-    }
-
-    #[test]
-    fn test_create_external_provider_gemini() {
-        let config = ExternalProviderConfig {
-            model_name: "gemini-1.5-pro".to_string(),
-            provider_config: ProviderConfig::Gemini {
-                base_url: "https://generativelanguage.googleapis.com/v1beta".to_string(),
-                model_name: None,
-            },
-            api_key: "AIza-test".to_string(),
-            timeout_seconds: 90,
-        };
-
-        let provider = ExternalProvider::new(config);
-
-        assert_eq!(provider.model_name(), "gemini-1.5-pro");
-        assert_eq!(provider.backend_type(), "gemini");
-    }
-
-    #[test]
-    fn test_create_external_provider_gemini_with_model_name_override() {
-        // Test that model_name in provider config overrides the database model name
-        let config = ExternalProviderConfig {
-            model_name: "google/gemini-1.5-pro".to_string(), // Our internal model ID
-            provider_config: ProviderConfig::Gemini {
-                base_url: "https://generativelanguage.googleapis.com/v1beta".to_string(),
-                model_name: Some("gemini-1.5-pro".to_string()), // What Google expects
-            },
-            api_key: "AIza-test".to_string(),
-            timeout_seconds: 90,
-        };
-
-        let provider = ExternalProvider::new(config);
-
-        // The provider should use the config model_name, not the database model name
-        assert_eq!(provider.model_name(), "gemini-1.5-pro");
-        assert_eq!(provider.backend_type(), "gemini");
+            assert_eq!(provider.model_name(), sent, "{catalog}");
+            assert_eq!(provider.backend_type(), backend, "{catalog}");
+            assert_eq!(
+                provider
+                    .config
+                    .extra
+                    .get(openai_compatible::CATALOG_MODEL_NAME_KEY)
+                    .map(String::as_str),
+                (backend == "openai_compatible").then_some(catalog),
+                "{catalog}"
+            );
+        }
     }
 
     // ==================== InferenceProvider Trait Tests ====================
@@ -1220,46 +1124,6 @@ mod tests {
     }
 
     // ==================== Various Provider Configs ====================
-
-    #[test]
-    fn test_provider_config_together_ai() {
-        let json = r#"{"backend": "openai_compatible", "base_url": "https://api.together.xyz/v1"}"#;
-        let config: ProviderConfig = serde_json::from_str(json).unwrap();
-
-        match config {
-            ProviderConfig::OpenAiCompatible { base_url, .. } => {
-                assert_eq!(base_url, "https://api.together.xyz/v1");
-            }
-            _ => panic!("Expected OpenAiCompatible variant"),
-        }
-    }
-
-    #[test]
-    fn test_provider_config_groq() {
-        let json =
-            r#"{"backend": "openai_compatible", "base_url": "https://api.groq.com/openai/v1"}"#;
-        let config: ProviderConfig = serde_json::from_str(json).unwrap();
-
-        match config {
-            ProviderConfig::OpenAiCompatible { base_url, .. } => {
-                assert_eq!(base_url, "https://api.groq.com/openai/v1");
-            }
-            _ => panic!("Expected OpenAiCompatible variant"),
-        }
-    }
-
-    #[test]
-    fn test_provider_config_fireworks() {
-        let json = r#"{"backend": "openai_compatible", "base_url": "https://api.fireworks.ai/inference/v1"}"#;
-        let config: ProviderConfig = serde_json::from_str(json).unwrap();
-
-        match config {
-            ProviderConfig::OpenAiCompatible { base_url, .. } => {
-                assert_eq!(base_url, "https://api.fireworks.ai/inference/v1");
-            }
-            _ => panic!("Expected OpenAiCompatible variant"),
-        }
-    }
 
     #[test]
     fn test_provider_config_extra_request_body_deserialization() {

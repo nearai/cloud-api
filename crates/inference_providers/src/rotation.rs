@@ -179,14 +179,6 @@ mod tests {
     }
 
     #[test]
-    fn split_basic() {
-        let p = parts("https://glm-5-1.completions.near.ai");
-        assert_eq!(p.host, "glm-5-1.completions.near.ai");
-        assert_eq!(p.canonical_label, "glm-5-1");
-        assert_eq!(p.base, "completions.near.ai");
-    }
-
-    #[test]
     fn split_canonical_with_internal_dashes() {
         let p = parts("https://qwen35-122b.completions.near.ai");
         assert_eq!(p.canonical_label, "qwen35-122b");

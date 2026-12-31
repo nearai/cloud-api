@@ -226,47 +226,33 @@ async fn data_done_without_space_still_terminates() {
 }
 
 #[tokio::test]
-async fn unknown_lines_are_never_forwarded() {
+async fn unknown_and_bare_cr_lines_are_rejected_and_never_forwarded() {
     for line in [
         format!("{LEAKY}\n\n"),
         format!("Event: {LEAKY}\n\n"),
         format!("bare text {LEAKY}\n\n"),
-    ] {
-        let out = map_raw_sse(&line).await;
-        assert!(out.iter().any(|r| r.is_err()), "not rejected: {line}");
-        for ev in out.iter().flatten() {
-            let raw = String::from_utf8_lossy(&ev.raw_bytes);
-            assert!(!raw.contains("SECRET"), "unknown line forwarded: {raw}");
-        }
-    }
-}
-
-#[tokio::test]
-async fn blank_and_comment_lines_still_pass_through() {
-    let out = map_raw_sse(": keepalive\n\n").await;
-    assert!(!out.is_empty() && out.iter().all(|r| r.is_ok()));
-}
-
-#[tokio::test]
-async fn comment_with_embedded_cr_is_rejected() {
-    for raw in [
         format!(": x\rdata:{LEAKY}\n\n"),
         ": x\r\rdata: y\n\n".to_string(),
         format!("data: [DONE]\rdata:{LEAKY}\n\n"),
     ] {
-        let out = map_raw_sse(&raw).await;
-        assert!(out.iter().any(|r| r.is_err()), "CR line not rejected");
+        let out = map_raw_sse(&line).await;
+        assert!(out.iter().any(|r| r.is_err()), "not rejected: {line:?}");
         for ev in out.iter().flatten() {
-            let b = String::from_utf8_lossy(&ev.raw_bytes);
-            assert!(!b.contains("SECRET") && !b.contains('\r'), "forwarded: {b}");
+            let raw = String::from_utf8_lossy(&ev.raw_bytes);
+            assert!(
+                !raw.contains("SECRET") && !raw.contains('\r'),
+                "forwarded: {raw:?}"
+            );
         }
     }
 }
 
 #[tokio::test]
-async fn comment_with_crlf_terminator_still_passes() {
-    let out = map_raw_sse(": keepalive\r\n\r\n").await;
-    assert!(!out.is_empty() && out.iter().all(|r| r.is_ok()));
+async fn comment_lines_pass_through_with_either_terminator() {
+    for line in [": keepalive\n\n", ": keepalive\r\n\r\n"] {
+        let out = map_raw_sse(line).await;
+        assert!(!out.is_empty() && out.iter().all(|r| r.is_ok()), "{line:?}");
+    }
 }
 
 #[tokio::test]

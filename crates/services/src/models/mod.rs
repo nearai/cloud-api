@@ -711,20 +711,28 @@ mod tests {
         assert!(result.is_empty());
     }
 
+    /// A positive limit the backend reports replaces the catalog's; a non-positive one does not.
     #[tokio::test]
-    async fn get_models_with_pricing_uses_backend_context_and_output_when_positive() {
+    async fn get_models_with_pricing_uses_only_positive_backend_limits() {
         let model_name = "test/model";
-        let service = service_with_backend_models(
-            StaticModelsRepository::with_active_models(vec![test_catalog_model(model_name)]),
-            model_name,
-            vec![provider_model(model_name, Some(32_768), Some(4_096))],
-        )
-        .await;
+        // (backend output limit, published output limit)
+        for (reported, published) in [(4_096, 4_096), (-1, 1024)] {
+            let service = service_with_backend_models(
+                StaticModelsRepository::with_active_models(vec![test_catalog_model(model_name)]),
+                model_name,
+                vec![provider_model(model_name, Some(32_768), Some(reported))],
+            )
+            .await;
 
-        let models = service.get_models_with_pricing().await.unwrap();
+            let models = service.get_models_with_pricing().await.unwrap();
 
-        assert_eq!(models[0].context_length, 32_768);
-        assert_eq!(models[0].max_output_length, Some(4_096));
+            assert_eq!(models[0].context_length, 32_768, "output {reported}");
+            assert_eq!(
+                models[0].max_output_length,
+                Some(published),
+                "output {reported}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -758,21 +766,6 @@ mod tests {
         let models = service.get_models_with_pricing().await.unwrap();
 
         assert_eq!(models[0].max_output_length, Some(4_096));
-    }
-
-    #[tokio::test]
-    async fn get_models_with_pricing_ignores_zero_and_negative_backend_output() {
-        let model_name = "test/model";
-        let service = service_with_backend_models(
-            StaticModelsRepository::with_active_models(vec![test_catalog_model(model_name)]),
-            model_name,
-            vec![provider_model(model_name, Some(32_768), Some(-1))],
-        )
-        .await;
-
-        let models = service.get_models_with_pricing().await.unwrap();
-
-        assert_eq!(models[0].max_output_length, Some(1024));
     }
 
     #[tokio::test]

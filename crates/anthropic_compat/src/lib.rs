@@ -1043,59 +1043,45 @@ mod tests {
         assert_eq!(plain, cached);
     }
 
+    /// Only the newest four breakpoints are kept, and a request-level `cache_control` takes
+    /// one of the four slots.
     #[test]
-    fn keeps_only_four_newest_cache_breakpoints() {
-        let content = (0..6)
-            .map(|index| {
-                json!({
-                    "type":"text",
-                    "text":index.to_string(),
-                    "cache_control":{"type":"ephemeral"}
+    fn keeps_the_newest_cache_breakpoints_within_four_slots() {
+        // (marked blocks, request-level cache_control, oldest blocks that lose their mark)
+        for (blocks, automatic, dropped) in [(6, false, 2), (4, true, 1)] {
+            let content = (0..blocks)
+                .map(|index| {
+                    json!({
+                        "type":"text",
+                        "text":index.to_string(),
+                        "cache_control":{"type":"ephemeral"}
+                    })
                 })
-            })
-            .collect::<Vec<_>>();
-        let converted = convert(json!({
-            "model":"m",
-            "messages":[{"role":"user","content":content}]
-        }));
-        let blocks = converted.body["messages"][0]["content"].as_array().unwrap();
-        assert!(blocks[0].get("cache_control").is_none());
-        assert!(blocks[1].get("cache_control").is_none());
-        assert_eq!(
-            blocks
-                .iter()
-                .filter(|block| block.get("cache_control").is_some())
-                .count(),
-            4
-        );
-    }
+                .collect::<Vec<_>>();
+            let mut request = json!({
+                "model":"m",
+                "messages":[{"role":"user","content":content}]
+            });
+            if automatic {
+                request["cache_control"] = json!({"type":"ephemeral"});
+            }
 
-    #[test]
-    fn automatic_cache_control_uses_one_of_the_four_breakpoint_slots() {
-        let content = (0..4)
-            .map(|index| {
-                json!({
-                    "type":"text",
-                    "text":index.to_string(),
-                    "cache_control":{"type":"ephemeral"}
-                })
-            })
-            .collect::<Vec<_>>();
-        let converted = convert(json!({
-            "model":"m",
-            "cache_control":{"type":"ephemeral"},
-            "messages":[{"role":"user","content":content}]
-        }));
-        let blocks = converted.body["messages"][0]["content"].as_array().unwrap();
-        assert!(blocks[0].get("cache_control").is_none());
-        assert_eq!(
-            blocks
+            let converted = convert(request);
+
+            let marked: Vec<bool> = converted.body["messages"][0]["content"]
+                .as_array()
+                .unwrap()
                 .iter()
-                .filter(|block| block.get("cache_control").is_some())
-                .count(),
-            3
-        );
-        assert_eq!(converted.body["cache_control"]["type"], "ephemeral");
+                .map(|block| block.get("cache_control").is_some())
+                .collect();
+            let newest: Vec<bool> = (0..blocks).map(|index| index >= dropped).collect();
+            assert_eq!(marked, newest, "{blocks} blocks");
+            assert_eq!(
+                converted.body["cache_control"]["type"].as_str(),
+                automatic.then_some("ephemeral"),
+                "{blocks} blocks"
+            );
+        }
     }
 
     #[test]

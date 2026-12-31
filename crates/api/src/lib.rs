@@ -1478,23 +1478,25 @@ mod tests {
         );
     }
 
+    /// The signature route needs an API key (nearai/infra#193). The attestation report serves
+    /// anonymous callers and reads a key when one is sent, as its middleware does.
     #[test]
-    fn test_openapi_attestation_report_api_key_is_optional() {
-        // /v1/attestation/report serves anonymous callers and reads an API key
-        // when one is sent. The OpenAPI contract must match the runtime
-        // auth middleware.
+    fn openapi_declares_the_api_key_security_of_the_attestation_routes() {
         let spec = serde_json::to_value(ApiDoc::openapi()).unwrap();
-        let report_get = &spec["paths"]["/v1/attestation/report"]["get"];
-
-        assert!(
-            report_get.is_object(),
-            "missing OpenAPI operation: GET /v1/attestation/report"
-        );
-        assert_eq!(
-            report_get["security"],
-            serde_json::json!([{}, { "api_key": [] }]),
-            "/v1/attestation/report must declare api_key security as optional"
-        );
+        for (path, security) in [
+            (
+                "/v1/signature/{chat_id}",
+                serde_json::json!([{ "api_key": [] }]),
+            ),
+            (
+                "/v1/attestation/report",
+                serde_json::json!([{}, { "api_key": [] }]),
+            ),
+        ] {
+            let get = &spec["paths"][path]["get"];
+            assert!(get.is_object(), "missing OpenAPI operation: GET {path}");
+            assert_eq!(get["security"], security, "{path}");
+        }
     }
 
     #[test]
@@ -1560,23 +1562,6 @@ mod tests {
                 "typed Responses input schema must advertise {supported_item}"
             );
         }
-    }
-
-    #[test]
-    fn test_openapi_signature_requires_api_key() {
-        // nearai/infra#193: /v1/signature/{chat_id} stays API-key-protected.
-        let spec = serde_json::to_value(ApiDoc::openapi()).unwrap();
-        let signature_get = &spec["paths"]["/v1/signature/{chat_id}"]["get"];
-
-        assert!(
-            signature_get.is_object(),
-            "missing OpenAPI operation: GET /v1/signature/{{chat_id}}"
-        );
-        assert_eq!(
-            signature_get["security"],
-            serde_json::json!([{ "api_key": [] }]),
-            "/v1/signature/{{chat_id}} must require api_key security"
-        );
     }
 
     /// Example of how to set up the application for E2E testing
@@ -1768,89 +1753,30 @@ mod tests {
             .layer(cache_control_layer("public, max-age=30"))
     }
 
+    /// Errors must not be cacheable, or an intermediary pins the failure (or a model that was
+    /// added seconds later stays "missing"). A header the handler set wins.
     #[tokio::test]
-    async fn cache_control_set_on_2xx() {
-        let app = cache_test_app();
-        let res = app
-            .oneshot(
-                HttpRequest::builder()
-                    .uri("/ok")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(res.status(), StatusCode::OK);
-        assert_eq!(
-            res.headers()
-                .get(CACHE_CONTROL)
-                .map(|v| v.to_str().unwrap()),
-            Some("public, max-age=30"),
-        );
-    }
+    async fn cache_control_is_added_only_to_successes_that_lack_it() {
+        for (path, status, header) in [
+            ("/ok", StatusCode::OK, Some("public, max-age=30")),
+            ("/ok-with-header", StatusCode::OK, Some("private, no-store")),
+            ("/err500", StatusCode::INTERNAL_SERVER_ERROR, None),
+            ("/err404", StatusCode::NOT_FOUND, None),
+        ] {
+            let request = HttpRequest::builder()
+                .uri(path)
+                .body(Body::empty())
+                .unwrap();
+            let res = cache_test_app().oneshot(request).await.unwrap();
 
-    #[tokio::test]
-    async fn cache_control_not_overridden_when_handler_sets_it() {
-        let app = cache_test_app();
-        let res = app
-            .oneshot(
-                HttpRequest::builder()
-                    .uri("/ok-with-header")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(res.status(), StatusCode::OK);
-        assert_eq!(
-            res.headers()
-                .get(CACHE_CONTROL)
-                .map(|v| v.to_str().unwrap()),
-            Some("private, no-store"),
-        );
-    }
-
-    #[tokio::test]
-    async fn cache_control_not_set_on_5xx() {
-        // The key bug-fix invariant: a 500 must NOT carry a cacheable
-        // Cache-Control header, or intermediaries may pin the failure.
-        let app = cache_test_app();
-        let res = app
-            .oneshot(
-                HttpRequest::builder()
-                    .uri("/err500")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
-        assert!(
-            res.headers().get(CACHE_CONTROL).is_none(),
-            "Cache-Control must not be set on 5xx responses, got: {:?}",
-            res.headers().get(CACHE_CONTROL),
-        );
-    }
-
-    #[tokio::test]
-    async fn cache_control_not_set_on_4xx() {
-        // Same risk for transient 404s — admin adds a model 5s later, we must
-        // not be serving "missing" from cache for 30s.
-        let app = cache_test_app();
-        let res = app
-            .oneshot(
-                HttpRequest::builder()
-                    .uri("/err404")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(res.status(), StatusCode::NOT_FOUND);
-        assert!(
-            res.headers().get(CACHE_CONTROL).is_none(),
-            "Cache-Control must not be set on 4xx responses, got: {:?}",
-            res.headers().get(CACHE_CONTROL),
-        );
+            assert_eq!(res.status(), status, "{path}");
+            assert_eq!(
+                res.headers()
+                    .get(CACHE_CONTROL)
+                    .map(|v| v.to_str().unwrap()),
+                header,
+                "{path}"
+            );
+        }
     }
 }

@@ -623,24 +623,22 @@ mod tests {
     }
 
     #[test]
-    fn otlp_traces_reject_invalid_enabled_value() {
+    fn otlp_traces_reject_invalid_values_naming_the_variable() {
         let _env = TelemetryEnvGuard::new();
-        clear_trace_env();
-        for raw in ["yes", "on", "2", ""] {
-            std::env::set_var("TELEMETRY_TRACES_ENABLED", raw);
-            let error = OtlpConfig::from_env().unwrap_err();
-            assert!(error.contains("TELEMETRY_TRACES_ENABLED"));
-        }
-    }
-
-    #[test]
-    fn otlp_traces_reject_invalid_sample_ratio() {
-        let _env = TelemetryEnvGuard::new();
-        clear_trace_env();
-        for raw in ["-0.1", "1.5", "abc", "NaN", "inf", ""] {
-            std::env::set_var("TELEMETRY_TRACES_SAMPLE_RATIO", raw);
-            let error = OtlpConfig::from_env().unwrap_err();
-            assert!(error.contains("TELEMETRY_TRACES_SAMPLE_RATIO"));
+        let rows: [(&str, &[&str]); 2] = [
+            ("TELEMETRY_TRACES_ENABLED", &["yes", "on", "2", ""]),
+            (
+                "TELEMETRY_TRACES_SAMPLE_RATIO",
+                &["-0.1", "1.5", "abc", "NaN", "inf", ""],
+            ),
+        ];
+        for (variable, values) in rows {
+            clear_trace_env();
+            for raw in values {
+                std::env::set_var(variable, raw);
+                let error = OtlpConfig::from_env().unwrap_err();
+                assert!(error.contains(variable), "{variable}={raw:?}: {error}");
+            }
         }
     }
 

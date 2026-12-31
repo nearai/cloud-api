@@ -71,47 +71,34 @@ fn gpu_nonce_uses_decoded_nonce_bytes_not_base64_text() -> TestResult {
 }
 
 #[test]
-fn fails_closed_on_missing_token_evidence() {
-    // Given: GPU evidence missing the token evidence bytes.
+fn fails_closed_on_a_missing_gpu_evidence_field() {
     let runtime_data = runtime_data();
     let gateway = gateway_quote(&runtime_data);
-    let payload = json!({"gpu_nonce": gpu_nonce(), "arch": "HOPPER", "evidence_list": [{"certificate": "Y2VydA=="}]});
-    let mut evidence = Map::new();
-    evidence.insert(
-        "nvidia_payload".to_string(),
-        Value::String(payload.to_string()),
-    );
+    for (payload, missing) in [
+        (
+            json!({"gpu_nonce": gpu_nonce(), "arch": "HOPPER",
+                   "evidence_list": [{"certificate": "Y2VydA=="}]}),
+            "nvgpu.evidence_list.evidence",
+        ),
+        (
+            json!({"gpu_nonce": gpu_nonce(),
+                   "evidence_list": [{"certificate": "Y2VydA==", "evidence": "ZXZpZGVuY2U="}]}),
+            "nvgpu.arch",
+        ),
+    ] {
+        let mut evidence = Map::new();
+        evidence.insert(
+            "nvidia_payload".to_string(),
+            Value::String(payload.to_string()),
+        );
 
-    // When: the model mapper parses the GPU evidence list.
-    let error = model_request(&gateway, &[evidence]).expect_err("missing evidence must fail");
+        let error = model_request(&gateway, &[evidence]).expect_err(missing);
 
-    // Then: the error identifies the missing evidence item.
-    assert!(matches!(
-        error,
-        ItaEvidenceError::MissingField("nvgpu.evidence_list.evidence")
-    ));
-}
-
-#[test]
-fn fails_closed_on_missing_gpu_arch() {
-    // Given: GPU evidence without an architecture.
-    let runtime_data = runtime_data();
-    let gateway = gateway_quote(&runtime_data);
-    let payload = json!({"gpu_nonce": gpu_nonce(), "evidence_list": [{"certificate": "Y2VydA==", "evidence": "ZXZpZGVuY2U="}]});
-    let mut evidence = Map::new();
-    evidence.insert(
-        "nvidia_payload".to_string(),
-        Value::String(payload.to_string()),
-    );
-
-    // When: the model mapper parses the GPU evidence.
-    let error = model_request(&gateway, &[evidence]).expect_err("missing GPU arch must fail");
-
-    // Then: the error identifies the missing arch.
-    assert!(matches!(
-        error,
-        ItaEvidenceError::MissingField("nvgpu.arch")
-    ));
+        assert!(
+            matches!(error, ItaEvidenceError::MissingField(field) if field == missing),
+            "{missing}: {error:?}"
+        );
+    }
 }
 
 #[test]
@@ -258,45 +245,37 @@ fn pins_canonical_pem_output_to_a_literal_expectation() -> TestResult {
     Ok(())
 }
 
+/// A chain with no complete PEM block fails closed instead of forwarding unverifiable bytes
+/// to ITA.
 #[test]
-fn fails_closed_on_cert_chain_without_pem_blocks() {
-    // Given: a base64 certificate value that decodes to no PEM block at all.
+fn fails_closed_on_a_cert_chain_without_a_complete_pem_block() {
     let runtime_data = runtime_data();
     let gateway = gateway_quote(&runtime_data);
-    let evidence = vec![model_evidence_with_certificate(
-        "HOPPER",
-        &gpu_nonce(),
-        "Y2VydA==",
-    )];
+    for (name, certificate) in [
+        ("no PEM block at all", "Y2VydA==".to_string()),
+        (
+            "BEGIN without END",
+            STANDARD.encode("-----BEGIN CERTIFICATE-----\nAAAA\n"),
+        ),
+    ] {
+        let evidence = vec![model_evidence_with_certificate(
+            "HOPPER",
+            &gpu_nonce(),
+            &certificate,
+        )];
 
-    // When: the model mapper normalizes the certificate chain.
-    let error = model_request(&gateway, &evidence).expect_err("non-PEM chain must fail");
+        let error = model_request(&gateway, &evidence).expect_err(name);
 
-    // Then: the request fails closed instead of forwarding unverifiable bytes to ITA.
-    assert!(matches!(
-        error,
-        ItaEvidenceError::InvalidPemChain {
-            field: "nvgpu.evidence_list.certificate"
-        }
-    ));
-}
-
-#[test]
-fn fails_closed_on_unterminated_pem_block() {
-    // Given: a chain whose BEGIN marker has no matching END marker.
-    let runtime_data = runtime_data();
-    let gateway = gateway_quote(&runtime_data);
-    let evidence = vec![model_evidence_with_certificate(
-        "HOPPER",
-        &gpu_nonce(),
-        &STANDARD.encode("-----BEGIN CERTIFICATE-----\nAAAA\n"),
-    )];
-
-    // When: the model mapper normalizes the certificate chain.
-    let error = model_request(&gateway, &evidence).expect_err("unterminated block must fail");
-
-    // Then: the truncated chain is rejected.
-    assert!(matches!(error, ItaEvidenceError::InvalidPemChain { .. }));
+        assert!(
+            matches!(
+                error,
+                ItaEvidenceError::InvalidPemChain {
+                    field: "nvgpu.evidence_list.certificate"
+                }
+            ),
+            "{name}: {error:?}"
+        );
+    }
 }
 
 #[test]

@@ -881,19 +881,13 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_encryption_version_valid() {
-        let mut headers = HeaderMap::new();
-        headers.insert("x-encryption-version", "2".parse().unwrap());
-        let result = validate_encryption_headers(&headers).unwrap();
-        assert_eq!(result.encryption_version, Some("2".to_string()));
-    }
-
-    #[test]
-    fn test_validate_encryption_version_v1() {
-        let mut headers = HeaderMap::new();
-        headers.insert("x-encryption-version", "1".parse().unwrap());
-        let result = validate_encryption_headers(&headers).unwrap();
-        assert_eq!(result.encryption_version, Some("1".to_string()));
+    fn validate_encryption_headers_accepts_both_versions() {
+        for version in ["1", "2"] {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-encryption-version", version.parse().unwrap());
+            let result = validate_encryption_headers(&headers).unwrap();
+            assert_eq!(result.encryption_version.as_deref(), Some(version));
+        }
     }
 
     #[test]

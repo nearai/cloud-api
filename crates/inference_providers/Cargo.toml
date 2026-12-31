@@ -15,7 +15,7 @@ anthropic_compat = { path = "../anthropic_compat" }
 async-trait = "0.1"
 base64 = "0.23"
 bytes = "1.11"
-jiff = { version = "0.2.46", default-features = false, features = ["std", "serde"] }
+jiff = { version = "1.1.1", default-features = false, features = ["std", "serde"] }
 uuid = { version = "1", features = ["v4"] }
 futures-core = "0.3"
 http = "1"

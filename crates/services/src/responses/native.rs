@@ -1,7 +1,7 @@
 //! Native stateless Responses orchestration, accounting and stream lifecycle.
 use crate::{
     attestation::ports::AttestationServiceTrait,
-    completions::{ports::ConcurrentRequestGuard, CompletionServiceTrait},
+    completions::CompletionServiceTrait,
     inference_provider_pool::InferenceProviderPool,
     models::{ModelWithPricing, ModelsError, ModelsServiceTrait},
     usage::{
@@ -63,7 +63,6 @@ pub struct NativeResponsesContext {
 #[derive(Debug)]
 pub enum NativeResponsesError {
     InvalidRequest(&'static str),
-    RateLimited,
     AdmissionRejected(u16),
     Provider(&'static str),
     Internal(&'static str),
@@ -146,16 +145,6 @@ impl NativeResponsesService {
             .ok_or(NativeResponsesError::Internal("Usage was not admitted"))?;
         // Computed once from the request as sent upstream, before the body moves.
         let input_estimate = crate::inference_provider_pool::body_input_tokens(&body);
-        let guard = self
-            .completion_service
-            .acquire_concurrent_slot(context.organization_id, model.id, &model.model_name)
-            .await
-            .map_err(|e| match e {
-                crate::completions::ports::CompletionError::RateLimitExceeded(_) => {
-                    NativeResponsesError::RateLimited
-                }
-                _ => NativeResponsesError::Internal("Failed to enforce concurrency limit"),
-            })?;
         // Scheduling priority is internal NEAR metadata, not an OpenAI parameter.
         // Match the external Chat transport's client-priority stripping policy.
         if let Some(fields) = body.as_object_mut() {
@@ -202,7 +191,7 @@ impl NativeResponsesService {
             caller: None,
             request_id: None,
         };
-        account(upstream, stream, billing, guard).await
+        account(upstream, stream, billing).await
     }
 }
 
@@ -576,7 +565,6 @@ async fn account(
     mut upstream: ResponsesRawResponse,
     stream: bool,
     mut billing: Billing,
-    guard: ConcurrentRequestGuard,
 ) -> Result<NativeResponse, NativeResponsesError> {
     billing.caller = crate::caller_credential::current_caller_credential();
     billing.request_id = crate::request_id::current_request_id();
@@ -589,7 +577,7 @@ async fn account(
     }
     let runtime = tokio::runtime::Handle::current();
     if stream {
-        upstream.body = Box::pin(UsageStream::new(upstream.body, billing, guard, runtime));
+        upstream.body = Box::pin(UsageStream::new(upstream.body, billing, runtime));
         return Ok(NativeResponse {
             upstream,
             inference_id,
@@ -602,8 +590,6 @@ async fn account(
                 .map_err(|_| NativeResponsesError::Provider("OpenAI response was interrupted"))?,
         );
     }
-    // The provider call is over; the usage write does not hold the slot.
-    drop(guard);
     let mut usage = Usage::default();
     if serde_json::from_slice::<Value>(&bytes)
         .ok()
@@ -758,23 +744,16 @@ struct UsageStream {
     digest: Sha256,
     /// Taken exactly once: by the terminal write, or by an abandoned stream.
     billing: Option<Billing>,
-    guard: Option<ConcurrentRequestGuard>,
     runtime: tokio::runtime::Handle,
     state: StreamState,
 }
 impl UsageStream {
-    fn new(
-        inner: ResponsesRawBody,
-        billing: Billing,
-        guard: ConcurrentRequestGuard,
-        runtime: tokio::runtime::Handle,
-    ) -> Self {
+    fn new(inner: ResponsesRawBody, billing: Billing, runtime: tokio::runtime::Handle) -> Self {
         Self {
             inner,
             parser: EventUsage::default(),
             digest: Sha256::new(),
             billing: Some(billing),
-            guard: Some(guard),
             runtime,
             state: StreamState::Streaming,
         }
@@ -785,7 +764,6 @@ impl UsageStream {
     /// client is waiting for the verdict.
     fn abandon(&mut self, reason: StopReason) {
         self.state = StreamState::Done;
-        self.guard.take();
         if let Some(billing) = self.billing.take() {
             let usage = settle(
                 std::mem::take(&mut self.parser),
@@ -799,7 +777,7 @@ impl UsageStream {
     /// The client is gone before any terminal event: keep reading the upstream
     /// stream on a detached task, output discarded, so the provider's usage is
     /// known. It ends at the terminal event, upstream end or error, or after
-    /// `DISCONNECT_DRAIN_BOUND`. The concurrency slot is held until then.
+    /// `DISCONNECT_DRAIN_BOUND`.
     fn detach_drain(&mut self) {
         self.state = StreamState::Done;
         let Some(billing) = self.billing.take() else {
@@ -808,7 +786,6 @@ impl UsageStream {
         let mut inner: ResponsesRawBody = Box::pin(futures_util::stream::empty());
         std::mem::swap(&mut inner, &mut self.inner);
         let mut parser = std::mem::take(&mut self.parser);
-        let guard = self.guard.take();
         let runtime = self.runtime.clone();
         drop(self.runtime.spawn(crate::detached::track(async move {
             let mut released = Vec::new();
@@ -831,9 +808,8 @@ impl UsageStream {
                 }
             })
             .await;
-            // Stop the provider call and free the slot before recording.
+            // Stop the provider call before recording.
             drop(inner);
-            drop(guard);
             let usage = settle(parser, billing.input_estimate, ended.is_err());
             let _ = billing.spawn(&runtime, usage, StopReason::ClientDisconnect, None);
         })));
@@ -852,7 +828,6 @@ impl UsageStream {
         }
         held.append(&mut self.parser.pending);
         let held = Bytes::from(held);
-        self.guard.take();
         let Some(billing) = self.billing.take() else {
             self.state = StreamState::Done;
             return Some(Err(CompletionError::InvalidResponse(

@@ -57,11 +57,11 @@ before `message_stop`. Provider errors do not trigger output estimation.
 
 An `openai/` model on `/v1/responses` reports usage only in the terminal
 event. The provider's usage is billed when it arrives. When the client leaves
-before that event, the stream moves, with its concurrency slot and upstream
+before that event, the stream moves, with its upstream
 connection, to a tracked background task that keeps reading and discards the
 output. It ends at the terminal event, at the end of the upstream stream or
-an upstream error, or after 5 seconds. The slot and the upstream connection
-are released when it ends. Usage seen is billed exactly, with stop reason
+an upstream error, or after 5 seconds. The upstream connection
+is released when it ends. Usage seen is billed exactly, with stop reason
 `client_disconnect` and no stored signature.
 
 When no usage was seen, a stream that had started (an event carrying a

@@ -241,16 +241,9 @@ pub async fn audio_transcriptions(
         Err(response) => return response,
     };
 
-    // Call completion service which handles concurrent request limiting
     let result = app_state
         .completion_service
-        .audio_transcription(
-            organization_id,
-            model_id,
-            &model_name,
-            params,
-            body_hash.hash.clone(),
-        )
+        .audio_transcription(params, body_hash.hash.clone())
         .await;
     match result {
         Ok(response) => {

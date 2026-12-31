@@ -267,8 +267,6 @@ pub async fn embeddings(
     match app_state
         .completion_service
         .try_embeddings(
-            organization_id,
-            model_id,
             &model_name,
             crate::routes::common::strip_client_engine_control(body),
             extra,

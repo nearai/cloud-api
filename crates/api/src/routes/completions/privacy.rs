@@ -153,7 +153,6 @@ const MAX_REASONABLE_PRIVACY_TOKENS: i32 = 1_000_000;
 async fn settle_privacy_usage(
     app_state: &AppState,
     api_key: &AuthenticatedApiKey,
-    model_id: Uuid,
     model_name: &str,
     endpoint: PrivacyEndpoint,
     token_sum: i64,
@@ -218,26 +217,20 @@ async fn settle_privacy_usage(
 
     billing::require_positive_units(token_count)?;
 
-    let api_key_id = match Uuid::parse_str(&api_key.api_key_id) {
-        Ok(id) => id,
-        Err(_) => {
-            tracing::error!("Invalid API key ID for usage tracking");
-            return Err((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                ResponseJson(ErrorResponse::new(
-                    "Failed to record usage".to_string(),
-                    "server_error".to_string(),
-                )),
-            )
-                .into_response());
-        }
-    };
+    if Uuid::parse_str(&api_key.api_key_id).is_err() {
+        tracing::error!("Invalid API key ID for usage tracking");
+        return Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            ResponseJson(ErrorResponse::new(
+                "Failed to record usage".to_string(),
+                "server_error".to_string(),
+            )),
+        )
+            .into_response());
+    }
 
     let usage_request = services::usage::RecordUsageServiceRequest {
         organization_id,
-        workspace_id: api_key.workspace_id,
-        api_key_id,
-        model_id,
         input_tokens: token_count,
         output_tokens: 0,
         cache_read_tokens: 0,
@@ -358,7 +351,7 @@ pub async fn privacy_classify(
         model_name, api_key.organization_id, api_key.workspace_id
     );
 
-    let model = match app_state
+    match app_state
         .models_service
         .get_model_by_name(
             &model_name,
@@ -366,7 +359,7 @@ pub async fn privacy_classify(
         )
         .await
     {
-        Ok(model) => model,
+        Ok(_) => {}
         Err(services::models::ModelsError::NotFound(_)) => {
             return (
                 StatusCode::NOT_FOUND,
@@ -388,8 +381,7 @@ pub async fn privacy_classify(
             )
                 .into_response();
         }
-    };
-    let model_id = model.id;
+    }
     let organization_id = api_key.organization_id;
 
     let encryption_headers = match crate::routes::common::validate_encryption_headers_with_policy(
@@ -439,7 +431,6 @@ pub async fn privacy_classify(
             signatures::finalize(
                 app_state,
                 api_key,
-                model_id,
                 model_name,
                 PrivacyEndpoint::Classify,
                 token_sum_i64,
@@ -627,7 +618,7 @@ pub async fn privacy_redact(
         texts.len()
     );
 
-    let model = match app_state
+    match app_state
         .models_service
         .get_model_by_name(
             &model_name,
@@ -635,7 +626,7 @@ pub async fn privacy_redact(
         )
         .await
     {
-        Ok(model) => model,
+        Ok(_) => {}
         Err(services::models::ModelsError::NotFound(_)) => {
             return (
                 StatusCode::NOT_FOUND,
@@ -657,8 +648,7 @@ pub async fn privacy_redact(
             )
                 .into_response();
         }
-    };
-    let model_id = model.id;
+    }
     let organization_id = api_key.organization_id;
 
     let encryption_headers = match crate::routes::common::validate_encryption_headers_with_policy(
@@ -812,7 +802,6 @@ pub async fn privacy_redact(
     signatures::finalize(
         app_state,
         api_key,
-        model_id,
         model_name,
         PrivacyEndpoint::Redact,
         token_sum_i64,

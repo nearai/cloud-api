@@ -1140,10 +1140,8 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
             }
         });
 
-        // Record usage with model UUID
+        // Record usage
         // Note: TTFT doesn't apply to non-streaming (you get all tokens at once)
-        let workspace_id = request.workspace_id;
-        let model_id = model.id;
         let input_tokens = response_with_bytes.response.usage.prompt_tokens;
         let output_tokens = response_with_bytes.response.usage.completion_tokens;
         let cache_read_tokens = response_with_bytes.response.usage.cached_tokens();
@@ -1197,12 +1195,7 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
                 stop_reason: Some(stop_reason),
                 provider_attribution,
                 ..RecordUsageServiceRequest::base(
-                    crate::usage::BillingIdentity {
-                        organization_id,
-                        workspace_id,
-                        api_key_id,
-                        model_id,
-                    },
+                    organization_id,
                     crate::usage::ports::InferenceType::ChatCompletion,
                 )
             },

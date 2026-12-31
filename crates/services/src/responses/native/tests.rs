@@ -402,8 +402,6 @@ fn billing(usage: &std::rc::Rc<ScriptedUsage>, inference_type: InferenceType) ->
         request_hash: "synthetic-request-hash".into(),
         organization_id: crate::usage_sink::test_support::ORG,
         workspace_id: Uuid::new_v4(),
-        api_key_id: Uuid::new_v4(),
-        model_id: Uuid::new_v4(),
         model_name: SYNTHETIC_MODEL.into(),
         inference_type,
         attribution: ProviderAttribution::default(),

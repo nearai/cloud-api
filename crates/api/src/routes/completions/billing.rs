@@ -12,10 +12,10 @@ use uuid::Uuid;
 /// treated as a provider bug and capped.
 pub(super) const MAX_REASONABLE_TOKENS: i32 = 1_000_000;
 
-/// Parse the authenticated key's id for a usage record. A malformed id fails
-/// the request instead of serving it unbilled.
-pub(super) fn billing_api_key_id(api_key: &AuthenticatedApiKey) -> Result<Uuid, Box<Response>> {
-    Uuid::parse_str(&api_key.api_key_id).map_err(|_| {
+/// Check the authenticated key's id before usage is recorded. A malformed id
+/// fails the request instead of serving it unbilled.
+pub(super) fn check_billing_api_key_id(api_key: &AuthenticatedApiKey) -> Result<(), Box<Response>> {
+    Uuid::parse_str(&api_key.api_key_id).map(drop).map_err(|_| {
         tracing::error!("Invalid API key ID for usage tracking");
         (
             StatusCode::INTERNAL_SERVER_ERROR,

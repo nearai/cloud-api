@@ -368,9 +368,6 @@ async fn reject_if_aliased_with_force(
 
 struct ImageUsageRecord<'a> {
     organization_id: Uuid,
-    workspace_id: Uuid,
-    api_key_id: Uuid,
-    model_id: Uuid,
     provider_request_id: &'a str,
     image_count: i32,
     provider_attribution: services::usage::ProviderAttribution,
@@ -387,12 +384,7 @@ fn build_image_usage_request(
         image_count: Some(record.image_count),
         provider_attribution: record.provider_attribution,
         ..services::usage::RecordUsageServiceRequest::base(
-            services::usage::BillingIdentity {
-                organization_id: record.organization_id,
-                workspace_id: record.workspace_id,
-                api_key_id: record.api_key_id,
-                model_id: record.model_id,
-            },
+            record.organization_id,
             record.inference_type,
         )
     }

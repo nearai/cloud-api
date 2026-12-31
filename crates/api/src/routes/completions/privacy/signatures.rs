@@ -47,7 +47,6 @@ pub(super) struct PrivacyResponse {
 pub(super) async fn finalize(
     state: AppState,
     api_key: AuthenticatedApiKey,
-    model_id: Uuid,
     model_name: String,
     endpoint: PrivacyEndpoint,
     tokens: i64,
@@ -63,7 +62,6 @@ pub(super) async fn finalize(
             if let Err(response) = settle_privacy_usage(
                 &state,
                 &api_key,
-                model_id,
                 &model_name,
                 endpoint,
                 tokens,

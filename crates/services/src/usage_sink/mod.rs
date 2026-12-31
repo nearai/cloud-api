@@ -40,7 +40,7 @@ pub use record::{
 pub use recorder::{
     defer_usage, execute, plan, record, record_classify_companion, Plan, UsageDeferral,
 };
-pub use reports::{publish_report, ReportError};
+pub use reports::{publish_report, ReportError, ReportIdentity};
 pub use request::{
     admitted_route, attempt_timeout_ms, current_request_usage, for_other_model, log_missing_ticket,
     mark_dispatched, note_served_chat, note_served_chat_of, require_ticket, sent_to, ticket,

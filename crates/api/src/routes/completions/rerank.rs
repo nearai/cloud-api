@@ -261,7 +261,6 @@ pub async fn rerank(
                 .into_response();
         }
     };
-    let model_id = model.id;
     if encryption_headers.is_e2ee_v4() {
         if let Err(err) = crate::routes::common::require_attestation_for_v4(
             model.attestation_supported,
@@ -327,7 +326,6 @@ pub async fn rerank(
             // Record usage for rerank SYNCHRONOUSLY to ensure billing accuracy
             // This is critical for revenue tracking and must complete before returning response
             let organization_id = api_key.organization_id;
-            let workspace_id = api_key.workspace_id;
             let token_count = response
                 .usage
                 .as_ref()
@@ -351,11 +349,10 @@ pub async fn rerank(
                 Err(response) => return response,
             };
 
-            // Parse API key ID to UUID
-            let api_key_id = match billing::billing_api_key_id(&api_key) {
-                Ok(id) => id,
-                Err(response) => return *response,
-            };
+            // Check the API key ID before recording usage
+            if let Err(response) = billing::check_billing_api_key_id(&api_key) {
+                return *response;
+            }
 
             let inference_id = usage_ticket.request_id();
             let usage_request = services::usage::RecordUsageServiceRequest {
@@ -363,12 +360,7 @@ pub async fn rerank(
                 inference_id: Some(inference_id),
                 stop_reason: Some(services::usage::StopReason::Completed),
                 ..services::usage::RecordUsageServiceRequest::base(
-                    services::usage::BillingIdentity {
-                        organization_id,
-                        workspace_id,
-                        api_key_id,
-                        model_id,
-                    },
+                    organization_id,
                     services::usage::ports::InferenceType::Rerank,
                 )
             };

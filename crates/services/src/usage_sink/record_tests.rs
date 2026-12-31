@@ -353,20 +353,8 @@ fn a_record_outside_the_manifest_is_not_built() {
 
 #[test]
 fn meters_follow_the_ledger_reading_of_each_kind_of_work() {
-    use crate::usage::{
-        BillingIdentity, CacheWriteBilling, InferenceType, RecordUsageServiceRequest,
-    };
-    let base = |kind| {
-        RecordUsageServiceRequest::base(
-            BillingIdentity {
-                organization_id: ORG,
-                workspace_id: ORG,
-                api_key_id: KEY,
-                model_id: ORG,
-            },
-            kind,
-        )
-    };
+    use crate::usage::{CacheWriteBilling, InferenceType, RecordUsageServiceRequest};
+    let base = |kind| RecordUsageServiceRequest::base(ORG, kind);
     let line = |meter, qty, unit| MeterLine { meter, qty, unit };
     let at = now();
     // Text: cache reads and writes are subsets of the input count.
@@ -446,7 +434,7 @@ fn meters_follow_the_ledger_reading_of_each_kind_of_work() {
 
 #[test]
 fn no_provider_text_or_id_reaches_a_record() {
-    use crate::usage::{BillingIdentity, InferenceType, RecordUsageServiceRequest};
+    use crate::usage::{InferenceType, RecordUsageServiceRequest};
     const MARKER: &str = "ZDRCANARYrecordmarker";
     let request = RecordUsageServiceRequest {
         input_tokens: 5,
@@ -454,15 +442,7 @@ fn no_provider_text_or_id_reaches_a_record() {
         provider_request_id: Some(format!("chatcmpl-{MARKER}")),
         provider_service_tier: Some(MARKER.into()),
         stop_reason: Some(crate::usage::StopReason::Other(MARKER.into())),
-        ..RecordUsageServiceRequest::base(
-            BillingIdentity {
-                organization_id: ORG,
-                workspace_id: ORG,
-                api_key_id: KEY,
-                model_id: ORG,
-            },
-            InferenceType::ChatCompletion,
-        )
+        ..RecordUsageServiceRequest::base(ORG, InferenceType::ChatCompletion)
     };
     let usage = AttemptUsage::from_request(&request, "org/model", now());
     let facts = facts(1, 0, Tier::Headroom);

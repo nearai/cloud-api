@@ -10,7 +10,7 @@ use uuid::Uuid;
 use super::test_support::{facts, install_sink, test_config, usage_of, ORG};
 use super::*;
 use crate::metrics::capturing::CapturingMetricsService;
-use crate::usage::{BillingIdentity, InferenceType, RecordUsageServiceRequest};
+use crate::usage::{InferenceType, RecordUsageServiceRequest};
 
 fn lookup(pairs: Vec<(&'static str, String)>) -> impl Fn(&str) -> Option<String> {
     move |name| {
@@ -245,15 +245,7 @@ fn chat_request(org: Uuid) -> RecordUsageServiceRequest {
     RecordUsageServiceRequest {
         input_tokens: 10,
         output_tokens: 4,
-        ..RecordUsageServiceRequest::base(
-            BillingIdentity {
-                organization_id: org,
-                workspace_id: Uuid::new_v4(),
-                api_key_id: Uuid::new_v4(),
-                model_id: Uuid::new_v4(),
-            },
-            InferenceType::ChatCompletionStream,
-        )
+        ..RecordUsageServiceRequest::base(org, InferenceType::ChatCompletionStream)
     }
 }
 

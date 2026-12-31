@@ -1,0 +1,3837 @@
+use super::*;
+use crate::{models::TopProviderInfo, ChatCompletionChunk, StreamChunk};
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+fn control_event(raw: &'static str) -> SSEEvent {
+    SSEEvent {
+        raw_bytes: bytes::Bytes::from_static(raw.as_bytes()),
+        chunk: None,
+        raw_passthrough: true,
+    }
+}
+
+fn data_event() -> SSEEvent {
+    SSEEvent {
+        raw_bytes: bytes::Bytes::from_static(b"data: {}\n"),
+        chunk: Some(StreamChunk::Chat(ChatCompletionChunk {
+            id: "chat-1".to_string(),
+            object: "chat.completion.chunk".to_string(),
+            created: 0,
+            model: "test".to_string(),
+            choices: vec![],
+            usage: None,
+            service_tier: None,
+            prompt_token_ids: None,
+            system_fingerprint: None,
+            modality: None,
+            v4_frame_kind: None,
+            extra: Default::default(),
+        })),
+        raw_passthrough: true,
+    }
+}
+
+/// A leading control event (keepalive comment) must not mask a
+/// first-payload in-stream error frame: rotation classification has to
+/// skip past chunk-less events, and the skipped events must be
+/// re-attached so the byte stream stays exact (issue #701).
+#[tokio::test]
+async fn peek_first_payload_status_skips_leading_control_events() {
+    let items: Vec<Result<SSEEvent, CompletionError>> = vec![
+        Ok(control_event(": keepalive\n")),
+        Ok(control_event("\n")),
+        Err(CompletionError::HttpError {
+            status_code: 503,
+            message: "queue full".to_string(),
+            is_external: false,
+        }),
+    ];
+    let stream: StreamingResult = Box::pin(futures_util::stream::iter(items));
+    let (status, stream) = Fleet::peek_first_payload_status(stream).await;
+    assert_eq!(
+        status,
+        Some(503),
+        "Control events must not mask a retryable first-payload error"
+    );
+
+    // The consumed control events must still come out of the returned
+    // stream, in order, before the error.
+    let replayed: Vec<Result<SSEEvent, CompletionError>> =
+        futures_util::StreamExt::collect(stream).await;
+    assert_eq!(replayed.len(), 3);
+    assert_eq!(
+        replayed[0].as_ref().unwrap().raw_bytes.as_ref(),
+        b": keepalive\n"
+    );
+    assert_eq!(replayed[1].as_ref().unwrap().raw_bytes.as_ref(), b"\n");
+    assert!(matches!(
+        replayed[2],
+        Err(CompletionError::HttpError {
+            status_code: 503,
+            ..
+        })
+    ));
+}
+
+fn audio_transcription_params() -> AudioTranscriptionParams {
+    AudioTranscriptionParams {
+        model: "openai/whisper-large-v3".to_string(),
+        file_bytes: vec![1, 2, 3],
+        filename: "audio.mp3".to_string(),
+        language: Some("en".to_string()),
+        response_format: Some("verbose_json".to_string()),
+        temperature: None,
+        timestamp_granularities: Some(vec!["word".to_string(), "segment".to_string()]),
+        extra: Default::default(),
+    }
+}
+
+async fn privacy_classify_against(response: ResponseTemplate) -> PrivacyClassifyError {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/privacy/classify"))
+        .respond_with(response)
+        .expect(1)
+        .mount(&server)
+        .await;
+    let provider = Provider::new(Config::new(
+        server.uri(),
+        Some("sk-test".to_string()),
+        Some(5),
+    ));
+    provider
+        .privacy_classify_raw(
+            bytes::Bytes::from_static(b"{}"),
+            std::collections::HashMap::new(),
+        )
+        .await
+        .expect_err("non-2xx must be an error")
+}
+
+#[tokio::test]
+async fn privacy_classify_503_is_overloaded_with_retry_after() {
+    let err = privacy_classify_against(
+        ResponseTemplate::new(503)
+            .insert_header("retry-after", "3")
+            .set_body_string("upstream text"),
+    )
+    .await;
+    assert!(
+        matches!(
+            err,
+            PrivacyClassifyError::Overloaded {
+                retry_after_secs: Some(3)
+            }
+        ),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn privacy_classify_503_without_usable_retry_after() {
+    for response in [
+        ResponseTemplate::new(503),
+        ResponseTemplate::new(503).insert_header("retry-after", "Wed, 21 Oct 2015 07:28:00 GMT"),
+        ResponseTemplate::new(503).insert_header("retry-after", "-1"),
+    ] {
+        let err = privacy_classify_against(response).await;
+        assert!(
+            matches!(
+                err,
+                PrivacyClassifyError::Overloaded {
+                    retry_after_secs: None
+                }
+            ),
+            "{err:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn privacy_classify_other_statuses_keep_http_error() {
+    for status in [500u16, 504] {
+        let err = privacy_classify_against(
+            ResponseTemplate::new(status).insert_header("retry-after", "3"),
+        )
+        .await;
+        assert!(
+            matches!(err, PrivacyClassifyError::HttpError { status_code, .. } if status_code == status),
+            "{status}: {err:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn privacy_classify_connection_error_is_request_failed() {
+    // Bind then drop a listener so the port refuses connections.
+    let addr = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let provider = Provider::new(Config::new(
+        format!("http://{addr}"),
+        Some("sk-test".to_string()),
+        Some(5),
+    ));
+    let err = provider
+        .privacy_classify_raw(
+            bytes::Bytes::from_static(b"{}"),
+            std::collections::HashMap::new(),
+        )
+        .await
+        .expect_err("refused connection must be an error");
+    assert!(
+        matches!(err, PrivacyClassifyError::RequestFailed(_)),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn audio_transcription_sends_repeated_timestamp_granularity_fields() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/audio/transcriptions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "text": "ok",
+            "duration": 1.0,
+            "words": [{"word": "ok", "start": 0.0, "end": 1.0}]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let provider = Provider::new(Config::new(
+        server.uri(),
+        Some("sk-test".to_string()),
+        Some(5),
+    ));
+
+    let response = provider
+        .audio_transcription(audio_transcription_params(), "request-hash".to_string())
+        .await
+        .unwrap();
+
+    assert_eq!(response.text, "ok");
+    let requests = server.received_requests().await.unwrap();
+    let body = String::from_utf8_lossy(&requests[0].body);
+    assert_eq!(
+        body.matches("name=\"timestamp_granularities[]\"").count(),
+        2
+    );
+    assert!(body.contains("\r\nword\r\n"), "body was: {body}");
+    assert!(body.contains("\r\nsegment\r\n"), "body was: {body}");
+    assert!(!body.contains("word,segment"), "body was: {body}");
+}
+
+/// Happy path: first payload is a parsed data chunk — no rotation, and
+/// the stream is returned intact.
+#[tokio::test]
+async fn peek_first_payload_status_data_first_returns_none() {
+    let items: Vec<Result<SSEEvent, CompletionError>> =
+        vec![Ok(control_event(": ping\n")), Ok(data_event())];
+    let stream: StreamingResult = Box::pin(futures_util::stream::iter(items));
+    let (status, stream) = Fleet::peek_first_payload_status(stream).await;
+    assert_eq!(status, None);
+    let replayed: Vec<Result<SSEEvent, CompletionError>> =
+        futures_util::StreamExt::collect(stream).await;
+    assert_eq!(replayed.len(), 2);
+    assert!(replayed[0].as_ref().unwrap().chunk.is_none());
+    assert!(replayed[1].as_ref().unwrap().chunk.is_some());
+}
+
+/// A non-retryable first-payload error (e.g. 400) must not trigger
+/// rotation.
+#[tokio::test]
+async fn peek_first_payload_status_non_retryable_error_returns_none() {
+    let items: Vec<Result<SSEEvent, CompletionError>> = vec![Err(CompletionError::HttpError {
+        status_code: 400,
+        message: "bad request".to_string(),
+        is_external: false,
+    })];
+    let stream: StreamingResult = Box::pin(futures_util::stream::iter(items));
+    let (status, _stream) = Fleet::peek_first_payload_status(stream).await;
+    assert_eq!(status, None);
+}
+
+#[derive(Debug)]
+struct ChainedErr {
+    msg: &'static str,
+    source: Option<Box<dyn std::error::Error + 'static>>,
+}
+
+impl std::fmt::Display for ChainedErr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.msg)
+    }
+}
+
+impl std::error::Error for ChainedErr {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.source.as_deref()
+    }
+}
+
+#[test]
+fn format_error_chain_flat_error() {
+    let e = ChainedErr {
+        msg: "outer",
+        source: None,
+    };
+    assert_eq!(format_error_chain(&e), "outer");
+}
+
+#[test]
+fn format_error_chain_walks_all_sources() {
+    let inner = ChainedErr {
+        msg: "broken pipe",
+        source: None,
+    };
+    let middle = ChainedErr {
+        msg: "connection closed before message completed",
+        source: Some(Box::new(inner)),
+    };
+    let outer = ChainedErr {
+        msg: "error sending request for url (https://x/v1/signature/y)",
+        source: Some(Box::new(middle)),
+    };
+    assert_eq!(
+        format_error_chain(&outer),
+        "error sending request for url (https://x/v1/signature/y)\
+             : caused by: connection closed before message completed\
+             : caused by: broken pipe"
+    );
+}
+
+fn create_test_provider() -> Provider {
+    Provider::new(Config {
+        base_url: "http://localhost".to_string(),
+        api_key: None,
+        completion_timeout_seconds: 30,
+        control_timeout_seconds: 30,
+    })
+}
+
+/// Helper that scrubs both timeout env vars before/after a closure runs,
+/// preventing parent shell exports from leaking into the test.
+///
+/// Mutating the environment is safe here because nextest runs each test in its own
+/// process.
+fn with_clean_timeout_env<R>(f: impl FnOnce() -> R) -> R {
+    let prev_completion = std::env::var("VLLM_PROVIDER_COMPLETION_TIMEOUT").ok();
+    let prev_control = std::env::var("VLLM_PROVIDER_CONTROL_TIMEOUT").ok();
+    std::env::remove_var("VLLM_PROVIDER_COMPLETION_TIMEOUT");
+    std::env::remove_var("VLLM_PROVIDER_CONTROL_TIMEOUT");
+    let result = f();
+    match prev_completion {
+        Some(v) => std::env::set_var("VLLM_PROVIDER_COMPLETION_TIMEOUT", v),
+        None => std::env::remove_var("VLLM_PROVIDER_COMPLETION_TIMEOUT"),
+    }
+    match prev_control {
+        Some(v) => std::env::set_var("VLLM_PROVIDER_CONTROL_TIMEOUT", v),
+        None => std::env::remove_var("VLLM_PROVIDER_CONTROL_TIMEOUT"),
+    }
+    result
+}
+
+#[test]
+fn vllm_config_uses_default_timeouts_when_env_unset() {
+    with_clean_timeout_env(|| {
+        let cfg = Config::new("http://x".to_string(), None, None);
+        assert_eq!(
+            cfg.completion_timeout_seconds,
+            Config::DEFAULT_COMPLETION_TIMEOUT_SECS
+        );
+        assert_eq!(
+            cfg.control_timeout_seconds,
+            Config::DEFAULT_CONTROL_TIMEOUT_SECS
+        );
+        assert_eq!(
+            cfg.completion_timeout(),
+            Duration::from_secs(Config::DEFAULT_COMPLETION_TIMEOUT_SECS as u64)
+        );
+        assert_eq!(
+            cfg.control_timeout(),
+            Duration::from_secs(Config::DEFAULT_CONTROL_TIMEOUT_SECS as u64)
+        );
+    });
+}
+
+#[test]
+fn vllm_config_reads_env_vars_when_present() {
+    with_clean_timeout_env(|| {
+        std::env::set_var("VLLM_PROVIDER_COMPLETION_TIMEOUT", "1234");
+        std::env::set_var("VLLM_PROVIDER_CONTROL_TIMEOUT", "42");
+        let cfg = Config::new("http://x".to_string(), None, None);
+        assert_eq!(cfg.completion_timeout_seconds, 1234);
+        assert_eq!(cfg.control_timeout_seconds, 42);
+    });
+}
+
+#[test]
+fn vllm_config_positional_arg_overrides_completion_env() {
+    with_clean_timeout_env(|| {
+        std::env::set_var("VLLM_PROVIDER_COMPLETION_TIMEOUT", "1234");
+        std::env::set_var("VLLM_PROVIDER_CONTROL_TIMEOUT", "42");
+        // Positional `Some(N)` keeps the legacy meaning: it sets completion only,
+        // overriding the env. Control still reads from env.
+        let cfg = Config::new("http://x".to_string(), None, Some(7));
+        assert_eq!(cfg.completion_timeout_seconds, 7);
+        assert_eq!(cfg.control_timeout_seconds, 42);
+    });
+}
+
+#[test]
+fn vllm_config_falls_back_to_default_on_unparseable_env() {
+    with_clean_timeout_env(|| {
+        std::env::set_var("VLLM_PROVIDER_COMPLETION_TIMEOUT", "not-a-number");
+        std::env::set_var("VLLM_PROVIDER_CONTROL_TIMEOUT", "");
+        let cfg = Config::new("http://x".to_string(), None, None);
+        assert_eq!(
+            cfg.completion_timeout_seconds,
+            Config::DEFAULT_COMPLETION_TIMEOUT_SECS
+        );
+        assert_eq!(
+            cfg.control_timeout_seconds,
+            Config::DEFAULT_CONTROL_TIMEOUT_SECS
+        );
+    });
+}
+
+#[test]
+fn vllm_config_negative_timeout_clamped_to_zero_duration() {
+    let cfg = Config {
+        base_url: "http://x".to_string(),
+        api_key: None,
+        completion_timeout_seconds: -5,
+        control_timeout_seconds: -10,
+    };
+    // Conversion to Duration must not panic on negative values.
+    assert_eq!(cfg.completion_timeout(), Duration::ZERO);
+    assert_eq!(cfg.control_timeout(), Duration::ZERO);
+}
+
+#[test]
+fn timeout_error_display_includes_operation_and_seconds() {
+    let err = CompletionError::Timeout {
+        operation: "chat_completion".to_string(),
+        timeout_seconds: 600,
+    };
+    let s = err.to_string();
+    assert!(s.contains("chat_completion"), "got: {s}");
+    assert!(s.contains("600"), "got: {s}");
+}
+
+#[test]
+fn test_prepare_tracing_headers_removes_keys_from_extra() {
+    let provider = create_test_provider();
+    let mut headers = reqwest::header::HeaderMap::new();
+    let mut extra = std::collections::HashMap::new();
+    extra.insert(
+        tracing_headers::REQUEST_ID.to_string(),
+        serde_json::Value::String("550e8400-e29b-41d4-a716-446655440000".to_string()),
+    );
+    extra.insert(
+        tracing_headers::ORG_ID.to_string(),
+        serde_json::Value::String("org-uuid".to_string()),
+    );
+    extra.insert(
+        tracing_headers::WORKSPACE_ID.to_string(),
+        serde_json::Value::String("ws-uuid".to_string()),
+    );
+    extra.insert(
+        "other_field".to_string(),
+        serde_json::Value::String("keep-me".to_string()),
+    );
+
+    provider
+        .fleet
+        .prepare_tracing_headers(&mut headers, &mut extra);
+
+    assert!(
+        !extra.contains_key(tracing_headers::REQUEST_ID),
+        "x_request_id should be removed"
+    );
+    assert!(
+        !extra.contains_key(tracing_headers::ORG_ID),
+        "x_org_id should be removed"
+    );
+    assert!(
+        !extra.contains_key(tracing_headers::WORKSPACE_ID),
+        "x_workspace_id should be removed"
+    );
+    assert!(
+        extra.contains_key("other_field"),
+        "unrelated fields must be preserved"
+    );
+}
+
+fn client_tracing_extra() -> std::collections::HashMap<String, serde_json::Value> {
+    [
+        tracing_headers::REQUEST_ID,
+        tracing_headers::ORG_ID,
+        tracing_headers::WORKSPACE_ID,
+    ]
+    .into_iter()
+    .map(|key| (key.to_string(), serde_json::json!("client-value")))
+    .collect()
+}
+
+#[tokio::test]
+async fn test_prepare_tracing_headers_sends_the_authenticated_ids_in_scope() {
+    let provider = create_test_provider();
+    let context = crate::tracing_context::TracingContext {
+        request_id: uuid::Uuid::new_v4(),
+        org_id: uuid::Uuid::new_v4(),
+        workspace_id: uuid::Uuid::new_v4(),
+    };
+    let mut headers = reqwest::header::HeaderMap::new();
+    let mut extra = client_tracing_extra();
+
+    crate::tracing_context::with_tracing_context(context, async {
+        provider
+            .fleet
+            .prepare_tracing_headers(&mut headers, &mut extra);
+    })
+    .await;
+
+    let header = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned)
+    };
+    assert_eq!(header("X-Request-Id"), Some(context.request_id.to_string()));
+    assert_eq!(header("X-Org-Id"), Some(context.org_id.to_string()));
+    assert_eq!(
+        header("X-Workspace-Id"),
+        Some(context.workspace_id.to_string())
+    );
+    assert!(extra.is_empty(), "body keys must never be sent");
+}
+
+#[test]
+fn test_prepare_tracing_headers_never_forwards_body_keys() {
+    let provider = create_test_provider();
+    let mut headers = reqwest::header::HeaderMap::new();
+    let mut extra = client_tracing_extra();
+
+    provider
+        .fleet
+        .prepare_tracing_headers(&mut headers, &mut extra);
+
+    assert!(headers.get("X-Request-Id").is_none());
+    assert!(headers.get("X-Org-Id").is_none());
+    assert!(headers.get("X-Workspace-Id").is_none());
+    assert!(extra.is_empty());
+}
+
+#[test]
+fn test_prepare_tracing_headers_absent_keys_are_noop() {
+    let provider = create_test_provider();
+    let mut headers = reqwest::header::HeaderMap::new();
+    let mut extra: std::collections::HashMap<String, serde_json::Value> =
+        std::collections::HashMap::new();
+
+    provider
+        .fleet
+        .prepare_tracing_headers(&mut headers, &mut extra);
+
+    assert!(headers.get("X-Request-Id").is_none());
+    assert!(headers.get("X-Org-Id").is_none());
+    assert!(headers.get("X-Workspace-Id").is_none());
+}
+
+#[test]
+fn test_prepare_encryption_headers_removes_keys_from_extra() {
+    let provider = create_test_provider();
+
+    let mut headers = reqwest::header::HeaderMap::new();
+    let mut extra = std::collections::HashMap::new();
+    extra.insert(
+        encryption_headers::SIGNING_ALGO.to_string(),
+        serde_json::Value::String("ecdsa".to_string()),
+    );
+    extra.insert(
+        encryption_headers::CLIENT_PUB_KEY.to_string(),
+        serde_json::Value::String("abc123".to_string()),
+    );
+    extra.insert(
+        encryption_headers::MODEL_PUB_KEY.to_string(),
+        serde_json::Value::String("def456".to_string()),
+    );
+    extra.insert(
+        encryption_headers::ENCRYPTION_VERSION.to_string(),
+        serde_json::Value::String("2".to_string()),
+    );
+
+    let pinned_pub_key = provider
+        .fleet
+        .prepare_encryption_headers(&mut headers, &mut extra);
+
+    assert_eq!(pinned_pub_key.as_deref(), Some("def456"));
+
+    // Verify all encryption keys removed from extra
+    assert!(
+        !extra.contains_key(encryption_headers::SIGNING_ALGO),
+        "x_signing_algo should be removed from extra"
+    );
+    assert!(
+        !extra.contains_key(encryption_headers::CLIENT_PUB_KEY),
+        "x_client_pub_key should be removed from extra"
+    );
+    assert!(
+        !extra.contains_key(encryption_headers::MODEL_PUB_KEY),
+        "x_model_pub_key should be removed from extra"
+    );
+    assert!(
+        !extra.contains_key(encryption_headers::ENCRYPTION_VERSION),
+        "x_encryption_version should be removed from extra"
+    );
+}
+
+#[test]
+fn test_prepare_encryption_headers_forwards_to_http_headers() {
+    let provider = create_test_provider();
+
+    let mut headers = reqwest::header::HeaderMap::new();
+    let mut extra = std::collections::HashMap::new();
+    extra.insert(
+        encryption_headers::SIGNING_ALGO.to_string(),
+        serde_json::Value::String("ecdsa".to_string()),
+    );
+    extra.insert(
+        encryption_headers::CLIENT_PUB_KEY.to_string(),
+        serde_json::Value::String("abc123".to_string()),
+    );
+    extra.insert(
+        encryption_headers::MODEL_PUB_KEY.to_string(),
+        serde_json::Value::String("def456".to_string()),
+    );
+    extra.insert(
+        encryption_headers::ENCRYPTION_VERSION.to_string(),
+        serde_json::Value::String("2".to_string()),
+    );
+
+    let _ = provider
+        .fleet
+        .prepare_encryption_headers(&mut headers, &mut extra);
+
+    // Verify encryption headers forwarded (except model_pub_key)
+    assert_eq!(
+        headers.get("X-Signing-Algo").unwrap(),
+        "ecdsa",
+        "X-Signing-Algo header should be forwarded"
+    );
+    assert_eq!(
+        headers.get("X-Client-Pub-Key").unwrap(),
+        "abc123",
+        "X-Client-Pub-Key header should be forwarded"
+    );
+    assert_eq!(
+        headers.get("X-Encryption-Version").unwrap(),
+        "2",
+        "X-Encryption-Version header should be forwarded"
+    );
+    // model_pub_key should NOT be forwarded (used only for routing, not sent to vllm-proxy)
+    assert!(
+        headers.get("X-Model-Pub-Key").is_none(),
+        "X-Model-Pub-Key should NOT be forwarded to HTTP headers"
+    );
+}
+
+#[test]
+fn test_prepare_encryption_headers_v3_without_optional_flag() {
+    let provider = create_test_provider();
+    for flag in [None, Some("false"), Some("true")] {
+        let mut headers = reqwest::header::HeaderMap::new();
+        let mut extra = std::collections::HashMap::from([
+            (
+                encryption_headers::SIGNING_ALGO.to_string(),
+                serde_json::json!("ed25519"),
+            ),
+            (
+                encryption_headers::CLIENT_PUB_KEY.to_string(),
+                serde_json::json!("ab".repeat(32)),
+            ),
+            (
+                encryption_headers::ENCRYPTION_VERSION.to_string(),
+                serde_json::json!("3"),
+            ),
+        ]);
+        if let Some(flag) = flag {
+            extra.insert(
+                encryption_headers::ENCRYPT_ALL_FIELDS.to_string(),
+                serde_json::json!(flag),
+            );
+        }
+        provider
+            .fleet
+            .prepare_encryption_headers(&mut headers, &mut extra);
+        assert_eq!(headers["X-Encryption-Version"], "3");
+        assert_eq!(headers["X-Client-Pub-Key"], "ab".repeat(32));
+        assert_eq!(
+            headers
+                .get("X-Encrypt-All-Fields")
+                .map(|v| v.to_str().unwrap()),
+            flag
+        );
+        assert!(extra.is_empty());
+    }
+}
+
+#[test]
+fn test_prepare_encryption_headers_preserves_other_extra_fields() {
+    let provider = create_test_provider();
+
+    let mut headers = reqwest::header::HeaderMap::new();
+    let mut extra = std::collections::HashMap::new();
+    extra.insert(
+        encryption_headers::SIGNING_ALGO.to_string(),
+        serde_json::Value::String("ecdsa".to_string()),
+    );
+    extra.insert(
+        "some_other_field".to_string(),
+        serde_json::Value::String("should_remain".to_string()),
+    );
+    extra.insert(
+        "another_field".to_string(),
+        serde_json::Value::Number(serde_json::Number::from(42)),
+    );
+
+    let _ = provider
+        .fleet
+        .prepare_encryption_headers(&mut headers, &mut extra);
+
+    // Encryption key should be removed
+    assert!(!extra.contains_key(encryption_headers::SIGNING_ALGO));
+    // Other fields should remain
+    assert_eq!(
+        extra.get("some_other_field"),
+        Some(&serde_json::Value::String("should_remain".to_string())),
+        "Non-encryption fields should be preserved in extra"
+    );
+    assert_eq!(
+        extra.get("another_field"),
+        Some(&serde_json::Value::Number(serde_json::Number::from(42))),
+        "Non-encryption fields should be preserved in extra"
+    );
+}
+
+/// This test documents the danger of serde(flatten) on extra fields.
+/// If encryption headers are NOT removed from extra before serialization,
+/// they WILL appear in the JSON body sent to vLLM.
+#[test]
+fn test_image_generation_params_flatten_behavior_leaks_extra_to_json() {
+    let mut extra = std::collections::HashMap::new();
+    // Simulate encryption headers that SHOULD have been removed
+    extra.insert(
+        encryption_headers::SIGNING_ALGO.to_string(),
+        serde_json::Value::String("ecdsa".to_string()),
+    );
+
+    let params = ImageGenerationParams {
+        model: "test-model".to_string(),
+        prompt: "test prompt".to_string(),
+        n: None,
+        size: None,
+        response_format: None,
+        quality: None,
+        style: None,
+        extra,
+        raw_body: None,
+    };
+
+    let json = serde_json::to_string(&params).unwrap();
+
+    // This test documents the DANGER: if encryption headers are NOT removed
+    // from extra before serialization, they WILL appear in JSON due to flatten
+    assert!(
+        json.contains("x_signing_algo"),
+        "Test demonstrates flatten behavior - encryption headers in extra leak to JSON body. \
+             This is why prepare_encryption_headers MUST be called before serialization."
+    );
+}
+
+/// Regression test: verifies that after prepare_encryption_headers is called,
+/// the serialized ImageGenerationParams will NOT contain encryption keys.
+#[test]
+fn test_image_generation_params_no_encryption_keys_after_preparation() {
+    let provider = create_test_provider();
+
+    let mut extra = std::collections::HashMap::new();
+    extra.insert(
+        encryption_headers::SIGNING_ALGO.to_string(),
+        serde_json::Value::String("ecdsa".to_string()),
+    );
+    extra.insert(
+        encryption_headers::CLIENT_PUB_KEY.to_string(),
+        serde_json::Value::String("abc123".to_string()),
+    );
+    extra.insert(
+        encryption_headers::MODEL_PUB_KEY.to_string(),
+        serde_json::Value::String("def456".to_string()),
+    );
+    extra.insert(
+        encryption_headers::ENCRYPTION_VERSION.to_string(),
+        serde_json::Value::String("2".to_string()),
+    );
+    extra.insert(
+        "some_valid_param".to_string(),
+        serde_json::Value::String("value".to_string()),
+    );
+
+    let mut headers = reqwest::header::HeaderMap::new();
+    let _ = provider
+        .fleet
+        .prepare_encryption_headers(&mut headers, &mut extra);
+
+    let params = ImageGenerationParams {
+        model: "test-model".to_string(),
+        prompt: "test prompt".to_string(),
+        n: None,
+        size: None,
+        response_format: None,
+        quality: None,
+        style: None,
+        extra,
+        raw_body: None,
+    };
+
+    let json = serde_json::to_string(&params).unwrap();
+
+    // After preparation, encryption keys should NOT appear in JSON
+    assert!(
+        !json.contains("x_signing_algo"),
+        "x_signing_algo should NOT appear in serialized JSON after prepare_encryption_headers"
+    );
+    assert!(
+        !json.contains("x_client_pub_key"),
+        "x_client_pub_key should NOT appear in serialized JSON after prepare_encryption_headers"
+    );
+    assert!(
+        !json.contains("x_model_pub_key"),
+        "x_model_pub_key should NOT appear in serialized JSON after prepare_encryption_headers"
+    );
+    assert!(
+            !json.contains("x_encryption_version"),
+            "x_encryption_version should NOT appear in serialized JSON after prepare_encryption_headers"
+        );
+
+    // Valid params should still be present
+    assert!(
+        json.contains("some_valid_param"),
+        "Non-encryption extra fields should still be serialized"
+    );
+}
+
+/// Regression test: the legacy placement affinity keys
+/// (`x_placement_affinity`, `x_placement_affinity_source`) are denied,
+/// like `x_model_pub_key`: a client-supplied value never reaches the
+/// serialized upstream request body.
+#[test]
+fn test_placement_affinity_keys_never_reach_upstream_body() {
+    let provider = create_test_provider();
+
+    let mut extra = std::collections::HashMap::new();
+    for key in placement_headers::LEGACY_DENIED_EXTRA_KEYS {
+        extra.insert(
+            key.to_string(),
+            serde_json::Value::String("00112233445566778899aabbccddeeff".to_string()),
+        );
+    }
+    extra.insert(
+        "some_valid_param".to_string(),
+        serde_json::Value::String("value".to_string()),
+    );
+
+    let mut headers = reqwest::header::HeaderMap::new();
+    let _ = provider
+        .fleet
+        .prepare_encryption_headers(&mut headers, &mut extra);
+
+    for key in placement_headers::LEGACY_DENIED_EXTRA_KEYS {
+        assert!(!extra.contains_key(key), "{key} must be stripped");
+    }
+
+    // Non-affinity extra fields must be preserved.
+    assert_eq!(
+        extra.get("some_valid_param"),
+        Some(&serde_json::Value::String("value".to_string()))
+    );
+
+    // No affinity-related HTTP header should have been added either.
+    assert!(headers.get("X-Placement-Affinity").is_none());
+}
+
+/// End-to-end regression: a forged/leftover `x_placement_affinity` /
+/// `x_placement_affinity_source` in `params.extra` must never appear in
+/// the actual bytes sent to the upstream vLLM backend. Unlike
+/// `test_placement_affinity_keys_never_reach_upstream_body` above (which
+/// checks `prepare_encryption_headers` in isolation), this drives a real
+/// `ChatCompletionParams` through `Fleet::chat_completion`'s send path
+/// against a mock HTTP server and inspects the exact request body that
+/// left the process — the same kind of check as
+/// `audio_transcription_sends_repeated_timestamp_granularity_fields`.
+#[tokio::test]
+async fn chat_completion_never_sends_placement_affinity_keys_upstream() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "chatcmpl-test",
+            "object": "chat.completion",
+            "created": 0,
+            "model": "test-model",
+            "choices": [],
+            "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let provider = Provider::new(Config::new(server.uri(), None, Some(5)));
+
+    let mut params: ChatCompletionParams = serde_json::from_value(serde_json::json!({
+        "model": "test-model",
+        "messages": [{"role": "user", "content": "hi"}],
+    }))
+    .unwrap();
+    for key in placement_headers::LEGACY_DENIED_EXTRA_KEYS {
+        params.extra.insert(
+            key.to_string(),
+            serde_json::Value::String("00112233445566778899aabbccddeeff".to_string()),
+        );
+    }
+    // The typed channel carries a real key; it is never serialized.
+    params.routing = crate::RoutingContext {
+        prompt_tokens: Some(7),
+        legacy_session_affinity: Some(crate::AffinityKey::from_bytes([0x5a; 16])),
+    };
+
+    let result = provider
+        .chat_completion(params, "test-hash".to_string())
+        .await;
+    assert!(
+        result.is_ok(),
+        "expected a successful completion, got: {:?}",
+        result.err()
+    );
+
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    let body = String::from_utf8_lossy(&requests[0].body);
+    assert!(
+        !body.contains("x_placement_affinity"),
+        "placement affinity keys must never reach the upstream request body: {body}"
+    );
+    let json: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+    assert!(
+        json.get("routing").is_none() && !body.contains(&"5a".repeat(16)),
+        "the typed routing context must never be serialized upstream"
+    );
+}
+
+#[test]
+fn test_index_client_count_is_max_fanout() {
+    // Per-index clients are sized to the hard fan-out cap (one slot per
+    // possible rotation index), independent of the prefix bucket count.
+    let provider = create_test_provider();
+    assert_eq!(
+        provider.fleet.index_clients.len(),
+        crate::rotation::MAX_FANOUT
+    );
+}
+
+#[test]
+fn test_legacy_provider_eagerly_creates_index_clients() {
+    // Without a verifier, index clients are eagerly pre-created (legacy path)
+    let provider = create_test_provider();
+    let guard = provider.fleet.index_clients[0]
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    assert!(
+        guard.is_some(),
+        "Legacy provider should pre-create index clients"
+    );
+}
+
+#[test]
+fn test_lazy_index_clients_start_empty_with_verifier() {
+    use std::sync::Arc;
+    struct NoopVerifier;
+    #[async_trait::async_trait]
+    impl crate::BackendVerifier for NoopVerifier {
+        async fn create_verified_client(
+            &self,
+            _base_url: &str,
+        ) -> Result<reqwest::Client, crate::BackendVerifyError> {
+            Ok(reqwest::Client::new())
+        }
+    }
+
+    let provider = Provider::new_with_verifier(
+        Config {
+            base_url: "http://localhost".to_string(),
+            api_key: None,
+            completion_timeout_seconds: 30,
+            control_timeout_seconds: 30,
+        },
+        Arc::new(std::sync::RwLock::new(
+            crate::spki_verifier::FingerprintState::Bootstrap,
+        )),
+        Arc::new(NoopVerifier),
+    );
+    let guard = provider.fleet.index_clients[0]
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    assert!(
+        guard.is_none(),
+        "Verifier-backed provider should start with empty index clients"
+    );
+}
+
+#[tokio::test]
+async fn test_get_or_verify_fills_index_client() {
+    use std::sync::Arc;
+    struct NoopVerifier;
+    #[async_trait::async_trait]
+    impl crate::BackendVerifier for NoopVerifier {
+        async fn create_verified_client(
+            &self,
+            _base_url: &str,
+        ) -> Result<reqwest::Client, crate::BackendVerifyError> {
+            Ok(reqwest::Client::new())
+        }
+    }
+
+    let provider = Provider::new_with_verifier(
+        Config {
+            base_url: "http://localhost".to_string(),
+            api_key: None,
+            completion_timeout_seconds: 30,
+            control_timeout_seconds: 30,
+        },
+        Arc::new(std::sync::RwLock::new(
+            crate::spki_verifier::FingerprintState::Bootstrap,
+        )),
+        Arc::new(NoopVerifier),
+    );
+
+    // Bucket starts empty
+    assert!(provider.fleet.index_clients[0].lock().unwrap().is_none());
+
+    // get_or_verify fills it
+    let result = provider.fleet.get_or_verify_index_client(0).await;
+    assert!(result.is_ok());
+    assert!(provider.fleet.index_clients[0].lock().unwrap().is_some());
+
+    // Second call returns cached client (fast path)
+    let result2 = provider.fleet.get_or_verify_index_client(0).await;
+    assert!(result2.is_ok());
+}
+
+#[test]
+fn test_clear_index() {
+    let provider = create_test_provider();
+    assert!(provider.fleet.index_clients[0].lock().unwrap().is_some());
+    provider.fleet.clear_index(0);
+    assert!(provider.fleet.index_clients[0].lock().unwrap().is_none());
+}
+
+/// With no pinned fingerprint (never verified, or explicitly blocked) a failed verification
+/// must be an error: the fallback client would accept any WebPKI certificate.
+#[tokio::test]
+async fn failed_verification_without_pins_never_falls_back() {
+    use std::sync::Arc;
+    struct AlwaysFailVerifier;
+    #[async_trait::async_trait]
+    impl crate::BackendVerifier for AlwaysFailVerifier {
+        async fn create_verified_client(
+            &self,
+            _base_url: &str,
+        ) -> Result<reqwest::Client, crate::BackendVerifyError> {
+            Err("simulated attestation failure".to_string().into())
+        }
+    }
+    type SetUp = fn(&Provider);
+    let rows: [(&str, SetUp); 2] = [
+        ("bootstrap", |_| {}),
+        ("blocked", Provider::block_connections),
+    ];
+
+    for (name, set_up) in rows {
+        let provider = Provider::new_with_verifier(
+            Config {
+                base_url: "http://localhost".to_string(),
+                api_key: None,
+                completion_timeout_seconds: 30,
+                control_timeout_seconds: 30,
+            },
+            Arc::new(std::sync::RwLock::new(
+                crate::spki_verifier::FingerprintState::Bootstrap,
+            )),
+            Arc::new(AlwaysFailVerifier),
+        );
+        set_up(&provider);
+        assert_eq!(provider.pinned_fingerprint_count(), 0, "{name}");
+        assert!(
+            provider.fleet.index_clients[0].lock().unwrap().is_none(),
+            "{name}"
+        );
+
+        let result = provider.fleet.get_or_verify_index_client(0).await;
+
+        assert!(result.is_err(), "{name}: {result:?}");
+        assert!(
+            provider.fleet.index_clients[0].lock().unwrap().is_none(),
+            "{name}"
+        );
+    }
+}
+
+/// Fix 2: when a verifier always fails but at least one fingerprint has already
+/// been pinned (Pinned state), the fallback_client is returned so the request
+/// degrades gracefully instead of returning "All providers failed". The fallback
+/// client's TLS verifier enforces SPKI pinning for any new connections.
+#[tokio::test]
+async fn test_fallback_ok_after_fingerprints_pinned() {
+    use std::sync::Arc;
+    struct AlwaysFailVerifier;
+    #[async_trait::async_trait]
+    impl crate::BackendVerifier for AlwaysFailVerifier {
+        async fn create_verified_client(
+            &self,
+            _base_url: &str,
+        ) -> Result<reqwest::Client, crate::BackendVerifyError> {
+            Err("simulated attestation timeout".to_string().into())
+        }
+    }
+
+    let provider = Provider::new_with_verifier(
+        Config {
+            base_url: "http://localhost".to_string(),
+            api_key: None,
+            completion_timeout_seconds: 30,
+            control_timeout_seconds: 30,
+        },
+        Arc::new(std::sync::RwLock::new(
+            crate::spki_verifier::FingerprintState::Bootstrap,
+        )),
+        Arc::new(AlwaysFailVerifier),
+    );
+
+    // Simulate a prior discovery cycle that pinned a fingerprint.
+    provider.add_verified_fingerprint("deadbeef".to_string());
+    assert_eq!(provider.pinned_fingerprint_count(), 1);
+
+    // Bucket starts empty.
+    assert!(provider.fleet.index_clients[0].lock().unwrap().is_none());
+
+    // All attempts fail but fingerprints are pinned → fallback client returned.
+    let result = provider.fleet.get_or_verify_index_client(0).await;
+    assert!(result.is_ok(), "expected fallback Ok, got: {result:?}");
+
+    // Bucket remains empty — fallback is not stored as a verified bucket client.
+    assert!(
+        provider.fleet.index_clients[0].lock().unwrap().is_none(),
+        "fallback should not be stored in bucket"
+    );
+}
+
+/// Verifier that fails every call with the given error and counts calls.
+struct FailingVerifier {
+    calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    error: crate::BackendVerifyError,
+}
+
+#[async_trait::async_trait]
+impl crate::BackendVerifier for FailingVerifier {
+    async fn create_verified_client(
+        &self,
+        _base_url: &str,
+    ) -> Result<reqwest::Client, crate::BackendVerifyError> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // Yield so that concurrent callers queue on the permit.
+        // sleep: keeps the verification in flight so concurrent callers queue on the permit.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        Err(self.error.clone())
+    }
+}
+
+fn provider_with_failing_verifier(
+    error: crate::BackendVerifyError,
+    concurrency: usize,
+) -> (Provider, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let provider = Provider::new_with_verifier_and_concurrency(
+        Config {
+            base_url: "http://localhost".to_string(),
+            api_key: None,
+            completion_timeout_seconds: 30,
+            control_timeout_seconds: 30,
+        },
+        std::sync::Arc::new(std::sync::RwLock::new(
+            crate::spki_verifier::FingerprintState::Bootstrap,
+        )),
+        std::sync::Arc::new(FailingVerifier {
+            calls: calls.clone(),
+            error,
+        }),
+        concurrency,
+    );
+    (provider, calls)
+}
+
+fn channel_binding_mismatch() -> crate::BackendVerifyError {
+    crate::BackendVerifyError::ChannelBinding(
+        "TLS channel binding mismatch: peer SPKI aaaa, attested SPKI bbbb".to_string(),
+    )
+}
+
+/// A channel-binding failure repeats for the same backend, so it is not
+/// retried, and the index is not verified again during the backoff: under a
+/// persistent mismatch, repeated requests cost one attestation per index per
+/// backoff period. The fallback decision is unchanged (fallback client once
+/// a fingerprint is pinned, fail closed before).
+#[tokio::test(start_paused = true)]
+async fn channel_binding_failure_is_not_retried_and_backs_off() {
+    use std::sync::atomic::Ordering;
+    for pinned in [false, true] {
+        let (provider, calls) = provider_with_failing_verifier(channel_binding_mismatch(), 4);
+        if pinned {
+            provider.add_verified_fingerprint("deadbeef".to_string());
+        }
+
+        for _ in 0..5 {
+            let result = provider.fleet.get_or_verify_index_client(0).await;
+            assert_eq!(result.is_ok(), pinned, "pinned={pinned}: {result:?}");
+            if let Err(CompletionError::CompletionError(msg)) = result {
+                assert!(msg.contains("TLS channel binding"), "{msg}");
+            }
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "pinned={pinned}");
+        assert!(provider.fleet.index_clients[0].lock().unwrap().is_none());
+
+        // Other indices are verified independently.
+        let _ = provider.fleet.get_or_verify_index_client(1).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "pinned={pinned}");
+
+        // After the backoff, the index is verified again.
+        tokio::time::advance(Fleet::CHANNEL_BINDING_BACKOFF).await;
+        let _ = provider.fleet.get_or_verify_index_client(0).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 3, "pinned={pinned}");
+
+        // A backend-count change remaps indices and ends the backoff.
+        let _ = provider.fleet.get_or_verify_index_client(0).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 3, "pinned={pinned}");
+        provider.fleet.store_backend_count(2);
+        let _ = provider.fleet.get_or_verify_index_client(0).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 4, "pinned={pinned}");
+    }
+}
+
+/// Requests that queued on the verification permit while a channel-binding
+/// failure was being recorded do not verify the index again.
+#[tokio::test(start_paused = true)]
+async fn concurrent_requests_share_one_channel_binding_failure() {
+    let (provider, calls) = provider_with_failing_verifier(channel_binding_mismatch(), 1);
+    let provider = std::sync::Arc::new(provider);
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let provider = provider.clone();
+        handles.push(tokio::spawn(async move {
+            provider.fleet.get_or_verify_index_client(0).await
+        }));
+    }
+    for handle in handles {
+        assert!(
+            handle.await.unwrap().is_err(),
+            "Bootstrap state fails closed"
+        );
+    }
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// Other verification failures may be transient: they are still retried,
+/// and they do not start a backoff.
+#[tokio::test(start_paused = true)]
+async fn other_verification_failures_are_retried_without_backoff() {
+    use std::sync::atomic::Ordering;
+    let (provider, calls) = provider_with_failing_verifier(
+        crate::BackendVerifyError::Other("Attestation request timed out".to_string()),
+        4,
+    );
+    let attempts = Fleet::INLINE_VERIFY_RETRIES + 1;
+    assert!(provider.fleet.get_or_verify_index_client(0).await.is_err());
+    assert_eq!(calls.load(Ordering::SeqCst), attempts);
+    assert!(provider.fleet.get_or_verify_index_client(0).await.is_err());
+    assert_eq!(calls.load(Ordering::SeqCst), 2 * attempts);
+}
+
+/// Fix 1: the semaphore serialises concurrent verifications so that only
+/// N attempts run at once. When the first succeeds and fills the bucket,
+/// later waiters take the fast path (bucket already filled) rather than
+/// running their own verification.
+///
+/// Uses `new_with_verifier_and_concurrency` to set concurrency=1 without
+/// mutating env vars (which would be a data race in a parallel test suite).
+#[tokio::test]
+async fn test_semaphore_prevents_redundant_verification() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    let call_count = Arc::new(AtomicUsize::new(0));
+    let call_count_clone = call_count.clone();
+
+    struct CountingVerifier {
+        count: Arc<AtomicUsize>,
+    }
+    #[async_trait::async_trait]
+    impl crate::BackendVerifier for CountingVerifier {
+        async fn create_verified_client(
+            &self,
+            _base_url: &str,
+        ) -> Result<reqwest::Client, crate::BackendVerifyError> {
+            self.count.fetch_add(1, Ordering::SeqCst);
+            Ok(reqwest::Client::new())
+        }
+    }
+
+    // concurrency=1 means verifications are fully serialised. Pass the value
+    // directly rather than via env var to avoid races with parallel tests.
+    let provider = Arc::new(Provider::new_with_verifier_and_concurrency(
+        Config {
+            base_url: "http://localhost".to_string(),
+            api_key: None,
+            completion_timeout_seconds: 30,
+            control_timeout_seconds: 30,
+        },
+        Arc::new(std::sync::RwLock::new(
+            crate::spki_verifier::FingerprintState::Bootstrap,
+        )),
+        Arc::new(CountingVerifier {
+            count: call_count_clone,
+        }),
+        1, // inline_verify_concurrency
+    ));
+
+    // Spawn 8 concurrent requests all targeting bucket 0.
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let p = provider.clone();
+        handles.push(tokio::spawn(async move {
+            p.fleet.get_or_verify_index_client(0).await
+        }));
+    }
+    for h in handles {
+        assert!(h.await.unwrap().is_ok());
+    }
+
+    // With a serialised semaphore, only the first waiter verifies; all
+    // subsequent ones find the bucket already filled and skip verification.
+    assert_eq!(
+        call_count.load(Ordering::SeqCst),
+        1,
+        "only one verification call expected; redundant calls indicate the \
+             semaphore double-check is not working"
+    );
+}
+
+/// Regression test: a non-streaming `chat_completion` that hits the
+/// per-request timeout must NOT fall into the bucket-clear retry branch,
+/// because reqwest 0.12 stringifies a timeout as "error sending request
+/// for url (...): operation timed out" — a substring of the connect-retry
+/// guard. Without the `!is_timeout()` guard, a timeout doubles end-to-end
+/// latency before the pool's no-retry classifier sees `Timeout`.
+///
+/// Asserts on the *connection count* (exactly one TCP accept = no retry; a
+/// retry would open a second), not on wall-clock elapsed — the behavioral
+/// check is deterministic, so the test is immune to test-harness CPU load.
+/// An earlier wall-clock bound flaked under the parallel pool.
+#[tokio::test]
+async fn test_timeout_does_not_trigger_bucket_clear_retry() {
+    use crate::{ChatCompletionParams, ChatMessage, InferenceProvider, MessageRole};
+    use std::sync::Arc;
+    use tokio::net::TcpListener;
+
+    // A listener that accepts TCP connections but never sends any HTTP
+    // bytes back — every request times out at the configured cap.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accept_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let accept_count_clone = accept_count.clone();
+    let acceptor = tokio::spawn(async move {
+        // Park each accepted socket on the task — when the test returns and
+        // `acceptor` is aborted, sockets get dropped (and connections closed)
+        // without the leak that `mem::forget` would cause.
+        let mut held = Vec::new();
+        loop {
+            if let Ok((sock, _)) = listener.accept().await {
+                accept_count_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                held.push(sock);
+            }
+        }
+    });
+
+    struct DirectClient;
+    #[async_trait::async_trait]
+    impl crate::BackendVerifier for DirectClient {
+        async fn create_verified_client(
+            &self,
+            _base_url: &str,
+        ) -> Result<reqwest::Client, crate::BackendVerifyError> {
+            Ok(reqwest::Client::builder()
+                .build()
+                .expect("client builds in test"))
+        }
+    }
+
+    let provider = Provider::new_with_verifier(
+        Config {
+            base_url: format!("http://{addr}"),
+            api_key: None,
+            completion_timeout_seconds: 1,
+            control_timeout_seconds: 30,
+        },
+        Arc::new(std::sync::RwLock::new(
+            crate::spki_verifier::FingerprintState::Bootstrap,
+        )),
+        Arc::new(DirectClient),
+    );
+
+    let params = ChatCompletionParams {
+        routing: Default::default(),
+        request_priority: 0,
+        model: "test-model".to_string(),
+        messages: vec![ChatMessage {
+            reasoning_content: None,
+            role: MessageRole::User,
+            content: Some(serde_json::Value::String("hi".to_string())),
+            name: None,
+            tool_call_id: None,
+            tool_calls: None,
+        }],
+        max_completion_tokens: Some(1),
+        max_tokens: None,
+        temperature: None,
+        top_p: None,
+        n: None,
+        stream: None,
+        stop: None,
+        frequency_penalty: None,
+        presence_penalty: None,
+        logit_bias: None,
+        logprobs: None,
+        top_logprobs: None,
+        user: None,
+        seed: None,
+        tools: None,
+        tool_choice: None,
+        parallel_tool_calls: None,
+        metadata: None,
+        store: None,
+        stream_options: None,
+        service_tier: None,
+        modalities: None,
+        original_request: None,
+        upstream_cache_salt: None,
+        raw_body: None,
+        extra: std::collections::HashMap::new(),
+    };
+
+    let result = provider
+        .chat_completion(params, "test-hash".to_string())
+        .await;
+
+    // Must surface as Timeout, not as a generic CompletionError.
+    match result {
+        Err(CompletionError::Timeout {
+            operation,
+            timeout_seconds,
+        }) => {
+            assert_eq!(operation, "chat_completion");
+            assert_eq!(timeout_seconds, 1);
+        }
+        other => panic!("expected CompletionError::Timeout, got: {other:?}"),
+    }
+
+    // The regression guard, asserted deterministically: without the
+    // `!is_timeout()` check, the timeout would fall into the bucket-clear
+    // retry branch and open a *second* backend connection. Exactly one TCP
+    // accept proves no retry fired — no wall-clock comparison, so this
+    // cannot flake under test-harness CPU load.
+    assert_eq!(
+        accept_count.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "exactly one TCP connection should have been opened (no retry)"
+    );
+
+    // Drop the acceptor task: this releases the held sockets cleanly so
+    // we don't leak file descriptors past the test.
+    acceptor.abort();
+}
+
+/// pre_warm: spawns a background task per live backend index
+/// (`0..rotation_count()`) that calls get_or_verify_index_client. After
+/// awaiting all tasks, exactly those index slots should be filled and the
+/// verifier should have been called exactly once per index (the semaphore
+/// double-check prevents duplicate calls for the same index, but each index
+/// still needs its own client).
+#[tokio::test]
+async fn test_pre_warm_fills_live_index_clients() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    let call_count = Arc::new(AtomicUsize::new(0));
+    let call_count_clone = call_count.clone();
+
+    struct CountingVerifier {
+        count: Arc<AtomicUsize>,
+    }
+    #[async_trait::async_trait]
+    impl crate::BackendVerifier for CountingVerifier {
+        async fn create_verified_client(
+            &self,
+            _base_url: &str,
+        ) -> Result<reqwest::Client, crate::BackendVerifyError> {
+            self.count.fetch_add(1, Ordering::SeqCst);
+            Ok(reqwest::Client::new())
+        }
+    }
+
+    let provider = Arc::new(Provider::new_with_verifier_and_concurrency(
+        Config {
+            // Rotation-capable URL so pre_warm can derive live indices.
+            base_url: "https://glm-5-1.completions.near.ai".to_string(),
+            api_key: None,
+            completion_timeout_seconds: 30,
+            control_timeout_seconds: 30,
+        },
+        Arc::new(std::sync::RwLock::new(
+            // Need at least one pinned fingerprint so pre_warm doesn't
+            // skip due to the Bootstrap/Blocked guard (pinned_count > 0).
+            crate::spki_verifier::FingerprintState::Pinned(
+                std::iter::once("dummy-fp".to_string()).collect(),
+            ),
+        )),
+        Arc::new(CountingVerifier {
+            count: call_count_clone,
+        }),
+        4, // production-default semaphore concurrency — exercises throttling
+    ));
+
+    // Discovery reports a live backend count; pre_warm warms 0..count.
+    use crate::InferenceProvider;
+    let live_count = 5usize;
+    provider.set_backend_count(live_count);
+    assert_eq!(provider.fleet.rotation_count(), live_count);
+
+    // All index slots start empty.
+    assert!(provider
+        .fleet
+        .index_clients
+        .iter()
+        .all(|b| b.lock().unwrap().is_none()));
+
+    // pre_warm fires background tasks — wait for the live indices to fill.
+    provider.clone().pre_warm();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let filled = provider.fleet.index_clients[..live_count]
+            .iter()
+            .filter(|b| b.lock().unwrap().is_some())
+            .count();
+        if filled == live_count {
+            break;
+        }
+        assert!(
+                std::time::Instant::now() < deadline,
+                "pre_warm did not fill all {live_count} live index clients within timeout; filled={filled}"
+            );
+        tokio::task::yield_now().await;
+    }
+
+    // Exactly the live indices should be filled, and only the live indices —
+    // slots past the live count must remain empty.
+    assert!(
+        provider.fleet.index_clients[live_count..]
+            .iter()
+            .all(|b| b.lock().unwrap().is_none()),
+        "pre_warm must not warm index slots beyond the live count"
+    );
+
+    // The verifier should have been called exactly once per live index.
+    assert_eq!(
+        call_count.load(Ordering::SeqCst),
+        live_count,
+        "expected one verification call per live index"
+    );
+}
+
+/// pre_warm is a no-op when no backend verifier is configured (legacy mode).
+#[tokio::test]
+async fn test_pre_warm_noop_without_verifier() {
+    let provider = Arc::new(Provider::new(Config {
+        base_url: "http://localhost".to_string(),
+        api_key: None,
+        completion_timeout_seconds: 30,
+        control_timeout_seconds: 30,
+    }));
+
+    // In legacy mode index clients are eagerly pre-filled at construction.
+    assert!(provider
+        .fleet
+        .index_clients
+        .iter()
+        .all(|b| b.lock().unwrap().is_some()));
+
+    // pre_warm should not panic and should not clear the pre-filled clients.
+    provider.clone().pre_warm();
+    assert!(provider
+        .fleet
+        .index_clients
+        .iter()
+        .all(|b| b.lock().unwrap().is_some()));
+}
+
+/// pre_warm is a no-op when no fingerprints are pinned (Bootstrap or Blocked state).
+/// Without this guard, pre_warm would spawn 64 tasks that each fail the security
+/// check in get_or_verify_index_client and log spurious warnings.
+#[tokio::test]
+async fn test_pre_warm_skips_without_pinned_fingerprints() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    struct CountingVerifier {
+        count: Arc<AtomicUsize>,
+    }
+    #[async_trait::async_trait]
+    impl crate::BackendVerifier for CountingVerifier {
+        async fn create_verified_client(
+            &self,
+            _base_url: &str,
+        ) -> Result<reqwest::Client, crate::BackendVerifyError> {
+            self.count.fetch_add(1, Ordering::SeqCst);
+            Ok(reqwest::Client::new())
+        }
+    }
+
+    for state in [
+        crate::spki_verifier::FingerprintState::Bootstrap,
+        crate::spki_verifier::FingerprintState::Blocked,
+    ] {
+        let call_count = Arc::new(AtomicUsize::new(0));
+        let provider = Arc::new(Provider::new_with_verifier_and_concurrency(
+            Config {
+                // Rotation-capable URL + a live count, so the only thing
+                // stopping pre_warm is the fingerprint guard (not count==0).
+                base_url: "https://glm-5-1.completions.near.ai".to_string(),
+                api_key: None,
+                completion_timeout_seconds: 30,
+                control_timeout_seconds: 30,
+            },
+            Arc::new(std::sync::RwLock::new(state)),
+            Arc::new(CountingVerifier {
+                count: call_count.clone(),
+            }),
+            4,
+        ));
+        use crate::InferenceProvider;
+        provider.set_backend_count(5);
+
+        // pre_warm must not spawn any tasks when no fingerprints are pinned.
+        provider.clone().pre_warm();
+
+        // Yield to let any spuriously-spawned tasks run.
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+
+        assert_eq!(
+            call_count.load(Ordering::SeqCst),
+            0,
+            "pre_warm should not call the verifier in Bootstrap/Blocked state"
+        );
+        // All index slots must remain empty (no tasks ran).
+        assert!(
+            provider
+                .fleet
+                .index_clients
+                .iter()
+                .all(|b| b.lock().unwrap().is_none()),
+            "pre_warm should not fill any index clients in Bootstrap/Blocked state"
+        );
+    }
+}
+
+#[test]
+fn rotation_retryable_status_covers_5xx_429_and_408() {
+    // Mirrors `classify_retry_decision` in the pool ("retryable_http_5xx"
+    // + 429 + 408). Keeping these in sync is load-bearing: if the
+    // rotation gate diverges, a 503 that the pool considers retryable
+    // could bypass rotation and burn the pool's 3-round backoff against
+    // the same overloaded bucket. 408 is included because the pool
+    // already treats it as next-provider-worthy in the chat_completion
+    // closure — and other indices may succeed where the sticky bucket
+    // timed out.
+    assert!(Fleet::is_rotation_retryable_status(408));
+    assert!(Fleet::is_rotation_retryable_status(429));
+    assert!(Fleet::is_rotation_retryable_status(500));
+    assert!(Fleet::is_rotation_retryable_status(503));
+    assert!(Fleet::is_rotation_retryable_status(599));
+    assert!(!Fleet::is_rotation_retryable_status(200));
+    assert!(!Fleet::is_rotation_retryable_status(400));
+    assert!(!Fleet::is_rotation_retryable_status(401));
+    assert!(!Fleet::is_rotation_retryable_status(404));
+    assert!(!Fleet::is_rotation_retryable_status(422));
+}
+
+#[test]
+fn merge_model_responses_uses_max_metadata_across_backends() {
+    let merged = merge_model_responses(vec![
+        ModelsResponse {
+            object: "list".to_string(),
+            data: vec![
+                ModelInfo {
+                    id: "test/model".to_string(),
+                    object: "model".to_string(),
+                    created: 1,
+                    owned_by: "vllm".to_string(),
+                    context_length: Some(8_192),
+                    max_model_len: None,
+                    max_output_length: Some(0),
+                    top_provider: Some(TopProviderInfo {
+                        context_length: Some(16_384),
+                        max_completion_tokens: Some(-1),
+                    }),
+                },
+                ModelInfo {
+                    id: "nested-only/model".to_string(),
+                    object: "model".to_string(),
+                    created: 1,
+                    owned_by: "vllm".to_string(),
+                    context_length: None,
+                    max_model_len: None,
+                    max_output_length: Some(-2),
+                    top_provider: None,
+                },
+            ],
+        },
+        ModelsResponse {
+            object: "list".to_string(),
+            data: vec![
+                ModelInfo {
+                    id: "test/model".to_string(),
+                    object: "model".to_string(),
+                    created: 1,
+                    owned_by: "vllm".to_string(),
+                    context_length: Some(32_768),
+                    max_model_len: None,
+                    max_output_length: Some(1_024),
+                    top_provider: Some(TopProviderInfo {
+                        context_length: Some(65_536),
+                        max_completion_tokens: Some(4_096),
+                    }),
+                },
+                ModelInfo {
+                    id: "nested-only/model".to_string(),
+                    object: "model".to_string(),
+                    created: 1,
+                    owned_by: "vllm".to_string(),
+                    context_length: None,
+                    max_model_len: None,
+                    max_output_length: None,
+                    top_provider: Some(TopProviderInfo {
+                        context_length: None,
+                        max_completion_tokens: Some(2_048),
+                    }),
+                },
+            ],
+        },
+    ]);
+
+    assert_eq!(merged.data.len(), 2);
+    assert_eq!(merged.data[0].context_length, Some(65_536));
+    assert_eq!(merged.data[0].max_output_length, Some(4_096));
+    assert_eq!(
+        merged.data[0]
+            .top_provider
+            .as_ref()
+            .and_then(|provider| provider.context_length),
+        Some(65_536)
+    );
+    assert_eq!(
+        merged.data[0]
+            .top_provider
+            .as_ref()
+            .and_then(|provider| provider.max_completion_tokens),
+        Some(4_096)
+    );
+    assert_eq!(merged.data[1].max_output_length, Some(2_048));
+    assert!(merged.data[1].top_provider.is_none());
+}
+
+#[test]
+fn rotation_disabled_for_non_rotation_url() {
+    // `localhost` is one-label → `split_inference_url` returns `None`, so
+    // `rotation_parts` stays `None`, `rotation_count()` is forced to 0
+    // even if discovery somehow wrote a non-zero count, and the
+    // canonical-SNI 5xx propagates unchanged.
+    let provider = create_test_provider();
+    provider.set_backend_count(5);
+    assert_eq!(
+            provider.fleet.rotation_count(),
+            0,
+            "rotation must stay disabled for URLs that don't fit the <canonical>.<multi-label-base> shape"
+        );
+    assert!(provider
+        .fleet
+        .rotation_url(0, "/v1/chat/completions")
+        .is_none());
+}
+
+#[test]
+fn rotation_url_uses_canonical_label_and_index() {
+    let provider = Provider::new(Config {
+        base_url: "https://glm-5-1.completions.near.ai".to_string(),
+        api_key: None,
+        completion_timeout_seconds: 30,
+        control_timeout_seconds: 30,
+    });
+    provider.set_backend_count(3);
+    assert_eq!(provider.fleet.rotation_count(), 3);
+    let url0 = provider
+        .fleet
+        .rotation_url(0, "/v1/chat/completions")
+        .expect("rotation URL build");
+    let url2 = provider
+        .fleet
+        .rotation_url(2, "/v1/chat/completions")
+        .expect("rotation URL build");
+    assert_eq!(
+        url0,
+        "https://glm-5-1-i0.completions.near.ai/v1/chat/completions"
+    );
+    assert_eq!(
+        url2,
+        "https://glm-5-1-i2.completions.near.ai/v1/chat/completions"
+    );
+}
+
+#[test]
+fn rotation_count_clamps_to_max_fanout() {
+    // Defensive: a bogus `/backends/count` reading (race during deploy,
+    // partial registry split) shouldn't let one 5xx burn unbounded
+    // fresh-TCP handshakes. Mirrors the discovery path's cap.
+    let provider = Provider::new(Config {
+        base_url: "https://glm-5-1.completions.near.ai".to_string(),
+        api_key: None,
+        completion_timeout_seconds: 30,
+        control_timeout_seconds: 30,
+    });
+    provider.set_backend_count(10_000);
+    assert_eq!(provider.fleet.rotation_count(), crate::rotation::MAX_FANOUT);
+}
+
+#[test]
+fn rotation_count_returns_zero_when_discovery_has_not_run() {
+    // First request after startup, before discovery's first cycle: count
+    // is 0, so rotation is skipped and the canonical 5xx propagates
+    // as it did pre-this-PR. No false positives.
+    let provider = Provider::new(Config {
+        base_url: "https://glm-5-1.completions.near.ai".to_string(),
+        api_key: None,
+        completion_timeout_seconds: 30,
+        control_timeout_seconds: 30,
+    });
+    assert_eq!(provider.fleet.rotation_count(), 0);
+}
+
+// --- Index-addressed routing: selection, EMA, count-change reset. ---
+
+/// A rotation-capable provider (no verifier → legacy eager clients) with a
+/// live backend count set, so `select_index` / `rotation_count` are active.
+fn rotation_provider(count: usize) -> Provider {
+    use crate::InferenceProvider;
+    let provider = Provider::new(Config {
+        base_url: "https://glm-5-1.completions.near.ai".to_string(),
+        api_key: None,
+        completion_timeout_seconds: 30,
+        control_timeout_seconds: 30,
+    });
+    provider.set_backend_count(count);
+    provider
+}
+
+fn verifier_rotation_provider(count: usize) -> Provider {
+    use crate::InferenceProvider;
+    use std::sync::Arc;
+
+    struct NoopVerifier;
+
+    #[async_trait::async_trait]
+    impl crate::BackendVerifier for NoopVerifier {
+        async fn create_verified_client(
+            &self,
+            _base_url: &str,
+        ) -> Result<reqwest::Client, crate::BackendVerifyError> {
+            Ok(reqwest::Client::new())
+        }
+    }
+
+    let provider = Provider::new_with_verifier(
+        Config {
+            base_url: "https://glm-5-1.completions.near.ai".to_string(),
+            api_key: None,
+            completion_timeout_seconds: 30,
+            control_timeout_seconds: 30,
+        },
+        Arc::new(std::sync::RwLock::new(
+            crate::spki_verifier::FingerprintState::Bootstrap,
+        )),
+        Arc::new(NoopVerifier),
+    );
+    provider.set_backend_count(count);
+    provider
+}
+
+fn user_msg(content: &str) -> crate::ChatMessage {
+    role_msg(crate::MessageRole::User, content)
+}
+
+fn role_msg(role: crate::MessageRole, content: &str) -> crate::ChatMessage {
+    crate::ChatMessage {
+        reasoning_content: None,
+        role,
+        content: Some(serde_json::Value::String(content.to_string())),
+        name: None,
+        tool_call_id: None,
+        tool_calls: None,
+    }
+}
+
+#[test]
+fn fleet_candidate_indices_none_preserves_unrestricted_order() {
+    // Given: an unwarmed four-backend fleet.
+    let provider = rotation_provider(4);
+
+    // When / Then: `allowed=None` preserves the exact pre-affinity order.
+    assert_eq!(
+        provider.fleet.candidate_indices(7, 4, None),
+        vec![3, 0, 2, 1]
+    );
+}
+
+#[test]
+fn fleet_candidate_indices_restricts_preferred_and_spill_to_group() {
+    // Given.
+    let provider = rotation_provider(4);
+    let group = [0, 2];
+
+    // When.
+    let candidates = provider.fleet.candidate_indices(3, 4, Some(&group));
+
+    // Then: preferred is group[route_key % group.len()] and every spill
+    // candidate remains in the same key group.
+    assert_eq!(candidates[0], group[3 % group.len()]);
+    assert!(candidates.iter().all(|index| group.contains(index)));
+}
+
+#[test]
+fn fleet_candidate_indices_restricted_group_uses_full_u64_route_key() {
+    // Given: a route key whose high 32 bits affect the group modulo.
+    let provider = rotation_provider(4);
+    let group = [0, 1, 2];
+    let route_key = u64::from(u32::MAX) + 2;
+
+    // When: the candidate order is restricted to the pinned key group.
+    let candidates = provider.fleet.candidate_indices(route_key, 4, Some(&group));
+
+    // Then: the full-width route key selects the preferred group member.
+    assert_eq!(
+        candidates[0],
+        group[(route_key % group.len() as u64) as usize]
+    );
+}
+
+#[test]
+fn fleet_candidate_indices_single_member_group_ignores_route_key() {
+    // Given.
+    let provider = rotation_provider(4);
+    let group = [2];
+
+    // When / Then.
+    for route_key in [0, 1, 7, u64::MAX] {
+        assert_eq!(
+            provider.fleet.candidate_indices(route_key, 4, Some(&group)),
+            vec![2]
+        );
+    }
+}
+
+#[test]
+fn encrypted_chat_fallback_session_affinity_stays_in_the_key_group() {
+    let provider = rotation_provider(4);
+    let group = vec![1, 3];
+    provider
+        .fleet
+        .set_backend_keys(HashMap::from([("model-key".to_string(), group.clone())]));
+    let affinity = crate::AffinityKey::from_bytes([3; 16]);
+    let preferred = group[(affinity.legacy_route_key() % group.len() as u64) as usize];
+
+    for pre_v4 in [true, false] {
+        let mut indices_without_hint = std::collections::HashSet::new();
+        for request in 0..32 {
+            let wire_hash = request.to_string();
+            let messages = if pre_v4 {
+                vec![user_msg(&wire_hash)]
+            } else {
+                vec![]
+            };
+            let request_hash = (!pre_v4).then_some(wire_hash.as_str());
+
+            let index = provider
+                .fleet
+                .acquire_chat_index(&messages, Some("model-key"), None, request_hash)
+                .unwrap()
+                .index();
+            indices_without_hint.insert(index);
+            let session_index = provider
+                .fleet
+                .acquire_chat_index(&messages, Some("model-key"), Some(&affinity), request_hash)
+                .unwrap()
+                .index();
+
+            assert_eq!(session_index, preferred);
+        }
+        assert_eq!(indices_without_hint, group.iter().copied().collect());
+    }
+}
+
+#[test]
+fn fleet_pinned_conversation_stays_in_its_key_group() {
+    // Given: established assistant history and a two-backend key group.
+    let provider = rotation_provider(4);
+    provider
+        .fleet
+        .set_backend_keys(HashMap::from([("key-a".to_string(), vec![0, 2])]));
+    let messages = vec![
+        user_msg("synthetic initial turn"),
+        role_msg(crate::MessageRole::Assistant, "synthetic answer"),
+        user_msg("synthetic follow-up"),
+    ];
+
+    // When.
+    let indices: Vec<_> = (0..8)
+        .map(|_| {
+            provider
+                .fleet
+                .acquire_index(&messages, Some("KEY-A"))
+                .expect("rotation active")
+                .index()
+        })
+        .collect();
+
+    // Then.
+    assert!(indices.iter().all(|index| [0, 2].contains(index)));
+    assert!(indices.iter().all(|index| *index == indices[0]));
+}
+
+#[test]
+fn fleet_backend_count_change_clears_key_restriction() {
+    // Given: an empty-message request pinned to a single nonzero index.
+    let provider = rotation_provider(4);
+    provider
+        .fleet
+        .set_backend_keys(HashMap::from([("key-a".to_string(), vec![2])]));
+    assert_eq!(
+        provider
+            .fleet
+            .acquire_index(&[], Some("key-a"))
+            .expect("rotation active")
+            .index(),
+        2
+    );
+
+    // When: the healthy count changes, invalidating index bindings.
+    provider.set_backend_count(3);
+
+    // Then: the stale map is cleared and routing fails open to today's
+    // unrestricted empty-message index zero.
+    assert_eq!(
+        provider
+            .fleet
+            .acquire_index(&[], Some("key-a"))
+            .expect("rotation active")
+            .index(),
+        0
+    );
+}
+
+#[test]
+fn fleet_unknown_pinned_key_routes_unrestricted() {
+    // Given.
+    let provider = rotation_provider(4);
+    provider
+        .fleet
+        .set_backend_keys(HashMap::from([("known-key".to_string(), vec![2])]));
+
+    // When / Then: an unknown pin does not produce an empty candidate set.
+    assert_eq!(
+        provider
+            .fleet
+            .acquire_index(&[], Some("unknown-key"))
+            .expect("rotation active")
+            .index(),
+        0
+    );
+}
+
+#[test]
+fn fleet_unknown_key_warning_is_rate_limited() {
+    // Given: a fresh Fleet and a fixed epoch-millisecond timestamp.
+    let provider = rotation_provider(4);
+    let now_ms = 1_000_000;
+
+    // When / Then: the first occurrence warns, an immediate repeat is
+    // suppressed, and the interval boundary permits the next warning.
+    assert!(provider.fleet.should_warn_unknown_key(now_ms));
+    assert!(!provider.fleet.should_warn_unknown_key(now_ms));
+    assert!(provider.fleet.should_warn_unknown_key(now_ms + 60_000));
+}
+
+#[test]
+fn fleet_empty_backend_key_map_is_unrestricted_without_warning() {
+    // Given: the normal homogeneous-fleet discovery state.
+    let provider = rotation_provider(4);
+    provider.fleet.set_backend_keys(HashMap::new());
+
+    // When / Then: empty discovery state takes the silent path, not the
+    // stale-client warning path.
+    assert!(matches!(
+        provider.fleet.key_group("key-a", 4),
+        super::fleet::KeyGroup::Unrestricted
+    ));
+}
+
+#[test]
+fn fleet_key_affinity_kill_switch_values_disable_restriction() {
+    // Given / When / Then: the documented false values disable affinity;
+    // other and missing values preserve the default-enabled behavior.
+    assert!(!super::fleet::key_affinity_value_enabled(Some("0")));
+    assert!(!super::fleet::key_affinity_value_enabled(Some("false")));
+    assert!(!super::fleet::key_affinity_value_enabled(Some("FALSE")));
+    assert!(super::fleet::key_affinity_value_enabled(Some("1")));
+    assert!(super::fleet::key_affinity_value_enabled(None));
+}
+
+#[test]
+fn select_index_returns_none_when_rotation_disabled() {
+    // localhost → no rotation parts → rotation_count()==0 → canonical
+    // fallback path. Many tests (and cold-start) depend on this.
+    let provider = create_test_provider();
+    let msgs = vec![user_msg("hello")];
+    assert_eq!(provider.fleet.select_index(&msgs, None), None);
+}
+
+#[test]
+fn select_index_is_prefix_hash_mod_count_with_no_stats() {
+    // With no TTFT samples recorded, selection is pure prefix affinity:
+    // `prefix_router.route(messages) % count`.
+    let provider = rotation_provider(8);
+    let msgs = vec![user_msg("a stable system prompt")];
+    let expected = (provider.fleet.prefix_router.route(&msgs) % 8) as usize;
+    let got = provider
+        .fleet
+        .select_index(&msgs, None)
+        .expect("rotation active");
+    assert_eq!(got, expected);
+    // Deterministic / stable across calls (same prefix → same backend).
+    assert_eq!(provider.fleet.select_index(&msgs, None), Some(expected));
+}
+
+#[test]
+fn select_index_is_stable_across_provider_histories() {
+    let provider_a = rotation_provider(3);
+    let provider_b = rotation_provider(3);
+
+    for index in 0..100 {
+        let message_a = vec![user_msg(&format!("provider-a-prefix-{index}"))];
+        let message_b = vec![user_msg(&format!("provider-b-prefix-{}", 100 - index))];
+        provider_a.fleet.select_index(&message_a, None);
+        provider_b.fleet.select_index(&message_b, None);
+    }
+
+    let shared = vec![user_msg("shared prefix across Cloud API processes")];
+    assert_eq!(
+        provider_a.fleet.select_index(&shared, None),
+        provider_b.fleet.select_index(&shared, None)
+    );
+}
+
+#[test]
+fn acquire_index_keeps_a_small_burst_then_spills_deterministically() {
+    let provider = rotation_provider(3);
+    let messages = vec![user_msg("shared hot prefix")];
+    let primary = provider
+        .fleet
+        .select_index(&messages, None)
+        .expect("rotation active");
+
+    let leases: Vec<_> = (0..9)
+        .map(|_| {
+            provider
+                .fleet
+                .acquire_index(&messages, None)
+                .expect("rotation active")
+        })
+        .collect();
+    let indices: Vec<_> = leases.iter().map(|lease| lease.index()).collect();
+    assert_eq!(&indices[..4], &[primary; 4]);
+    assert!(indices[4..8].iter().all(|index| *index == indices[4]));
+    assert_ne!(indices[4], primary);
+    assert_ne!(indices[8], primary);
+    assert_ne!(indices[8], indices[4]);
+    assert_eq!(provider.fleet.active_prefix_loads(), 1);
+
+    drop(leases);
+    assert_eq!(provider.fleet.active_prefix_loads(), 0);
+    let after_release = provider
+        .fleet
+        .acquire_index(&messages, None)
+        .expect("rotation active");
+    assert_eq!(after_release.index(), primary);
+}
+
+#[test]
+fn colliding_prefixes_have_key_dependent_spill_orders() {
+    let provider = rotation_provider(3);
+    let mut by_primary: std::collections::HashMap<usize, (u64, Vec<usize>)> =
+        std::collections::HashMap::new();
+    let mut collision = None;
+
+    for index in 0..1_000 {
+        let messages = vec![user_msg(&format!("collision-prefix-{index}"))];
+        let route_key = provider.fleet.prefix_router.route(&messages);
+        let candidates = provider.fleet.candidate_indices(route_key, 3, None);
+        let primary = candidates[0];
+        if let Some((other_key, other_candidates)) = by_primary.get(&primary) {
+            if candidates[1..] != other_candidates[1..] {
+                collision = Some((*other_key, other_candidates.clone(), route_key, candidates));
+                break;
+            }
+        } else {
+            by_primary.insert(primary, (route_key, candidates));
+        }
+    }
+
+    let (first_key, first, second_key, second) =
+        collision.expect("find same-primary keys with different spill orders");
+    assert_eq!(first_key % 3, second_key % 3);
+    assert_eq!(first[0], second[0]);
+    assert_ne!(first[1..], second[1..]);
+}
+
+#[test]
+fn acquire_index_scopes_live_load_to_each_prefix() {
+    let provider = rotation_provider(3);
+    let first = vec![user_msg("first prefix")];
+    let second = vec![user_msg("unrelated prefix")];
+    let second_primary = provider
+        .fleet
+        .select_index(&second, None)
+        .expect("rotation active");
+
+    let held: Vec<_> = (0..8)
+        .map(|_| {
+            provider
+                .fleet
+                .acquire_index(&first, None)
+                .expect("rotation active")
+        })
+        .collect();
+    let unrelated = provider
+        .fleet
+        .acquire_index(&second, None)
+        .expect("rotation active");
+
+    assert_eq!(unrelated.index(), second_primary);
+    drop(unrelated);
+    drop(held);
+    assert_eq!(provider.fleet.active_prefix_loads(), 0);
+}
+
+#[test]
+fn acquire_index_is_deterministic_across_independent_fleets() {
+    let provider_a = rotation_provider(3);
+    let provider_b = rotation_provider(3);
+    let messages = vec![user_msg("shared prefix across processes")];
+
+    let leases_a: Vec<_> = (0..12)
+        .map(|_| {
+            provider_a
+                .fleet
+                .acquire_index(&messages, None)
+                .expect("rotation active")
+        })
+        .collect();
+    let leases_b: Vec<_> = (0..12)
+        .map(|_| {
+            provider_b
+                .fleet
+                .acquire_index(&messages, None)
+                .expect("rotation active")
+        })
+        .collect();
+
+    assert_eq!(
+        leases_a
+            .iter()
+            .map(|lease| lease.index())
+            .collect::<Vec<_>>(),
+        leases_b
+            .iter()
+            .map(|lease| lease.index())
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn follow_up_conversation_is_sticky_across_later_history_and_fleets() {
+    let provider_a = rotation_provider(3);
+    let provider_b = rotation_provider(3);
+    let initial = [
+        role_msg(crate::MessageRole::System, "shared system prefix"),
+        user_msg("synthetic conversation one"),
+    ];
+    let turn_two = vec![
+        initial[0].clone(),
+        initial[1].clone(),
+        role_msg(crate::MessageRole::Assistant, "synthetic answer one"),
+        user_msg("synthetic follow-up two"),
+    ];
+    let turn_three = vec![
+        turn_two[0].clone(),
+        turn_two[1].clone(),
+        turn_two[2].clone(),
+        turn_two[3].clone(),
+        role_msg(crate::MessageRole::Assistant, "synthetic answer two"),
+        user_msg("synthetic follow-up three"),
+    ];
+
+    let turn_two_a = provider_a
+        .fleet
+        .acquire_index(&turn_two, None)
+        .expect("rotation active");
+    let turn_three_a = provider_a
+        .fleet
+        .acquire_index(&turn_three, None)
+        .expect("rotation active");
+    let turn_three_b = provider_b
+        .fleet
+        .acquire_index(&turn_three, None)
+        .expect("rotation active");
+
+    assert_eq!(turn_two_a.index(), turn_three_a.index());
+    assert_eq!(turn_two_a.index(), turn_three_b.index());
+}
+
+#[test]
+fn follow_up_conversation_does_not_spill_while_requests_overlap() {
+    let provider = rotation_provider(3);
+    let messages = vec![
+        role_msg(crate::MessageRole::System, "shared system prefix"),
+        user_msg("synthetic initial turn"),
+        role_msg(crate::MessageRole::Assistant, "synthetic answer"),
+        user_msg("synthetic follow-up"),
+    ];
+
+    let leases: Vec<_> = (0..12)
+        .map(|_| {
+            provider
+                .fleet
+                .acquire_index(&messages, None)
+                .expect("rotation active")
+        })
+        .collect();
+
+    assert!(leases
+        .iter()
+        .all(|lease| lease.index() == leases[0].index()));
+}
+
+#[test]
+fn distinct_conversations_with_one_prefix_can_reach_all_backends() {
+    let provider = rotation_provider(3);
+    let mut seen = [false; 3];
+
+    for index in 0..1_000 {
+        let messages = vec![
+            role_msg(crate::MessageRole::System, "shared system prefix"),
+            user_msg(&format!("synthetic conversation {index}")),
+            role_msg(crate::MessageRole::Assistant, "synthetic answer"),
+        ];
+        let lease = provider
+            .fleet
+            .acquire_index(&messages, None)
+            .expect("rotation active");
+        seen[lease.index()] = true;
+        if seen.iter().all(|value| *value) {
+            break;
+        }
+    }
+
+    assert!(seen.into_iter().all(|value| value));
+}
+
+#[test]
+fn acquire_index_respects_backend_counts_one_through_four() {
+    let messages = vec![user_msg("backend count coverage")];
+    for count in 1..=4 {
+        let provider = rotation_provider(count);
+        let leases: Vec<_> = (0..20)
+            .map(|_| {
+                provider
+                    .fleet
+                    .acquire_index(&messages, None)
+                    .expect("rotation active")
+            })
+            .collect();
+        assert!(leases.iter().all(|lease| lease.index() < count));
+        if count > 1 {
+            assert!(
+                leases
+                    .iter()
+                    .map(|lease| lease.index())
+                    .collect::<std::collections::HashSet<_>>()
+                    .len()
+                    > 1
+            );
+        }
+    }
+}
+
+#[test]
+fn acquire_index_tolerates_backend_count_changes_with_live_leases() {
+    let provider = rotation_provider(3);
+    let messages = vec![user_msg("topology change prefix")];
+    let held: Vec<_> = (0..9)
+        .map(|_| {
+            provider
+                .fleet
+                .acquire_index(&messages, None)
+                .expect("rotation active")
+        })
+        .collect();
+
+    provider.set_backend_count(2);
+    let after_shrink: Vec<_> = (0..8)
+        .map(|_| {
+            provider
+                .fleet
+                .acquire_index(&messages, None)
+                .expect("rotation active")
+        })
+        .collect();
+    assert!(after_shrink.iter().all(|lease| lease.index() < 2));
+
+    provider.set_backend_count(4);
+    let after_growth: Vec<_> = (0..16)
+        .map(|_| {
+            provider
+                .fleet
+                .acquire_index(&messages, None)
+                .expect("rotation active")
+        })
+        .collect();
+    assert!(after_growth.iter().all(|lease| lease.index() < 4));
+
+    drop(after_growth);
+    drop(after_shrink);
+    drop(held);
+    assert_eq!(provider.fleet.active_prefix_loads(), 0);
+}
+
+#[test]
+fn acquire_index_is_thread_safe_and_balances_a_sustained_hot_prefix() {
+    use std::sync::{Arc, Barrier};
+
+    let provider = rotation_provider(3);
+    let fleet = provider.fleet.clone();
+    let messages = Arc::new(vec![user_msg("concurrent hot prefix")]);
+    let acquired = Arc::new(Barrier::new(13));
+    let release = Arc::new(Barrier::new(13));
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let workers: Vec<_> = (0..12)
+        .map(|_| {
+            let fleet = fleet.clone();
+            let messages = messages.clone();
+            let acquired = acquired.clone();
+            let release = release.clone();
+            let sender = sender.clone();
+            std::thread::spawn(move || {
+                let lease = fleet
+                    .acquire_index(&messages, None)
+                    .expect("rotation active");
+                sender.send(lease.index()).expect("send selected index");
+                acquired.wait();
+                release.wait();
+                drop(lease);
+            })
+        })
+        .collect();
+    drop(sender);
+
+    acquired.wait();
+    let mut counts = [0usize; 3];
+    for index in receiver.iter().take(12) {
+        counts[index] += 1;
+    }
+    assert_eq!(counts, [4, 4, 4]);
+    release.wait();
+    for worker in workers {
+        worker.join().expect("routing worker should not panic");
+    }
+    assert_eq!(fleet.active_prefix_loads(), 0);
+}
+
+#[test]
+fn acquire_index_keeps_empty_messages_on_zero() {
+    let provider = rotation_provider(4);
+    let leases: Vec<_> = (0..20)
+        .map(|_| {
+            provider
+                .fleet
+                .acquire_index(&[], None)
+                .expect("rotation active")
+        })
+        .collect();
+    assert!(leases.iter().all(|lease| lease.index() == 0));
+}
+
+#[test]
+fn select_index_steers_off_pathologically_slow_preferred_backend() {
+    let provider = rotation_provider(4);
+    let msgs = vec![user_msg("route me")];
+    let preferred = (provider.fleet.prefix_router.route(&msgs) % 4) as usize;
+
+    // Warm the preferred backend as pathologically slow (>floor and >2× the
+    // fastest), and a different backend as fast. Pick the fast index to be
+    // distinct from `preferred`.
+    let fast = (preferred + 1) % 4;
+    for _ in 0..super::fleet::TTFT_WARMUP_SAMPLES {
+        provider.fleet.record_ttft(preferred, 2000.0);
+        provider.fleet.record_ttft(fast, 100.0);
+    }
+
+    let got = provider
+        .fleet
+        .select_index(&msgs, None)
+        .expect("rotation active");
+    assert_eq!(
+        got, fast,
+        "should steer from the slow preferred backend to the fastest warmed one"
+    );
+
+    // Below the slow ratio (only ~1.5× the fast peer) → keep affinity.
+    let provider2 = rotation_provider(4);
+    let preferred2 = (provider2.fleet.prefix_router.route(&msgs) % 4) as usize;
+    let other2 = (preferred2 + 1) % 4;
+    for _ in 0..super::fleet::TTFT_WARMUP_SAMPLES {
+        provider2.fleet.record_ttft(preferred2, 900.0);
+        provider2.fleet.record_ttft(other2, 600.0);
+    }
+    assert_eq!(
+        provider2.fleet.select_index(&msgs, None),
+        Some(preferred2),
+        "below the 2x slow ratio, prefix affinity wins"
+    );
+
+    // Load spillover must not reintroduce the pathological backend.
+    let leases: Vec<_> = (0..32)
+        .map(|_| {
+            provider
+                .fleet
+                .acquire_index(&msgs, None)
+                .expect("rotation active")
+        })
+        .collect();
+    assert!(leases.iter().all(|lease| lease.index() != preferred));
+}
+
+/// Stream `rounds` single-chunk responses from `index` through
+/// `TtftProbe`, each measuring a TTFT of about `ttft_ms` for a request
+/// with the given pool prompt estimate.
+async fn probe_ttft(
+    provider: &Provider,
+    index: usize,
+    prompt_tokens: Option<u64>,
+    ttft_ms: u64,
+    rounds: u32,
+) {
+    use tokio_stream::StreamExt;
+    for _ in 0..rounds {
+        let inner: StreamingResult = Box::pin(futures_util::stream::iter(vec![Ok(data_event())]));
+        let start = std::time::Instant::now() - std::time::Duration::from_millis(ttft_ms);
+        let probe = TtftProbe::new(
+            inner,
+            provider.fleet.backend_stats.clone(),
+            index,
+            prompt_tokens,
+            start,
+            None,
+        );
+        tokio::pin!(probe);
+        while probe.next().await.is_some() {}
+    }
+}
+
+/// Two backends with `msgs`' modulo primary first; the peer is warmed
+/// fast through short prompts.
+async fn two_backends_with_fast_peer(msgs: &[crate::ChatMessage]) -> (Provider, usize, usize) {
+    let provider = rotation_provider(2);
+    let preferred = (provider.fleet.prefix_router.route(msgs) % 2) as usize;
+    let peer = 1 - preferred;
+    probe_ttft(
+        &provider,
+        peer,
+        Some(500),
+        100,
+        super::fleet::TTFT_WARMUP_SAMPLES * 2,
+    )
+    .await;
+    (provider, preferred, peer)
+}
+
+#[tokio::test]
+async fn long_prompt_ttft_does_not_mark_backend_slow() {
+    assert!(super::fleet::learns_ttft(Some(8_000)));
+    assert!(!super::fleet::learns_ttft(Some(8_001)));
+
+    let msgs = vec![user_msg("route me")];
+    let (provider, preferred, _) = two_backends_with_fast_peer(&msgs).await;
+    // A cache-cold long prompt: multi-second TTFT, far past 2x the peer.
+    probe_ttft(
+        &provider,
+        preferred,
+        Some(120_000),
+        3_000,
+        super::fleet::TTFT_WARMUP_SAMPLES * 2,
+    )
+    .await;
+    assert_eq!(
+        provider.fleet.backend_stats.lock().unwrap()[preferred].samples,
+        0,
+        "long-prompt TTFT must not feed the steering EMA"
+    );
+    assert_eq!(provider.fleet.select_index(&msgs, None), Some(preferred));
+}
+
+#[tokio::test]
+async fn short_prompt_slow_ttft_still_marks_backend_slow() {
+    // `None` (no pool estimate) keeps learning from every request.
+    for prompt_tokens in [Some(2_000), None] {
+        let msgs = vec![user_msg("route me")];
+        let (provider, preferred, peer) = two_backends_with_fast_peer(&msgs).await;
+        probe_ttft(
+            &provider,
+            preferred,
+            prompt_tokens,
+            3_000,
+            super::fleet::TTFT_WARMUP_SAMPLES,
+        )
+        .await;
+        assert_eq!(
+            provider.fleet.select_index(&msgs, None),
+            Some(peer),
+            "{prompt_tokens:?}: slow short-prompt TTFT steers away"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn stale_slow_mark_expires_and_rewarms() {
+    use super::fleet::{TTFT_STAT_TTL, TTFT_WARMUP_SAMPLES};
+    use std::time::Duration;
+
+    let provider = rotation_provider(2);
+    let msgs = vec![user_msg("route me")];
+    let preferred = (provider.fleet.prefix_router.route(&msgs) % 2) as usize;
+    let peer = 1 - preferred;
+    for _ in 0..TTFT_WARMUP_SAMPLES {
+        provider.fleet.record_ttft(preferred, 2000.0);
+        provider.fleet.record_ttft(peer, 100.0);
+    }
+    assert_eq!(provider.fleet.select_index(&msgs, None), Some(peer));
+
+    // Excluded backends get no samples; the mark holds until the TTL.
+    tokio::time::advance(TTFT_STAT_TTL - Duration::from_secs(1)).await;
+    assert_eq!(provider.fleet.select_index(&msgs, None), Some(peer));
+    provider.fleet.record_ttft(peer, 100.0);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert_eq!(
+        provider.fleet.select_index(&msgs, None),
+        Some(preferred),
+        "an expired slow mark lets the backend back in"
+    );
+
+    // The first new sample restarts warmup instead of folding into the
+    // old EMA, so one sample cannot re-exclude it.
+    provider.fleet.record_ttft(preferred, 2000.0);
+    assert_eq!(
+        provider.fleet.backend_stats.lock().unwrap()[preferred].samples,
+        1
+    );
+    assert_eq!(provider.fleet.select_index(&msgs, None), Some(preferred));
+    // Still slow after a full warmup: excluded again.
+    for _ in 1..TTFT_WARMUP_SAMPLES {
+        provider.fleet.record_ttft(preferred, 2000.0);
+    }
+    assert_eq!(provider.fleet.select_index(&msgs, None), Some(peer));
+}
+
+#[tokio::test(start_paused = true)]
+async fn expired_slow_mark_returns_conversations_home() {
+    use super::fleet::{TTFT_STAT_TTL, TTFT_WARMUP_SAMPLES};
+
+    let provider = rotation_provider(2);
+    let conversation = vec![
+        role_msg(crate::MessageRole::System, "shared system prefix"),
+        user_msg("synthetic conversation one"),
+        role_msg(crate::MessageRole::Assistant, "synthetic answer one"),
+        user_msg("synthetic follow-up two"),
+    ];
+    let home = (provider
+        .fleet
+        .prefix_router
+        .route_conversation(&conversation)
+        % 2) as usize;
+    let peer = 1 - home;
+    for _ in 0..TTFT_WARMUP_SAMPLES {
+        provider.fleet.record_ttft(home, 2000.0);
+        provider.fleet.record_ttft(peer, 100.0);
+    }
+    let turn = |provider: &Provider| {
+        provider
+            .fleet
+            .acquire_index(&conversation, None)
+            .expect("rotation active")
+            .index()
+    };
+    assert_eq!(turn(&provider), peer, "a slow home is skipped");
+
+    // Conversation homes are not exempt from expiry: otherwise a host
+    // marked slow would never get its conversations back.
+    tokio::time::advance(TTFT_STAT_TTL).await;
+    assert_eq!(turn(&provider), home);
+}
+
+#[test]
+fn record_ttft_ema_warmup_then_stable() {
+    let provider = rotation_provider(4);
+    // First sample seeds the EMA exactly.
+    provider.fleet.record_ttft(0, 100.0);
+    {
+        let stats = provider.fleet.backend_stats.lock().unwrap();
+        assert_eq!(stats[0].ttft_ewma_ms, 100.0);
+        assert_eq!(stats[0].samples, 1);
+    }
+    // Warmup alpha = 0.5: 0.5*200 + 0.5*100 = 150.
+    provider.fleet.record_ttft(0, 200.0);
+    {
+        let stats = provider.fleet.backend_stats.lock().unwrap();
+        assert!((stats[0].ttft_ewma_ms - 150.0).abs() < 1e-9);
+        assert_eq!(stats[0].samples, 2);
+    }
+    // Drive past the warmup threshold so the stable alpha (0.1) applies.
+    for _ in 0..super::fleet::TTFT_WARMUP_SAMPLES {
+        provider.fleet.record_ttft(0, 150.0);
+    }
+    let before = provider.fleet.backend_stats.lock().unwrap()[0].ttft_ewma_ms;
+    // Stable alpha = 0.1: a big spike moves the EMA only ~10% toward it.
+    provider.fleet.record_ttft(0, 1150.0);
+    let after = provider.fleet.backend_stats.lock().unwrap()[0].ttft_ewma_ms;
+    let expected = 0.1 * 1150.0 + 0.9 * before;
+    assert!(
+        (after - expected).abs() < 1e-6,
+        "stable EMA step mismatch: after={after}, expected={expected}"
+    );
+    // Non-positive samples are ignored.
+    let s = provider.fleet.backend_stats.lock().unwrap()[0].samples;
+    provider.fleet.record_ttft(0, 0.0);
+    provider.fleet.record_ttft(0, -5.0);
+    assert_eq!(provider.fleet.backend_stats.lock().unwrap()[0].samples, s);
+}
+
+#[test]
+fn store_backend_count_change_clears_clients_and_resets_stats() {
+    use crate::InferenceProvider;
+    use std::sync::Arc;
+    // Verifier mode (the production path): a count CHANGE must drop the
+    // pinned index clients — the index↔backend binding is only stable while
+    // the count is — so each `None` slot is lazily re-verified against the
+    // new mapping. It also resets the per-index EMA. Seed a count, pin a
+    // client + EMA on index 0, then observe the clear/reset on the change.
+    struct NoopVerifier;
+    #[async_trait::async_trait]
+    impl crate::BackendVerifier for NoopVerifier {
+        async fn create_verified_client(
+            &self,
+            _base_url: &str,
+        ) -> Result<reqwest::Client, crate::BackendVerifyError> {
+            Ok(reqwest::Client::new())
+        }
+    }
+    let provider = Provider::new_with_verifier(
+        Config {
+            base_url: "https://glm-5-1.completions.near.ai".to_string(),
+            api_key: None,
+            completion_timeout_seconds: 30,
+            control_timeout_seconds: 30,
+        },
+        Arc::new(std::sync::RwLock::new(
+            crate::spki_verifier::FingerprintState::Bootstrap,
+        )),
+        Arc::new(NoopVerifier),
+    );
+    provider.set_backend_count(4);
+    *provider.fleet.index_clients[0].lock().unwrap() = Some(crate::VerifiedBackendClient {
+        client: reqwest::Client::new(),
+        verbatim_request: crate::VerbatimRequestSupport::Legacy,
+    });
+    for _ in 0..super::fleet::TTFT_WARMUP_SAMPLES {
+        provider.fleet.record_ttft(0, 123.0);
+    }
+
+    // Same count → no reset (clients + stats preserved).
+    provider.set_backend_count(4);
+    assert!(provider.fleet.index_clients[0].lock().unwrap().is_some());
+    assert!(provider.fleet.backend_stats.lock().unwrap()[0].samples > 0);
+
+    // Changed count → clients cleared + stats reset.
+    provider.set_backend_count(6);
+    assert!(
+        provider.fleet.index_clients[0].lock().unwrap().is_none(),
+        "count change must clear pinned index clients in verifier mode"
+    );
+    let stats = provider.fleet.backend_stats.lock().unwrap();
+    assert!(
+        stats
+            .iter()
+            .all(|s| s.samples == 0 && s.ttft_ewma_ms == 0.0),
+        "count change must reset all backend stats"
+    );
+}
+
+#[test]
+fn store_backend_count_change_keeps_legacy_clients_but_resets_stats() {
+    use crate::InferenceProvider;
+    // Legacy/no-verifier mode: index clients are eagerly pre-created and
+    // there is no verifier to lazily re-create them, so a count change must
+    // NOT clear them (clearing would wedge the provider with "no backend
+    // verifier configured"). Stats are still reset.
+    let provider = rotation_provider(4); // Provider::new → no verifier
+    for _ in 0..super::fleet::TTFT_WARMUP_SAMPLES {
+        provider.fleet.record_ttft(0, 123.0);
+    }
+    assert!(provider.fleet.index_clients[0].lock().unwrap().is_some());
+
+    provider.set_backend_count(6);
+    assert!(
+        provider.fleet.index_clients[0].lock().unwrap().is_some(),
+        "legacy eager clients must survive a count change (no verifier to rebuild them)"
+    );
+    let stats = provider.fleet.backend_stats.lock().unwrap();
+    assert!(
+        stats
+            .iter()
+            .all(|s| s.samples == 0 && s.ttft_ewma_ms == 0.0),
+        "count change must still reset all backend stats in legacy mode"
+    );
+}
+
+#[test]
+fn set_backend_keys_same_map_preserves_index_state() {
+    // Given: a verifier-backed fleet with a published key map and live index state.
+    let provider = verifier_rotation_provider(4);
+    let map = HashMap::from([("key-a".to_string(), vec![0, 2])]);
+    provider.fleet.set_backend_keys(map.clone());
+    *provider.fleet.index_clients[0].lock().unwrap() = Some(crate::VerifiedBackendClient {
+        client: reqwest::Client::new(),
+        verbatim_request: crate::VerbatimRequestSupport::Legacy,
+    });
+    provider.fleet.record_ttft(0, 123.0);
+
+    // When: discovery publishes equal map content again.
+    provider.fleet.set_backend_keys(map);
+
+    // Then: neither the pinned client nor its per-index measurements are cleared.
+    assert!(provider.fleet.index_clients[0].lock().unwrap().is_some());
+    let stats = provider.fleet.backend_stats.lock().unwrap();
+    assert_eq!(stats[0].samples, 1);
+    assert_eq!(stats[0].ttft_ewma_ms, 123.0);
+}
+
+#[test]
+fn set_backend_keys_changed_map_clears_verifier_clients_and_resets_stats() {
+    // Given: a verifier-backed fleet with index state tied to the current key map.
+    let provider = verifier_rotation_provider(4);
+    provider
+        .fleet
+        .set_backend_keys(HashMap::from([("key-a".to_string(), vec![0, 2])]));
+    *provider.fleet.index_clients[0].lock().unwrap() = Some(crate::VerifiedBackendClient {
+        client: reqwest::Client::new(),
+        verbatim_request: crate::VerbatimRequestSupport::Legacy,
+    });
+    provider.fleet.record_ttft(0, 123.0);
+
+    // When: the key map changes while backend count stays fixed.
+    provider
+        .fleet
+        .set_backend_keys(HashMap::from([("key-b".to_string(), vec![1, 3])]));
+
+    // Then: stale pinned clients and all index-bound measurements are cleared.
+    assert!(provider.fleet.index_clients[0].lock().unwrap().is_none());
+    let stats = provider.fleet.backend_stats.lock().unwrap();
+    assert!(stats
+        .iter()
+        .all(|stat| stat.samples == 0 && stat.ttft_ewma_ms == 0.0));
+}
+
+#[test]
+fn set_backend_keys_empty_over_empty_preserves_index_stats() {
+    // Given: a homogeneous fleet with the default empty key map and live stats.
+    let provider = rotation_provider(4);
+    provider.fleet.record_ttft(0, 123.0);
+
+    // When: discovery publishes the same empty map.
+    provider.fleet.set_backend_keys(HashMap::new());
+
+    // Then: the common homogeneous update is a no-op.
+    let stats = provider.fleet.backend_stats.lock().unwrap();
+    assert_eq!(stats[0].samples, 1);
+    assert_eq!(stats[0].ttft_ewma_ms, 123.0);
+}
+
+#[test]
+fn fallback_indices_for_restricts_pinned_key_group() {
+    // Given: only indices 0 and 2 hold the pinned key.
+    let provider = rotation_provider(4);
+    provider
+        .fleet
+        .set_backend_keys(HashMap::from([("key-a".to_string(), vec![0, 2])]));
+
+    // When.
+    let order = provider.fleet.fallback_indices_for(0, Some("key-a"));
+
+    // Then: the tried backend and both foreign-key backends are excluded.
+    assert_eq!(order, vec![2]);
+    assert!(!order.contains(&1));
+    assert!(!order.contains(&3));
+}
+
+#[test]
+fn fallback_indices_for_unpinned_request_is_unrestricted() {
+    // Given: a mixed-key fleet, but no request pin.
+    let provider = rotation_provider(4);
+    provider
+        .fleet
+        .set_backend_keys(HashMap::from([("key-a".to_string(), vec![0, 2])]));
+
+    // When.
+    let order = provider.fleet.fallback_indices_for(0, None);
+
+    // Then: today's all-other-indices behavior is unchanged.
+    assert_eq!(order, vec![1, 2, 3]);
+}
+
+#[test]
+fn fallback_indices_for_exhausted_pinned_group_is_empty() {
+    // Given: the tried backend is the pinned key group's only member.
+    let provider = rotation_provider(4);
+    provider
+        .fleet
+        .set_backend_keys(HashMap::from([("key-a".to_string(), vec![1])]));
+
+    // When.
+    let order = provider.fleet.fallback_indices_for(1, Some("key-a"));
+
+    // Then: no foreign-key backend is attempted.
+    assert!(order.is_empty());
+}
+
+#[test]
+fn fallback_indices_for_unknown_key_is_unrestricted() {
+    // Given: discovery has a key map that does not contain the request pin.
+    let provider = rotation_provider(4);
+    provider
+        .fleet
+        .set_backend_keys(HashMap::from([("known-key".to_string(), vec![2])]));
+
+    // When.
+    let order = provider.fleet.fallback_indices_for(0, Some("unknown-key"));
+
+    // Then: UnknownKey keeps the existing fall-open policy.
+    assert_eq!(order, vec![1, 2, 3]);
+}
+
+#[test]
+fn fallback_indices_orders_warmed_fastest_first_and_skips_tried() {
+    let provider = rotation_provider(4);
+    // Warm indices 1 (slow) and 3 (fast); leave 0 and 2 unwarmed.
+    for _ in 0..super::fleet::TTFT_WARMUP_SAMPLES {
+        provider.fleet.record_ttft(1, 800.0);
+        provider.fleet.record_ttft(3, 120.0);
+    }
+    let order = provider.fleet.fallback_indices_for(0, None);
+    assert!(!order.contains(&0), "tried index must be skipped");
+    // Warmed fastest first (3 before 1), then unwarmed (just 2 here).
+    assert_eq!(order, vec![3, 1, 2]);
+}
+
+#[tokio::test]
+async fn ttft_probe_records_on_first_content_chunk_only() {
+    use std::sync::{Arc, Mutex};
+    use tokio_stream::StreamExt;
+
+    let stats = Arc::new(Mutex::new(vec![
+        super::fleet::BackendStat::default();
+        crate::rotation::MAX_FANOUT
+    ]));
+    // Leading control event (no chunk) → must NOT record; first data chunk
+    // → records exactly one sample; subsequent data chunk → no new sample.
+    let items: Vec<Result<SSEEvent, CompletionError>> = vec![
+        Ok(control_event(": keepalive\n")),
+        Ok(data_event()),
+        Ok(data_event()),
+    ];
+    let inner: StreamingResult = Box::pin(futures_util::stream::iter(items));
+    let index = 2usize;
+    // Start a few ms in the past so the measured TTFT is strictly positive
+    // (a 0ms reading is dropped by the EMA guard) — deterministic regardless
+    // of how fast the test polls.
+    let start = std::time::Instant::now() - std::time::Duration::from_millis(5);
+    let probe = TtftProbe::new(inner, stats.clone(), index, None, start, None);
+    tokio::pin!(probe);
+    let mut count = 0;
+    while let Some(_ev) = probe.next().await {
+        count += 1;
+    }
+    assert_eq!(count, 3, "all events must pass through unchanged");
+    let s = stats.lock().unwrap()[index];
+    assert_eq!(
+        s.samples, 1,
+        "exactly one TTFT sample recorded on the first content chunk"
+    );
+    assert!(s.ttft_ewma_ms >= 0.0);
+}
+
+#[tokio::test]
+async fn ttft_probe_releases_route_lease_at_end_of_stream() {
+    use tokio_stream::StreamExt;
+
+    let provider = rotation_provider(3);
+    let messages = vec![user_msg("streamed prefix")];
+    let lease = provider
+        .fleet
+        .acquire_index(&messages, None)
+        .expect("rotation active");
+    assert_eq!(provider.fleet.active_prefix_loads(), 1);
+    let inner: StreamingResult = Box::pin(futures_util::stream::empty());
+    let probe = TtftProbe::new(
+        inner,
+        provider.fleet.backend_stats.clone(),
+        lease.index(),
+        None,
+        std::time::Instant::now(),
+        Some(lease),
+    );
+    tokio::pin!(probe);
+
+    assert!(probe.next().await.is_none());
+    assert_eq!(provider.fleet.active_prefix_loads(), 0);
+}
+
+#[test]
+fn pin_chat_connection_promotes_pending_rotation_to_signature_rotation() {
+    // The streaming fallback stores `request_hash → index` in
+    // `pending_rotation` because the chat_id isn't known at send time.
+    // Once the first chunk yields a chat_id, `pin_chat_connection`
+    // must promote that mapping into `signature_rotation` so the
+    // signature fetch reuses the same rotation index. Without this
+    // promotion the signature endpoint would land on the LB-chosen
+    // backend and 404.
+    let provider = create_test_provider();
+    provider
+        .fleet
+        .pending_rotation
+        .lock()
+        .unwrap()
+        .insert("req-hash-abc".to_string(), 2);
+    provider.pin_chat_connection("req-hash-abc", "chatcmpl-xyz");
+    let stored = provider
+        .fleet
+        .signature_rotation
+        .lock()
+        .unwrap()
+        .get("chatcmpl-xyz")
+        .copied();
+    assert_eq!(stored, Some(2));
+    // Pending entry should be drained so a future `request_hash` reuse
+    // can't accidentally surface the stale index.
+    assert!(provider.fleet.pending_rotation.lock().unwrap().is_empty());
+}
+
+#[test]
+fn pin_chat_connection_with_empty_chat_id_drains_pending_without_writing_signature() {
+    // The pool's orphan-cleanup path (`provider.pin_chat_connection(hash, "")`)
+    // must drop the pending mapping without leaking an entry under an
+    // empty chat_id key — otherwise every orphan request would
+    // collide on the same `""` signature_rotation slot.
+    let provider = create_test_provider();
+    provider
+        .fleet
+        .pending_rotation
+        .lock()
+        .unwrap()
+        .insert("req-hash-orphan".to_string(), 1);
+    provider.pin_chat_connection("req-hash-orphan", "");
+    assert!(provider.fleet.pending_rotation.lock().unwrap().is_empty());
+    assert!(provider.fleet.signature_rotation.lock().unwrap().is_empty());
+}
+
+#[test]
+fn unpin_chat_connection_clears_signature_rotation() {
+    let provider = create_test_provider();
+    provider
+        .fleet
+        .signature_rotation
+        .lock()
+        .unwrap()
+        .insert("chat-1".to_string(), 4);
+    provider.unpin_chat_connection("chat-1");
+    assert!(provider.fleet.signature_rotation.lock().unwrap().is_empty());
+}
+
+// --- Characterization tests for get_signature's fetch/retry behavior over
+// a real (mock) HTTP backend. With an IP-literal base_url the rotation path
+// is disabled, so these exercise the general-client walk + the 404 (signing
+// race) retry. They pin the network-facing contract the Fleet
+// extraction must preserve. ---
+
+/// Spawn a mock HTTP/1.1 backend. Each incoming request is answered with the
+/// status at `script[request_index]` (saturating at the last entry); a 200
+/// carries a valid `ChatSignature` JSON body. Returns the address, the
+/// acceptor handle (abort to stop), and a counter of requests served.
+async fn spawn_signature_mock(
+    script: Vec<u16>,
+) -> (
+    std::net::SocketAddr,
+    tokio::task::JoinHandle<()>,
+    Arc<std::sync::atomic::AtomicUsize>,
+) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let counter = Arc::new(AtomicUsize::new(0));
+    let counter_acc = counter.clone();
+    let handle = tokio::spawn(async move {
+        loop {
+            let (mut sock, _) = match listener.accept().await {
+                Ok(c) => c,
+                Err(_) => break,
+            };
+            let script = script.clone();
+            let counter_conn = counter_acc.clone();
+            tokio::spawn(async move {
+                // Read request headers (until CRLFCRLF); we don't need the body.
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 1024];
+                loop {
+                    match sock.read(&mut tmp).await {
+                        Ok(0) => return,
+                        Ok(n) => {
+                            buf.extend_from_slice(&tmp[..n]);
+                            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        Err(_) => return,
+                    }
+                }
+                let idx = counter_conn.fetch_add(1, Ordering::SeqCst);
+                let status = *script.get(idx).or_else(|| script.last()).unwrap_or(&404);
+                let resp = if status == 200 {
+                    let body = serde_json::json!({
+                        "text": "req:resp",
+                        "signature": "0xsig",
+                        "signing_address": "0xabc",
+                        "signing_algo": "ecdsa",
+                    })
+                    .to_string();
+                    format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                } else {
+                    format!(
+                        "HTTP/1.1 {status} ERR\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.flush().await;
+            });
+        }
+    });
+    (addr, handle, counter)
+}
+
+fn mock_provider(addr: std::net::SocketAddr) -> Provider {
+    Provider::new(Config {
+        base_url: format!("http://{addr}"),
+        api_key: None,
+        completion_timeout_seconds: 5,
+        control_timeout_seconds: 5,
+    })
+}
+
+/// A 404 is the signing-race signal: the first fetch misses, the retry hits.
+#[tokio::test]
+async fn get_signature_fetches_once_and_retries_a_404() {
+    use crate::InferenceProvider;
+    use std::sync::atomic::Ordering;
+    for (statuses, fetches) in [(vec![200], 1), (vec![404, 200], 2)] {
+        let (addr, handle, counter) = spawn_signature_mock(statuses).await;
+        let provider = mock_provider(addr);
+
+        let sig = provider
+            .get_signature("chat-1", Some("ecdsa".to_string()))
+            .await
+            .unwrap_or_else(|e| panic!("{fetches} fetches: {e:?}"));
+
+        assert_eq!(sig.signing_algo, "ecdsa", "{fetches} fetches");
+        assert_eq!(sig.signing_address, "0xabc", "{fetches} fetches");
+        assert_eq!(counter.load(Ordering::SeqCst), fetches);
+        handle.abort();
+    }
+}
+
+#[tokio::test]
+async fn get_signature_persistent_404_fails_after_bounded_retries() {
+    use crate::InferenceProvider;
+    use std::sync::atomic::Ordering;
+    // Always 404: the fetch must give up after a bounded number of attempts
+    // (1 initial + one per backoff in the schedule), not loop forever.
+    let (addr, handle, counter) = spawn_signature_mock(vec![404]).await;
+    let provider = mock_provider(addr);
+    let res = provider
+        .get_signature("chat-1", Some("ecdsa".to_string()))
+        .await;
+    assert!(res.is_err(), "persistent 404 is a definitive failure");
+    assert_eq!(
+        counter.load(Ordering::SeqCst),
+        1 + super::SIGNATURE_FETCH_BACKOFFS_MS.len(),
+        "1 initial fetch + one retry per backoff entry"
+    );
+    handle.abort();
+}
+
+/// The general and fallback clients return a backend redirect as an error
+/// instead of following it.
+#[tokio::test]
+async fn general_and_fallback_clients_do_not_follow_redirects() {
+    use crate::InferenceProvider;
+    let server = MockServer::start().await;
+    let moved = format!("{}/moved", server.uri());
+    for (verb, route) in [
+        ("POST", "/v1/chat/completions"),
+        ("GET", "/v1/attestation/report"),
+    ] {
+        Mock::given(method(verb))
+            .and(path(route))
+            .respond_with(ResponseTemplate::new(307).insert_header("location", moved.as_str()))
+            .mount(&server)
+            .await;
+    }
+    Mock::given(path("/moved"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let provider = Provider::new(Config {
+        base_url: server.uri(),
+        api_key: None,
+        completion_timeout_seconds: 5,
+        control_timeout_seconds: 5,
+    });
+
+    // No rotation for an IP-literal URL: chat goes through the fallback client.
+    let params: ChatCompletionParams = serde_json::from_value(serde_json::json!({
+        "model": "test-model",
+        "messages": [{"role": "user", "content": "hi"}],
+    }))
+    .unwrap();
+    let chat = provider.chat_completion(params, "hash".to_string()).await;
+    assert!(
+        matches!(
+            chat,
+            Err(CompletionError::HttpError {
+                status_code: 307,
+                ..
+            })
+        ),
+        "{chat:?}"
+    );
+
+    // The attestation report is fetched with the general client.
+    let report = provider
+        .get_attestation_report("test-model".to_string(), None, None, None, false)
+        .await;
+    assert!(
+        matches!(&report, Err(AttestationError::FetchError(msg)) if msg.contains("307")),
+        "{report:?}"
+    );
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn get_attestation_report_delegates_to_fleet_without_recursing() {
+    use crate::InferenceProvider;
+    // Regression guard for the Provider -> Fleet delegation: the
+    // trait method must forward to self.fleet, not self (which would resolve
+    // back to the same trait method and recurse to a stack overflow). The
+    // provider points at http://localhost with no server, so this returns a
+    // transport error quickly — the point is that it RETURNS, not overflows.
+    let provider = create_test_provider();
+    let res = provider
+        .get_attestation_report("test-model".to_string(), None, None, None, false)
+        .await;
+    assert!(
+        res.is_err(),
+        "expected a transport error (no backend), not a value or a stack overflow"
+    );
+}
+
+#[test]
+fn signature_fetch_backoff_is_bounded_and_terminates() {
+    // The signature-fetch retry runs in the hot path before `[DONE]`, so
+    // it must add only a small, bounded delay and always terminate.
+    // Index 0 is the wait before the 2nd attempt; the schedule yields
+    // `len + 1` total attempts and then `None`.
+    let n = super::SIGNATURE_FETCH_BACKOFFS_MS.len();
+    assert!(n >= 1, "must retry at least once");
+
+    // Retries terminate: no backoff at or beyond the final attempt index.
+    assert!(super::signature_fetch_backoff(n).is_none());
+    assert!(super::signature_fetch_backoff(n + 5).is_none());
+
+    // Each scheduled retry yields a positive, sane delay.
+    for i in 0..n {
+        let d = super::signature_fetch_backoff(i).expect("backoff present");
+        assert!(d > std::time::Duration::ZERO);
+        assert!(d <= std::time::Duration::from_secs(1));
+    }
+
+    // Total added latency stays comfortably under the caller's 5s
+    // FINALIZE_TIMEOUT budget.
+    let total_ms: u64 = super::SIGNATURE_FETCH_BACKOFFS_MS.iter().sum();
+    assert!(
+        total_ms < 2_000,
+        "total backoff {total_ms}ms must stay well under FINALIZE_TIMEOUT"
+    );
+}
+
+/// Client keys named like the internal replica routing headers, sent end
+/// to end through a mock upstream reached over the rotation URLs
+/// (`glm-i<N>.mock.test`, resolved to the mock).
+mod replica_hint_strip {
+    use super::Provider;
+    use crate::attested::nearai::upstream_headers::{REPLICA_HINT, REPLICA_HINT_HOST};
+    use crate::attested::nearai::Config;
+    use crate::{ChatCompletionParams, InferenceProvider};
+    use futures_util::TryStreamExt;
+    use std::sync::Arc;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// Hands out clients that resolve every rotation host to the mock
+    /// upstream.
+    struct ResolvingVerifier(std::net::SocketAddr);
+
+    #[async_trait::async_trait]
+    impl crate::BackendVerifier for ResolvingVerifier {
+        async fn create_verified_client(
+            &self,
+            _base_url: &str,
+        ) -> Result<reqwest::Client, crate::BackendVerifyError> {
+            let mut builder = reqwest::Client::builder();
+            for index in 0..4 {
+                builder = builder.resolve(&format!("glm-i{index}.mock.test"), self.0);
+            }
+            Ok(builder.build().unwrap())
+        }
+    }
+
+    /// A 4-backend rotation provider whose index clients all reach
+    /// `upstream`.
+    fn upstream_provider(upstream: &MockServer) -> Provider {
+        let addr = *upstream.address();
+        let provider = Provider::new_with_verifier(
+            Config {
+                base_url: format!("http://glm.mock.test:{}", addr.port()),
+                api_key: None,
+                completion_timeout_seconds: 5,
+                control_timeout_seconds: 5,
+            },
+            Arc::new(std::sync::RwLock::new(
+                crate::spki_verifier::FingerprintState::Bootstrap,
+            )),
+            Arc::new(ResolvingVerifier(addr)),
+        );
+        provider.set_backend_count(4);
+        provider
+    }
+
+    /// Answers JSON or SSE by the request's `stream` flag.
+    fn respond(request: &wiremock::Request) -> ResponseTemplate {
+        let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+        if body["stream"] == true {
+            let chunk = serde_json::json!({"id": "synthetic",
+                    "object": "chat.completion.chunk", "created": 0,
+                    "model": "synthetic-model", "choices": [{"index": 0,
+                    "delta": {"content": "ok"}, "finish_reason": "stop"}]});
+            ResponseTemplate::new(200).set_body_raw(
+                format!("data: {chunk}\n\ndata: [DONE]\n\n"),
+                "text/event-stream",
+            )
+        } else {
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "synthetic", "object": "chat.completion", "created": 0,
+                "model": "synthetic-model", "choices": [{"index": 0,
+                "message": {"role": "assistant", "content": "ok"},
+                "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1,
+                    "total_tokens": 2}
+            }))
+        }
+    }
+
+    async fn mock_upstream() -> MockServer {
+        let upstream = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(respond)
+            .mount(&upstream)
+            .await;
+        upstream
+    }
+
+    /// Sends `params` once non-streaming and once streaming.
+    async fn send_both(provider: &Provider, params: ChatCompletionParams) {
+        provider
+            .chat_completion(params.clone(), "synthetic-hash-json".into())
+            .await
+            .expect("json completion");
+        let stream = provider
+            .chat_completion_stream(params, "synthetic-hash-sse".into())
+            .await
+            .expect("sse completion");
+        let _: Vec<_> = stream.try_collect().await.expect("sse stream");
+    }
+
+    #[tokio::test]
+    async fn client_extra_cannot_inject_replica_hint_or_host() {
+        let upstream = mock_upstream().await;
+        let canonical = mock_upstream().await;
+        let canonical_provider = Provider::new(Config::new(canonical.uri(), None, Some(5)));
+        let mut injected: ChatCompletionParams = serde_json::from_value(serde_json::json!({
+            "model": "z-ai/glm-5.3-flash",
+            "messages": [{"role": "user", "content": "synthetic replica hint"}],
+        }))
+        .unwrap();
+        injected
+            .extra
+            .insert(REPLICA_HINT.to_string(), serde_json::json!("3"));
+        injected
+            .extra
+            .insert(REPLICA_HINT_HOST.to_string(), serde_json::json!("h-evil"));
+        send_both(&upstream_provider(&upstream), injected.clone()).await;
+        send_both(&canonical_provider, injected).await;
+
+        let mut requests = upstream.received_requests().await.unwrap();
+        requests.extend(canonical.received_requests().await.unwrap());
+        assert_eq!(requests.len(), 4);
+        for request in &requests {
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            for name in [REPLICA_HINT, REPLICA_HINT_HOST] {
+                assert!(
+                    request.headers.get(name).is_none(),
+                    "client {name} became an upstream header"
+                );
+                assert!(
+                    body.get(name).is_none(),
+                    "client {name} reached the upstream body"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn v4_strict_pin_rejects_cold_discovery_and_unknown_key() {
+    // Direct non-rotation URL does not enforce rotation pinning.
+    let direct = Provider::new(Config {
+        base_url: "http://127.0.0.1:8080".into(),
+        api_key: None,
+        completion_timeout_seconds: 5,
+        control_timeout_seconds: 5,
+    });
+    assert!(direct.fleet.ensure_strict_v4_pin(Some("any-key")).is_ok());
+
+    // Rotation-enabled URL with cold discovery (count == 0) returns 503.
+    let rot = Provider::new(Config {
+        base_url: "https://my-model.completions.near.ai".into(),
+        api_key: None,
+        completion_timeout_seconds: 5,
+        control_timeout_seconds: 5,
+    });
+    match rot.fleet.ensure_strict_v4_pin(Some("key-a")) {
+        Err(CompletionError::HttpError { status_code, .. }) => assert_eq!(status_code, 503),
+        other => panic!("expected 503 on cold discovery, got {other:?}"),
+    }
+
+    // Backends discovered, but key map still empty -> 503.
+    rot.set_backend_count(3);
+    match rot.fleet.ensure_strict_v4_pin(Some("key-a")) {
+        Err(CompletionError::HttpError { status_code, .. }) => assert_eq!(status_code, 503),
+        other => panic!("expected 503 on empty key map, got {other:?}"),
+    }
+
+    // Populated key map: matching key succeeds, unknown key returns NoPubKeyProvider.
+    rot.set_backend_keys(HashMap::from([("key-a".to_string(), vec![0, 2])]));
+    assert!(rot.fleet.ensure_strict_v4_pin(Some("KEY-A")).is_ok());
+    assert!(matches!(
+        rot.fleet.ensure_strict_v4_pin(Some("key-missing")),
+        Err(CompletionError::NoPubKeyProvider(_))
+    ));
+
+    // Strict fallback policy never widens to unrestricted indices on unknown key.
+    assert!(rot
+        .fleet
+        .fallback_indices_for_with_policy(0, Some("key-missing"), true)
+        .is_empty());
+    assert_eq!(
+        rot.fleet
+            .fallback_indices_for_with_policy(0, Some("key-a"), true),
+        vec![2]
+    );
+}
+
+/// A discovery cycle that began before another push was applied is
+/// discarded, so a slow cycle never replaces a newer count.
+#[test]
+fn older_discovery_push_cannot_overwrite_newer_one() {
+    let provider = rotation_provider(4);
+    let push = |generation, count| crate::DiscoveryPush {
+        generation,
+        count,
+        keys: HashMap::new(),
+        known_keys: std::collections::HashSet::new(),
+        complete: true,
+    };
+    let started = provider.count_generation();
+    assert!(provider.apply_discovery(push(started, 5)));
+    assert!(!provider.apply_discovery(push(started, 4)));
+    assert_eq!(provider.fleet.backend_count(), 5);
+
+    let current = provider.count_generation();
+    assert!(provider.apply_discovery(push(current, 4)));
+    assert_eq!(provider.fleet.backend_count(), 4);
+}
+
+#[test]
+fn v4_strict_pin_allows_homogeneous_fleet_and_handles_lifecycle() {
+    let rot = Provider::new(Config {
+        base_url: "https://my-model.completions.near.ai".into(),
+        api_key: None,
+        completion_timeout_seconds: 5,
+        control_timeout_seconds: 5,
+    });
+
+    // Cold start with incomplete discovery must NOT treat the fleet as
+    // homogeneous even if known_keys were supplied: fail closed with 503.
+    let gen_cold = rot.count_generation();
+    assert!(rot.apply_discovery(crate::DiscoveryPush {
+        generation: gen_cold,
+        count: 3,
+        keys: HashMap::new(),
+        known_keys: std::collections::HashSet::from(["key-ecdsa".to_string()]),
+        complete: false,
+    }));
+    match rot.fleet.ensure_strict_v4_pin(Some("key-ecdsa")) {
+        Err(CompletionError::HttpError { status_code, .. }) => assert_eq!(status_code, 503),
+        other => panic!("expected 503 on incomplete cold discovery, got {other:?}"),
+    }
+    assert!(rot
+        .fleet
+        .fallback_indices_for_with_policy(0, Some("key-ecdsa"), true)
+        .is_empty());
+
+    // Complete homogeneous 3-replica discovery: `key_index_map()` is empty,
+    // while `known_keys` holds all verified signing keys across algos.
+    let gen0 = rot.count_generation();
+    assert!(rot.apply_discovery(crate::DiscoveryPush {
+        generation: gen0,
+        count: 3,
+        keys: HashMap::new(),
+        known_keys: std::collections::HashSet::from([
+            "Key-Ecdsa".to_string(),
+            "Key-Ed25519".to_string(),
+        ]),
+        complete: true,
+    }));
+
+    // Matching keys (any casing) succeed; unknown keys are rejected immediately.
+    assert!(rot.fleet.ensure_strict_v4_pin(Some("KEY-ECDSA")).is_ok());
+    assert!(rot.fleet.ensure_strict_v4_pin(Some("key-ed25519")).is_ok());
+    assert!(matches!(
+        rot.fleet.ensure_strict_v4_pin(Some("key-stale")),
+        Err(CompletionError::NoPubKeyProvider(_))
+    ));
+
+    // Strict fallback widens across homogeneous siblings only for verified
+    // keys, never for unknown keys.
+    assert_eq!(
+        rot.fleet
+            .fallback_indices_for_with_policy(0, Some("KEY-ECDSA"), true),
+        vec![1, 2]
+    );
+    assert!(rot
+        .fleet
+        .fallback_indices_for_with_policy(0, Some("key-stale"), true)
+        .is_empty());
+
+    // Partial discovery cycle with same count keeps previously verified
+    // homogeneous keys (e.g. one probe timed out transiently).
+    let gen1 = rot.count_generation();
+    assert!(rot.apply_discovery(crate::DiscoveryPush {
+        generation: gen1,
+        count: 3,
+        keys: HashMap::new(),
+        known_keys: std::collections::HashSet::new(),
+        complete: false,
+    }));
+    assert!(rot.fleet.ensure_strict_v4_pin(Some("key-ed25519")).is_ok());
+
+    // Complete discovery cycle replaces known keys, dropping retired ones.
+    let gen2 = rot.count_generation();
+    assert!(rot.apply_discovery(crate::DiscoveryPush {
+        generation: gen2,
+        count: 3,
+        keys: HashMap::new(),
+        known_keys: std::collections::HashSet::from(["key-ecdsa".to_string()]),
+        complete: true,
+    }));
+    assert!(rot.fleet.ensure_strict_v4_pin(Some("key-ecdsa")).is_ok());
+    assert!(matches!(
+        rot.fleet.ensure_strict_v4_pin(Some("key-ed25519")),
+        Err(CompletionError::NoPubKeyProvider(_))
+    ));
+
+    // Count change clears known keys, and a subsequent incomplete discovery
+    // cycle stays fail-closed (503) until complete coverage is confirmed.
+    rot.set_backend_count(4);
+    match rot.fleet.ensure_strict_v4_pin(Some("key-ecdsa")) {
+        Err(CompletionError::HttpError { status_code, .. }) => assert_eq!(status_code, 503),
+        other => panic!("expected 503 after count change, got {other:?}"),
+    }
+    let gen_after_count = rot.count_generation();
+    assert!(rot.apply_discovery(crate::DiscoveryPush {
+        generation: gen_after_count,
+        count: 4,
+        keys: HashMap::new(),
+        known_keys: std::collections::HashSet::from(["key-ecdsa".to_string()]),
+        complete: false,
+    }));
+    match rot.fleet.ensure_strict_v4_pin(Some("key-ecdsa")) {
+        Err(CompletionError::HttpError { status_code, .. }) => assert_eq!(status_code, 503),
+        other => panic!("expected 503 after count change + incomplete cycle, got {other:?}"),
+    }
+    assert!(rot
+        .fleet
+        .fallback_indices_for_with_policy(0, Some("key-ecdsa"), true)
+        .is_empty());
+
+    // Divergent -> homogeneous transition drops the retired root's key.
+    let gen3 = rot.count_generation();
+    assert!(rot.apply_discovery(crate::DiscoveryPush {
+        generation: gen3,
+        count: 2,
+        keys: HashMap::from([
+            ("key-old".to_string(), vec![0]),
+            ("key-new".to_string(), vec![1]),
+        ]),
+        known_keys: std::collections::HashSet::new(),
+        complete: true,
+    }));
+    assert!(rot.fleet.ensure_strict_v4_pin(Some("key-old")).is_ok());
+
+    // An incomplete cycle at the same count that missed one root keeps the
+    // divergent map intact so fallback never widens across roots.
+    let gen3b = rot.count_generation();
+    assert!(rot.apply_discovery(crate::DiscoveryPush {
+        generation: gen3b,
+        count: 2,
+        keys: HashMap::new(),
+        known_keys: std::collections::HashSet::new(),
+        complete: false,
+    }));
+    assert!(rot
+        .fleet
+        .fallback_indices_for_with_policy(0, Some("key-old"), true)
+        .is_empty());
+
+    let gen4 = rot.count_generation();
+    assert!(rot.apply_discovery(crate::DiscoveryPush {
+        generation: gen4,
+        count: 2,
+        keys: HashMap::new(),
+        known_keys: std::collections::HashSet::from(["key-new".to_string()]),
+        complete: true,
+    }));
+    assert!(rot.fleet.ensure_strict_v4_pin(Some("key-new")).is_ok());
+    assert!(matches!(
+        rot.fleet.ensure_strict_v4_pin(Some("key-old")),
+        Err(CompletionError::NoPubKeyProvider(_))
+    ));
+
+    // Homogeneous -> divergent transition on an incomplete cycle clears
+    // known_backend_keys and enforces the newly observed divergent map.
+    let gen5 = rot.count_generation();
+    assert!(rot.apply_discovery(crate::DiscoveryPush {
+        generation: gen5,
+        count: 2,
+        keys: HashMap::from([
+            ("key-new".to_string(), vec![0]),
+            ("key-rotated".to_string(), vec![1]),
+        ]),
+        known_keys: std::collections::HashSet::new(),
+        complete: false,
+    }));
+    assert!(rot
+        .fleet
+        .fallback_indices_for_with_policy(0, Some("key-new"), true)
+        .is_empty());
+    assert!(rot.fleet.ensure_strict_v4_pin(Some("key-rotated")).is_ok());
+}
+
+#[test]
+fn v4_replay_error_classification_and_retry_status_policy() {
+    let replay = classify_upstream_http_error(
+        400,
+        r#"{"error":{"message":"Duplicate nonce","type":"invalid_request_error","code":"e2ee_replay"}}"#,
+    );
+    assert!(matches!(replay, CompletionError::E2eeReplay(_)));
+
+    let bad_req = classify_upstream_http_error(
+        400,
+        r#"{"error":{"message":"Invalid encrypted request","type":"invalid_request_error","code":"invalid_request"}}"#,
+    );
+    assert!(matches!(
+        bad_req,
+        CompletionError::HttpError {
+            status_code: 400,
+            ..
+        }
+    ));
+
+    // Under E2EE v4, only explicit pre-execution overload statuses (429/503) are retryable.
+    assert!(Fleet::is_rotation_retryable_status_for(429, true));
+    assert!(Fleet::is_rotation_retryable_status_for(503, true));
+    assert!(!Fleet::is_rotation_retryable_status_for(500, true));
+    assert!(!Fleet::is_rotation_retryable_status_for(502, true));
+    assert!(!Fleet::is_rotation_retryable_status_for(504, true));
+    assert!(Fleet::is_rotation_retryable_status_for(500, false));
+    assert!(Fleet::is_rotation_retryable_status_for(502, false));
+}
+
+#[tokio::test]
+async fn send_non_chat_pinned_classifies_http_errors_on_non_pinned_path() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn spawn_status_server(status_line: &'static str, body: &'static str) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test listener");
+        let addr = listener.local_addr().expect("local addr");
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = socket.read(&mut buf).await;
+                let resp = format!(
+                        "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    let cases = [
+        (
+            "400 Bad Request",
+            r#"{"error":{"message":"Duplicate nonce","type":"invalid_request_error","code":"e2ee_replay"}}"#,
+            None,
+        ),
+        (
+            "429 Too Many Requests",
+            r#"{"error":{"message":"Queue full","type":"rate_limit_error"}}"#,
+            Some(429u16),
+        ),
+        (
+            "503 Service Unavailable",
+            r#"{"error":{"message":"Busy","type":"server_error"}}"#,
+            Some(503u16),
+        ),
+    ];
+
+    for (status_line, body, expected_http_status) in cases {
+        let base_url = spawn_status_server(status_line, body).await;
+        let provider = Provider::new(Config {
+            base_url,
+            api_key: None,
+            completion_timeout_seconds: 5,
+            control_timeout_seconds: 5,
+        });
+        let res = provider
+            .fleet
+            .send_non_chat_pinned(
+                NonChatEndpoint::Score,
+                &reqwest::header::HeaderMap::new(),
+                bytes::Bytes::from_static(b"{}"),
+                None,
+                "seed",
+                Duration::from_secs(5),
+            )
+            .await;
+        match (expected_http_status, res) {
+            (None, Err(CompletionError::E2eeReplay(_))) => {}
+            (Some(expected), Err(CompletionError::HttpError { status_code, .. })) => {
+                assert_eq!(status_code, expected);
+            }
+            (_, other) => panic!("unexpected result for {status_line}: {other:?}"),
+        }
+    }
+}

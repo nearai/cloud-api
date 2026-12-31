@@ -77,7 +77,6 @@ pub struct GrantFixture {
     pub spend_limit: Option<i64>,
     pub concurrent_limit: Option<u32>,
     pub allowed_models: Option<Vec<String>>,
-    pub fallback_enabled: bool,
     pub request_priority: i32,
     pub created_by_user_id: Uuid,
     pub api_key_active: bool,
@@ -96,7 +95,6 @@ impl GrantFixture {
             spend_limit: None,
             concurrent_limit: None,
             allowed_models: None,
-            fallback_enabled: true,
             request_priority: 0,
             created_by_user_id: Uuid::new_v4(),
             api_key_active: true,
@@ -120,19 +118,16 @@ impl GrantFixture {
     }
 
     /// The admit allow of this tenant: its organization, key, workspace, creator and priority,
-    /// and the route the platform resolves for it (a second candidate only when the
-    /// organization allows a fallback).
+    /// and a route with two candidates.
     pub fn admitted(&self) -> cp_client::admit::AdmitAllowed {
-        let candidates = if self.fallback_enabled { 2 } else { 1 };
         let mut body = crate::admit::allowed_for(
             self.organization_id,
             self.api_key_id,
-            crate::admit::route(candidates),
+            crate::admit::route(2),
         );
         body.identity.workspace_id = cp_client::admit::Id(self.workspace_id);
         body.identity.created_by_user_id = cp_client::admit::Id(self.created_by_user_id);
         body.dispatch.request_priority = self.request_priority;
-        body.dispatch.fallback_enabled = self.fallback_enabled;
         body
     }
 }

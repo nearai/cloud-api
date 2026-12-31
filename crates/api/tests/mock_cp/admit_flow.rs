@@ -865,12 +865,11 @@ async fn the_admit_call_the_record_and_the_response_share_one_minted_request_id(
     assert_eq!(records[0]["payload"]["request_id"], inference_id.as_str());
 }
 
-/// The route is the only gate on a third-party provider: the admit answer's
-/// `dispatch.fallback_enabled` does not change who may serve. A route naming `chutes`
-/// is served by the Chutes provider with the flag on or off; a route naming only `vllm`
-/// never reaches it, even when the vllm provider is down.
+/// The route is the only gate on a third-party provider. A route naming `chutes` is served
+/// by the Chutes provider; a route naming only `vllm` never reaches it, even when the vllm
+/// provider is down.
 #[tokio::test]
-async fn the_route_not_the_fallback_flag_decides_whether_a_third_party_may_serve() {
+async fn the_route_decides_whether_a_third_party_may_serve() {
     let model = format!("nearai/route-gate-{}", uuid::Uuid::new_v4());
     let cp = MockCp::start().await;
     cp.catalog(&[CatalogModelFixture::listed(
@@ -924,7 +923,7 @@ async fn the_route_not_the_fallback_flag_decides_whether_a_third_party_may_serve
         .register_pinned_provider(model.clone(), chutes.clone(), Some(1_000_000))
         .await;
 
-    let ask = |name: &str, provider_type, flag| {
+    let ask = |name: &str, provider_type| {
         let api_key = key(name);
         let stack = &stack;
         let model = model.clone();
@@ -932,7 +931,6 @@ async fn the_route_not_the_fallback_flag_decides_whether_a_third_party_may_serve
             let grant = GrantFixture::tenant();
             let mut admitted = grant.admitted();
             admitted.route[0].provider_type = provider_type;
-            admitted.dispatch.fallback_enabled = flag;
             stack.cp.grant_admitted(&api_key, &grant, admitted).await;
             stack
                 .chat(
@@ -947,20 +945,16 @@ async fn the_route_not_the_fallback_flag_decides_whether_a_third_party_may_serve
         }
     };
 
-    for (name, flag) in [("chutes-flag-on", true), ("chutes-flag-off", false)] {
-        let response = ask(name, cp_client::admit::ServedProviderType::Chutes, flag).await;
-        assert_eq!(response.status_code(), 200, "{}", response.text());
-        assert_eq!(response.header("x-serving-provider"), "chutes");
-    }
-    assert_eq!(chutes.chat_completion_call_count(), 2);
+    let response = ask("chutes-route", cp_client::admit::ServedProviderType::Chutes).await;
+    assert_eq!(response.status_code(), 200, "{}", response.text());
+    assert_eq!(response.header("x-serving-provider"), "chutes");
+    assert_eq!(chutes.chat_completion_call_count(), 1);
 
-    for (name, flag) in [("vllm-flag-on", true), ("vllm-flag-off", false)] {
-        let response = ask(name, cp_client::admit::ServedProviderType::Vllm, flag).await;
-        assert_ne!(response.status_code(), 200, "{}", response.text());
-    }
+    let response = ask("vllm-route", cp_client::admit::ServedProviderType::Vllm).await;
+    assert_ne!(response.status_code(), 200, "{}", response.text());
     assert_eq!(
         chutes.chat_completion_call_count(),
-        2,
+        1,
         "a vllm-only route never reaches the third party"
     );
 }

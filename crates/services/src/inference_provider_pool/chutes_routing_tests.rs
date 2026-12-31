@@ -55,6 +55,7 @@ async fn pool_with_chutes(
     Arc<InferenceProviderTrait>,
 ) {
     let pool = InferenceProviderPool::new(None, ExternalProvidersConfig::default());
+    pool.set_retry_initial_delay(std::time::Duration::from_millis(1));
     let near = Arc::new(MockProvider::new().with_tier(ProviderTier::Near));
     pool.register_provider(MODEL.into(), near.clone()).await;
     let chutes: Arc<InferenceProviderTrait> = Arc::new(

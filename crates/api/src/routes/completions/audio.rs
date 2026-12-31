@@ -35,7 +35,7 @@ pub async fn audio_transcriptions(
 ) -> axum::response::Response {
     debug!(
         "Audio transcription request from api key: {:?}",
-        api_key.api_key_id
+        api_key.api_key_id.to_string()
     );
 
     // Parse multipart form fields
@@ -259,18 +259,6 @@ pub async fn audio_transcriptions(
                     return response;
                 }
             };
-
-            if uuid::Uuid::parse_str(&api_key.api_key_id).is_err() {
-                tracing::error!("Invalid API key ID for usage tracking");
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    ResponseJson(ErrorResponse::new(
-                        "Failed to record usage - invalid API key format".to_string(),
-                        "server_error".to_string(),
-                    )),
-                )
-                    .into_response();
-            }
 
             let inference_id = usage_ticket.request_id();
             let usage_request = services::usage::RecordUsageServiceRequest {

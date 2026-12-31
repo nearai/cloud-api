@@ -217,18 +217,6 @@ async fn settle_privacy_usage(
 
     billing::require_positive_units(token_count)?;
 
-    if Uuid::parse_str(&api_key.api_key_id).is_err() {
-        tracing::error!("Invalid API key ID for usage tracking");
-        return Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            ResponseJson(ErrorResponse::new(
-                "Failed to record usage".to_string(),
-                "server_error".to_string(),
-            )),
-        )
-            .into_response());
-    }
-
     let usage_request = services::usage::RecordUsageServiceRequest {
         organization_id,
         input_tokens: token_count,

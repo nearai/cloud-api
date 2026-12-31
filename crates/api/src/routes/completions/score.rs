@@ -190,11 +190,6 @@ pub async fn score(
                 Err(response) => return response,
             };
 
-            // Check the API key ID before recording usage
-            if let Err(response) = billing::check_billing_api_key_id(&api_key) {
-                return *response;
-            }
-
             let inference_id = usage_ticket.request_id();
 
             let usage_request = services::usage::ports::RecordUsageServiceRequest {

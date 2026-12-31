@@ -613,11 +613,7 @@ async fn handle_request(
         .unwrap_or_else(IntoResponse::into_response);
     }
 
-    let billing_seed = match prepare_billing_seed(
-        endpoint,
-        &api_key.api_key_id,
-        model.input_cost_per_token,
-    ) {
+    let billing_seed = match prepare_billing_seed(endpoint, model.input_cost_per_token) {
         Ok(seed) => seed,
         Err(error) => {
             tracing::error!(model = %model.model_name, "Invalid native Anthropic billing context");
@@ -699,20 +695,12 @@ async fn handle_request(
 
 fn prepare_billing_seed(
     endpoint: AnthropicRawEndpoint,
-    api_key_id: &str,
     input_cost_per_token: i64,
 ) -> RouteResult<Option<NativeBillingSeed>> {
     if endpoint == AnthropicRawEndpoint::CountTokens {
         return Ok(None);
     }
 
-    Uuid::parse_str(api_key_id).map_err(|_| {
-        AnthropicRouteError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "api_error",
-            "Internal server error",
-        )
-    })?;
     let cache_write_cost_per_token = five_minute_cache_write_rate(input_cost_per_token)
         .ok_or_else(|| {
             AnthropicRouteError::new(
@@ -1921,18 +1909,13 @@ redact-thinking-2026-02-12";
     #[test]
     fn count_tokens_never_requires_or_creates_billing_state() {
         assert_eq!(
-            prepare_billing_seed(AnthropicRawEndpoint::CountTokens, "not-a-uuid", -1).unwrap(),
+            prepare_billing_seed(AnthropicRawEndpoint::CountTokens, -1).unwrap(),
             None
         );
 
-        let api_key_id = Uuid::new_v4();
-        let seed = prepare_billing_seed(
-            AnthropicRawEndpoint::Messages,
-            &api_key_id.to_string(),
-            3_000,
-        )
-        .unwrap()
-        .unwrap();
+        let seed = prepare_billing_seed(AnthropicRawEndpoint::Messages, 3_000)
+            .unwrap()
+            .unwrap();
         assert_eq!(seed.cache_write_cost_per_token, 3_750);
     }
 

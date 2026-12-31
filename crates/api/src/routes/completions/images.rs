@@ -30,7 +30,7 @@ pub async fn image_generations(
     requested_model.set(&request.model);
     debug!(
         "Image generation request from api key: {:?}",
-        api_key.api_key_id
+        api_key.api_key_id.to_string()
     );
     debug!(
         "Image generation request: org={}, workspace={}",
@@ -208,12 +208,6 @@ pub async fn image_generations(
                 return response;
             }
             let provider_request_id = response_with_bytes.response.id.clone();
-
-            // Check the API key ID before recording usage
-            if Uuid::parse_str(&api_key.api_key_id).is_err() {
-                tracing::error!("Invalid API key ID for usage tracking");
-                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-            }
 
             let inference_id = usage_ticket.request_id();
 
@@ -419,7 +413,10 @@ pub async fn image_edits(
     requested_model: RequestedModel,
     mut multipart: axum::extract::Multipart,
 ) -> axum::response::Response {
-    debug!("Image edit request from api key: {:?}", api_key.api_key_id);
+    debug!(
+        "Image edit request from api key: {:?}",
+        api_key.api_key_id.to_string()
+    );
 
     let encryption_headers = match crate::routes::common::validate_encryption_headers_with_policy(
         &headers,
@@ -724,12 +721,6 @@ pub async fn image_edits(
                 return response;
             }
             let provider_request_id = response_with_bytes.response.id.clone();
-
-            // Check the API key ID before recording usage
-            if Uuid::parse_str(&api_key.api_key_id).is_err() {
-                tracing::error!("Invalid API key ID for usage tracking");
-                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-            }
 
             let inference_id = usage_ticket.request_id();
 

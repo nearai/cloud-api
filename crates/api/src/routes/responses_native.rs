@@ -47,9 +47,6 @@ pub(super) async fn handle(
     }
     let alias =
         (requested != model.model_name).then(|| format!("{requested} -> {}", model.model_name));
-    if Uuid::parse_str(&api_key.api_key_id).is_err() {
-        return error(StatusCode::INTERNAL_SERVER_ERROR, "Invalid billing context");
-    }
     let context = NativeResponsesContext {
         gateway_profile: api_key.gateway_profile,
         request_hash,

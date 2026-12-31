@@ -740,14 +740,7 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
         let organization_id = request.organization_id;
         let workspace_id = request.workspace_id;
         let request_id = request.request_id;
-        let api_key_id = match uuid::Uuid::parse_str(&request.api_key_id) {
-            Ok(id) => id,
-            Err(e) => {
-                let err = ports::CompletionError::InvalidParams(format!("Invalid API key ID: {e}"));
-                self.record_error(&err, None);
-                return Err(err);
-            }
-        };
+        let api_key_id = request.api_key_id;
         let is_streaming = request.stream.unwrap_or(false);
 
         let chat_messages = Self::prepare_chat_messages(&request.messages);
@@ -1030,14 +1023,7 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
             chat_params.raw_body = None;
         }
 
-        let api_key_id = match uuid::Uuid::parse_str(&request.api_key_id) {
-            Ok(id) => id,
-            Err(e) => {
-                let err = ports::CompletionError::InvalidParams(format!("Invalid API key ID: {e}"));
-                self.record_error(&err, Some(canonical_name));
-                return Err(err);
-            }
-        };
+        let api_key_id = request.api_key_id;
 
         // Update params with canonical name if it's different
         if canonical_name != &request.model {

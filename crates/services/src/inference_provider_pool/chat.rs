@@ -1,5 +1,8 @@
+use super::failover::BudgetOperation;
 use super::failover::{TTFT_EWMA_ALPHA_STABLE, TTFT_EWMA_ALPHA_WARMUP, TTFT_WARMUP_SAMPLES};
 use super::*;
+use crate::common::encryption_headers;
+use inference_providers::models::CompletionError;
 use inference_providers::{ChatCompletionParams, StreamingResult, StreamingResultExt};
 
 /// Carry the routing pin to the provider for backend-key affinity. The NEAR

@@ -1,4 +1,5 @@
 use super::*;
+use inference_providers::models::CompletionError;
 use regex::Regex;
 
 /// Replace Python object representations in provider errors while retaining the surrounding text.

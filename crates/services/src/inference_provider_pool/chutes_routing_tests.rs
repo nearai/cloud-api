@@ -1,4 +1,5 @@
 use super::*;
+use crate::common::encryption_headers;
 use base64::Engine;
 use inference_providers::attested::chutes::{
     evidence::InstanceEvidence,
@@ -6,6 +7,7 @@ use inference_providers::attested::chutes::{
     Config, Provider,
 };
 use inference_providers::mock::MockProvider;
+use inference_providers::models::CompletionError;
 use inference_providers::ChatCompletionParams;
 use inference_providers::ProviderTier;
 use serde_json::json;

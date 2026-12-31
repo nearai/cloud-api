@@ -1,8 +1,10 @@
 use super::error_classify::{
     record_provider_attempt, ProviderAttemptMetric, ProviderAttemptResult,
 };
+use super::provider_attribution::served_provider_attribution;
 use super::provider_attribution::ServedProviderResult;
 use super::*;
+use inference_providers::models::CompletionError;
 use inference_providers::ChatCompletionParams;
 
 #[derive(Clone, Copy)]

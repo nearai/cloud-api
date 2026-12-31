@@ -11371,13 +11371,19 @@ mod tests {
         let server = start_fast_path_server(ModelsBehavior::Hang).await;
         let verifier = make_verifier(pinned_state(&["aa"]));
         let base_url = format!("http://{}", server.addr);
+        let start = std::time::Instant::now();
         let result = verifier
             .try_pinned_fast_path(&base_url, pinned_state(&["aa"]), Duration::from_millis(500))
             .await;
+        let elapsed = start.elapsed();
         let err = result.expect_err("expected Err on hanging probe");
         assert!(
             err.contains("timed out"),
             "err should mention timeout, got: {err}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(4),
+            "probe should give up at its budget, took {elapsed:?}"
         );
         assert_eq!(server.models_hits.load(AtomicOrdering::SeqCst), 1);
     }

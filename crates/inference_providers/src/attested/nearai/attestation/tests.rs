@@ -656,7 +656,8 @@ async fn ephemeral_public_collection_returns_healthy_reports_after_short_grace()
             .await
             .unwrap();
 
-        assert!(started.elapsed() < Duration::from_secs(3));
+        // Under the production grace (2 s) this would not return in time.
+        assert!(started.elapsed() < Duration::from_millis(1500));
         assert_eq!(reports.len(), 1);
         assert_eq!(
             reports[0]["intel_quote"],

@@ -78,6 +78,7 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
+      pull-requests: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -125,14 +126,14 @@ jobs:
               .map((c) => ({ author: c.user?.login, path: c.path, line: c.line, body: c.body }));
             fs.writeFileSync('pr-data/comments.json', JSON.stringify(comments, null, 1));
 
-      # Version and SHA256 as in claude.yml.
+      # SHA256 is from the release manifest (see code.claude.com/docs/en/setup).
       - name: Install verified Claude CLI
         id: cli
         run: |
           set -euo pipefail
           test "$(uname -m)" = x86_64
-          version=2.1.322
-          sha256=bfb3703ad5380242328459bc62ada4bde8ae7ba57c6e1eeadb9c00e08874c478
+          version=2.1.339
+          sha256=d75a18d2410ad9e4975803acf90135def745fa25a676baf84387265e82254bfe
           install_dir=$(mktemp -d "${RUNNER_TEMP}/claude.XXXXXX")
           curl --fail --silent --show-error --location --retry 3 \
             "https://downloads.claude.ai/claude-code-releases/${version}/linux-x64/claude" \

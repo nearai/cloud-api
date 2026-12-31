@@ -54,20 +54,6 @@ make test-integration
 make test
 ```
 
-### Provider integration tests
-
-The provider integration tests use a mock provider by default. To run them
-against a real vLLM server:
-
-```bash
-export USE_REAL_VLLM=true
-export VLLM_BASE_URL=http://localhost:8002
-export VLLM_API_KEY=your_vllm_api_key_here  # Optional
-export VLLM_TEST_TIMEOUT_SECS=30  # Optional
-
-cargo nextest run --test integration_tests
-```
-
 ## Configuration
 
 The application is configured with environment variables or a `.env` file. See

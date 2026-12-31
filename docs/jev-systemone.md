@@ -241,8 +241,7 @@ input/output token rates and actual provider attribution. Provider errors retain
 their HTTP status (provider authentication failures become 502); upstream error
 bodies are not echoed because validation errors can contain client state.
 Upstream 429 responses use `error.type: upstream_rate_limit_exceeded`, distinct
-from the gateway's `rate_limit_exceeded`; concurrency errors include the model
-and configured limit. HTTP 429 remains retryable by client SDKs according to
+from the gateway's `rate_limit_exceeded`; concurrency errors name the model. HTTP 429 remains retryable by client SDKs according to
 their own retry policies.
 
 ## Self-hosted TEE contract

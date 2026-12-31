@@ -11,7 +11,6 @@ use crate::usage::{
     five_minute_cache_write_rate, CacheWriteBilling, RecordUsageServiceRequest, TextServiceTier,
 };
 use inference_providers::{ChatMessage, MessageRole, SSEEvent, StreamChunk, StreamingResult};
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -152,7 +151,6 @@ where
     total_itl_ms: f64,
     // Pre-allocated low-cardinality metric tags (for Datadog/OTLP)
     metric_tags: Vec<String>,
-    concurrent_counter: Option<Arc<AtomicU32>>,
     /// Last received usage stats from streaming chunks
     last_usage_stats: Option<inference_providers::TokenUsage>,
     estimated_input_tokens: u32,
@@ -853,11 +851,6 @@ where
     S: Stream<Item = Result<SSEEvent, inference_providers::CompletionError>> + Unpin,
 {
     fn drop(&mut self) {
-        // Decrement concurrent counter if present
-        if let Some(counter) = &self.concurrent_counter {
-            counter.fetch_sub(1, Ordering::Release);
-        }
-
         // Every successful finalization path reaches `StreamState::Done` only
         // after it has stored a provider signature or explicitly released the
         // provider-signature routing pin. If the stream is dropped first (for
@@ -895,36 +888,6 @@ where
 
         // Always record usage in Drop (async, fire-and-forget)
         self.record_usage_and_metrics();
-    }
-}
-
-/// RAII guard for concurrent request slots.
-/// Automatically releases the slot when dropped, ensuring proper cleanup even if the request panics.
-/// Use `disarm()` to take ownership of the counter without decrementing (e.g., to transfer it
-/// to an `InterceptStream` that will handle decrement on drop).
-struct ConcurrentSlotGuard {
-    counter: Option<Arc<std::sync::atomic::AtomicU32>>,
-}
-
-impl ConcurrentSlotGuard {
-    fn new(counter: Arc<AtomicU32>) -> Self {
-        Self {
-            counter: Some(counter),
-        }
-    }
-
-    /// Disarm the guard and return the counter without decrementing.
-    /// Used when transferring counter ownership to `InterceptStream`.
-    fn disarm(&mut self) -> Option<Arc<AtomicU32>> {
-        self.counter.take()
-    }
-}
-
-impl Drop for ConcurrentSlotGuard {
-    fn drop(&mut self) {
-        if let Some(counter) = &self.counter {
-            counter.fetch_sub(1, Ordering::Release);
-        }
     }
 }
 
@@ -1861,21 +1824,9 @@ impl CompletionServiceImpl {
         Ok(Some(requested))
     }
 
-    /// The concurrency slot of a request. Admission enforces the organization's concurrency
-    /// (`concurrency_limited`), so nothing is counted or refused here: the slot is a private
-    /// counter its guard releases. The slot plumbing goes with dispatch from the route.
-    fn try_acquire_concurrent_slot(
-        &self,
-        _organization_id: Uuid,
-        _model_id: Uuid,
-        _model_name: &str,
-    ) -> Result<Arc<AtomicU32>, ports::CompletionError> {
-        Ok(Arc::new(AtomicU32::new(1)))
-    }
-
     #[expect(
         clippy::too_many_arguments,
-        reason = "InterceptStream construction needs the full tracing, billing, timing and concurrency context at one ownership boundary"
+        reason = "InterceptStream construction needs the full tracing, billing, and timing context at one ownership boundary"
     )]
     fn handle_stream_with_context(
         &self,
@@ -1890,7 +1841,6 @@ impl CompletionServiceImpl {
         service_start_time: Instant,
         provider_start_time: Instant,
         estimated_input_tokens: Option<u32>,
-        concurrent_counter: Option<Arc<AtomicU32>>,
         usage_ticket: crate::usage_sink::UsageTicket,
         attestation_supported: bool,
         store_provider_chat_signature: bool,
@@ -1931,7 +1881,6 @@ impl CompletionServiceImpl {
             last_token_time: None,
             total_itl_ms: 0.0,
             metric_tags,
-            concurrent_counter,
             last_usage_stats: None,
             estimated_input_tokens: estimated_input_tokens.unwrap_or(0),
             streamed_output_bytes: 0,
@@ -1965,16 +1914,6 @@ impl CompletionServiceImpl {
 
 #[async_trait::async_trait]
 impl ports::CompletionServiceTrait for CompletionServiceImpl {
-    async fn acquire_concurrent_slot(
-        &self,
-        organization_id: Uuid,
-        model_id: Uuid,
-        model_name: &str,
-    ) -> Result<ports::ConcurrentRequestGuard, ports::CompletionError> {
-        self.try_acquire_concurrent_slot(organization_id, model_id, model_name)
-            .map(ports::ConcurrentRequestGuard::new)
-    }
-
     async fn create_chat_completion_stream(
         &self,
         request: ports::CompletionRequest,
@@ -2097,13 +2036,6 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
             chat_params.raw_body = None;
         }
 
-        let counter =
-            self.try_acquire_concurrent_slot(organization_id, model.id, canonical_name)?;
-
-        // RAII guard protects against panics during stream creation.
-        // On success, disarm and transfer counter ownership to InterceptStream.
-        let mut guard = ConcurrentSlotGuard::new(counter);
-
         Self::reject_e2ee_if_unsupported(
             model.attestation_supported,
             &chat_params.extra,
@@ -2142,7 +2074,6 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
         {
             Ok(pair) => pair,
             Err(e) => {
-                // Guard will decrement counter on drop
                 let err = Self::map_provider_error(
                     &request.model,
                     &e,
@@ -2159,9 +2090,6 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
         let estimated_input_tokens =
             Self::usage_estimate_allowed(client_encryption, &provider_attribution)
                 .then_some(estimated_input_tokens);
-
-        // Transfer counter ownership to InterceptStream (which decrements on drop)
-        let counter = guard.disarm();
 
         let inference_type = if is_streaming {
             crate::usage::ports::InferenceType::ChatCompletionStream
@@ -2183,7 +2111,6 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
             service_start_time,
             provider_start_time,
             estimated_input_tokens,
-            counter,
             usage_ticket,
             model.attestation_supported,
             !request.skip_provider_chat_signature,
@@ -2315,12 +2242,6 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
         }
 
         let organization_id = request.organization_id;
-        let counter =
-            self.try_acquire_concurrent_slot(organization_id, model.id, canonical_name)?;
-
-        // RAII guard ensures slot is released on drop (panic, error, or success)
-        let _guard = ConcurrentSlotGuard::new(counter);
-
         Self::reject_e2ee_if_unsupported(
             model.attestation_supported,
             &chat_params.extra,
@@ -2563,18 +2484,9 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
 
     async fn audio_transcription(
         &self,
-        organization_id: uuid::Uuid,
-        model_id: uuid::Uuid,
-        model_name: &str,
         params: inference_providers::AudioTranscriptionParams,
         request_hash: String,
     ) -> Result<inference_providers::AudioTranscriptionResponse, ports::CompletionError> {
-        // Acquire concurrent request slot to enforce organization limits
-        let counter = self.try_acquire_concurrent_slot(organization_id, model_id, model_name)?;
-
-        // RAII guard ensures slot is released on drop (panic, error, or success)
-        let _guard = ConcurrentSlotGuard::new(counter);
-
         // Call inference provider pool with timeout protection
         let timeout_duration = std::time::Duration::from_secs(120); // 2 minute timeout for audio
         let result = tokio::time::timeout(
@@ -2633,19 +2545,9 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
 
     async fn try_rerank(
         &self,
-        organization_id: Uuid,
-        model_id: Uuid,
-        model_name: &str,
         params: inference_providers::RerankParams,
     ) -> Result<inference_providers::RerankResponse, ports::CompletionError> {
-        // Acquire concurrent request slot to enforce organization limits
-        let counter = self.try_acquire_concurrent_slot(organization_id, model_id, model_name)?;
-
-        // Create RAII guard to ensure slot is released on drop (panic, error, or success)
-        let _guard = ConcurrentSlotGuard::new(counter);
-
         // Call inference provider pool
-        // The guard will automatically release the slot when this function returns or panics
         let result = self.inference_provider_pool.rerank(params).await;
 
         // Map provider errors to service errors with proper status codes
@@ -2692,15 +2594,10 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
 
     async fn try_embeddings(
         &self,
-        organization_id: Uuid,
-        model_id: Uuid,
         model_name: &str,
         body: bytes::Bytes,
         extra: std::collections::HashMap<String, serde_json::Value>,
     ) -> Result<bytes::Bytes, ports::CompletionError> {
-        let counter = self.try_acquire_concurrent_slot(organization_id, model_id, model_name)?;
-        let _guard = ConcurrentSlotGuard::new(counter);
-
         self.inference_provider_pool
             .embeddings(model_name, body, extra)
             .await
@@ -2750,15 +2647,10 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
 
     async fn try_privacy_classify(
         &self,
-        organization_id: Uuid,
-        model_id: Uuid,
         model_name: &str,
         body: bytes::Bytes,
         extra: std::collections::HashMap<String, serde_json::Value>,
     ) -> Result<bytes::Bytes, ports::CompletionError> {
-        let counter = self.try_acquire_concurrent_slot(organization_id, model_id, model_name)?;
-        let _guard = ConcurrentSlotGuard::new(counter);
-
         self.inference_provider_pool
             .privacy_classify(model_name, body, extra)
             .await
@@ -2806,20 +2698,10 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
 
     async fn try_score(
         &self,
-        organization_id: Uuid,
-        model_id: Uuid,
-        model_name: &str,
         request_hash: String,
         params: inference_providers::ScoreParams,
     ) -> Result<inference_providers::ScoreResponse, ports::CompletionError> {
-        // Acquire concurrent request slot to enforce organization limits
-        let counter = self.try_acquire_concurrent_slot(organization_id, model_id, model_name)?;
-
-        // Create RAII guard to ensure slot is released on drop (panic, error, or success)
-        let _guard = ConcurrentSlotGuard::new(counter);
-
         // Call inference provider pool
-        // The guard will automatically release the slot when this function returns or panics
         let result = self
             .inference_provider_pool
             .score(params, request_hash)
@@ -2972,7 +2854,6 @@ mod tests {
             last_token_time: None,
             total_itl_ms: 0.0,
             metric_tags: CompletionServiceImpl::create_metric_tags("test-model"),
-            concurrent_counter: None,
             last_usage_stats: None,
             estimated_input_tokens: 7,
             streamed_output_bytes: 0,
@@ -4208,7 +4089,6 @@ mod tests {
             last_token_time: None,
             total_itl_ms: 0.0,
             metric_tags,
-            concurrent_counter: None,
             last_usage_stats: None,
             estimated_input_tokens: 1,
             streamed_output_bytes: 0,
@@ -4390,7 +4270,6 @@ mod tests {
             last_token_time: None,
             total_itl_ms: 0.0,
             metric_tags: CompletionServiceImpl::create_metric_tags("test-model"),
-            concurrent_counter: None,
             last_usage_stats: None,
             estimated_input_tokens: 1,
             streamed_output_bytes: 0,
@@ -4550,7 +4429,6 @@ mod tests {
             last_token_time: None,
             total_itl_ms: 0.0,
             metric_tags,
-            concurrent_counter: None,
             last_usage_stats: None,
             estimated_input_tokens: 1,
             streamed_output_bytes: 0,
@@ -4686,7 +4564,6 @@ mod tests {
             last_token_time: None,
             total_itl_ms: 0.0,
             metric_tags,
-            concurrent_counter: None,
             last_usage_stats: None,
             estimated_input_tokens: 1,
             streamed_output_bytes: 0,
@@ -4728,76 +4605,6 @@ mod tests {
             req.payload.itl_ms.is_none(),
             "avg_itl_ms should be None for single chunk, got {:?}",
             req.payload.itl_ms
-        );
-    }
-
-    #[tokio::test]
-    async fn test_intercept_stream_decrements_on_drop() {
-        // Test that InterceptStream decrements the counter when dropped
-        let counter = Arc::new(AtomicU32::new(1)); // Start at 1 (simulating acquired slot)
-
-        {
-            let metrics_service = Arc::new(CapturingMetricsService::new());
-            let attestation_service = Arc::new(MockAttestationService);
-
-            let stream =
-                stream::iter::<Vec<Result<SSEEvent, inference_providers::CompletionError>>>(vec![]);
-
-            let _intercept_stream = InterceptStream {
-                inner: stream,
-                attestation_service,
-                metrics_service,
-                request_id: Uuid::new_v4(),
-                organization_id: Uuid::new_v4(),
-                workspace_id: Uuid::new_v4(),
-                api_key_id: Uuid::new_v4(),
-                model_id: Uuid::new_v4(),
-                inference_type: crate::usage::ports::InferenceType::ChatCompletionStream,
-                service_start_time: Instant::now(),
-                provider_start_time: Instant::now(),
-                first_token_received: false,
-                first_token_time: None,
-                ttft_ms: None,
-                token_count: 0,
-                observed_chunk_count: 0,
-                last_token_time: None,
-                total_itl_ms: 0.0,
-                metric_tags: vec![],
-                concurrent_counter: Some(counter.clone()),
-                last_usage_stats: None,
-                estimated_input_tokens: 1,
-                streamed_output_bytes: 0,
-                output_bytes_at_last_usage: 0,
-                usage_estimate_incomplete_streams: true,
-                last_chat_id: None,
-                stream_completed: false,
-                saw_upstream_done_marker: false,
-                is_e2ee_v4: false,
-                v4_saw_end: false,
-                v4_saw_abort: false,
-                usage_ticket: crate::usage_sink::test_support::unattached_ticket(),
-                model_name: "test-model".to_string(),
-                last_finish_reason: None,
-                last_error: None,
-                state: StreamState::Streaming,
-                attestation_supported: true,
-                store_provider_chat_signature: true,
-                provider_attribution: crate::usage::ProviderAttribution::default(),
-                cache_write_cost_per_token: None,
-                requested_service_tier: None,
-                provider_service_tier: None,
-                latency_reporter: None,
-                tracing_context: None,
-                caller_credential: None,
-            };
-            // InterceptStream goes out of scope here and Drop is called
-        }
-
-        // Counter should be decremented to 0
-        assert_eq!(
-            counter.load(Ordering::Relaxed),
-            0,
-            "Counter should be 0 after stream dropped"
         );
     }
 

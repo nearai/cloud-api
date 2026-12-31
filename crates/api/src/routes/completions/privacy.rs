@@ -29,8 +29,7 @@ fn privacy_error_parts(
     let label = endpoint.label();
     match e {
         CompletionError::RateLimitExceeded(msg) => {
-            // Either the org's concurrent-request limit or a detector-side
-            // 429; `try_privacy_classify` maps both to RateLimitExceeded.
+            // A detector-side 429.
             tracing::warn!(endpoint = label, "Privacy request rate limited");
             (StatusCode::TOO_MANY_REQUESTS, "rate_limit_error", msg)
         }
@@ -423,8 +422,6 @@ pub async fn privacy_classify(
     match app_state
         .completion_service
         .try_privacy_classify(
-            organization_id,
-            model_id,
             &model_name,
             crate::routes::common::strip_client_engine_control(body),
             extra,
@@ -724,13 +721,7 @@ pub async fn privacy_redact(
 
     let response_bytes = match app_state
         .completion_service
-        .try_privacy_classify(
-            organization_id,
-            model_id,
-            &model_name,
-            upstream_bytes,
-            extra,
-        )
+        .try_privacy_classify(&model_name, upstream_bytes, extra)
         .await
     {
         Ok(b) => b,

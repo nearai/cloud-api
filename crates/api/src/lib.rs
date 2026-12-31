@@ -373,65 +373,6 @@ pub async fn init_inference_providers(
     (pool, runtime)
 }
 
-/// Initialize inference provider pool with mock providers for testing
-/// This function uses the existing MockProvider from inference_providers::mock
-/// and registers it for common test models without changing any implementations
-pub async fn init_inference_providers_with_mocks(
-    config: &ApiConfig,
-) -> (
-    Arc<services::inference_provider_pool::InferenceProviderPool>,
-    Arc<inference_providers::mock::MockProvider>,
-) {
-    use inference_providers::MockProvider;
-    use std::sync::Arc;
-
-    let pool = Arc::new(
-        services::inference_provider_pool::InferenceProviderPool::new(
-            None,
-            config.external_providers.clone(),
-        ),
-    );
-
-    // Create a MockProvider that accepts all models (using new_accept_all)
-    let mock_provider = Arc::new(MockProvider::new_accept_all());
-    let mock_provider_trait: Arc<dyn inference_providers::InferenceProvider + Send + Sync> =
-        mock_provider.clone();
-
-    // Register providers for models commonly used in tests
-    let test_models = vec![
-        "Qwen/Qwen3-30B-A3B-Instruct-2507".to_string(),
-        "Qwen/Qwen3-30B-A3B-Instruct-2507-e2e-cache-pricing".to_string(),
-        "Qwen/Qwen3-30B-A3B-Instruct-2507-e2e-high-context-completion".to_string(),
-        "Qwen/Qwen3-30B-A3B-Instruct-2507-e2e-high-context-streaming".to_string(),
-        "Qwen/Qwen3-30B-A3B-Instruct-2507-e2e-aliases".to_string(),
-        "Qwen/Qwen3-30B-A3B-Instruct-2507-e2e-alias-consistency".to_string(),
-        "zai-org/GLM-4.6".to_string(),
-        "nearai/gpt-oss-120b".to_string(),
-        "nearai/gpt-oss-120b-e2e-aliases".to_string(),
-        "dphn/Dolphin-Mistral-24B-Venice-Edition".to_string(),
-        "deepseek-ai/DeepSeek-V3.1".to_string(),
-        "Qwen/Qwen3-Omni-30B-A3B-Instruct".to_string(),
-        "Qwen/Qwen-Image-2512".to_string(),
-        "Qwen/Qwen3-Reranker-0.6B".to_string(),
-        "Qwen/Qwen3-Embedding-0.6B".to_string(),
-        "openai/privacy-filter".to_string(),
-    ];
-
-    let providers: Vec<(
-        String,
-        Arc<dyn inference_providers::InferenceProvider + Send + Sync>,
-    )> = test_models
-        .into_iter()
-        .map(|model_id| (model_id, mock_provider_trait.clone()))
-        .collect();
-
-    pool.register_providers(providers).await;
-
-    tracing::info!("Initialized inference provider pool with MockProvider for testing");
-
-    (pool, mock_provider)
-}
-
 // Browser API clients supply their own tokens, so every origin is allowed and
 // credentialed browser access is not enabled.
 fn build_cors_layer() -> CorsLayer {

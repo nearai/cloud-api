@@ -1335,6 +1335,7 @@ impl InferenceProviderPool {
 
     /// Shorten the retry backoff, so that tests can reach the retries without waiting for
     /// them. A second call is a no-op.
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn set_retry_initial_delay(&self, delay: Duration) {
         let _ = self.retry_initial_delay.set(delay);
     }
@@ -1430,6 +1431,7 @@ impl InferenceProviderPool {
     }
 
     /// Number of providers registered for `model_name`.
+    #[cfg(any(test, feature = "test-utils"))]
     pub async fn provider_count(&self, model_name: &str) -> usize {
         let mappings = self.provider_mappings.read().await;
         mappings
@@ -1439,6 +1441,7 @@ impl InferenceProviderPool {
     }
 
     /// Whether any provider is registered for `model_name`.
+    #[cfg(any(test, feature = "test-utils"))]
     pub async fn has_provider(&self, model_name: &str) -> bool {
         let mappings = self.provider_mappings.read().await;
         mappings.model_to_providers.contains_key(model_name)
@@ -1525,6 +1528,7 @@ impl InferenceProviderPool {
     /// Register a provider for a model manually (useful for testing with mock providers)
     /// Also populates model_pub_key_mapping by fetching the attestation report
     /// Fetches attestation reports for both ECDSA and Ed25519 to support both signing algorithms
+    #[cfg(any(test, feature = "test-utils"))]
     pub async fn register_provider(&self, model_id: String, provider: Arc<InferenceProviderTrait>) {
         // Fetch signing public keys for both algorithms
         // Use "mock" as URL identifier for logging (since this is typically used for mock providers)
@@ -1648,6 +1652,7 @@ impl InferenceProviderPool {
     /// startup and are not re-registered by the DB-discovery (inference-url /
     /// external) paths, so unregistering one on a metadata/activation update would
     /// leave an active catalog row with no serving provider until restart.
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn is_pinned(&self, model_name: &str) -> bool {
         self.pinned_models
             .read()
@@ -1658,6 +1663,7 @@ impl InferenceProviderPool {
     /// Register multiple providers for multiple models (useful for testing)
     /// Also populates model_pub_key_mapping by fetching attestation reports
     /// Fetches attestation reports for both ECDSA and Ed25519 to support both signing algorithms
+    #[cfg(any(test, feature = "test-utils"))]
     pub async fn register_providers(&self, providers: Vec<(String, Arc<InferenceProviderTrait>)>) {
         // Phase 1: Collect attestation reports and public keys (no locks held)
         let mut pub_key_updates: Vec<(String, Arc<InferenceProviderTrait>)> = Vec::new();

@@ -51,9 +51,9 @@ pub use signatures::{
     expect_signature, settle_signature, store_signatures_directly, stores_directly,
     SignatureQueueRepository, SignatureTicket,
 };
-pub use sink::{
-    Destination, MemorySink, SinkError, SnsSink, SpillSink, SqsSpill, TopicArns, UsageSink,
-};
+#[cfg(any(test, feature = "test-utils"))]
+pub use sink::MemorySink;
+pub use sink::{Destination, SinkError, SnsSink, SpillSink, SqsSpill, TopicArns, UsageSink};
 
 pub const METRIC_PUBLISHED: &str = "cloud_api.usage_sink.published";
 /// Attempts sent directly because the batch queue had no collectors.

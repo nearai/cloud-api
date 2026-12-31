@@ -287,6 +287,7 @@ impl SpillSink for SqsSpill {
 
 /// In-memory topics and spill queue for tests: fails the first `fail_next` sends, the next
 /// send whose body contains the text in `fail_matching`, and every send while `down` is set.
+#[cfg(any(test, feature = "test-utils"))]
 #[derive(Default)]
 pub struct MemorySink {
     pub sent: std::sync::Mutex<Vec<(Destination, String)>>,
@@ -314,6 +315,7 @@ pub struct MemorySink {
     pub spill_delay_ms: std::sync::atomic::AtomicU64,
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 impl MemorySink {
     /// The bodies published to any topic.
     pub fn sent(&self) -> Vec<String> {
@@ -389,6 +391,7 @@ impl MemorySink {
     }
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 #[async_trait]
 impl UsageSink for MemorySink {
     async fn send_batch(
@@ -404,6 +407,7 @@ impl UsageSink for MemorySink {
     }
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 #[async_trait]
 impl SpillSink for MemorySink {
     async fn spill(&self, body: &str) -> Result<(), SinkError> {

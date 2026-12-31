@@ -5,7 +5,9 @@ import json
 import sys
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import post_pr_review as review
@@ -144,6 +146,27 @@ class Post(unittest.TestCase):
     def test_skips_a_closed_pr_and_a_moved_head(self):
         for kwargs in [{"state": "closed"}, {"head": "b" * 40}]:
             self.assertEqual(self.post(self.all_answered(), **kwargs), (0, []))
+
+
+class GitHub(unittest.TestCase):
+    def calls(self, method, *outcomes):
+        """(attempts made, result or HTTP status raised) for these outcomes in order."""
+        effects = [urllib.error.HTTPError("u", o, "", {}, None) if isinstance(o, int) else mock.MagicMock(**{
+            "__enter__.return_value.read.return_value": o}) for o in outcomes]
+        env = {"GITHUB_API_URL": "https://api.test", "GITHUB_REPOSITORY": "o/r", "GH_TOKEN": "t"}
+        with mock.patch.dict(review.os.environ, env), mock.patch.object(review.time, "sleep"), \
+                mock.patch.object(review.urllib.request, "urlopen", side_effect=effects) as opened:
+            try:
+                result = review.github(method, "pulls/1", {} if method == "POST" else None)
+            except urllib.error.HTTPError as error:
+                result = error.code
+            return opened.call_count, result
+
+    def test_only_reads_are_retried_and_only_for_a_transient_failure(self):
+        self.assertEqual(self.calls("GET", 502, 429, b'{"ok": 1}'), (3, {"ok": 1}))
+        self.assertEqual(self.calls("GET", 502, 502, 502), (3, 502))
+        self.assertEqual(self.calls("GET", 404), (1, 404))
+        self.assertEqual(self.calls("POST", 502), (1, 502))
 
 
 if __name__ == "__main__":

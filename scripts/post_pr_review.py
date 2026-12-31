@@ -14,7 +14,9 @@ import os
 import pathlib
 import re
 import sys
+import time
 import unicodedata
+import urllib.error
 import urllib.request
 
 LIMIT = 4000
@@ -100,8 +102,16 @@ def github(method: str, path: str, payload: dict | None = None) -> dict:
                  "Content-Type": "application/json"},
         method=method,
     )
-    with urllib.request.urlopen(request, timeout=30) as response:
-        return json.load(response)
+    # Reads are retried, so a brief API failure does not drop finished reviews. Posts are not.
+    for wait in (2, 10, None) if method == "GET" else (None,):
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                return json.load(response)
+        except (urllib.error.URLError, TimeoutError) as error:
+            if wait is None or getattr(error, "code", 500) not in (429, 500, 502, 503, 504):
+                raise
+            time.sleep(wait)
+    raise AssertionError("unreachable")
 
 
 def post(directory: str, env: dict, call=github) -> int:

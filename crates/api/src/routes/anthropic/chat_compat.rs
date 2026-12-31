@@ -94,11 +94,11 @@ pub(super) async fn respond(
     drop(body);
     let mut completion = convert_chat_request_to_service(
         &request,
-        key.api_key.created_by_user_id.0,
-        key.api_key.id.0.clone(),
-        key.organization.id.0,
-        key.workspace.id.0,
-        key.organization.request_priority,
+        key.created_by_user_id.0,
+        key.api_key_id.clone(),
+        key.organization_id,
+        key.workspace_id,
+        key.request_priority,
         signing.request_hash.clone(),
         None,
         request_id,

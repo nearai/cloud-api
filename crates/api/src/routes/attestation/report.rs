@@ -203,7 +203,7 @@ pub async fn get_attestation_report(
 ) -> Result<axum::response::Response, (StatusCode, ResponseJson<ErrorResponse>)> {
     // An unlisted model has a report only for an organization that may use it.
     let caller = match api_key {
-        Some(Extension(api_key)) => ModelCaller::Organization(api_key.organization.id.0),
+        Some(Extension(api_key)) => ModelCaller::Organization(api_key.organization_id),
         None => ModelCaller::Anonymous,
     };
     // Held until the report is built.

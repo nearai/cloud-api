@@ -94,15 +94,17 @@ async fn the_identity_answer_becomes_the_request_identity_and_settings() {
     .await;
     let (admission, _) = setup(&server, Duration::from_secs(1));
     let granted = admission.identify("sk-a").await.unwrap();
-    assert_eq!(granted.organization.id.0.to_string(), ORG);
-    assert_eq!(granted.workspace.id.0.to_string(), WORKSPACE);
-    assert_eq!(granted.api_key.id.0, KEY);
-    assert_eq!(granted.api_key.spend_limit, Some(900));
-    assert!(!granted.organization.fallback_enabled());
-    assert_eq!(granted.organization.request_priority, 3);
+    assert_eq!(granted.organization_id.to_string(), ORG);
+    assert_eq!(granted.workspace_id.to_string(), WORKSPACE);
+    assert_eq!(granted.api_key_id, KEY);
     assert_eq!(
-        granted.organization.allowed_models(),
-        Some(["m1".to_string()].into_iter().collect())
+        granted.created_by_user_id.0,
+        Uuid::from_u128(0x44444444_4444_4444_8444_444444444444)
+    );
+    assert_eq!(granted.request_priority, 3);
+    assert_eq!(
+        granted.policy.allowed_models.as_deref(),
+        Some(&["m1".to_string()].into_iter().collect())
     );
 }
 
@@ -449,29 +451,12 @@ fn allowed(candidates: usize) -> AdmitAllowed {
 #[test]
 fn an_admitted_key_context_comes_from_the_answer_alone() {
     let one = authenticated_from_admit(&allowed(1));
-    assert_eq!(one.organization.id.0.to_string(), ORG);
-    assert_eq!(one.workspace.organization_id.0.to_string(), ORG);
-    assert_eq!(one.api_key.id.0, KEY);
-    assert_eq!(one.workspace.id.0.to_string(), WORKSPACE);
-    assert_eq!(one.api_key.workspace_id.0.to_string(), WORKSPACE);
-    assert_eq!(one.api_key.created_by_user_id.0, Uuid::from_u128(4));
-    assert_eq!(one.organization.request_priority, -2);
-    assert_eq!(one.organization.allowed_models(), None);
-    assert!(!one.organization.fallback_enabled(), "no fallback flag");
-    let policy = one.policy.expect("a policy");
-    assert_eq!(policy.allowed_models, None);
-
-    // The permission is the answer's flag, not the route's length.
-    let mut with_flag = allowed(1);
-    with_flag.dispatch.fallback_enabled = true;
-    assert!(authenticated_from_admit(&with_flag)
-        .organization
-        .fallback_enabled());
-    let mut two_without = allowed(2);
-    two_without.dispatch.fallback_enabled = false;
-    assert!(!authenticated_from_admit(&two_without)
-        .organization
-        .fallback_enabled());
+    assert_eq!(one.organization_id.to_string(), ORG);
+    assert_eq!(one.api_key_id, KEY);
+    assert_eq!(one.workspace_id.to_string(), WORKSPACE);
+    assert_eq!(one.created_by_user_id.0, Uuid::from_u128(4));
+    assert_eq!(one.request_priority, -2);
+    assert_eq!(one.policy.allowed_models, None);
 }
 
 /// With every repeat permit taken, a request whose admit attempts all faulted makes no repeat

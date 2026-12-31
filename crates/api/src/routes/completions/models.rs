@@ -41,8 +41,8 @@ pub async fn models(
     // a filter. Checked again here, so any other caller keeps the public
     // catalog whatever authenticated the request.
     let filtered_organization = api_key
-        .filter(|Extension(key)| key.organization.allowed_models().is_some())
-        .map(|Extension(key)| key.organization.id.0);
+        .filter(|Extension(key)| key.policy.allowed_models.is_some())
+        .map(|Extension(key)| key.organization_id);
 
     let Some(organization_id) = filtered_organization else {
         let models = app_state

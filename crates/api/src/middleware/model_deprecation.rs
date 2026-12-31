@@ -133,7 +133,7 @@ pub async fn model_deprecation_middleware(
         .extensions()
         .get::<AuthenticatedApiKey>()
         .map_or(ModelCaller::Anonymous, |api_key| {
-            ModelCaller::Organization(api_key.organization.id.0)
+            ModelCaller::Organization(api_key.organization_id)
         });
 
     let mut response = next.run(request).await;

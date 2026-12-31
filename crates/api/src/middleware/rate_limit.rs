@@ -123,13 +123,13 @@ pub async fn check_rate_limit_for_api_key(
     state: &RateLimitState,
     auth_key: &AuthenticatedApiKey,
 ) -> Result<(), RateLimitedResponse> {
-    let api_key_id = &auth_key.api_key.id.0;
+    let api_key_id = &auth_key.api_key_id;
     let (allowed, count, limit) = state.check_limit(api_key_id).await;
 
     if !allowed {
         warn!(
             "API key rate limit exceeded for key {}: {}/{} requests/min (org_id: {})",
-            api_key_id, count, limit, auth_key.organization.id.0
+            api_key_id, count, limit, auth_key.organization_id
         );
         return Err(rate_limited_response(count, limit));
     }
@@ -147,14 +147,14 @@ async fn check_rate_limit_for_api_key_in_scope(
     scope: &str,
     limit: u32,
 ) -> Result<(), RateLimitedResponse> {
-    let api_key_id = &auth_key.api_key.id.0;
+    let api_key_id = &auth_key.api_key_id;
     let bucket = format!("{scope}:{api_key_id}");
     let (allowed, count, limit) = state.check_limit_with_limit(&bucket, limit).await;
 
     if !allowed {
         warn!(
             "Scoped API key rate limit exceeded for key {}: {}/{} requests/min (org_id: {}, scope: {})",
-            api_key_id, count, limit, auth_key.organization.id.0, scope
+            api_key_id, count, limit, auth_key.organization_id, scope
         );
         return Err(rate_limited_response(count, limit));
     }

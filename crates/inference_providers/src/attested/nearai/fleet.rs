@@ -691,12 +691,8 @@ impl Fleet {
     ///
     /// The streaming hot path measures TTFT lazily via the `TtftProbe` stream
     /// wrapper (which updates the EMA through `update_ema` without `&Fleet`), so
-    /// this synchronous helper is currently used only by the unit tests that
-    /// seed per-index latencies; it stays as the canonical record entry point.
-    #[allow(
-        dead_code,
-        reason = "only the unit tests call it, so it is dead outside test builds"
-    )]
+    /// only the unit tests use this, to seed per-index latencies.
+    #[cfg(test)]
     pub(super) fn record_ttft(&self, index: usize, ttft_ms: f64) {
         if ttft_ms <= 0.0 {
             return;

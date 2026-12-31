@@ -1008,15 +1008,15 @@ fn parse_provider_keys(raw: Option<&str>) -> std::collections::HashMap<String, S
     }
 }
 
-#[expect(
-    clippy::print_stderr,
-    reason = "configuration loads before the tracing subscriber is installed"
-)]
 /// Read an attested-3P API key: `file_var` (path; contents trimmed) wins over
 /// `env_var` (used as-is). A failed file read warns with the PATH only — never
 /// the key — and yields `None`. An empty key is not a key: `""` is treated as
 /// absent so a misconfigured secret can't pass as `Some("")` and silently
 /// fail at request time.
+#[expect(
+    clippy::print_stderr,
+    reason = "configuration loads before the tracing subscriber is installed"
+)]
 fn read_secret_env(file_var: &str, env_var: &str) -> Option<String> {
     if let Ok(path) = env::var(file_var) {
         match std::fs::read_to_string(&path) {

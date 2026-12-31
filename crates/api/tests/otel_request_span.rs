@@ -2,7 +2,7 @@
 //! carry only the route template and allowlisted fields, it stays open until
 //! the response body is finished, and an inbound `traceparent` is ignored.
 
-#![expect(
+#![allow(
     clippy::unwrap_used,
     reason = "test helpers fail the test by panicking"
 )]

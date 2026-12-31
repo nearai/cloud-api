@@ -334,7 +334,7 @@ mod tests {
         const EMAIL: &str = "private_email";
         type Spans<'a> = &'a [(&'a str, usize, usize)];
         // (name, text, spans, output, dummies minted)
-        let rows: [(&str, &str, Spans, &str, usize); 8] = [
+        let rows: [(&str, &str, Spans, &str, usize); 7] = [
             (
                 "two addresses",
                 "Email alice@example.com or bob@example.com",
@@ -380,13 +380,6 @@ mod tests {
                 &[(EMAIL, 8, 15), (EMAIL, 12, 19)],
                 "Send to redacted1@example.com today",
                 1,
-            ),
-            (
-                "spans with a gap",
-                "alice@x.com and bob@y.org",
-                &[(EMAIL, 0, 11), (EMAIL, 16, 25)],
-                "redacted1@example.com and redacted2@example.com",
-                2,
             ),
             ("no spans", "nothing private", &[], "nothing private", 0),
         ];

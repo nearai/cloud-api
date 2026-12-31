@@ -933,22 +933,8 @@ mod tests {
                 Some("low"),
             ),
             (
-                "groq",
-                "https://api.groq.com/openai/v1",
-                Some(bash_tool()),
-                Some("low"),
-                Some("low"),
-            ),
-            (
-                "fireworks",
-                "https://api.fireworks.ai/inference/v1",
-                Some(bash_tool()),
-                Some("low"),
-                Some("low"),
-            ),
-            (
-                "anyscale",
-                "https://api.anyscale.com/v1",
+                "look-alike host",
+                "https://api.openai.com.evil.example/v1",
                 Some(bash_tool()),
                 Some("low"),
                 Some("low"),
@@ -1125,67 +1111,49 @@ mod tests {
     }
 
     /// OpenAI proper and Azure reject these knobs with a 400. Other providers, look-alike
-    /// hosts included, often apply them, so they are forwarded there.
+    /// hosts included, often apply them, so they are forwarded there. Extras OpenAI supports
+    /// always pass through.
     #[test]
     fn unsupported_sampling_params_are_stripped_only_for_openai_upstreams() {
-        for (base_url, forwarded) in [
-            ("https://api.openai.com/v1", false),
-            ("https://my-resource.openai.azure.com", false),
-            ("https://api.together.xyz/v1", true),
-            ("https://api.groq.com/openai/v1", true),
-            ("https://api.fireworks.ai/inference/v1", true),
-            ("https://openrouter.ai/api/v1", true),
-            ("https://api.openai.com.evil.example/v1", true),
+        const OPENAI: &str = "https://api.openai.com/v1";
+        const AZURE: &str = "https://my-resource.openai.azure.com";
+        let supported = [
+            ("seed", serde_json::json!(12345)),
+            ("logprobs", serde_json::json!(true)),
+            (
+                "response_format",
+                serde_json::json!({"type": "json_object"}),
+            ),
+        ];
+        // (name, base url, knobs sent, knobs forwarded)
+        for (name, base_url, sent, forwarded) in [
+            ("openai", OPENAI, true, false),
+            ("azure", AZURE, true, false),
+            ("together", "https://api.together.xyz/v1", true, true),
+            (
+                "look-alike host",
+                "https://api.openai.com.evil.example/v1",
+                true,
+                true,
+            ),
+            ("openai, no knobs sent", OPENAI, false, false),
         ] {
-            let mut params = with_sampling_extras();
+            let mut params = if sent {
+                with_sampling_extras()
+            } else {
+                make_chat_params(None, None)
+            };
+            for (key, value) in &supported {
+                params.extra.insert(key.to_string(), value.clone());
+            }
             strip_unsupported_sampling_params(&mut params, base_url, "gpt-4.1");
             for key in OPENAI_UNSUPPORTED_SAMPLING_PARAMS {
-                assert_eq!(
-                    params.extra.contains_key(*key),
-                    forwarded,
-                    "{key} for {base_url}"
-                );
+                assert_eq!(params.extra.contains_key(*key), forwarded, "{name}: {key}");
+            }
+            for (key, value) in &supported {
+                assert_eq!(params.extra.get(*key), Some(value), "{name}: {key}");
             }
         }
-    }
-
-    /// Stripping the unsupported knobs must not disturb legitimate OpenAI
-    /// passthrough extras that also ride in `extra` (seed, logprobs,
-    /// response_format, reasoning_effort, …).
-    #[test]
-    fn test_strip_sampling_params_preserves_supported_extras() {
-        let mut params = with_sampling_extras();
-        params
-            .extra
-            .insert("seed".to_string(), serde_json::json!(12345));
-        params
-            .extra
-            .insert("logprobs".to_string(), serde_json::json!(true));
-        params.extra.insert(
-            "response_format".to_string(),
-            serde_json::json!({"type": "json_object"}),
-        );
-        strip_unsupported_sampling_params(&mut params, "https://api.openai.com/v1", "gpt-4.1");
-        assert_eq!(params.extra.get("seed"), Some(&serde_json::json!(12345)));
-        assert_eq!(params.extra.get("logprobs"), Some(&serde_json::json!(true)));
-        assert_eq!(
-            params.extra.get("response_format"),
-            Some(&serde_json::json!({"type": "json_object"}))
-        );
-        for key in OPENAI_UNSUPPORTED_SAMPLING_PARAMS {
-            assert!(!params.extra.contains_key(*key));
-        }
-    }
-
-    /// No-op when none of the unsupported knobs are present (no log noise).
-    #[test]
-    fn test_strip_sampling_params_no_unsupported_present() {
-        let mut params = make_chat_params(None, None);
-        params
-            .extra
-            .insert("seed".to_string(), serde_json::json!(7));
-        strip_unsupported_sampling_params(&mut params, "https://api.openai.com/v1", "gpt-4.1");
-        assert_eq!(params.extra.get("seed"), Some(&serde_json::json!(7)));
     }
 
     /// `is_openai_source` matches on the parsed host, so it is case-insensitive

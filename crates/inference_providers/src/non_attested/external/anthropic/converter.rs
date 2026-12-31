@@ -1332,8 +1332,8 @@ mod tests {
     #[test]
     fn cache_control_breakpoints_stay_on_their_text_part() {
         let ephemeral = serde_json::json!({"type": "ephemeral"});
-        // (name, role, content, (text, has breakpoint) per block)
-        for (name, role, content, expected) in [
+        // (name, role, content, wire role, (text, has breakpoint) per block)
+        for (name, role, content, wire_role, expected) in [
             (
                 "one-hour TTL",
                 MessageRole::User,
@@ -1342,6 +1342,7 @@ mod tests {
                      "cache_control": {"type": "ephemeral", "ttl": "1h"}},
                     {"type": "text", "text": "Volatile question"}
                 ]),
+                "user",
                 vec![("Cached context", true), ("Volatile question", false)],
             ),
             // A dropped malformed part must not shift the breakpoint to the next block.
@@ -1353,6 +1354,7 @@ mod tests {
                     {"type": "text", "text": "Cached", "cache_control": {"type": "ephemeral"}},
                     {"type": "text", "text": "Volatile"}
                 ]),
+                "user",
                 vec![("Cached", true), ("Volatile", false)],
             ),
             (
@@ -1362,6 +1364,7 @@ mod tests {
                     {"type": "text", "text": "Assistant prefix to cache",
                      "cache_control": {"type": "ephemeral"}}
                 ]),
+                "assistant",
                 vec![("Assistant prefix to cache", true)],
             ),
         ] {
@@ -1376,6 +1379,7 @@ mod tests {
 
             let (_system, anthropic_messages) = convert_messages(&messages);
             assert_eq!(anthropic_messages.len(), 1, "{name}");
+            assert_eq!(anthropic_messages[0].role, wire_role, "{name}");
             let AnthropicMessageContent::Blocks(blocks) = &anthropic_messages[0].content else {
                 panic!("{name}: cache_control should force the block form");
             };

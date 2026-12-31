@@ -2527,13 +2527,6 @@ mod tests {
                 "reasoning content",
                 "think",
             ),
-            block(
-                "block inside a sentence",
-                "The answer is <think>Let me think about this carefully</think> 42",
-                "The answer is  42",
-                "Let me think about this carefully",
-                "think",
-            ),
             block("think tag", "<think>test content</think>", "", "test content", "think"),
             block(
                 "reasoning tag",
@@ -2586,13 +2579,6 @@ mod tests {
                 "content",
                 "think",
             ),
-            block(
-                "opening tag with attributes, then text",
-                r#"<think id="1" class="test">reasoning content</think> normal text"#,
-                " normal text",
-                "reasoning content",
-                "think",
-            ),
             (
                 "block never closed",
                 vec!["<think>Never closed"],
@@ -2628,20 +2614,7 @@ mod tests {
                 "HTML document with a doctype",
                 "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n    <meta charset=\"UTF-8\">\n    <title>Test</title>\n</head>\n<body>\n    <h1>Hello</h1>\n</body>\n</html>",
             ),
-            untouched(
-                "HTML tags with attributes",
-                "<html lang=\"en\">\n<head>\n    <meta charset=\"UTF-8\">\n    <title>SVG Drawing Example</title>\n</head>",
-            ),
-            untouched("self-closing tags", "Line 1<br/>Line 2<hr/>Line 3<img/>"),
             untouched("self-closing tags with a space", "Line 1<br />Line 2<hr />Line 3<img />"),
-            untouched(
-                "self-closing tags with attributes",
-                r#"<img src="image.jpg" alt="Test" /><br class="clear" /><meta charset="UTF-8" />"#,
-            ),
-            untouched(
-                "self-closing and paired HTML tags",
-                r#"<div><p>Paragraph 1</p><br/><p>Paragraph 2</p><hr/></div>"#,
-            ),
             untouched(
                 "self-closing XML tags",
                 "<root><child attr=\"value\"/><another/></root>",

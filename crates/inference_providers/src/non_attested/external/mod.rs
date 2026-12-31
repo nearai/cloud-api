@@ -790,84 +790,103 @@ mod tests {
 
     #[test]
     fn provider_config_deserializes_each_backend() {
+        #[derive(Debug, Default, PartialEq)]
+        struct Parsed {
+            backend: &'static str,
+            base_url: String,
+            organization_id: Option<String>,
+            version: Option<String>,
+            model_name: Option<String>,
+        }
+        let parsed = |backend, base_url: &str| Parsed {
+            backend,
+            base_url: base_url.to_string(),
+            ..Parsed::default()
+        };
         const OPENAI: &str = "https://api.openai.com/v1";
         const ANTHROPIC: &str = "https://api.anthropic.com/v1";
         const GEMINI: &str = "https://generativelanguage.googleapis.com/v1beta";
-        // (backend, config fields after it, base_url, organization or version, model_name)
-        for (backend, fields, url, org_or_version, model) in [
-            ("openai_compatible", "", OPENAI, None, None),
+        let rows = [
             (
-                "openai_compatible",
-                r#","organization_id":"org-123""#,
-                OPENAI,
-                Some("org-123"),
-                None,
+                r#"{"backend": "openai_compatible", "base_url": "https://api.openai.com/v1"}"#,
+                parsed("openai_compatible", OPENAI),
             ),
             (
-                "openai_compatible",
-                r#","model_name":"gpt-5.2""#,
-                OPENAI,
-                None,
-                Some("gpt-5.2"),
+                r#"{"backend": "openai_compatible", "base_url": "https://api.openai.com/v1",
+                    "organization_id": "org-123"}"#,
+                Parsed {
+                    organization_id: Some("org-123".to_string()),
+                    ..parsed("openai_compatible", OPENAI)
+                },
             ),
             (
-                "openai_compatible",
-                "",
-                "https://api.together.xyz/v1",
-                None,
-                None,
-            ),
-            (
-                "openai_compatible",
-                "",
-                "https://api.groq.com/openai/v1",
-                None,
-                None,
-            ),
-            (
-                "openai_compatible",
-                "",
-                "https://api.fireworks.ai/inference/v1",
-                None,
-                None,
+                r#"{"backend": "openai_compatible", "base_url": "https://api.openai.com/v1",
+                    "model_name": "gpt-5.2"}"#,
+                Parsed {
+                    model_name: Some("gpt-5.2".to_string()),
+                    ..parsed("openai_compatible", OPENAI)
+                },
             ),
             // The version defaults when absent.
-            ("anthropic", "", ANTHROPIC, Some("2023-06-01"), None),
             (
-                "anthropic",
-                r#","version":"2024-01-01""#,
-                ANTHROPIC,
-                Some("2024-01-01"),
-                None,
+                r#"{"backend": "anthropic", "base_url": "https://api.anthropic.com/v1"}"#,
+                Parsed {
+                    version: Some("2023-06-01".to_string()),
+                    ..parsed("anthropic", ANTHROPIC)
+                },
             ),
-            ("gemini", "", GEMINI, None, None),
-        ] {
-            let json = format!(r#"{{"backend":"{backend}","base_url":"{url}"{fields}}}"#);
-            let config: ProviderConfig = serde_json::from_str(&json).unwrap();
+            (
+                r#"{"backend": "anthropic", "base_url": "https://api.anthropic.com/v1",
+                    "version": "2024-01-01"}"#,
+                Parsed {
+                    version: Some("2024-01-01".to_string()),
+                    ..parsed("anthropic", ANTHROPIC)
+                },
+            ),
+            (
+                r#"{"backend": "gemini",
+                    "base_url": "https://generativelanguage.googleapis.com/v1beta"}"#,
+                parsed("gemini", GEMINI),
+            ),
+        ];
+        for (json, want) in rows {
+            let config: ProviderConfig = serde_json::from_str(json).unwrap();
             let got = match config {
                 ProviderConfig::OpenAiCompatible {
                     base_url,
                     organization_id,
                     model_name,
                     ..
-                } => ("openai_compatible", base_url, organization_id, model_name),
+                } => Parsed {
+                    backend: "openai_compatible",
+                    base_url,
+                    organization_id,
+                    version: None,
+                    model_name,
+                },
                 ProviderConfig::Anthropic {
                     base_url,
                     version,
                     model_name,
-                } => ("anthropic", base_url, Some(version), model_name),
+                } => Parsed {
+                    backend: "anthropic",
+                    base_url,
+                    organization_id: None,
+                    version: Some(version),
+                    model_name,
+                },
                 ProviderConfig::Gemini {
                     base_url,
                     model_name,
-                } => ("gemini", base_url, None, model_name),
+                } => Parsed {
+                    backend: "gemini",
+                    base_url,
+                    organization_id: None,
+                    version: None,
+                    model_name,
+                },
                 other => panic!("{json}: unexpected {other:?}"),
             };
-            let want = (
-                backend,
-                url.to_string(),
-                org_or_version.map(str::to_string),
-                model.map(str::to_string),
-            );
             assert_eq!(got, want, "{json}");
         }
     }

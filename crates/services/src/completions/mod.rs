@@ -4907,6 +4907,8 @@ mod tests {
             status: Option<u16>,
             contains: &'a [&'a str],
             excludes: &'a [&'a str],
+            /// The whole message, where the wording itself is the contract.
+            exact: Option<&'a str>,
         }
         let row = |name, error, kind, status, contains, excludes| Row {
             name,
@@ -4915,6 +4917,7 @@ mod tests {
             status,
             contains,
             excludes,
+            exact: None,
         };
         let rows = [
             row(
@@ -4997,14 +5000,17 @@ mod tests {
                 &[],
                 &["API key", "10.0.0.1"],
             ),
-            row(
-                "407 hides the auth details",
-                http(407, "Proxy authentication required for 10.0.0.1", false),
-                "ProviderError",
-                Some(500),
-                &[UNAVAILABLE],
-                &["10.0.0.1"],
-            ),
+            Row {
+                exact: Some(UNAVAILABLE),
+                ..row(
+                    "407 hides the auth details",
+                    http(407, "Proxy authentication required for 10.0.0.1", false),
+                    "ProviderError",
+                    Some(500),
+                    &[],
+                    &["10.0.0.1"],
+                )
+            },
             row(
                 "408",
                 http(408, "Request timeout", true),
@@ -5117,6 +5123,7 @@ mod tests {
             if (kind, status) != (row.kind, row.status)
                 || !row.contains.iter().all(|part| message.contains(part))
                 || row.excludes.iter().any(|part| message.contains(part))
+                || row.exact.is_some_and(|exact| message != exact)
             {
                 failures.push(format!("{}: {kind} {status:?} {message:?}", row.name));
             }
@@ -5387,55 +5394,39 @@ mod tests {
     /// DeepSeek V4 Flash cannot think while forced into JSON or a tool call.
     #[test]
     fn deepseek_thinking_is_disabled_only_for_forced_output_on_that_model() {
+        type Params = inference_providers::ChatCompletionParams;
+        type SetUp = fn(&mut Params);
+        fn json_object(params: &mut Params) {
+            params.extra.insert(
+                "response_format".to_string(),
+                serde_json::json!({"type": "json_object"}),
+            );
+        }
+        fn forced_tool(params: &mut Params) {
+            params.tool_choice = Some(inference_providers::ToolChoice::Function {
+                type_: "function".to_string(),
+                function: inference_providers::FunctionChoice {
+                    name: "calculate".to_string(),
+                },
+            });
+        }
+        fn high_effort(params: &mut Params) {
+            params
+                .extra
+                .insert("reasoning_effort".to_string(), serde_json::json!("high"));
+        }
         const QWEN: &str = "Qwen/Qwen3.6-35B-A3B-FP8";
-        // (name, model, json_object, forced tool, reasoning_effort, thinking left on)
-        for (name, model, json_object, forced_tool, effort, thinking) in [
-            (
-                "json_object",
-                DEEPSEEK_V4_FLASH_MODEL,
-                true,
-                false,
-                None,
-                false,
-            ),
-            (
-                "forced tool choice",
-                DEEPSEEK_V4_FLASH_MODEL,
-                false,
-                true,
-                None,
-                false,
-            ),
-            (
-                "plain reasoning",
-                DEEPSEEK_V4_FLASH_MODEL,
-                false,
-                false,
-                Some("high"),
-                true,
-            ),
-            ("another model", QWEN, true, false, None, true),
-        ] {
+        const FLASH: &str = DEEPSEEK_V4_FLASH_MODEL;
+        // (name, model, request setup, thinking left on)
+        let rows: [(&str, &str, SetUp, bool); 4] = [
+            ("json_object", FLASH, json_object, false),
+            ("forced tool choice", FLASH, forced_tool, false),
+            ("plain reasoning", FLASH, high_effort, true),
+            ("another model", QWEN, json_object, true),
+        ];
+        for (name, model, set_up, thinking) in rows {
             let mut params = chat_params_for_compat_tests(model);
-            if json_object {
-                params.extra.insert(
-                    "response_format".to_string(),
-                    serde_json::json!({"type": "json_object"}),
-                );
-            }
-            if forced_tool {
-                params.tool_choice = Some(inference_providers::ToolChoice::Function {
-                    type_: "function".to_string(),
-                    function: inference_providers::FunctionChoice {
-                        name: "calculate".to_string(),
-                    },
-                });
-            }
-            if let Some(effort) = effort {
-                params
-                    .extra
-                    .insert("reasoning_effort".to_string(), serde_json::json!(effort));
-            }
+            set_up(&mut params);
             params.extra.insert(
                 "chat_template_kwargs".to_string(),
                 serde_json::json!({"thinking": true, "enable_thinking": true}),

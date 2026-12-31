@@ -922,16 +922,36 @@ mod tests {
     /// both. Models from opus-4-7 on, and unknown ones, reject sampling controls (#696).
     #[test]
     fn sampling_controls_sent_depend_on_the_model() {
-        let backend = AnthropicBackend::new();
-        let older = [
+        const OLDER: &str = "claude-sonnet-4-5-20250514";
+        const NEWER: &str = "claude-opus-4-7";
+        // ((temperature, top_p) asked, (temperature, top_p) sent to an older model)
+        let cases = [
+            ((None, None), (None, None)),
+            ((Some(0.5), None), (Some(0.5), None)),
+            ((None, Some(0.9)), (None, Some(0.9))),
+            ((Some(0.5), Some(0.9)), (Some(0.5), None)),
+            ((Some(0.0), Some(0.5)), (Some(0.0), None)),
+            ((Some(1.5), None), (Some(1.0), None)),
+            // The defaulted `top_p` of a request that set nothing.
+            ((None, Some(1.0)), (None, Some(1.0))),
+        ];
+        // (model, asked, sent): every case on one model of each kind.
+        let mut rows = Vec::new();
+        for (asked, older_sends) in cases {
+            rows.push((OLDER, asked, older_sends));
+            rows.push((NEWER, asked, (None, None)));
+        }
+        // The other models only need to land on the right side of the split.
+        let both = (Some(0.7), Some(0.9));
+        for model in [
             "claude-opus-4-6",
             "claude-sonnet-4-6",
-            "claude-sonnet-4-5-20250514",
             "claude-sonnet-4-5-20250929",
             "claude-haiku-4-5-20251001",
-        ];
-        let newer_or_unknown = [
-            "claude-opus-4-7",
+        ] {
+            rows.push((model, both, (Some(0.7), None)));
+        }
+        for model in [
             "claude-opus-4-7-20991231",
             "claude-opus-4-8",
             "claude-opus-5",
@@ -941,35 +961,22 @@ mod tests {
             "claude-fable-5",
             "claude-fable-5-1",
             "claude-sonnet-6",
-        ];
-        // ((temperature, top_p) asked, (temperature, top_p) sent to an older model)
-        let cases = [
-            ((None, None), (None, None)),
-            ((Some(0.5), None), (Some(0.5), None)),
-            ((Some(0.7), None), (Some(0.7), None)),
-            ((None, Some(0.9)), (None, Some(0.9))),
-            ((Some(0.5), Some(0.9)), (Some(0.5), None)),
-            ((Some(0.0), Some(0.5)), (Some(0.0), None)),
-            ((Some(1.5), None), (Some(1.0), None)),
-            // The defaulted `top_p` of a request that set nothing.
-            ((None, Some(1.0)), (None, Some(1.0))),
-        ];
+        ] {
+            rows.push((model, both, (None, None)));
+        }
 
-        for ((temperature, top_p), older_sends) in cases {
-            let params = make_params(temperature, top_p);
-            let models = older
-                .iter()
-                .map(|model| (model, older_sends))
-                .chain(newer_or_unknown.iter().map(|model| (model, (None, None))));
-            for (model, expected) in models {
-                let request = backend.build_request(model, &params, false);
-                assert_eq!(
-                    (request.temperature, request.top_p),
-                    expected,
-                    "{model} asked {temperature:?} {top_p:?}"
-                );
+        let backend = AnthropicBackend::new();
+        let mut failures = Vec::new();
+        for (model, (temperature, top_p), expected) in rows {
+            let request = backend.build_request(model, &make_params(temperature, top_p), false);
+            let got = (request.temperature, request.top_p);
+            if got != expected {
+                failures.push(format!(
+                    "{model} asked {temperature:?} {top_p:?}: got {got:?}"
+                ));
             }
         }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     #[test]

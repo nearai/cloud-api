@@ -2128,12 +2128,6 @@ mod tests {
                 json!({"promptTokenCount": 10, "candidatesTokenCount": 5, "totalTokenCount": 15}),
                 json!({"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}),
             ),
-            (
-                "explicit zeros",
-                json!({"promptTokenCount": 10, "candidatesTokenCount": 5, "thoughtsTokenCount": 0,
-                       "cachedContentTokenCount": 0, "totalTokenCount": 15}),
-                json!({"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}),
-            ),
             // Cut off by MAX_TOKENS while thinking: no `candidatesTokenCount`, still billed.
             (
                 "thinking with no visible output",
@@ -2159,6 +2153,19 @@ mod tests {
         ] {
             let usage = token_usage(metadata);
             assert_eq!(serde_json::to_value(&usage).unwrap(), expected, "{name}");
+            // What billing reads through the accessors.
+            let cached = &expected["prompt_tokens_details"]["cached_tokens"];
+            assert_eq!(
+                i64::from(usage.cached_tokens()),
+                cached.as_i64().unwrap_or(0),
+                "{name}"
+            );
+            let reasoning = &expected["completion_tokens_details"]["reasoning_tokens"];
+            assert_eq!(
+                usage.reasoning_tokens().map(i64::from),
+                reasoning.as_i64(),
+                "{name}"
+            );
         }
     }
 

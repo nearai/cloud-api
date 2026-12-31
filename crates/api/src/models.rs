@@ -3351,25 +3351,29 @@ mod tests {
     }
 
     #[test]
-    fn audio_transcription_rejects_unsupported_formats_and_languages() {
-        const FORMAT: &str = "not currently supported";
-        const LANGUAGE: &str = "supported Whisper language code or name";
-        for (format, language, expected) in [
-            (Some("srt"), None, FORMAT),
-            (Some("vtt"), None, FORMAT),
-            (None, Some("xx"), LANGUAGE),
-            (None, Some("aa"), LANGUAGE),
-            (None, Some("kj"), LANGUAGE),
-            (None, Some("nv"), LANGUAGE),
-        ] {
+    fn audio_transcription_rejects_subtitle_formats() {
+        for format in ["srt", "vtt"] {
             let mut request = audio_transcription_req();
-            request.response_format = format.map(str::to_string);
-            request.language = language.map(str::to_string);
+            request.response_format = Some(format.to_string());
 
             let err = request.validate().unwrap_err();
             assert!(
-                err.contains(expected),
-                "got for {format:?} {language:?}: {err}"
+                err.contains("not currently supported"),
+                "got for {format}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn audio_transcription_rejects_unsupported_languages() {
+        for language in ["xx", "aa", "kj", "nv"] {
+            let mut request = audio_transcription_req();
+            request.language = Some(language.to_string());
+
+            let err = request.validate().unwrap_err();
+            assert!(
+                err.contains("supported Whisper language code or name"),
+                "got for {language}: {err}"
             );
         }
     }

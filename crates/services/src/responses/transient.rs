@@ -144,18 +144,6 @@ fn decorate_response_item(
                 *model = response.model.clone();
             }
         }
-        models::ResponseOutputItem::FunctionCallOutput {
-            response_id: item_response_id,
-            previous_response_id: item_previous_response_id,
-            next_response_ids,
-            created_at: item_created_at,
-            ..
-        } => {
-            *item_response_id = response_id;
-            *item_previous_response_id = previous_response_id;
-            *next_response_ids = vec![];
-            *item_created_at = created_at;
-        }
     }
 }
 
@@ -368,7 +356,7 @@ mod tests {
             created_at: 0,
             status: models::ResponseItemStatus::Completed,
             role: "assistant".to_string(),
-            content: vec![models::ResponseContentItem::OutputText {
+            content: vec![models::ResponseOutputContent::OutputText {
                 text: "hello".to_string(),
                 annotations: vec![],
                 logprobs: vec![],

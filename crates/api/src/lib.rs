@@ -1478,11 +1478,6 @@ mod tests {
             "#/components/schemas/StatelessToolChoiceSchema"
         );
 
-        // A response message carries output content only, not the input parts.
-        assert!(!spec["components"]["schemas"]["ResponseOutputItem"]
-            .to_string()
-            .contains("ResponseContentItem"));
-
         let response_tool_schema = &spec["components"]["schemas"]["StatelessResponseToolSchema"];
         assert!(
             response_tool_schema.is_object(),

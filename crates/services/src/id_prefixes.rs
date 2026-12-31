@@ -11,6 +11,3 @@ pub const PREFIX_CONV: &str = "conv_";
 
 /// Prefix for function call IDs
 pub const PREFIX_FC: &str = "fc_";
-
-/// Prefix for function call output IDs
-pub const PREFIX_FCO: &str = "fco_";

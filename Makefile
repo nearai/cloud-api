@@ -60,7 +60,7 @@ test-integration:
 
 lint:
 	@echo "Running clippy linter (strict mode)..."
-	cargo clippy --lib --bins -- -D warnings
+	cargo clippy --all-targets --all-features -- -D warnings
 
 fmt:
 	@echo "Formatting code with rustfmt..."
@@ -68,7 +68,7 @@ fmt:
 
 check-clippy:
 	@echo "Checking clippy (without fixing)..."
-	cargo clippy --lib --bins -- -D warnings
+	cargo clippy --all-targets --all-features -- -D warnings
 
 check-fmt:
 	@echo "Checking code formatting (without fixing)..."

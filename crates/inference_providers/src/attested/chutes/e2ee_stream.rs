@@ -546,36 +546,41 @@ mod tests {
         assert!(inner_event(b"data: not json", SYNTHETIC_STREAM_ID).is_err());
     }
 
-    /// Only the authenticated inner `[DONE]` ends a stream cleanly. Anything else from the
-    /// untrusted gateway ends in an error, and no content.
+    /// Only the authenticated inner `[DONE]` ends a stream cleanly. A stream without one is
+    /// truncated: it ends in an error, and no content.
     #[tokio::test]
-    async fn gateway_frames_without_an_inner_done_end_in_an_error() {
-        const TRUNCATED: &str = "without a terminal [DONE]";
-        let rows: [(&str, &[&str], &str); 4] = [
-            ("plaintext outer [DONE]", &["data: [DONE]\n\n"], TRUNCATED),
+    async fn a_stream_without_an_inner_done_is_truncated() {
+        const USAGE: &str = "data: {\"usage\":{\"prompt_tokens\":1}}\n\n";
+        const OUTER_DONE: &str = "data: [DONE]\n\n";
+        let rows: [(&str, &[&str]); 3] = [
+            ("plaintext outer [DONE]", &[OUTER_DONE]),
+            ("usage-only event, then outer [DONE]", &[USAGE, OUTER_DONE]),
+            ("usage-only event, then end of stream", &[USAGE]),
+        ];
+        for (name, frames) in rows {
+            let mut out = decrypt_e2ee_sse(synthetic(frames), fresh_session());
+            let first = out.next().await;
+            let err = first.unwrap_or_else(|| panic!("{name}: ended cleanly"));
+            let err = err.unwrap_err();
+            assert!(
+                format!("{err}").contains("without a terminal [DONE]"),
+                "{name}: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn outer_frame_errors_end_the_stream() {
+        for (frame, expected) in [
             (
-                "usage-only event, which is not content",
-                &[
-                    "data: {\"usage\":{\"prompt_tokens\":1}}\n\n",
-                    "data: [DONE]\n\n",
-                ],
-                TRUNCATED,
-            ),
-            (
-                "e2e_error",
-                &["data: {\"e2e_error\":\"backend exploded\"}\n\n"],
+                "data: {\"e2e_error\":\"backend exploded\"}\n\n",
                 "backend exploded",
             ),
-            (
-                "chunk before e2e_init",
-                &["data: {\"e2e\":\"QUJD\"}\n\n"],
-                "before e2e_init",
-            ),
-        ];
-        for (name, frames, expected) in rows {
-            let mut out = decrypt_e2ee_sse(synthetic(frames), fresh_session());
+            ("data: {\"e2e\":\"QUJD\"}\n\n", "before e2e_init"),
+        ] {
+            let mut out = decrypt_e2ee_sse(synthetic(&[frame]), fresh_session());
             let err = out.next().await.unwrap().unwrap_err();
-            assert!(format!("{err}").contains(expected), "{name}: {err}");
+            assert!(format!("{err}").contains(expected), "{frame}: {err}");
         }
     }
 }

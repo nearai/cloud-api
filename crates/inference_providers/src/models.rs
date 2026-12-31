@@ -2377,6 +2377,7 @@ mod tests {
     fn token_usage_splits_prompt_tokens_into_non_overlapping_cache_classes() {
         struct Row {
             prompt: i32,
+            completion: i32,
             /// cached, cache write (OpenAI), cache creation (Anthropic)
             reported: (i32, i32, i32),
             read: (i32, i32, i32),
@@ -2384,11 +2385,13 @@ mod tests {
         for row in [
             Row {
                 prompt: 1_000,
+                completion: 10,
                 reported: (200, 300, 400),
                 read: (200, 300, 400),
             },
             Row {
                 prompt: 100,
+                completion: 0,
                 reported: (80, 90, 90),
                 read: (80, 20, 20),
             },
@@ -2396,8 +2399,8 @@ mod tests {
             let (cached, write, creation) = row.reported;
             let usage: TokenUsage = serde_json::from_value(serde_json::json!({
                 "prompt_tokens": row.prompt,
-                "completion_tokens": 0,
-                "total_tokens": row.prompt,
+                "completion_tokens": row.completion,
+                "total_tokens": row.prompt + row.completion,
                 "prompt_tokens_details": {
                     "cached_tokens": cached,
                     "cache_write_tokens": write,

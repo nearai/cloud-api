@@ -334,9 +334,11 @@ mod internal_usage_tests {
 
     #[test]
     fn verify_rejects_close_but_not_equal_tokens() {
-        // Sanity that we're comparing the whole string, not a prefix.
-        let h = headers_with_bearer("svc-token-tampered");
-        let err = verify_internal_usage_token(&h, Some("svc-token")).unwrap_err();
-        assert_eq!(err.0, StatusCode::UNAUTHORIZED);
+        // The whole string is compared: not the length alone, and not a prefix either way.
+        for token in ["svc-tokem", "svc-toke", "svc-token-tampered"] {
+            let h = headers_with_bearer(token);
+            let err = verify_internal_usage_token(&h, Some("svc-token")).unwrap_err();
+            assert_eq!(err.0, StatusCode::UNAUTHORIZED, "{token}");
+        }
     }
 }

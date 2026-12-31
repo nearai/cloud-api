@@ -8002,32 +8002,50 @@ mod tests {
         struct Cycle<'a> {
             name: &'a str,
             observed: &'a [&'a str],
+            verified_probes: usize,
             backend_count: usize,
             failed_calls: usize,
             verify_failures: usize,
         }
         let cycles = [
             Cycle {
-                name: "a backend call failed",
+                name: "a backend call failed, every other probe matched",
                 observed: &["a", "b", "c", "d"],
+                verified_probes: 5 * ALGOS.len(),
                 backend_count: 5,
                 failed_calls: 1,
                 verify_failures: 0,
             },
             Cycle {
-                name: "a verification failed",
+                name: "a verification failed, every other probe matched",
                 observed: &["a", "b", "c"],
+                verified_probes: 4 * ALGOS.len(),
+                backend_count: 4,
+                failed_calls: 0,
+                verify_failures: 1,
+            },
+            Cycle {
+                name: "a backend call failed, probes missing",
+                observed: &["a", "b", "c", "d"],
+                verified_probes: 8,
+                backend_count: 5,
+                failed_calls: 1,
+                verify_failures: 0,
+            },
+            Cycle {
+                name: "a verification failed, probes missing",
+                observed: &["a", "b", "c"],
+                verified_probes: 6,
                 backend_count: 4,
                 failed_calls: 0,
                 verify_failures: 1,
             },
         ];
         for cycle in cycles {
-            // Every probe matched, so only the failure count keeps the cycle from replacing.
             let (update, after) = run_pin_update(
                 Some(&["a", "b", "c", "d", "e"]),
                 cycle.observed,
-                cycle.backend_count * ALGOS.len(),
+                cycle.verified_probes,
                 cycle.backend_count,
                 cycle.failed_calls,
                 cycle.verify_failures,
@@ -8920,64 +8938,87 @@ mod tests {
     /// failing the others.
     #[tokio::test]
     async fn load_external_providers_registers_the_models_that_have_a_key() {
-        let openai = serde_json::json!({"backend": "openai_compatible", "base_url": "https://api.openai.com/v1"});
-        let anthropic =
-            serde_json::json!({"backend": "anthropic", "base_url": "https://api.anthropic.com/v1"});
-        let gemini = serde_json::json!({"backend": "gemini", "base_url": "https://generativelanguage.googleapis.com/v1beta"});
+        let models = [
+            (
+                "gpt-4",
+                serde_json::json!({"backend": "openai_compatible", "base_url": "https://api.openai.com/v1"}),
+            ),
+            (
+                "claude-3",
+                serde_json::json!({"backend": "anthropic", "base_url": "https://api.anthropic.com/v1"}),
+            ),
+            (
+                "gemini-pro",
+                serde_json::json!({"backend": "gemini", "base_url": "https://generativelanguage.googleapis.com/v1beta"}),
+            ),
+        ];
         struct Row<'a> {
             name: &'a str,
-            keys: ExternalProvidersConfig,
-            models: Vec<(&'a str, &'a serde_json::Value)>,
+            openai_key: Option<&'a str>,
+            anthropic_key: Option<&'a str>,
+            gemini_key: Option<&'a str>,
             loaded: &'a [&'a str],
-            skipped: &'a [&'a str],
         }
-        let keys = |openai: Option<&str>, anthropic: Option<&str>, gemini: Option<&str>| {
-            ExternalProvidersConfig {
-                openai_api_key: openai.map(str::to_string),
-                anthropic_api_key: anthropic.map(str::to_string),
-                gemini_api_key: gemini.map(str::to_string),
-                timeout_seconds: 60,
-                refresh_interval_secs: 0,
-                ..Default::default()
-            }
-        };
         let rows = [
             Row {
                 name: "every key",
-                keys: keys(Some("sk-test"), Some("sk-ant-test"), Some("AIza-test")),
-                models: vec![
-                    ("gpt-4", &openai),
-                    ("claude-3", &anthropic),
-                    ("gemini-pro", &gemini),
-                ],
+                openai_key: Some("sk-test"),
+                anthropic_key: Some("sk-ant-test"),
+                gemini_key: Some("AIza-test"),
                 loaded: &["gpt-4", "claude-3", "gemini-pro"],
-                skipped: &[],
             },
             Row {
                 name: "openai key only",
-                keys: keys(Some("sk-test"), None, None),
-                models: vec![("gpt-4", &openai), ("claude-3", &anthropic)],
+                openai_key: Some("sk-test"),
+                anthropic_key: None,
+                gemini_key: None,
                 loaded: &["gpt-4"],
-                skipped: &["claude-3"],
+            },
+            Row {
+                name: "anthropic key only",
+                openai_key: None,
+                anthropic_key: Some("sk-ant-test"),
+                gemini_key: None,
+                loaded: &["claude-3"],
+            },
+            Row {
+                name: "gemini key only",
+                openai_key: None,
+                anthropic_key: None,
+                gemini_key: Some("AIza-test"),
+                loaded: &["gemini-pro"],
             },
         ];
         for row in rows {
             let name = row.name;
-            let pool = InferenceProviderPool::new(None, row.keys);
-            let models = row
-                .models
-                .into_iter()
-                .map(|(model, config)| (model.to_string(), config.clone()))
-                .collect();
+            let pool = InferenceProviderPool::new(
+                None,
+                ExternalProvidersConfig {
+                    openai_api_key: row.openai_key.map(str::to_string),
+                    anthropic_api_key: row.anthropic_key.map(str::to_string),
+                    gemini_api_key: row.gemini_key.map(str::to_string),
+                    timeout_seconds: 60,
+                    refresh_interval_secs: 0,
+                    ..Default::default()
+                },
+            );
 
-            let result = pool.load_external_providers(models).await;
+            let result = pool
+                .load_external_providers(
+                    models
+                        .iter()
+                        .map(|(model, config)| (model.to_string(), config.clone()))
+                        .collect(),
+                )
+                .await;
 
             assert!(result.is_ok(), "{name}: {result:?}");
-            for model in row.loaded {
-                assert!(pool.has_provider(model).await, "{name}: {model}");
-            }
-            for model in row.skipped {
-                assert!(!pool.has_provider(model).await, "{name}: {model}");
+            for (model, _) in &models {
+                assert_eq!(
+                    pool.has_provider(model).await,
+                    row.loaded.contains(model),
+                    "{name}: {model}"
+                );
             }
         }
     }

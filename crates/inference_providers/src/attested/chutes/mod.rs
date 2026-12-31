@@ -3394,6 +3394,12 @@ mod tests {
                 "answer first <think>x</think>",
                 "",
             ),
+            // A look-alike tag is not the tag.
+            (
+                "I will <thinking> about it",
+                "I will <thinking> about it",
+                "",
+            ),
             // A block never confirmed is flushed as content at [DONE].
             ("<thi", "<thi", ""),
             ("<think></think>answer", "answer", ""),

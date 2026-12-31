@@ -245,63 +245,59 @@ fn pins_canonical_pem_output_to_a_literal_expectation() -> TestResult {
     Ok(())
 }
 
+/// A chain with no complete PEM block fails closed instead of forwarding unverifiable bytes
+/// to ITA.
 #[test]
-fn fails_closed_on_cert_chain_without_pem_blocks() {
-    // Given: a base64 certificate value that decodes to no PEM block at all.
+fn fails_closed_on_a_cert_chain_without_a_complete_pem_block() {
+    let runtime_data = runtime_data();
+    let gateway = gateway_quote(&runtime_data);
+    for (name, certificate) in [
+        ("no PEM block at all", "Y2VydA==".to_string()),
+        (
+            "BEGIN without END",
+            STANDARD.encode("-----BEGIN CERTIFICATE-----\nAAAA\n"),
+        ),
+    ] {
+        let evidence = vec![model_evidence_with_certificate(
+            "HOPPER",
+            &gpu_nonce(),
+            &certificate,
+        )];
+
+        let error = model_request(&gateway, &evidence).expect_err(name);
+
+        assert!(
+            matches!(
+                error,
+                ItaEvidenceError::InvalidPemChain {
+                    field: "nvgpu.evidence_list.certificate"
+                }
+            ),
+            "{name}: {error:?}"
+        );
+    }
+}
+
+#[test]
+fn fails_closed_on_invalid_base64_inside_pem_block() {
+    // Given: a PEM block whose payload is not valid base64.
     let runtime_data = runtime_data();
     let gateway = gateway_quote(&runtime_data);
     let evidence = vec![model_evidence_with_certificate(
         "HOPPER",
         &gpu_nonce(),
-        "Y2VydA==",
+        &STANDARD.encode("-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n"),
     )];
 
     // When: the model mapper normalizes the certificate chain.
-    let error = model_request(&gateway, &evidence).expect_err("non-PEM chain must fail");
+    let error = model_request(&gateway, &evidence).expect_err("bad payload must fail");
 
-    // Then: the request fails closed instead of forwarding unverifiable bytes to ITA.
+    // Then: the invalid payload is reported against the certificate field.
     assert!(matches!(
         error,
-        ItaEvidenceError::InvalidPemChain {
-            field: "nvgpu.evidence_list.certificate"
+        ItaEvidenceError::InvalidBase64 {
+            field: "nvgpu.evidence_list.certificate",
+            ..
         }
     ));
-}
-
-#[test]
-fn fails_closed_on_a_malformed_pem_block() {
-    let runtime_data = runtime_data();
-    let gateway = gateway_quote(&runtime_data);
-    type IsExpected = fn(&ItaEvidenceError) -> bool;
-    let rows: [(&str, &str, IsExpected); 2] = [
-        (
-            "unterminated block",
-            "-----BEGIN CERTIFICATE-----\nAAAA\n",
-            |e| matches!(e, ItaEvidenceError::InvalidPemChain { .. }),
-        ),
-        (
-            "payload that is not base64",
-            "-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n",
-            |e| {
-                matches!(
-                    e,
-                    ItaEvidenceError::InvalidBase64 {
-                        field: "nvgpu.evidence_list.certificate",
-                        ..
-                    }
-                )
-            },
-        ),
-    ];
-    for (name, pem, is_expected) in rows {
-        let evidence = vec![model_evidence_with_certificate(
-            "HOPPER",
-            &gpu_nonce(),
-            &STANDARD.encode(pem),
-        )];
-
-        let error = model_request(&gateway, &evidence).expect_err(name);
-
-        assert!(is_expected(&error), "{name}: {error:?}");
-    }
 }

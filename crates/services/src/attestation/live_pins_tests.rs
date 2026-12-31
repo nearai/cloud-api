@@ -111,6 +111,7 @@ async fn live_pins_chutes_a_pinned_instance_is_accepted_and_its_revoked_row_is_r
     let mut accepted: Option<(PublicInstanceEvidence, String, String)> = None;
     'probe: for (i, (model, chute_id)) in chutes.iter().take(MAX_CHUTES).enumerate() {
         if i > 0 {
+            // sleep: spaces out calls to a live public endpoint.
             tokio::time::sleep(Duration::from_secs(5)).await;
         }
         let mut nonce = [0u8; 32];

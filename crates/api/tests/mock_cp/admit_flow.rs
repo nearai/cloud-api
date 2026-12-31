@@ -602,6 +602,7 @@ async fn the_attempt_budget_follows_the_runtime_config_without_a_restart() {
     let deadline = Instant::now() + Duration::from_secs(5);
     while applied() < 2 {
         assert!(Instant::now() < deadline, "the new document never applied");
+        // sleep: poll interval of a deadline-bounded wait.
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let mark = stack.cp.mark().await;

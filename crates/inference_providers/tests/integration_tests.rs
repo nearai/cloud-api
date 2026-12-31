@@ -718,7 +718,7 @@ async fn test_reasoning_content() {
 /// Test image generation with real vLLM provider
 /// Run with: VLLM_BASE_URL=<your-url> VLLM_API_KEY=<your-key> VLLM_IMAGE_MODEL=<model-id> cargo test test_image_generation_real -- --nocapture --ignored
 #[tokio::test]
-#[ignore] // Only run when explicitly requested (requires real vLLM server)
+#[ignore = "needs a real vLLM server (VLLM_BASE_URL)"]
 async fn test_image_generation_real() {
     use inference_providers::{nearai, ImageGenerationParams};
 

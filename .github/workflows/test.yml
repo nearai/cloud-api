@@ -134,6 +134,9 @@ jobs:
     - name: Zero-retention logging guard
       run: python3 scripts/check_zdr_logging.py
 
+    - name: Test rules guard
+      run: python3 scripts/check_test_rules.py
+
   # Unit tests (library + binary tests) use mocks and need no external services.
   unit-test:
     name: Unit tests

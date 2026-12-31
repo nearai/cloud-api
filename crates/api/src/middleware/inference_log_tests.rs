@@ -239,6 +239,7 @@ impl Logs {
                 return line.to_string();
             }
             assert!(Instant::now() < deadline, "no `{message}` line in:\n{text}");
+            // sleep: poll interval of a deadline-bounded wait.
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
@@ -286,6 +287,7 @@ async fn a_finished_request_logs_ids_resolved_model_status_and_duration() {
     assert_eq!(response.status().as_u16(), 201);
     // Give a line written at handler return (and its model lookup) time to
     // show up: none may appear until the body has been read.
+    // sleep: nothing may be logged yet; a wrong early line needs time to appear.
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(
         logs.count("inference request"),
@@ -408,6 +410,7 @@ async fn a_request_without_an_authenticated_key_is_not_logged() {
 
     let response = app.oneshot(request()).await.unwrap();
     let _ = axum::body::to_bytes(response.into_body(), usize::MAX).await;
+    // sleep: nothing may be logged; a wrong line needs time to appear.
     tokio::time::sleep(Duration::from_millis(20)).await;
 
     assert_eq!(logs.count("inference request"), 0);

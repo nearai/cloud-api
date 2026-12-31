@@ -741,6 +741,7 @@ async fn a_pre_response_route_delivers_when_its_publish_outlasts_its_limit() {
         if !stack.usage.sent().is_empty() {
             break;
         }
+        // sleep: poll interval of a bounded wait.
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
     let records = stack.published_exactly(1).await;

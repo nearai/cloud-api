@@ -2342,6 +2342,7 @@ redact-thinking-2026-02-12";
                     stop_reason,
                 };
             }
+            // sleep: poll interval of a bounded wait.
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("usage was not recorded within 2s");

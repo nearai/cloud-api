@@ -42,6 +42,7 @@ async fn connect_failure_returns_503_promptly_while_the_reverify_stalls() {
     .await
     .expect("second failure must not wait either");
     expect_http(r, 503);
+    // sleep: no second verification may start; a wrong one needs time to appear.
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     assert_eq!(e.server.hits("/attestation"), 2, "no second verify");
     assert_eq!(
@@ -64,11 +65,13 @@ async fn second_connect_failure_within_cooldown_does_not_reverify() {
     .await;
     // A fresh generation, nothing pending: only the cooldown can stop this one.
     e.session.on_connect_failure(e.session.generation());
+    // sleep: no second verification may start; a wrong one needs time to appear.
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     assert!(!e.session.reverify_pending());
     assert_eq!(e.verifier.router_calls.load(Ordering::SeqCst), 2);
     // A stale generation is deduped against the verify that already ran.
     e.session.on_connect_failure(g);
+    // sleep: no second verification may start; a wrong one needs time to appear.
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     assert_eq!(e.verifier.router_calls.load(Ordering::SeqCst), 2);
 }

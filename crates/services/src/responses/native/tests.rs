@@ -523,6 +523,7 @@ async fn streaming_slow_usage_write_commits_and_then_releases_success() {
     let started = tokio::time::Instant::now();
     let mut client = advance_to_billing_wait(&mut stream).await;
     // Past any client-side write limit, the terminal event is still held.
+    // sleep: paused clock; past any client-side write limit.
     tokio::time::sleep(Duration::from_secs(11)).await;
     assert!(futures::poll!(stream.next()).is_pending());
     assert!(usage.committed().is_empty());
@@ -551,6 +552,7 @@ async fn client_disconnect_while_awaiting_usage_records_exactly_once() {
     );
     advance_to_billing_wait(&mut stream).await;
     drop(stream);
+    // sleep: paused clock; lets the detached write and its retries finish.
     tokio::time::sleep(Duration::from_secs(60)).await;
     assert!(usage.attempts() >= 1);
     let committed = usage.committed();
@@ -584,6 +586,7 @@ async fn client_disconnect_before_upstream_eof_keeps_observed_usage() {
     assert_eq!(slots.load(Ordering::Acquire), 0);
     tokio::time::timeout(Duration::from_secs(5), async {
         while usage.committed().is_empty() {
+            // sleep: poll interval of a timeout-bounded wait.
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
@@ -724,6 +727,7 @@ async fn non_streaming_verdict_wait_is_bounded_and_the_detached_write_still_comm
     ));
     assert!(usage.committed().is_empty(), "still in flight at the bound");
 
+    // sleep: paused clock; the slow write commits after the bound.
     tokio::time::sleep(Duration::from_secs(10)).await;
     let committed = usage.committed();
     assert_eq!(
@@ -752,6 +756,7 @@ async fn streaming_verdict_wait_is_bounded_and_the_detached_write_still_commits(
     assert_eq!(client, [CREATED, DELTA].concat().as_bytes());
     assert!(usage.committed().is_empty(), "still in flight at the bound");
 
+    // sleep: paused clock; the slow write commits after the bound.
     tokio::time::sleep(Duration::from_secs(10)).await;
     let committed = usage.committed();
     assert_eq!(
@@ -1006,6 +1011,7 @@ async fn disconnect_after_visible_text_bills_the_terminal_usage_that_arrives_lat
     drop(stream);
 
     // The upstream is still being read, and the slot is still held.
+    // sleep: paused clock; the upstream is still inside the drain bound.
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert!(!tx.is_closed(), "the upstream read continues");
     assert_eq!(slots.load(Ordering::Acquire), 1);
@@ -1038,11 +1044,13 @@ async fn disconnect_with_an_endless_upstream_bills_an_estimate_at_the_bound() {
     stream.next().await.unwrap().unwrap();
     drop(stream);
 
+    // sleep: paused clock; the upstream is still inside the drain bound.
     tokio::time::sleep(DISCONNECT_DRAIN_BOUND - Duration::from_secs(1)).await;
     assert!(!tx.is_closed());
     assert_eq!(slots.load(Ordering::Acquire), 1, "held during the read");
     assert!(usage.committed().is_empty());
 
+    // sleep: paused clock; crosses the drain bound.
     tokio::time::sleep(Duration::from_secs(2)).await;
     settle_detached().await;
     assert!(tx.is_closed(), "upstream dropped at the bound");

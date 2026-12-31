@@ -30,6 +30,7 @@ where
             return;
         }
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        // sleep: poll interval of a deadline-bounded wait.
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }

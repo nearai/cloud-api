@@ -187,12 +187,14 @@ async fn start_server(pki: &TestPki) -> TestServer {
                 let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
                 *hits.lock().unwrap().entry(path.clone()).or_default() += 1;
                 if path == "/attestation" && stall.load(Ordering::SeqCst) {
+                    // sleep: the fake server never answers within the test.
                     tokio::time::sleep(std::time::Duration::from_secs(300)).await;
                     return;
                 }
                 if path == "/v1/chat/completions" {
                     let ms = delay.load(Ordering::SeqCst);
                     if ms > 0 {
+                        // sleep: the fake server is slow by the delay the test chose.
                         tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
                     }
                 }
@@ -222,6 +224,7 @@ async fn start_server(pki: &TestPki) -> TestServer {
                 let _ = tls.write_all(resp.as_bytes()).await;
                 if path == "/v1/chat/completions" && body_stall.load(Ordering::SeqCst) {
                     // Headers promised a body that never arrives.
+                    // sleep: the body the headers promised never arrives within the test.
                     tokio::time::sleep(std::time::Duration::from_secs(300)).await;
                     return;
                 }
@@ -410,6 +413,7 @@ async fn wait_for(mut cond: impl FnMut() -> bool) {
             std::time::Instant::now() < deadline,
             "condition not reached"
         );
+        // sleep: poll interval of a deadline-bounded wait.
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
 }
@@ -424,6 +428,7 @@ async fn paused_wait(mut cond: impl FnMut() -> bool) {
             std::time::Instant::now() < deadline,
             "condition not reached"
         );
+        // sleep: poll interval of a deadline-bounded wait.
         tokio::time::sleep(std::time::Duration::from_millis(1)).await;
     }
 }

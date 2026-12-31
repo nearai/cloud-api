@@ -2458,7 +2458,7 @@ mod tests {
     /// or fail-shape error details, depending on what the real response
     /// contains. An empty result for both is the bug.
     #[test]
-    #[ignore]
+    #[ignore = "needs NRAS_FIXTURE (a captured NRAS response)"]
     fn parse_per_gpu_diagnostics_against_captured_response() {
         let path = match std::env::var("NRAS_FIXTURE") {
             Ok(v) => v,

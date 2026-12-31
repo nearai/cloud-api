@@ -59,6 +59,7 @@ async fn client_leaves(stack: &Stack, gate: &Semaphore, request: axum_test::Test
             if stack.provider.chat_completion_call_count() > calls {
                 return;
             }
+            // sleep: poll interval of a bounded wait.
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("the provider never took the call");
@@ -93,6 +94,7 @@ async fn cancelled_counts(stack: &Stack, count: usize) -> Vec<(String, String)> 
         if counts.len() >= count {
             return counts;
         }
+        // sleep: poll interval of a bounded wait.
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     panic!("expected {count} cancelled_billed counts");
@@ -150,6 +152,7 @@ async fn leave_during_catalog_read(
             {
                 return;
             }
+            // sleep: poll interval of a bounded wait.
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("the request never asked for the model");
@@ -163,6 +166,7 @@ async fn leave_during_catalog_read(
     let records = stack.published_exactly(1).await;
     // The catalog has answered by now (the wait is longer than its delay): a request that
     // was not stopped would have reached the provider.
+    // sleep: outlasts the catalog delay: a request that was not stopped would dispatch now.
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert_eq!(stack.published_exactly(1).await, records);
     crate::records::assert_not_billed(&records);

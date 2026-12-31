@@ -1205,6 +1205,7 @@ mod tests {
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\na")
                 .await
                 .unwrap();
+            // sleep: the body has to arrive after the 100 ms header timeout.
             tokio::time::sleep(Duration::from_millis(300)).await;
             socket.write_all(b"b").await.unwrap();
         });

@@ -908,6 +908,7 @@ pub(crate) mod tests {
             BreakerState::Closed
         );
 
+        // sleep: the breaker cooldown is measured on the real clock.
         tokio::time::sleep(Duration::from_millis(250)).await;
         assert_eq!(
             client.breaker_state(CallType::CatalogRead),
@@ -977,6 +978,7 @@ pub(crate) mod tests {
             client.breaker_state(CallType::CatalogRead),
             BreakerState::Open
         );
+        // sleep: the breaker cooldown is measured on the real clock.
         tokio::time::sleep(Duration::from_millis(250)).await;
         assert_eq!(
             client.breaker_state(CallType::CatalogRead),
@@ -989,6 +991,7 @@ pub(crate) mod tests {
             client.breaker_state(CallType::CatalogRead),
             BreakerState::Open
         );
+        // sleep: the breaker cooldown is measured on the real clock.
         tokio::time::sleep(Duration::from_millis(250)).await;
         assert_eq!(
             client.breaker_state(CallType::CatalogRead),
@@ -1082,6 +1085,7 @@ pub(crate) mod tests {
         // The early call succeeds late: it must not close the breaker.
         assert_eq!(breaker.record(early, true), None);
         assert_eq!(breaker.state(), BreakerState::Open);
+        // sleep: the breaker cooldown is measured on the real clock.
         std::thread::sleep(Duration::from_millis(250));
         // Only the half-open probe closes it.
         let probe = breaker.try_acquire().unwrap();

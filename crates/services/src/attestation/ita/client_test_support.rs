@@ -234,10 +234,12 @@ async fn respond(stream: &mut tokio::net::TcpStream, step: FakeStep) -> io::Resu
             }
             response.push_str("\r\n");
             let _ = stream.write_all(response.as_bytes()).await;
+            // sleep: the fake server holds the connection open so the client hits its timeout.
             tokio::time::sleep(Duration::from_millis(300)).await;
             Ok(())
         }
         FakeStep::Hang => {
+            // sleep: the fake server holds the connection open so the client hits its timeout.
             tokio::time::sleep(Duration::from_millis(200)).await;
             Ok(())
         }

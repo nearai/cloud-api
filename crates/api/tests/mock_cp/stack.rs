@@ -260,6 +260,7 @@ impl Stack {
             if sent.len() >= count {
                 return sent.iter().map(|b| crate::records::checked(b)).collect();
             }
+            // sleep: poll interval of a bounded wait.
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         panic!(
@@ -276,6 +277,7 @@ impl Stack {
             if offered.len() >= count {
                 return offered.iter().map(|b| crate::records::checked(b)).collect();
             }
+            // sleep: poll interval of a bounded wait.
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         panic!(

@@ -340,6 +340,7 @@ mod tests {
                 cache
                     .get_or_load("k", || async {
                         loads.fetch_add(1, Ordering::SeqCst);
+                        // sleep: the load stays in flight while the other callers join it.
                         tokio::time::sleep(Duration::from_millis(30)).await;
                         Ok((7, Duration::from_secs(30)))
                     })
@@ -374,6 +375,7 @@ mod tests {
                     cache
                         .get_or_load("k", || async {
                             loads.fetch_add(1, Ordering::SeqCst);
+                            // sleep: the load stays in flight while the other callers join it.
                             tokio::time::sleep(Duration::from_millis(100)).await;
                             outcome
                         })
@@ -544,6 +546,7 @@ mod tests {
                 cache
                     .get_or_load("k", || async {
                         loads.fetch_add(1, Ordering::SeqCst);
+                        // sleep: the load stays in flight while the other callers join it.
                         tokio::time::sleep(Duration::from_millis(30)).await;
                         Ok((7, Duration::from_secs(30)))
                     })
@@ -569,13 +572,20 @@ mod tests {
             tasks.push(tokio::spawn(async move {
                 cache
                     .get_or_load(key, || async {
+                        // sleep: the loads never finish within the test, so all of them stay in flight.
                         tokio::time::sleep(Duration::from_secs(10)).await;
                         Ok((key, Duration::from_secs(30)))
                     })
                     .await
             }));
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while cache.overflow_len() < 50 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("every load started");
         assert_eq!(cache.overflow_len(), 50);
         for task in &tasks {
             task.abort();
@@ -666,6 +676,7 @@ mod tests {
             .get_or_load((), || async { Ok((1, Duration::from_secs(60))) })
             .await
             .unwrap();
+        // sleep: the entry has to age past the max age, which is measured on the real clock.
         tokio::time::sleep(Duration::from_millis(150)).await;
         // Still inside its 60 s TTL, but older than the max age: it is reloaded.
         let loaded = cache

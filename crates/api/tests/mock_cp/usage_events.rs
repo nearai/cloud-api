@@ -95,6 +95,7 @@ async fn a_record_the_topic_refuses_goes_to_the_spill_queue_and_the_request_succ
         if !stack.usage.spilled().is_empty() {
             break;
         }
+        // sleep: poll interval of a bounded wait.
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     let spilled = stack.usage.spilled();
@@ -133,6 +134,7 @@ async fn a_record_neither_the_topic_nor_the_spill_queue_takes_is_counted_and_the
         if counted {
             break;
         }
+        // sleep: poll interval of a bounded wait.
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     assert!(counted, "the lost record is counted");

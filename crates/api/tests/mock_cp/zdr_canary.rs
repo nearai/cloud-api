@@ -142,6 +142,7 @@ impl Capture {
     async fn settled(&self) -> String {
         let mut last = self.0.lock().unwrap().len();
         for _ in 0..50 {
+            // sleep: the capture is settled once it stops growing for this long.
             tokio::time::sleep(Duration::from_millis(100)).await;
             let now = self.0.lock().unwrap().len();
             if now == last {

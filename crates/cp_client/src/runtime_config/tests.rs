@@ -245,6 +245,7 @@ async fn the_age_of_the_last_good_copy_is_recorded_at_every_poll_once_one_is_hel
     f.config.refresh_recorded().await.unwrap();
     assert_eq!(ages(&metrics), 1);
 
+    // sleep: the document has to get measurably older (real clock).
     tokio::time::sleep(Duration::from_millis(60)).await;
     server.reset().await;
     mount_once(&server, ResponseTemplate::new(500)).await;
@@ -425,6 +426,7 @@ async fn dropping_every_handle_ends_the_poll() {
     drop(f);
     // The poll wakes after its 1 s interval, finds no handle and stops: no request
     // follows the first one.
+    // sleep: longer than the poll interval: a poll that did not stop would call again.
     tokio::time::sleep(Duration::from_millis(1600)).await;
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
 }

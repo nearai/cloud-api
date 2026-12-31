@@ -5241,6 +5241,7 @@ mod tests {
         ) -> Result<reqwest::Client, crate::BackendVerifyError> {
             self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             // Yield so that concurrent callers queue on the permit.
+            // sleep: keeps the verification in flight so concurrent callers queue on the permit.
             tokio::time::sleep(Duration::from_millis(10)).await;
             Err(self.error.clone())
         }

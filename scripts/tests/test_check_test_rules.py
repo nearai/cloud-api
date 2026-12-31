@@ -26,6 +26,8 @@ class ScanText(unittest.TestCase):
             "#[test]\n#[ignore]\nfn t() {}",
             "#[ignore] // needs a server\nfn t() {}",
             '#[cfg_attr(miri, ignore)]\nfn t() {}',
+            '#[ignore = ""]\nfn t() {}',
+            '#[ignore = "  "]\nfn t() {}',
             "#[should_panic]\nfn t() {}",
             '#[should_panic(expected = "x")]\nfn t() {}',
         ]:
@@ -59,11 +61,13 @@ class ScanText(unittest.TestCase):
         ]:
             self.assertFalse(flagged(code), code)
 
-    def test_production_sleeps_are_not_test_code(self):
-        sleep = "async fn f() { tokio::time::sleep(TICK).await; }"
+    def test_outside_test_files_sleeps_count_from_the_first_test_module(self):
+        sleep = "async fn f() { tokio::time::sleep(TICK).await; }\n"
         self.assertFalse(flagged(sleep, test_file=False))
-        self.assertTrue(flagged(sleep + "\n" + in_test_module(sleep), test_file=False))
-        self.assertFalse(flagged(in_test_module("fn f() {}") + sleep, test_file=False))
+        self.assertFalse(flagged(sleep + in_test_module("fn f() {}"), test_file=False))
+        self.assertTrue(flagged(in_test_module(sleep), test_file=False))
+        self.assertTrue(flagged("#[cfg(all(test, unix))]\nmod t {\n" + sleep + "}", test_file=False))
+        self.assertFalse(flagged("#[cfg(test)]\nmod declared;\n" + sleep, test_file=False))
 
 
 class ScanRepo(unittest.TestCase):
@@ -75,26 +79,26 @@ class ScanRepo(unittest.TestCase):
                 (root / name).write_text(text)
             return sorted({path for path, _, _ in guard.scan_repo(root)})
 
-    def test_finds_test_files_by_path_and_by_cfg_test_declaration(self):
+    def test_finds_test_files_by_name_and_skips_build_and_hidden_directories(self):
         sleep = "async fn f() { tokio::time::sleep(TICK).await; }"
         found = self.scan(
             {
-                "crates/x/src/lib.rs": "mod prod;\n#[cfg(test)]\nmod support;\n"
-                '#[cfg(test)]\n#[path = "helpers.rs"]\nmod named;\n',
                 "crates/x/src/prod.rs": sleep,
-                "crates/x/src/support.rs": sleep,
-                "crates/x/src/helpers.rs": sleep,
+                "crates/x/src/tests.rs": sleep,
                 "crates/x/src/a_tests.rs": sleep,
+                "crates/x/src/client_test_support.rs": sleep,
                 "crates/x/tests/it.rs": sleep,
                 "target/debug/build.rs": "#[serial]",
+                "target-ci/build.rs": "#[serial]",
+                ".cargo/x.rs": "#[serial]",
             }
         )
         self.assertEqual(
             found,
             [
                 "crates/x/src/a_tests.rs",
-                "crates/x/src/helpers.rs",
-                "crates/x/src/support.rs",
+                "crates/x/src/client_test_support.rs",
+                "crates/x/src/tests.rs",
                 "crates/x/tests/it.rs",
             ],
         )

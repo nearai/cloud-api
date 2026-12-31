@@ -237,11 +237,11 @@ pub async fn chat_completions(
     }
     debug!(
         "Chat completions request from api key: {:?}",
-        api_key.api_key.id
+        api_key.api_key_id
     );
     debug!(
         "Request stream: {:?}, org: {}, workspace: {}",
-        request.stream, api_key.organization.id, api_key.workspace.id.0
+        request.stream, api_key.organization_id, api_key.workspace_id
     );
 
     let request_id = correlation.request_id;
@@ -257,8 +257,8 @@ pub async fn chat_completions(
     let span = tracing::info_span!(
         "chat_completions",
         request_id = %request_id,
-        org_id = %api_key.organization.id.0,
-        workspace_id = %api_key.workspace.id.0,
+        org_id = %api_key.organization_id,
+        workspace_id = %api_key.workspace_id,
         // Canonical catalog name, recorded once the request resolves to a
         // known model this organization may use.
         model = tracing::field::Empty,
@@ -302,11 +302,11 @@ pub(super) async fn chat_completions_inner(
     // Note: Names are not passed - high-cardinality data is tracked via database, not metrics
     let mut service_request = convert_chat_request_to_service(
         &request,
-        api_key.api_key.created_by_user_id.0,
-        api_key.api_key.id.0.clone(),
-        api_key.organization.id.0,
-        api_key.workspace.id.0,
-        api_key.organization.request_priority,
+        api_key.created_by_user_id.0,
+        api_key.api_key_id.clone(),
+        api_key.organization_id,
+        api_key.workspace_id,
+        api_key.request_priority,
         body_hash.hash,
         original_request,
         request_id,
@@ -320,7 +320,7 @@ pub(super) async fn chat_completions_inner(
 
     // Taken before any inference (the auto-redact classify below is one too): a request
     // without one is refused.
-    let usage_ticket = match require_usage_ticket(api_key.organization.id.0) {
+    let usage_ticket = match require_usage_ticket(api_key.organization_id) {
         Ok(ticket) => ticket,
         Err(response) => return response,
     };
@@ -330,7 +330,7 @@ pub(super) async fn chat_completions_inner(
     // For an unlisted model this organization may not use they find nothing,
     // and the request reaches the completion service like one for an unknown
     // model and gets its error.
-    let caller = ModelCaller::Organization(api_key.organization.id.0);
+    let caller = ModelCaller::Organization(api_key.organization_id);
 
     // Strict alias mode: refuse to serve through an alias before any
     // inference happens (issue #573). Always enforced authoritatively for E2EE v4.
@@ -674,7 +674,7 @@ pub(super) async fn chat_completions_inner(
 
                 if first_chunk.is_none() {
                     tracing::warn!(
-                        organization_id = %api_key.organization.id.0,
+                        organization_id = %api_key.organization_id,
                         model = %request.model,
                         "Could not extract inference ID from first chunk for chat completion (streaming)"
                     );
@@ -684,7 +684,7 @@ pub(super) async fn chat_completions_inner(
 
                 let error_count_clone = stream_error_count.clone();
                 let request_model = request.model.clone();
-                let organization_id = api_key.organization.id.0;
+                let organization_id = api_key.organization_id;
 
                 // Set when the upstream's own `data: [DONE]` terminator was
                 // observed, so the end-of-stream tail doesn't append a
@@ -1130,7 +1130,7 @@ pub(super) async fn chat_completions_inner(
                             // [DONE] was already forwarded verbatim
                             // (passthrough), nothing is appended — the byte
                             // stream must end exactly as the upstream's did.
-                            let organization_id = api_key.organization.id.0;
+                            let organization_id = api_key.organization_id;
                             let model_name = request.model.clone();
                             let request_hash = request_hash.clone();
                             // The body is polled after the request's scope has ended; the

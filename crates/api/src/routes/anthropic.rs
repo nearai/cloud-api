@@ -577,7 +577,7 @@ async fn handle_request(
 
     let (model, alias_from) = match resolve_model(
         app_state.models_service.as_ref(),
-        ModelCaller::Organization(api_key.organization.id.0),
+        ModelCaller::Organization(api_key.organization_id),
         &headers,
         &prepared.requested_model,
     )
@@ -619,7 +619,7 @@ async fn handle_request(
 
     let billing_seed = match prepare_billing_seed(
         endpoint,
-        &api_key.api_key.id.0,
+        &api_key.api_key_id,
         model.input_cost_per_token,
     ) {
         Ok(seed) => seed,
@@ -633,8 +633,7 @@ async fn handle_request(
     // has no billing seed and is never metered.
     let billing_seed = match billing_seed {
         Some(seed) => {
-            let Some(usage_ticket) =
-                services::usage_sink::require_ticket(api_key.organization.id.0)
+            let Some(usage_ticket) = services::usage_sink::require_ticket(api_key.organization_id)
             else {
                 return anthropic_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -679,8 +678,8 @@ async fn handle_request(
     };
 
     let billing = billing_seed.map(|(seed, usage_ticket)| NativeBillingContext {
-        organization_id: api_key.organization.id.0,
-        workspace_id: api_key.workspace.id.0,
+        organization_id: api_key.organization_id,
+        workspace_id: api_key.workspace_id,
         api_key_id: seed.api_key_id,
         model_id: model.id,
         inference_type: if prepared.stream {

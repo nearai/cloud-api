@@ -9,8 +9,6 @@ use axum::{
 use futures::StreamExt;
 use jiff::Timestamp;
 use services::models::{ModelWithPricing, ModelsError};
-use services::organization::{Organization, OrganizationId};
-use services::workspace::{ApiKey, ApiKeyId, Workspace, WorkspaceId};
 use std::io;
 use std::sync::Mutex;
 use tower::ServiceExt;
@@ -126,47 +124,14 @@ impl Tenant {
     }
 
     fn authenticated(&self) -> AuthenticatedApiKey {
-        let owner = services::auth::UserId(Uuid::nil());
         AuthenticatedApiKey {
             gateway_profile: None,
-            api_key: ApiKey {
-                id: ApiKeyId(self.api_key_id.clone()),
-                key: None,
-                key_prefix: "sk-test".to_string(),
-                name: "k".to_string(),
-                workspace_id: WorkspaceId(self.workspace_id),
-                created_by_user_id: owner.clone(),
-                created_at: Timestamp::now(),
-                expires_at: None,
-                last_used_at: None,
-                is_active: true,
-                deleted_at: None,
-                spend_limit: None,
-                usage: None,
-            },
-            workspace: Workspace {
-                id: WorkspaceId(self.workspace_id),
-                name: "w".to_string(),
-                description: None,
-                organization_id: OrganizationId(self.org_id),
-                created_by_user_id: owner.clone(),
-                created_at: Timestamp::now(),
-                updated_at: Timestamp::now(),
-                is_active: true,
-                settings: None,
-            },
-            organization: Organization {
-                request_priority: 0,
-                id: OrganizationId(self.org_id),
-                name: "o".to_string(),
-                description: None,
-                owner_id: owner,
-                settings: serde_json::json!({}),
-                is_active: true,
-                created_at: Timestamp::now(),
-                updated_at: Timestamp::now(),
-            },
-            policy: None,
+            organization_id: self.org_id,
+            workspace_id: self.workspace_id,
+            api_key_id: self.api_key_id.clone(),
+            created_by_user_id: services::UserId(Uuid::nil()),
+            request_priority: 0,
+            policy: Default::default(),
         }
     }
 }

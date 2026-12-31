@@ -25,8 +25,8 @@ The legacy `architecture` object and admin metadata use camelCase
 
 The provider interface adds a System One capability. The pool filters providers
 by that capability and retains its existing retry, fallback, health, and trust
-policy. Organization `fallback_enabled` applies. An attested model never falls
-back to plaintext. Signature selection uses the **actual serving provider's**
+policy. The route in the admission answer decides which providers may serve. An
+attested model never falls back to plaintext. Signature selection uses the **actual serving provider's**
 trust tier and signature capability, including fallback, rather than catalog flags.
 An attested provider without per-response signatures receives a gateway receipt.
 

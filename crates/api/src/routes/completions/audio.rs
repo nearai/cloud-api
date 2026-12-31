@@ -35,7 +35,7 @@ pub async fn audio_transcriptions(
 ) -> axum::response::Response {
     debug!(
         "Audio transcription request from api key: {:?}",
-        api_key.api_key.id
+        api_key.api_key_id
     );
 
     // Parse multipart form fields
@@ -136,8 +136,8 @@ pub async fn audio_transcriptions(
         "Audio transcription: filename_len={}, file_size_kb={}, org={}, workspace={}",
         request.filename.len(),
         request.file_bytes.len() / 1024,
-        api_key.organization.id,
-        api_key.workspace.id.0
+        api_key.organization_id,
+        api_key.workspace_id
     );
 
     // Validate the request
@@ -157,7 +157,7 @@ pub async fn audio_transcriptions(
         .models_service
         .resolve_and_get_model(
             &request.model,
-            ModelCaller::Organization(api_key.organization.id.0),
+            ModelCaller::Organization(api_key.organization_id),
         )
         .await
     {
@@ -186,7 +186,7 @@ pub async fn audio_transcriptions(
     };
     let model_id = model.id;
     let model_name = request.model.clone();
-    let organization_id = api_key.organization.id.0;
+    let organization_id = api_key.organization_id;
 
     // Extract and validate encryption headers if present
     let encryption_headers = match crate::routes::common::validate_encryption_headers_with_policy(
@@ -251,8 +251,8 @@ pub async fn audio_transcriptions(
             // Critical for financial accuracy: if usage recording fails, client gets 500 error
             // rather than 200 success. This prevents lost revenue and maintains audit trail.
             // Bill by audio duration in seconds (use input_tokens field)
-            let workspace_id = api_key.workspace.id.0;
-            let api_key_id_str = api_key.api_key.id.0.clone();
+            let workspace_id = api_key.workspace_id;
+            let api_key_id_str = api_key.api_key_id.clone();
 
             let duration_seconds = billing::reported_audio_seconds(response.billable_duration());
             let duration_seconds = match billing::require_positive_units(duration_seconds) {
@@ -373,7 +373,7 @@ pub async fn audio_transcriptions(
                         tracing::warn!(
                             status_code,
                             %organization_id,
-                            workspace_id = %api_key.workspace.id.0,
+                            workspace_id = %api_key.workspace_id,
                             error_message_len = message.len(),
                             "Audio transcription rejected by provider (client input)"
                         );
@@ -389,7 +389,7 @@ pub async fn audio_transcriptions(
                         tracing::error!(
                             status_code,
                             %organization_id,
-                            workspace_id = %api_key.workspace.id.0,
+                            workspace_id = %api_key.workspace_id,
                             error_message_len = message.len(),
                             "Audio transcription provider error"
                         );

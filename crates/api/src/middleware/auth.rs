@@ -70,15 +70,19 @@ fn anthropic_from(rejection: AuthRejection) -> AnthropicAuthRejection {
     (status, headers, body)
 }
 
-/// Authenticated API key with workspace and organization context
+/// The caller behind an accepted API key, as the platform API reported it.
 #[derive(Clone, Debug)]
 pub struct AuthenticatedApiKey {
     pub gateway_profile: Option<services::attestation::GatewayProfile>,
-    pub api_key: services::workspace::ApiKey,
-    pub workspace: services::workspace::Workspace,
-    pub organization: services::organization::Organization,
-    /// What the platform API decided for this request (models allowed, concurrency limit); `None` when the key was authenticated locally.
-    pub policy: Option<Arc<services::request_policy::RequestPolicy>>,
+    pub organization_id: uuid::Uuid,
+    pub workspace_id: uuid::Uuid,
+    pub api_key_id: String,
+    /// The user who created the key.
+    pub created_by_user_id: services::UserId,
+    /// Operator-controlled scheduler priority of the organization.
+    pub request_priority: inference_providers::models::RequestPriority,
+    /// The models the key's organization may use, as far as this route has to check.
+    pub policy: Arc<services::request_policy::RequestPolicy>,
 }
 
 impl AuthenticatedApiKey {
@@ -87,8 +91,8 @@ impl AuthenticatedApiKey {
     pub fn signature_owner(&self) -> services::attestation::SignatureOwner {
         services::attestation::SignatureOwner {
             gateway_profile: self.gateway_profile,
-            organization_id: self.organization.id.0,
-            workspace_id: self.workspace.id.0,
+            organization_id: self.organization_id,
+            workspace_id: self.workspace_id,
         }
     }
 }
@@ -106,15 +110,10 @@ fn bearer(auth_header: Option<&str>) -> Option<&str> {
 /// cloud-platform reads that answer only for that key (model access).
 async fn with_caller_key(
     token: Option<String>,
-    policy: Option<Arc<services::request_policy::RequestPolicy>>,
+    policy: Arc<services::request_policy::RequestPolicy>,
     request: impl std::future::Future<Output = Response>,
 ) -> Response {
-    let request = async move {
-        match policy {
-            Some(policy) => services::request_policy::with_request_policy(policy, request).await,
-            None => request.await,
-        }
-    };
+    let request = services::request_policy::with_request_policy(policy, request);
     match token {
         Some(token) => cp_client::with_caller_credential(token, request).await,
         None => request.await,
@@ -133,8 +132,8 @@ fn tracing_context_for(
         .get::<super::request_correlation::RequestCorrelation>()?;
     Some(inference_providers::tracing_context::TracingContext {
         request_id: correlation.request_id,
-        org_id: api_key.organization.id.0,
-        workspace_id: api_key.workspace.id.0,
+        org_id: api_key.organization_id,
+        workspace_id: api_key.workspace_id,
     })
 }
 
@@ -142,12 +141,12 @@ fn tracing_context_for(
 /// while serving it carries the ids.
 pub(crate) fn record_tenant_on_span(api_key: &AuthenticatedApiKey) {
     let span = tracing::Span::current();
-    span.record("org_id", tracing::field::display(api_key.organization.id.0));
+    span.record("org_id", tracing::field::display(api_key.organization_id));
     span.record(
         "workspace_id",
-        tracing::field::display(api_key.workspace.id.0),
+        tracing::field::display(api_key.workspace_id),
     );
-    span.record("api_key_id", tracing::field::display(&api_key.api_key.id.0));
+    span.record("api_key_id", tracing::field::display(&api_key.api_key_id));
 }
 
 /// Runs the rest of an inference request with the caller's key and the
@@ -159,7 +158,7 @@ pub(crate) fn record_tenant_on_span(api_key: &AuthenticatedApiKey) {
 /// its provider charges). A request that finished before the client left is unaffected.
 async fn with_inference_scope(
     token: Option<String>,
-    policy: Option<Arc<services::request_policy::RequestPolicy>>,
+    policy: Arc<services::request_policy::RequestPolicy>,
     tracing: Option<inference_providers::tracing_context::TracingContext>,
     admission: Option<&RequestAdmission>,
     request: impl std::future::Future<Output = Response> + Send + 'static,
@@ -240,7 +239,7 @@ impl Drop for ClientGone {
 
 async fn run_in_scope(
     token: Option<String>,
-    policy: Option<Arc<services::request_policy::RequestPolicy>>,
+    policy: Arc<services::request_policy::RequestPolicy>,
     tracing: Option<inference_providers::tracing_context::TracingContext>,
     usage: Option<Arc<services::usage_sink::RequestUsage>>,
     request: impl std::future::Future<Output = Response>,
@@ -460,7 +459,7 @@ pub async fn filtered_catalog_middleware(
     // Authenticating the key counts as using it, like any other call with it:
     // a key-cache miss updates `last_used_at`.
     match authenticate_api_key_with_context(&state, &token, Err("identity")).await {
-        Ok((api_key, _)) if api_key.organization.allowed_models().is_some() => {
+        Ok((api_key, _)) if api_key.policy.allowed_models.is_some() => {
             let caller_token = caller_key(Some(&token));
             let policy = api_key.policy.clone();
             let mut request = request;
@@ -574,7 +573,7 @@ async fn authenticate_api_key_with_context(
         (admitted, _) => admitted?,
     };
     if source.signer.is_some()
-        && (!state.pq_access.permits(authenticated.organization.id.0)
+        && (!state.pq_access.permits(authenticated.organization_id)
             || admission
                 .contract_version
                 .is_none_or(|version| version < 10))

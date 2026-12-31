@@ -86,6 +86,14 @@ pub(super) fn assert_production_logs_exclude_forbidden_expressions() {
             include_str!("../../../../services/src/auth/mod.rs"),
         ),
         (
+            "crates/services/src/completions/errors.rs",
+            include_str!("../../../../services/src/completions/errors.rs"),
+        ),
+        (
+            "crates/services/src/completions/intercept_stream.rs",
+            include_str!("../../../../services/src/completions/intercept_stream.rs"),
+        ),
+        (
             "crates/services/src/completions/mod.rs",
             include_str!("../../../../services/src/completions/mod.rs"),
         ),

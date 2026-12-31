@@ -24,6 +24,7 @@ mod error_classify;
 mod failover;
 mod non_chat;
 mod refresh;
+mod verifier;
 pub use error_classify::scrub_python_object_reprs;
 use failover::ProviderLatencyState;
 pub use failover::{ChatRoutingHints, ProviderLatencyReporter, PREFIX_HASH_MESSAGES};

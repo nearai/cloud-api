@@ -1,4 +1,5 @@
-use super::discovery::{record_backend_key_divergence, DiscoveryOutcome, PoolBackendVerifier};
+use super::discovery::{record_backend_key_divergence, DiscoveryOutcome};
+use super::verifier::PoolBackendVerifier;
 use super::*;
 use inference_providers::{nearai, ExternalProvider, ExternalProviderConfig, ProviderConfig};
 

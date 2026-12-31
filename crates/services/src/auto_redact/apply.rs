@@ -253,6 +253,17 @@ mod tests {
         }
     }
 
+    fn to_spans(spans: &[(&str, usize, usize)]) -> Vec<Span> {
+        spans
+            .iter()
+            .map(|&(category, start, end)| Span {
+                category: category.into(),
+                start,
+                end,
+            })
+            .collect()
+    }
+
     #[test]
     fn collect_string_content() {
         let messages = vec![
@@ -319,210 +330,84 @@ mod tests {
     }
 
     #[test]
-    fn redact_one_basic() {
-        let mut map = RedactionMap::new();
-        let text = "Email alice@example.com or bob@example.com";
-        let spans = vec![
-            Span {
-                category: "private_email".into(),
-                start: 6,
-                end: 23,
-            },
-            Span {
-                category: "private_email".into(),
-                start: 27,
-                end: 42,
-            },
+    fn redact_one_redacts_spans_merging_only_same_category_neighbours() {
+        const EMAIL: &str = "private_email";
+        type Spans<'a> = &'a [(&'a str, usize, usize)];
+        // (name, text, spans, output, dummies minted)
+        let rows: [(&str, &str, Spans, &str, usize); 7] = [
+            (
+                "two addresses",
+                "Email alice@example.com or bob@example.com",
+                &[(EMAIL, 6, 23), (EMAIL, 27, 42)],
+                "Email redacted1@example.com or redacted2@example.com",
+                2,
+            ),
+            (
+                "the same address twice gets one dummy",
+                "to alice@x.com or alice@x.com again",
+                &[(EMAIL, 3, 14), (EMAIL, 18, 29)],
+                "to redacted1@example.com or redacted1@example.com again",
+                1,
+            ),
+            // Which category would win is ambiguous, so the second span is dropped.
+            (
+                "overlapping spans of different categories",
+                "Hello world",
+                &[("private_name", 0, 5), (EMAIL, 2, 7)],
+                "Redacted001 world",
+                1,
+            ),
+            // The filter often splits one address into local part and ".com".
+            (
+                "adjacent spans of one category",
+                "Email alice.chen@gmail.com today",
+                &[(EMAIL, 6, 22), (EMAIL, 22, 26)],
+                "Email redacted1@example.com today",
+                1,
+            ),
+            // A UK-style phone does not collide with the minted `+1-555-01XX` form.
+            (
+                "adjacent spans of different categories",
+                "info: alice@x.com+44-20-7946-0958 stuff",
+                &[(EMAIL, 6, 17), ("private_phone", 17, 33)],
+                "info: redacted1@example.com+1-555-0100 stuff",
+                2,
+            ),
+            // Without the merge the bytes only the second span covers would leak.
+            (
+                "overlapping spans of one category",
+                "Send to alice@x.com today",
+                &[(EMAIL, 8, 15), (EMAIL, 12, 19)],
+                "Send to redacted1@example.com today",
+                1,
+            ),
+            ("no spans", "nothing private", &[], "nothing private", 0),
         ];
-        let out = redact_one(text, &spans, &mut map, text).unwrap();
-        assert_eq!(out, "Email redacted1@example.com or redacted2@example.com");
+        for (name, text, spans, expected, minted) in rows {
+            let mut map = RedactionMap::new();
+            let out = redact_one(text, &to_spans(spans), &mut map, text)
+                .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            assert_eq!(out, expected, "{name}");
+            assert_eq!(map.len(), minted, "{name}");
+        }
     }
 
+    /// A span that cannot be applied is an error, never a pass-through of the original text.
     #[test]
-    fn redact_one_dedup_same_email() {
-        let mut map = RedactionMap::new();
-        let text = "to alice@x.com or alice@x.com again";
-        let spans = vec![
-            Span {
-                category: "private_email".into(),
-                start: 3,
-                end: 14,
-            },
-            Span {
-                category: "private_email".into(),
-                start: 18,
-                end: 29,
-            },
-        ];
-        let out = redact_one(text, &spans, &mut map, text).unwrap();
-        assert_eq!(
-            out,
-            "to redacted1@example.com or redacted1@example.com again"
-        );
-    }
-
-    #[test]
-    fn redact_one_fails_closed_on_non_char_boundary() {
-        let mut map = RedactionMap::new();
-        // "héllo" — `é` is 2 bytes (0xC3 0xA9). A span that ends inside
-        // the multi-byte sequence must be rejected, not silently passed
-        // through (which would leak the original text).
-        let text = "héllo";
-        let spans = vec![Span {
-            category: "private_name".into(),
-            start: 0,
-            end: 2,
-        }];
-        let err = redact_one(text, &spans, &mut map, text).unwrap_err();
-        assert!(
-            matches!(err, super::super::AutoRedactError::Internal(_)),
-            "expected Internal error on non-char boundary"
-        );
-    }
-
-    #[test]
-    fn redact_one_fails_closed_on_out_of_range_span() {
-        let mut map = RedactionMap::new();
-        let text = "short";
-        let spans = vec![Span {
-            category: "private_email".into(),
-            start: 0,
-            end: 999,
-        }];
-        let err = redact_one(text, &spans, &mut map, text).unwrap_err();
-        assert!(matches!(err, super::super::AutoRedactError::Internal(_)));
-    }
-
-    #[test]
-    fn redact_one_drops_different_category_overlap() {
-        // Different-category overlapping spans aren't merged (it would
-        // be ambiguous which category wins). The cursor-overlap check
-        // in `redact_one` drops the second.
-        let mut map = RedactionMap::new();
-        let text = "Hello world";
-        let spans = vec![
-            Span {
-                category: "private_name".into(),
-                start: 0,
-                end: 5,
-            },
-            Span {
-                category: "private_email".into(),
-                start: 2,
-                end: 7,
-            },
-        ];
-        let out = redact_one(text, &spans, &mut map, text).unwrap();
-        // Only the name span got redacted; the overlapping email is dropped.
-        assert_eq!(out, "Redacted001 world");
-        assert_eq!(map.len(), 1);
-    }
-
-    #[test]
-    fn redact_one_merges_adjacent_same_category_spans() {
-        // privacy-filter often returns two adjacent spans for one email
-        // (e.g. local-part + ".com"). The result should be a single
-        // minted dummy, not two.
-        let mut map = RedactionMap::new();
-        let text = "Email alice.chen@gmail.com today";
-        let spans = vec![
-            Span {
-                category: "private_email".into(),
-                start: 6,
-                end: 22, // "alice.chen@gmail"
-            },
-            Span {
-                category: "private_email".into(),
-                start: 22,
-                end: 26, // ".com"
-            },
-        ];
-        let out = redact_one(text, &spans, &mut map, text).unwrap();
-        assert_eq!(out, "Email redacted1@example.com today");
-        assert_eq!(map.len(), 1, "merge must produce a single dummy");
-    }
-
-    #[test]
-    fn redact_one_does_not_merge_different_categories() {
-        let mut map = RedactionMap::new();
-        // Use a UK-style phone so the original doesn't collide with our
-        // minted `+1-555-01XX` dummy format and bump the ordinal.
-        let text = "info: alice@x.com+44-20-7946-0958 stuff";
-        let spans = vec![
-            Span {
-                category: "private_email".into(),
-                start: 6,
-                end: 17, // "alice@x.com"
-            },
-            Span {
-                category: "private_phone".into(),
-                start: 17,
-                end: 33, // "+44-20-7946-0958"
-            },
-        ];
-        let out = redact_one(text, &spans, &mut map, text).unwrap();
-        // adjacent but DIFFERENT category — two distinct dummies, no merge
-        assert_eq!(out, "info: redacted1@example.com+1-555-0100 stuff");
-        assert_eq!(map.len(), 2);
-    }
-
-    #[test]
-    fn redact_one_merges_overlapping_same_category_spans() {
-        // Detector returns two overlapping same-category spans. Without
-        // overlap-merging, the second would be dropped by the cursor
-        // check and the portion of the PII unique to the second
-        // (covering bytes past the first span's end) would leak.
-        let mut map = RedactionMap::new();
-        let text = "Send to alice@x.com today";
-        // Span1 covers "alice@x" (8..15); span2 covers "e@x.com" (12..19).
-        // They overlap on "e@x" but together cover the full email
-        // "alice@x.com" (8..19).
-        let spans = vec![
-            Span {
-                category: "private_email".into(),
-                start: 8,
-                end: 15,
-            },
-            Span {
-                category: "private_email".into(),
-                start: 12,
-                end: 19,
-            },
-        ];
-        let out = redact_one(text, &spans, &mut map, text).unwrap();
-        // After overlap-merge: one dummy covers bytes 8..19 (the full
-        // email). Without the fix: only 8..15 is redacted, leaking
-        // ".com" to the provider.
-        assert_eq!(out, "Send to redacted1@example.com today");
-        assert_eq!(map.len(), 1);
-    }
-
-    #[test]
-    fn redact_one_does_not_merge_with_gap() {
-        let mut map = RedactionMap::new();
-        let text = "alice@x.com and bob@y.org";
-        let spans = vec![
-            Span {
-                category: "private_email".into(),
-                start: 0,
-                end: 11,
-            },
-            Span {
-                category: "private_email".into(),
-                start: 16,
-                end: 25,
-            },
-        ];
-        let out = redact_one(text, &spans, &mut map, text).unwrap();
-        assert_eq!(out, "redacted1@example.com and redacted2@example.com");
-    }
-
-    #[test]
-    fn redact_one_empty_spans_passthrough() {
-        let mut map = RedactionMap::new();
-        let out = redact_one("nothing private", &[], &mut map, "nothing private").unwrap();
-        assert_eq!(out, "nothing private");
-        assert!(map.is_empty());
+    fn redact_one_fails_closed_on_a_bad_span() {
+        for (name, text, start, end) in [
+            // `é` is 2 bytes, so byte 2 is inside it.
+            ("ends inside a character", "héllo", 0, 2),
+            ("ends past the text", "short", 0, 999),
+        ] {
+            let mut map = RedactionMap::new();
+            let spans = to_spans(&[("private_name", start, end)]);
+            let got = redact_one(text, &spans, &mut map, text);
+            assert!(
+                matches!(got, Err(super::super::AutoRedactError::Internal(_))),
+                "{name}: expected an Internal error"
+            );
+        }
     }
 
     #[test]

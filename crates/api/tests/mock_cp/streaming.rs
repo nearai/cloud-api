@@ -135,6 +135,15 @@ async fn include_usage_adds_one_final_usage_chunk_with_the_reasoning_count() {
         }
     }
     assert!(content_chunks > 0);
+    let parsed = chunks(&response.text());
+    let delta = |field: &str| -> String {
+        parsed
+            .iter()
+            .filter_map(|chunk| chunk["choices"][0]["delta"][field].as_str())
+            .collect()
+    };
+    assert_eq!(delta("reasoning_content"), reasoning);
+    assert_eq!(delta("content"), "hello back");
     assert_eq!(finals.len(), 1, "exactly one final usage chunk");
     // The engine reports the count at the top level; clients read it from the details.
     let reasoning_tokens = reasoning.split_whitespace().count() as i64;

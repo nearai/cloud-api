@@ -152,13 +152,56 @@ mod tests {
     }
 
     #[test]
-    fn single_chunk_replacement() {
-        let map = map_with(&[("private_email", "alice@b.com")]);
-        let mut u = StreamUnredact::new(map);
-        // The minted dummy is "redacted1@example.com".
-        let out = u.process("Email: redacted1@example.com!");
-        let tail = u.flush();
-        assert_eq!(out + &tail, "Email: alice@b.com!");
+    fn minted_dummies_are_replaced_however_the_stream_is_chunked() {
+        const EMAIL: &str = "private_email";
+        let long = "a".repeat(1024);
+        let char_by_char: Vec<String> = "redacted1@example.com".chars().map(String::from).collect();
+        // (name, map entries, chunks, output)
+        type Entries<'a> = &'a [(&'a str, &'a str)];
+        let rows: Vec<(&str, Entries, Vec<&str>, &str)> = vec![
+            (
+                "dummy inside one chunk",
+                &[(EMAIL, "alice@b.com")],
+                vec!["Email: redacted1@example.com!"],
+                "Email: alice@b.com!",
+            ),
+            (
+                "dummy one character per chunk",
+                &[(EMAIL, "x@y.z")],
+                char_by_char.iter().map(String::as_str).collect(),
+                "x@y.z",
+            ),
+            (
+                "two dummies in one chunk",
+                &[(EMAIL, "alice@x"), ("private_phone", "+1-555-0900")],
+                vec!["Call +1-555-0100 at redacted1@example.com."],
+                "Call +1-555-0900 at alice@x.",
+            ),
+            (
+                "dummy that was never minted",
+                &[(EMAIL, "real@example.org")],
+                vec!["hi redacted42@example.com there"],
+                "hi redacted42@example.com there",
+            ),
+            (
+                "long text with no dummy",
+                &[(EMAIL, "x@y.z")],
+                vec![&long],
+                &long,
+            ),
+            (
+                "multibyte text before a split dummy",
+                &[(EMAIL, "x@y.z")],
+                vec!["héllo redacte", "d1@example.com!"],
+                "héllo x@y.z!",
+            ),
+        ];
+        for (name, entries, chunks, expected) in rows {
+            let mut u = StreamUnredact::new(map_with(entries));
+            let mut out: String = chunks.iter().map(|chunk| u.process(chunk)).collect();
+            out.push_str(&u.flush());
+            assert_eq!(out, expected, "{name}");
+        }
     }
 
     #[test]
@@ -175,57 +218,6 @@ mod tests {
         let part2 = u.process("d1@example.com!");
         let tail = u.flush();
         assert_eq!(part1 + &part2 + &tail, "Email: alice@example.com!");
-    }
-
-    #[test]
-    fn split_dummy_across_many_chunks() {
-        let map = map_with(&[("private_email", "x@y.z")]);
-        let mut u = StreamUnredact::new(map);
-        let mut acc = String::new();
-        // Stream the dummy char-by-char.
-        for ch in "redacted1@example.com".chars() {
-            acc.push_str(&u.process(&ch.to_string()));
-        }
-        acc.push_str(&u.flush());
-        assert_eq!(acc, "x@y.z");
-    }
-
-    #[test]
-    fn multiple_dummies_in_one_chunk() {
-        let map = map_with(&[
-            ("private_email", "alice@x"),
-            ("private_phone", "+1-555-0900"),
-        ]);
-        let mut u = StreamUnredact::new(map);
-        // Dummies: redacted1@example.com, +1-555-0100
-        let out = u.process("Call +1-555-0100 at redacted1@example.com.") + &u.flush();
-        assert_eq!(out, "Call +1-555-0900 at alice@x.");
-    }
-
-    #[test]
-    fn unknown_dummy_passes_through_literally() {
-        let map = map_with(&[("private_email", "real@example.org")]);
-        let mut u = StreamUnredact::new(map);
-        // `redacted42@example.com` was never minted.
-        let out = u.process("hi redacted42@example.com there") + &u.flush();
-        assert_eq!(out, "hi redacted42@example.com there");
-    }
-
-    #[test]
-    fn long_run_without_potential_dummy_emits_immediately() {
-        let map = map_with(&[("private_email", "x@y.z")]);
-        let mut u = StreamUnredact::new(map);
-        let payload = "a".repeat(1024);
-        let out = u.process(&payload) + &u.flush();
-        assert_eq!(out, payload);
-    }
-
-    #[test]
-    fn utf8_multibyte_safe() {
-        let map = map_with(&[("private_email", "x@y.z")]);
-        let mut u = StreamUnredact::new(map);
-        let out = u.process("héllo redacte") + &u.process("d1@example.com!") + &u.flush();
-        assert_eq!(out, "héllo x@y.z!");
     }
 
     #[test]

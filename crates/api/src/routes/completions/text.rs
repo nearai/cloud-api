@@ -628,7 +628,7 @@ pub(super) async fn completions_inner(
 
                 response_builder
                     .body(Body::from_stream(byte_stream))
-                    .unwrap()
+                    .expect("every response header is a fixed name with a valid value")
             }
             Err(domain_error) => {
                 let status_code = map_domain_error_to_status(&domain_error);
@@ -742,7 +742,9 @@ pub(super) async fn completions_inner(
                 response_builder = response_builder
                     .header("Access-Control-Expose-Headers", exposed_headers.join(", "));
 
-                response_builder.body(Body::from(body_bytes)).unwrap()
+                response_builder
+                    .body(Body::from(body_bytes))
+                    .expect("every response header is a fixed name with a valid value")
             }
             Err(domain_error) => {
                 let status_code = map_domain_error_to_status(&domain_error);

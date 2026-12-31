@@ -99,8 +99,16 @@ pub(super) fn parse_certificate_table(
         }
         let mut guid = [0u8; 16];
         guid.copy_from_slice(&entry[..16]);
-        let start = u32::from_le_bytes(entry[16..20].try_into().unwrap()) as usize;
-        let size = u32::from_le_bytes(entry[20..24].try_into().unwrap()) as usize;
+        let start = u32::from_le_bytes(
+            entry[16..20]
+                .try_into()
+                .expect("a four byte slice converts to [u8; 4]"),
+        ) as usize;
+        let size = u32::from_le_bytes(
+            entry[20..24]
+                .try_into()
+                .expect("a four byte slice converts to [u8; 4]"),
+        ) as usize;
         entries.push((guid, start, size));
         offset += 24;
     };

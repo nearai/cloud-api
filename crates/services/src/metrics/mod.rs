@@ -58,7 +58,10 @@ impl OtlpMetricsService {
 #[async_trait]
 impl MetricsServiceTrait for OtlpMetricsService {
     fn record_latency(&self, name: &str, duration: Duration, tags: &[&str]) {
-        let mut histograms = self.latency_histograms.lock().unwrap();
+        let mut histograms = self
+            .latency_histograms
+            .lock()
+            .expect("building an instrument does not panic, so the lock is not poisoned");
         let histogram = histograms.entry(name.to_string()).or_insert_with(|| {
             let description = match name {
                 consts::METRIC_LATENCY_TTFT => {
@@ -116,7 +119,10 @@ impl MetricsServiceTrait for OtlpMetricsService {
     }
 
     fn record_count(&self, name: &str, value: i64, tags: &[&str]) {
-        let mut counters = self.counters.lock().unwrap();
+        let mut counters = self
+            .counters
+            .lock()
+            .expect("building an instrument does not panic, so the lock is not poisoned");
         let counter = counters.entry(name.to_string()).or_insert_with(|| {
             let description = match name {
                 consts::METRIC_REQUEST_COUNT => "Total number of API requests",
@@ -188,7 +194,10 @@ impl MetricsServiceTrait for OtlpMetricsService {
     }
 
     fn record_histogram(&self, name: &str, value: f64, tags: &[&str]) {
-        let mut histograms = self.value_histograms.lock().unwrap();
+        let mut histograms = self
+            .value_histograms
+            .lock()
+            .expect("building an instrument does not panic, so the lock is not poisoned");
         let histogram = histograms.entry(name.to_string()).or_insert_with(|| {
             let (description, unit) = match name {
                 consts::METRIC_TOKENS_PER_SECOND => ("Token generation throughput", "tokens/sec"),

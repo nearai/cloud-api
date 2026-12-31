@@ -474,7 +474,7 @@ impl Provider {
                 if invalidated {
                     self.verified
                         .lock()
-                        .unwrap()
+                        .unwrap_or_else(|e| e.into_inner())
                         .retain(|(id, _), _| id != instance_id);
                 }
                 tracing::warn!(
@@ -624,7 +624,7 @@ impl Provider {
             let e2e_pubkey = inst.e2e_pubkey.trim();
             let key = (inst.instance_id.clone(), e2e_pubkey.to_owned());
             let slot = {
-                let mut entries = self.verified.lock().unwrap();
+                let mut entries = self.verified.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(slot) = entries.get(&key) {
                     slot.clone()
                 } else {
@@ -662,7 +662,8 @@ impl Provider {
                                 if limited {
                                     // Detach this round before waking waiters. An invalidated
                                     // slot must never remove a newer round for the same key.
-                                    let mut entries = self.verified.lock().unwrap();
+                                    let mut entries =
+                                        self.verified.lock().unwrap_or_else(|e| e.into_inner());
                                     if entries
                                         .get(&key)
                                         .is_some_and(|current| Arc::ptr_eq(current, &slot))

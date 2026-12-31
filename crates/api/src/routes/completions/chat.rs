@@ -1411,7 +1411,7 @@ pub(super) async fn chat_completions_inner(
 
                 response_builder
                     .body(Body::from_stream(byte_stream))
-                    .unwrap()
+                    .expect("every response header is a fixed name with a valid value")
             }
             Err(domain_error) => chat_completion_error_response(domain_error, &encryption_headers),
         }
@@ -1585,7 +1585,9 @@ pub(super) async fn chat_completions_inner(
                         .header("Access-Control-Expose-Headers", exposed_headers.join(", "));
                 }
 
-                response_builder.body(Body::from(body_bytes)).unwrap()
+                response_builder
+                    .body(Body::from(body_bytes))
+                    .expect("every response header is a fixed name with a valid value")
             }
             Err(domain_error) => chat_completion_error_response(domain_error, &encryption_headers),
         }

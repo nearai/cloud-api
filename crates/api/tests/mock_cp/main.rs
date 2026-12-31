@@ -5,7 +5,11 @@
 //! is no database. Run with `cargo nextest run --test e2e_mock_cp` (one process per test:
 //! the usage queue and the cloud-platform "configured" flag are process-wide).
 
-#![expect(clippy::panic, reason = "test helpers fail the test by panicking")]
+#![expect(
+    clippy::panic,
+    clippy::unwrap_used,
+    reason = "test helpers fail the test by panicking"
+)]
 
 mod admission;
 mod admit;

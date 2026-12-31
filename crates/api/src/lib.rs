@@ -217,7 +217,7 @@ pub async fn init_domain_services_with_cloud_platform(
             config.ita.clone(),
         )
         .await
-        .unwrap(),
+        .expect("the attestation service must initialize before the server can start"),
     );
 
     // Runtime settings: the production path registers and loads them in

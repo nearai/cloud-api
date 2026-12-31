@@ -1222,7 +1222,7 @@ async fn create_legacy_response(
                     .header(header::CACHE_CONTROL, "no-store")
                     .header(header::CONNECTION, "keep-alive")
                     .body(Body::from_stream(byte_stream))
-                    .unwrap();
+                    .expect("every response header is a fixed name with a valid value");
                 if let Some(inference_id) = inference_id {
                     insert_inference_id_header(response.headers_mut(), &[inference_id]);
                 }

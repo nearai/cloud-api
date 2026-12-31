@@ -2848,19 +2848,16 @@ mod tests {
     }
 
     #[test]
-    fn test_image_url_string_format() {
-        let json = r#""https://example.com/image.jpg""#;
-        let result: Result<ResponseImageUrl, _> = serde_json::from_str(json);
-        assert!(result.is_ok());
-        assert!(matches!(result.unwrap(), ResponseImageUrl::String(_)));
-    }
-
-    #[test]
-    fn test_image_url_object_format() {
-        let json = r#"{"url": "https://example.com/image.jpg"}"#;
-        let result: Result<ResponseImageUrl, _> = serde_json::from_str(json);
-        assert!(result.is_ok());
-        assert!(matches!(result.unwrap(), ResponseImageUrl::Object { .. }));
+    fn image_url_deserializes_from_a_string_or_an_object() {
+        let url = "https://example.com/image.jpg";
+        for (input, object) in [(json!(url), false), (json!({"url": url}), true)] {
+            let parsed: ResponseImageUrl = serde_json::from_value(input.clone()).unwrap();
+            assert_eq!(
+                matches!(parsed, ResponseImageUrl::Object { .. }),
+                object,
+                "{input}"
+            );
+        }
     }
 
     // ChatCompletionRequest validation tests
@@ -2956,14 +2953,17 @@ mod tests {
     }
 
     #[test]
-    fn test_chat_completion_logprobs_null_is_treated_as_unset() {
-        let req: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
-            "model": "gpt-4",
-            "messages": [{"role": "user", "content": "hi"}],
-            "logprobs": null,
-        }))
-        .expect("request should deserialize");
-        assert!(req.validate().is_ok());
+    fn chat_completion_null_logprobs_fields_are_treated_as_unset() {
+        for field in ["logprobs", "top_logprobs"] {
+            let mut body = serde_json::json!({
+                "model": "gpt-4",
+                "messages": [{"role": "user", "content": "hi"}],
+            });
+            body[field] = serde_json::Value::Null;
+            let req: ChatCompletionRequest =
+                serde_json::from_value(body).expect("request should deserialize");
+            assert!(req.validate().is_ok(), "null {field}");
+        }
     }
 
     #[test]
@@ -3007,17 +3007,6 @@ mod tests {
             req.validate().unwrap_err(),
             "top_logprobs must be an integer"
         );
-    }
-
-    #[test]
-    fn test_chat_completion_top_logprobs_null_is_treated_as_unset() {
-        let req: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
-            "model": "gpt-4",
-            "messages": [{"role": "user", "content": "hi"}],
-            "top_logprobs": null,
-        }))
-        .expect("request should deserialize");
-        assert!(req.validate().is_ok());
     }
 
     #[test]
@@ -3362,13 +3351,30 @@ mod tests {
     }
 
     #[test]
-    fn test_audio_transcription_rejects_unsupported_subtitle_formats() {
+    fn audio_transcription_rejects_subtitle_formats() {
         for format in ["srt", "vtt"] {
             let mut request = audio_transcription_req();
             request.response_format = Some(format.to_string());
 
             let err = request.validate().unwrap_err();
-            assert!(err.contains("not currently supported"), "got: {err}");
+            assert!(
+                err.contains("not currently supported"),
+                "got for {format}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn audio_transcription_rejects_unsupported_languages() {
+        for language in ["xx", "aa", "kj", "nv"] {
+            let mut request = audio_transcription_req();
+            request.language = Some(language.to_string());
+
+            let err = request.validate().unwrap_err();
+            assert!(
+                err.contains("supported Whisper language code or name"),
+                "got for {language}: {err}"
+            );
         }
     }
 
@@ -3388,20 +3394,6 @@ mod tests {
 
         let err = request.validate().unwrap_err();
         assert!(err.contains("response_format=verbose_json"), "got: {err}");
-    }
-
-    #[test]
-    fn test_audio_transcription_rejects_invalid_language() {
-        for language in ["xx", "aa", "kj", "nv"] {
-            let mut request = audio_transcription_req();
-            request.language = Some(language.to_string());
-
-            let err = request.validate().unwrap_err();
-            assert!(
-                err.contains("supported Whisper language code or name"),
-                "got for {language}: {err}"
-            );
-        }
     }
 
     #[test]
@@ -3530,104 +3522,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_image_gen_valid_size_passes() {
-        for s in ["64x64", "512x512", "1024x1024", "2048x2048", "1024x768"] {
-            assert!(
-                image_gen_req_with_size(Some(s)).validate().is_ok(),
-                "expected {s} to pass validation"
-            );
-        }
-    }
-
-    #[test]
-    fn test_image_gen_no_size_passes() {
-        assert!(image_gen_req_with_size(None).validate().is_ok());
-    }
-
-    #[test]
-    fn test_image_gen_rejects_too_small_size() {
-        // Pathological sizes that previously reached upstream and 500'd after seconds.
-        for s in ["1x1", "16x16", "63x64", "64x63"] {
-            let err = image_gen_req_with_size(Some(s))
-                .validate()
-                .expect_err(&format!("expected {s} to fail validation"));
-            assert!(
-                err.contains("at least 64x64"),
-                "expected too-small error for {s}, got: {err}"
-            );
-        }
-    }
-
-    #[test]
-    fn test_image_gen_rejects_too_large_size() {
-        for s in ["2049x2048", "2048x2049", "99999x99999", "4096x4096"] {
-            let err = image_gen_req_with_size(Some(s))
-                .validate()
-                .expect_err(&format!("expected {s} to fail validation"));
-            assert!(
-                err.contains("at most 2048x2048"),
-                "expected too-large error for {s}, got: {err}"
-            );
-        }
-    }
-
-    #[test]
-    fn test_image_gen_rejects_zero_dimension() {
-        // Zero now falls under the lower-bound rule (0 < MIN_IMAGE_DIM).
-        let err = image_gen_req_with_size(Some("0x512"))
-            .validate()
-            .unwrap_err();
-        assert!(
-            err.contains("at least 64x64"),
-            "expected too-small error for zero dim, got: {err}"
-        );
-    }
-
-    #[test]
-    fn test_image_gen_rejects_bad_size_format() {
-        for s in ["foo", "1024", "1024x", "ax1024", "1024 x 1024"] {
-            assert!(
-                image_gen_req_with_size(Some(s)).validate().is_err(),
-                "expected {s:?} to fail validation"
-            );
-        }
-    }
-
-    // ── validate_image_size helper (shared rule) ──
-
-    #[test]
-    fn test_validate_image_size_valid() {
-        for s in ["64x64", "512x512", "1024x1024", "2048x2048"] {
-            assert!(validate_image_size(s).is_ok(), "expected {s} to pass");
-        }
-    }
-
-    #[test]
-    fn test_validate_image_size_too_small() {
-        for s in ["1x1", "16x16", "63x64", "64x63", "0x512"] {
-            let err = validate_image_size(s).unwrap_err();
-            assert!(err.contains("at least 64x64"), "for {s}: got {err}");
-        }
-    }
-
-    #[test]
-    fn test_validate_image_size_too_large() {
-        for s in ["2049x2048", "2048x2049", "99999x99999"] {
-            let err = validate_image_size(s).unwrap_err();
-            assert!(err.contains("at most 2048x2048"), "for {s}: got {err}");
-        }
-    }
-
-    #[test]
-    fn test_validate_image_size_bad_format() {
-        for s in ["foo", "1024", "1024x", "ax1024", "1024 x 1024"] {
-            assert!(validate_image_size(s).is_err(), "expected {s:?} to fail");
-        }
-    }
-
-    // ── ImageEditRequest mirrors ImageGenerationRequest (catches drift) ──
-
     fn image_edit_req_with_size(size: Option<&str>) -> ImageEditRequest {
         // PNG magic bytes so the format check passes.
         let png = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
@@ -3640,27 +3534,46 @@ mod tests {
         }
     }
 
+    /// Generation and edit requests share one size rule. Pathological sizes are refused here
+    /// instead of failing upstream after seconds of work.
     #[test]
-    fn test_image_edit_rejects_too_small_size() {
-        let err = image_edit_req_with_size(Some("1x1"))
-            .validate()
-            .unwrap_err();
-        assert!(err.contains("at least 64x64"), "got: {err}");
-    }
+    fn image_size_rules_hold_for_generation_and_edit_requests() {
+        const SMALL: &str = "at least 64x64";
+        const LARGE: &str = "at most 2048x2048";
+        const FORMAT: &str = "must be in format";
+        let cases: [(&str, &[&str]); 4] = [
+            (
+                "",
+                &["64x64", "512x512", "1024x1024", "2048x2048", "1024x768"],
+            ),
+            (SMALL, &["1x1", "16x16", "63x64", "64x63", "0x512"]),
+            (
+                LARGE,
+                &["2049x2048", "2048x2049", "99999x99999", "4096x4096"],
+            ),
+            (FORMAT, &["foo", "1024", "1024x", "ax1024", "1024 x 1024"]),
+        ];
+        let mut rows = vec![(None, "")];
+        for (expected, sizes) in cases {
+            rows.extend(sizes.iter().map(|size| (Some(*size), expected)));
+        }
 
-    #[test]
-    fn test_image_edit_rejects_too_large_size() {
-        let err = image_edit_req_with_size(Some("99999x99999"))
-            .validate()
-            .unwrap_err();
-        assert!(err.contains("at most 2048x2048"), "got: {err}");
-    }
-
-    #[test]
-    fn test_image_edit_valid_size_passes() {
-        assert!(image_edit_req_with_size(Some("1024x1024"))
-            .validate()
-            .is_ok());
+        let mut failures = Vec::new();
+        for (size, expected) in rows {
+            for (request, result) in [
+                ("generation", image_gen_req_with_size(size).validate()),
+                ("edit", image_edit_req_with_size(size).validate()),
+            ] {
+                let as_expected = match &result {
+                    Ok(()) => expected.is_empty(),
+                    Err(err) => !expected.is_empty() && err.contains(expected),
+                };
+                if !as_expected {
+                    failures.push(format!("{request} {size:?}: {result:?}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 }
 

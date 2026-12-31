@@ -124,71 +124,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_body_hash_middleware() {
-        let app =
-            Router::new()
-                .route("/test", post(test_handler))
-                .layer(middleware::from_fn_with_state(
-                    BodyHashLimit(1024),
-                    body_hash_middleware,
-                ));
+    async fn the_handler_sees_the_sha256_of_the_request_body() {
+        for body in ["test body content", ""] {
+            let request = Request::builder()
+                .method("POST")
+                .uri("/test")
+                .body(Body::from(body))
+                .unwrap();
 
-        let request = Request::builder()
-            .method("POST")
-            .uri("/test")
-            .body(Body::from("test body content"))
-            .unwrap();
+            let response = limited_app(1024).oneshot(request).await.unwrap();
 
-        let response = app.oneshot(request).await.unwrap();
-
-        assert_eq!(response.status(), StatusCode::OK);
-
-        // Verify the hash is correct for "test body content"
-        let body_bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let hash = String::from_utf8(body_bytes.to_vec()).unwrap();
-
-        // Expected SHA-256 hash of "test body content"
-        let mut hasher = Sha256::new();
-        hasher.update(b"test body content");
-        let expected_hash = hex::encode(hasher.finalize());
-
-        assert_eq!(hash, expected_hash);
-    }
-
-    #[tokio::test]
-    async fn test_empty_body_hash() {
-        let app =
-            Router::new()
-                .route("/test", post(test_handler))
-                .layer(middleware::from_fn_with_state(
-                    BodyHashLimit(1024),
-                    body_hash_middleware,
-                ));
-
-        let request = Request::builder()
-            .method("POST")
-            .uri("/test")
-            .body(Body::from(""))
-            .unwrap();
-
-        let response = app.oneshot(request).await.unwrap();
-
-        assert_eq!(response.status(), StatusCode::OK);
-
-        // Verify the hash is correct for empty body
-        let body_bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let hash = String::from_utf8(body_bytes.to_vec()).unwrap();
-
-        // Expected SHA-256 hash of empty string
-        let mut hasher = Sha256::new();
-        hasher.update(b"");
-        let expected_hash = hex::encode(hasher.finalize());
-
-        assert_eq!(hash, expected_hash);
+            assert_eq!(response.status(), StatusCode::OK, "body {body:?}");
+            let hash = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&hash),
+                hex::encode(Sha256::digest(body.as_bytes())),
+                "body {body:?}"
+            );
+        }
     }
 
     fn limited_app(limit: usize) -> Router {

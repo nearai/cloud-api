@@ -2459,158 +2459,193 @@ mod tests {
         assert_eq!(messages[2].tool_call_id.as_deref(), Some("call_time"));
     }
 
+    /// Reasoning tags are moved out of the visible text, per streamed chunk; every other
+    /// `<...>` passes through byte for byte.
     #[test]
-    fn test_process_reasoning_tags_simple_think() {
-        let mut reasoning_buffer = String::new();
-        let mut inside_reasoning = false;
+    fn reasoning_tags_are_split_from_visible_text() {
+        type Step = (String, Option<String>, TagTransition);
+        fn step(clean: &str, reasoning: Option<&str>, transition: TagTransition) -> Step {
+            (clean.to_string(), reasoning.map(str::to_string), transition)
+        }
+        fn open(tag: &str) -> TagTransition {
+            TagTransition::OpeningTag(tag.to_string())
+        }
+        fn close(tag: &str) -> TagTransition {
+            TagTransition::ClosingTag(tag.to_string())
+        }
+        /// (name, chunks, one step per chunk, reasoning buffer, still inside reasoning)
+        type Row<'a> = (&'a str, Vec<&'a str>, Vec<Step>, &'a str, bool);
+        fn untouched<'a>(name: &'a str, input: &'a str) -> Row<'a> {
+            let same = step(input, None, TagTransition::None);
+            (name, vec![input], vec![same], "", false)
+        }
+        /// One chunk holding a whole reasoning block.
+        fn block<'a>(
+            name: &'a str,
+            input: &'a str,
+            clean: &str,
+            reasoning: &'a str,
+            tag: &str,
+        ) -> Row<'a> {
+            let only = step(clean, Some(reasoning), close(tag));
+            (name, vec![input], vec![only], reasoning, false)
+        }
+        /// One chunk that yields no reasoning and does not change the state.
+        fn no_reasoning<'a>(name: &'a str, input: &'a str, clean: &str) -> Row<'a> {
+            let only = step(clean, None, TagTransition::None);
+            (name, vec![input], vec![only], "", false)
+        }
 
-        // Test opening tag
-        let (clean, reasoning, transition) = ResponseServiceImpl::process_reasoning_tags(
-            "<think>",
-            &mut reasoning_buffer,
-            &mut inside_reasoning,
-        );
-        assert_eq!(clean, "");
-        assert_eq!(reasoning, None);
-        assert_eq!(transition, TagTransition::OpeningTag("think".to_string()));
-        assert!(inside_reasoning);
+        let rows: Vec<Row> = vec![
+            (
+                "open, content and close in separate chunks",
+                vec!["<think>", "This is reasoning", "</think>"],
+                vec![
+                    step("", None, open("think")),
+                    step("", Some("This is reasoning"), TagTransition::None),
+                    step("", None, close("think")),
+                ],
+                "This is reasoning",
+                false,
+            ),
+            (
+                "content split over several chunks",
+                vec!["<think>", "reasoning", " content", "</think>"],
+                vec![
+                    step("", None, open("think")),
+                    step("", Some("reasoning"), TagTransition::None),
+                    step("", Some(" content"), TagTransition::None),
+                    step("", None, close("think")),
+                ],
+                "reasoning content",
+                false,
+            ),
+            block(
+                "block inside text",
+                "Hello <think>reasoning content</think> world",
+                "Hello  world",
+                "reasoning content",
+                "think",
+            ),
+            block("think tag", "<think>test content</think>", "", "test content", "think"),
+            block(
+                "reasoning tag",
+                "<reasoning>test content</reasoning>",
+                "",
+                "test content",
+                "reasoning",
+            ),
+            block("thought tag", "<thought>test content</thought>", "", "test content", "thought"),
+            block("reflect tag", "<reflect>test content</reflect>", "", "test content", "reflect"),
+            block(
+                "analysis tag",
+                "<analysis>test content</analysis>",
+                "",
+                "test content",
+                "analysis",
+            ),
+            block(
+                "other HTML inside a block stays in the reasoning",
+                "<think>Consider <b>this</b> carefully</think>",
+                "",
+                "Consider <b>this</b> carefully",
+                "think",
+            ),
+            block(
+                "self-closing HTML inside a block stays in the reasoning",
+                "<think>Think about <br/> this</think>",
+                "",
+                "Think about <br/> this",
+                "think",
+            ),
+            block(
+                "nested opening tag is dropped",
+                "<think>First<think>Second</think></think>",
+                "",
+                "FirstSecond",
+                "think",
+            ),
+            block(
+                "second closing tag is dropped",
+                "<think>Content</think></think>",
+                "",
+                "Content",
+                "think",
+            ),
+            block(
+                "opening tag with an attribute",
+                r#"<think attr="val">content</think>"#,
+                "",
+                "content",
+                "think",
+            ),
+            (
+                "block never closed",
+                vec!["<think>Never closed"],
+                vec![step("", Some("Never closed"), open("think"))],
+                "Never closed",
+                true,
+            ),
+            (
+                "text before an opening tag",
+                vec!["Hello <think>"],
+                vec![step("Hello ", None, open("think"))],
+                "",
+                true,
+            ),
+            (
+                "text after a closing tag",
+                vec!["<think>reasoning", "</think> world"],
+                vec![
+                    step("", Some("reasoning"), open("think")),
+                    step(" world", None, close("think")),
+                ],
+                "reasoning",
+                false,
+            ),
+            no_reasoning("self-closing reasoning tag is removed", "<think/>", ""),
+            no_reasoning("self-closing reasoning tag with a space", "<think />", ""),
+            no_reasoning(
+                "self-closing reasoning tag among HTML",
+                "Text <think/> more text <br/>",
+                "Text  more text <br/>",
+            ),
+            untouched(
+                "HTML document with a doctype",
+                "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n    <meta charset=\"UTF-8\">\n    <title>Test</title>\n</head>\n<body>\n    <h1>Hello</h1>\n</body>\n</html>",
+            ),
+            untouched("self-closing tags with a space", "Line 1<br />Line 2<hr />Line 3<img />"),
+            untouched(
+                "self-closing XML tags",
+                "<root><child attr=\"value\"/><another/></root>",
+            ),
+            untouched("closing tag with no block open", "</think>Text"),
+            untouched("incomplete self-closing tag", "<br/"),
+            untouched("incomplete self-closing tag before text", "<br/Text"),
+            untouched("incomplete self-closing reasoning tag", "<think/"),
+        ];
 
-        // Test content inside reasoning
-        let (clean, reasoning, transition) = ResponseServiceImpl::process_reasoning_tags(
-            "This is reasoning",
-            &mut reasoning_buffer,
-            &mut inside_reasoning,
-        );
-        assert_eq!(clean, "");
-        assert_eq!(reasoning, Some("This is reasoning".to_string()));
-        assert_eq!(transition, TagTransition::None);
-        assert!(inside_reasoning);
-        assert_eq!(reasoning_buffer, "This is reasoning");
-
-        // Test closing tag
-        let (clean, reasoning, transition) = ResponseServiceImpl::process_reasoning_tags(
-            "</think>",
-            &mut reasoning_buffer,
-            &mut inside_reasoning,
-        );
-        assert_eq!(clean, "");
-        assert_eq!(reasoning, None);
-        assert_eq!(transition, TagTransition::ClosingTag("think".to_string()));
-        assert!(!inside_reasoning);
-    }
-
-    #[test]
-    fn test_process_reasoning_tags_mixed_content() {
-        let mut reasoning_buffer = String::new();
-        let mut inside_reasoning = false;
-
-        // Test text before reasoning tag
-        let (clean, reasoning, _transition) = ResponseServiceImpl::process_reasoning_tags(
-            "Hello <think>reasoning content</think> world",
-            &mut reasoning_buffer,
-            &mut inside_reasoning,
-        );
-        assert_eq!(clean, "Hello  world");
-        assert!(reasoning.is_some());
-        assert_eq!(reasoning_buffer, "reasoning content");
-        assert!(!inside_reasoning); // Should end outside reasoning
-    }
-
-    #[test]
-    fn test_process_reasoning_tags_multiple_tags() {
-        let test_tags = vec!["think", "reasoning", "thought", "reflect", "analysis"];
-
-        for tag in test_tags {
+        let mut failures = Vec::new();
+        for (name, chunks, steps, buffer, inside) in rows {
             let mut reasoning_buffer = String::new();
             let mut inside_reasoning = false;
-
-            let input = format!("<{tag}>test content</{tag}>");
-            let (clean, reasoning, _) = ResponseServiceImpl::process_reasoning_tags(
-                &input,
-                &mut reasoning_buffer,
-                &mut inside_reasoning,
-            );
-
-            assert_eq!(clean, "");
-            assert!(reasoning.is_some() || reasoning_buffer.contains("test content"));
-            assert!(!inside_reasoning);
-        }
-    }
-
-    #[test]
-    fn test_process_reasoning_tags_strips_from_message() {
-        let mut reasoning_buffer = String::new();
-        let mut inside_reasoning = false;
-
-        let input = "The answer is <think>Let me think about this carefully</think> 42";
-        let (clean, _, _) = ResponseServiceImpl::process_reasoning_tags(
-            input,
-            &mut reasoning_buffer,
-            &mut inside_reasoning,
-        );
-
-        assert_eq!(clean, "The answer is  42");
-        assert_eq!(reasoning_buffer, "Let me think about this carefully");
-    }
-
-    #[test]
-    fn test_process_reasoning_tags_partial_chunks() {
-        let mut reasoning_buffer = String::new();
-        let mut inside_reasoning = false;
-
-        // Note: The current implementation handles full tags but not tags split mid-name.
-        // This is acceptable for real-world streaming where complete tokens are usually sent together.
-        // Testing with complete tag boundaries that come in separate chunks:
-        let chunks = vec!["<think>", "reasoning", " content", "</think>"];
-        let mut all_clean = String::new();
-
-        for chunk in chunks {
-            let (clean, reasoning, _) = ResponseServiceImpl::process_reasoning_tags(
-                chunk,
-                &mut reasoning_buffer,
-                &mut inside_reasoning,
-            );
-            all_clean.push_str(&clean);
-            if let Some(r) = reasoning {
-                // Just accumulating
-                let _ = r;
+            let got: Vec<Step> = chunks
+                .iter()
+                .map(|chunk| {
+                    ResponseServiceImpl::process_reasoning_tags(
+                        chunk,
+                        &mut reasoning_buffer,
+                        &mut inside_reasoning,
+                    )
+                })
+                .collect();
+            let got = (got, reasoning_buffer, inside_reasoning);
+            let want = (steps, buffer.to_string(), inside);
+            if got != want {
+                failures.push(format!("{name}: got {got:?}, want {want:?}"));
             }
         }
-
-        assert_eq!(all_clean, "");
-        assert_eq!(reasoning_buffer, "reasoning content");
-    }
-
-    #[test]
-    fn test_process_reasoning_tags_nested_html() {
-        let mut reasoning_buffer = String::new();
-        let mut inside_reasoning = false;
-
-        let input = "<think>Consider <b>this</b> carefully</think>";
-        let (clean, _, _) = ResponseServiceImpl::process_reasoning_tags(
-            input,
-            &mut reasoning_buffer,
-            &mut inside_reasoning,
-        );
-
-        assert_eq!(clean, "");
-        assert_eq!(reasoning_buffer, "Consider <b>this</b> carefully");
-    }
-
-    #[test]
-    fn test_process_reasoning_tags_no_closing() {
-        let mut reasoning_buffer = String::new();
-        let mut inside_reasoning = false;
-
-        let (clean, reasoning, _) = ResponseServiceImpl::process_reasoning_tags(
-            "<think>Never closed",
-            &mut reasoning_buffer,
-            &mut inside_reasoning,
-        );
-
-        assert_eq!(clean, "");
-        assert_eq!(reasoning, Some("Never closed".to_string()));
-        assert!(inside_reasoning);
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     #[test]
@@ -2623,454 +2658,6 @@ mod tests {
             ResponseStreamContext::estimate_tokens("This is a longer text"),
             5
         );
-    }
-
-    #[test]
-    fn test_process_reasoning_tags_clean_text_before_reasoning() {
-        let mut reasoning_buffer = String::new();
-        let mut inside_reasoning = false;
-
-        // Test that clean text before reasoning tag is correctly extracted
-        let input = "Hello <think>";
-        let (clean, reasoning, transition) = ResponseServiceImpl::process_reasoning_tags(
-            input,
-            &mut reasoning_buffer,
-            &mut inside_reasoning,
-        );
-
-        assert_eq!(clean, "Hello ");
-        assert_eq!(reasoning, None);
-        assert_eq!(transition, TagTransition::OpeningTag("think".to_string()));
-        assert!(inside_reasoning);
-    }
-
-    #[test]
-    fn test_process_reasoning_tags_clean_text_after_reasoning() {
-        let mut reasoning_buffer = String::new();
-        let mut inside_reasoning = false;
-
-        // First open the reasoning tag
-        let (clean, _, _) = ResponseServiceImpl::process_reasoning_tags(
-            "<think>reasoning",
-            &mut reasoning_buffer,
-            &mut inside_reasoning,
-        );
-        assert_eq!(clean, "");
-        assert!(inside_reasoning);
-
-        // Then close it and add clean text after
-        let (clean, _, transition) = ResponseServiceImpl::process_reasoning_tags(
-            "</think> world",
-            &mut reasoning_buffer,
-            &mut inside_reasoning,
-        );
-
-        assert_eq!(clean, " world");
-        assert_eq!(transition, TagTransition::ClosingTag("think".to_string()));
-        assert!(!inside_reasoning);
-    }
-
-    #[test]
-    fn test_process_reasoning_tags_html_doctype() {
-        let mut reasoning_buffer = String::new();
-        let mut inside_reasoning = false;
-
-        // Test that HTML DOCTYPE and other HTML tags are preserved correctly
-        let input = "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n    <meta charset=\"UTF-8\">\n    <title>Test</title>\n</head>\n<body>\n    <h1>Hello</h1>\n</body>\n</html>";
-        let (clean, reasoning, _) = ResponseServiceImpl::process_reasoning_tags(
-            input,
-            &mut reasoning_buffer,
-            &mut inside_reasoning,
-        );
-
-        // All HTML tags should be preserved in clean text
-        assert_eq!(clean, input);
-        assert_eq!(reasoning, None);
-        assert!(!inside_reasoning);
-        assert!(reasoning_buffer.is_empty());
-    }
-
-    #[test]
-    fn test_process_reasoning_tags_html_with_attributes() {
-        let mut reasoning_buffer = String::new();
-        let mut inside_reasoning = false;
-
-        // Test HTML tags with attributes
-        let input = "<html lang=\"en\">\n<head>\n    <meta charset=\"UTF-8\">\n    <title>SVG Drawing Example</title>\n</head>";
-        let (clean, reasoning, _) = ResponseServiceImpl::process_reasoning_tags(
-            input,
-            &mut reasoning_buffer,
-            &mut inside_reasoning,
-        );
-
-        // All HTML tags should be preserved
-        assert_eq!(clean, input);
-        assert_eq!(reasoning, None);
-        assert!(!inside_reasoning);
-        assert!(reasoning_buffer.is_empty());
-    }
-
-    #[test]
-    fn test_process_reasoning_tags_self_closing_tags() {
-        let mut reasoning_buffer = String::new();
-        let mut inside_reasoning = false;
-
-        // Test self-closing tags without space: <br/>, <hr/>, <img/>
-        let input = "Line 1<br/>Line 2<hr/>Line 3<img/>";
-        let (clean, reasoning, _) = ResponseServiceImpl::process_reasoning_tags(
-            input,
-            &mut reasoning_buffer,
-            &mut inside_reasoning,
-        );
-
-        assert_eq!(clean, input);
-        assert_eq!(reasoning, None);
-        assert!(!inside_reasoning);
-        assert!(reasoning_buffer.is_empty());
-    }
-
-    #[test]
-    fn test_process_reasoning_tags_self_closing_tags_with_space() {
-        let mut reasoning_buffer = String::new();
-        let mut inside_reasoning = false;
-
-        // Test self-closing tags with space: <br />, <hr />, <img />
-        let input = "Line 1<br />Line 2<hr />Line 3<img />";
-        let (clean, reasoning, _) = ResponseServiceImpl::process_reasoning_tags(
-            input,
-            &mut reasoning_buffer,
-            &mut inside_reasoning,
-        );
-
-        assert_eq!(clean, input);
-        assert_eq!(reasoning, None);
-        assert!(!inside_reasoning);
-        assert!(reasoning_buffer.is_empty());
-    }
-
-    #[test]
-    fn test_process_reasoning_tags_self_closing_tags_with_attributes() {
-        let mut reasoning_buffer = String::new();
-        let mut inside_reasoning = false;
-
-        // Test self-closing tags with attributes
-        let input =
-            r#"<img src="image.jpg" alt="Test" /><br class="clear" /><meta charset="UTF-8" />"#;
-        let (clean, reasoning, _) = ResponseServiceImpl::process_reasoning_tags(
-            input,
-            &mut reasoning_buffer,
-            &mut inside_reasoning,
-        );
-
-        assert_eq!(clean, input);
-        assert_eq!(reasoning, None);
-        assert!(!inside_reasoning);
-        assert!(reasoning_buffer.is_empty());
-    }
-
-    #[test]
-    fn test_process_reasoning_tags_self_closing_in_reasoning_block() {
-        let mut reasoning_buffer = String::new();
-        let mut inside_reasoning = false;
-
-        // Test self-closing tags inside reasoning block should be preserved in reasoning
-        let input = "<think>Think about <br/> this</think>";
-        let (clean, reasoning, _) = ResponseServiceImpl::process_reasoning_tags(
-            input,
-            &mut reasoning_buffer,
-            &mut inside_reasoning,
-        );
-
-        // Self-closing tag should be in reasoning buffer, not in clean text
-        assert_eq!(clean, "");
-        assert!(reasoning.is_some());
-        assert_eq!(reasoning_buffer, "Think about <br/> this");
-        assert!(!inside_reasoning);
-    }
-
-    #[test]
-    fn test_process_reasoning_tags_mixed_self_closing_and_normal_tags() {
-        let mut reasoning_buffer = String::new();
-        let mut inside_reasoning = false;
-
-        // Test mix of self-closing and normal HTML tags
-        let input = r#"<div><p>Paragraph 1</p><br/><p>Paragraph 2</p><hr/></div>"#;
-        let (clean, reasoning, _) = ResponseServiceImpl::process_reasoning_tags(
-            input,
-            &mut reasoning_buffer,
-            &mut inside_reasoning,
-        );
-
-        assert_eq!(clean, input);
-        assert_eq!(reasoning, None);
-        assert!(!inside_reasoning);
-        assert!(reasoning_buffer.is_empty());
-    }
-
-    #[test]
-    fn test_process_reasoning_tags_self_closing_xml_tags() {
-        let mut reasoning_buffer = String::new();
-        let mut inside_reasoning = false;
-
-        // Test XML-style self-closing tags
-        let input = "<root><child attr=\"value\"/><another/></root>";
-        let (clean, reasoning, _) = ResponseServiceImpl::process_reasoning_tags(
-            input,
-            &mut reasoning_buffer,
-            &mut inside_reasoning,
-        );
-
-        assert_eq!(clean, input);
-        assert_eq!(reasoning, None);
-        assert!(!inside_reasoning);
-        assert!(reasoning_buffer.is_empty());
-    }
-
-    #[test]
-    fn test_process_reasoning_tags_self_closing_reasoning_tag() {
-        let mut reasoning_buffer = String::new();
-        let mut inside_reasoning = false;
-
-        // Test self-closing reasoning tag <think/> - should be treated as reasoning tag, not output
-        let input = "<think/>";
-        let (clean, reasoning, transition) = ResponseServiceImpl::process_reasoning_tags(
-            input,
-            &mut reasoning_buffer,
-            &mut inside_reasoning,
-        );
-
-        // Self-closing reasoning tag should be ignored (not in output)
-        assert_eq!(clean, "");
-        assert_eq!(reasoning, None);
-        // Self-closing tag should not change reasoning state (no-op)
-        assert!(!inside_reasoning);
-        assert!(reasoning_buffer.is_empty());
-        assert_eq!(transition, TagTransition::None);
-    }
-
-    #[test]
-    fn test_process_reasoning_tags_self_closing_reasoning_tag_with_space() {
-        let mut reasoning_buffer = String::new();
-        let mut inside_reasoning = false;
-
-        // Test self-closing reasoning tag with space <think /> - should be treated as reasoning tag
-        let input = "<think />";
-        let (clean, reasoning, transition) = ResponseServiceImpl::process_reasoning_tags(
-            input,
-            &mut reasoning_buffer,
-            &mut inside_reasoning,
-        );
-
-        // Self-closing reasoning tag should be ignored (not in output)
-        assert_eq!(clean, "");
-        assert_eq!(reasoning, None);
-        assert!(!inside_reasoning);
-        assert!(reasoning_buffer.is_empty());
-        assert_eq!(transition, TagTransition::None);
-    }
-
-    #[test]
-    fn test_process_reasoning_tags_self_closing_reasoning_tag_mixed() {
-        let mut reasoning_buffer = String::new();
-        let mut inside_reasoning = false;
-
-        // Test mix of self-closing reasoning tag and regular HTML
-        let input = "Text <think/> more text <br/>";
-        let (clean, reasoning, _) = ResponseServiceImpl::process_reasoning_tags(
-            input,
-            &mut reasoning_buffer,
-            &mut inside_reasoning,
-        );
-
-        // Self-closing reasoning tag should be removed, but HTML tags should remain
-        assert_eq!(clean, "Text  more text <br/>");
-        assert_eq!(reasoning, None);
-        assert!(!inside_reasoning);
-        assert!(reasoning_buffer.is_empty());
-    }
-
-    #[test]
-    fn test_process_reasoning_tags_malformed_extra_closing() {
-        let mut reasoning_buffer = String::new();
-        let mut inside_reasoning = false;
-
-        // Test extra closing tag when not inside reasoning (malformed)
-        let input = "</think>Text";
-        let (clean, reasoning, transition) = ResponseServiceImpl::process_reasoning_tags(
-            input,
-            &mut reasoning_buffer,
-            &mut inside_reasoning,
-        );
-
-        // The whole text should remain
-        assert_eq!(clean, input);
-        assert_eq!(reasoning, None);
-        assert!(!inside_reasoning);
-        assert_eq!(transition, TagTransition::None);
-        assert!(reasoning_buffer.is_empty());
-    }
-
-    #[test]
-    fn test_process_reasoning_tags_malformed_nested_opening() {
-        let mut reasoning_buffer = String::new();
-        let mut inside_reasoning = false;
-
-        // Test nested opening tag (malformed - opening while already inside reasoning)
-        let input = "<think>First<think>Second</think></think>";
-        let (clean, reasoning, _) = ResponseServiceImpl::process_reasoning_tags(
-            input,
-            &mut reasoning_buffer,
-            &mut inside_reasoning,
-        );
-
-        // Nested opening tag should be ignored, but content should be in reasoning
-        assert_eq!(clean, "");
-        assert!(reasoning.is_some());
-        assert_eq!(reasoning_buffer, "FirstSecond");
-        assert!(!inside_reasoning);
-    }
-
-    #[test]
-    fn test_process_reasoning_tags_malformed_double_closing() {
-        let mut reasoning_buffer = String::new();
-        let mut inside_reasoning = false;
-
-        // Test double closing tag
-        let input = "<think>Content</think></think>";
-        let (clean, reasoning, _) = ResponseServiceImpl::process_reasoning_tags(
-            input,
-            &mut reasoning_buffer,
-            &mut inside_reasoning,
-        );
-
-        // First closing tag should work, second should be ignored
-        assert_eq!(clean, "");
-        assert!(reasoning.is_some());
-        assert_eq!(reasoning_buffer, "Content");
-        assert!(!inside_reasoning);
-    }
-
-    #[test]
-    fn test_process_reasoning_tags_incomplete_self_closing() {
-        let mut reasoning_buffer = String::new();
-        let mut inside_reasoning = false;
-
-        // Test incomplete self-closing tag (like <br/ in streaming input)
-        // This should not cause an infinite loop
-        let input = "<br/";
-        let (clean, reasoning, _) = ResponseServiceImpl::process_reasoning_tags(
-            input,
-            &mut reasoning_buffer,
-            &mut inside_reasoning,
-        );
-
-        // Incomplete tag should be treated as regular text to avoid infinite loop
-        assert_eq!(clean, "<br/");
-        assert_eq!(reasoning, None);
-        assert!(!inside_reasoning);
-        assert!(reasoning_buffer.is_empty());
-    }
-
-    #[test]
-    fn test_process_reasoning_tags_incomplete_self_closing_with_text() {
-        let mut reasoning_buffer = String::new();
-        let mut inside_reasoning = false;
-
-        // Test incomplete self-closing tag followed by text
-        let input = "<br/Text";
-        let (clean, reasoning, _) = ResponseServiceImpl::process_reasoning_tags(
-            input,
-            &mut reasoning_buffer,
-            &mut inside_reasoning,
-        );
-
-        // Incomplete tag should be treated as regular text
-        assert_eq!(clean, "<br/Text");
-        assert_eq!(reasoning, None);
-        assert!(!inside_reasoning);
-        assert!(reasoning_buffer.is_empty());
-    }
-
-    #[test]
-    fn test_process_reasoning_tags_incomplete_self_closing_reasoning() {
-        let mut reasoning_buffer = String::new();
-        let mut inside_reasoning = false;
-
-        // Test incomplete self-closing reasoning tag (like <think/ in streaming input)
-        let input = "<think/";
-        let (clean, reasoning, _) = ResponseServiceImpl::process_reasoning_tags(
-            input,
-            &mut reasoning_buffer,
-            &mut inside_reasoning,
-        );
-
-        // Incomplete tag should be treated as regular text to avoid infinite loop
-        assert_eq!(clean, "<think/");
-        assert_eq!(reasoning, None);
-        assert!(!inside_reasoning);
-        assert!(reasoning_buffer.is_empty());
-    }
-
-    #[test]
-    fn test_process_reasoning_tags_with_attributes() {
-        let mut reasoning_buffer = String::new();
-        let mut inside_reasoning = false;
-
-        // Test reasoning tag with attributes - should be recognized and stripped
-        let input = r#"<think attr="val">content</think>"#;
-        let (clean, reasoning, _) = ResponseServiceImpl::process_reasoning_tags(
-            input,
-            &mut reasoning_buffer,
-            &mut inside_reasoning,
-        );
-
-        // Both opening and closing tags should be stripped, content should be in reasoning
-        assert_eq!(clean, "");
-        assert!(reasoning.is_some());
-        assert_eq!(reasoning_buffer, "content");
-        assert!(!inside_reasoning);
-    }
-
-    #[test]
-    fn test_process_reasoning_tags_with_attributes_symmetric() {
-        let mut reasoning_buffer = String::new();
-        let mut inside_reasoning = false;
-
-        // Test that opening tag with attributes and closing tag are both handled
-        let input = r#"<think id="1" class="test">reasoning content</think> normal text"#;
-        let (clean, reasoning, _) = ResponseServiceImpl::process_reasoning_tags(
-            input,
-            &mut reasoning_buffer,
-            &mut inside_reasoning,
-        );
-
-        // Tags should be stripped, content should be in reasoning, normal text should remain
-        assert_eq!(clean, " normal text");
-        assert!(reasoning.is_some());
-        assert_eq!(reasoning_buffer, "reasoning content");
-        assert!(!inside_reasoning);
-    }
-
-    #[test]
-    fn test_process_reasoning_tags_with_attributes_no_unclosed_tag() {
-        let mut reasoning_buffer = String::new();
-        let mut inside_reasoning = false;
-
-        // Test that we don't leave unclosed tags in output
-        let input = r#"<think attr="val">content</think>"#;
-        let (clean, reasoning, _) = ResponseServiceImpl::process_reasoning_tags(
-            input,
-            &mut reasoning_buffer,
-            &mut inside_reasoning,
-        );
-
-        // Should not contain any unclosed tags
-        assert!(!clean.contains("<think"));
-        assert!(!clean.contains("attr"));
-        assert_eq!(clean, "");
-        assert!(reasoning.is_some());
-        assert_eq!(reasoning_buffer, "content");
-        assert!(!inside_reasoning);
     }
 
     #[test]

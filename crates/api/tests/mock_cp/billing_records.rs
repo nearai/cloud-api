@@ -198,6 +198,8 @@ async fn each_route_publishes_the_unit_it_bills_under_its_request_id() {
 
     let response = ImageGeneration.send(&stack, &key).await;
     assert_eq!(response.status_code(), 200, "{}", response.text());
+    let image = response.json::<Value>()["data"][0]["b64_json"].clone();
+    assert!(image.as_str().is_some_and(|data| !data.is_empty()));
     let event = stack.published(1).await[0].clone();
     assert_eq!(product(&event), "image");
     assert_eq!(qty(&event, "images"), Some(1));

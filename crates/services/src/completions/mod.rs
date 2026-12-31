@@ -3520,29 +3520,35 @@ mod tests {
         );
     }
 
+    /// The provider had answered: the input estimate is billed whatever cut the stream.
     #[tokio::test]
-    async fn stream_provider_error_after_content_bills_the_input_estimate() {
-        let installed = install_sink(3);
-        let mut stream = terminal_test_stream(vec![
-            Ok(usage_test_chunk(Some("partial output"), None, None, None)),
-            Err(inference_providers::CompletionError::CompletionError(
-                "provider failed".to_string(),
-            )),
-        ]);
-        attach(&mut stream, &installed);
-        assert!(stream.next().await.is_some());
-        assert!(stream.next().await.unwrap().is_err());
-        drop(stream);
-        crate::detached::join().await;
+    async fn stream_provider_error_bills_the_input_estimate() {
+        for (name, content) in [
+            ("after content", Some("partial output")),
+            ("after a role-only chunk", None),
+        ] {
+            let installed = install_sink(3);
+            let mut stream = terminal_test_stream(vec![
+                Ok(usage_test_chunk(content, None, None, None)),
+                Err(inference_providers::CompletionError::CompletionError(
+                    "provider failed".to_string(),
+                )),
+            ]);
+            attach(&mut stream, &installed);
+            assert!(stream.next().await.is_some(), "{name}");
+            assert!(stream.next().await.unwrap().is_err(), "{name}");
+            drop(stream);
+            crate::detached::join().await;
 
-        // The provider had answered: the input estimate is billed whatever cut the stream.
-        let requests = installed.usage_records();
-        assert_eq!(requests.len(), 1);
-        assert_eq!(total_input(&requests[0]), 7);
-        assert_eq!(
-            requests[0].payload.stop_reason,
-            Some(cloud_platform_events::StopReason::ProviderError)
-        );
+            let requests = installed.usage_records();
+            assert_eq!(requests.len(), 1, "{name}");
+            assert_eq!(total_input(&requests[0]), 7, "{name}");
+            assert_eq!(
+                requests[0].payload.stop_reason,
+                Some(cloud_platform_events::StopReason::ProviderError),
+                "{name}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -3560,31 +3566,6 @@ mod tests {
         assert_eq!(requests.len(), 1);
         assert_eq!(total_input(&requests[0]), 7);
         assert_eq!(qty(&requests[0], Meter::OutputTokens), 0);
-    }
-
-    #[tokio::test]
-    async fn stream_provider_error_after_role_only_chunk_bills_the_input_estimate() {
-        let installed = install_sink(3);
-        let mut stream = terminal_test_stream(vec![
-            Ok(usage_test_chunk(None, None, None, None)),
-            Err(inference_providers::CompletionError::CompletionError(
-                "provider failed".to_string(),
-            )),
-        ]);
-        attach(&mut stream, &installed);
-        assert!(stream.next().await.is_some());
-        assert!(stream.next().await.unwrap().is_err());
-        drop(stream);
-        crate::detached::join().await;
-
-        // The provider had answered: the input estimate is billed whatever cut the stream.
-        let requests = installed.usage_records();
-        assert_eq!(requests.len(), 1);
-        assert_eq!(total_input(&requests[0]), 7);
-        assert_eq!(
-            requests[0].payload.stop_reason,
-            Some(cloud_platform_events::StopReason::ProviderError)
-        );
     }
 
     #[tokio::test]
@@ -4907,271 +4888,251 @@ mod tests {
         }
     }
 
+    /// Provider errors become the client's error kind, status and message. Infrastructure
+    /// details are replaced by a generic message.
     #[test]
-    fn test_map_provider_error_400_preserves_message() {
-        let error = inference_providers::CompletionError::HttpError {
-            status_code: 400,
-            message: "max_tokens must be positive".to_string(),
-            is_external: false,
+    fn provider_errors_map_to_client_errors() {
+        use inference_providers::CompletionError as ProviderError;
+        const UNAVAILABLE: &str = "The model is currently unavailable. Please try again later.";
+        let http = |status_code, message: &str, is_external| ProviderError::HttpError {
+            status_code,
+            message: message.to_string(),
+            is_external,
         };
-        let result =
-            CompletionServiceImpl::map_provider_error("test-model", &error, "test", Uuid::nil());
-        match result {
-            ports::CompletionError::InvalidParams(msg) => {
-                assert!(
-                    msg.contains("max_tokens must be positive"),
-                    "Message should be preserved, got: {}",
-                    msg
-                );
-            }
-            other => panic!("Expected InvalidParams, got {:?}", other),
+        struct Row<'a> {
+            name: &'a str,
+            error: inference_providers::CompletionError,
+            kind: &'a str,
+            status: Option<u16>,
+            contains: &'a [&'a str],
+            excludes: &'a [&'a str],
+            /// The whole message, where the wording itself is the contract.
+            exact: Option<&'a str>,
         }
-    }
-
-    #[test]
-    fn test_map_provider_error_404_becomes_invalid_model() {
-        let error = inference_providers::CompletionError::HttpError {
-            status_code: 404,
-            message: "Model 'deepseek-ai/DeepSeek-V3.1' not found".to_string(),
-            is_external: false,
+        let row = |name, error, kind, status, contains, excludes| Row {
+            name,
+            error,
+            kind,
+            status,
+            contains,
+            excludes,
+            exact: None,
         };
-        let result =
-            CompletionServiceImpl::map_provider_error("test-model", &error, "test", Uuid::nil());
-        match result {
-            ports::CompletionError::InvalidModel(msg) => {
-                assert!(
-                    msg.contains("DeepSeek-V3.1"),
-                    "Message should be preserved, got: {}",
-                    msg
-                );
-            }
-            other => panic!("Expected InvalidModel, got {:?}", other),
-        }
-    }
+        let rows = [
+            row(
+                "400 keeps the message",
+                http(400, "max_tokens must be positive", false),
+                "InvalidParams",
+                None,
+                &["max_tokens must be positive"],
+                &[],
+            ),
+            row(
+                "external 400 keeps the message",
+                http(
+                    400,
+                    "This model's maximum context length is 131072 tokens",
+                    true,
+                ),
+                "InvalidParams",
+                None,
+                &["context length"],
+                &[],
+            ),
+            row(
+                "413 keeps the message",
+                http(413, "Request body too large", false),
+                "InvalidParams",
+                None,
+                &["too large"],
+                &[],
+            ),
+            row(
+                "422 keeps the message",
+                http(
+                    422,
+                    "Invalid parameter: temperature must be between 0 and 2",
+                    true,
+                ),
+                "InvalidParams",
+                None,
+                &["temperature"],
+                &[],
+            ),
+            row(
+                "404 from our backend is an unknown model",
+                http(404, "Model 'deepseek-ai/DeepSeek-V3.1' not found", false),
+                "InvalidModel",
+                None,
+                &["DeepSeek-V3.1"],
+                &[],
+            ),
+            row(
+                "external 404 is our fault",
+                http(404, "Model not found on external provider", true),
+                "ProviderError",
+                Some(502),
+                &[UNAVAILABLE],
+                &["external provider"],
+            ),
+            row(
+                "429",
+                http(429, "Too many requests", false),
+                "RateLimitExceeded",
+                None,
+                &[],
+                &[],
+            ),
+            row(
+                "external 429",
+                http(429, "Rate limit exceeded", true),
+                "RateLimitExceeded",
+                None,
+                &[],
+                &[],
+            ),
+            row(
+                "401 hides the auth details",
+                http(401, "Invalid API key for vLLM server at 10.0.0.1", false),
+                "ProviderError",
+                Some(500),
+                &[],
+                &["API key", "10.0.0.1"],
+            ),
+            Row {
+                exact: Some(UNAVAILABLE),
+                ..row(
+                    "407 hides the auth details",
+                    http(407, "Proxy authentication required for 10.0.0.1", false),
+                    "ProviderError",
+                    Some(500),
+                    &[],
+                    &["10.0.0.1"],
+                )
+            },
+            row(
+                "408",
+                http(408, "Request timeout", true),
+                "ProviderError",
+                Some(504),
+                &["timed out"],
+                &[],
+            ),
+            row(
+                "503",
+                http(503, "Service temporarily overloaded", false),
+                "ServiceOverloaded",
+                None,
+                &["overloaded"],
+                &[],
+            ),
+            row(
+                "500 is masked",
+                http(500, "Internal server error from provider", false),
+                "ProviderError",
+                Some(502),
+                &["unavailable"],
+                &["Internal server error from provider"],
+            ),
+            row(
+                "external 500",
+                http(500, "External provider internal error", true),
+                "ProviderError",
+                Some(502),
+                &[],
+                &[],
+            ),
+            row(
+                "model not found without a status",
+                ProviderError::CompletionError(
+                    "Model 'test-model' not found in any configured provider".to_string(),
+                ),
+                "InvalidModel",
+                None,
+                &["not found"],
+                &[],
+            ),
+            row(
+                "connection error is masked",
+                ProviderError::CompletionError(
+                    "error sending request for url: connection refused".to_string(),
+                ),
+                "ProviderError",
+                Some(502),
+                &["unavailable"],
+                &["connection refused"],
+            ),
+            // The pool classifies the raw body, so a URL-bearing body is still a 400 and
+            // none of it is echoed.
+            row(
+                "client media error",
+                ProviderError::ClientMediaError(
+                    "HTTP error 500: 404, message='Not Found', url='https://x/y.jpg': \
+                     cannot identify image file <Buffer>"
+                        .to_string(),
+                ),
+                "InvalidParams",
+                None,
+                &[],
+                &["Buffer", "http", "y.jpg"],
+            ),
+            row(
+                "no provider for the public key",
+                ProviderError::NoPubKeyProvider(
+                    "No provider found for model test-model with public key '59e5d3f7...'"
+                        .to_string(),
+                ),
+                "ProviderError",
+                Some(421),
+                &["encryption key"],
+                &[],
+            ),
+            row(
+                "per-call timeout",
+                ProviderError::Timeout {
+                    operation: "chat_completion".to_string(),
+                    timeout_seconds: 600,
+                },
+                "ProviderError",
+                Some(504),
+                &["timed out"],
+                &[],
+            ),
+        ];
 
-    #[test]
-    fn test_map_provider_error_429_becomes_rate_limited() {
-        let error = inference_providers::CompletionError::HttpError {
-            status_code: 429,
-            message: "Too many requests".to_string(),
-            is_external: false,
-        };
-        let result =
-            CompletionServiceImpl::map_provider_error("test-model", &error, "test", Uuid::nil());
-        assert!(
-            matches!(result, ports::CompletionError::RateLimitExceeded(_)),
-            "Expected RateLimitExceeded, got {:?}",
-            result
-        );
-    }
-
-    #[test]
-    fn test_map_provider_error_401_masks_auth_details() {
-        let error = inference_providers::CompletionError::HttpError {
-            status_code: 401,
-            message: "Invalid API key for vLLM server at 10.0.0.1".to_string(),
-            is_external: false,
-        };
-        let result =
-            CompletionServiceImpl::map_provider_error("test-model", &error, "test", Uuid::nil());
-        match result {
-            ports::CompletionError::ProviderError {
-                status_code,
-                message,
-            } => {
-                assert_eq!(status_code, 500, "Auth errors should map to 500");
-                assert!(
-                    !message.contains("API key"),
-                    "Should not expose auth details"
-                );
-                assert!(
-                    !message.contains("10.0.0.1"),
-                    "Should not expose internal IPs"
-                );
-            }
-            other => panic!("Expected ProviderError, got {:?}", other),
-        }
-    }
-
-    #[test]
-    fn test_map_provider_error_407_masks_auth_details() {
-        let error = inference_providers::CompletionError::HttpError {
-            status_code: 407,
-            message: "Proxy authentication required for 10.0.0.1".to_string(),
-            is_external: false,
-        };
-        let result =
-            CompletionServiceImpl::map_provider_error("test-model", &error, "test", Uuid::nil());
-        match result {
-            ports::CompletionError::ProviderError {
-                status_code,
-                message,
-            } => {
-                assert_eq!(status_code, 500, "Proxy auth errors should map to 500");
-                assert_eq!(
+        let mut failures = Vec::new();
+        for row in rows {
+            let mapped = CompletionServiceImpl::map_provider_error(
+                "test-model",
+                &row.error,
+                "test",
+                Uuid::nil(),
+            );
+            let (kind, status, message) = match mapped {
+                ports::CompletionError::InvalidParams(m) => ("InvalidParams", None, m),
+                ports::CompletionError::InvalidModel(m) => ("InvalidModel", None, m),
+                ports::CompletionError::RateLimitExceeded(m) => ("RateLimitExceeded", None, m),
+                ports::CompletionError::ServiceOverloaded(m) => ("ServiceOverloaded", None, m),
+                ports::CompletionError::ProviderError {
+                    status_code,
                     message,
-                    "The model is currently unavailable. Please try again later."
-                );
+                } => ("ProviderError", Some(status_code), message),
+                other => ("other", None, format!("{other:?}")),
+            };
+            if (kind, status) != (row.kind, row.status)
+                || !row.contains.iter().all(|part| message.contains(part))
+                || row.excludes.iter().any(|part| message.contains(part))
+                || row.exact.is_some_and(|exact| message != exact)
+            {
+                failures.push(format!("{}: {kind} {status:?} {message:?}", row.name));
             }
-            other => panic!("Expected ProviderError, got {:?}", other),
         }
-    }
-
-    #[test]
-    fn test_map_provider_error_503_becomes_service_overloaded() {
-        let error = inference_providers::CompletionError::HttpError {
-            status_code: 503,
-            message: "Service temporarily overloaded".to_string(),
-            is_external: false,
-        };
-        let result =
-            CompletionServiceImpl::map_provider_error("test-model", &error, "test", Uuid::nil());
-        match result {
-            ports::CompletionError::ServiceOverloaded(msg) => {
-                assert!(
-                    msg.contains("overloaded"),
-                    "Should indicate overloaded status, got: {}",
-                    msg
-                );
-            }
-            other => panic!("Expected ServiceOverloaded, got {:?}", other),
-        }
-    }
-
-    #[test]
-    fn test_map_provider_error_500_becomes_502() {
-        let error = inference_providers::CompletionError::HttpError {
-            status_code: 500,
-            message: "Internal server error from provider".to_string(),
-            is_external: false,
-        };
-        let result =
-            CompletionServiceImpl::map_provider_error("test-model", &error, "test", Uuid::nil());
-        match result {
-            ports::CompletionError::ProviderError {
-                status_code,
-                message,
-            } => {
-                assert_eq!(status_code, 502, "Provider 500 should map to 502");
-                assert!(
-                    !message.contains("Internal server error from provider"),
-                    "Should not expose provider error details, got: {}",
-                    message
-                );
-                assert!(
-                    message.contains("unavailable"),
-                    "Should use generic message, got: {}",
-                    message
-                );
-            }
-            other => panic!("Expected ProviderError, got {:?}", other),
-        }
-    }
-
-    #[test]
-    fn test_map_provider_error_model_not_found_string() {
-        let error = inference_providers::CompletionError::CompletionError(
-            "Model 'test-model' not found in any configured provider".to_string(),
-        );
-        let result =
-            CompletionServiceImpl::map_provider_error("test-model", &error, "test", Uuid::nil());
-        match result {
-            ports::CompletionError::InvalidModel(msg) => {
-                assert!(
-                    msg.contains("not found"),
-                    "Message should be preserved, got: {}",
-                    msg
-                );
-            }
-            other => panic!("Expected InvalidModel, got {:?}", other),
-        }
-    }
-
-    #[test]
-    fn test_map_provider_error_connection_error_becomes_502() {
-        let error = inference_providers::CompletionError::CompletionError(
-            "error sending request for url: connection refused".to_string(),
-        );
-        let result =
-            CompletionServiceImpl::map_provider_error("test-model", &error, "test", Uuid::nil());
-        match result {
-            ports::CompletionError::ProviderError {
-                status_code,
-                message,
-            } => {
-                assert_eq!(status_code, 502, "Connection errors should map to 502");
-                assert!(
-                    !message.contains("connection refused"),
-                    "Should not expose provider error details, got: {}",
-                    message
-                );
-                assert!(
-                    message.contains("unavailable"),
-                    "Should use generic message, got: {}",
-                    message
-                );
-            }
-            other => panic!("Expected ProviderError, got {:?}", other),
-        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     // ============================================
     // External provider error mapping tests (is_external: true)
     // ============================================
-
-    #[test]
-    fn test_map_provider_error_external_400_becomes_invalid_params() {
-        let error = inference_providers::CompletionError::HttpError {
-            status_code: 400,
-            message: "This model's maximum context length is 131072 tokens".to_string(),
-            is_external: true,
-        };
-        let result =
-            CompletionServiceImpl::map_provider_error("test-model", &error, "test", Uuid::nil());
-        match result {
-            ports::CompletionError::InvalidParams(msg) => {
-                assert!(
-                    msg.contains("context length"),
-                    "Should preserve client-facing error message, got: {}",
-                    msg
-                );
-            }
-            other => panic!("Expected InvalidParams, got {:?}", other),
-        }
-    }
-
-    #[test]
-    fn test_map_provider_error_external_404_becomes_502() {
-        let error = inference_providers::CompletionError::HttpError {
-            status_code: 404,
-            message: "Model not found on external provider".to_string(),
-            is_external: true,
-        };
-        let result =
-            CompletionServiceImpl::map_provider_error("test-model", &error, "test", Uuid::nil());
-        match result {
-            ports::CompletionError::ProviderError {
-                status_code,
-                message,
-            } => {
-                assert_eq!(
-                    status_code, 502,
-                    "External 404 should map to 502, not InvalidModel"
-                );
-                assert!(
-                    !message.contains("external provider"),
-                    "Should not expose provider details, got: {}",
-                    message
-                );
-                assert!(
-                    message.contains("unavailable"),
-                    "Should use generic message, got: {}",
-                    message
-                );
-            }
-            other => panic!("Expected ProviderError, got {:?}", other),
-        }
-    }
 
     #[test]
     fn local_admission_status_and_message_survive_chat_mapping() {
@@ -5185,187 +5146,6 @@ mod tests {
             assert!(
                 matches!(mapped, ports::CompletionError::Admission {status_code: actual, message} if actual == status_code && message == "local admission")
             );
-        }
-    }
-
-    #[test]
-    fn test_map_provider_error_external_429_still_rate_limited() {
-        let error = inference_providers::CompletionError::HttpError {
-            status_code: 429,
-            message: "Rate limit exceeded".to_string(),
-            is_external: true,
-        };
-        let result =
-            CompletionServiceImpl::map_provider_error("test-model", &error, "test", Uuid::nil());
-        assert!(
-            matches!(result, ports::CompletionError::RateLimitExceeded(_)),
-            "External 429 should still be RateLimitExceeded, got {:?}",
-            result
-        );
-    }
-
-    #[test]
-    fn test_map_provider_error_external_500_becomes_502() {
-        let error = inference_providers::CompletionError::HttpError {
-            status_code: 500,
-            message: "External provider internal error".to_string(),
-            is_external: true,
-        };
-        let result =
-            CompletionServiceImpl::map_provider_error("test-model", &error, "test", Uuid::nil());
-        match result {
-            ports::CompletionError::ProviderError { status_code, .. } => {
-                assert_eq!(status_code, 502, "External 500 should map to 502");
-            }
-            other => panic!("Expected ProviderError, got {:?}", other),
-        }
-    }
-
-    #[test]
-    fn test_map_provider_error_client_media_becomes_invalid_params() {
-        // The pool classifies media fetch/decode failures on the RAW upstream
-        // body and carries the verdict as ClientMediaError, so the status
-        // mapping is a simple variant match — independent of the (sanitized)
-        // message content. Must be a non-retryable 400 with a GENERIC message
-        // that never echoes the carried body (URL / internal paths). Using a
-        // URL-bearing body here proves the status no longer depends on markers
-        // that URL-redaction would strip.
-        let error = inference_providers::CompletionError::ClientMediaError(
-            "HTTP error 500: 404, message='Not Found', url='https://x/y.jpg': \
-             cannot identify image file <Buffer>"
-                .to_string(),
-        );
-        let result =
-            CompletionServiceImpl::map_provider_error("test-model", &error, "test", Uuid::nil());
-        match result {
-            ports::CompletionError::InvalidParams(out) => {
-                assert!(
-                    !out.contains("Buffer") && !out.contains("http") && !out.contains("y.jpg"),
-                    "must not echo carried provider body, got: {}",
-                    out
-                );
-            }
-            other => panic!(
-                "ClientMediaError should map to InvalidParams, got {:?}",
-                other
-            ),
-        }
-    }
-
-    #[test]
-    fn test_map_provider_error_408_becomes_504() {
-        let error = inference_providers::CompletionError::HttpError {
-            status_code: 408,
-            message: "Request timeout".to_string(),
-            is_external: true,
-        };
-        let result =
-            CompletionServiceImpl::map_provider_error("test-model", &error, "test", Uuid::nil());
-        match result {
-            ports::CompletionError::ProviderError {
-                status_code,
-                message,
-            } => {
-                assert_eq!(status_code, 504, "408 should map to 504 gateway timeout");
-                assert!(
-                    message.contains("timed out"),
-                    "Should indicate timeout, got: {}",
-                    message
-                );
-            }
-            other => panic!("Expected ProviderError, got {:?}", other),
-        }
-    }
-
-    #[test]
-    fn test_map_provider_error_413_becomes_invalid_params() {
-        let error = inference_providers::CompletionError::HttpError {
-            status_code: 413,
-            message: "Request body too large".to_string(),
-            is_external: false,
-        };
-        let result =
-            CompletionServiceImpl::map_provider_error("test-model", &error, "test", Uuid::nil());
-        match result {
-            ports::CompletionError::InvalidParams(msg) => {
-                assert!(
-                    msg.contains("too large"),
-                    "Should preserve message, got: {}",
-                    msg
-                );
-            }
-            other => panic!("Expected InvalidParams, got {:?}", other),
-        }
-    }
-
-    #[test]
-    fn test_map_provider_error_422_becomes_invalid_params() {
-        let error = inference_providers::CompletionError::HttpError {
-            status_code: 422,
-            message: "Invalid parameter: temperature must be between 0 and 2".to_string(),
-            is_external: true,
-        };
-        let result =
-            CompletionServiceImpl::map_provider_error("test-model", &error, "test", Uuid::nil());
-        match result {
-            ports::CompletionError::InvalidParams(msg) => {
-                assert!(
-                    msg.contains("temperature"),
-                    "Should preserve message, got: {}",
-                    msg
-                );
-            }
-            other => panic!("Expected InvalidParams, got {:?}", other),
-        }
-    }
-
-    #[test]
-    fn test_map_provider_error_no_pubkey_provider_returns_421() {
-        let error = inference_providers::CompletionError::NoPubKeyProvider(
-            "No provider found for model test-model with public key '59e5d3f7...'".to_string(),
-        );
-        let result =
-            CompletionServiceImpl::map_provider_error("test-model", &error, "test", Uuid::nil());
-        match result {
-            ports::CompletionError::ProviderError {
-                status_code,
-                message,
-            } => {
-                assert_eq!(status_code, 421, "Should return 421 for stale pubkey");
-                assert!(
-                    message.contains("encryption key"),
-                    "Should mention encryption key, got: {}",
-                    message
-                );
-            }
-            other => panic!("Expected ProviderError with 421, got {:?}", other),
-        }
-    }
-
-    #[test]
-    fn test_map_provider_error_timeout_becomes_504() {
-        let error = inference_providers::CompletionError::Timeout {
-            operation: "chat_completion".to_string(),
-            timeout_seconds: 600,
-        };
-        let result =
-            CompletionServiceImpl::map_provider_error("test-model", &error, "test", Uuid::nil());
-        match result {
-            ports::CompletionError::ProviderError {
-                status_code,
-                message,
-            } => {
-                assert_eq!(
-                    status_code, 504,
-                    "Per-call timeout should surface as Gateway Timeout"
-                );
-                assert!(
-                    message.to_lowercase().contains("timed out"),
-                    "User-facing message should mention timeout, got: {}",
-                    message
-                );
-            }
-            other => panic!("Expected ProviderError with 504, got {:?}", other),
         }
     }
 
@@ -5610,93 +5390,57 @@ mod tests {
             .expect("chat_template_kwargs should be present")
     }
 
+    /// DeepSeek V4 Flash cannot think while forced into JSON or a tool call.
     #[test]
-    fn deepseek_compat_disables_thinking_for_json_object() {
-        let mut params = chat_params_for_compat_tests(DEEPSEEK_V4_FLASH_MODEL);
-        params.extra.insert(
-            "response_format".to_string(),
-            serde_json::json!({"type": "json_object"}),
-        );
-        params.extra.insert(
-            "chat_template_kwargs".to_string(),
-            serde_json::json!({"thinking": true, "enable_thinking": true}),
-        );
+    fn deepseek_thinking_is_disabled_only_for_forced_output_on_that_model() {
+        type Params = inference_providers::ChatCompletionParams;
+        type SetUp = fn(&mut Params);
+        fn json_object(params: &mut Params) {
+            params.extra.insert(
+                "response_format".to_string(),
+                serde_json::json!({"type": "json_object"}),
+            );
+        }
+        fn forced_tool(params: &mut Params) {
+            params.tool_choice = Some(inference_providers::ToolChoice::Function {
+                type_: "function".to_string(),
+                function: inference_providers::FunctionChoice {
+                    name: "calculate".to_string(),
+                },
+            });
+        }
+        fn high_effort(params: &mut Params) {
+            params
+                .extra
+                .insert("reasoning_effort".to_string(), serde_json::json!("high"));
+        }
+        const QWEN: &str = "Qwen/Qwen3.6-35B-A3B-FP8";
+        const FLASH: &str = DEEPSEEK_V4_FLASH_MODEL;
+        // (name, model, request setup, thinking left on)
+        let rows: [(&str, &str, SetUp, bool); 4] = [
+            ("json_object", FLASH, json_object, false),
+            ("forced tool choice", FLASH, forced_tool, false),
+            ("plain reasoning", FLASH, high_effort, true),
+            ("another model", QWEN, json_object, true),
+        ];
+        for (name, model, set_up, thinking) in rows {
+            let mut params = chat_params_for_compat_tests(model);
+            set_up(&mut params);
+            params.extra.insert(
+                "chat_template_kwargs".to_string(),
+                serde_json::json!({"thinking": true, "enable_thinking": true}),
+            );
 
-        CompletionServiceImpl::apply_deepseek_v4_flash_thinking_compat(
-            DEEPSEEK_V4_FLASH_MODEL,
-            &mut params,
-        );
+            CompletionServiceImpl::apply_deepseek_v4_flash_thinking_compat(model, &mut params);
 
-        let kwargs = thinking_kwargs(&params);
-        assert_eq!(kwargs["thinking"], serde_json::json!(false));
-        assert_eq!(kwargs["enable_thinking"], serde_json::json!(false));
-    }
-
-    #[test]
-    fn deepseek_compat_disables_thinking_for_forced_tool_choice() {
-        let mut params = chat_params_for_compat_tests(DEEPSEEK_V4_FLASH_MODEL);
-        params.tool_choice = Some(inference_providers::ToolChoice::Function {
-            type_: "function".to_string(),
-            function: inference_providers::FunctionChoice {
-                name: "calculate".to_string(),
-            },
-        });
-        params.extra.insert(
-            "chat_template_kwargs".to_string(),
-            serde_json::json!({"thinking": true, "enable_thinking": true}),
-        );
-
-        CompletionServiceImpl::apply_deepseek_v4_flash_thinking_compat(
-            DEEPSEEK_V4_FLASH_MODEL,
-            &mut params,
-        );
-
-        let kwargs = thinking_kwargs(&params);
-        assert_eq!(kwargs["thinking"], serde_json::json!(false));
-        assert_eq!(kwargs["enable_thinking"], serde_json::json!(false));
-    }
-
-    #[test]
-    fn deepseek_compat_leaves_plain_reasoning_request_unchanged() {
-        let mut params = chat_params_for_compat_tests(DEEPSEEK_V4_FLASH_MODEL);
-        params
-            .extra
-            .insert("reasoning_effort".to_string(), serde_json::json!("high"));
-        params.extra.insert(
-            "chat_template_kwargs".to_string(),
-            serde_json::json!({"thinking": true, "enable_thinking": true}),
-        );
-
-        CompletionServiceImpl::apply_deepseek_v4_flash_thinking_compat(
-            DEEPSEEK_V4_FLASH_MODEL,
-            &mut params,
-        );
-
-        let kwargs = thinking_kwargs(&params);
-        assert_eq!(kwargs["thinking"], serde_json::json!(true));
-        assert_eq!(kwargs["enable_thinking"], serde_json::json!(true));
-    }
-
-    #[test]
-    fn deepseek_compat_is_model_gated() {
-        let mut params = chat_params_for_compat_tests("Qwen/Qwen3.6-35B-A3B-FP8");
-        params.extra.insert(
-            "response_format".to_string(),
-            serde_json::json!({"type": "json_object"}),
-        );
-        params.extra.insert(
-            "chat_template_kwargs".to_string(),
-            serde_json::json!({"thinking": true, "enable_thinking": true}),
-        );
-
-        CompletionServiceImpl::apply_deepseek_v4_flash_thinking_compat(
-            "Qwen/Qwen3.6-35B-A3B-FP8",
-            &mut params,
-        );
-
-        let kwargs = thinking_kwargs(&params);
-        assert_eq!(kwargs["thinking"], serde_json::json!(true));
-        assert_eq!(kwargs["enable_thinking"], serde_json::json!(true));
+            let kwargs = thinking_kwargs(&params);
+            assert_eq!(kwargs["thinking"], serde_json::json!(thinking), "{name}");
+            assert_eq!(
+                kwargs["enable_thinking"],
+                serde_json::json!(thinking),
+                "{name}"
+            );
+        }
     }
 
     // ── extract_tools_from_extra ───────────────────────────────────
@@ -6235,129 +5979,107 @@ mod tests {
         }
     }
 
+    /// Only an `encrypted_end` fetches the provider signature; any other ending releases the
+    /// routing pin. The id is the first non-blank one the stream carried.
     #[tokio::test]
-    async fn test_intercept_stream_v4_end_stores_signature_and_records_stop() {
-        let installed = install_sink(3);
-        let attestation = Arc::new(SpyAttestationService::new());
-        let mut stream = terminal_test_stream(vec![
-            Ok(v4_sse_chunk(
-                "  ",
-                inference_providers::V4SseFrameKind::Event,
-                None,
-            )),
-            Ok(v4_sse_chunk(
-                "chat-v4-ok",
-                inference_providers::V4SseFrameKind::Event,
-                None,
-            )),
-            Ok(v4_sse_chunk(
-                "later-id",
-                inference_providers::V4SseFrameKind::End,
-                Some(TokenUsage::new(5, 3)),
-            )),
-            Ok(terminal_control_event(b"data: [DONE]\n")),
-            Ok(terminal_control_event(b"\n")),
-        ]);
-        attach(&mut stream, &installed);
-        stream.attestation_service = attestation.clone();
-        stream.attestation_supported = true;
-        stream.is_e2ee_v4 = true;
-
-        let items: Vec<_> = stream.collect().await;
-        assert!(items.iter().all(Result::is_ok));
-
-        let recorded = installed.published().await;
-        assert_eq!(
-            recorded[0].payload.stop_reason,
-            Some(cloud_platform_events::StopReason::Stop)
+    async fn v4_stream_ending_decides_signature_pin_and_stop_reason() {
+        use cloud_platform_events::StopReason;
+        use inference_providers::V4SseFrameKind::{Abort, End, Event};
+        type Frame = (
+            &'static str,
+            inference_providers::V4SseFrameKind,
+            Option<(i32, i32)>,
         );
-        assert_eq!(
-            attestation.stored_stream_ids.lock().unwrap().as_slice(),
-            &["chat-v4-ok".to_string()]
-        );
-        assert!(attestation.released_pin_ids.lock().unwrap().is_empty());
-    }
+        struct Row<'a> {
+            name: &'a str,
+            frames: Vec<Frame>,
+            stop_reason: StopReason,
+            tokens: (u64, u64),
+            stored: &'a [&'a str],
+            released: &'a [&'a str],
+        }
+        let rows = [
+            Row {
+                name: "encrypted_end",
+                frames: vec![
+                    ("  ", Event, None),
+                    ("chat-v4-ok", Event, None),
+                    ("later-id", End, Some((5, 3))),
+                ],
+                stop_reason: StopReason::Stop,
+                tokens: (5, 3),
+                stored: &["chat-v4-ok"],
+                released: &[],
+            },
+            Row {
+                name: "encrypted_abort",
+                frames: vec![
+                    ("chat-v4-abort", Event, None),
+                    ("chat-v4-abort", Abort, Some((5, 1))),
+                ],
+                stop_reason: StopReason::ProviderError,
+                tokens: (5, 1),
+                stored: &[],
+                released: &["chat-v4-abort"],
+            },
+            Row {
+                name: "bare [DONE] without encrypted_end",
+                frames: vec![("chat-v4-missing-end", Event, Some((11, 4)))],
+                stop_reason: StopReason::Incomplete,
+                tokens: (11, 4),
+                stored: &[],
+                released: &["chat-v4-missing-end"],
+            },
+        ];
+        for row in rows {
+            let name = row.name;
+            let installed = install_sink(3);
+            let attestation = Arc::new(SpyAttestationService::new());
+            let mut events: Vec<_> = row
+                .frames
+                .into_iter()
+                .map(|(id, kind, usage)| {
+                    let usage = usage.map(|(input, output)| TokenUsage::new(input, output));
+                    Ok(v4_sse_chunk(id, kind, usage))
+                })
+                .collect();
+            events.push(Ok(terminal_control_event(b"data: [DONE]\n")));
+            events.push(Ok(terminal_control_event(b"\n")));
+            let mut stream = terminal_test_stream(events);
+            attach(&mut stream, &installed);
+            stream.attestation_service = attestation.clone();
+            stream.attestation_supported = true;
+            stream.is_e2ee_v4 = true;
 
-    #[tokio::test]
-    async fn test_intercept_stream_v4_abort_skips_signature_and_records_provider_error() {
-        let installed = install_sink(3);
-        let attestation = Arc::new(SpyAttestationService::new());
-        let mut stream = terminal_test_stream(vec![
-            Ok(v4_sse_chunk(
-                "chat-v4-abort",
-                inference_providers::V4SseFrameKind::Event,
-                None,
-            )),
-            Ok(v4_sse_chunk(
-                "chat-v4-abort",
-                inference_providers::V4SseFrameKind::Abort,
-                Some(TokenUsage::new(5, 1)),
-            )),
-            Ok(terminal_control_event(b"data: [DONE]\n")),
-            Ok(terminal_control_event(b"\n")),
-        ]);
-        attach(&mut stream, &installed);
-        stream.attestation_service = attestation.clone();
-        stream.attestation_supported = true;
-        stream.is_e2ee_v4 = true;
+            let items: Vec<_> = stream.collect().await;
+            assert!(items.iter().all(Result::is_ok), "{name}");
 
-        let items: Vec<_> = stream.collect().await;
-        assert!(items.iter().all(Result::is_ok));
-
-        let recorded = installed.published().await;
-        assert_eq!(
-            recorded[0].payload.stop_reason,
-            Some(cloud_platform_events::StopReason::ProviderError)
-        );
-        assert!(
-            attestation.stored_stream_ids.lock().unwrap().is_empty(),
-            "aborted v4 stream must not fetch/store provider signature"
-        );
-        assert_eq!(
-            attestation.released_pin_ids.lock().unwrap().as_slice(),
-            &["chat-v4-abort".to_string()],
-            "aborted v4 stream must release signature routing pin"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_intercept_stream_v4_done_without_encrypted_end_releases_pin_and_keeps_usage() {
-        let installed = install_sink(3);
-        let attestation = Arc::new(SpyAttestationService::new());
-        let mut stream = terminal_test_stream(vec![
-            Ok(v4_sse_chunk(
-                "chat-v4-missing-end",
-                inference_providers::V4SseFrameKind::Event,
-                Some(TokenUsage::new(11, 4)),
-            )),
-            Ok(terminal_control_event(b"data: [DONE]\n")),
-            Ok(terminal_control_event(b"\n")),
-        ]);
-        attach(&mut stream, &installed);
-        stream.attestation_service = attestation.clone();
-        stream.attestation_supported = true;
-        stream.is_e2ee_v4 = true;
-
-        let items: Vec<_> = stream.collect().await;
-        assert!(items.iter().all(Result::is_ok));
-
-        let recorded = installed.published().await;
-        assert_eq!(recorded.len(), 1);
-        assert_eq!(total_input(&recorded[0]), 11);
-        assert_eq!(qty(&recorded[0], Meter::OutputTokens), 4);
-        assert_eq!(
-            recorded[0].payload.stop_reason,
-            Some(cloud_platform_events::StopReason::Incomplete)
-        );
-        assert!(
-            attestation.stored_stream_ids.lock().unwrap().is_empty(),
-            "v4 stream ending with bare [DONE] without encrypted_end must not fetch receipt"
-        );
-        assert_eq!(
-            attestation.released_pin_ids.lock().unwrap().as_slice(),
-            &["chat-v4-missing-end".to_string()],
-            "v4 stream ending without encrypted_end must release signature routing pin"
-        );
+            let recorded = installed.published().await;
+            assert_eq!(recorded.len(), 1, "{name}");
+            assert_eq!(
+                (
+                    total_input(&recorded[0]),
+                    qty(&recorded[0], Meter::OutputTokens)
+                ),
+                row.tokens,
+                "{name}"
+            );
+            assert_eq!(
+                recorded[0].payload.stop_reason,
+                Some(row.stop_reason),
+                "{name}"
+            );
+            assert_eq!(
+                *attestation.stored_stream_ids.lock().unwrap(),
+                row.stored,
+                "{name}: stored signature ids"
+            );
+            assert_eq!(
+                *attestation.released_pin_ids.lock().unwrap(),
+                row.released,
+                "{name}: released routing pins"
+            );
+        }
     }
 }
 

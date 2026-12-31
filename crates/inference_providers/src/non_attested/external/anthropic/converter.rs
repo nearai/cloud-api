@@ -1326,172 +1326,83 @@ mod tests {
         assert_eq!(json[0]["cache_control"]["type"], "ephemeral");
     }
 
+    /// A `cache_control` breakpoint on a text part stays on that part, for user and assistant
+    /// turns. A one-hour TTL is removed so Anthropic uses its five-minute tier, which Cloud
+    /// can bill correctly (#666).
     #[test]
-    fn test_one_hour_cache_control_is_downgraded_to_five_minutes() {
-        // A user text part with cache_control forces the block form (even with
-        // no image). Unsupported one-hour TTLs are removed so Anthropic uses
-        // its default five-minute tier, which Cloud can bill correctly.
-        let messages = vec![ChatMessage {
-            reasoning_content: None,
-            role: MessageRole::User,
-            content: Some(serde_json::json!([
-                {
-                    "type": "text",
-                    "text": "Cached context",
-                    "cache_control": {"type": "ephemeral", "ttl": "1h"}
-                },
-                {"type": "text", "text": "Volatile question"}
-            ])),
-            name: None,
-            tool_call_id: None,
-            tool_calls: None,
-        }];
+    fn cache_control_breakpoints_stay_on_their_text_part() {
+        let ephemeral = serde_json::json!({"type": "ephemeral"});
+        // (name, role, content, wire role, (text, has breakpoint) per block)
+        for (name, role, content, wire_role, expected) in [
+            (
+                "one-hour TTL",
+                MessageRole::User,
+                serde_json::json!([
+                    {"type": "text", "text": "Cached context",
+                     "cache_control": {"type": "ephemeral", "ttl": "1h"}},
+                    {"type": "text", "text": "Volatile question"}
+                ]),
+                "user",
+                vec![("Cached context", true), ("Volatile question", false)],
+            ),
+            // A dropped malformed part must not shift the breakpoint to the next block.
+            (
+                "malformed part before the breakpoint",
+                MessageRole::User,
+                serde_json::json!([
+                    {"type": "text"},
+                    {"type": "text", "text": "Cached", "cache_control": {"type": "ephemeral"}},
+                    {"type": "text", "text": "Volatile"}
+                ]),
+                "user",
+                vec![("Cached", true), ("Volatile", false)],
+            ),
+            (
+                "assistant turn",
+                MessageRole::Assistant,
+                serde_json::json!([
+                    {"type": "text", "text": "Assistant prefix to cache",
+                     "cache_control": {"type": "ephemeral"}}
+                ]),
+                "assistant",
+                vec![("Assistant prefix to cache", true)],
+            ),
+        ] {
+            let messages = vec![ChatMessage {
+                reasoning_content: None,
+                role,
+                content: Some(content),
+                name: None,
+                tool_call_id: None,
+                tool_calls: None,
+            }];
 
-        let (_system, anthropic_messages) = convert_messages(&messages);
-        assert_eq!(anthropic_messages.len(), 1);
-        let blocks = match &anthropic_messages[0].content {
-            AnthropicMessageContent::Blocks(b) => b,
-            AnthropicMessageContent::Text(t) => {
-                panic!("cache_control should force the block form, got text: {t}")
-            }
-        };
-        assert_eq!(blocks.len(), 2);
-        match &blocks[0] {
-            AnthropicContentPart::Text {
-                text,
-                cache_control,
-            } => {
-                assert_eq!(text, "Cached context");
-                assert_eq!(
-                    *cache_control,
-                    Some(serde_json::json!({"type": "ephemeral"}))
-                );
-            }
-            other => panic!("expected text block, got {other:?}"),
+            let (_system, anthropic_messages) = convert_messages(&messages);
+            assert_eq!(anthropic_messages.len(), 1, "{name}");
+            assert_eq!(anthropic_messages[0].role, wire_role, "{name}");
+            let AnthropicMessageContent::Blocks(blocks) = &anthropic_messages[0].content else {
+                panic!("{name}: cache_control should force the block form");
+            };
+            let got: Vec<_> = blocks
+                .iter()
+                .map(|block| match block {
+                    AnthropicContentPart::Text {
+                        text,
+                        cache_control,
+                    } => (text.as_str(), cache_control.clone()),
+                    other => panic!("{name}: expected text block, got {other:?}"),
+                })
+                .collect();
+            let want: Vec<_> = expected
+                .into_iter()
+                .map(|(text, cached)| (text, cached.then(|| ephemeral.clone())))
+                .collect();
+            assert_eq!(got, want, "{name}");
+
+            let json = serde_json::to_string(&anthropic_messages[0]).unwrap();
+            assert!(json.contains("\"cache_control\""), "{name}");
+            assert!(!json.contains("\"ttl\":\"1h\""), "{name}");
         }
-        // The volatile part keeps no breakpoint.
-        match &blocks[1] {
-            AnthropicContentPart::Text {
-                text,
-                cache_control,
-            } => {
-                assert_eq!(text, "Volatile question");
-                assert!(cache_control.is_none());
-            }
-            other => panic!("expected text block, got {other:?}"),
-        }
-
-        // The serialized outgoing request carries the breakpoint without 1h.
-        let json = serde_json::to_string(&anthropic_messages[0]).unwrap();
-        assert!(json.contains("\"cache_control\""));
-        assert!(!json.contains("\"ttl\":\"1h\""));
-    }
-
-    #[test]
-    fn test_cache_control_alignment_survives_malformed_part() {
-        // Alignment guard (#666): a malformed `text` part (no `text` field) is
-        // dropped by `parse_content`, so the cache_control list must drop it too —
-        // otherwise the breakpoint would be misattached to the wrong block. The
-        // breakpoint here belongs to "Cached", and "Volatile" must keep none.
-        let messages = vec![ChatMessage {
-            reasoning_content: None,
-            role: MessageRole::User,
-            content: Some(serde_json::json!([
-                {"type": "text"}, // malformed: dropped by parse_content
-                {
-                    "type": "text",
-                    "text": "Cached",
-                    "cache_control": {"type": "ephemeral"}
-                },
-                {"type": "text", "text": "Volatile"}
-            ])),
-            name: None,
-            tool_call_id: None,
-            tool_calls: None,
-        }];
-
-        let (_system, anthropic_messages) = convert_messages(&messages);
-        let blocks = match &anthropic_messages[0].content {
-            AnthropicMessageContent::Blocks(b) => b,
-            AnthropicMessageContent::Text(t) => panic!("expected block form, got text: {t}"),
-        };
-        assert_eq!(blocks.len(), 2);
-        match &blocks[0] {
-            AnthropicContentPart::Text {
-                text,
-                cache_control,
-            } => {
-                assert_eq!(text, "Cached");
-                assert_eq!(
-                    *cache_control,
-                    Some(serde_json::json!({"type": "ephemeral"}))
-                );
-            }
-            other => panic!("expected text block, got {other:?}"),
-        }
-        match &blocks[1] {
-            AnthropicContentPart::Text {
-                text,
-                cache_control,
-            } => {
-                assert_eq!(text, "Volatile");
-                assert!(
-                    cache_control.is_none(),
-                    "breakpoint must not bleed onto the volatile part"
-                );
-            }
-            other => panic!("expected text block, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn test_cache_control_on_assistant_text_part_forwards_breakpoint() {
-        // #666: Anthropic allows a cache breakpoint on an assistant
-        // content block, so a prefix ending at an assistant turn must keep it.
-        // A plain-text assistant turn carrying cache_control must become the
-        // block-array form with the breakpoint on the rebuilt text block.
-        let messages = vec![ChatMessage {
-            reasoning_content: None,
-            role: MessageRole::Assistant,
-            content: Some(serde_json::json!([
-                {
-                    "type": "text",
-                    "text": "Assistant prefix to cache",
-                    "cache_control": {"type": "ephemeral"}
-                }
-            ])),
-            name: None,
-            tool_call_id: None,
-            tool_calls: None,
-        }];
-
-        let (_system, anthropic_messages) = convert_messages(&messages);
-        assert_eq!(anthropic_messages.len(), 1);
-        let blocks = match &anthropic_messages[0].content {
-            AnthropicMessageContent::Blocks(b) => b,
-            AnthropicMessageContent::Text(t) => {
-                panic!("assistant cache_control should force the block form, got text: {t}")
-            }
-        };
-        assert_eq!(blocks.len(), 1);
-        match &blocks[0] {
-            AnthropicContentPart::Text {
-                text,
-                cache_control,
-            } => {
-                assert_eq!(text, "Assistant prefix to cache");
-                assert_eq!(
-                    *cache_control,
-                    Some(serde_json::json!({"type": "ephemeral"}))
-                );
-            }
-            other => panic!("expected text block, got {other:?}"),
-        }
-
-        // Serialized assistant message carries the verbatim breakpoint.
-        let json = serde_json::to_string(&anthropic_messages[0]).unwrap();
-        assert!(json.contains("\"cache_control\""));
-        assert!(json.contains("\"role\":\"assistant\""));
     }
 
     #[test]

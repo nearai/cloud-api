@@ -453,8 +453,6 @@ pub struct ResponseObject {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt_cache_key: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub reasoning: Option<ResponseReasoningOutput>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub safety_identifier: Option<String>,
     #[serde(default = "default_service_tier")]
     #[schema(required = true)]
@@ -474,8 +472,6 @@ pub struct ResponseObject {
     #[schema(required = true)]
     pub truncation: String,
     pub usage: Usage,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub user: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata: Option<serde_json::Value>,
 }
@@ -651,16 +647,6 @@ impl ResponseOutputItem {
         }
     }
 
-    /// Get the model of the output item
-    pub fn model(&self) -> Option<&str> {
-        match self {
-            ResponseOutputItem::Message { model, .. } => Some(model),
-            ResponseOutputItem::Reasoning { model, .. } => Some(model),
-            ResponseOutputItem::FunctionCall { model, .. } => Some(model),
-            ResponseOutputItem::FunctionCallOutput { .. } => None,
-        }
-    }
-
     /// Get the response_id of the output item
     pub fn response_id(&self) -> Option<&str> {
         match self {
@@ -668,28 +654,6 @@ impl ResponseOutputItem {
             ResponseOutputItem::Reasoning { response_id, .. } => Some(response_id),
             ResponseOutputItem::FunctionCall { response_id, .. } => Some(response_id),
             ResponseOutputItem::FunctionCallOutput { response_id, .. } => Some(response_id),
-        }
-    }
-
-    /// Get the previous_response_id of the output item
-    pub fn previous_response_id(&self) -> Option<&str> {
-        match self {
-            ResponseOutputItem::Message {
-                previous_response_id,
-                ..
-            } => previous_response_id.as_deref(),
-            ResponseOutputItem::Reasoning {
-                previous_response_id,
-                ..
-            } => previous_response_id.as_deref(),
-            ResponseOutputItem::FunctionCall {
-                previous_response_id,
-                ..
-            } => previous_response_id.as_deref(),
-            ResponseOutputItem::FunctionCallOutput {
-                previous_response_id,
-                ..
-            } => previous_response_id.as_deref(),
         }
     }
 }
@@ -747,14 +711,6 @@ pub enum ResponseContentItem {
         #[serde(default)]
         logprobs: Vec<serde_json::Value>,
     },
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct ResponseReasoningOutput {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub effort: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub summary: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]

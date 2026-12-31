@@ -76,7 +76,6 @@ fn initial_response(request: models::CreateResponseRequest) -> (Uuid, models::Re
             previous_response_id: None,
             next_response_ids: vec![],
             prompt_cache_key: request.prompt_cache_key,
-            reasoning: None,
             safety_identifier: request.safety_identifier,
             service_tier: "default".to_string(),
             store: false,
@@ -97,7 +96,6 @@ fn initial_response(request: models::CreateResponseRequest) -> (Uuid, models::Re
             top_p: request.top_p.unwrap_or(1.0),
             truncation: "disabled".to_string(),
             usage: models::Usage::new(0, 0),
-            user: None,
             metadata: Some(request.metadata.unwrap_or_else(|| serde_json::json!({}))),
         },
     )
@@ -300,19 +298,22 @@ mod tests {
         let store = Arc::new(TransientResponseStore::default());
         let (response_id, mut response) = initial_response(request());
         response.created_at = 1_700_000_000;
-        let stream_item = models::ResponseOutputItem::FunctionCall {
-            id: format!("fc_{}", Uuid::new_v4().simple()),
-            response_id: response.id.clone(),
-            previous_response_id: None,
-            next_response_ids: vec![],
-            created_at: response.created_at,
-            call_id: "call_1".to_string(),
-            name: "lookup".to_string(),
-            arguments: "{}".to_string(),
-            thought_signature: None,
-            status: "completed".to_string(),
-            model: response.model.clone(),
-        };
+        let stamped =
+            |response_id: &str, created_at, model: &str| models::ResponseOutputItem::FunctionCall {
+                id: "fc_1".to_string(),
+                response_id: response_id.to_string(),
+                previous_response_id: None,
+                next_response_ids: vec![],
+                created_at,
+                call_id: "call_1".to_string(),
+                name: "lookup".to_string(),
+                arguments: "{}".to_string(),
+                thought_signature: None,
+                status: "completed".to_string(),
+                model: model.to_string(),
+            };
+        let generated = stamped("", 0, "");
+        let stream_item = stamped(&response.id, response.created_at, &response.model);
         store
             .responses
             .lock()
@@ -321,11 +322,7 @@ mod tests {
         let items = TransientResponseItemsRepository { store };
 
         let returned = items
-            .create(
-                models::ResponseId(response_id),
-                Uuid::new_v4(),
-                stream_item.clone(),
-            )
+            .create(models::ResponseId(response_id), Uuid::new_v4(), generated)
             .unwrap();
         let stored = items
             .list_by_response(models::ResponseId(response_id))

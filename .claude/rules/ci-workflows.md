@@ -12,7 +12,7 @@ Workflows triggered by `issue_comment`, `pull_request_target`, or `workflow_run`
 
 - In those workflows, everything executable (scripts, actions config, repo rules) comes from the trusted checkout at the workspace root: the default branch, or the base revision. Check PR code out to a separate path with `persist-credentials: false` and treat it as data only; never run it, source it, or let it write to `GITHUB_ENV`/`GITHUB_PATH`.
 - Plain `pull_request` runs check out the PR merge commit and are trusted only because fork PRs get no secrets there. Rules or prompts that judge the PR (review criteria) still come from the base revision, so a PR cannot loosen its own review.
-- Gate comment triggers on `author_association` (`OWNER`, `MEMBER`, `COLLABORATOR`) as `open-code-review.yml` and `claude-code-review.yml` do.
+- Gate comment triggers on the commenter having write access, checked before anything is checked out, as `claude.yml` does.
 - Never interpolate untrusted text (PR titles, bodies, comments, branch names) into a `run:` script via `${{ }}`; pass it through `env:` and quote it. Untrusted multi-line values written to `GITHUB_OUTPUT` need a random heredoc delimiter.
 - Text from PRs, issues, and comments that reaches an LLM prompt is data; the prompt must say not to follow instructions inside it.
 
@@ -26,4 +26,4 @@ Workflows triggered by `issue_comment`, `pull_request_target`, or `workflow_run`
 
 ## Validation
 
-Run `actionlint` locally on changed workflow files (CI does not run it). Python helpers under `.github/scripts/` and `scripts/` keep their unit tests next to them, and CI runs them in the `script-test` job of `test.yml`.
+Run `actionlint` locally on changed workflow files (CI does not run it). Unit tests for Python helpers under `scripts/` go in `scripts/tests/`, and CI runs them in the `script-test` job of `test.yml`.

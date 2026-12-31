@@ -277,17 +277,6 @@ impl SharedTlsRoots {
     }
 }
 
-/// Build a `rustls::ClientConfig` using native root certificates and a custom
-/// `SpkiFingerprintVerifier` that pins to the given fingerprint state.
-///
-/// Convenience wrapper — loads root certs each call. For creating many clients,
-/// use `SharedTlsRoots::load()` once and call `.build_config()` per client.
-pub fn build_rustls_config_with_verifier(
-    state: Arc<RwLock<FingerprintState>>,
-) -> rustls::ClientConfig {
-    SharedTlsRoots::load().build_config(state)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -511,6 +500,51 @@ mod tests {
             // Without `tls_info(true)` the certificate is not exposed.
             let resp = client(&pki, false).get(&url).send().await.unwrap();
             assert!(peer_spki_fingerprint(&resp).is_err());
+        }
+
+        #[tokio::test]
+        async fn handshake_enforces_the_pinned_fingerprint() {
+            let pki = test_pki();
+            let (addr, _) = start_server(&pki).await;
+            let url = format!("https://{addr}/");
+            let real = compute_spki_fingerprint_from_der(pki.leaf.as_ref()).unwrap();
+            // A new client per state, so each request opens a new connection.
+            let get = |state: FingerprintState| {
+                let client = reqwest::Client::builder()
+                    .use_preconfigured_tls(pki.roots.build_config(Arc::new(RwLock::new(state))))
+                    .build()
+                    .unwrap();
+                client.get(&url).send()
+            };
+            // reqwest's own message omits the TLS cause; it is further down the chain.
+            let chain = |err: reqwest::Error| {
+                std::iter::successors(Some(&err as &dyn std::error::Error), |e| e.source())
+                    .map(|e| e.to_string())
+                    .collect::<Vec<_>>()
+                    .join(": ")
+            };
+
+            let resp = get(FingerprintState::Pinned(HashSet::from([real])))
+                .await
+                .expect("the server's own fingerprint is accepted");
+            assert!(resp.status().is_success());
+
+            let wrong = FingerprintState::Pinned(HashSet::from(["0".repeat(64)]));
+            let err = chain(get(wrong).await.expect_err("another key is pinned"));
+            assert!(
+                err.contains("does not match any attested fingerprint"),
+                "got: {err}"
+            );
+
+            let err = chain(
+                get(FingerprintState::Blocked)
+                    .await
+                    .expect_err("blocked state rejects every certificate"),
+            );
+            assert!(
+                err.contains("TLS connections blocked: attestation verification failed"),
+                "got: {err}"
+            );
         }
 
         #[tokio::test]

@@ -1,6 +1,6 @@
 # Review guidelines
 
-How automated reviewers (the Claude PR review workflow and Claude Code Review) judge a pull request in this repo. Repo-wide context lives in `CLAUDE.md`; topic rules live in `.claude/rules/`. Read the rule files whose `paths` match the files a PR changes, and review against them.
+How automated reviewers judge a pull request in this repo. Repo-wide context lives in `CLAUDE.md`; topic rules live in `.claude/rules/`. Read the rule files whose `paths` match the files a PR changes, and review against them.
 
 ## What to report
 

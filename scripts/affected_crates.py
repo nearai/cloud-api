@@ -29,7 +29,6 @@ NO_CODE = (
     re.compile(r"^\.claude/"),
     re.compile(r"^[^/]+\.md$"),
     re.compile(r"^scripts/(tests/|[^/]+\.py$)"),
-    re.compile(r"^\.github/scripts/"),
     # Other workflows; this workflow is matched by EVERYTHING first.
     re.compile(r"^\.github/workflows/"),
     re.compile(r"^\.github/(CODEOWNERS|ISSUE_TEMPLATE/|PULL_REQUEST_TEMPLATE)"),

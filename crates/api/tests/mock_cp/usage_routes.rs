@@ -4,7 +4,7 @@
 //! to the message).
 
 use crate::common::E2E_QWEN_MODEL_NAME as MODEL;
-use crate::cp::CatalogModelFixture;
+use crate::cp::{CatalogModelFixture, GrantFixture};
 use crate::stack::{Stack, StackOptions, QWEN_INPUT_COST, QWEN_OUTPUT_COST};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -130,6 +130,17 @@ pub(crate) fn cases() -> Vec<Case> {
     ]
 }
 
+/// The record is billed to the key's own organization, workspace and key.
+pub(crate) fn assert_attributed(message: &Value, grant: &GrantFixture) {
+    for (got, want) in [
+        (&message["header"]["org_id"], grant.organization_id),
+        (&message["payload"]["workspace_id"], grant.workspace_id),
+        (&message["payload"]["api_key_id"], grant.api_key_id),
+    ] {
+        assert_eq!(got, &want.to_string(), "{message}");
+    }
+}
+
 #[tokio::test]
 async fn every_metered_route_publishes_one_record_under_its_request_id() {
     let stack = stack().await;
@@ -176,12 +187,7 @@ async fn every_metered_route_publishes_one_record_under_its_request_id() {
             "{}",
             case.name
         );
-        assert_eq!(
-            message["header"]["org_id"],
-            grant.organization_id.to_string(),
-            "{}",
-            case.name
-        );
+        assert_attributed(message, &grant);
         assert_eq!(
             message["payload"]["request_id"],
             response.header("inference-id").to_str().unwrap(),
@@ -217,7 +223,7 @@ async fn every_metered_route_publishes_one_record_under_its_request_id() {
 #[tokio::test]
 async fn an_audio_transcription_publishes_one_message() {
     let stack = stack().await;
-    let (key, _) = stack.tenant("audio").await;
+    let (key, grant) = stack.tenant("audio").await;
     let response = stack
         .admitted_once(
             stack
@@ -240,6 +246,7 @@ async fn an_audio_transcription_publishes_one_message() {
     crate::request_id::assert_request_id_headers(&response);
     let messages = stack.published_exactly(1).await;
     assert_eq!(messages[0]["payload"]["product"], "audio");
+    assert_attributed(&messages[0], &grant);
     assert_eq!(
         messages[0]["payload"]["request_id"],
         response.header("inference-id").to_str().unwrap()

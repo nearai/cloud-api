@@ -1017,7 +1017,7 @@ pub async fn create_response(
         .native_service
         .selected_model(
             &body,
-            services::models::ModelCaller::Organization(api_key.organization.id.0),
+            services::models::ModelCaller::Organization(api_key.organization_id),
         )
         .await
     {
@@ -1180,12 +1180,12 @@ async fn create_legacy_response(
         match service
             .create_response_stream_with_billing(
                 request,
-                services::UserId(api_key.api_key.created_by_user_id.0),
-                api_key.api_key.id.0.clone(),
+                api_key.created_by_user_id.clone(),
+                api_key.api_key_id.clone(),
                 correlation.request_id,
-                api_key.organization.id.0,
-                api_key.workspace.id.0,
-                api_key.organization.request_priority,
+                api_key.organization_id,
+                api_key.workspace_id,
+                api_key.request_priority,
                 body_hash.hash.clone(),
                 signing_algo.clone(),
                 client_pub_key.clone(),
@@ -1209,7 +1209,7 @@ async fn create_legacy_response(
                     api_key.signature_owner(),
                     body_hash.hash.clone(),
                     Some(UsageConfirmation {
-                        organization_id: api_key.organization.id.0,
+                        organization_id: api_key.organization_id,
                         billing,
                         metrics_service: state.metrics_service.clone(),
                     }),
@@ -1248,12 +1248,12 @@ async fn create_legacy_response(
         match service
             .create_response_stream_with_billing(
                 request,
-                services::UserId(api_key.api_key.created_by_user_id.0),
-                api_key.api_key.id.0.clone(),
+                api_key.created_by_user_id.clone(),
+                api_key.api_key_id.clone(),
                 correlation.request_id,
-                api_key.organization.id.0,
-                api_key.workspace.id.0,
-                api_key.organization.request_priority,
+                api_key.organization_id,
+                api_key.workspace_id,
+                api_key.request_priority,
                 body_hash.hash.clone(),
                 signing_algo.clone(),
                 client_pub_key.clone(),
@@ -1283,7 +1283,7 @@ async fn create_legacy_response(
                     api_key.signature_owner(),
                     body_hash.hash.clone(),
                     &UsageConfirmation {
-                        organization_id: api_key.organization.id.0,
+                        organization_id: api_key.organization_id,
                         billing,
                         metrics_service: state.metrics_service.clone(),
                     },

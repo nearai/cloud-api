@@ -194,7 +194,7 @@ pub async fn rerank(
     requested_model.set(&request.model);
     debug!(
         "Rerank request: org={}, workspace={}",
-        api_key.organization.id, api_key.workspace.id.0
+        api_key.organization_id, api_key.workspace_id
     );
 
     // Extract and validate encryption headers before body validation so E2EE v4
@@ -234,7 +234,7 @@ pub async fn rerank(
         .models_service
         .get_model_by_name(
             &request.model,
-            ModelCaller::Organization(api_key.organization.id.0),
+            ModelCaller::Organization(api_key.organization_id),
         )
         .await
     {
@@ -270,7 +270,7 @@ pub async fn rerank(
             return err.into_response();
         }
     }
-    let organization_id = api_key.organization.id.0;
+    let organization_id = api_key.organization_id;
 
     // Convert API request to provider params
     let mut extra = std::collections::HashMap::new();
@@ -326,8 +326,8 @@ pub async fn rerank(
 
             // Record usage for rerank SYNCHRONOUSLY to ensure billing accuracy
             // This is critical for revenue tracking and must complete before returning response
-            let organization_id = api_key.organization.id.0;
-            let workspace_id = api_key.workspace.id.0;
+            let organization_id = api_key.organization_id;
+            let workspace_id = api_key.workspace_id;
             let token_count = response
                 .usage
                 .as_ref()

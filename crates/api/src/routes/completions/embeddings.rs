@@ -155,7 +155,7 @@ pub async fn embeddings(
 
     debug!(
         "Embeddings request: model={}, org={}, workspace={}",
-        model_name, api_key.organization.id, api_key.workspace.id.0
+        model_name, api_key.organization_id, api_key.workspace_id
     );
 
     // Resolve model to get UUID for usage tracking
@@ -163,7 +163,7 @@ pub async fn embeddings(
         .models_service
         .get_model_by_name(
             &model_name,
-            ModelCaller::Organization(api_key.organization.id.0),
+            ModelCaller::Organization(api_key.organization_id),
         )
         .await
     {
@@ -191,7 +191,7 @@ pub async fn embeddings(
         }
     };
     let model_id = model.id;
-    let organization_id = api_key.organization.id.0;
+    let organization_id = api_key.organization_id;
 
     // Extract and validate encryption headers if present
     let encryption_headers = match crate::routes::common::validate_non_chat_v4_encryption_headers(
@@ -345,7 +345,7 @@ pub async fn embeddings(
                 let token_count = billing::require_positive_units(token_count)?;
 
                 // Record usage synchronously
-                let workspace_id = api_key.workspace.id.0;
+                let workspace_id = api_key.workspace_id;
                 let api_key_id = billing::billing_api_key_id(&api_key).map_err(|r| *r)?;
 
                 let inference_id = usage_ticket.request_id();

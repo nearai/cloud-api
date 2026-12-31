@@ -134,7 +134,7 @@ pub(super) async fn bill_auto_redact_classify(
     let input_tokens = super::billing::cap_reported_tokens(
         app_state.metrics_service.as_ref(),
         auto_redact::DEFAULT_PII_MODEL,
-        api_key.organization.id.0,
+        api_key.organization_id,
         i32::try_from(classify_tokens).unwrap_or(i32::MAX),
         &super::billing::TokenAnomalyMessages {
             overflow: "auto_redact: provider returned unreasonable classify token count - capping",
@@ -167,7 +167,7 @@ pub(super) async fn bill_auto_redact_classify(
         .is_err()
     {
         tracing::error!(
-            organization_id = %api_key.organization.id.0,
+            organization_id = %api_key.organization_id,
             error_kind = "usage_publish_failed",
             "auto_redact: classify usage was not published"
         );

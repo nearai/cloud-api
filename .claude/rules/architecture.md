@@ -21,7 +21,7 @@ Most changes fit something the repo already does. Extend it rather than adding a
 
 | Need | Existing seam |
 |---|---|
-| New inference backend | implement `InferenceProvider` (`crates/inference_providers/src/lib.rs`), validated and built by `create_external_provider` in `crates/services/src/inference_provider_pool/refresh.rs`; `ProviderSource` is the closed list of backends |
+| New inference backend | implement `InferenceProvider` (`crates/inference_providers/src/lib.rs`), validated and built by `create_external_provider` in `crates/services/src/inference_provider_pool/external.rs`; `ProviderSource` is the closed list of backends |
 | New per-chunk streaming side effect (metrics, billing) | the `InterceptStream` wrapper in `crates/services/src/completions/intercept_stream.rs` |
 | New routing policy | its own module beside `crates/services/src/inference_provider_pool/context_routing.rs`, not a flag inside the pool's `failover.rs` |
 | New state with a closed set of values | a Rust enum with a strict parser |

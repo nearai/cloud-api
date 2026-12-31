@@ -21,14 +21,15 @@ pub use body_size::{
 mod chat;
 mod discovery;
 mod error_classify;
+mod external;
 mod failover;
 mod non_chat;
 mod refresh;
 mod verifier;
 pub use error_classify::scrub_python_object_reprs;
+pub use external::{Attested3pReconciler, Attested3pRow, ExternalModelsSource};
 use failover::ProviderLatencyState;
 pub use failover::{ChatRoutingHints, ProviderLatencyReporter, PREFIX_HASH_MESSAGES};
-pub use refresh::{Attested3pReconciler, Attested3pRow, ExternalModelsSource};
 
 #[cfg(test)]
 mod attestation_tests;

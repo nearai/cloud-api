@@ -97,35 +97,17 @@ pub(super) fn assert_production_logs_exclude_forbidden_expressions() {
             "crates/services/src/completions/mod.rs",
             include_str!("../../../../services/src/completions/mod.rs"),
         ),
-        (
-            "crates/services/src/inference_provider_pool/mod.rs",
-            include_str!("../../../../services/src/inference_provider_pool/mod.rs"),
-        ),
-        (
-            "crates/services/src/inference_provider_pool/error_classify.rs",
-            include_str!("../../../../services/src/inference_provider_pool/error_classify.rs"),
-        ),
-        (
-            "crates/services/src/inference_provider_pool/discovery.rs",
-            include_str!("../../../../services/src/inference_provider_pool/discovery.rs"),
-        ),
-        (
-            "crates/services/src/inference_provider_pool/refresh.rs",
-            include_str!("../../../../services/src/inference_provider_pool/refresh.rs"),
-        ),
-        (
-            "crates/services/src/inference_provider_pool/failover.rs",
-            include_str!("../../../../services/src/inference_provider_pool/failover.rs"),
-        ),
-        (
-            "crates/services/src/inference_provider_pool/chat.rs",
-            include_str!("../../../../services/src/inference_provider_pool/chat.rs"),
-        ),
-        (
-            "crates/services/src/inference_provider_pool/non_chat.rs",
-            include_str!("../../../../services/src/inference_provider_pool/non_chat.rs"),
-        ),
     ];
+    // Every non-test file of the provider pool is read from disk, so a new
+    // file is scanned, with all the rules, without being listed.
+    let pool_label = "crates/services/src/inference_provider_pool";
+    let pool_dir = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../services/src/inference_provider_pool"
+    );
+    let pool_sources = read_production_sources(std::path::Path::new(pool_dir), pool_label);
+    assert!(!pool_sources.is_empty(), "no sources in {pool_label}");
+
     let forbidden = [
         "json_data",
         "event.delta",
@@ -150,16 +132,12 @@ pub(super) fn assert_production_logs_exclude_forbidden_expressions() {
     let formatted_error_sources = [
         "crates/api/src/routes/models.rs",
         "crates/services/src/auth/mod.rs",
-        "crates/services/src/inference_provider_pool/mod.rs",
-        "crates/services/src/inference_provider_pool/error_classify.rs",
-        "crates/services/src/inference_provider_pool/discovery.rs",
-        "crates/services/src/inference_provider_pool/refresh.rs",
-        "crates/services/src/inference_provider_pool/failover.rs",
-        "crates/services/src/inference_provider_pool/chat.rs",
-        "crates/services/src/inference_provider_pool/non_chat.rs",
     ];
 
-    for (path, source) in sources {
+    let pool_sources = pool_sources
+        .iter()
+        .map(|(path, source)| (path.as_str(), source.as_str()));
+    for (path, source) in sources.into_iter().chain(pool_sources) {
         for (line, body) in logging_macro_bodies(source) {
             let code = string_literals_removed(&body);
             for expression in forbidden {
@@ -207,11 +185,37 @@ pub(super) fn assert_production_logs_exclude_forbidden_expressions() {
                 "{path}:{line} logging macro must use bounded error fields: {body}"
             );
             assert!(
-                !(formatted_error_sources.contains(&path) && logs_formatted_error_value(&body)),
+                !((formatted_error_sources.contains(&path) || path.starts_with(pool_label))
+                    && logs_formatted_error_value(&body)),
                 "{path}:{line} logging macro must log an error kind, status or length: {body}"
             );
         }
     }
+}
+
+/// Path and text of every `.rs` file under `dir`, except the files that hold
+/// only tests (`tests.rs` and `*_tests.rs`).
+fn read_production_sources(dir: &std::path::Path, label: &str) -> Vec<(String, String)> {
+    let mut sources = Vec::new();
+    for entry in std::fs::read_dir(dir).expect("read production source directory") {
+        let entry = entry.expect("production source entry");
+        let file_name = entry.file_name().into_string().expect("utf-8 file name");
+        let label = format!("{label}/{file_name}");
+        if entry
+            .file_type()
+            .expect("production source entry type")
+            .is_dir()
+        {
+            sources.extend(read_production_sources(&entry.path(), &label));
+        } else if file_name.ends_with(".rs")
+            && file_name != "tests.rs"
+            && !file_name.ends_with("_tests.rs")
+        {
+            let source = std::fs::read_to_string(entry.path()).expect("read production source");
+            sources.push((label, source));
+        }
+    }
+    sources
 }
 
 fn assert_directory_is_covered(dir: &std::path::Path, label: &str, sources: &[(&str, &str)]) {

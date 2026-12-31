@@ -14,7 +14,7 @@ use reqwest::Client;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Network/IO helpers (rotation-SNI fallback + request header prep), owned by
+/// Network/IO helpers (rotation-SNI fallback), owned by
 /// Fleet. Moved off Provider in step 4c.
 impl Fleet {
     pub(super) fn track_ephemeral_receipt(

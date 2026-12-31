@@ -4,7 +4,7 @@ use super::fleet::Fleet;
 use super::headers_errors::completion_error_kind;
 use super::response_supports_verbatim_request;
 use crate::{BackendVerifyError, CompletionError};
-use reqwest::{header::HeaderValue, Client};
+use reqwest::Client;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -28,37 +28,6 @@ impl Fleet {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .pinned_count()
-    }
-
-    /// Whether a CompletionError is a connection/transport failure (vs an
-    /// HTTP-level error from the backend).
-    pub(super) fn is_connection_error(err: &CompletionError) -> bool {
-        match err {
-            CompletionError::CompletionError(msg) => {
-                msg.contains("error sending request")
-                    || msg.contains("connection closed")
-                    || msg.contains("connection reset")
-                    || msg.contains("broken pipe")
-                    || msg.contains("does not match any attested fingerprint")
-                    || msg.contains("TLS connections blocked")
-            }
-            _ => false,
-        }
-    }
-
-    /// True for errors that guarantee the upstream never received the HTTP
-    /// request (connect failure or SPKI-fingerprint mismatch before TLS
-    /// handshake completed). Safe to clear and retry once for E2EE v4.
-    pub(super) fn is_v4_pre_execution_connect_error(err: &CompletionError) -> bool {
-        match err {
-            CompletionError::CompletionError(msg) => {
-                msg.contains("does not match any attested fingerprint")
-                    || msg.contains("TLS connections blocked")
-                    || msg.contains("tcp connect error")
-                    || msg.contains("Connection refused")
-            }
-            _ => false,
-        }
     }
 
     /// Clear an index's client so it is re-verified on next use (called on a
@@ -172,21 +141,6 @@ impl Fleet {
             }
         }
         false
-    }
-
-    /// Build base HTTP request headers (Content-Type + bearer auth).
-    pub(super) fn build_headers(&self) -> Result<reqwest::header::HeaderMap, String> {
-        let mut headers = reqwest::header::HeaderMap::new();
-        headers.insert("Content-Type", HeaderValue::from_static("application/json"));
-
-        if let Some(ref api_key) = self.config.api_key {
-            let auth_value = format!("Bearer {api_key}");
-            let header_value = HeaderValue::from_str(&auth_value)
-                .map_err(|e| format!("Invalid API key format: {e}"))?;
-            headers.insert("Authorization", header_value);
-        }
-
-        Ok(headers)
     }
 
     /// Maximum inline-verification retries when creating a verified index client.

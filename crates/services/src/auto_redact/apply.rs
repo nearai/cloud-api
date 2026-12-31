@@ -214,27 +214,25 @@ pub fn redact_one(
                 bytes.len()
             )));
         }
-        if !text.is_char_boundary(cursor)
-            || !text.is_char_boundary(span.start)
-            || !text.is_char_boundary(span.end)
-        {
+        let (Some(before), Some(original)) =
+            (text.get(cursor..span.start), text.get(span.start..span.end))
+        else {
             return Err(AutoRedactError::Internal(
                 "PII span boundary is not a UTF-8 char boundary".to_string(),
             ));
-        }
-        out.push_str(&text[cursor..span.start]);
-        let original = &text[span.start..span.end];
+        };
+        out.push_str(before);
         let dummy = map.lookup_or_mint(&span.category, original, |c| haystack.contains(c));
         out.push_str(&dummy);
         cursor = span.end;
     }
     if cursor < bytes.len() {
-        if !text.is_char_boundary(cursor) {
+        let Some(tail) = text.get(cursor..) else {
             return Err(AutoRedactError::Internal(
                 "PII span tail boundary is not a UTF-8 char boundary".to_string(),
             ));
-        }
-        out.push_str(&text[cursor..]);
+        };
+        out.push_str(tail);
     }
     Ok(out)
 }

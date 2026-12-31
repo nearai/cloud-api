@@ -10,7 +10,7 @@ fn provider_with_timeout(e: &Env, secs: i64) -> Provider {
         .with_project(Some(PROJECT.into()))
 }
 
-async fn rotate_to_unattested_cert(e: &Env) {
+fn rotate_to_unattested_cert(e: &Env) {
     *e.server.acceptor.lock().unwrap() = acceptor(&e.pki.leaf_b, &e.pki.key_b);
 }
 
@@ -18,7 +18,7 @@ async fn rotate_to_unattested_cert(e: &Env) {
 async fn connect_failure_returns_503_promptly_while_the_reverify_stalls() {
     let e = env().await;
     e.session.verify_now().await.unwrap();
-    rotate_to_unattested_cert(&e).await;
+    rotate_to_unattested_cert(&e);
     e.server.atc_stall.store(true, Ordering::SeqCst);
 
     let started = std::time::Instant::now();
@@ -377,7 +377,7 @@ async fn proxy_reread_fetch_failure_escalates_to_full_verify_and_fails_closed() 
     let e = env().await;
     e.session.verify_now().await.unwrap();
     assert_eq!(e.verifier.router_calls.load(Ordering::SeqCst), 1);
-    rotate_to_unattested_cert(&e).await;
+    rotate_to_unattested_cert(&e);
     e.session.reread_proxy().await;
     assert_eq!(
         e.verifier.router_calls.load(Ordering::SeqCst),

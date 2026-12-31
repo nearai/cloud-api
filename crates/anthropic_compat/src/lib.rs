@@ -42,7 +42,10 @@ const MODELS_ACCEPTING_SAMPLING: &[&str] = &[
 /// `model`. Matches the bare alias (`claude-sonnet-4-5`) and the dated
 /// snapshot (`claude-sonnet-4-5-20250929`), with or without a routing prefix.
 pub fn model_accepts_sampling_parameters(model: &str) -> bool {
-    let id = model.find("claude-").map_or(model, |start| &model[start..]);
+    let id = model
+        .find("claude-")
+        .and_then(|start| model.get(start..))
+        .unwrap_or(model);
     let base = match id.rsplit_once('-') {
         Some((base, date)) if date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit()) => base,
         _ => id,

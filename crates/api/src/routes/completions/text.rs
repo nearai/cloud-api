@@ -1,7 +1,10 @@
 use super::*;
 
 // Convert HTTP CompletionRequest to service CompletionRequest
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "takes the request and each identity and hash field of its caller"
+)]
 pub(super) fn convert_text_request_to_service(
     request: &CompletionRequest,
     prompt: String,
@@ -176,7 +179,6 @@ pub async fn completions(
 // client, which is incompatible with reshaping the response into text_completion
 // format. Rather than silently bypass these privacy features (sending plaintext /
 // un-redacted prompts), we reject such requests with a 400.
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn completions_inner(
     app_state: AppState,
     api_key: AuthenticatedApiKey,
@@ -616,7 +618,7 @@ pub(super) async fn completions_inner(
 
                 response_builder
                     .body(Body::from_stream(byte_stream))
-                    .unwrap()
+                    .expect("every response header is a fixed name with a valid value")
             }
             Err(domain_error) => {
                 let status_code = map_domain_error_to_status(&domain_error);
@@ -730,7 +732,9 @@ pub(super) async fn completions_inner(
                 response_builder = response_builder
                     .header("Access-Control-Expose-Headers", exposed_headers.join(", "));
 
-                response_builder.body(Body::from(body_bytes)).unwrap()
+                response_builder
+                    .body(Body::from(body_bytes))
+                    .expect("every response header is a fixed name with a valid value")
             }
             Err(domain_error) => {
                 let status_code = map_domain_error_to_status(&domain_error);

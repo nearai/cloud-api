@@ -92,7 +92,10 @@ pub trait AttestationServiceTrait: Send + Sync {
     ///
     /// `caller`: who asks. A `model` the caller may not use is reported as
     /// `UnknownModel`, like a name that does not exist.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument is one query parameter of the attestation report"
+    )]
     async fn get_attestation_report(
         &self,
         model: Option<String>,

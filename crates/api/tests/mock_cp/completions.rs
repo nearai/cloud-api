@@ -345,7 +345,7 @@ async fn pq_backend(metered: bool) -> PqBackend {
             hash.update(vec![0x22; profile.signing_size]);
             hash.update((model.len() as u32).to_be_bytes());
             hash.update(model.as_bytes());
-            format!("{}{}", &profile.pin[..2], hex::encode(hash.finalize()))
+            format!("{:.2}{}", profile.pin, hex::encode(hash.finalize()))
         } else {
             profile.pin.clone()
         };

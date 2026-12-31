@@ -30,7 +30,6 @@ async fn interrupted_reasoning_and_custom_arguments_keep_the_original_failure() 
             key,
             request.clone(),
         )
-        .await
         .unwrap();
     let response_id = ResponseServiceImpl::extract_response_uuid(&response).unwrap();
     let mut ctx = ResponseStreamContext::new(
@@ -109,7 +108,7 @@ async fn interrupted_reasoning_and_custom_arguments_keep_the_original_failure() 
         .expect("original provider failure");
     assert_eq!(error.http_status_code(), 429);
     response.output = ResponseServiceImpl::select_output_items(
-        items.list_by_response(response_id).await.unwrap(),
+        items.list_by_response(response_id).unwrap(),
         &HashSet::new(),
     );
     assert_eq!(response.output.len(), 1);
@@ -171,7 +170,6 @@ async fn completion_rounds_record_billing_identity_and_detect_missing_usage() {
             key,
             request.clone(),
         )
-        .await
         .unwrap();
     let mut ctx = ResponseStreamContext::new(
         ResponseServiceImpl::extract_response_uuid(&response).unwrap(),
@@ -297,7 +295,6 @@ async fn failed_response_keeps_identity_sequence_partial_output_and_usage() {
                 api_key,
                 serde_json::from_value(serde_json::json!({"model": "test"})).unwrap(),
             )
-            .await
             .unwrap();
         let mut ctx = ResponseStreamContext::new(
             ResponseServiceImpl::extract_response_uuid(&response).unwrap(),

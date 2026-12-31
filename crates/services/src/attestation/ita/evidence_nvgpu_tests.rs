@@ -206,7 +206,7 @@ fn rewraps_crlf_and_wide_lines_to_canonical_pem() -> TestResult {
         let encoded = STANDARD.encode(der);
         for chunk_start in (0..encoded.len()).step_by(76) {
             let chunk_end = (chunk_start + 76).min(encoded.len());
-            pem.push_str(&encoded[chunk_start..chunk_end]);
+            pem.push_str(encoded.get(chunk_start..chunk_end).unwrap());
             pem.push_str("\r\n");
         }
         pem.push_str("-----END CERTIFICATE-----\r\n");

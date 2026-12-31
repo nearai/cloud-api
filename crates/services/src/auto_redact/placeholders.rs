@@ -165,8 +165,11 @@ impl RedactionMap {
 /// only. Uses `serde_json::to_string` then strips the outer quotes.
 fn json_escape_inner(s: &str) -> String {
     match serde_json::to_string(s) {
-        Ok(quoted) if quoted.len() >= 2 => quoted[1..quoted.len() - 1].to_string(),
-        _ => s.to_string(),
+        Ok(quoted) => quoted
+            .strip_prefix('"')
+            .and_then(|body| body.strip_suffix('"'))
+            .map_or_else(|| s.to_string(), str::to_string),
+        Err(_) => s.to_string(),
     }
 }
 

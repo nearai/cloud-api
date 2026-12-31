@@ -58,7 +58,10 @@ impl ResponseServiceImpl {
     /// Start a typed stateless response and return its event stream with the
     /// request's billing correlation. The correlation identifies the usage row
     /// the completion layer records for each inference round.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "takes the request and each identity field of its caller"
+    )]
     pub async fn create_response_stream_with_billing(
         &self,
         request: models::CreateResponseRequest,
@@ -143,7 +146,6 @@ impl ResponseServiceImpl {
                 api_key_uuid,
                 request.clone(),
             )
-            .await
             .map_err(|_| {
                 errors::ResponseError::InternalError("Failed to create response".to_string())
             })?;
@@ -478,7 +480,6 @@ impl ResponseServiceImpl {
                 };
                 if response_items_repository
                     .create(ctx.response_id.clone(), ctx.api_key_id, partial)
-                    .await
                     .is_err()
                 {
                     // Retention must not replace the provider's original error.
@@ -593,9 +594,8 @@ impl ResponseServiceImpl {
 
         // CRITICAL: Store to database FIRST before emitting events
         // This ensures the message is persisted even if client disconnected and emit calls fail
-        if let Err(e) = response_items_repository
-            .create(ctx.response_id.clone(), ctx.api_key_id, item.clone())
-            .await
+        if let Err(e) =
+            response_items_repository.create(ctx.response_id.clone(), ctx.api_key_id, item.clone())
         {
             tracing::warn!("Failed to store message item: {}", e);
         }
@@ -670,7 +670,7 @@ impl ResponseServiceImpl {
                 .emit_created(&mut ctx, initial_response.clone())
                 .await?;
 
-            let messages = Self::build_stateless_messages(&context.request).await?;
+            let messages = Self::build_stateless_messages(&context.request)?;
 
             // Store request input as response items and keep the IDs created for
             // this request. Input may contain historical assistant messages, so
@@ -683,8 +683,7 @@ impl ResponseServiceImpl {
                     input,
                     &context.request.model,
                     context.request.metadata.as_ref(),
-                )
-                .await?
+                )?
             } else {
                 HashSet::new()
             };
@@ -744,7 +743,6 @@ impl ResponseServiceImpl {
             let response_items = context
                 .response_items_repository
                 .list_by_response(ctx.response_id.clone())
-                .await
                 .map_err(|e| {
                     errors::ResponseError::InternalError(format!(
                         "Failed to load response items: {e}"
@@ -782,7 +780,6 @@ impl ResponseServiceImpl {
                     final_response.status.clone(),
                     Some(usage_json),
                 )
-                .await
                 .is_err()
             {
                 tracing::warn!("Failed to update response with usage");
@@ -812,7 +809,6 @@ impl ResponseServiceImpl {
                 if let Ok(items) = context
                     .response_items_repository
                     .list_by_response(ctx.response_id.clone())
-                    .await
                 {
                     failed_response.output = Self::select_output_items(items, &input_item_ids);
                 }
@@ -826,7 +822,6 @@ impl ResponseServiceImpl {
                     models::ResponseStatus::Failed,
                     serde_json::to_value(ctx.usage_tracker.snapshot()).ok(),
                 )
-                .await
                 .is_err()
             {
                 tracing::warn!("Failed to update failed response with usage");
@@ -877,7 +872,6 @@ impl ResponseServiceImpl {
     }
 
     /// Execute exactly one Chat Completions request for the typed Responses adapter.
-    #[allow(clippy::too_many_arguments)]
     async fn run_completion_once(
         ctx: &mut crate::responses::service_helpers::ResponseStreamContext,
         emitter: &mut crate::responses::service_helpers::EventEmitter,
@@ -1029,7 +1023,6 @@ impl ResponseServiceImpl {
 
             let function_call = response_items_repository
                 .create(ctx.response_id.clone(), ctx.api_key_id, function_call)
-                .await
                 .map_err(|e| {
                     errors::ResponseError::InternalError(format!(
                         "Failed to store client-managed function call: {e}"
@@ -1116,7 +1109,7 @@ impl ResponseServiceImpl {
     /// Store request input as response items and return the IDs that originated
     /// from the client. The IDs are kept only for this request and ensure that
     /// historical assistant messages are never returned as new output.
-    async fn store_input_as_response_items(
+    fn store_input_as_response_items(
         response_items_repository: &Arc<transient::TransientResponseItemsRepository>,
         response_id: models::ResponseId,
         api_key_id: uuid::Uuid,
@@ -1149,7 +1142,6 @@ impl ResponseServiceImpl {
 
                 let stored_item = response_items_repository
                     .create(response_id.clone(), api_key_id, message_item)
-                    .await
                     .map_err(|e| {
                         errors::ResponseError::InternalError(format!(
                             "Failed to store user input: {e}"
@@ -1200,7 +1192,6 @@ impl ResponseServiceImpl {
                             };
                             let stored_item = response_items_repository
                                 .create(response_id.clone(), api_key_id, fco_item)
-                                .await
                                 .map_err(|e| {
                                     errors::ResponseError::InternalError(format!(
                                         "Failed to store function call output: {e}"
@@ -1270,7 +1261,6 @@ impl ResponseServiceImpl {
 
                     let stored_item = response_items_repository
                         .create(response_id.clone(), api_key_id, message_item)
-                        .await
                         .map_err(|e| {
                             errors::ResponseError::InternalError(format!(
                                 "Failed to store user input item: {e}"
@@ -1436,7 +1426,7 @@ impl ResponseServiceImpl {
     /// Stateless Responses clients carry any prior messages in `input`; this
     /// path deliberately does not resolve a conversation, a prior response, or
     /// a stored file.
-    async fn build_stateless_messages(
+    fn build_stateless_messages(
         request: &models::CreateResponseRequest,
     ) -> Result<Vec<crate::completions::ports::CompletionMessage>, errors::ResponseError> {
         use crate::completions::ports::CompletionMessage;
@@ -1942,7 +1932,6 @@ mod tests {
                     api_key_id,
                     request.clone(),
                 )
-                .await
                 .unwrap();
             let response_id = ResponseServiceImpl::extract_response_uuid(&response).unwrap();
             let mut ctx = ResponseStreamContext::new(
@@ -2018,7 +2007,7 @@ mod tests {
             .unwrap();
             drop(emitter);
             let events: Vec<_> = rx.collect().await;
-            let stored = items.list_by_response(response_id).await.unwrap();
+            let stored = items.list_by_response(response_id).unwrap();
             let function_start = if preamble.is_empty() { 1 } else { 2 };
             assert_eq!(stored.len(), function_start + 2);
             assert_eq!(ctx.output_item_index, stored.len());
@@ -2151,7 +2140,6 @@ mod tests {
         };
         let response = response_repository
             .create(workspace_id, api_key_id, request)
-            .await
             .unwrap();
         let response_id = ResponseServiceImpl::extract_response_uuid(&response).unwrap();
 
@@ -2168,7 +2156,6 @@ mod tests {
             "test-model",
             None,
         )
-        .await
         .unwrap();
 
         let generated_item_id = format!("msg_{}", Uuid::new_v4().simple());
@@ -2193,12 +2180,10 @@ mod tests {
                     metadata: None,
                 },
             )
-            .await
             .unwrap();
 
         let response_items = response_items_repository
             .list_by_response(response_id)
-            .await
             .unwrap();
         let output_items =
             ResponseServiceImpl::select_output_items(response_items, &input_item_ids);
@@ -3260,12 +3245,10 @@ mod tests {
         serde_json::from_value(value).unwrap()
     }
 
-    async fn stateless_messages(
+    fn stateless_messages(
         request: &models::CreateResponseRequest,
     ) -> Vec<crate::completions::ports::CompletionMessage> {
-        ResponseServiceImpl::build_stateless_messages(request)
-            .await
-            .unwrap()
+        ResponseServiceImpl::build_stateless_messages(request).unwrap()
     }
 
     fn message_shape(
@@ -3282,7 +3265,7 @@ mod tests {
         let request = stateless_request(serde_json::json!({
             "model": "test", "store": false, "input": "Bonjour"
         }));
-        let messages = stateless_messages(&request).await;
+        let messages = stateless_messages(&request);
         assert_eq!(
             message_shape(&messages),
             vec![
@@ -3306,7 +3289,7 @@ mod tests {
             "model": "test", "store": false, "input": "Hi",
             "tools": [{"type": "function", "name": WEB_SEARCH_TOOL_NAME}]
         }));
-        let messages = stateless_messages(&request).await;
+        let messages = stateless_messages(&request);
         assert_eq!(
             messages[0].content,
             serde_json::json!(ResponseServiceImpl::STATELESS_LANGUAGE_INSTRUCTION)
@@ -3320,7 +3303,7 @@ mod tests {
             "model": "test", "store": false, "input": "Hello",
             "instructions": instructions
         }));
-        let messages = stateless_messages(&request).await;
+        let messages = stateless_messages(&request);
         assert_eq!(
             message_shape(&messages),
             vec![

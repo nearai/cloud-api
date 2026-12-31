@@ -828,7 +828,10 @@ pub async fn image_edits(
 /// signature write drops only the wait, and the usage of a finished inference is still
 /// recorded once, with the retry budget of [`record_usage_before_response`]. The task carries
 /// the caller's key, the request's id and its tracing context.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the spawned task owns every input of the signature and the usage record"
+)]
 async fn sign_and_record_usage(
     attestation_service: Arc<dyn services::attestation::ports::AttestationServiceTrait>,
     owner: services::attestation::SignatureOwner,

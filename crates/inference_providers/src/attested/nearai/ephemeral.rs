@@ -668,7 +668,7 @@ mod tests {
                 .mount(&backend)
                 .await;
 
-            let stale = format!("{}{}", &key[..2], "00".repeat(64));
+            let stale = format!("{:.2}{}", key, "00".repeat(64));
             assert!(!provider
                 .fleet
                 .resolve_ephemeral_route(model, &stale)

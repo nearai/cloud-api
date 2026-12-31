@@ -68,3 +68,6 @@ ed25519-dalek = "3.0"
 rcgen = "0.14"
 tokio-rustls = "0.26"
 webpki-roots = "1"
+
+[lints]
+workspace = true

@@ -231,7 +231,7 @@ impl Breaker {
     }
 
     pub fn state(&self) -> BreakerState {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         Self::state_of(&inner, Instant::now())
     }
 
@@ -245,7 +245,7 @@ impl Breaker {
 
     /// Whether a call may go out now; a half-open breaker admits one probe.
     fn try_acquire(&self) -> Result<Ticket, ()> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         match Self::state_of(&inner, Instant::now()) {
             BreakerState::Closed => Ok(Ticket {
                 probe: false,
@@ -270,7 +270,7 @@ impl Breaker {
     /// ignored, so a late success cannot close a breaker that opened after it
     /// started.
     fn record(&self, ticket: Ticket, success: bool) -> Option<BreakerState> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         let before = Self::state_of(&inner, now);
         if ticket.probe {
@@ -426,7 +426,10 @@ impl CpClient {
 
     /// [`Self::send`] with the request deadline set by the caller instead of
     /// the configured read or write timeout.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument is a separate part of one platform request"
+    )]
     pub async fn send_with_deadline(
         &self,
         call: CallType,
@@ -479,7 +482,10 @@ impl CpClient {
             .await
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument is a separate part of one platform request"
+    )]
     async fn send_contract_judged(
         &self,
         call: CallType,
@@ -518,7 +524,10 @@ impl CpClient {
         result
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument is a separate part of one platform request"
+    )]
     async fn send_inner(
         &self,
         call: CallType,
@@ -544,7 +553,10 @@ impl CpClient {
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument is a separate part of one platform request"
+    )]
     async fn send_judged(
         &self,
         call: CallType,

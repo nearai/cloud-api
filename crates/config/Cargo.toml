@@ -23,3 +23,6 @@ tempfile = "3.27"
 
 [package.metadata.cargo-machete]
 ignored = ["reqwest"]
+
+[lints]
+workspace = true

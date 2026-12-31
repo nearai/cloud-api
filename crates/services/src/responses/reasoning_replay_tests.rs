@@ -96,7 +96,6 @@ async fn replayed_reasoning_is_context_only_and_never_new_output() {
     let request = serde_json::from_value(json!({"model":"test", "store":false})).unwrap();
     let response = responses
         .create(crate::workspace::WorkspaceId(Uuid::new_v4()), key, request)
-        .await
         .unwrap();
     let response_id = ResponseServiceImpl::extract_response_uuid(&response).unwrap();
     let input = serde_json::from_value(json!([
@@ -110,12 +109,7 @@ async fn replayed_reasoning_is_context_only_and_never_new_output() {
         "test",
         None,
     )
-    .await
     .unwrap();
     assert!(stored.is_empty());
-    assert!(items
-        .list_by_response(response_id)
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(items.list_by_response(response_id).unwrap().is_empty());
 }

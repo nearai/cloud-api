@@ -1,4 +1,6 @@
-use crate::models::*;
+use crate::models::{
+    ChatCompletionRequest, ErrorResponse, MessageAudioUrl, MessageContent, MessageContentPart,
+};
 use inference_providers::{ChatCompletionParams, ChatMessage, MessageRole, StreamOptions};
 use services::completions::CompletionError;
 

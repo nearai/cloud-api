@@ -4,7 +4,11 @@ use super::{
     ports::AttestationRepository, signature_recovery::Settled, AttestationError,
     AttestationService, ChatSignature, SignatureKind, SignatureLookupResult, SignatureOwner,
 };
-use crate::metrics::consts::*;
+use crate::metrics::consts::{
+    get_environment, METRIC_VERIFICATION_DURATION, METRIC_VERIFICATION_FAILURE,
+    METRIC_VERIFICATION_SUCCESS, REASON_INFERENCE_ERROR, REASON_REPOSITORY_ERROR, TAG_ENVIRONMENT,
+    TAG_REASON,
+};
 
 /// Upper bound on signature finalization at end-of-stream. The client is
 /// still waiting for the held-back `[DONE]` while this runs, so it must be

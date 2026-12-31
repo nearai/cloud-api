@@ -1,3 +1,8 @@
+use super::chat_stream::{
+    chat_stream_continuous_usage_requested, chat_stream_has_non_text_modalities,
+    completion_stream_error_openai_type, prepare_chat_stream_chunk_for_client,
+    prepare_chat_stream_chunk_for_client_with_state,
+};
 use super::*;
 
 #[test]

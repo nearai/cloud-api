@@ -16,7 +16,19 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 // Create a new stream that intercepts messages, but passes the original ones through
-use crate::metrics::{consts::*, MetricsServiceTrait};
+use crate::metrics::{
+    consts::{
+        get_environment, ERROR_TYPE_INFERENCE_ERROR, ERROR_TYPE_INTERNAL_ERROR,
+        ERROR_TYPE_INVALID_MODEL, ERROR_TYPE_INVALID_PARAMS, ERROR_TYPE_RATE_LIMIT,
+        ERROR_TYPE_SERVICE_OVERLOADED, METRIC_CACHE_HIT_RATE, METRIC_LATENCY_BACKEND,
+        METRIC_LATENCY_DECODING_TIME, METRIC_LATENCY_QUEUE_TIME,
+        METRIC_LATENCY_STREAMING_TTFT_BY_INPUT, METRIC_LATENCY_STREAMING_TTFT_TOTAL_BY_INPUT,
+        METRIC_LATENCY_TOTAL, METRIC_LATENCY_TTFT, METRIC_LATENCY_TTFT_TOTAL, METRIC_REQUEST_COUNT,
+        METRIC_REQUEST_ERRORS, METRIC_TOKENS_CACHED, METRIC_TOKENS_INPUT, METRIC_TOKENS_OUTPUT,
+        METRIC_TOKENS_PER_SECOND, TAG_ENVIRONMENT, TAG_ERROR_TYPE, TAG_INPUT_BUCKET, TAG_MODEL,
+    },
+    MetricsServiceTrait,
+};
 use futures_util::{Future, Stream};
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -1852,7 +1864,7 @@ impl CompletionServiceImpl {
     /// The concurrency slot of a request. Admission enforces the organization's concurrency
     /// (`concurrency_limited`), so nothing is counted or refused here: the slot is a private
     /// counter its guard releases. The slot plumbing goes with dispatch from the route.
-    async fn try_acquire_concurrent_slot(
+    fn try_acquire_concurrent_slot(
         &self,
         _organization_id: Uuid,
         _model_id: Uuid,
@@ -1861,9 +1873,11 @@ impl CompletionServiceImpl {
         Ok(Arc::new(AtomicU32::new(1)))
     }
 
-    // CLIPPY-ALLOW: InterceptStream construction needs the full tracing, billing, timing, and concurrency context at one ownership boundary.
-    #[allow(clippy::too_many_arguments)]
-    async fn handle_stream_with_context(
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "InterceptStream construction needs the full tracing, billing, timing and concurrency context at one ownership boundary"
+    )]
+    fn handle_stream_with_context(
         &self,
         llm_stream: StreamingResult,
         request_id: Uuid,
@@ -1958,7 +1972,6 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
         model_name: &str,
     ) -> Result<ports::ConcurrentRequestGuard, ports::CompletionError> {
         self.try_acquire_concurrent_slot(organization_id, model_id, model_name)
-            .await
             .map(ports::ConcurrentRequestGuard::new)
     }
 
@@ -2084,9 +2097,8 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
             chat_params.raw_body = None;
         }
 
-        let counter = self
-            .try_acquire_concurrent_slot(organization_id, model.id, canonical_name)
-            .await?;
+        let counter =
+            self.try_acquire_concurrent_slot(organization_id, model.id, canonical_name)?;
 
         // RAII guard protects against panics during stream creation.
         // On success, disarm and transfer counter ownership to InterceptStream.
@@ -2159,30 +2171,28 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
 
         // Create the completion event stream with usage tracking
         // Use model UUID for usage tracking, model name for low-cardinality metrics
-        let event_stream = self
-            .handle_stream_with_context(
-                llm_stream,
-                request_id,
-                organization_id,
-                workspace_id,
-                api_key_id,
-                model.id,
-                model.model_name.clone(),
-                inference_type,
-                service_start_time,
-                provider_start_time,
-                estimated_input_tokens,
-                counter,
-                usage_ticket,
-                model.attestation_supported,
-                !request.skip_provider_chat_signature,
-                provider_attribution,
-                cache_write_cost_per_token,
-                requested_service_tier,
-                Some(latency_reporter),
-                is_e2ee_v4,
-            )
-            .await;
+        let event_stream = self.handle_stream_with_context(
+            llm_stream,
+            request_id,
+            organization_id,
+            workspace_id,
+            api_key_id,
+            model.id,
+            model.model_name.clone(),
+            inference_type,
+            service_start_time,
+            provider_start_time,
+            estimated_input_tokens,
+            counter,
+            usage_ticket,
+            model.attestation_supported,
+            !request.skip_provider_chat_signature,
+            provider_attribution,
+            cache_write_cost_per_token,
+            requested_service_tier,
+            Some(latency_reporter),
+            is_e2ee_v4,
+        );
 
         Ok(event_stream)
     }
@@ -2305,9 +2315,8 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
         }
 
         let organization_id = request.organization_id;
-        let counter = self
-            .try_acquire_concurrent_slot(organization_id, model.id, canonical_name)
-            .await?;
+        let counter =
+            self.try_acquire_concurrent_slot(organization_id, model.id, canonical_name)?;
 
         // RAII guard ensures slot is released on drop (panic, error, or success)
         let _guard = ConcurrentSlotGuard::new(counter);
@@ -2561,9 +2570,7 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
         request_hash: String,
     ) -> Result<inference_providers::AudioTranscriptionResponse, ports::CompletionError> {
         // Acquire concurrent request slot to enforce organization limits
-        let counter = self
-            .try_acquire_concurrent_slot(organization_id, model_id, model_name)
-            .await?;
+        let counter = self.try_acquire_concurrent_slot(organization_id, model_id, model_name)?;
 
         // RAII guard ensures slot is released on drop (panic, error, or success)
         let _guard = ConcurrentSlotGuard::new(counter);
@@ -2632,9 +2639,7 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
         params: inference_providers::RerankParams,
     ) -> Result<inference_providers::RerankResponse, ports::CompletionError> {
         // Acquire concurrent request slot to enforce organization limits
-        let counter = self
-            .try_acquire_concurrent_slot(organization_id, model_id, model_name)
-            .await?;
+        let counter = self.try_acquire_concurrent_slot(organization_id, model_id, model_name)?;
 
         // Create RAII guard to ensure slot is released on drop (panic, error, or success)
         let _guard = ConcurrentSlotGuard::new(counter);
@@ -2693,9 +2698,7 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
         body: bytes::Bytes,
         extra: std::collections::HashMap<String, serde_json::Value>,
     ) -> Result<bytes::Bytes, ports::CompletionError> {
-        let counter = self
-            .try_acquire_concurrent_slot(organization_id, model_id, model_name)
-            .await?;
+        let counter = self.try_acquire_concurrent_slot(organization_id, model_id, model_name)?;
         let _guard = ConcurrentSlotGuard::new(counter);
 
         self.inference_provider_pool
@@ -2753,9 +2756,7 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
         body: bytes::Bytes,
         extra: std::collections::HashMap<String, serde_json::Value>,
     ) -> Result<bytes::Bytes, ports::CompletionError> {
-        let counter = self
-            .try_acquire_concurrent_slot(organization_id, model_id, model_name)
-            .await?;
+        let counter = self.try_acquire_concurrent_slot(organization_id, model_id, model_name)?;
         let _guard = ConcurrentSlotGuard::new(counter);
 
         self.inference_provider_pool
@@ -2812,9 +2813,7 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
         params: inference_providers::ScoreParams,
     ) -> Result<inference_providers::ScoreResponse, ports::CompletionError> {
         // Acquire concurrent request slot to enforce organization limits
-        let counter = self
-            .try_acquire_concurrent_slot(organization_id, model_id, model_name)
-            .await?;
+        let counter = self.try_acquire_concurrent_slot(organization_id, model_id, model_name)?;
 
         // Create RAII guard to ensure slot is released on drop (panic, error, or success)
         let _guard = ConcurrentSlotGuard::new(counter);

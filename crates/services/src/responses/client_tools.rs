@@ -38,7 +38,7 @@ impl Tool {
         }
         let identity = json!([self.namespace, self.name, self.custom.is_some()]);
         let digest = hex::encode(Sha256::digest(identity.to_string().as_bytes()));
-        format!("nearai_tool_{}", &digest[..32])
+        format!("nearai_tool_{digest:.32}")
     }
 
     fn custom_input(&self, arguments: &str) -> Result<String, String> {

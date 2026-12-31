@@ -87,10 +87,7 @@ pub(crate) fn parse_content_part(item: &serde_json::Value) -> Option<ContentPart
 pub fn parse_image_url(url: &str) -> ContentPart {
     if let Some(rest) = url.strip_prefix("data:") {
         // rest = "[media_type][;base64],<payload>"  (media_type / params optional)
-        if let Some(comma) = rest.find(',') {
-            let meta = &rest[..comma];
-            let payload = &rest[comma + 1..];
-
+        if let Some((meta, payload)) = rest.split_once(',') {
             let is_base64 = meta
                 .split(';')
                 .any(|p| p.trim().eq_ignore_ascii_case("base64"));

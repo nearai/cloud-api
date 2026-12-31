@@ -472,8 +472,14 @@ async fn assert_relay_refused(transport: Transport, genuine_already_pinned: bool
 
     let err = channel_binding_error(verifier.create_verified_client(&relay.base_url).await);
     assert!(err.contains("TLS channel binding mismatch"), "{err}");
-    assert!(err.contains(&pki.relay.fingerprint[..16]), "{err}");
-    assert!(err.contains(&pki.genuine.fingerprint[..16]), "{err}");
+    assert!(
+        err.contains(pki.relay.fingerprint.get(..16).unwrap()),
+        "{err}"
+    );
+    assert!(
+        err.contains(pki.genuine.fingerprint.get(..16).unwrap()),
+        "{err}"
+    );
 
     let c = &relay.counters;
     assert_eq!(count(&c.attestation_requests), 1);
@@ -936,8 +942,8 @@ async fn channel_check_uses_the_verified_fingerprint() {
 async fn shifted_report_data_bytes_fail_the_channel_check() {
     let pki = pki();
     let genuine = &pki.genuine.fingerprint;
-    let shifted_address = format!("{SIGNING_ADDRESS}{}", &genuine[..16]);
-    let shifted_fingerprint = &genuine[16..];
+    let shifted_address = format!("{SIGNING_ADDRESS}{}", genuine.get(..16).unwrap());
+    let shifted_fingerprint = genuine.get(16..).unwrap();
     let relay = start_backend_with(
         &pki.relay,
         Transport::TlsH2,

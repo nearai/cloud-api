@@ -400,7 +400,11 @@ mod tests {
         let (known, unknown) = cases.split_at(5);
         for body in known {
             let estimate = body_requirement(body);
-            assert!(estimate > threshold, "{}", &body.to_string()[..60]);
+            assert!(
+                estimate > threshold,
+                "{}",
+                body.to_string().chars().take(60).collect::<String>()
+            );
             assert!(
                 estimate.abs_diff(reference) <= 10,
                 "{estimate} vs {reference}"

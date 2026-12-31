@@ -15,3 +15,22 @@ description = "NEAR AI Cloud API"
 # Remove when an upstream release supports clients without the affected tree.
 [patch.crates-io]
 dstack-sdk = { path = "vendor/dstack-sdk" }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+todo = "warn"
+unimplemented = "warn"
+dbg_macro = "warn"
+print_stdout = "warn"
+print_stderr = "warn"
+mem_forget = "warn"
+large_stack_arrays = "warn"
+exit = "warn"
+panic = "warn"
+unused_async = "warn"
+wildcard_imports = "warn"
+string_slice = "warn"
+unwrap_used = "warn"
+allow_attributes_without_reason = "warn"

@@ -61,7 +61,10 @@ fn service_error(error: CompletionError) -> AnthropicRouteError {
     AnthropicRouteError::new(status, kind, message)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "takes the parsed request context the route already holds"
+)]
 pub(super) async fn respond(
     state: &AppState,
     key: &AuthenticatedApiKey,

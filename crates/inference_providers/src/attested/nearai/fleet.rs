@@ -278,7 +278,10 @@ fn encode_verbatim_support(supported: bool) -> u8 {
 }
 
 impl Fleet {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument is a separately built part of the fleet"
+    )]
     pub(super) fn new(
         rotation_parts: Option<rotation::UrlParts>,
         prefix_router: Arc<PrefixRouter>,
@@ -694,9 +697,8 @@ impl Fleet {
     ///
     /// The streaming hot path measures TTFT lazily via the `TtftProbe` stream
     /// wrapper (which updates the EMA through `update_ema` without `&Fleet`), so
-    /// this synchronous helper is currently used only by the unit tests that
-    /// seed per-index latencies; it stays as the canonical record entry point.
-    #[allow(dead_code)]
+    /// only the unit tests use this, to seed per-index latencies.
+    #[cfg(test)]
     pub(super) fn record_ttft(&self, index: usize, ttft_ms: f64) {
         if ttft_ms <= 0.0 {
             return;

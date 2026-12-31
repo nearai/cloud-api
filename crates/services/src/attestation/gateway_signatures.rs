@@ -3,7 +3,10 @@ use k256::ecdsa::{RecoveryId, Signature as EcdsaSignature};
 use sha3::{Digest, Keccak256};
 
 use super::{AttestationError, AttestationService, ChatSignature, SignatureKind, SignatureOwner};
-use crate::metrics::consts::*;
+use crate::metrics::consts::{
+    get_environment, METRIC_SIGNATURE_CREATION_DURATION, METRIC_SIGNATURE_CREATION_SUCCESS,
+    TAG_ENVIRONMENT,
+};
 
 impl AttestationService {
     pub(in crate::attestation) async fn store_gateway_signature(

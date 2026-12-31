@@ -33,12 +33,15 @@ use tokio::sync::{Mutex, RwLock};
 fn detect_simple_pii_spans(text: &str) -> Vec<serde_json::Value> {
     use std::sync::LazyLock;
     static EMAIL_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b").unwrap()
+        regex::Regex::new(r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b")
+            .expect("the literal pattern is valid")
     });
-    static SSN_RE: LazyLock<regex::Regex> =
-        LazyLock::new(|| regex::Regex::new(r"\b\d{3}-\d{2}-\d{4}\b").unwrap());
-    static PHONE_RE: LazyLock<regex::Regex> =
-        LazyLock::new(|| regex::Regex::new(r"\+?\d[\d\-\s]{7,}\d").unwrap());
+    static SSN_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"\b\d{3}-\d{2}-\d{4}\b").expect("the literal pattern is valid")
+    });
+    static PHONE_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"\+?\d[\d\-\s]{7,}\d").expect("the literal pattern is valid")
+    });
 
     let mut out: Vec<serde_json::Value> = Vec::new();
     for m in EMAIL_RE.find_iter(text) {
@@ -197,10 +200,11 @@ impl RequestMatcher {
         use regex::Regex;
         // Match ISO 8601 format: 2025-12-02T21:59:30.374311+00:00
         // Also match the human-readable part: (Tuesday, December 02, 2025 at 21:59:30 UTC)
-        let iso_regex =
-            Regex::new(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+\+\d{2}:\d{2}").unwrap();
+        let iso_regex = Regex::new(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+\+\d{2}:\d{2}")
+            .expect("the literal pattern is valid");
         let human_regex =
-            Regex::new(r"\([A-Za-z]+, [A-Za-z]+ \d{2}, \d{4} at \d{2}:\d{2}:\d{2} UTC\)").unwrap();
+            Regex::new(r"\([A-Za-z]+, [A-Za-z]+ \d{2}, \d{4} at \d{2}:\d{2}:\d{2} UTC\)")
+                .expect("the literal pattern is valid");
 
         let text = iso_regex.replace_all(text, "[TIME]").to_string();
         let text = human_regex.replace_all(&text, "[TIME]").to_string();
@@ -926,7 +930,13 @@ impl MockProvider {
     pub fn new_connection_fetches(&self) -> Vec<(String, u64)> {
         self.signature_script
             .as_ref()
-            .map(|script| script.new_connection_fetches.lock().unwrap().clone())
+            .map(|script| {
+                script
+                    .new_connection_fetches
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+            })
             .unwrap_or_default()
     }
 
@@ -1518,7 +1528,7 @@ impl MockProvider {
     fn current_timestamp(&self) -> i64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .unwrap()
+            .expect("the clock is after 1970")
             .as_secs() as i64
     }
 
@@ -1939,7 +1949,7 @@ impl crate::InferenceProvider for MockProvider {
 
         // Convert chunks to SSE stream
         let stream = stream::iter(chunks.into_iter().map(move |chunk| {
-            let json_str = serde_json::to_string(&chunk).unwrap();
+            let json_str = serde_json::to_string(&chunk).expect("a chunk serializes to JSON");
             let raw_bytes = Bytes::from(format!("data: {json_str}\n\n"));
             Ok(SSEEvent {
                 raw_bytes,
@@ -2110,7 +2120,7 @@ impl crate::InferenceProvider for MockProvider {
             b.relevance_score
                 .as_number()
                 .partial_cmp(&a.relevance_score.as_number())
-                .unwrap()
+                .expect("mock scores are finite")
         });
 
         let total_tokens = if self.config.lock().await.report_zero_usage {
@@ -2300,7 +2310,7 @@ impl crate::InferenceProvider for MockProvider {
                         script
                             .new_connection_fetches
                             .lock()
-                            .unwrap()
+                            .unwrap_or_else(|e| e.into_inner())
                             .push((algo.to_string(), backend_index));
                         let fetch = async {
                             match script.fail(script.new_connection.get(algo)).await {

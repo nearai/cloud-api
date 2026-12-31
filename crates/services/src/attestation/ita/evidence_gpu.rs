@@ -132,15 +132,11 @@ fn normalize_certificate_chain(
     let mut canonical = String::new();
     let mut found_certificate = false;
     let mut rest: &str = &text;
-    while let Some(begin) = rest.find(PEM_CERTIFICATE_BEGIN) {
-        let after_begin = &rest[begin + PEM_CERTIFICATE_BEGIN.len()..];
-        let Some(end) = after_begin.find(PEM_CERTIFICATE_END) else {
+    while let Some((_, after_begin)) = rest.split_once(PEM_CERTIFICATE_BEGIN) {
+        let Some((block, after_end)) = after_begin.split_once(PEM_CERTIFICATE_END) else {
             return Err(ItaEvidenceError::InvalidPemChain { field });
         };
-        let payload: String = after_begin[..end]
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .collect();
+        let payload: String = block.chars().filter(|c| !c.is_whitespace()).collect();
         let der = STANDARD
             .decode(&payload)
             .map_err(|source| ItaEvidenceError::InvalidBase64 { field, source })?;
@@ -150,17 +146,19 @@ fn normalize_certificate_chain(
         canonical.push_str(PEM_CERTIFICATE_BEGIN);
         canonical.push('\n');
         let encoded = STANDARD.encode(der);
-        let mut offset = 0;
-        while offset < encoded.len() {
-            let line_end = (offset + PEM_LINE_WIDTH).min(encoded.len());
-            canonical.push_str(&encoded[offset..line_end]);
+        let mut unwritten = encoded.as_str();
+        while !unwritten.is_empty() {
+            let (line, tail) = unwritten
+                .split_at_checked(PEM_LINE_WIDTH)
+                .unwrap_or((unwritten, ""));
+            canonical.push_str(line);
             canonical.push('\n');
-            offset = line_end;
+            unwritten = tail;
         }
         canonical.push_str(PEM_CERTIFICATE_END);
         canonical.push('\n');
         found_certificate = true;
-        rest = &after_begin[end + PEM_CERTIFICATE_END.len()..];
+        rest = after_end;
     }
     if !found_certificate {
         return Err(ItaEvidenceError::InvalidPemChain { field });

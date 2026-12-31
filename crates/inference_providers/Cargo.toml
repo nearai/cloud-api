@@ -57,6 +57,7 @@ async-stream = "0.3"
 
 # Dev dependencies for testing and examples
 [dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 opentelemetry_sdk = { version = "0.33", features = ["trace"] }
 zeroize = "1.9"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt"] }

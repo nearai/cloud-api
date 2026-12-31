@@ -1,4 +1,6 @@
+use super::discovery::{record_backend_key_divergence, DiscoveryOutcome, PoolBackendVerifier};
 use super::*;
+use inference_providers::{nearai, ExternalProvider, ExternalProviderConfig, ProviderConfig};
 
 /// Trait for fetching external model configurations from a data source (e.g., database).
 /// This decouples the InferenceProviderPool from the database crate (hexagonal architecture).

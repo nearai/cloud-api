@@ -1,4 +1,10 @@
+use super::discovery::{
+    apply_pin_update, collect_probe_results, probe_plan, record_backend_key_divergence,
+    tee_identity, BackendProbe, ChannelBinding, DiscoveryOutcome, PinUpdate, PoolBackendVerifier,
+    ALGOS, PINNED_PROBE_TIMEOUT, PROBE_CONCURRENCY,
+};
 use super::*;
+use inference_providers::nearai;
 
 fn provider_model(
     model_id: &str,

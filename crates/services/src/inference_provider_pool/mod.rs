@@ -40,22 +40,18 @@ impl From<&'static str> for BudgetOperation {
     }
 }
 
-use crate::attestation::{AttestationVerifier, BackendAttestationVerifier};
+use crate::attestation::AttestationVerifier;
 use crate::common::encryption_headers;
 use config::ExternalProvidersConfig;
-use inference_providers::nearai;
-use inference_providers::rotation;
-use inference_providers::spki_verifier::{
-    canonical_spki_fingerprint, peer_spki_fingerprint, FingerprintState, SharedTlsRoots,
-};
+use inference_providers::spki_verifier::{FingerprintState, SharedTlsRoots};
 use inference_providers::{
     is_client_audio_input_status,
     models::{AttestationError, CompletionError},
     AnthropicRawError, AnthropicRawRequest, AudioTranscriptionError, AudioTranscriptionParams,
-    AudioTranscriptionResponse, ChatCompletionParams, ExternalProvider, ExternalProviderConfig,
-    ImageEditError, ImageEditParams, ImageEditResponseWithBytes, ImageGenerationError,
-    ImageGenerationParams, ImageGenerationResponseWithBytes, InferenceProvider, ProviderConfig,
-    RerankError, RerankParams, RerankResponse, StreamingResult, StreamingResultExt,
+    AudioTranscriptionResponse, ChatCompletionParams, ImageEditError, ImageEditParams,
+    ImageEditResponseWithBytes, ImageGenerationError, ImageGenerationParams,
+    ImageGenerationResponseWithBytes, InferenceProvider, RerankError, RerankParams, RerankResponse,
+    StreamingResult, StreamingResultExt,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -76,12 +72,6 @@ pub use body_size::{
 mod discovery;
 mod error_classify;
 mod refresh;
-#[cfg(test)]
-use discovery::{
-    apply_pin_update, backend_probe, collect_probe_results, probe_plan, tee_identity, BackendProbe,
-    ChannelBinding, PinUpdate, ALGOS, PINNED_PROBE_TIMEOUT, PROBE_CONCURRENCY,
-};
-use discovery::{record_backend_key_divergence, DiscoveryOutcome, PoolBackendVerifier};
 pub use error_classify::scrub_python_object_reprs;
 use error_classify::{record_provider_attempt, ProviderAttemptMetric, ProviderAttemptResult};
 pub use refresh::{Attested3pReconciler, Attested3pRow, ExternalModelsSource};

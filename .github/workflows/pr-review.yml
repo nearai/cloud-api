@@ -3,8 +3,9 @@ name: PR review
 # Advisory model reviews, one comment per reviewer. Not a required check and not an approval.
 # Three jobs keep the model key and the write token apart: `gate` decides (no secret, no
 # checkout), `review` runs the model (key, read-only token), `post` comments (write token, no key).
-# This file, the prompts and the scripts come from the default branch, whatever the PR's base, so a
-# stacked PR is reviewed against its own base with main's rules. The PR head is checked
+# This file, the prompts and the scripts come from the default branch, whatever the PR's base: GitHub
+# runs both events from it and checks the environment's branch rule against it, and the trusted
+# checkouts name it. So a stacked PR is reviewed against its own base with main's rules. The PR head is checked
 # out under pr-head/ as data only and is never executed.
 
 on:
@@ -84,7 +85,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -203,7 +204,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
           sparse-checkout: scripts
 

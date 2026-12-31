@@ -4,11 +4,13 @@ use crate::models::{
     CompletionResponse, CompletionUsage, CreditType, DecimalPrice, ErrorResponse, ImageData,
     ImageEditRequestSchema, ImageGenerationRequest, ImageGenerationResponse, Message, ModelInfo,
     ModelListResponse, ModelMetadata, ModelPricing, ModelWithPricing, ModelsResponse,
-    RerankRequest, RerankResponse, RerankResult, RerankUsage, ResponseObject, ScoreRequest,
-    ScoreResponse, StopSequences, TopProvider, TranscriptionSegment, TranscriptionWord,
-    UpcomingModelPricingInfo, UpcomingPricing,
+    RerankRequest, RerankResponse, RerankResult, RerankUsage, ScoreRequest, ScoreResponse,
+    StopSequences, TopProvider, TranscriptionSegment, TranscriptionWord, UpcomingModelPricingInfo,
+    UpcomingPricing,
 };
 use crate::openapi_deprecation::DeprecatedRoutesAddon;
+use crate::routes::responses::{StatelessResponseToolSchema, StatelessToolChoiceSchema};
+use services::responses::models::ResponseObject;
 use utoipa::openapi::security::{HttpAuthScheme, HttpBuilder, SecurityScheme};
 use utoipa::{Modify, OpenApi};
 
@@ -114,11 +116,42 @@ Account, organization, workspace, API key, usage, billing and service endpoints,
     ),
     modifiers(
         &SecurityAddon,
+        &ResponseClientToolsAddon,
         &DeprecatedRoutesAddon
     )
     // No servers - let client determine the URL dynamically
 )]
 pub struct ApiDoc;
+
+/// `ResponseObject` echoes the caller's own tool declarations and tool choice
+/// (see `ClientToolAdapter::response`), so it is described with the public
+/// client-tool schemas, which the services crate cannot name.
+struct ResponseClientToolsAddon;
+
+impl Modify for ResponseClientToolsAddon {
+    fn modify(&self, openapi: &mut utoipa::openapi::OpenApi) {
+        use utoipa::openapi::schema::{ArrayBuilder, Schema};
+        use utoipa::openapi::{Ref, RefOr};
+        use utoipa::ToSchema;
+
+        let Some(RefOr::T(Schema::Object(response))) = openapi
+            .components
+            .as_mut()
+            .and_then(|components| components.schemas.get_mut("ResponseObject"))
+        else {
+            return;
+        };
+        let tool = Ref::from_schema_name(StatelessResponseToolSchema::name());
+        response.properties.insert(
+            "tools".to_string(),
+            ArrayBuilder::new().items(tool).build().into(),
+        );
+        response.properties.insert(
+            "tool_choice".to_string(),
+            Ref::from_schema_name(StatelessToolChoiceSchema::name()).into(),
+        );
+    }
+}
 
 /// Security configuration for OpenAPI
 pub struct SecurityAddon;

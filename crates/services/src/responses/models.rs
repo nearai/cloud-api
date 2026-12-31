@@ -430,6 +430,7 @@ pub struct ResponseObject {
     pub created_at: i64,
     pub status: ResponseStatus,
     #[serde(default)]
+    #[schema(required = true)]
     pub background: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub conversation: Option<ConversationResponseReference>,
@@ -449,6 +450,7 @@ pub struct ResponseObject {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub previous_response_id: Option<String>, // Previous response ID (parent in thread)
     #[serde(default)]
+    #[schema(required = true)]
     pub next_response_ids: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt_cache_key: Option<String>,
@@ -459,16 +461,21 @@ pub struct ResponseObject {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub safety_identifier: Option<String>,
     #[serde(default = "default_service_tier")]
+    #[schema(required = true)]
     pub service_tier: String,
     pub store: bool,
     pub temperature: f32,
+    // The OpenAPI document describes these two with the HTTP layer's client-tool schemas.
+    #[schema(value_type = Object)]
     pub tool_choice: ResponseToolChoiceOutput,
-    #[schema(value_type = Vec<StatelessResponseTool>)]
+    #[schema(value_type = Vec<Object>)]
     pub tools: Vec<ResponseTool>,
     #[serde(default)]
+    #[schema(required = true)]
     pub top_logprobs: i32,
     pub top_p: f32,
     #[serde(default = "default_truncation")]
+    #[schema(required = true)]
     pub truncation: String,
     pub usage: Usage,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -585,7 +592,7 @@ pub enum ResponseOutputItem {
         created_at: i64,
         status: ResponseItemStatus,
         #[serde(default, with = "super::reasoning_wire::summary")]
-        #[schema(value_type = Vec<ReasoningSummaryPart>)]
+        #[schema(value_type = Vec<ReasoningSummaryPart>, required = true)]
         summary: String,
         #[serde(
             default,
@@ -2289,6 +2296,80 @@ mod tests {
             assert!(
                 error.to_string().contains(unsupported_type),
                 "deserialization error should identify {unsupported_type}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn request_parses_text_input_multipart_input_and_function_tools() {
+        let request: CreateResponseRequest = serde_json::from_value(json!({
+            "model": "gpt-4.1",
+            "instructions": "You are a helpful assistant.",
+            "input": "Hello!",
+            "stream": true,
+            "temperature": 0.7,
+            "max_output_tokens": 1000,
+            "tools": [{
+                "type": "function",
+                "name": "get_current_weather",
+                "description": "Get the current weather in a given location",
+                "parameters": {"type": "object"}
+            }],
+            "tool_choice": "auto"
+        }))
+        .unwrap();
+        assert!(matches!(request.input, Some(ResponseInput::Text(ref text)) if text == "Hello!"));
+        assert_eq!(
+            request.instructions.as_deref(),
+            Some("You are a helpful assistant.")
+        );
+        assert_eq!(request.stream, Some(true));
+        assert_eq!(request.temperature, Some(0.7));
+        assert_eq!(request.max_output_tokens, Some(1000));
+        assert!(matches!(
+            request.tools.as_deref(),
+            Some([ResponseTool::Function { name, description: Some(_), parameters: Some(_) }])
+                if name == "get_current_weather"
+        ));
+        assert!(matches!(
+            request.tool_choice,
+            Some(ResponseToolChoice::Auto(ref choice)) if choice == "auto"
+        ));
+
+        let request: CreateResponseRequest = serde_json::from_value(json!({
+            "model": "gpt-4.1",
+            "input": [{"role": "user", "content": [
+                {"type": "input_text", "text": "what is in this image?"},
+                {"type": "input_image", "image_url": "https://example.com/image.jpg"}
+            ]}]
+        }))
+        .unwrap();
+        let Some(ResponseInput::Items(items)) = request.input else {
+            panic!("expected input items");
+        };
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].role(), Some("user"));
+        let Some(ResponseContent::Parts(parts)) = items[0].content() else {
+            panic!("expected content parts");
+        };
+        assert!(matches!(
+            parts.as_slice(),
+            [
+                ResponseContentPart::InputText { text },
+                ResponseContentPart::InputImage { image_url: ResponseImageUrl::String(url), .. },
+            ] if text == "what is in this image?" && url == "https://example.com/image.jpg"
+        ));
+    }
+
+    #[test]
+    fn image_url_deserializes_from_a_string_or_an_object() {
+        let url = "https://example.com/image.jpg";
+        for (input, object) in [(json!(url), false), (json!({"url": url}), true)] {
+            let parsed: ResponseImageUrl = serde_json::from_value(input.clone()).unwrap();
+            assert_eq!(
+                matches!(parsed, ResponseImageUrl::Object { .. }),
+                object,
+                "{input}"
             );
         }
     }

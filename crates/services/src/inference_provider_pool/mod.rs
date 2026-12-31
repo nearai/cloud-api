@@ -3311,7 +3311,10 @@ impl InferenceProviderPool {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one retry loop parameterised by operation, routing and provider call"
+    )]
     async fn retry_with_fallback_inner<T, F, Fut>(
         &self,
         model_id: &str,
@@ -4153,7 +4156,6 @@ impl InferenceProviderPool {
     ///
     /// A NEAR fleet with no serving backends is left out of the report, but any
     /// other fleet failure still fails the whole NEAR group.
-    #[allow(clippy::too_many_arguments)]
     pub async fn get_attestation_report(
         &self,
         model: String,

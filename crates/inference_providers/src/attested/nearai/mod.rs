@@ -1346,7 +1346,6 @@ impl Fleet {
     /// Returns `(response, served_backend_index)` where `served_backend_index`
     /// is `Some(index)` whenever the request ran on a pinned rotation backend
     /// (allowing callers like `image_generation` to record `signature_rotation`).
-    #[allow(clippy::too_many_arguments)]
     async fn send_non_chat_pinned(
         &self,
         endpoint: NonChatEndpoint,

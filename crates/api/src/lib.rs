@@ -159,7 +159,6 @@ fn cloud_platform_from_env(
 /// consumers were registered after the runtime configuration loaded. `None` (the test
 /// harnesses, which have no such consumers) registers and loads an equivalent set here
 /// against the pool's handles.
-#[allow(clippy::too_many_arguments)]
 pub async fn init_domain_services_with_cloud_platform(
     config: &ApiConfig,
     inference_provider_pool: Arc<services::inference_provider_pool::InferenceProviderPool>,
@@ -1700,7 +1699,10 @@ mod tests {
     async fn no_store_response_layer_covers_extractor_rejections() {
         #[derive(serde::Deserialize)]
         struct RequestPayload {
-            #[allow(dead_code)]
+            #[expect(
+                dead_code,
+                reason = "the payload field only shapes what the extractor test deserializes"
+            )]
             model: String,
         }
 

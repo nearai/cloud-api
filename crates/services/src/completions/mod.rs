@@ -1861,8 +1861,10 @@ impl CompletionServiceImpl {
         Ok(Arc::new(AtomicU32::new(1)))
     }
 
-    // CLIPPY-ALLOW: InterceptStream construction needs the full tracing, billing, timing, and concurrency context at one ownership boundary.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "InterceptStream construction needs the full tracing, billing, timing and concurrency context at one ownership boundary"
+    )]
     fn handle_stream_with_context(
         &self,
         llm_stream: StreamingResult,

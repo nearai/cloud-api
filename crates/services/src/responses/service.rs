@@ -58,7 +58,10 @@ impl ResponseServiceImpl {
     /// Start a typed stateless response and return its event stream with the
     /// request's billing correlation. The correlation identifies the usage row
     /// the completion layer records for each inference round.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "takes the request and each identity field of its caller"
+    )]
     pub async fn create_response_stream_with_billing(
         &self,
         request: models::CreateResponseRequest,
@@ -869,7 +872,6 @@ impl ResponseServiceImpl {
     }
 
     /// Execute exactly one Chat Completions request for the typed Responses adapter.
-    #[allow(clippy::too_many_arguments)]
     async fn run_completion_once(
         ctx: &mut crate::responses::service_helpers::ResponseStreamContext,
         emitter: &mut crate::responses::service_helpers::EventEmitter,

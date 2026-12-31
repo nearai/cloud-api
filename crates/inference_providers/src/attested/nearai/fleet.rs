@@ -274,7 +274,10 @@ fn encode_verbatim_support(supported: bool) -> u8 {
 }
 
 impl Fleet {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument is a separately built part of the fleet"
+    )]
     pub(super) fn new(
         rotation_parts: Option<rotation::UrlParts>,
         prefix_router: Arc<PrefixRouter>,
@@ -690,7 +693,10 @@ impl Fleet {
     /// wrapper (which updates the EMA through `update_ema` without `&Fleet`), so
     /// this synchronous helper is currently used only by the unit tests that
     /// seed per-index latencies; it stays as the canonical record entry point.
-    #[allow(dead_code)]
+    #[allow(
+        dead_code,
+        reason = "only the unit tests call it, so it is dead outside test builds"
+    )]
     pub(super) fn record_ttft(&self, index: usize, ttft_ms: f64) {
         if ttft_ms <= 0.0 {
             return;

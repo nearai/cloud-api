@@ -83,7 +83,6 @@ pub struct ResponseStreamContext {
 }
 
 impl ResponseStreamContext {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         response_id: models::ResponseId,
         api_key_id: Uuid,

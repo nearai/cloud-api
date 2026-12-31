@@ -426,7 +426,10 @@ impl CpClient {
 
     /// [`Self::send`] with the request deadline set by the caller instead of
     /// the configured read or write timeout.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument is a separate part of one platform request"
+    )]
     pub async fn send_with_deadline(
         &self,
         call: CallType,
@@ -479,7 +482,10 @@ impl CpClient {
             .await
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument is a separate part of one platform request"
+    )]
     async fn send_contract_judged(
         &self,
         call: CallType,
@@ -518,7 +524,10 @@ impl CpClient {
         result
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument is a separate part of one platform request"
+    )]
     async fn send_inner(
         &self,
         call: CallType,
@@ -544,7 +553,10 @@ impl CpClient {
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument is a separate part of one platform request"
+    )]
     async fn send_judged(
         &self,
         call: CallType,

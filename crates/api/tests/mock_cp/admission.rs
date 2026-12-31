@@ -4,7 +4,7 @@
 
 use crate::admit::AdmitAnswer;
 use crate::common::E2E_QWEN_MODEL_NAME as MODEL;
-use crate::cp::{key, signed_completion_calls, GrantFixture};
+use crate::cp::{key, signature_fixture, signed_completion_calls, GrantFixture};
 use crate::stack::Stack;
 use cp_client::admit::ErrorCode;
 use serde_json::{json, Value};
@@ -246,19 +246,26 @@ async fn a_model_the_key_may_not_use_is_refused_as_today_and_never_dispatched() 
 async fn routes_that_are_not_metered_ask_for_the_identity_scope() {
     let stack = Stack::start().await;
     let broke = key("broke");
-    // Out of credit on the full check, but still a valid key on the identity scope.
+    let mut grant = GrantFixture::tenant();
+    grant.created_by_user_id = None;
+
+    stack.cp.identity_only(&broke, &grant).await;
+    stack.cp.refuse_credit(&broke).await;
     stack
         .cp
-        .identity_only(&broke, &GrantFixture::tenant())
+        .signature_for_caller(&broke, "chatcmpl-stored", signature_fixture("gateway"))
         .await;
-    stack.cp.refuse_credit(&broke).await;
 
     let response = stack
         .server
-        .get("/v1/models")
+        .get("/v1/signature/chatcmpl-stored?signing_algo=ecdsa")
         .add_header("Authorization", format!("Bearer {broke}"))
         .await;
+    let checks = stack.cp.calls("POST", "/v1/check_api_key").await;
+
     assert_eq!(response.status_code(), 200, "{}", response.text());
+    assert_eq!(checks.len(), 1);
+    assert_eq!(checks[0].url.query(), Some("scope=identity"));
     assert_eq!(stack.chat(&broke, hello()).await.status_code(), 402);
 }
 

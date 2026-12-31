@@ -1,3 +1,4 @@
+use super::intercept_stream::METRIC_ESTIMATED_STREAM_USAGE;
 use super::*;
 use crate::metrics::capturing::CapturingMetricsService;
 use crate::models::ModelWithPricing;

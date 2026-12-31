@@ -1,13 +1,20 @@
+use super::intercept_stream::{spawn_usage_write, METRIC_ESTIMATED_STREAM_USAGE};
 use super::*;
 use crate::metrics::capturing::{CapturingMetricsService, MetricValue};
+use crate::metrics::consts::{
+    METRIC_LATENCY_DECODING_TIME, METRIC_LATENCY_STREAMING_TTFT_BY_INPUT,
+    METRIC_LATENCY_STREAMING_TTFT_TOTAL_BY_INPUT, METRIC_LATENCY_TTFT,
+};
 use crate::test_utils::MockAttestationService;
 use crate::usage_sink::test_support::{install_sink, qty, total_input, Installed};
 use bytes::Bytes;
 use cloud_platform_events::registry::Meter;
 use futures::{stream, StreamExt};
+use futures_util::Stream;
 use inference_providers::models::{
     ChatChoice, ChatCompletionChunk, ChatDelta, FinishReason, TokenUsage,
 };
+use inference_providers::{SSEEvent, StreamChunk};
 use std::time::Duration;
 
 #[tokio::test]

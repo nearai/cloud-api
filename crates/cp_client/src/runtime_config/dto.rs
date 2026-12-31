@@ -271,7 +271,7 @@ mod tests {
     #[test]
     fn a_retired_tunable_in_an_answer_is_ignored() {
         let doc: RuntimeConfigDoc = serde_json::from_str(
-            r#"{"version": 1, "settings": {}, "client":
+            r#"{"version": 1, "settings": {"placement": {"enabled": true}}, "client":
                 {"signature_write_deadline_ms": 0, "catalog_cache_ttl_secs": 999999}}"#,
         )
         .unwrap();

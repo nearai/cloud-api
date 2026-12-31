@@ -229,30 +229,42 @@ pub enum ChatServiceTier {
 /// validate writes; request paths carry the value loaded from that column.
 pub type RequestPriority = i32;
 
-/// Routing-only placement inputs: the pool's size estimate and class, and
-/// the completion service's affinity key. Set in process, on
-/// [`ChatCompletionParams::placement`], and never serialized, so a client
-/// cannot set any of it and none of it reaches an upstream body.
-#[derive(Clone, Default)]
-pub struct PlacementContext {
-    /// Input tokens only: prefill cost, lane load and the context-window
-    /// requirement. Output length (`max_tokens`) never enters routing.
-    pub prompt_tokens: Option<u64>,
-    /// Derived from customer identity or content: never logged (the
-    /// placement crate's key type has no `Debug`).
-    pub affinity: Option<placement::affinity::AffinityKey>,
-    pub affinity_source: placement::decision::AffinitySource,
-    /// Explicit session affinity for encrypted chat when placement falls back.
-    pub legacy_session_affinity: Option<placement::affinity::AffinityKey>,
+/// Session affinity for client-encrypted chat: a keyed hash of the client's
+/// session hint. Derived from customer identity, so it intentionally has no
+/// `Debug`/`Display`/`Serialize`; never log it.
+#[derive(Clone)]
+pub struct AffinityKey([u8; 16]);
+
+impl AffinityKey {
+    pub fn from_bytes(b: [u8; 16]) -> Self {
+        Self(b)
+    }
+
+    /// Seed for choosing a backend. Keep it in process.
+    pub fn legacy_route_key(&self) -> u64 {
+        let mut bytes = [0; 8];
+        bytes.copy_from_slice(&self.0[..8]);
+        u64::from_be_bytes(bytes)
+    }
 }
 
-impl std::fmt::Debug for PlacementContext {
+/// Routing-only facts for one request: the pool's size estimate and the
+/// completion service's session affinity key. Set in process, on
+/// [`ChatCompletionParams::routing`], and never serialized, so a client
+/// cannot set any of it and none of it reaches an upstream body.
+#[derive(Clone, Default)]
+pub struct RoutingContext {
+    /// Input tokens only. Output length (`max_tokens`) never enters routing.
+    pub prompt_tokens: Option<u64>,
+    /// Explicit session affinity for encrypted chat.
+    pub legacy_session_affinity: Option<AffinityKey>,
+}
+
+impl std::fmt::Debug for RoutingContext {
     // Manual: prints whether an affinity key is present, never the key.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PlacementContext")
+        f.debug_struct("RoutingContext")
             .field("prompt_tokens", &self.prompt_tokens)
-            .field("affinity", &self.affinity.is_some())
-            .field("affinity_source", &self.affinity_source)
             .field(
                 "legacy_session_affinity",
                 &self.legacy_session_affinity.is_some(),
@@ -295,7 +307,7 @@ pub struct ChatCompletionParams {
     pub request_priority: RequestPriority,
     /// Routing-only facts from the pool. Never accepted from or sent in JSON.
     #[serde(skip)]
-    pub placement: PlacementContext,
+    pub routing: RoutingContext,
     /// Model ID to use for the completion
     pub model: String,
 
@@ -1848,36 +1860,34 @@ mod tests {
     }
 
     #[test]
-    fn placement_context_is_not_serialized() {
+    fn routing_context_is_not_serialized() {
         let mut params: ChatCompletionParams =
             serde_json::from_value(serde_json::json!({"model": "m", "messages": []})).unwrap();
-        params.placement = PlacementContext {
+        params.routing = RoutingContext {
             prompt_tokens: Some(1),
-            affinity: Some(placement::affinity::AffinityKey::from_bytes([7; 16])),
-            affinity_source: placement::decision::AffinitySource::Header,
-            legacy_session_affinity: Some(placement::affinity::AffinityKey::from_bytes([8; 16])),
+            legacy_session_affinity: Some(AffinityKey::from_bytes([8; 16])),
         };
         let body = serde_json::to_value(&params).unwrap();
-        assert!(body.get("placement").is_none());
-        for key in ["prompt_tokens", "affinity", "legacy_session_affinity"] {
+        assert!(body.get("routing").is_none());
+        for key in ["prompt_tokens", "legacy_session_affinity"] {
             assert!(body.get(key).is_none(), "{key} leaked");
         }
         // The redacting Debug never prints the key.
-        let debug = format!("{:?}", params.placement);
-        assert!(debug.contains("affinity: true"), "{debug}");
-        assert!(!debug.contains("[7"), "{debug}");
+        let debug = format!("{:?}", params.routing);
+        assert!(debug.contains("legacy_session_affinity: true"), "{debug}");
+        assert!(!debug.contains("[8"), "{debug}");
     }
 
     #[test]
-    fn client_json_cannot_set_placement_context() {
+    fn client_json_cannot_set_routing_context() {
         let params: ChatCompletionParams = serde_json::from_value(serde_json::json!({
             "model": "m",
             "messages": [],
-            "placement": {"prompt_tokens": 5},
+            "routing": {"prompt_tokens": 5},
         }))
         .unwrap();
-        assert_eq!(params.placement.prompt_tokens, None);
-        assert!(params.placement.affinity.is_none());
+        assert_eq!(params.routing.prompt_tokens, None);
+        assert!(params.routing.legacy_session_affinity.is_none());
     }
 
     #[test]

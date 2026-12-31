@@ -12,7 +12,6 @@ openapi = ["dep:utoipa"]
 [dependencies]
 utoipa = { version = "6", optional = true, features = ["indexmap"] }
 anthropic_compat = { path = "../anthropic_compat" }
-placement = { path = "../placement" }
 async-trait = "0.1"
 base64 = "0.23"
 bytes = "1.11"
@@ -31,10 +30,7 @@ tokio = { version = "1.50", features = ["full"] }
 thiserror = "2.0"
 reqwest = { version = "0.12", features = ["json", "stream", "multipart", "rustls-tls-native-roots"] }
 rustls = { version = "0.23.46", features = ["aws-lc-rs", "ring"] }
-# Placement Valkey IO; xxhash-rust uses the permissive Boost license (BSL-1.0).
-redis = { version = "1.6", default-features = false, features = ["tokio-comp", "tokio-rustls-comp", "connection-manager", "streams"] }
 arc-swap = "1.9.1"
-rand = "0.10"
 rustls-native-certs = "0.8"
 x509-parser = "0.18"
 ring = "0.17"

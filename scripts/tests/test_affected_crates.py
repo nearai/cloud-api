@@ -64,9 +64,9 @@ class Graph(unittest.TestCase):
 
 class Select(unittest.TestCase):
     def test_leaf_crate_change_reaches_its_dependents(self):
-        result = packages("crates/placement/src/lib.rs")
+        result = packages("crates/anthropic_compat/src/lib.rs")
         self.assertFalse(result["full"])
-        self.assertTrue({"placement", "inference_providers", "services", "api"} <= result["packages"])
+        self.assertTrue({"anthropic_compat", "inference_providers", "services", "api"} <= result["packages"])
         self.assertNotIn("config", result["packages"])
 
     def test_top_crate_change_stays_local(self):

@@ -1,5 +1,4 @@
 use super::fleet::Fleet;
-use super::placement_report::PlacementRequest;
 
 use crate::{AttestationError, CompletionError};
 use reqwest::{header::HeaderMap, Response};
@@ -10,7 +9,7 @@ use std::time::{Duration, Instant};
 pub(super) struct DispatchOptions<'a> {
     pub timeout: Duration,
     pub streaming: bool,
-    pub placement: Option<(&'a [crate::ChatMessage], &'a PlacementRequest)>,
+    pub messages: Option<&'a [crate::ChatMessage]>,
 }
 
 pub const STALE_MODEL_KEY: &str = "stale_model_key";
@@ -359,7 +358,7 @@ impl Fleet {
             DispatchOptions {
                 timeout,
                 streaming: false,
-                placement: None,
+                messages: None,
             },
         )
         .await
@@ -376,7 +375,7 @@ impl Fleet {
         let DispatchOptions {
             timeout,
             streaming,
-            placement,
+            messages,
         } = options;
         let pinned = headers
             .get("x-model-pub-key")
@@ -393,12 +392,9 @@ impl Fleet {
         let index = self
             .ephemeral_route(&request.model, &pinned)
             .ok_or_else(stale_model_key)?;
-        let lease = index.map(|index| match placement {
-            Some((messages, request)) => self.reserve_ephemeral_index(index, messages, request),
+        let lease = index.map(|index| match messages {
+            Some(messages) => self.reserve_index(self.route_key(messages), index),
             None => self.reserve_index(0, index),
-        });
-        let headers = lease.as_ref().map_or(headers.clone(), |lease| {
-            Self::with_replica_hint(&headers, lease)
         });
         let (client, url) = match index {
             Some(index) => {
@@ -1142,6 +1138,61 @@ mod tests {
         backend.verify().await;
     }
     #[tokio::test]
+    async fn ephemeral_chat_lease_counts_its_prefix_on_the_pinned_index() {
+        let backend = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&backend)
+            .await;
+        let address = *backend.address();
+        let provider = Provider::new(Config::new(
+            format!("http://glm.mock.test:{}", address.port()),
+            None,
+            Some(2),
+        ));
+        *provider.fleet.index_clients[2].lock().unwrap() = Some(crate::VerifiedBackendClient {
+            client: reqwest::Client::builder()
+                .resolve("glm-i2.mock.test", address)
+                .build()
+                .unwrap(),
+            verbatim_request: crate::VerbatimRequestSupport::Unknown,
+        });
+        let key = "ab".repeat(32);
+        provider.fleet.ephemeral_routes.write().unwrap().insert(
+            (Some(2), ReceiptAlgorithm::Ed25519, "test-model".into()),
+            key.clone(),
+        );
+        let messages: Vec<crate::ChatMessage> = vec![serde_json::from_value(
+            json!({"role": "user", "content": "synthetic ephemeral prefix"}),
+        )
+        .unwrap()];
+        let route_key = provider.fleet.route_key(&messages);
+
+        let (_response, index, lease) = provider
+            .fleet
+            .send_ephemeral_tracked(
+                "/v1/chat/completions",
+                request_headers(&key),
+                bytes::Bytes::from_static(br#"{"model":"test-model"}"#),
+                DispatchOptions {
+                    timeout: Duration::from_secs(2),
+                    streaming: false,
+                    messages: Some(&messages),
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(index, Some(2));
+        assert_eq!(provider.fleet.prefix_load(route_key, 2), 1);
+        drop(lease);
+        assert_eq!(provider.fleet.prefix_load(route_key, 2), 0);
+        backend.verify().await;
+    }
+
+    #[tokio::test]
     async fn ephemeral_stream_body_outlives_header_timeout() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1173,7 +1224,7 @@ mod tests {
                 DispatchOptions {
                     timeout: Duration::from_millis(100),
                     streaming: true,
-                    placement: None,
+                    messages: None,
                 },
             )
             .await
@@ -1471,7 +1522,7 @@ mod tests {
                 DispatchOptions {
                     timeout: Duration::from_millis(100),
                     streaming: true,
-                    placement: None,
+                    messages: None,
                 },
             )
             .await;

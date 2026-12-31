@@ -1,13 +1,13 @@
-//! The prompt-size estimate shared by billing, routing hints and placement.
+//! The prompt-size estimate shared by billing and routing.
 //!
-//! This module is the only owner of the prompt-size estimate. Placement reads
-//! `ChatCompletionParams.placement` (built by [`placement_context`]); it never
-//! re-estimates. The service's `estimate_input_tokens` reuses the raw
-//! estimate (without the routing safety factor) for billing and hints.
+//! This module is the only owner of the prompt-size estimate. Routing reads
+//! `ChatCompletionParams.routing` (built by [`routing_context`]). The
+//! service's `estimate_input_tokens` reuses the raw estimate (without the
+//! routing safety factor) for billing and hints.
 
 use std::sync::OnceLock;
 
-use inference_providers::{ChatCompletionParams, PlacementContext};
+use inference_providers::{ChatCompletionParams, RoutingContext};
 
 /// The `extra` key of tool definitions that typed parsing left untouched.
 const EXTRA_TOOLS_KEY: &str = "tools";
@@ -127,7 +127,7 @@ pub(crate) fn estimate_input_with(
     }
 }
 
-/// The one size formula, shared by the pool's capacity sort and placement:
+/// The one size formula, shared by the pool's capacity sort and TTFT steering:
 /// `prompt_tokens = ceil(countable × safety_factor) + uncounted`. Input only:
 /// the requested output length (`max_tokens`) never enters routing, and no
 /// tokenizer is consulted.
@@ -200,12 +200,12 @@ pub(super) fn text_source_len(part: &serde_json::Value) -> Option<usize> {
     }
 }
 
-/// The typed placement context for a chat request: its size
+/// The typed routing context for a chat request: its size
 /// ([`requirement`]). Keeps the affinity already on `params`.
-pub(crate) fn placement_context(params: &ChatCompletionParams) -> PlacementContext {
-    PlacementContext {
+pub(crate) fn routing_context(params: &ChatCompletionParams) -> RoutingContext {
+    RoutingContext {
         prompt_tokens: Some(requirement(&estimate_input(params))),
-        ..params.placement.clone()
+        ..params.routing.clone()
     }
 }
 

@@ -19,7 +19,6 @@ anyhow = "1.0"
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 inference_providers = { path = "../inference_providers" }
-placement = { path = "../placement" }
 tinfoil_provenance = { path = "../tinfoil_provenance" }
 arc-swap = "1.9.1"
 futures = "0.3"
@@ -52,7 +51,6 @@ aws-sdk-sns = { version = "=1.100.0", default-features = false, features = ["def
 cloud-platform-events = { git = "https://github.com/nearai/cloud-platform-events", tag = "v3.4.1" }
 # HMAC for session token signing and affinity keys
 hmac = "0.13"
-# HKDF for deriving the placement affinity/pin secrets
 ml-dsa = { version = "0.1.1", features = ["zeroize"] }
 hkdf = "0.13"
 sha2 = "0.11"

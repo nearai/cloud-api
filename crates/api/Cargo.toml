@@ -50,6 +50,8 @@ bhttp = "0.8"
 futures-util = "0.3"
 tokio-util = { version = "0.7", features = ["compat", "io"] }
 reqwest = { version = "0.12", features = ["json", "stream"] }
+# Only to install the process-wide crypto provider at startup.
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }

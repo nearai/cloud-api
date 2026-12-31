@@ -49,7 +49,6 @@ crates/
 ├── config/               # environment-based configuration
 ├── inference_providers/  # inference backend abstraction (vLLM, attested and external providers)
 ├── anthropic_compat/     # pure OpenAI Chat Completions <-> Anthropic Messages translation
-├── placement/            # smart-routing decision logic (replica choice from signed host load)
 └── tinfoil_provenance/   # offline Sigstore verification of Tinfoil release attestations
 ```
 

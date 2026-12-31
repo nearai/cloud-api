@@ -66,7 +66,7 @@ impl ResponseServiceImpl {
         &self,
         request: models::CreateResponseRequest,
         user_id: crate::UserId,
-        api_key_id: String,
+        api_key_id: uuid::Uuid,
         request_id: uuid::Uuid,
         organization_id: uuid::Uuid,
         workspace_id: uuid::Uuid,
@@ -138,12 +138,10 @@ impl ResponseServiceImpl {
         let (response_repository, response_items_repository) = transient::repositories();
         // Allocate the response before starting the worker so even failures
         // while preparing its input have a stable Responses envelope.
-        let api_key_uuid = Uuid::parse_str(&api_key_id)
-            .map_err(|_| errors::ResponseError::InternalError("Invalid API key ID".to_string()))?;
         let initial_response = response_repository
             .create(
                 crate::workspace::WorkspaceId(workspace_id),
-                api_key_uuid,
+                api_key_id,
                 request.clone(),
             )
             .map_err(|_| {
@@ -188,7 +186,7 @@ impl ResponseServiceImpl {
                     tx,
                     context,
                     initial_response,
-                    api_key_uuid,
+                    api_key_id,
                     usage_tracker,
                     worker_billing,
                 )
@@ -638,7 +636,7 @@ impl ResponseServiceImpl {
         tx: futures::channel::mpsc::UnboundedSender<models::ResponseStreamEvent>,
         context: ProcessStreamContext,
         initial_response: models::ResponseObject,
-        api_key_uuid: Uuid,
+        api_key_id: Uuid,
         usage_tracker: Arc<crate::responses::service_helpers::UsageTracker>,
         billing: crate::responses::billing::ResponseBilling,
     ) -> Result<(), errors::ResponseError> {
@@ -651,7 +649,7 @@ impl ResponseServiceImpl {
 
         let mut ctx = crate::responses::service_helpers::ResponseStreamContext::new(
             response_id.clone(),
-            api_key_uuid,
+            api_key_id,
             initial_response.id.clone(),
             initial_response.previous_response_id.clone(),
             initial_response.created_at,
@@ -936,7 +934,7 @@ impl ResponseServiceImpl {
             stop: None,
             stream: Some(true),
             user_id: process_context.user_id.clone(),
-            api_key_id: ctx.api_key_id.to_string(),
+            api_key_id: ctx.api_key_id,
             organization_id: process_context.organization_id,
             workspace_id: process_context.workspace_id,
             metadata: process_context.request.metadata.clone(),

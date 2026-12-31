@@ -23,7 +23,6 @@ use services::{
     usage::{InferenceType, ProviderAttribution, RecordUsageServiceRequest, StopReason},
 };
 use sha2::{Digest, Sha256};
-use uuid::Uuid;
 
 pub const HEADER_GENERATION_ID: &str = "x-generation-id";
 
@@ -109,10 +108,6 @@ pub async fn systemone(
     if let Err(message) = request.prepare_for_inference() {
         return error(StatusCode::BAD_REQUEST, message);
     }
-    let api_key_id = match Uuid::parse_str(&api_key.api_key_id) {
-        Ok(id) => id,
-        Err(_) => return error(StatusCode::INTERNAL_SERVER_ERROR, "Invalid billing context"),
-    };
     // Taken before the provider is called, and carried to the finalizer, whose task does not
     // inherit the request's scope: a request without one is refused.
     let Some(usage_ticket) = services::usage_sink::require_ticket(api_key.organization_id) else {
@@ -153,15 +148,7 @@ pub async fn systemone(
                 provider_request_id: Some(decision_id.clone()),
                 stop_reason: Some(StopReason::Completed),
                 provider_attribution: served.provider_attribution,
-                ..RecordUsageServiceRequest::base(
-                    services::usage::BillingIdentity {
-                        organization_id: api_key.organization_id,
-                        workspace_id: api_key.workspace_id,
-                        api_key_id,
-                        model_id: model.id,
-                    },
-                    InferenceType::Decisions,
-                )
+                ..RecordUsageServiceRequest::base(api_key.organization_id, InferenceType::Decisions)
             };
             let signature = async {
                 let result = tokio::time::timeout(std::time::Duration::from_secs(5), async {

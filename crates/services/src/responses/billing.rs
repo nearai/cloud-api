@@ -178,12 +178,7 @@ mod tests {
         assert_eq!(again.len(), 1);
 
         let request = crate::usage::RecordUsageServiceRequest::base(
-            crate::usage::BillingIdentity {
-                organization_id: crate::usage_sink::test_support::ORG,
-                workspace_id: Uuid::new_v4(),
-                api_key_id: Uuid::new_v4(),
-                model_id: Uuid::new_v4(),
-            },
+            crate::usage_sink::test_support::ORG,
             crate::usage::InferenceType::ChatCompletionStream,
         );
         crate::usage_sink::record(request, ticket, "canonical-model")

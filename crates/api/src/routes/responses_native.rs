@@ -47,16 +47,11 @@ pub(super) async fn handle(
     }
     let alias =
         (requested != model.model_name).then(|| format!("{requested} -> {}", model.model_name));
-    let api_key_id = match Uuid::parse_str(&api_key.api_key_id) {
-        Ok(id) => id,
-        Err(_) => return error(StatusCode::INTERNAL_SERVER_ERROR, "Invalid billing context"),
-    };
     let context = NativeResponsesContext {
         gateway_profile: api_key.gateway_profile,
         request_hash,
         organization_id: api_key.organization_id,
         workspace_id: api_key.workspace_id,
-        api_key_id,
     };
     match service.execute(model, body, context).await {
         Ok(result) => response(

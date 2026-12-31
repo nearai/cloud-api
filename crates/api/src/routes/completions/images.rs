@@ -30,7 +30,7 @@ pub async fn image_generations(
     requested_model.set(&request.model);
     debug!(
         "Image generation request from api key: {:?}",
-        api_key.api_key_id
+        api_key.api_key_id.to_string()
     );
     debug!(
         "Image generation request: org={}, workspace={}",
@@ -179,9 +179,6 @@ pub async fn image_generations(
 
             // Record usage for image generation
             let organization_id = api_key.organization_id;
-            let workspace_id = api_key.workspace_id;
-            let api_key_id_str = api_key.api_key_id.clone();
-            let model_id = model.id;
             let image_count = if response_with_bytes.response.data.is_empty()
                 && response_with_bytes.response.encrypted_response.is_some()
             {
@@ -212,22 +209,10 @@ pub async fn image_generations(
             }
             let provider_request_id = response_with_bytes.response.id.clone();
 
-            // Parse API key ID early for usage recording
-            let api_key_id = match Uuid::parse_str(&api_key_id_str) {
-                Ok(id) => id,
-                Err(_) => {
-                    tracing::error!("Invalid API key ID for usage tracking");
-                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-                }
-            };
-
             let inference_id = usage_ticket.request_id();
 
             let mut usage_request = build_image_usage_request(ImageUsageRecord {
                 organization_id,
-                workspace_id,
-                api_key_id,
-                model_id,
                 provider_request_id: &provider_request_id,
                 image_count,
                 provider_attribution,
@@ -428,7 +413,10 @@ pub async fn image_edits(
     requested_model: RequestedModel,
     mut multipart: axum::extract::Multipart,
 ) -> axum::response::Response {
-    debug!("Image edit request from api key: {:?}", api_key.api_key_id);
+    debug!(
+        "Image edit request from api key: {:?}",
+        api_key.api_key_id.to_string()
+    );
 
     let encryption_headers = match crate::routes::common::validate_encryption_headers_with_policy(
         &headers,
@@ -704,9 +692,6 @@ pub async fn image_edits(
             let provider_attribution = attributed_response.provider_attribution;
             // Record usage for image edit
             let organization_id = api_key.organization_id;
-            let workspace_id = api_key.workspace_id;
-            let api_key_id_str = api_key.api_key_id.clone();
-            let model_id = model.id;
             let image_count = if response_with_bytes.response.data.is_empty()
                 && response_with_bytes.response.encrypted_response.is_some()
             {
@@ -737,22 +722,10 @@ pub async fn image_edits(
             }
             let provider_request_id = response_with_bytes.response.id.clone();
 
-            // Parse API key ID early for usage recording
-            let api_key_id = match Uuid::parse_str(&api_key_id_str) {
-                Ok(id) => id,
-                Err(_) => {
-                    tracing::error!("Invalid API key ID for usage tracking");
-                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-                }
-            };
-
             let inference_id = usage_ticket.request_id();
 
             let mut usage_request = build_image_usage_request(ImageUsageRecord {
                 organization_id,
-                workspace_id,
-                api_key_id,
-                model_id,
                 provider_request_id: &provider_request_id,
                 image_count,
                 provider_attribution,

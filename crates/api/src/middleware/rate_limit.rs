@@ -123,7 +123,7 @@ pub async fn check_rate_limit_for_api_key(
     state: &RateLimitState,
     auth_key: &AuthenticatedApiKey,
 ) -> Result<(), RateLimitedResponse> {
-    let api_key_id = &auth_key.api_key_id;
+    let api_key_id = &auth_key.api_key_id.to_string();
     let (allowed, count, limit) = state.check_limit(api_key_id).await;
 
     if !allowed {
@@ -147,7 +147,7 @@ async fn check_rate_limit_for_api_key_in_scope(
     scope: &str,
     limit: u32,
 ) -> Result<(), RateLimitedResponse> {
-    let api_key_id = &auth_key.api_key_id;
+    let api_key_id = &auth_key.api_key_id.to_string();
     let bucket = format!("{scope}:{api_key_id}");
     let (allowed, count, limit) = state.check_limit_with_limit(&bucket, limit).await;
 

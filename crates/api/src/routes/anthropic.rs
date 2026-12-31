@@ -181,9 +181,6 @@ impl NativeUsage {
 #[derive(Clone)]
 struct NativeBillingContext {
     organization_id: Uuid,
-    workspace_id: Uuid,
-    api_key_id: Uuid,
-    model_id: Uuid,
     inference_type: InferenceType,
     provider_attribution: ProviderAttribution,
     cache_write_cost_per_token: i64,
@@ -195,7 +192,6 @@ struct NativeBillingContext {
 
 #[derive(Debug, PartialEq)]
 struct NativeBillingSeed {
-    api_key_id: Uuid,
     cache_write_cost_per_token: i64,
 }
 
@@ -617,11 +613,7 @@ async fn handle_request(
         .unwrap_or_else(IntoResponse::into_response);
     }
 
-    let billing_seed = match prepare_billing_seed(
-        endpoint,
-        &api_key.api_key_id,
-        model.input_cost_per_token,
-    ) {
+    let billing_seed = match prepare_billing_seed(endpoint, model.input_cost_per_token) {
         Ok(seed) => seed,
         Err(error) => {
             tracing::error!(model = %model.model_name, "Invalid native Anthropic billing context");
@@ -679,9 +671,6 @@ async fn handle_request(
 
     let billing = billing_seed.map(|(seed, usage_ticket)| NativeBillingContext {
         organization_id: api_key.organization_id,
-        workspace_id: api_key.workspace_id,
-        api_key_id: seed.api_key_id,
-        model_id: model.id,
         inference_type: if prepared.stream {
             InferenceType::ChatCompletionStream
         } else {
@@ -706,20 +695,12 @@ async fn handle_request(
 
 fn prepare_billing_seed(
     endpoint: AnthropicRawEndpoint,
-    api_key_id: &str,
     input_cost_per_token: i64,
 ) -> RouteResult<Option<NativeBillingSeed>> {
     if endpoint == AnthropicRawEndpoint::CountTokens {
         return Ok(None);
     }
 
-    let api_key_id = Uuid::parse_str(api_key_id).map_err(|_| {
-        AnthropicRouteError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "api_error",
-            "Internal server error",
-        )
-    })?;
     let cache_write_cost_per_token = five_minute_cache_write_rate(input_cost_per_token)
         .ok_or_else(|| {
             AnthropicRouteError::new(
@@ -730,7 +711,6 @@ fn prepare_billing_seed(
         })?;
 
     Ok(Some(NativeBillingSeed {
-        api_key_id,
         cache_write_cost_per_token,
     }))
 }
@@ -1403,15 +1383,7 @@ async fn record_native_usage(
         provider_request_id: usage.provider_request_id,
         stop_reason: Some(stop_reason),
         provider_attribution: context.provider_attribution,
-        ..RecordUsageServiceRequest::base(
-            services::usage::BillingIdentity {
-                organization_id: context.organization_id,
-                workspace_id: context.workspace_id,
-                api_key_id: context.api_key_id,
-                model_id: context.model_id,
-            },
-            context.inference_type,
-        )
+        ..RecordUsageServiceRequest::base(context.organization_id, context.inference_type)
     };
 
     services::usage_sink::record(request, context.usage_ticket, &context.model_name).await
@@ -1937,19 +1909,13 @@ redact-thinking-2026-02-12";
     #[test]
     fn count_tokens_never_requires_or_creates_billing_state() {
         assert_eq!(
-            prepare_billing_seed(AnthropicRawEndpoint::CountTokens, "not-a-uuid", -1).unwrap(),
+            prepare_billing_seed(AnthropicRawEndpoint::CountTokens, -1).unwrap(),
             None
         );
 
-        let api_key_id = Uuid::new_v4();
-        let seed = prepare_billing_seed(
-            AnthropicRawEndpoint::Messages,
-            &api_key_id.to_string(),
-            3_000,
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(seed.api_key_id, api_key_id);
+        let seed = prepare_billing_seed(AnthropicRawEndpoint::Messages, 3_000)
+            .unwrap()
+            .unwrap();
         assert_eq!(seed.cache_write_cost_per_token, 3_750);
     }
 
@@ -2255,9 +2221,6 @@ redact-thinking-2026-02-12";
         .expect("an installed destination admits the request");
         NativeBillingContext {
             organization_id,
-            workspace_id,
-            api_key_id,
-            model_id: Uuid::new_v4(),
             inference_type: InferenceType::ChatCompletionStream,
             provider_attribution: ProviderAttribution::default(),
             cache_write_cost_per_token: 0,

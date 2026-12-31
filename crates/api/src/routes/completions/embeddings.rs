@@ -190,7 +190,6 @@ pub async fn embeddings(
                 .into_response();
         }
     };
-    let model_id = model.id;
     let organization_id = api_key.organization_id;
 
     // Extract and validate encryption headers if present
@@ -345,9 +344,6 @@ pub async fn embeddings(
                 let token_count = billing::require_positive_units(token_count)?;
 
                 // Record usage synchronously
-                let workspace_id = api_key.workspace_id;
-                let api_key_id = billing::billing_api_key_id(&api_key).map_err(|r| *r)?;
-
                 let inference_id = usage_ticket.request_id();
                 let usage_request = services::usage::RecordUsageServiceRequest {
                     input_tokens: token_count,
@@ -355,12 +351,7 @@ pub async fn embeddings(
                     provider_request_id: embedding_id.clone(),
                     stop_reason: Some(services::usage::StopReason::Completed),
                     ..services::usage::RecordUsageServiceRequest::base(
-                        services::usage::BillingIdentity {
-                            organization_id,
-                            workspace_id,
-                            api_key_id,
-                            model_id,
-                        },
+                        organization_id,
                         services::usage::ports::InferenceType::Embedding,
                     )
                 };

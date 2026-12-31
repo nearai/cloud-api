@@ -231,10 +231,7 @@ impl Breaker {
     }
 
     pub fn state(&self) -> BreakerState {
-        let inner = self
-            .inner
-            .lock()
-            .expect("no code panics while holding the breaker lock");
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         Self::state_of(&inner, Instant::now())
     }
 
@@ -248,10 +245,7 @@ impl Breaker {
 
     /// Whether a call may go out now; a half-open breaker admits one probe.
     fn try_acquire(&self) -> Result<Ticket, ()> {
-        let mut inner = self
-            .inner
-            .lock()
-            .expect("no code panics while holding the breaker lock");
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         match Self::state_of(&inner, Instant::now()) {
             BreakerState::Closed => Ok(Ticket {
                 probe: false,
@@ -276,10 +270,7 @@ impl Breaker {
     /// ignored, so a late success cannot close a breaker that opened after it
     /// started.
     fn record(&self, ticket: Ticket, success: bool) -> Option<BreakerState> {
-        let mut inner = self
-            .inner
-            .lock()
-            .expect("no code panics while holding the breaker lock");
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         let before = Self::state_of(&inner, now);
         if ticket.probe {

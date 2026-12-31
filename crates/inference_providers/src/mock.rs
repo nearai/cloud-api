@@ -1528,7 +1528,7 @@ impl MockProvider {
     fn current_timestamp(&self) -> i64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
+            .expect("the clock is after 1970")
             .as_secs() as i64
     }
 

@@ -253,6 +253,11 @@ impl Fleet {
             .map_err(|e| AttestationError::FetchError(e.to_string()))
     }
 
+    fn collection_timeout(&self) -> Duration {
+        self.collection_timeout_override
+            .unwrap_or_else(|| self.config.control_timeout())
+    }
+
     async fn collect_indexed_reports(
         &self,
         parts: &UrlParts,
@@ -275,7 +280,7 @@ impl Fleet {
         }
 
         tokio::time::timeout(
-            self.config.control_timeout(),
+            self.collection_timeout(),
             self.collect_indexed_reports_inner(
                 parts,
                 count_client,
@@ -296,7 +301,7 @@ impl Fleet {
         query: &ReportQuery,
         routing_key: Option<&str>,
     ) -> Result<Vec<Map<String, Value>>, AttestationError> {
-        let mut deadline = tokio::time::Instant::now() + self.config.control_timeout();
+        let mut deadline = tokio::time::Instant::now() + self.collection_timeout();
         let timed_out = || AttestationError::FetchError("Attestation collection timed out".into());
         let generation = query.key_mode.map(|_| self.current_count_generation());
         let count = tokio::time::timeout_at(deadline, read_backend_count(count_client, parts))
@@ -375,8 +380,8 @@ impl Fleet {
                 match result {
                     Ok(Some(report)) => {
                         if found.is_empty() {
-                            deadline =
-                                deadline.min(tokio::time::Instant::now() + Duration::from_secs(2));
+                            deadline = deadline
+                                .min(tokio::time::Instant::now() + self.public_collection_grace);
                         }
                         found.push(report);
                     }

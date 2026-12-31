@@ -123,46 +123,41 @@ mod tests {
         assert_eq!(billing.billed_inference_ids(), Ok(vec![id]));
     }
 
+    /// A response is billed only when every round it started reported tokens.
     #[test]
-    fn a_round_without_final_usage_is_unbilled() {
-        let billing = ResponseBilling::default();
-        billing.begin_round(Uuid::new_v4());
-        billing.record_usage(5, 5);
-        billing.begin_round(Uuid::new_v4());
-        assert_eq!(
-            billing.billed_inference_ids(),
-            Err(UnbilledRound::MissingUsage)
-        );
-    }
-
-    #[test]
-    fn usage_before_any_round_is_not_billed() {
-        let billing = ResponseBilling::default();
-        billing.record_usage(5, 5);
-        assert_eq!(
-            billing.billed_inference_ids(),
-            Err(UnbilledRound::MissingUsage)
-        );
-        assert_eq!(billing.first_inference_id(), None);
-    }
-
-    #[test]
-    fn zero_token_rounds_cannot_confirm_a_usage_row() {
-        let billing = ResponseBilling::default();
-        billing.begin_round(Uuid::new_v4());
-        billing.record_usage(0, 0);
-        assert_eq!(
-            billing.billed_inference_ids(),
-            Err(UnbilledRound::MissingUsage)
-        );
-    }
-
-    #[test]
-    fn no_rounds_cannot_confirm_usage() {
-        assert_eq!(
-            ResponseBilling::default().billed_inference_ids(),
-            Err(UnbilledRound::MissingUsage)
-        );
+    fn usage_is_not_confirmed_without_tokens_for_every_round() {
+        type Script = fn(&ResponseBilling);
+        let rows: [(&str, Script, bool); 4] = [
+            ("no rounds", |_| {}, false),
+            ("usage before any round", |b| b.record_usage(5, 5), false),
+            (
+                "last round without usage",
+                |b| {
+                    b.begin_round(Uuid::new_v4());
+                    b.record_usage(5, 5);
+                    b.begin_round(Uuid::new_v4());
+                },
+                true,
+            ),
+            (
+                "round with zero tokens",
+                |b| {
+                    b.begin_round(Uuid::new_v4());
+                    b.record_usage(0, 0);
+                },
+                true,
+            ),
+        ];
+        for (name, script, has_round) in rows {
+            let billing = ResponseBilling::default();
+            script(&billing);
+            assert_eq!(
+                billing.billed_inference_ids(),
+                Err(UnbilledRound::MissingUsage),
+                "{name}"
+            );
+            assert_eq!(billing.first_inference_id().is_some(), has_round, "{name}");
+        }
     }
 
     #[tokio::test]

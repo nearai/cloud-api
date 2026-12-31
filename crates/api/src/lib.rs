@@ -75,6 +75,8 @@ pub const MAX_IMAGE_EDIT_BODY_SIZE: usize = 50 * 1024 * 1024; // 50 MiB
 
 #[derive(Clone)]
 pub struct DomainServices {
+    /// See [`AppState::usage_recording_limit`].
+    pub usage_recording_limit: std::time::Duration,
     pub response_service: Arc<services::ResponseService>,
     pub completion_service: Arc<services::CompletionServiceImpl>,
     pub models_service: Arc<services::models::ModelsServiceImpl>,
@@ -262,6 +264,7 @@ pub async fn init_domain_services_with_cloud_platform(
     let response_service = Arc::new(services::ResponseService::new(completion_service.clone()));
 
     DomainServices {
+        usage_recording_limit: routes::api::USAGE_RECORDING_LIMIT,
         cloud_platform_check_api_key,
         admission,
         response_service,
@@ -490,6 +493,7 @@ pub fn build_app_with_config(domain_services: DomainServices, config: Arc<ApiCon
         ohttp_gateway,
         ohttp_attestation,
         http_client: reqwest::Client::new(),
+        usage_recording_limit: domain_services.usage_recording_limit,
     };
 
     let rate_limit_state = middleware::RateLimitState::default();

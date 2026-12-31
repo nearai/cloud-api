@@ -77,6 +77,30 @@ async fn a_text_completion_is_metered_like_a_chat_completion() {
     assert_eq!(usage[0]["payload"]["model_id"], MODEL);
     // Admitted as a text completion.
     assert_eq!(usage[0]["payload"]["product"], "completion");
+
+    // Streamed, the client gets text chunks only, and the provider's usage is billed.
+    let response = stack
+        .server
+        .post("/v1/completions")
+        .add_header("Authorization", format!("Bearer {key}"))
+        .add_header("User-Agent", crate::stack::MOCK_USER_AGENT)
+        .json(&json!({"model": MODEL, "prompt": "Hello", "stream": true}))
+        .await;
+    assert_eq!(response.status_code(), 200, "{}", response.text());
+    let body = response.text();
+    let mut text = String::new();
+    for data in body.lines().filter_map(|line| line.strip_prefix("data: ")) {
+        if data.trim() == "[DONE]" {
+            continue;
+        }
+        let chunk: Value = serde_json::from_str(data).expect("stream data is JSON");
+        assert_eq!(chunk["object"], "text_completion", "{chunk}");
+        text.push_str(chunk["choices"][0]["text"].as_str().unwrap_or_default());
+    }
+    assert!(!text.is_empty(), "{body}");
+    let usage = stack.published_exactly(2).await;
+    assert!(crate::records::qty(&usage[1], "input_tokens").unwrap() > 0);
+    assert!(crate::records::qty(&usage[1], "output_tokens").unwrap() > 0);
 }
 
 #[tokio::test]
@@ -236,6 +260,9 @@ async fn the_model_list_is_the_platforms_catalog() {
 async fn provider_overload_is_429_and_records_no_usage() {
     let stack = Stack::start().await;
     let (key, _) = stack.tenant("overload").await;
+    stack
+        .pool
+        .set_retry_initial_delay(std::time::Duration::from_millis(1));
     stack
         .provider
         .set_error_override(Some(CompletionError::HttpError {

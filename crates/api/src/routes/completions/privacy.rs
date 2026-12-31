@@ -265,6 +265,7 @@ async fn settle_privacy_usage(
         endpoint.label(),
         identity.usage.clone(),
         model_name,
+        app_state.usage_recording_limit,
     )
     .await?;
 

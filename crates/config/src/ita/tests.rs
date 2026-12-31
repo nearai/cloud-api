@@ -1,6 +1,5 @@
 use super::*;
 use serde::Deserialize;
-use serial_test::serial;
 
 const POLICY_A: &str = "11111111-1111-4111-8111-111111111111";
 const POLICY_B: &str = "22222222-2222-4222-8222-222222222222";
@@ -28,7 +27,6 @@ fn clear_ita_env() {
 }
 
 #[test]
-#[serial]
 fn ita_defaults_when_disabled() {
     // Given: no ITA environment is configured.
     clear_ita_env();
@@ -57,7 +55,6 @@ fn ita_defaults_when_disabled() {
 }
 
 #[test]
-#[serial]
 fn ita_key_file_is_trimmed_when_enabled() {
     // Given: ITA is enabled and the API key is mounted as a file.
     clear_ita_env();
@@ -76,7 +73,6 @@ fn ita_key_file_is_trimmed_when_enabled() {
 }
 
 #[test]
-#[serial]
 fn ita_debug_format_redacts_api_key_material() {
     // Given: ITA is enabled with fake key material.
     clear_ita_env();
@@ -95,7 +91,6 @@ fn ita_debug_format_redacts_api_key_material() {
 }
 
 #[test]
-#[serial]
 fn ita_empty_key_is_absent_and_error_does_not_print_secret_material() {
     // Given: ITA is enabled with an empty direct key and a separate secret-like value nearby.
     clear_ita_env();
@@ -113,7 +108,6 @@ fn ita_empty_key_is_absent_and_error_does_not_print_secret_material() {
 }
 
 #[test]
-#[serial]
 fn ita_custom_urls_are_accepted_and_invalid_urls_are_rejected() {
     // Given: ITA is enabled with custom regional URLs.
     clear_ita_env();
@@ -144,7 +138,6 @@ fn ita_custom_urls_are_accepted_and_invalid_urls_are_rejected() {
 }
 
 #[test]
-#[serial]
 fn ita_token_signing_alg_accepts_ps384_and_rs256_only() {
     // Given: ITA is enabled with PS384.
     clear_ita_env();
@@ -180,7 +173,6 @@ fn ita_token_signing_alg_accepts_ps384_and_rs256_only() {
 }
 
 #[test]
-#[serial]
 fn ita_invalid_token_signing_alg_failure_does_not_print_key_material() {
     // Given: ITA is enabled with an empty key and an unsupported signing algorithm.
     clear_ita_env();
@@ -199,7 +191,6 @@ fn ita_invalid_token_signing_alg_failure_does_not_print_key_material() {
 }
 
 #[test]
-#[serial]
 fn ita_policy_ids_parse_and_enforce_count_and_length_bounds() {
     // Given: comma-separated policy UUIDs with whitespace.
     clear_ita_env();
@@ -275,7 +266,6 @@ fn ita_policy_ids_deserialize_rejects_unvalidated_policy_values() {
 }
 
 #[test]
-#[serial]
 fn ita_request_policy_overrides_replace_env_defaults() {
     // Given: ITA config has default policy behavior from env.
     clear_ita_env();

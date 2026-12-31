@@ -229,6 +229,7 @@ pub async fn score(
                 "Score",
                 usage_ticket,
                 &model.model_name,
+                app_state.usage_recording_limit,
             )
             .await
             {

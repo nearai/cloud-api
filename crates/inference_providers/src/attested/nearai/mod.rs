@@ -4055,7 +4055,6 @@ impl InferenceProvider for Provider {
 mod tests {
     use super::*;
     use crate::{models::TopProviderInfo, ChatCompletionChunk, StreamChunk};
-    use serial_test::serial;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -4372,10 +4371,8 @@ mod tests {
     /// Helper that scrubs both timeout env vars before/after a closure runs,
     /// preventing parent shell exports from leaking into the test.
     ///
-    /// TODO(rust 1.81+): `std::env::set_var` / `remove_var` become `unsafe` to
-    /// call (parallel-process env-mutation is not race-free). Either wrap with
-    /// `unsafe { ... }` and rely on `#[serial]` to serialize, or migrate to
-    /// the `temp-env` crate which encapsulates the unsafety.
+    /// Mutating the environment is safe here because nextest runs each test in its own
+    /// process.
     fn with_clean_timeout_env<R>(f: impl FnOnce() -> R) -> R {
         let prev_completion = std::env::var("VLLM_PROVIDER_COMPLETION_TIMEOUT").ok();
         let prev_control = std::env::var("VLLM_PROVIDER_CONTROL_TIMEOUT").ok();
@@ -4394,7 +4391,6 @@ mod tests {
     }
 
     #[test]
-    #[serial]
     fn vllm_config_uses_default_timeouts_when_env_unset() {
         with_clean_timeout_env(|| {
             let cfg = Config::new("http://x".to_string(), None, None);
@@ -4418,7 +4414,6 @@ mod tests {
     }
 
     #[test]
-    #[serial]
     fn vllm_config_reads_env_vars_when_present() {
         with_clean_timeout_env(|| {
             std::env::set_var("VLLM_PROVIDER_COMPLETION_TIMEOUT", "1234");
@@ -4430,7 +4425,6 @@ mod tests {
     }
 
     #[test]
-    #[serial]
     fn vllm_config_positional_arg_overrides_completion_env() {
         with_clean_timeout_env(|| {
             std::env::set_var("VLLM_PROVIDER_COMPLETION_TIMEOUT", "1234");
@@ -4444,7 +4438,6 @@ mod tests {
     }
 
     #[test]
-    #[serial]
     fn vllm_config_falls_back_to_default_on_unparseable_env() {
         with_clean_timeout_env(|| {
             std::env::set_var("VLLM_PROVIDER_COMPLETION_TIMEOUT", "not-a-number");
@@ -5256,6 +5249,7 @@ mod tests {
         ) -> Result<reqwest::Client, crate::BackendVerifyError> {
             self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             // Yield so that concurrent callers queue on the permit.
+            // sleep: keeps the verification in flight so concurrent callers queue on the permit.
             tokio::time::sleep(Duration::from_millis(10)).await;
             Err(self.error.clone())
         }
@@ -5452,9 +5446,7 @@ mod tests {
     /// Asserts on the *connection count* (exactly one TCP accept = no retry; a
     /// retry would open a second), not on wall-clock elapsed — the behavioral
     /// check is deterministic, so the test is immune to test-harness CPU load.
-    /// An earlier wall-clock bound flaked under the parallel pool, and
-    /// `#[serial]` does not help: it only serializes against other `#[serial]`
-    /// tests, not the non-serial async load that actually skews the timing.
+    /// An earlier wall-clock bound flaked under the parallel pool.
     #[tokio::test]
     async fn test_timeout_does_not_trigger_bucket_clear_retry() {
         use crate::{ChatCompletionParams, ChatMessage, InferenceProvider, MessageRole};

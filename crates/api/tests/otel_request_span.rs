@@ -30,6 +30,7 @@ fn app() -> Router {
                         return None;
                     }
                     if n == 2 {
+                        // sleep: the last chunk is late on purpose, so the span has to outlive the response head.
                         tokio::time::sleep(Duration::from_millis(50)).await;
                     }
                     Some((Ok::<_, Infallible>(format!("chunk{n}")), n + 1))

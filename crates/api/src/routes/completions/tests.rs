@@ -153,30 +153,26 @@ fn make_model_with_pricing(
 }
 
 #[test]
-fn model_with_pricing_to_info_emits_effective_output_limits_in_public_json() {
-    let mut model = make_model_with_pricing(None, None);
-    model.max_output_length = Some(2_048);
+fn model_info_publishes_the_output_limit_only_when_there_is_one() {
+    for limit in [Some(2_048), None] {
+        let mut model = make_model_with_pricing(None, None);
+        model.max_output_length = limit;
 
-    let info = model_with_pricing_to_info(model);
-    let json = serde_json::to_value(&info).unwrap();
+        let info = model_with_pricing_to_info(model);
+        let json = serde_json::to_value(&info).unwrap();
 
-    assert_eq!(json["max_output_length"], 2_048);
-    assert_eq!(json["top_provider"]["max_completion_tokens"], 2_048);
-}
-
-#[test]
-fn model_with_pricing_to_info_omits_output_limit_keys_when_none() {
-    let mut model = make_model_with_pricing(None, None);
-    model.max_output_length = None;
-
-    let info = model_with_pricing_to_info(model);
-    let json = serde_json::to_value(&info).unwrap();
-
-    assert!(json.get("max_output_length").is_none());
-    assert!(
-            json["top_provider"].get("max_completion_tokens").is_none(),
-            "serialized top_provider must omit max_completion_tokens when no effective output limit exists"
+        let expected = limit.map(serde_json::Value::from);
+        assert_eq!(
+            json.get("max_output_length"),
+            expected.as_ref(),
+            "{limit:?}"
         );
+        assert_eq!(
+            json["top_provider"].get("max_completion_tokens"),
+            expected.as_ref(),
+            "{limit:?}"
+        );
+    }
 }
 
 #[test]
@@ -220,38 +216,25 @@ fn model_with_architecture_preserves_real_modalities() {
 }
 
 #[test]
-fn model_without_cache_read_pricing_omits_input_cache_read() {
-    let info = model_with_pricing_to_info(make_model_with_pricing(None, None));
-    let json = serde_json::to_value(&info).unwrap();
+fn input_cache_read_is_published_only_when_cache_pricing_exists() {
+    // `Some(0)` is a free cache read and renders "0"; `None` disables cache pricing.
+    for (name, cost, expected) in [
+        ("disabled", None, None),
+        ("priced", Some(50_000), Some("0.00005")),
+        ("free", Some(0), Some("0")),
+    ] {
+        let mut model = make_model_with_pricing(None, None);
+        model.cache_read_cost_per_token = cost;
 
-    assert!(
-        json["pricing"].get("input_cache_read").is_none(),
-        "None means cache pricing is disabled and input_cache_read must be omitted"
-    );
-}
+        let info = model_with_pricing_to_info(model);
+        let json = serde_json::to_value(&info).unwrap();
 
-#[test]
-fn model_with_cache_read_pricing_emits_positive_input_cache_read() {
-    let mut model = make_model_with_pricing(None, None);
-    model.cache_read_cost_per_token = Some(50_000);
-
-    let info = model_with_pricing_to_info(model);
-    let json = serde_json::to_value(&info).unwrap();
-
-    assert_eq!(json["pricing"]["input_cache_read"], "0.00005");
-}
-
-#[test]
-fn model_with_free_cache_read_pricing_emits_zero_input_cache_read() {
-    // Some(0) is a genuinely free cache-read price — unlike None
-    // (disabled), it must render as the string "0", not be omitted.
-    let mut model = make_model_with_pricing(None, None);
-    model.cache_read_cost_per_token = Some(0);
-
-    let info = model_with_pricing_to_info(model);
-    let json = serde_json::to_value(&info).unwrap();
-
-    assert_eq!(json["pricing"]["input_cache_read"], "0");
+        assert_eq!(
+            json["pricing"].get("input_cache_read"),
+            expected.map(serde_json::Value::from).as_ref(),
+            "{name}"
+        );
+    }
 }
 
 #[test]
@@ -476,251 +459,182 @@ fn oversized_padded_done_marker_is_not_held() {
     assert!(held.is_empty(), "rejected bytes must not be retained");
 }
 
+/// Stream usage is reshaped only when the route can safely re-serialize the chunks. Then
+/// usage is rewritten (client asked for it) or stripped (it did not), and attested streams
+/// are re-signed at the gateway. Otherwise the provider's bytes pass through.
 #[test]
-fn include_usage_rewrites_and_signs_attested_streams() {
-    let request = chat_request_with_include_usage(Some(true));
-    let mode = chat_stream_usage_mode(&request, Some(true), false);
+fn stream_usage_mode_depends_on_request_and_model() {
+    use serde_json::{json, Value};
 
-    assert!(mode.rewrite_public_stream_usage);
-    assert!(mode.gateway_signature_enabled);
-    // rewrite already handles usage shaping; strip is not additionally needed
-    assert!(!mode.strip_intermediate_usage);
-}
+    const PASSTHROUGH: (bool, bool, bool) = (false, false, false);
+    const ATTESTED: Option<bool> = Some(true);
+    const NOT_ATTESTED: Option<bool> = Some(false);
+    const NO_METADATA: Option<bool> = None;
+    let continuous = || {
+        (
+            "stream_options",
+            json!({"include_usage": true, "continuous_usage_stats": true}),
+        )
+    };
+    let audio = || ("modalities", json!(["text", "audio"]));
 
-#[test]
-fn include_usage_rewrites_non_attested_streams() {
-    let request = chat_request_with_include_usage(Some(true));
-    let mode = chat_stream_usage_mode(&request, Some(false), false);
+    struct Row {
+        name: &'static str,
+        include_usage: Option<bool>,
+        extra: Vec<(&'static str, Value)>,
+        attested: Option<bool>,
+        e2ee: bool,
+        /// (rewrite public usage, strip intermediate usage, gateway signature)
+        expected: (bool, bool, bool),
+    }
+    let rows = [
+        Row {
+            name: "include_usage, attested",
+            include_usage: Some(true),
+            extra: vec![],
+            attested: ATTESTED,
+            e2ee: false,
+            expected: (true, false, true),
+        },
+        Row {
+            name: "include_usage, not attested",
+            include_usage: Some(true),
+            extra: vec![],
+            attested: NOT_ATTESTED,
+            e2ee: false,
+            expected: (true, false, false),
+        },
+        Row {
+            name: "default, attested",
+            include_usage: None,
+            extra: vec![],
+            attested: ATTESTED,
+            e2ee: false,
+            expected: (false, true, true),
+        },
+        Row {
+            name: "include_usage false, attested",
+            include_usage: Some(false),
+            extra: vec![],
+            attested: ATTESTED,
+            e2ee: false,
+            expected: (false, true, true),
+        },
+        Row {
+            name: "default, not attested",
+            include_usage: None,
+            extra: vec![],
+            attested: NOT_ATTESTED,
+            e2ee: false,
+            expected: (false, true, false),
+        },
+        Row {
+            name: "include_usage false, not attested",
+            include_usage: Some(false),
+            extra: vec![],
+            attested: NOT_ATTESTED,
+            e2ee: false,
+            expected: (false, true, false),
+        },
+        Row {
+            name: "continuous stats only, no metadata",
+            include_usage: None,
+            extra: vec![("stream_options", json!({"continuous_usage_stats": true}))],
+            attested: NO_METADATA,
+            e2ee: false,
+            expected: PASSTHROUGH,
+        },
+        Row {
+            name: "include_usage, no metadata",
+            include_usage: Some(true),
+            extra: vec![],
+            attested: NO_METADATA,
+            e2ee: false,
+            expected: PASSTHROUGH,
+        },
+        Row {
+            name: "default, no metadata",
+            include_usage: None,
+            extra: vec![],
+            attested: NO_METADATA,
+            e2ee: false,
+            expected: PASSTHROUGH,
+        },
+        Row {
+            name: "continuous stats, attested",
+            include_usage: Some(true),
+            extra: vec![continuous()],
+            attested: ATTESTED,
+            e2ee: false,
+            expected: PASSTHROUGH,
+        },
+        Row {
+            name: "continuous stats, e2ee",
+            include_usage: Some(true),
+            extra: vec![continuous()],
+            attested: ATTESTED,
+            e2ee: true,
+            expected: PASSTHROUGH,
+        },
+        Row {
+            name: "continuous stats, audio",
+            include_usage: Some(true),
+            extra: vec![continuous(), audio()],
+            attested: ATTESTED,
+            e2ee: false,
+            expected: PASSTHROUGH,
+        },
+        Row {
+            name: "e2ee, attested",
+            include_usage: None,
+            extra: vec![],
+            attested: ATTESTED,
+            e2ee: true,
+            expected: PASSTHROUGH,
+        },
+        Row {
+            name: "audio, attested",
+            include_usage: None,
+            extra: vec![audio()],
+            attested: ATTESTED,
+            e2ee: false,
+            expected: PASSTHROUGH,
+        },
+        Row {
+            name: "e2ee, not attested",
+            include_usage: None,
+            extra: vec![],
+            attested: NOT_ATTESTED,
+            e2ee: true,
+            expected: PASSTHROUGH,
+        },
+        Row {
+            name: "audio, not attested",
+            include_usage: None,
+            extra: vec![audio()],
+            attested: NOT_ATTESTED,
+            e2ee: false,
+            expected: PASSTHROUGH,
+        },
+    ];
 
-    assert!(mode.rewrite_public_stream_usage);
-    // Incognito signing is selected independently of usage shaping by the route.
-    assert!(!mode.gateway_signature_enabled);
-    assert!(!mode.strip_intermediate_usage);
-}
-
-#[test]
-fn default_attested_stream_strips_usage_and_signs_at_gateway() {
-    // Default streaming for ATTESTED models: the self-hosted upstream always
-    // emits per-chunk usage plus a trailing usage-only chunk (the nearai
-    // provider forces include_usage + continuous_usage_stats for billing), so
-    // the route must strip usage and drop the trailing chunk per OpenAI spec.
-    // Re-serializing breaks byte-exact provider-signature verification, so the
-    // gateway signature covers the rewritten client-facing bytes instead —
-    // same mechanism as the include_usage:true rewrite path.
-    let request = chat_request_with_include_usage(None);
-    let mode = chat_stream_usage_mode(&request, Some(true), false);
-
-    assert!(!mode.rewrite_public_stream_usage);
-    assert!(
-        mode.strip_intermediate_usage,
-        "attested default streams must strip usage per OpenAI spec"
-    );
-    assert!(
-        mode.gateway_signature_enabled,
-        "stripped attested streams must be gateway-signed so the stored \
-             signature matches the bytes the client received"
-    );
-}
-
-#[test]
-fn include_usage_false_attested_stream_strips_usage_and_signs_at_gateway() {
-    // Explicit include_usage:false for ATTESTED model: same as default —
-    // strip usage, drop the trailing usage-only chunk, gateway-sign the
-    // rewritten bytes.
-    let request = chat_request_with_include_usage(Some(false));
-    let mode = chat_stream_usage_mode(&request, Some(true), false);
-
-    assert!(!mode.rewrite_public_stream_usage);
-    assert!(mode.strip_intermediate_usage);
-    assert!(mode.gateway_signature_enabled);
-}
-
-#[test]
-fn default_non_attested_stream_strips_intermediate_usage() {
-    // Non-attested (external) models: no TEE signature to preserve.
-    // Strip usage so intermediate chunks carry `usage: null` per OpenAI spec.
-    let request = chat_request_with_include_usage(None);
-    let mode = chat_stream_usage_mode(&request, Some(false), false);
-
-    assert!(!mode.rewrite_public_stream_usage);
-    assert!(!mode.gateway_signature_enabled);
-    assert!(mode.strip_intermediate_usage);
-}
-
-#[test]
-fn include_usage_false_non_attested_stream_strips_intermediate_usage() {
-    let request = chat_request_with_include_usage(Some(false));
-    let mode = chat_stream_usage_mode(&request, Some(false), false);
-
-    assert!(!mode.rewrite_public_stream_usage);
-    assert!(!mode.gateway_signature_enabled);
-    assert!(mode.strip_intermediate_usage);
-}
-
-#[test]
-fn continuous_usage_stats_preserves_passthrough() {
-    let mut request = chat_request_with_include_usage(None);
-    request.extra.insert(
-        "stream_options".to_string(),
-        serde_json::json!({ "continuous_usage_stats": true }),
-    );
-    // continuous_usage_stats is an explicit request for per-chunk usage;
-    // strip_intermediate_usage must be false so those stats flow through.
-    let mode = chat_stream_usage_mode(&request, None, false);
-
-    assert!(!mode.rewrite_public_stream_usage);
-    assert!(!mode.gateway_signature_enabled);
-    assert!(!mode.strip_intermediate_usage);
-}
-
-#[test]
-fn include_usage_true_with_metadata_lookup_failure_preserves_passthrough() {
-    // Regression test: when the client explicitly requests include_usage:true but
-    // model metadata is unavailable (model_attestation_supported == None, e.g. the
-    // model is absent from the catalog or get_models_with_pricing() errored), both
-    // rewrite_public_stream_usage and strip_intermediate_usage must be false so
-    // the stream falls back to byte-exact passthrough. Before the fix, this path
-    // could activate strip_intermediate_usage, silently dropping all usage from the
-    // response — strictly worse than the prior passthrough behaviour.
-    let request = chat_request_with_include_usage(Some(true));
-    let mode = chat_stream_usage_mode(&request, None, false);
-
-    assert!(
-        !mode.rewrite_public_stream_usage,
-        "rewrite requires model metadata; must be false when metadata unavailable"
-    );
-    assert!(
-        !mode.strip_intermediate_usage,
-        "explicit include_usage:true must never strip usage, even on metadata lookup failure"
-    );
-}
-
-#[test]
-fn default_stream_with_metadata_lookup_failure_preserves_passthrough() {
-    // Default streaming with model metadata unavailable
-    // (model_attestation_supported == None): fall back to byte-exact
-    // passthrough. Without metadata we cannot know whether the stream needs
-    // a gateway signature, so rewriting would either break provider-signature
-    // verification (attested) or be applied blindly; passthrough is the safe
-    // fallback, matching the include_usage:true metadata-failure behaviour.
-    let request = chat_request_with_include_usage(None);
-    let mode = chat_stream_usage_mode(&request, None, false);
-
-    assert!(!mode.rewrite_public_stream_usage);
-    assert!(!mode.gateway_signature_enabled);
-    assert!(
-        !mode.strip_intermediate_usage,
-        "metadata lookup failure must preserve raw passthrough"
-    );
-}
-
-#[test]
-fn include_usage_true_non_attested_does_not_strip() {
-    // When include_usage:true and model_attestation_supported == Some(false),
-    // rewrite_public_stream_usage handles usage shaping; strip must not also fire.
-    let request = chat_request_with_include_usage(Some(true));
-    let mode = chat_stream_usage_mode(&request, Some(false), false);
-
-    assert!(
-        mode.rewrite_public_stream_usage,
-        "non-attested + include_usage:true should use the rewrite path"
-    );
-    assert!(
-        !mode.strip_intermediate_usage,
-        "strip must not fire when include_usage:true — client asked for usage"
-    );
-}
-
-#[test]
-fn continuous_usage_stats_opts_out_of_rewrite() {
-    let mut request = chat_request_with_include_usage(Some(true));
-    request.extra.insert(
-        "stream_options".to_string(),
-        serde_json::json!({
-            "include_usage": true,
-            "continuous_usage_stats": true
-        }),
-    );
-
-    let passthrough = chat_stream_usage_mode(&request, Some(true), false);
-    assert!(!passthrough.rewrite_public_stream_usage);
-    assert!(!passthrough.gateway_signature_enabled);
-    assert!(!passthrough.strip_intermediate_usage);
-
-    let e2ee_passthrough = chat_stream_usage_mode(&request, Some(true), true);
-    assert!(!e2ee_passthrough.rewrite_public_stream_usage);
-    assert!(!e2ee_passthrough.strip_intermediate_usage);
-
-    request.extra.insert(
-        "modalities".to_string(),
-        serde_json::json!(["text", "audio"]),
-    );
-    let audio_passthrough = chat_stream_usage_mode(&request, Some(true), false);
-    assert!(!audio_passthrough.rewrite_public_stream_usage);
-    assert!(!audio_passthrough.strip_intermediate_usage);
-}
-
-#[test]
-fn e2ee_stream_preserves_passthrough() {
-    // E2EE chunks are opaque; cannot modify them.
-    let request = chat_request_with_include_usage(None);
-    let mode = chat_stream_usage_mode(&request, Some(true), true);
-
-    assert!(!mode.rewrite_public_stream_usage);
-    assert!(!mode.gateway_signature_enabled);
-    assert!(!mode.strip_intermediate_usage);
-}
-
-#[test]
-fn non_text_modality_stream_preserves_passthrough() {
-    let mut request = chat_request_with_include_usage(None);
-    request.extra.insert(
-        "modalities".to_string(),
-        serde_json::json!(["text", "audio"]),
-    );
-    let mode = chat_stream_usage_mode(&request, Some(true), false);
-
-    assert!(!mode.rewrite_public_stream_usage);
-    assert!(!mode.gateway_signature_enabled);
-    assert!(!mode.strip_intermediate_usage);
-}
-
-#[test]
-fn e2ee_non_attested_stream_does_not_strip_intermediate_usage() {
-    // Regression guard: E2EE chunks are opaque ciphertext — stripping usage
-    // requires parsing and re-serializing, which would corrupt or discard
-    // encrypted payload bytes. The `!e2ee_active` guard in
-    // `chat_stream_usage_mode` must hold even when
-    // `model_attestation_supported == Some(false)`, i.e. the non-attested
-    // path that would otherwise activate strip_intermediate_usage.
-    let request = chat_request_with_include_usage(None);
-    let mode = chat_stream_usage_mode(&request, Some(false), true /* e2ee_active */);
-
-    assert!(
-        !mode.strip_intermediate_usage,
-        "E2EE streams must never activate strip_intermediate_usage: \
-             chunks are opaque ciphertext and cannot be re-serialized"
-    );
-}
-
-#[test]
-fn non_text_modality_non_attested_stream_does_not_strip_intermediate_usage() {
-    // Regression guard: non-text modality streams (e.g. audio) carry binary
-    // or provider-specific payloads that must not be re-serialized. The
-    // `!chat_stream_has_non_text_modalities` guard in `chat_stream_usage_mode`
-    // must hold even when `model_attestation_supported == Some(false)`.
-    let mut request = chat_request_with_include_usage(None);
-    request.extra.insert(
-        "modalities".to_string(),
-        serde_json::json!(["text", "audio"]),
-    );
-    let mode = chat_stream_usage_mode(&request, Some(false), false);
-
-    assert!(
-        !mode.strip_intermediate_usage,
-        "non-text modality streams must never activate strip_intermediate_usage: \
-             payloads may be binary/provider-specific and cannot be re-serialized"
-    );
+    let mut failures = Vec::new();
+    for row in rows {
+        let mut request = chat_request_with_include_usage(row.include_usage);
+        for (key, value) in row.extra {
+            request.extra.insert(key.to_string(), value);
+        }
+        let mode = chat_stream_usage_mode(&request, row.attested, row.e2ee);
+        let got = (
+            mode.rewrite_public_stream_usage,
+            mode.strip_intermediate_usage,
+            mode.gateway_signature_enabled,
+        );
+        if got != row.expected {
+            failures.push(format!("{}: got {got:?}", row.name));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 #[test]
@@ -1240,89 +1154,65 @@ fn sse_error_frame_uses_public_messages_for_provider_failures() {
     }
 }
 
+/// Client errors keep the upstream status and message. A rejected gateway credential or an
+/// upstream failure is a generic 500: its body may hold credentials or internal details.
 #[test]
-fn test_classify_provider_error_404_surfaces_message() {
-    let (status, error_type, message) =
-        classify_provider_error(404, "model 'foo' not found".to_string());
-    assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(error_type, "not_found_error");
-    assert_eq!(message, "model 'foo' not found");
-}
+fn classify_provider_error_surfaces_client_errors_and_masks_the_rest() {
+    const GENERIC: &str = "Embeddings request failed. Please try again later.";
+    const SERVER: StatusCode = StatusCode::INTERNAL_SERVER_ERROR;
+    // (upstream status and body, status, type, message, text the message must not contain)
+    type Row<'a> = (u16, &'a str, StatusCode, &'a str, &'a str, &'a [&'a str]);
+    fn surfaced<'a>(upstream: u16, body: &'a str, status: StatusCode, kind: &'a str) -> Row<'a> {
+        (upstream, body, status, kind, body, &[])
+    }
+    fn masked<'a>(upstream: u16, body: &'a str, leaks: &'a [&'a str]) -> Row<'a> {
+        (upstream, body, SERVER, "server_error", GENERIC, leaks)
+    }
+    let rows = [
+        surfaced(
+            404,
+            "model 'foo' not found",
+            StatusCode::NOT_FOUND,
+            "not_found_error",
+        ),
+        surfaced(
+            429,
+            "too many concurrent requests",
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limit_error",
+        ),
+        surfaced(
+            400,
+            "dimensions is not supported for this model",
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+        ),
+        surfaced(
+            422,
+            "validation failed",
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_request_error",
+        ),
+        masked(401, "Invalid API key 'sk-***'", &["sk-"]),
+        masked(403, "Forbidden: backend ACL denied", &[]),
+        masked(407, "proxy auth required", &[]),
+        masked(
+            502,
+            "RuntimeError: traceback...internal-host:9000",
+            &["traceback", "internal-host"],
+        ),
+    ];
 
-#[test]
-fn test_classify_provider_error_429_surfaces_message() {
-    let (status, error_type, message) =
-        classify_provider_error(429, "too many concurrent requests".to_string());
-    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(error_type, "rate_limit_error");
-    assert_eq!(message, "too many concurrent requests");
-}
-
-#[test]
-fn test_classify_provider_error_400_surfaces_message() {
-    let (status, error_type, message) = classify_provider_error(
-        400,
-        "dimensions is not supported for this model".to_string(),
-    );
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(error_type, "invalid_request_error");
-    assert_eq!(message, "dimensions is not supported for this model");
-}
-
-#[test]
-fn test_classify_provider_error_422_preserves_upstream_status() {
-    let (status, error_type, message) =
-        classify_provider_error(422, "validation failed".to_string());
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(error_type, "invalid_request_error");
-    assert_eq!(message, "validation failed");
-}
-
-#[test]
-fn test_classify_provider_error_401_masked_as_5xx() {
-    // 401 from upstream means *our* credentials are wrong — the client
-    // did nothing to cause it, so we must not echo the auth error.
-    let (status, error_type, message) =
-        classify_provider_error(401, "Invalid API key 'sk-***'".to_string());
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-    assert_eq!(error_type, "server_error");
-    assert!(
-        !message.contains("sk-"),
-        "must not leak upstream credentials in surfaced message"
-    );
-    assert!(message.contains("try again later"));
-}
-
-#[test]
-fn test_classify_provider_error_403_masked_as_5xx() {
-    let (status, error_type, message) =
-        classify_provider_error(403, "Forbidden: backend ACL denied".to_string());
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-    assert_eq!(error_type, "server_error");
-    assert_eq!(
-        message,
-        "Embeddings request failed. Please try again later."
-    );
-}
-
-#[test]
-fn test_classify_provider_error_407_masked_as_5xx() {
-    let (status, error_type, _) = classify_provider_error(407, "proxy auth required".to_string());
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-    assert_eq!(error_type, "server_error");
-}
-
-#[test]
-fn test_classify_provider_error_5xx_masked() {
-    // 5xx bodies may contain stack traces or internal details — never echo.
-    let (status, error_type, message) = classify_provider_error(
-        502,
-        "RuntimeError: traceback...internal-host:9000".to_string(),
-    );
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-    assert_eq!(error_type, "server_error");
-    assert!(!message.contains("traceback"));
-    assert!(!message.contains("internal-host"));
+    let mut failures = Vec::new();
+    for (upstream, body, status, kind, expected, leaks) in rows {
+        let got = classify_provider_error(upstream, body.to_string());
+        let wrong = (got.0, got.1, got.2.as_str()) != (status, kind, expected)
+            || leaks.iter().any(|leak| got.2.contains(leak));
+        if wrong {
+            failures.push(format!("{upstream}: got {got:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 #[test]

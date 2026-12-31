@@ -509,14 +509,15 @@ async fn short_nonce_lifetime_can_still_serve_a_chat() {
 
 #[tokio::test]
 async fn discovery_that_exhausts_the_nonce_lifetime_skips_attestation() {
-    for streaming in [false, true] {
+    // A one-second batch is usable for half a second.
+    futures_util::future::join_all([false, true].map(|streaming| async move {
         let (_, pk) = instance_keypair();
         let key = b64(&pk);
         let verifier = Arc::new(RecordingVerifier::default());
         let (provider, server) = fixture(&[("pinned", &key)], verifier.clone()).await;
         Mock::given(path("/e2e/instances/chute"))
             .respond_with(
-                discovery(&[("pinned", &key)], 1).set_delay(std::time::Duration::from_millis(1100)),
+                discovery(&[("pinned", &key)], 1).set_delay(std::time::Duration::from_millis(600)),
             )
             .with_priority(1)
             .expect(1)
@@ -533,7 +534,8 @@ async fn discovery_that_exhausts_the_nonce_lifetime_skips_attestation() {
         assert!(server.received_requests().await.unwrap().iter().all(|r| {
             r.url.path() != "/chutes/chute/evidence" && r.url.path() != "/e2e/invoke"
         }));
-    }
+    }))
+    .await;
 }
 
 #[tokio::test]

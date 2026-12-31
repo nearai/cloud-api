@@ -108,6 +108,7 @@ async fn settle(condition: impl Fn() -> bool) {
         if condition() {
             return;
         }
+        // sleep: paused clock; advances virtual time between checks.
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     panic!("condition not reached");
@@ -183,6 +184,7 @@ async fn a_fast_first_fetch_is_not_retried() {
     assert_eq!(elapsed, Duration::ZERO);
     assert_eq!(t.stored_algos(), vec!["ecdsa", "ed25519"]);
     settle(|| t.released() == 1).await;
+    // sleep: paused clock; runs out every retry timer so a late fetch would show.
     tokio::time::sleep(Duration::from_secs(60)).await;
     assert!(t.provider.new_connection_fetches().is_empty());
     assert!(t.outcomes().is_empty());
@@ -204,6 +206,7 @@ async fn a_first_fetch_answering_during_the_retry_is_stored_once() {
     assert_eq!(elapsed, Duration::from_millis(1500));
     settle(|| t.outcomes().len() == 1 && t.released() == 1).await;
     assert_eq!(t.outcomes(), vec!["outcome:unneeded".to_string()]);
+    // sleep: paused clock; runs out every retry timer so a late fetch would show.
     tokio::time::sleep(Duration::from_secs(60)).await;
     assert_eq!(t.stored_algos(), vec!["ecdsa", "ed25519"]);
     assert_eq!(t.repository.batch_sizes(), vec![2], "stored once");
@@ -290,6 +293,7 @@ async fn an_arrival_after_the_report_is_stored_at_once() {
     assert_eq!(elapsed, PROVIDER_SIGNATURE_FETCH_TIMEOUT);
     assert!(t.stored_algos().is_empty());
 
+    // sleep: paused clock; moves past the arrival of the late signature.
     tokio::time::sleep(SECOND + Duration::from_millis(10)).await;
     assert_eq!(t.stored_algos(), vec!["ecdsa"]);
     assert_eq!(t.released(), 0, "the retry still runs for the other");
@@ -325,6 +329,7 @@ async fn a_definitive_http_error_is_not_retried() {
     assert!(result.is_err());
     assert_eq!(elapsed, Duration::ZERO);
     settle(|| t.released() == 1).await;
+    // sleep: paused clock; runs out every retry timer so a late fetch would show.
     tokio::time::sleep(Duration::from_secs(60)).await;
     assert!(t.provider.new_connection_fetches().is_empty());
     assert!(t.outcomes().is_empty());
@@ -366,6 +371,7 @@ async fn over_the_cap_nothing_is_retried_and_the_result_is_todays() {
     assert_eq!(elapsed, PROVIDER_SIGNATURE_FETCH_TIMEOUT);
     settle(|| t.released() == 1).await;
     assert_eq!(t.outcomes(), vec!["outcome:skipped".to_string()]);
+    // sleep: paused clock; runs out every retry timer so a late fetch would show.
     tokio::time::sleep(Duration::from_secs(60)).await;
     assert!(t.provider.new_connection_fetches().is_empty());
 }

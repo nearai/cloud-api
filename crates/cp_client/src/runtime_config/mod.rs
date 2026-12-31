@@ -62,6 +62,8 @@ pub struct RuntimeConfigOptions {
     pub initial_pause: Duration,
     /// How often to retry in the background while nothing has loaded yet.
     pub not_ready_retry: Duration,
+    /// Replaces the served poll interval, which is whole seconds. `None` outside tests.
+    pub poll_interval_override: Option<Duration>,
 }
 
 impl Default for RuntimeConfigOptions {
@@ -71,6 +73,7 @@ impl Default for RuntimeConfigOptions {
             initial_attempts: 3,
             initial_pause: Duration::from_millis(500),
             not_ready_retry: Duration::from_secs(5),
+            poll_interval_override: None,
         }
     }
 }
@@ -360,7 +363,12 @@ async fn poll(inner: Weak<Inner>) {
             };
             let config = RuntimeConfig { inner };
             if config.is_ready() {
-                config.client_tunables().config_poll
+                let served = config.client_tunables().config_poll;
+                config
+                    .inner
+                    .options
+                    .poll_interval_override
+                    .unwrap_or(served)
             } else {
                 jittered(config.inner.options.not_ready_retry)
             }

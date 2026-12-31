@@ -77,6 +77,7 @@ impl ModelsRepository for CountingModelsRepository {
     ) -> Result<Option<ModelWithPricing>, anyhow::Error> {
         self.resolves.fetch_add(1, Ordering::SeqCst);
         if !self.delay.is_zero() {
+            // sleep: the fake lookup is slow by the delay the test chose.
             tokio::time::sleep(self.delay).await;
         }
         if self.fail.load(Ordering::SeqCst) {
@@ -176,6 +177,7 @@ async fn entries_expire_after_ttl() {
         .resolve_model_cached("m", ModelCaller::Trusted)
         .await
         .unwrap();
+    // sleep: the cache TTL has to expire (real clock).
     tokio::time::sleep(Duration::from_millis(150)).await;
     service
         .resolve_model_cached("m", ModelCaller::Trusted)

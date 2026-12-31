@@ -54,9 +54,13 @@ ported streaming, billing, privacy and usage route tests send every request thro
 
 ## Seams
 
-- The only production seam is `api::init_domain_services_with_cloud_platform`:
+- The app is built through `api::init_domain_services_with_cloud_platform`:
   `init_domain_services` calls it after reading the platform client and the admission timeout
   from the environment, and the tests pass both in.
+- Three limits can be shortened so a test can outlast them; nothing else sets them:
+  `InferenceProviderPool::set_retry_initial_delay`,
+  `DomainServices::usage_recording_limit` (`StackOptions::usage_recording_limit`) and
+  `RuntimeConfigOptions::poll_interval_override`.
 
 ## The admit fixture
 

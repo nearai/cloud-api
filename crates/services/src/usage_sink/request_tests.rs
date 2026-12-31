@@ -23,6 +23,7 @@ async fn usage_records(sink: &MemorySink, count: usize) -> Vec<UsageRecord> {
             records.sort_by_key(|r| r.payload.attempt);
             return records;
         }
+        // sleep: poll interval of a bounded wait.
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     panic!("expected {count} usage records");

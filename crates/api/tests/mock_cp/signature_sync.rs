@@ -388,6 +388,7 @@ async fn a_write_slower_than_its_deadline_is_counted_and_the_request_does_not_wa
         if store.len() == 2 {
             break;
         }
+        // sleep: poll interval of a bounded wait.
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(store.len(), 2, "the late write was stored");

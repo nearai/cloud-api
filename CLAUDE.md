@@ -30,10 +30,10 @@ cargo clippy --all-targets --all-features -- -D warnings   # CI lint
 bash scripts/check_dep_guards.sh        # CI dependency guards
 cargo nextest run -E 'not binary(e2e_mock_cp)'   # every test except the e2e tier (add --lib --bins for unit tests only)
 cargo test --doc                        # doctests (nextest does not run them)
-cargo nextest run --test integration_tests   # provider tests (mock provider; USE_REAL_VLLM=true for a real vLLM)
 cargo nextest run -p api --test e2e_mock_cp  # mock cloud-platform e2e (must be nextest: process-wide state)
 python3 scripts/check_zdr_logging.py         # logging tripwire (CI lint)
 python3 -B -m unittest discover -s scripts/tests   # tests for the CI scripts
+python3 scripts/check_test_rules.py         # test rules (.claude/rules/testing.md), run by CI Lint
 python3 scripts/affected_crates.py --paths-file <file>   # crates a change reaches (CI test selection)
 ```
 
@@ -132,6 +132,5 @@ The list in `crates/api/src/openapi_deprecation.rs` marks operations as `depreca
 
 ## Troubleshooting
 
-- **Integration tests fail with `USE_REAL_VLLM` set**: set `VLLM_BASE_URL` (and `VLLM_API_KEY` if needed) and check the model is served.
 - **Server won't start**: check required variables in `env.example`, then the startup logs for the specific error.
 - **Model discovery not working**: check `CLOUD_PLATFORM_URL` is reachable, the catalog has a row for the model, and `INFERENCE_API_KEY` is correct.

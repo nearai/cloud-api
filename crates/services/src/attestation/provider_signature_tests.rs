@@ -63,6 +63,7 @@ impl InferenceProvider for ControlledProvider {
                 ip::CompletionError::CompletionError("synthetic fetch failure".to_string()),
             ),
             (Some("ed25519"), FetchBehavior::SlowSecond) => {
+                // sleep: a slow fetch, to run against the fetch budget.
                 tokio::time::sleep(Duration::from_secs(6)).await;
                 self.inner.get_signature(chat_id, signing_algo).await
             }
@@ -70,6 +71,7 @@ impl InferenceProvider for ControlledProvider {
                 // Spending part of the budget on ECDSA catches a timeout that
                 // is accidentally restarted for each algorithm.
                 if matches!(self.behavior, FetchBehavior::StallSecond) {
+                    // sleep: a slow fetch, to run against the fetch budget.
                     tokio::time::sleep(Duration::from_secs(2)).await;
                 }
                 self.inner.get_signature(chat_id, signing_algo).await
@@ -336,6 +338,7 @@ impl AttestationRepository for DelayedRepository {
         chat_id: &str,
         signatures: Vec<ChatSignature>,
     ) -> Result<(), AttestationError> {
+        // sleep: a slow store: the caller must wait for it.
         tokio::time::sleep(Duration::from_millis(500)).await;
         self.0.add_chat_signatures(owner, chat_id, signatures).await
     }

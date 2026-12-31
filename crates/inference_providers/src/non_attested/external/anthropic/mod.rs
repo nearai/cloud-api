@@ -918,55 +918,65 @@ mod tests {
         assert_eq!(usage.cache_creation_tokens(), 4);
     }
 
+    /// Older models take `temperature` (clamped to Anthropic's 0..=1) or else `top_p`, never
+    /// both. Models from opus-4-7 on, and unknown ones, reject sampling controls (#696).
     #[test]
-    fn test_build_request_temperature_only() {
+    fn sampling_controls_sent_depend_on_the_model() {
+        const OLDER: &str = "claude-sonnet-4-5-20250514";
+        const NEWER: &str = "claude-opus-4-7";
+        // ((temperature, top_p) asked, (temperature, top_p) sent to an older model)
+        let cases = [
+            ((None, None), (None, None)),
+            ((Some(0.5), None), (Some(0.5), None)),
+            ((None, Some(0.9)), (None, Some(0.9))),
+            ((Some(0.5), Some(0.9)), (Some(0.5), None)),
+            ((Some(0.0), Some(0.5)), (Some(0.0), None)),
+            ((Some(1.5), None), (Some(1.0), None)),
+            // The defaulted `top_p` of a request that set nothing.
+            ((None, Some(1.0)), (None, Some(1.0))),
+        ];
+        // (model, asked, sent): every case on one model of each kind.
+        let mut rows = Vec::new();
+        for (asked, older_sends) in cases {
+            rows.push((OLDER, asked, older_sends));
+            rows.push((NEWER, asked, (None, None)));
+        }
+        // The other models only need to land on the right side of the split.
+        let both = (Some(0.7), Some(0.9));
+        for model in [
+            "claude-opus-4-6",
+            "claude-sonnet-4-6",
+            "claude-sonnet-4-5-20250929",
+            "claude-haiku-4-5-20251001",
+        ] {
+            rows.push((model, both, (Some(0.7), None)));
+        }
+        for model in [
+            "claude-opus-4-7-20991231",
+            "claude-opus-4-8",
+            "claude-opus-5",
+            "claude-opus-5-5",
+            "claude-sonnet-5",
+            "claude-sonnet-5-5",
+            "claude-fable-5",
+            "claude-fable-5-1",
+            "claude-sonnet-6",
+        ] {
+            rows.push((model, both, (None, None)));
+        }
+
         let backend = AnthropicBackend::new();
-        let params = make_params(Some(0.7), None);
-        let request = backend.build_request("claude-sonnet-4-5-20250514", &params, false);
-
-        assert_eq!(request.temperature, Some(0.7));
-        assert_eq!(request.top_p, None);
-    }
-
-    #[test]
-    fn test_build_request_top_p_only() {
-        let backend = AnthropicBackend::new();
-        let params = make_params(None, Some(0.9));
-        let request = backend.build_request("claude-sonnet-4-5-20250514", &params, false);
-
-        assert_eq!(request.temperature, None);
-        assert_eq!(request.top_p, Some(0.9));
-    }
-
-    #[test]
-    fn test_build_request_both_temperature_and_top_p_prefers_temperature() {
-        let backend = AnthropicBackend::new();
-        let params = make_params(Some(0.5), Some(0.9));
-        let request = backend.build_request("claude-sonnet-4-5-20250514", &params, false);
-
-        // Anthropic doesn't allow both; temperature takes precedence
-        assert_eq!(request.temperature, Some(0.5));
-        assert_eq!(request.top_p, None);
-    }
-
-    #[test]
-    fn test_build_request_neither_temperature_nor_top_p() {
-        let backend = AnthropicBackend::new();
-        let params = make_params(None, None);
-        let request = backend.build_request("claude-sonnet-4-5-20250514", &params, false);
-
-        assert_eq!(request.temperature, None);
-        assert_eq!(request.top_p, None);
-    }
-
-    #[test]
-    fn test_build_request_clamps_temperature_to_anthropic_range() {
-        let backend = AnthropicBackend::new();
-        // OpenAI allows temperature up to 2.0, Anthropic only allows up to 1.0
-        let params = make_params(Some(1.5), None);
-        let request = backend.build_request("claude-sonnet-4-5-20250514", &params, false);
-
-        assert_eq!(request.temperature, Some(1.0));
+        let mut failures = Vec::new();
+        for (model, (temperature, top_p), expected) in rows {
+            let request = backend.build_request(model, &make_params(temperature, top_p), false);
+            let got = (request.temperature, request.top_p);
+            if got != expected {
+                failures.push(format!(
+                    "{model} asked {temperature:?} {top_p:?}: got {got:?}"
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     #[test]
@@ -1104,80 +1114,6 @@ mod tests {
                 .into_iter()
                 .collect();
         assert_eq!(keys, expected);
-    }
-
-    // ── #696: temperature dropped for models that reject non-default values ──
-
-    #[test]
-    fn test_opus_4_7_drops_both_temperature_and_top_p() {
-        let backend = AnthropicBackend::new();
-        // opus-4-7 400s on any non-default `temperature` AND on any `top_p`
-        // ("`top_p` is deprecated for this model"). `top_p` defaulted to
-        // Some(1.0) at deserialization until #726, so forwarding it 400'd every
-        // request — we must drop BOTH and let the model use its own defaults.
-        let params = make_params(Some(0.0), Some(0.5));
-        let request = backend.build_request("claude-opus-4-7", &params, false);
-        assert_eq!(
-            request.temperature, None,
-            "temperature must be dropped for opus-4-7"
-        );
-        assert_eq!(
-            request.top_p, None,
-            "top_p must also be dropped for opus-4-7 (it rejects top_p too)"
-        );
-
-        // Dated form + the defaulted top_p=1.0 (the real-world no-params case
-        // that regressed): still send neither.
-        let params = make_params(None, Some(1.0));
-        let request = backend.build_request("claude-opus-4-7-20991231", &params, false);
-        assert_eq!(request.temperature, None);
-        assert_eq!(
-            request.top_p, None,
-            "the default top_p=1.0 must not be forwarded to opus-4-7"
-        );
-    }
-
-    #[test]
-    fn test_newer_and_unknown_models_drop_both_temperature_and_top_p() {
-        let backend = AnthropicBackend::new();
-        // Every model released since opus-4-7 rejects sampling controls, and a
-        // model we have never seen is assumed to follow suit (no code change
-        // per release).
-        for model in [
-            "claude-opus-4-8",
-            "claude-opus-5",
-            "claude-opus-5-5",
-            "claude-sonnet-5",
-            "claude-sonnet-5-5",
-            "claude-fable-5",
-            "claude-fable-5-1",
-            "claude-sonnet-6",
-        ] {
-            let request = backend.build_request(model, &make_params(Some(0.7), None), false);
-            assert_eq!(request.temperature, None, "{model}");
-            assert_eq!(request.top_p, None, "{model}");
-
-            let request = backend.build_request(model, &make_params(None, Some(0.9)), false);
-            assert_eq!(request.top_p, None, "{model}");
-        }
-    }
-
-    #[test]
-    fn test_older_models_still_accept_temperature() {
-        let backend = AnthropicBackend::new();
-        // Regression guard against over-stripping: these still accept it.
-        for model in [
-            "claude-opus-4-6",
-            "claude-sonnet-4-6",
-            "claude-sonnet-4-5-20250929",
-            "claude-haiku-4-5-20251001",
-        ] {
-            let request = backend.build_request(model, &make_params(Some(0.5), None), false);
-            assert_eq!(request.temperature, Some(0.5), "{model}");
-
-            let request = backend.build_request(model, &make_params(None, Some(0.9)), false);
-            assert_eq!(request.top_p, Some(0.9), "{model}");
-        }
     }
 
     // ── #668: strip markdown code fences when json output was requested ──────

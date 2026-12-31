@@ -716,10 +716,11 @@ mod tests {
     #[tokio::test]
     async fn ephemeral_direct_dispatch_uses_completion_read_timeout() {
         let backend = MockServer::start().await;
+        // A zero control timeout: a read bounded by it could not wait for the answer below.
         let provider = Provider::new(Config {
             base_url: backend.uri(),
             api_key: None,
-            control_timeout_seconds: 1,
+            control_timeout_seconds: 0,
             completion_timeout_seconds: 5,
         });
         let fleet = &provider.fleet;
@@ -730,7 +731,7 @@ mod tests {
         );
         Mock::given(method("POST"))
             .and(path("/v1/chat/completions"))
-            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_millis(1250)))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_millis(100)))
             .expect(1)
             .mount(&backend)
             .await;
@@ -758,7 +759,7 @@ mod tests {
                 "/slow",
                 request_headers(&key),
                 bytes::Bytes::from_static(br#"{"model":"test-model"}"#),
-                Duration::from_secs(2),
+                Duration::from_millis(500),
             )
             .await
             .unwrap_err();
@@ -1205,6 +1206,7 @@ mod tests {
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\na")
                 .await
                 .unwrap();
+            // sleep: the body has to arrive after the 100 ms header timeout.
             tokio::time::sleep(Duration::from_millis(300)).await;
             socket.write_all(b"b").await.unwrap();
         });

@@ -4,8 +4,9 @@ use super::*;
 
 // ------------------------------------------------------- review-fix coverage
 
-fn provider_with_timeout(e: &Env, secs: i64) -> Provider {
-    let cfg = Config::new("tk_test_key".into(), secs);
+fn provider_with_timeout(e: &Env, timeout: std::time::Duration) -> Provider {
+    let mut cfg = Config::new("tk_test_key".into(), 1);
+    cfg.timeout = timeout;
     Provider::new(e.session.clone(), &cfg, SLUG.into(), CANON.into())
         .with_project(Some(PROJECT.into()))
 }
@@ -42,6 +43,7 @@ async fn connect_failure_returns_503_promptly_while_the_reverify_stalls() {
     .await
     .expect("second failure must not wait either");
     expect_http(r, 503);
+    // sleep: no second verification may start; a wrong one needs time to appear.
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     assert_eq!(e.server.hits("/attestation"), 2, "no second verify");
     assert_eq!(
@@ -64,11 +66,13 @@ async fn second_connect_failure_within_cooldown_does_not_reverify() {
     .await;
     // A fresh generation, nothing pending: only the cooldown can stop this one.
     e.session.on_connect_failure(e.session.generation());
+    // sleep: no second verification may start; a wrong one needs time to appear.
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     assert!(!e.session.reverify_pending());
     assert_eq!(e.verifier.router_calls.load(Ordering::SeqCst), 2);
     // A stale generation is deduped against the verify that already ran.
     e.session.on_connect_failure(g);
+    // sleep: no second verification may start; a wrong one needs time to appear.
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     assert_eq!(e.verifier.router_calls.load(Ordering::SeqCst), 2);
 }
@@ -78,7 +82,7 @@ async fn request_timeout_maps_to_503_timeout() {
     let e = env().await;
     e.session.verify_now().await.unwrap();
     e.server.chat_delay_ms.store(3000, Ordering::SeqCst);
-    let p = provider_with_timeout(&e, 1);
+    let p = provider_with_timeout(&e, std::time::Duration::from_millis(500));
     let started = std::time::Instant::now();
     let msg = expect_http(
         p.chat_completion(params(false, None), "h".into()).await,
@@ -100,7 +104,7 @@ async fn stalled_error_body_is_bounded_by_the_request_timeout() {
         body: vec![b'x'; 100],
     };
     e.server.chat_stall_body.store(true, Ordering::SeqCst);
-    let p = provider_with_timeout(&e, 1);
+    let p = provider_with_timeout(&e, std::time::Duration::from_millis(500));
     let started = std::time::Instant::now();
     let msg = expect_http(
         p.chat_completion(params(false, None), "h".into()).await,
@@ -110,8 +114,8 @@ async fn stalled_error_body_is_bounded_by_the_request_timeout() {
     assert!(started.elapsed() < std::time::Duration::from_secs(4));
 }
 
-/// Headers arrive after 1.8s of a 2s timeout, then the body stalls: the whole
-/// request must fail at about 2s (one deadline), not ~3.8s (a fresh timeout for
+/// Headers arrive after 0.4s of a 1s timeout, then the body stalls: the whole
+/// request must fail at about 1s (one deadline), not 1.4s (a fresh timeout for
 /// the body). The upper bound leaves headroom for slow CI runners. Real time, like the sibling timeout tests (real TLS sockets).
 async fn assert_single_deadline(e: &Env, status: u16) {
     *e.server.chat.lock().unwrap() = ChatReply {
@@ -119,9 +123,9 @@ async fn assert_single_deadline(e: &Env, status: u16) {
         content_type: "application/json",
         body: vec![b'x'; 100],
     };
-    e.server.chat_delay_ms.store(1800, Ordering::SeqCst);
+    e.server.chat_delay_ms.store(400, Ordering::SeqCst);
     e.server.chat_stall_body.store(true, Ordering::SeqCst);
-    let p = provider_with_timeout(e, 2);
+    let p = provider_with_timeout(e, std::time::Duration::from_millis(1000));
     let started = std::time::Instant::now();
     let msg = expect_http(
         p.chat_completion(params(false, None), "h".into()).await,
@@ -129,9 +133,13 @@ async fn assert_single_deadline(e: &Env, status: u16) {
     );
     let took = started.elapsed();
     assert!(
-        took >= std::time::Duration::from_millis(1900)
-            && took < std::time::Duration::from_millis(3200),
-        "request took {took:?}, expected ~2s (single deadline): {msg}"
+        e.server.chat_headers_sent.load(Ordering::SeqCst),
+        "the request timed out before the body stalled"
+    );
+    assert!(
+        took >= std::time::Duration::from_millis(950)
+            && took < std::time::Duration::from_millis(1200),
+        "request took {took:?}, expected ~1s (single deadline): {msg}"
     );
 }
 

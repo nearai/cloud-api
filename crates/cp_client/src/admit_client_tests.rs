@@ -446,11 +446,10 @@ async fn the_total_budget_bounds_the_attempts() {
             .set_delay(Duration::from_secs(5))],
     )
     .await;
+    // Built before the clock starts: building a client is not part of the budget.
+    let admit = admit_client(&server, tunables(1000, 200, 600));
     let started = std::time::Instant::now();
-    let err = admit_client(&server, tunables(10, 100, 250))
-        .admit(&call("m"))
-        .await
-        .unwrap_err();
+    let err = admit.admit(&call("m")).await.unwrap_err();
     assert_eq!(
         err,
         AdmitError::Unavailable {
@@ -465,7 +464,7 @@ async fn the_total_budget_bounds_the_attempts() {
     let calls = server.received_requests().await.unwrap().len();
     assert!(
         (2..=3).contains(&calls),
-        "{calls} attempts within 250 ms of 100 ms each"
+        "{calls} attempts within 600 ms of 200 ms each, out of 1000 allowed"
     );
 }
 

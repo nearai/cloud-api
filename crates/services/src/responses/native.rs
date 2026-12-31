@@ -55,7 +55,6 @@ pub struct NativeResponsesContext {
     pub gateway_profile: Option<crate::attestation::GatewayProfile>,
     pub organization_id: Uuid,
     pub workspace_id: Uuid,
-    pub api_key_id: Uuid,
 }
 
 #[derive(Debug)]
@@ -176,8 +175,6 @@ impl NativeResponsesService {
             gateway_profile: context.gateway_profile,
             organization_id: context.organization_id,
             workspace_id: context.workspace_id,
-            api_key_id: context.api_key_id,
-            model_id: model.id,
             model_name: model.model_name.clone(),
             inference_type: if stream {
                 InferenceType::ChatCompletionStream
@@ -242,8 +239,6 @@ struct Billing {
     gateway_profile: Option<crate::attestation::GatewayProfile>,
     organization_id: Uuid,
     workspace_id: Uuid,
-    api_key_id: Uuid,
-    model_id: Uuid,
     /// Canonical model name, reported in a billing failure frame.
     model_name: String,
     inference_type: InferenceType,
@@ -500,15 +495,7 @@ impl Billing {
             provider_request_id: usage.id.clone(),
             stop_reason: Some(reason),
             provider_attribution: self.attribution,
-            ..RecordUsageServiceRequest::base(
-                crate::usage::BillingIdentity {
-                    organization_id: self.organization_id,
-                    workspace_id: self.workspace_id,
-                    api_key_id: self.api_key_id,
-                    model_id: self.model_id,
-                },
-                self.inference_type,
-            )
+            ..RecordUsageServiceRequest::base(self.organization_id, self.inference_type)
         };
         match crate::usage_sink::record(request, self.ticket.clone(), &self.model_name).await {
             Ok(()) => BillingVerdict::Recorded,

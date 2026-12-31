@@ -35,7 +35,7 @@ pub async fn audio_transcriptions(
 ) -> axum::response::Response {
     debug!(
         "Audio transcription request from api key: {:?}",
-        api_key.api_key_id
+        api_key.api_key_id.to_string()
     );
 
     // Parse multipart form fields
@@ -184,7 +184,6 @@ pub async fn audio_transcriptions(
                 .into_response();
         }
     };
-    let model_id = model.id;
     let model_name = request.model.clone();
     let organization_id = api_key.organization_id;
 
@@ -252,7 +251,6 @@ pub async fn audio_transcriptions(
             // rather than 200 success. This prevents lost revenue and maintains audit trail.
             // Bill by audio duration in seconds (use input_tokens field)
             let workspace_id = api_key.workspace_id;
-            let api_key_id_str = api_key.api_key_id.clone();
 
             let duration_seconds = billing::reported_audio_seconds(response.billable_duration());
             let duration_seconds = match billing::require_positive_units(duration_seconds) {
@@ -262,34 +260,13 @@ pub async fn audio_transcriptions(
                 }
             };
 
-            // Parse API key ID to UUID
-            let api_key_id = match uuid::Uuid::parse_str(&api_key_id_str) {
-                Ok(id) => id,
-                Err(_) => {
-                    tracing::error!("Invalid API key ID for usage tracking");
-                    return (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        ResponseJson(ErrorResponse::new(
-                            "Failed to record usage - invalid API key format".to_string(),
-                            "server_error".to_string(),
-                        )),
-                    )
-                        .into_response();
-                }
-            };
-
             let inference_id = usage_ticket.request_id();
             let usage_request = services::usage::RecordUsageServiceRequest {
                 input_tokens: duration_seconds, // Bill by duration in seconds
                 inference_id: Some(inference_id),
                 stop_reason: Some(services::usage::StopReason::Completed),
                 ..services::usage::RecordUsageServiceRequest::base(
-                    services::usage::BillingIdentity {
-                        organization_id,
-                        workspace_id,
-                        api_key_id,
-                        model_id,
-                    },
+                    organization_id,
                     services::usage::ports::InferenceType::AudioTranscription,
                 )
             };

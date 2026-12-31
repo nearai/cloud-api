@@ -110,7 +110,7 @@ struct Tenant {
     request_id: Uuid,
     org_id: Uuid,
     workspace_id: Uuid,
-    api_key_id: String,
+    api_key_id: Uuid,
 }
 
 impl Tenant {
@@ -119,7 +119,7 @@ impl Tenant {
             request_id: Uuid::new_v4(),
             org_id: Uuid::new_v4(),
             workspace_id: Uuid::new_v4(),
-            api_key_id: Uuid::new_v4().to_string(),
+            api_key_id: Uuid::new_v4(),
         }
     }
 
@@ -128,7 +128,7 @@ impl Tenant {
             gateway_profile: None,
             organization_id: self.org_id,
             workspace_id: self.workspace_id,
-            api_key_id: self.api_key_id.clone(),
+            api_key_id: self.api_key_id,
             created_by_user_id: services::UserId(Uuid::nil()),
             request_priority: 0,
             policy: Default::default(),

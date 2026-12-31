@@ -3,13 +3,14 @@ name: PR review
 # Advisory model reviews, one comment per reviewer. Not a required check and not an approval.
 # Three jobs keep the model key and the write token apart: `gate` decides (no secret, no
 # checkout), `review` runs the model (key, read-only token), `post` comments (write token, no key).
-# This file, the prompts and the scripts come from the default branch. The PR head is checked
+# This file, the prompts and the scripts come from the default branch, whatever the PR's base: GitHub
+# runs both events from it and checks the environment's branch rule against it, and the trusted
+# checkouts name it. So a stacked PR is reviewed against its own base with main's rules. The PR head is checked
 # out under pr-head/ as data only and is never executed.
 
 on:
   pull_request_target: # zizmor: ignore[dangerous-triggers] PR head is read as data only; same-repo PRs only.
     types: [opened, reopened, ready_for_review]
-    branches: [main]
   issue_comment: # zizmor: ignore[dangerous-triggers] gate checks the commenter's write permission first.
     types: [created]
 
@@ -41,9 +42,8 @@ jobs:
             const comment = context.payload.comment;
             if (comment) {
               if (comment.user.type === 'Bot') return core.notice('Skipped: the commenter is a bot.');
-              const phrases = ['@claude review', '@claude code review'];
-              if (!comment.body.split(/\r?\n/).some((line) => phrases.includes(line))) {
-                return core.notice('Skipped: no line is exactly a review request.');
+              if (!/^\s*@claude (code )?review\b/m.test(comment.body)) {
+                return core.notice('Skipped: no line starts with a review request.');
               }
               const { data: access } = await github.rest.repos.getCollaboratorPermissionLevel(
                 { ...context.repo, username: comment.user.login });
@@ -52,9 +52,9 @@ jobs:
               }
             }
             const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number: context.issue.number });
-            if (pr.state !== 'open' || pr.draft || pr.user.type === 'Bot' || pr.base.ref !== 'main' ||
+            if (pr.state !== 'open' || pr.draft || pr.user.type === 'Bot' ||
                 pr.head.repo?.full_name !== `${context.repo.owner}/${context.repo.repo}`) {
-              return core.notice('Skipped: needs an open, non-draft, non-bot, same-repository PR against main.');
+              return core.notice('Skipped: needs an open, non-draft, non-bot, same-repository PR.');
             }
             // The only limit on a review is time, by changed lines.
             const size = pr.additions + pr.deletions;
@@ -85,7 +85,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -204,7 +204,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
           sparse-checkout: scripts
 

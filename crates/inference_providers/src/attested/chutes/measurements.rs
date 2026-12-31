@@ -242,7 +242,7 @@ mod tests {
         assert_eq!(normalize_register(" 0xABcd "), "abcd");
         assert_eq!(normalize_register("0XAB"), "ab");
         assert!(is_register_hex(MRTD));
-        assert!(!is_register_hex(&MRTD[..94]));
+        assert!(!is_register_hex(MRTD.get(..94).unwrap()));
         assert!(!is_register_hex(&"zz".repeat(48)));
     }
 

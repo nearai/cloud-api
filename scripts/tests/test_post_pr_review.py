@@ -43,14 +43,14 @@ class Answer(unittest.TestCase):
             self.assertEqual(json.loads(self.out.read_text()), {"answer": "", "withheld": True}, leak)
 
     def test_no_usable_answer(self):
-        for result, fields in [("", {}), ("  \n", {}), (OK, {"is_error": True}),
+        for result, fields in [("", {}), ("  \n", {}), ("Stray text, not a review.", {}), (OK, {"is_error": True}),
                                (OK, {"subtype": "error_during_execution"})]:
             self.assertEqual(self.run_extract(result, **fields), 1)
         self.assertEqual(review.extract(str(self.out), str(self.dir / "missing"), CANARY), 1)
         self.assertFalse(self.out.exists())
 
-    def test_keeps_an_answer_whatever_its_verdict_line(self):
-        for result in ["**Verdict**: fine", "## Verdict\nfine", "Nothing to report."]:
+    def test_keeps_an_answer_however_it_writes_its_verdict(self):
+        for result in ["**Verdict**: fine", "## Verdict\nfine", "verdict - fine"]:
             self.assertEqual(self.run_extract(result), 0, result)
             self.assertEqual(json.loads(self.out.read_text())["answer"], result)
 

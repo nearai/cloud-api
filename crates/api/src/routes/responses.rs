@@ -26,7 +26,11 @@ use services::responses::client_tools::{
     HOSTED_SEARCH_TOOLS_UNSUPPORTED, MCP_TOOLS_UNSUPPORTED,
 };
 use services::responses::errors::ResponseError as ServiceResponseError;
-use services::responses::models::*;
+use services::responses::models::{
+    CreateResponseRequest, FunctionCallOutputType, FunctionCallType, ReasoningSummaryPart,
+    ReasoningTextPart, ReasoningType, ResponseImageUrl, ResponseObject, ResponseReasoningConfig,
+    ResponseStreamEvent,
+};
 use services::responses::service::{ResponseEventStream, ResponseServiceImpl};
 use sha2::{Digest, Sha256};
 use std::convert::Infallible;
@@ -1309,6 +1313,9 @@ mod tests {
         AttestationError, SignatureLookupResult,
     };
     use services::metrics::capturing::{CapturingMetricsService, MetricValue};
+    use services::responses::models::{
+        ResponseOutputItem, ResponseStatus, ResponseToolChoiceOutput, Usage,
+    };
     use std::sync::Mutex;
 
     #[test]

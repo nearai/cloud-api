@@ -13,8 +13,16 @@ mod verbatim_tests;
 
 use crate::spki_verifier::{FingerprintState, SharedTlsRoots};
 use crate::{
-    models::StreamOptions, sse_parser::new_sse_parser, ImageEditError, ImageGenerationError,
-    PrivacyClassifyError, RerankError, ScoreError, *,
+    is_client_audio_input_status, models::StreamOptions, sse_parser::new_sse_parser,
+    AttestationError, AudioTranscriptionError, AudioTranscriptionParams,
+    AudioTranscriptionResponse, BackendVerifyError, ChatCompletionParams, ChatCompletionResponse,
+    ChatCompletionResponseWithBytes, ChatSignature, CompletionError, CompletionParams,
+    EmbeddingError, ImageEditError, ImageEditParams, ImageEditResponseWithBytes,
+    ImageGenerationError, ImageGenerationParams, ImageGenerationResponse,
+    ImageGenerationResponseWithBytes, InferenceProvider, ListModelsError, ModelInfo,
+    ModelsResponse, PrivacyClassifyError, RerankError, RerankParams, RerankResponse, SSEEvent,
+    ScoreError, ScoreParams, ScoreResponse, StreamingResult, StreamingResultExt, SystemOneRequest,
+    SystemOneResponseWithBytes,
 };
 use async_trait::async_trait;
 use fleet::Fleet;
@@ -4046,6 +4054,7 @@ impl InferenceProvider for Provider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{models::TopProviderInfo, ChatCompletionChunk, StreamChunk};
     use serial_test::serial;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};

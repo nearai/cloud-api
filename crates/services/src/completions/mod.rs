@@ -16,7 +16,19 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 // Create a new stream that intercepts messages, but passes the original ones through
-use crate::metrics::{consts::*, MetricsServiceTrait};
+use crate::metrics::{
+    consts::{
+        get_environment, ERROR_TYPE_INFERENCE_ERROR, ERROR_TYPE_INTERNAL_ERROR,
+        ERROR_TYPE_INVALID_MODEL, ERROR_TYPE_INVALID_PARAMS, ERROR_TYPE_RATE_LIMIT,
+        ERROR_TYPE_SERVICE_OVERLOADED, METRIC_CACHE_HIT_RATE, METRIC_LATENCY_BACKEND,
+        METRIC_LATENCY_DECODING_TIME, METRIC_LATENCY_QUEUE_TIME,
+        METRIC_LATENCY_STREAMING_TTFT_BY_INPUT, METRIC_LATENCY_STREAMING_TTFT_TOTAL_BY_INPUT,
+        METRIC_LATENCY_TOTAL, METRIC_LATENCY_TTFT, METRIC_LATENCY_TTFT_TOTAL, METRIC_REQUEST_COUNT,
+        METRIC_REQUEST_ERRORS, METRIC_TOKENS_CACHED, METRIC_TOKENS_INPUT, METRIC_TOKENS_OUTPUT,
+        METRIC_TOKENS_PER_SECOND, TAG_ENVIRONMENT, TAG_ERROR_TYPE, TAG_INPUT_BUCKET, TAG_MODEL,
+    },
+    MetricsServiceTrait,
+};
 use futures_util::{Future, Stream};
 use std::pin::Pin;
 use std::task::{Context, Poll};

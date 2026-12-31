@@ -79,7 +79,11 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures_core::Stream;
-use models::*;
+use models::{
+    AttestationError, ChatChoice, ChatCompletionChunk, CompletionChunk, CompletionTokensDetails,
+    FunctionCall, FunctionCallDelta, ListModelsError, ModelsResponse, TextChoice, ToolCall,
+    ToolCallDelta,
+};
 use tokio_stream::StreamExt;
 
 // Re-export commonly used types for convenience

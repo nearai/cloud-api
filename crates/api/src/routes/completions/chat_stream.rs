@@ -1,4 +1,4 @@
-use super::*;
+use super::{Bytes, ChatCompletionRequest, ChunkTemplate, MAX_HELD_PROVIDER_TERMINAL_BYTES};
 use services::completions::public_provider_error_message;
 
 /// Returns a safe-to-log category string for a stream-level completion error.

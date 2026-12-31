@@ -25,7 +25,10 @@ use super::{
     ports::AttestationRepository,
     AttestationError, AttestationService, SignatureOwner,
 };
-use crate::metrics::consts::*;
+use crate::metrics::consts::{
+    get_environment, METRIC_SIGNATURE_RECOVERY, METRIC_SIGNATURE_RECOVERY_DURATION,
+    TAG_ENVIRONMENT, TAG_OUTCOME,
+};
 
 /// How long a first fetch may stay unanswered before the retry starts.
 pub(super) const SIGNATURE_RETRY_AFTER: Duration = Duration::from_secs(1);

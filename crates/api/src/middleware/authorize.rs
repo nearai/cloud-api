@@ -605,63 +605,16 @@ fn code_label(code: ErrorCode) -> &'static str {
 /// The key context of an admitted request, built from the admit answer alone: the
 /// organization, key, workspace and creating user from its identity, the scheduling priority
 /// from its dispatch fields. Model access, concurrency and the context limit were decided by
-/// admission, so the policy in scope allows every model. A fallback to another provider is
-/// allowed only when the answer's dispatch fields say the organization allows it; the route's
-/// length is not consulted.
+/// admission, so the policy in scope allows every model.
 fn authenticated_from_admit(allowed: &AdmitAllowed) -> AuthenticatedApiKey {
-    use services::organization::{Organization, OrganizationId};
-    use services::request_policy::RequestPolicy;
-    use services::workspace::{ApiKey, ApiKeyId, Workspace, WorkspaceId};
-
-    let organization_id = allowed.org_id.0;
-    let workspace_id = allowed.identity.workspace_id.0;
-    let creator = services::auth::UserId(allowed.identity.created_by_user_id.0);
-    let epoch = jiff::Timestamp::UNIX_EPOCH;
-    let mut settings = serde_json::Map::new();
-    settings.insert(
-        "fallback_enabled".into(),
-        serde_json::json!(allowed.dispatch.fallback_enabled),
-    );
     AuthenticatedApiKey {
         gateway_profile: None,
-        api_key: ApiKey {
-            id: ApiKeyId(allowed.api_key_id.0.to_string()),
-            key: None,
-            key_prefix: String::new(),
-            name: String::new(),
-            workspace_id: WorkspaceId(workspace_id),
-            created_by_user_id: creator.clone(),
-            created_at: epoch,
-            expires_at: None,
-            last_used_at: None,
-            is_active: true,
-            deleted_at: None,
-            spend_limit: None,
-            usage: None,
-        },
-        workspace: Workspace {
-            id: WorkspaceId(workspace_id),
-            name: String::new(),
-            description: None,
-            organization_id: OrganizationId(organization_id),
-            created_by_user_id: creator.clone(),
-            created_at: epoch,
-            updated_at: epoch,
-            is_active: true,
-            settings: None,
-        },
-        organization: Organization {
-            request_priority: allowed.dispatch.request_priority,
-            id: OrganizationId(organization_id),
-            name: String::new(),
-            description: None,
-            owner_id: creator,
-            settings: serde_json::Value::Object(settings),
-            is_active: true,
-            created_at: epoch,
-            updated_at: epoch,
-        },
-        policy: Some(Arc::new(RequestPolicy::default())),
+        organization_id: allowed.org_id.0,
+        workspace_id: allowed.identity.workspace_id.0,
+        api_key_id: allowed.api_key_id.0.to_string(),
+        created_by_user_id: services::UserId(allowed.identity.created_by_user_id.0),
+        request_priority: allowed.dispatch.request_priority,
+        policy: Arc::default(),
     }
 }
 
@@ -669,14 +622,10 @@ fn authenticated_from_admit(allowed: &AdmitAllowed) -> AuthenticatedApiKey {
 /// answer reports the key, its workspace or its organization as not active (the status the
 /// local lookup checked), and `None` when an id in the answer is not a UUID.
 fn authenticated_from(grant: Grant) -> Option<Result<AuthenticatedApiKey, AuthRejection>> {
-    use services::organization::{Organization, OrganizationId};
-    use services::request_policy::RequestPolicy;
-    use services::workspace::{ApiKey, ApiKeyId, Workspace, WorkspaceId};
-
     let organization_id = uuid::Uuid::parse_str(&grant.organization_id).ok()?;
     let workspace_id = uuid::Uuid::parse_str(&grant.workspace_id).ok()?;
     let api_key_id = uuid::Uuid::parse_str(&grant.api_key_id).ok()?;
-    let creator = services::auth::UserId(uuid::Uuid::parse_str(&grant.created_by_user_id).ok()?);
+    let creator = services::UserId(uuid::Uuid::parse_str(&grant.created_by_user_id).ok()?);
     if !grant.api_key_active {
         return Some(Err(invalid_key()));
     }
@@ -687,61 +636,19 @@ fn authenticated_from(grant: Grant) -> Option<Result<AuthenticatedApiKey, AuthRe
             "invalid_api_key",
         )));
     }
-    let epoch = jiff::Timestamp::UNIX_EPOCH;
-    let mut settings = serde_json::Map::new();
-    settings.insert(
-        "fallback_enabled".into(),
-        serde_json::json!(grant.fallback_enabled),
-    );
-    if let Some(models) = &grant.allowed_models {
-        settings.insert("allowed_models".into(), serde_json::json!(models));
-    }
-    let policy = RequestPolicy {
+    let policy = services::request_policy::RequestPolicy {
         allowed_models: grant
             .allowed_models
-            .as_ref()
-            .map(|models| Arc::new(models.iter().cloned().collect())),
+            .map(|models| Arc::new(models.into_iter().collect())),
     };
     Some(Ok(AuthenticatedApiKey {
         gateway_profile: None,
-        api_key: ApiKey {
-            id: ApiKeyId(api_key_id.to_string()),
-            key: None,
-            key_prefix: String::new(),
-            name: String::new(),
-            workspace_id: WorkspaceId(workspace_id),
-            created_by_user_id: creator.clone(),
-            created_at: epoch,
-            expires_at: None,
-            last_used_at: None,
-            is_active: true,
-            deleted_at: None,
-            spend_limit: grant.spend_limit,
-            usage: None,
-        },
-        workspace: Workspace {
-            id: WorkspaceId(workspace_id),
-            name: String::new(),
-            description: None,
-            organization_id: OrganizationId(organization_id),
-            created_by_user_id: creator.clone(),
-            created_at: epoch,
-            updated_at: epoch,
-            is_active: true,
-            settings: None,
-        },
-        organization: Organization {
-            request_priority: grant.request_priority,
-            id: OrganizationId(organization_id),
-            name: String::new(),
-            description: None,
-            owner_id: creator,
-            settings: serde_json::Value::Object(settings),
-            is_active: true,
-            created_at: epoch,
-            updated_at: epoch,
-        },
-        policy: Some(Arc::new(policy)),
+        organization_id,
+        workspace_id,
+        api_key_id: api_key_id.to_string(),
+        created_by_user_id: creator,
+        request_priority: grant.request_priority,
+        policy: Arc::new(policy),
     }))
 }
 

@@ -160,7 +160,7 @@ async fn settle_privacy_usage(
     identity: &PrivacyIdentity,
 ) -> Result<(), axum::response::Response> {
     let label = endpoint.label();
-    let organization_id = api_key.organization.id.0;
+    let organization_id = api_key.organization_id;
     let mut token_count = token_sum.clamp(0, i32::MAX as i64) as i32;
     let mut token_anomaly_detected = false;
 
@@ -218,7 +218,7 @@ async fn settle_privacy_usage(
 
     billing::require_positive_units(token_count)?;
 
-    let api_key_id = match Uuid::parse_str(&api_key.api_key.id.0) {
+    let api_key_id = match Uuid::parse_str(&api_key.api_key_id) {
         Ok(id) => id,
         Err(_) => {
             tracing::error!("Invalid API key ID for usage tracking");
@@ -235,7 +235,7 @@ async fn settle_privacy_usage(
 
     let usage_request = services::usage::RecordUsageServiceRequest {
         organization_id,
-        workspace_id: api_key.workspace.id.0,
+        workspace_id: api_key.workspace_id,
         api_key_id,
         model_id,
         input_tokens: token_count,
@@ -355,14 +355,14 @@ pub async fn privacy_classify(
 
     debug!(
         "Privacy classify request: model={}, org={}, workspace={}",
-        model_name, api_key.organization.id, api_key.workspace.id.0
+        model_name, api_key.organization_id, api_key.workspace_id
     );
 
     let model = match app_state
         .models_service
         .get_model_by_name(
             &model_name,
-            ModelCaller::Organization(api_key.organization.id.0),
+            ModelCaller::Organization(api_key.organization_id),
         )
         .await
     {
@@ -390,7 +390,7 @@ pub async fn privacy_classify(
         }
     };
     let model_id = model.id;
-    let organization_id = api_key.organization.id.0;
+    let organization_id = api_key.organization_id;
 
     let encryption_headers = match crate::routes::common::validate_encryption_headers_with_policy(
         &headers,
@@ -622,8 +622,8 @@ pub async fn privacy_redact(
     debug!(
         "Privacy redact request: model={}, org={}, workspace={}, n_inputs={}",
         model_name,
-        api_key.organization.id,
-        api_key.workspace.id.0,
+        api_key.organization_id,
+        api_key.workspace_id,
         texts.len()
     );
 
@@ -631,7 +631,7 @@ pub async fn privacy_redact(
         .models_service
         .get_model_by_name(
             &model_name,
-            ModelCaller::Organization(api_key.organization.id.0),
+            ModelCaller::Organization(api_key.organization_id),
         )
         .await
     {
@@ -659,7 +659,7 @@ pub async fn privacy_redact(
         }
     };
     let model_id = model.id;
-    let organization_id = api_key.organization.id.0;
+    let organization_id = api_key.organization_id;
 
     let encryption_headers = match crate::routes::common::validate_encryption_headers_with_policy(
         &headers,

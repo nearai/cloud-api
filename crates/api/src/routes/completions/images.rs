@@ -30,11 +30,11 @@ pub async fn image_generations(
     requested_model.set(&request.model);
     debug!(
         "Image generation request from api key: {:?}",
-        api_key.api_key.id
+        api_key.api_key_id
     );
     debug!(
         "Image generation request: org={}, workspace={}",
-        api_key.organization.id, api_key.workspace.id.0
+        api_key.organization_id, api_key.workspace_id
     );
 
     // Extract and validate encryption headers before body validation so E2EE v4
@@ -70,7 +70,7 @@ pub async fn image_generations(
         .models_service
         .get_model_by_name(
             &request.model,
-            ModelCaller::Organization(api_key.organization.id.0),
+            ModelCaller::Organization(api_key.organization_id),
         )
         .await
     {
@@ -154,7 +154,7 @@ pub async fn image_generations(
     };
 
     // Taken before the provider is called: a request without one is refused.
-    let usage_ticket = match super::require_usage_ticket(api_key.organization.id.0) {
+    let usage_ticket = match super::require_usage_ticket(api_key.organization_id) {
         Ok(ticket) => ticket,
         Err(response) => return response,
     };
@@ -178,9 +178,9 @@ pub async fn image_generations(
             }
 
             // Record usage for image generation
-            let organization_id = api_key.organization.id.0;
-            let workspace_id = api_key.workspace.id.0;
-            let api_key_id_str = api_key.api_key.id.0.clone();
+            let organization_id = api_key.organization_id;
+            let workspace_id = api_key.workspace_id;
+            let api_key_id_str = api_key.api_key_id.clone();
             let model_id = model.id;
             let image_count = if response_with_bytes.response.data.is_empty()
                 && response_with_bytes.response.encrypted_response.is_some()
@@ -428,7 +428,7 @@ pub async fn image_edits(
     requested_model: RequestedModel,
     mut multipart: axum::extract::Multipart,
 ) -> axum::response::Response {
-    debug!("Image edit request from api key: {:?}", api_key.api_key.id);
+    debug!("Image edit request from api key: {:?}", api_key.api_key_id);
 
     let encryption_headers = match crate::routes::common::validate_encryption_headers_with_policy(
         &headers,
@@ -605,7 +605,7 @@ pub async fn image_edits(
 
     debug!(
         "Image edit request: org={}, workspace={}",
-        api_key.organization.id, api_key.workspace.id.0
+        api_key.organization_id, api_key.workspace_id
     );
 
     // Validate the request
@@ -625,7 +625,7 @@ pub async fn image_edits(
         .models_service
         .get_model_by_name(
             &request.model,
-            ModelCaller::Organization(api_key.organization.id.0),
+            ModelCaller::Organization(api_key.organization_id),
         )
         .await
     {
@@ -688,7 +688,7 @@ pub async fn image_edits(
     };
 
     // Taken before the provider is called: a request without one is refused.
-    let usage_ticket = match super::require_usage_ticket(api_key.organization.id.0) {
+    let usage_ticket = match super::require_usage_ticket(api_key.organization_id) {
         Ok(ticket) => ticket,
         Err(response) => return response,
     };
@@ -703,9 +703,9 @@ pub async fn image_edits(
             let response_with_bytes = attributed_response.response;
             let provider_attribution = attributed_response.provider_attribution;
             // Record usage for image edit
-            let organization_id = api_key.organization.id.0;
-            let workspace_id = api_key.workspace.id.0;
-            let api_key_id_str = api_key.api_key.id.0.clone();
+            let organization_id = api_key.organization_id;
+            let workspace_id = api_key.workspace_id;
+            let api_key_id_str = api_key.api_key_id.clone();
             let model_id = model.id;
             let image_count = if response_with_bytes.response.data.is_empty()
                 && response_with_bytes.response.encrypted_response.is_some()

@@ -52,9 +52,9 @@ pub async fn inference_log_middleware(
             .extensions()
             .get::<RequestCorrelation>()
             .map(|correlation| correlation.request_id),
-        org_id: api_key.organization.id.0,
-        workspace_id: api_key.workspace.id.0,
-        api_key_id: api_key.api_key.id.0.clone(),
+        org_id: api_key.organization_id,
+        workspace_id: api_key.workspace_id,
+        api_key_id: api_key.api_key_id.clone(),
         path: log_safe_path(request.uri().path()),
         requested_model: requested_model.clone(),
         models_service: state.models_service,

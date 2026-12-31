@@ -16,6 +16,7 @@ use crate::common::{E2E_QWEN_MODEL_NAME as MODEL, MOCK_USER_AGENT};
 use crate::cp::CatalogModelFixture;
 use crate::records::qty;
 use crate::stack::{Stack, StackOptions, QWEN_INPUT_COST, QWEN_OUTPUT_COST};
+use crate::usage_routes::assert_attributed;
 use inference_providers::mock::MockProvider;
 use inference_providers::SystemOneResponseWithBytes;
 use serde_json::{json, Value};
@@ -194,7 +195,7 @@ fn product(event: &Value) -> &str {
 #[tokio::test]
 async fn each_route_publishes_the_unit_it_bills_under_its_request_id() {
     let stack = stack().await;
-    let (key, _) = stack.tenant("billing").await;
+    let (key, grant) = stack.tenant("billing").await;
 
     let response = ImageGeneration.send(&stack, &key).await;
     assert_eq!(response.status_code(), 200, "{}", response.text());
@@ -272,7 +273,9 @@ async fn each_route_publishes_the_unit_it_bills_under_its_request_id() {
     let event = stack.published(8).await[7].clone();
     assert!(qty(&event, "input_tokens").unwrap() > 0);
     assert_keyed_by(&event, &response);
-    stack.published_exactly(8).await;
+    for event in stack.published_exactly(8).await {
+        assert_attributed(&event, &grant);
+    }
 }
 
 /// A route whose usage carries no provider type (embeddings here) is priced at the route
@@ -695,7 +698,7 @@ fn systemone(stack: &Stack, key: &str) -> axum_test::TestRequest {
 #[tokio::test]
 async fn system_one_publishes_its_tokens_under_its_request_id_and_retries_once() {
     let stack = decisions_stack().await;
-    let (key, _) = stack.tenant("decisions").await;
+    let (key, grant) = stack.tenant("decisions").await;
     stack.usage.spill_down.store(true, Ordering::SeqCst);
 
     let response = systemone(&stack, &key).await;
@@ -711,6 +714,7 @@ async fn system_one_publishes_its_tokens_under_its_request_id_and_retries_once()
     assert_eq!(qty(&event, "output_tokens"), Some(3));
     assert!(!event.to_string().contains(&decision_id));
     assert_keyed_by(&event, &response);
+    assert_attributed(&event, &grant);
 
     // One refused record is retried; two fail the route.
     let attempts = stack.usage_offers();

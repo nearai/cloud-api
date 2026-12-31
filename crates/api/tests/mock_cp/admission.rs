@@ -6,6 +6,7 @@ use crate::admit::AdmitAnswer;
 use crate::common::E2E_QWEN_MODEL_NAME as MODEL;
 use crate::cp::{key, signed_completion_calls, GrantFixture};
 use crate::stack::Stack;
+use crate::usage_routes::assert_attributed;
 use cp_client::admit::ErrorCode;
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -30,8 +31,7 @@ async fn an_admitted_key_reaches_the_provider_with_the_platforms_identity() {
     assert_eq!(response.status_code(), 200, "{}", response.text());
 
     // One admission call: cloud-api's service token on the call, the caller's own key in the
-    // body, and the identity it returned is the one usage is attributed to. The answer names
-    // no workspace, so the record carries none.
+    // body, and the identity it returned is the one usage is attributed to.
     assert_eq!(
         stack.cp.bearers("POST", "/v1/admission/admit").await,
         vec![crate::cp::SERVICE_TOKEN.to_string()]
@@ -39,19 +39,7 @@ async fn an_admitted_key_reaches_the_provider_with_the_platforms_identity() {
     let admitted = stack.cp.admit_requests_since(0).await;
     assert_eq!(admitted.len(), 1);
     assert_eq!(admitted[0].key_credential, api_key);
-    let record = &stack.published(1).await[0];
-    assert_eq!(
-        record["header"]["org_id"],
-        grant.organization_id.to_string()
-    );
-    assert_eq!(
-        record["payload"]["workspace_id"],
-        grant.workspace_id.to_string()
-    );
-    assert_eq!(
-        record["payload"]["api_key_id"],
-        grant.api_key_id.to_string()
-    );
+    assert_attributed(&stack.published(1).await[0], &grant);
     stack
         .cp
         .assert_only_calls(0, &signed_completion_calls())

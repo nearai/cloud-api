@@ -32,7 +32,7 @@ pub async fn score(
     requested_model.set(&request.model);
     debug!(
         "Score request: org={}, workspace={}",
-        api_key.organization.id, api_key.workspace.id.0
+        api_key.organization_id, api_key.workspace_id
     );
 
     // Extract and validate encryption headers before body validation so E2EE v4
@@ -72,7 +72,7 @@ pub async fn score(
         .models_service
         .get_model_by_name(
             &request.model,
-            ModelCaller::Organization(api_key.organization.id.0),
+            ModelCaller::Organization(api_key.organization_id),
         )
         .await
     {
@@ -108,7 +108,7 @@ pub async fn score(
             return err.into_response();
         }
     }
-    let organization_id = api_key.organization.id.0;
+    let organization_id = api_key.organization_id;
 
     // Taken before the provider is called: a request without one is refused.
     let usage_ticket = match require_usage_ticket(organization_id) {
@@ -162,8 +162,8 @@ pub async fn score(
                     .await;
                 }
             }
-            let organization_id = api_key.organization.id.0;
-            let workspace_id = api_key.workspace.id.0;
+            let organization_id = api_key.organization_id;
+            let workspace_id = api_key.workspace_id;
 
             let token_count = response
                 .usage

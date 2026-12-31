@@ -77,7 +77,7 @@ pub async fn systemone(
         .models_service
         .resolve_and_get_model(
             &request.model,
-            ModelCaller::Organization(api_key.organization.id.0),
+            ModelCaller::Organization(api_key.organization_id),
         )
         .await
     {
@@ -109,13 +109,13 @@ pub async fn systemone(
     if let Err(message) = request.prepare_for_inference() {
         return error(StatusCode::BAD_REQUEST, message);
     }
-    let api_key_id = match Uuid::parse_str(&api_key.api_key.id.0) {
+    let api_key_id = match Uuid::parse_str(&api_key.api_key_id) {
         Ok(id) => id,
         Err(_) => return error(StatusCode::INTERNAL_SERVER_ERROR, "Invalid billing context"),
     };
     // Taken before the provider is called, and carried to the finalizer, whose task does not
     // inherit the request's scope: a request without one is refused.
-    let Some(usage_ticket) = services::usage_sink::require_ticket(api_key.organization.id.0) else {
+    let Some(usage_ticket) = services::usage_sink::require_ticket(api_key.organization_id) else {
         return error(StatusCode::INTERNAL_SERVER_ERROR, "Usage was not admitted");
     };
     // System One backends receive no tenant ids: the inference call and the
@@ -155,8 +155,8 @@ pub async fn systemone(
                 provider_attribution: served.provider_attribution,
                 ..RecordUsageServiceRequest::base(
                     services::usage::BillingIdentity {
-                        organization_id: api_key.organization.id.0,
-                        workspace_id: api_key.workspace.id.0,
+                        organization_id: api_key.organization_id,
+                        workspace_id: api_key.workspace_id,
                         api_key_id,
                         model_id: model.id,
                     },

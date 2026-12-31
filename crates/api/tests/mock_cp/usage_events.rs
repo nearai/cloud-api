@@ -4,6 +4,7 @@
 use crate::common::E2E_QWEN_MODEL_NAME as MODEL;
 use crate::records::{fixture_cost, qty};
 use crate::stack::Stack;
+use crate::usage_routes::assert_attributed;
 use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
 
@@ -47,14 +48,13 @@ async fn each_request_publishes_one_final_record_under_its_inference_id() {
         records[0]["payload"]["request_id"],
         records[1]["payload"]["request_id"]
     );
+    assert_attributed(record, &grant);
     let header = &record["header"];
     assert_eq!(header["type"], "usage");
     assert_eq!(header["schema_version"], 3);
-    assert_eq!(header["org_id"], grant.organization_id.to_string());
     assert_eq!(header["producer"]["service"], "cloud_api");
     let payload = &record["payload"];
     assert_eq!(payload["attempt"], 0);
-    assert_eq!(payload["api_key_id"], grant.api_key_id.to_string());
     assert_eq!(payload["model_id"], MODEL);
     assert_eq!(payload["product"], "chat");
     assert_eq!(payload["status"], "ok");

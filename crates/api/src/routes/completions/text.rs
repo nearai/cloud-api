@@ -133,11 +133,11 @@ pub async fn completions(
     requested_model.set(&request.model);
     debug!(
         "Text completions request from api key: {:?}",
-        api_key.api_key.id
+        api_key.api_key_id
     );
     debug!(
         "Request stream: {:?}, org: {}, workspace: {}",
-        request.stream, api_key.organization.id, api_key.workspace.id.0
+        request.stream, api_key.organization_id, api_key.workspace_id
     );
 
     // Validate the request
@@ -152,8 +152,8 @@ pub async fn completions(
     let span = tracing::info_span!(
         "completions",
         request_id = %request_id,
-        org_id = %api_key.organization.id.0,
-        workspace_id = %api_key.workspace.id.0,
+        org_id = %api_key.organization_id,
+        workspace_id = %api_key.workspace_id,
         // Canonical catalog name, recorded once the request resolves to a
         // catalog model.
         model = tracing::field::Empty,
@@ -269,7 +269,7 @@ pub(super) async fn completions_inner(
     // service resolves aliases for this endpoint exactly like chat, so it
     // gets the same contract: x-no-aliasing rejects, and aliased responses
     // carry the warning + x-model-alias-resolved header.
-    let caller = ModelCaller::Organization(api_key.organization.id.0);
+    let caller = ModelCaller::Organization(api_key.organization_id);
     if let Err(resp) =
         reject_if_aliased(&app_state.models_service, caller, &headers, &request.model).await
     {
@@ -320,11 +320,11 @@ pub(super) async fn completions_inner(
     let mut service_request = convert_text_request_to_service(
         &request,
         prompt,
-        api_key.api_key.created_by_user_id.0,
-        api_key.api_key.id.0.clone(),
-        api_key.organization.id.0,
-        api_key.workspace.id.0,
-        api_key.organization.request_priority,
+        api_key.created_by_user_id.0,
+        api_key.api_key_id.clone(),
+        api_key.organization_id,
+        api_key.workspace_id,
+        api_key.request_priority,
         body_hash,
         request_id,
     );
@@ -333,7 +333,7 @@ pub(super) async fn completions_inner(
     // into the legacy completion format, so a provider signature cannot
     // verify the bytes returned to the client.
     // The id the usage is recorded under, and the `Inference-Id` of the response.
-    let request_usage_id = match super::require_usage_ticket(api_key.organization.id.0) {
+    let request_usage_id = match super::require_usage_ticket(api_key.organization_id) {
         Ok(ticket) => ticket.request_id(),
         Err(response) => return response,
     };
@@ -383,7 +383,7 @@ pub(super) async fn completions_inner(
                 let inference_id = request_usage_id;
                 if first_chunk.is_none() {
                     tracing::warn!(
-                        organization_id = %api_key.organization.id.0,
+                        organization_id = %api_key.organization_id,
                         model = %request.model,
                         "Could not extract inference ID from first chunk for text completion (streaming)"
                     );
@@ -398,7 +398,7 @@ pub(super) async fn completions_inner(
                     None
                 };
 
-                let organization_id = api_key.organization.id.0;
+                let organization_id = api_key.organization_id;
                 let model_for_err = request.model.clone();
                 let public_signature_hasher = Arc::new(tokio::sync::Mutex::new(Sha256::new()));
                 let public_signature_chat_id =

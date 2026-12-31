@@ -4,8 +4,8 @@ use super::*;
 ///
 /// Scores the similarity between two texts using a scoring/ranking model.
 ///
-/// **Concurrent Request Limits:** Each organization has a per-model concurrent request limit (default: 64).
-/// When the limit is reached, new requests will fail with 429 status code. Wait for in-flight requests to complete before retrying.
+/// **Concurrent Request Limits:** A request over the organization's concurrent request limit
+/// fails with 429 status code. Wait for in-flight requests to complete before retrying.
 #[utoipa::path(
     post,
     path = "/v1/score",
@@ -116,31 +116,22 @@ pub async fn score(
         Err(response) => return response,
     };
 
-    // Call completion service which handles concurrent request limiting
-    // Each organization has a per-model concurrent request limit (default: 64 concurrent requests).
-    // This prevents resource exhaustion and ensures fair usage. Returns 429 if limit exceeded.
     match app_state
         .completion_service
-        .try_score(
-            organization_id,
-            model_id,
-            &request.model,
-            body_hash.hash.clone(),
-            {
-                let mut extra = std::collections::HashMap::new();
-                insert_encryption_headers(&encryption_headers, &mut extra);
+        .try_score(body_hash.hash.clone(), {
+            let mut extra = std::collections::HashMap::new();
+            insert_encryption_headers(&encryption_headers, &mut extra);
 
-                inference_providers::ScoreParams {
-                    model: request.model.clone(),
-                    text_1: request.text_1.clone(),
-                    text_2: request.text_2.clone(),
-                    extra,
-                    raw_body: encryption_headers
-                        .is_e2ee_v4()
-                        .then(|| body_hash.body_bytes.clone()),
-                }
-            },
-        )
+            inference_providers::ScoreParams {
+                model: request.model.clone(),
+                text_1: request.text_1.clone(),
+                text_2: request.text_2.clone(),
+                extra,
+                raw_body: encryption_headers
+                    .is_e2ee_v4()
+                    .then(|| body_hash.body_bytes.clone()),
+            }
+        })
         .await
     {
         Ok(response) => {
@@ -274,7 +265,7 @@ pub async fn score(
             }
             let (status_code, error_type, message) = match e {
                 services::completions::ports::CompletionError::RateLimitExceeded(msg) => {
-                    tracing::warn!("Concurrent request limit exceeded for score");
+                    tracing::warn!("Provider rate limited score");
                     (StatusCode::TOO_MANY_REQUESTS, "rate_limit_error", msg)
                 }
                 services::completions::ports::CompletionError::ProviderError {

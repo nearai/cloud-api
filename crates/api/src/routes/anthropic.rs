@@ -35,7 +35,6 @@ use inference_providers::{
     anthropic_raw::AnthropicRawBody, AnthropicRawEndpoint, AnthropicRawError, AnthropicRawHeaders,
     AnthropicRawRequest, AnthropicRawResponse,
 };
-use services::completions::ports::{CompletionError, ConcurrentRequestGuard};
 use services::models::{ModelCaller, ModelWithPricing, ModelsError, ModelsServiceTrait};
 use services::usage::{
     five_minute_cache_write_rate, CacheWriteBilling, InferenceType, ProviderAttribution,
@@ -372,15 +371,11 @@ struct NativeUsageStream {
     /// `inner` must not be polled again after the prelude drains.
     inner_done: bool,
     billing: Option<NativeBillingContext>,
-    concurrent_slot: Option<ConcurrentRequestGuard>,
     runtime_handle: tokio::runtime::Handle,
 }
 
 impl NativeUsageStream {
     fn finish_billing(&mut self, default_reason: StopReason) {
-        // The upstream request no longer occupies provider capacity after its
-        // stream ends, errors, or is dropped by a disconnected client.
-        self.concurrent_slot.take();
         let Some(context) = self.billing.take() else {
             return;
         };
@@ -652,29 +647,6 @@ async fn handle_request(
         None => None,
     };
 
-    let concurrent_slot = if endpoint == AnthropicRawEndpoint::Messages {
-        match app_state
-            .completion_service
-            .acquire_concurrent_slot(api_key.organization.id.0, model.id, &model.model_name)
-            .await
-        {
-            Ok(slot) => Some(slot),
-            Err(CompletionError::RateLimitExceeded(message)) => {
-                return anthropic_error(StatusCode::TOO_MANY_REQUESTS, "rate_limit_error", message);
-            }
-            Err(_) => {
-                tracing::error!(error_kind = "concurrency_slot", model = %model.model_name, "Failed to acquire native Anthropic concurrency slot");
-                return anthropic_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "api_error",
-                    "Failed to enforce the organization concurrency limit",
-                );
-            }
-        }
-    } else {
-        None
-    };
-
     let request = AnthropicRawRequest {
         endpoint,
         beta: prepared.beta_query,
@@ -727,7 +699,6 @@ async fn handle_request(
         endpoint,
         prepared.stream,
         billing,
-        concurrent_slot,
         alias_from,
         signing.map(|(_, signing)| signing),
     )
@@ -1248,7 +1219,6 @@ async fn build_upstream_response(
     endpoint: AnthropicRawEndpoint,
     stream: bool,
     billing: Option<NativeBillingContext>,
-    concurrent_slot: Option<ConcurrentRequestGuard>,
     alias_from: Option<String>,
     signing: Option<MessageSigningContext>,
 ) -> Response {
@@ -1342,7 +1312,6 @@ async fn build_upstream_response(
             prelude: VecDeque::new(),
             inner_done: false,
             billing,
-            concurrent_slot,
             runtime_handle: tokio::runtime::Handle::current(),
         };
         let _ = tokio::time::timeout(STREAM_ID_PEEK_TIMEOUT, usage_stream.peek_message_id()).await;
@@ -2105,7 +2074,6 @@ redact-thinking-2026-02-12";
             prelude: VecDeque::new(),
             inner_done: false,
             billing,
-            concurrent_slot: None,
             runtime_handle: tokio::runtime::Handle::current(),
         }
     }

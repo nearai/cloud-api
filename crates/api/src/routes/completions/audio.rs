@@ -345,7 +345,7 @@ pub async fn audio_transcriptions(
                     message,
                 ),
                 services::completions::ports::CompletionError::RateLimitExceeded(msg) => {
-                    tracing::warn!("Concurrent request limit exceeded for audio transcription");
+                    tracing::warn!("Provider rate limited audio transcription");
                     (StatusCode::TOO_MANY_REQUESTS, "rate_limit_error", msg)
                 }
                 services::completions::ports::CompletionError::ProviderError {

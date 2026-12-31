@@ -1,7 +1,6 @@
 //! Native stateless Responses orchestration, accounting and stream lifecycle.
 use crate::{
     attestation::ports::AttestationServiceTrait,
-    completions::CompletionServiceTrait,
     inference_provider_pool::InferenceProviderPool,
     models::{ModelWithPricing, ModelsError, ModelsServiceTrait},
     usage::{
@@ -47,7 +46,6 @@ const MAX_HELD_BYTES: usize = MAX_EVENT_BYTES + 1024 * 1024;
 #[derive(Clone)]
 pub struct NativeResponsesService {
     pub models_service: Arc<dyn ModelsServiceTrait>,
-    pub completion_service: Arc<dyn CompletionServiceTrait>,
     pub inference_provider_pool: Arc<InferenceProviderPool>,
     pub attestation_service: Arc<dyn AttestationServiceTrait>,
 }

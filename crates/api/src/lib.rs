@@ -813,7 +813,6 @@ pub fn build_response_routes(
     let route_state = responses::ResponseRouteState {
         native_service: services::responses::native::NativeResponsesService {
             models_service: native_app_state.models_service,
-            completion_service: native_app_state.completion_service,
             inference_provider_pool: native_app_state.inference_provider_pool,
             attestation_service: native_app_state.attestation_service,
         },

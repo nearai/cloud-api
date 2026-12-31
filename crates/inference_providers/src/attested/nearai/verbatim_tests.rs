@@ -962,31 +962,19 @@ fn snapshot_target(snapshot: crate::VerbatimRequestSupport) -> crate::VerifiedBa
 }
 
 #[tokio::test]
-async fn observed_supported_overrides_legacy_snapshot() {
-    let provider = snapshot_provider("https://model.snapshot.test".to_string());
-    provider.set_backend_count(2);
-    let target = snapshot_target(crate::VerbatimRequestSupport::Legacy);
-    provider.fleet.observe_index_verbatim(0, true);
-    assert!(
-        provider
+async fn observed_verbatim_support_overrides_the_snapshot() {
+    use crate::VerbatimRequestSupport::{Legacy, Supported};
+    for (snapshot, observed) in [(Legacy, true), (Supported, false)] {
+        let provider = snapshot_provider("https://model.snapshot.test".to_string());
+        provider.set_backend_count(2);
+        let target = snapshot_target(snapshot);
+        provider.fleet.observe_index_verbatim(0, observed);
+        let resolved = provider
             .fleet
             .resolve_verbatim_for_attempt(Some(0), &target, true)
-            .await
-    );
-}
-
-#[tokio::test]
-async fn observed_legacy_overrides_supported_snapshot() {
-    let provider = snapshot_provider("https://model.snapshot.test".to_string());
-    provider.set_backend_count(2);
-    let target = snapshot_target(crate::VerbatimRequestSupport::Supported);
-    provider.fleet.observe_index_verbatim(0, false);
-    assert!(
-        !provider
-            .fleet
-            .resolve_verbatim_for_attempt(Some(0), &target, true)
-            .await
-    );
+            .await;
+        assert_eq!(resolved, observed, "observed {observed}");
+    }
 }
 
 #[tokio::test]

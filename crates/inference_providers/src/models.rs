@@ -2371,42 +2371,52 @@ mod tests {
         assert!(reserialized.contains("\"sglext\""));
     }
 
+    /// The OpenAI and Anthropic cache writes are separate classes, and no class overlaps
+    /// another or exceeds the prompt.
     #[test]
-    fn token_usage_keeps_openai_and_anthropic_cache_writes_separate() {
-        let usage: TokenUsage = serde_json::from_value(serde_json::json!({
-            "prompt_tokens": 1_000,
-            "completion_tokens": 10,
-            "total_tokens": 1_010,
-            "prompt_tokens_details": {
-                "cached_tokens": 200,
-                "cache_write_tokens": 300,
-                "cache_creation_tokens": 400
-            }
-        }))
-        .unwrap();
+    fn token_usage_splits_prompt_tokens_into_non_overlapping_cache_classes() {
+        struct Row {
+            prompt: i32,
+            /// cached, cache write (OpenAI), cache creation (Anthropic)
+            reported: (i32, i32, i32),
+            read: (i32, i32, i32),
+        }
+        for row in [
+            Row {
+                prompt: 1_000,
+                reported: (200, 300, 400),
+                read: (200, 300, 400),
+            },
+            Row {
+                prompt: 100,
+                reported: (80, 90, 90),
+                read: (80, 20, 20),
+            },
+        ] {
+            let (cached, write, creation) = row.reported;
+            let usage: TokenUsage = serde_json::from_value(serde_json::json!({
+                "prompt_tokens": row.prompt,
+                "completion_tokens": 0,
+                "total_tokens": row.prompt,
+                "prompt_tokens_details": {
+                    "cached_tokens": cached,
+                    "cache_write_tokens": write,
+                    "cache_creation_tokens": creation
+                }
+            }))
+            .unwrap();
 
-        assert_eq!(usage.cached_tokens(), 200);
-        assert_eq!(usage.cache_write_tokens(), 300);
-        assert_eq!(usage.cache_creation_tokens(), 400);
-    }
-
-    #[test]
-    fn token_usage_clamps_cache_classes_to_non_overlapping_prompt_tokens() {
-        let usage: TokenUsage = serde_json::from_value(serde_json::json!({
-            "prompt_tokens": 100,
-            "completion_tokens": 0,
-            "total_tokens": 100,
-            "prompt_tokens_details": {
-                "cached_tokens": 80,
-                "cache_write_tokens": 90,
-                "cache_creation_tokens": 90
-            }
-        }))
-        .unwrap();
-
-        assert_eq!(usage.cached_tokens(), 80);
-        assert_eq!(usage.cache_write_tokens(), 20);
-        assert_eq!(usage.cache_creation_tokens(), 20);
+            assert_eq!(
+                (
+                    usage.cached_tokens(),
+                    usage.cache_write_tokens(),
+                    usage.cache_creation_tokens()
+                ),
+                row.read,
+                "prompt {}",
+                row.prompt
+            );
+        }
     }
 
     #[test]

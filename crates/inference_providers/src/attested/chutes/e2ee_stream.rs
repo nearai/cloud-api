@@ -546,54 +546,36 @@ mod tests {
         assert!(inner_event(b"data: not json", SYNTHETIC_STREAM_ID).is_err());
     }
 
+    /// Only the authenticated inner `[DONE]` ends a stream cleanly. Anything else from the
+    /// untrusted gateway ends in an error, and no content.
     #[tokio::test]
-    async fn outer_plaintext_done_is_truncation_not_success() {
-        // A bare plaintext outer [DONE] from the (untrusted) gateway must NOT be
-        // accepted as a clean terminus — only an authenticated inner [DONE] is.
-        // With no inner [DONE], this is a truncated stream → error.
-        let st = synthetic(&["data: [DONE]\n\n"]);
-        let mut out = decrypt_e2ee_sse(st, fresh_session());
-        let err = out.next().await.unwrap().unwrap_err();
-        assert!(format!("{err}").contains("without a terminal [DONE]"));
-    }
-
-    #[tokio::test]
-    async fn stream_surfaces_e2e_error() {
-        let st = synthetic(&["data: {\"e2e_error\":\"backend exploded\"}\n\n"]);
-        let mut out = decrypt_e2ee_sse(st, fresh_session());
-        let err = out.next().await.unwrap().unwrap_err();
-        assert!(format!("{err}").contains("backend exploded"));
-    }
-
-    #[tokio::test]
-    async fn stream_skips_usage_only_events() {
-        // usage-only events are dropped (not yielded as content); with no inner
-        // [DONE] the stream then ends as truncation — so the first (and only)
-        // item is the truncation error, never a content event.
-        let st = synthetic(&[
-            "data: {\"usage\":{\"prompt_tokens\":1}}\n\n",
-            "data: [DONE]\n\n",
-        ]);
-        let mut out = decrypt_e2ee_sse(st, fresh_session());
-        let err = out.next().await.unwrap().unwrap_err();
-        assert!(format!("{err}").contains("without a terminal [DONE]"));
-    }
-
-    #[tokio::test]
-    async fn stream_without_done_is_error() {
-        // A stream that ends without a terminal [DONE] is a truncation — must
-        // surface an error, not end cleanly (which would look like success).
-        let st = synthetic(&["data: {\"usage\":{\"prompt_tokens\":1}}\n\n"]);
-        let mut out = decrypt_e2ee_sse(st, fresh_session());
-        let err = out.next().await.unwrap().unwrap_err();
-        assert!(format!("{err}").contains("without a terminal [DONE]"));
-    }
-
-    #[tokio::test]
-    async fn stream_rejects_e2e_chunk_before_init() {
-        let st = synthetic(&["data: {\"e2e\":\"QUJD\"}\n\n"]);
-        let mut out = decrypt_e2ee_sse(st, fresh_session());
-        let err = out.next().await.unwrap().unwrap_err();
-        assert!(format!("{err}").contains("before e2e_init"));
+    async fn gateway_frames_without_an_inner_done_end_in_an_error() {
+        const TRUNCATED: &str = "without a terminal [DONE]";
+        let rows: [(&str, &[&str], &str); 4] = [
+            ("plaintext outer [DONE]", &["data: [DONE]\n\n"], TRUNCATED),
+            (
+                "usage-only event, which is not content",
+                &[
+                    "data: {\"usage\":{\"prompt_tokens\":1}}\n\n",
+                    "data: [DONE]\n\n",
+                ],
+                TRUNCATED,
+            ),
+            (
+                "e2e_error",
+                &["data: {\"e2e_error\":\"backend exploded\"}\n\n"],
+                "backend exploded",
+            ),
+            (
+                "chunk before e2e_init",
+                &["data: {\"e2e\":\"QUJD\"}\n\n"],
+                "before e2e_init",
+            ),
+        ];
+        for (name, frames, expected) in rows {
+            let mut out = decrypt_e2ee_sse(synthetic(frames), fresh_session());
+            let err = out.next().await.unwrap().unwrap_err();
+            assert!(format!("{err}").contains(expected), "{name}: {err}");
+        }
     }
 }

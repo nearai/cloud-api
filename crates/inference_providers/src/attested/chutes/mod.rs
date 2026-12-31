@@ -2957,14 +2957,15 @@ mod tests {
     }
 
     #[test]
-    fn normalize_think_reasoning_leaves_content_without_think_intact() {
-        // No think block → content and (absent) reasoning_content both untouched.
-        let msg = normalize_msg(json!("just the answer, no reasoning"), None);
-        assert_eq!(msg["content"], "just the answer, no reasoning");
-        assert!(
-            msg.get("reasoning_content").is_none(),
-            "no reasoning_content fabricated"
-        );
+    fn normalize_think_reasoning_leaves_content_without_a_closed_block_intact() {
+        for content in [
+            "just the answer, no reasoning",
+            "<think>unterminated reasoning that never closes",
+        ] {
+            let msg = normalize_msg(json!(content), None);
+            assert_eq!(msg["content"], content);
+            assert!(msg.get("reasoning_content").is_none(), "{content}");
+        }
     }
 
     #[test]
@@ -2984,23 +2985,6 @@ mod tests {
         assert!(
             msg.get("reasoning_content").is_none(),
             "whitespace-only think block emits no reasoning_content"
-        );
-    }
-
-    #[test]
-    fn normalize_think_reasoning_leaves_malformed_think_intact() {
-        // Unclosed <think> → never split (never lose content), no reasoning_content.
-        let msg = normalize_msg(
-            json!("<think>unterminated reasoning that never closes"),
-            None,
-        );
-        assert_eq!(
-            msg["content"], "<think>unterminated reasoning that never closes",
-            "malformed/unclosed think must leave content intact"
-        );
-        assert!(
-            msg.get("reasoning_content").is_none(),
-            "no reasoning extracted from a malformed block"
         );
     }
 
@@ -3316,12 +3300,18 @@ mod tests {
     /// stream transform and collect, per emitted data chunk, the (content, reasoning)
     /// the client would see. Control lines are skipped. Mirrors production wiring.
     async fn run_think_stream(contents: &[&str]) -> Vec<(Option<String>, Option<String>)> {
-        use futures_util::StreamExt;
         let mut events: Vec<Result<SSEEvent, CompletionError>> = contents
             .iter()
             .map(|c| Ok(content_chunk_event(c)))
             .collect();
         events.push(Ok(done_marker_event()));
+        run_think_events(events).await
+    }
+
+    async fn run_think_events(
+        events: Vec<Result<SSEEvent, CompletionError>>,
+    ) -> Vec<(Option<String>, Option<String>)> {
+        use futures_util::StreamExt;
         let decoded: StreamingResult = Box::pin(futures_util::stream::iter(events));
         let mut out = stream_with_think_extraction(decoded, None, false);
         let mut seen = Vec::new();
@@ -3389,12 +3379,28 @@ mod tests {
         );
     }
 
+    /// Only a `<think>` block at the very start of the answer is moved to reasoning.
     #[tokio::test]
-    async fn think_block_in_single_chunk() {
-        let seen = run_think_stream(&["<think>because</think>\n\nthe answer"]).await;
-        let (content, reasoning) = joined(&seen);
-        assert_eq!(reasoning, "because");
-        assert_eq!(content, "the answer", "whitespace after </think> trimmed");
+    async fn only_a_leading_think_block_becomes_reasoning() {
+        // (streamed content, content the client sees, reasoning the client sees)
+        for (input, content, reasoning) in [
+            (
+                "<think>because</think>\n\nthe answer",
+                "the answer",
+                "because",
+            ),
+            (
+                "answer first <think>x</think>",
+                "answer first <think>x</think>",
+                "",
+            ),
+            // A block never confirmed is flushed as content at [DONE].
+            ("<thi", "<thi", ""),
+            ("<think></think>answer", "answer", ""),
+        ] {
+            let got = joined(&run_think_stream(&[input]).await);
+            assert_eq!(got, (content.to_string(), reasoning.to_string()), "{input}");
+        }
     }
 
     #[tokio::test]
@@ -3408,26 +3414,6 @@ mod tests {
             reasoning, "",
             "no reasoning fabricated for a no-think model"
         );
-    }
-
-    #[tokio::test]
-    async fn content_that_merely_mentions_think_is_not_treated_as_block() {
-        // Answer text that talks about "<thinking>" (not the exact open tag) must NOT be
-        // misread as a think block — the first non-ws chars decide.
-        let seen = run_think_stream(&["I will <thinking> about it"]).await;
-        let (content, reasoning) = joined(&seen);
-        assert_eq!(content, "I will <thinking> about it");
-        assert_eq!(reasoning, "");
-    }
-
-    #[tokio::test]
-    async fn leading_text_then_think_is_passthrough() {
-        // `<think>` not at the very start (answer first) → passthrough, matching the
-        // non-stream `split_leading_think_block` contract.
-        let seen = run_think_stream(&["answer first <think>x</think>"]).await;
-        let (content, reasoning) = joined(&seen);
-        assert_eq!(content, "answer first <think>x</think>");
-        assert_eq!(reasoning, "");
     }
 
     #[tokio::test]
@@ -3446,131 +3432,47 @@ mod tests {
         );
     }
 
+    /// A model with native reasoning deltas (MiniMax) passes through untouched, including
+    /// whitespace that was held back before the first of them arrived.
     #[tokio::test]
-    async fn partial_open_tag_at_eof_flushed_as_content() {
-        // The stream is JUST a partial open tag that never completes — it was never a
-        // confirmed block, so flush it verbatim as content (no loss, no misclassification).
-        let seen = run_think_stream(&["<thi"]).await;
-        let (content, reasoning) = joined(&seen);
-        assert_eq!(
-            content, "<thi",
-            "ambiguous partial open tag flushed as content"
-        );
-        assert_eq!(reasoning, "");
-    }
-
-    #[tokio::test]
-    async fn native_reasoning_model_untouched() {
-        // A minimax-style model that streams native reasoning_content deltas must not be
-        // transformed at all — its content (even if it contained the literal substring)
-        // and reasoning_content pass through verbatim.
-        use futures_util::StreamExt;
-        let payload = json!({
-            "id": "c1", "object": "chat.completion.chunk", "created": 0, "model": "MiniMax-TEE",
-            "choices": [{ "index": 0, "delta": { "reasoning_content": "native thoughts", "content": "" } }],
-        });
-        let s = serde_json::to_string(&payload).unwrap();
-        let chunk: crate::ChatCompletionChunk = serde_json::from_str(&s).unwrap();
-        let ev = SSEEvent {
-            raw_bytes: bytes::Bytes::from(format!("data: {s}\n\n")),
-            chunk: Some(StreamChunk::Chat(chunk)),
-            raw_passthrough: true,
-        };
-        let answer = content_chunk_event("the final answer");
-        let decoded: StreamingResult = Box::pin(futures_util::stream::iter(vec![
-            Ok(ev),
-            Ok(answer),
-            Ok(done_marker_event()),
-        ]));
-        let mut out = stream_with_think_extraction(decoded, None, false);
-        let mut seen = Vec::new();
-        while let Some(item) = out.next().await {
-            let ev = item.unwrap();
-            if ev.is_done_marker() {
-                continue;
-            }
-            let s = std::str::from_utf8(&ev.raw_bytes).unwrap();
-            let v: Value =
-                serde_json::from_str(s.strip_prefix("data: ").unwrap().trim_end()).unwrap();
-            let delta = &v["choices"][0]["delta"];
-            seen.push((
-                delta
-                    .get("content")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
-                delta
-                    .get("reasoning_content")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
-            ));
-        }
-        let (content, reasoning) = joined(&seen);
-        assert_eq!(reasoning, "native thoughts", "native reasoning preserved");
-        assert_eq!(
-            content, "the final answer",
-            "native model content untouched"
-        );
-    }
-
-    #[tokio::test]
-    async fn native_reasoning_after_held_whitespace_does_not_lose_content() {
-        // Regression: a stream that first emits leading whitespace (held back while
-        // scanning) and THEN reveals itself as a native-reasoning model must not drop
-        // the held whitespace — it's ordinary content and must reappear.
-        use futures_util::StreamExt;
-        let ws = content_chunk_event("  "); // held back (could still open <think>)
-        let native = {
-            let p = json!({"id":"c1","object":"chat.completion.chunk","created":0,"model":"MiniMax-TEE","choices":[{"index":0,"delta":{"reasoning_content":"thoughts","content":"hi"}}]});
-            let s = serde_json::to_string(&p).unwrap();
+    async fn native_reasoning_deltas_disable_think_extraction() {
+        fn native_event(delta: Value) -> SSEEvent {
+            let payload = json!({
+                "id": "c1", "object": "chat.completion.chunk", "created": 0,
+                "model": "MiniMax-TEE", "choices": [{ "index": 0, "delta": delta }],
+            });
+            let s = serde_json::to_string(&payload).unwrap();
             SSEEvent {
                 raw_bytes: bytes::Bytes::from(format!("data: {s}\n\n")),
                 chunk: Some(StreamChunk::Chat(serde_json::from_str(&s).unwrap())),
                 raw_passthrough: true,
             }
-        };
-        let decoded: StreamingResult = Box::pin(futures_util::stream::iter(vec![
-            Ok(ws),
-            Ok(native),
-            Ok(done_marker_event()),
-        ]));
-        let mut out = stream_with_think_extraction(decoded, None, false);
-        let mut seen = Vec::new();
-        while let Some(item) = out.next().await {
-            let ev = item.unwrap();
-            if ev.is_done_marker() {
-                continue;
-            }
-            let s = std::str::from_utf8(&ev.raw_bytes).unwrap();
-            let v: Value =
-                serde_json::from_str(s.strip_prefix("data: ").unwrap().trim_end()).unwrap();
-            let delta = &v["choices"][0]["delta"];
-            seen.push((
-                delta
-                    .get("content")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
-                delta
-                    .get("reasoning_content")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
-            ));
         }
-        let (content, reasoning) = joined(&seen);
-        assert_eq!(content, "  hi", "held whitespace prepended, not lost");
-        assert_eq!(reasoning, "thoughts", "native reasoning preserved");
-    }
-
-    #[tokio::test]
-    async fn empty_think_block_emits_no_reasoning() {
-        // `<think></think>answer` — empty block: stripped from content, but no spurious
-        // empty reasoning_content (matches the non-stream "empty == unset" rule).
-        let seen = run_think_stream(&["<think></think>answer"]).await;
-        let (content, reasoning) = joined(&seen);
-        assert_eq!(content, "answer");
-        assert_eq!(
-            reasoning, "",
-            "empty think block does not set reasoning_content"
-        );
+        for (name, events, content, reasoning) in [
+            (
+                "reasoning first",
+                vec![
+                    native_event(json!({"reasoning_content": "native thoughts", "content": ""})),
+                    content_chunk_event("the final answer"),
+                ],
+                "the final answer",
+                "native thoughts",
+            ),
+            (
+                "held whitespace first",
+                vec![
+                    content_chunk_event("  "),
+                    native_event(json!({"reasoning_content": "thoughts", "content": "hi"})),
+                ],
+                "  hi",
+                "thoughts",
+            ),
+        ] {
+            let mut events: Vec<_> = events.into_iter().map(Ok).collect();
+            events.push(Ok(done_marker_event()));
+            let got = joined(&run_think_events(events).await);
+            assert_eq!(got, (content.to_string(), reasoning.to_string()), "{name}");
+        }
     }
 
     #[tokio::test]

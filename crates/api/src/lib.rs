@@ -129,6 +129,10 @@ pub async fn init_domain_services(
 /// The cloud-platform client and the admission settings, read from the environment.
 /// Cloud-platform is configured by CLOUD_PLATFORM_URL and CLOUD_PLATFORM_API_KEY_FILE,
 /// both required.
+#[expect(
+    clippy::panic,
+    reason = "invalid startup configuration aborts the process before it serves"
+)]
 fn cloud_platform_from_env(
     metrics_service: Arc<dyn services::metrics::MetricsServiceTrait>,
 ) -> (

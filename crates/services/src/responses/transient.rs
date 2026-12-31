@@ -198,7 +198,7 @@ fn decorate_response_item(
 }
 
 impl TransientResponseRepository {
-    pub(super) async fn create(
+    pub(super) fn create(
         &self,
         _workspace_id: WorkspaceId,
         _api_key_id: Uuid,
@@ -213,7 +213,7 @@ impl TransientResponseRepository {
         Ok(response)
     }
 
-    pub(super) async fn update(
+    pub(super) fn update(
         &self,
         id: models::ResponseId,
         _workspace_id: WorkspaceId,
@@ -241,7 +241,7 @@ impl TransientResponseRepository {
 }
 
 impl TransientResponseItemsRepository {
-    pub(super) async fn create(
+    pub(super) fn create(
         &self,
         response_id: models::ResponseId,
         _api_key_id: Uuid,
@@ -269,7 +269,7 @@ impl TransientResponseItemsRepository {
         Ok(item)
     }
 
-    pub(super) async fn list_by_response(
+    pub(super) fn list_by_response(
         &self,
         response_id: models::ResponseId,
     ) -> anyhow::Result<Vec<models::ResponseOutputItem>> {
@@ -361,11 +361,9 @@ mod tests {
                 Uuid::new_v4(),
                 stream_item.clone(),
             )
-            .await
             .unwrap();
         let stored = items
             .list_by_response(models::ResponseId(response_id))
-            .await
             .unwrap();
 
         assert_eq!(
@@ -386,7 +384,6 @@ mod tests {
 
         let response = responses
             .create(workspace_id.clone(), api_key_id, request())
-            .await
             .unwrap();
         // Omitted `store` and `background` fields default to the stateless
         // values when the transient response is constructed.
@@ -421,10 +418,9 @@ mod tests {
 
         response_items
             .create(response_id.clone(), api_key_id, message)
-            .await
             .unwrap();
 
-        let items = response_items.list_by_response(response_id).await.unwrap();
+        let items = response_items.list_by_response(response_id).unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].response_id(), Some(response.id.as_str()));
     }

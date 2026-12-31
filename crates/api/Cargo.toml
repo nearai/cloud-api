@@ -75,3 +75,6 @@ services = { path = "../services" }
 [[test]]
 name = "e2e_mock_cp"
 path = "tests/mock_cp/main.rs"
+
+[lints]
+workspace = true

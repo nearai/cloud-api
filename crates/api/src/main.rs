@@ -15,6 +15,10 @@ use tracing_subscriber::{
 };
 
 #[tokio::main]
+#[expect(
+    clippy::panic,
+    reason = "invalid startup configuration aborts the process before it serves"
+)]
 async fn main() {
     // rustls is built with two providers (aws-lc-rs and ring), so a TLS
     // config using the implicit default would panic without this.
@@ -84,6 +88,11 @@ async fn main() {
 }
 
 /// Load and validate configuration
+#[expect(
+    clippy::print_stderr,
+    clippy::exit,
+    reason = "without a configuration there is no log subscriber; report on stderr and stop"
+)]
 fn load_configuration() -> ApiConfig {
     ApiConfig::load().unwrap_or_else(|e| {
         eprintln!("Failed to load configuration: {e}");
@@ -95,6 +104,10 @@ fn load_configuration() -> ApiConfig {
 }
 
 /// Start the HTTP server with graceful shutdown on SIGTERM/SIGINT
+#[expect(
+    clippy::exit,
+    reason = "a server error ends the process with a failure status after cleanup"
+)]
 async fn start_server(
     app: axum::Router,
     config: Arc<ApiConfig>,

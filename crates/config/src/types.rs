@@ -984,6 +984,10 @@ impl std::fmt::Debug for ExternalProvidersConfig {
 /// variable, never its contents) and yields an empty map, so every row that
 /// names a key is not served rather than served with a wrong one. Empty keys
 /// are dropped.
+#[expect(
+    clippy::print_stderr,
+    reason = "configuration loads before the tracing subscriber is installed"
+)]
 fn parse_provider_keys(raw: Option<&str>) -> std::collections::HashMap<String, String> {
     let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Default::default();
@@ -1004,6 +1008,10 @@ fn parse_provider_keys(raw: Option<&str>) -> std::collections::HashMap<String, S
     }
 }
 
+#[expect(
+    clippy::print_stderr,
+    reason = "configuration loads before the tracing subscriber is installed"
+)]
 /// Read an attested-3P API key: `file_var` (path; contents trimmed) wins over
 /// `env_var` (used as-is). A failed file read warns with the PATH only — never
 /// the key — and yields `None`. An empty key is not a key: `""` is treated as
@@ -1027,6 +1035,10 @@ fn read_secret_env(file_var: &str, env_var: &str) -> Option<String> {
 impl ExternalProvidersConfig {
     /// Load from environment variables
     /// Keys can be provided directly via env vars or through file paths
+    #[expect(
+        clippy::print_stderr,
+        reason = "configuration loads before the tracing subscriber is installed"
+    )]
     pub fn from_env() -> Self {
         let typesafe_api_key = if let Ok(path) = env::var("TYPESAFE_API_KEY_FILE") {
             match std::fs::read_to_string(&path) {

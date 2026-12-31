@@ -609,10 +609,11 @@ impl EventEmitter {
         };
 
         // Use the decorated item in both the stream and final response.
-        let item = match response_items_repository
-            .create(ctx.response_id.clone(), ctx.api_key_id, item.clone())
-            .await
-        {
+        let item = match response_items_repository.create(
+            ctx.response_id.clone(),
+            ctx.api_key_id,
+            item.clone(),
+        ) {
             Ok(stored) => stored,
             Err(e) => {
                 tracing::error!("Failed to store reasoning item in database: {}", e);

@@ -67,7 +67,7 @@ pub struct ModelResolveCache {
 impl ModelResolveCache {
     /// The canonical names the organization allows, `None` for every model.
     /// A request with no platform decision in scope is an error, never "no filter".
-    async fn organization_filter(&self) -> Result<Option<Arc<HashSet<String>>>, anyhow::Error> {
+    fn organization_filter(&self) -> Result<Option<Arc<HashSet<String>>>, anyhow::Error> {
         // The platform's answer for this request, when the request carries one.
         if let Some(policy) = crate::request_policy::current_request_policy() {
             return Ok(policy.allowed_models.clone());
@@ -160,7 +160,7 @@ async fn caller_can_use_model(
     model: &ModelWithPricing,
 ) -> Result<bool, anyhow::Error> {
     if let ModelCaller::Organization(_) = caller {
-        if let Some(allowed) = cache.organization_filter().await? {
+        if let Some(allowed) = cache.organization_filter()? {
             if !allowed.contains(&model.model_name) {
                 return Ok(false);
             }

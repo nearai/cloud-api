@@ -9,3 +9,6 @@ description = "Pure OpenAI Chat Completions to Anthropic Messages compatibility"
 [dependencies]
 serde_json = "1.0"
 thiserror = "2.0"
+
+[lints]
+workspace = true

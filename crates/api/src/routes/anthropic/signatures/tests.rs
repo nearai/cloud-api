@@ -39,6 +39,10 @@ struct ReceiptStore {
     fail: bool,
 }
 
+#[expect(
+    clippy::unimplemented,
+    reason = "the signature tests never call these trait methods"
+)]
 #[async_trait::async_trait]
 impl AttestationServiceTrait for ReceiptStore {
     async fn store_chat_signature(

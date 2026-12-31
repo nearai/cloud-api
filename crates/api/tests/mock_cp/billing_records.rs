@@ -732,23 +732,26 @@ async fn system_one_publishes_its_tokens_under_its_request_id_and_retries_once()
 /// own with the request's one final.
 #[tokio::test]
 async fn a_pre_response_route_delivers_when_its_publish_outlasts_its_limit() {
-    let stack = stack().await;
+    // The route's 5 s limit, shortened: the test outlasts it without waiting for it.
+    assert_eq!(
+        api::routes::api::USAGE_RECORDING_LIMIT,
+        std::time::Duration::from_secs(5)
+    );
+    let stack = Stack::start_with(StackOptions {
+        models: vec![CatalogModelFixture::listed(IMAGE, 0, 0)],
+        usage_recording_limit: std::time::Duration::from_millis(300),
+        ..StackOptions::default()
+    })
+    .await;
     let (key, _) = stack.tenant("slowtopic").await;
-    // The route's 5 s limit, shortened.
-    api::routes::completions::set_usage_recording_limit(std::time::Duration::from_millis(300));
     // Longer than that limit, shorter than one topic call's own bound.
     stack.usage.delay_ms.store(1_200, Ordering::SeqCst);
-    let started = std::time::Instant::now();
     let response = ImageGeneration.send(&stack, &key).await;
     assert_eq!(response.status_code(), 200, "{}", response.text());
-    assert!(started.elapsed() < std::time::Duration::from_millis(1_200));
-    for _ in 0..100 {
-        if !stack.usage.sent().is_empty() {
-            break;
-        }
-        // sleep: poll interval of a bounded wait.
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
+    assert!(
+        stack.usage.sent().is_empty(),
+        "the response did not wait for the record to be published"
+    );
     let records = stack.published_exactly(1).await;
     assert_eq!(records[0]["payload"]["status"], "ok");
     assert_eq!(

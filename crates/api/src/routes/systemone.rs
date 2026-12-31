@@ -224,6 +224,7 @@ pub async fn systemone(
                 "System One",
                 usage_ticket,
                 &model.model_name,
+                state.usage_recording_limit,
             )
             .await
             {

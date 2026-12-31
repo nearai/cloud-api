@@ -32,6 +32,8 @@ pub struct StackOptions {
     pub internal_usage_token: Option<String>,
     /// How the runtime configuration is first loaded and retried while nothing has loaded.
     pub runtime_config: cp_client::RuntimeConfigOptions,
+    /// How long a route waits for its usage record before it responds.
+    pub usage_recording_limit: Duration,
 }
 
 impl Default for StackOptions {
@@ -50,6 +52,7 @@ impl Default for StackOptions {
             authorize_timeout: Duration::from_millis(500),
             enable_anthropic_messages: false,
             internal_usage_token: None,
+            usage_recording_limit: api::routes::api::USAGE_RECORDING_LIMIT,
             // Quick, so a stack whose first load fails becomes ready within a test's wait.
             runtime_config: cp_client::RuntimeConfigOptions {
                 request_deadline: Duration::from_secs(2),
@@ -155,7 +158,7 @@ impl Stack {
             check_api_key_ttl: options.client.check_api_key_ttl,
             runtime_config: options.runtime_config,
         };
-        let services = api::init_domain_services_with_cloud_platform(
+        let mut services = api::init_domain_services_with_cloud_platform(
             &config,
             pool.clone(),
             metrics.clone(),
@@ -166,6 +169,7 @@ impl Stack {
             },
         )
         .await;
+        services.usage_recording_limit = options.usage_recording_limit;
         let router = api::build_app_with_config(services, Arc::new(config));
         Self {
             server: axum_test::TestServer::new(router.clone()),

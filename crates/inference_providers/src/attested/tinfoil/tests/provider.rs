@@ -114,8 +114,8 @@ async fn stalled_error_body_is_bounded_by_the_request_timeout() {
     assert!(started.elapsed() < std::time::Duration::from_secs(4));
 }
 
-/// Headers arrive after 0.7s of a 0.9s timeout, then the body stalls: the whole
-/// request must fail at about 0.9s (one deadline), not ~1.6s (a fresh timeout for
+/// Headers arrive after 0.4s of a 1s timeout, then the body stalls: the whole
+/// request must fail at about 1s (one deadline), not 1.4s (a fresh timeout for
 /// the body). The upper bound leaves headroom for slow CI runners. Real time, like the sibling timeout tests (real TLS sockets).
 async fn assert_single_deadline(e: &Env, status: u16) {
     *e.server.chat.lock().unwrap() = ChatReply {
@@ -123,9 +123,9 @@ async fn assert_single_deadline(e: &Env, status: u16) {
         content_type: "application/json",
         body: vec![b'x'; 100],
     };
-    e.server.chat_delay_ms.store(700, Ordering::SeqCst);
+    e.server.chat_delay_ms.store(400, Ordering::SeqCst);
     e.server.chat_stall_body.store(true, Ordering::SeqCst);
-    let p = provider_with_timeout(e, std::time::Duration::from_millis(900));
+    let p = provider_with_timeout(e, std::time::Duration::from_millis(1000));
     let started = std::time::Instant::now();
     let msg = expect_http(
         p.chat_completion(params(false, None), "h".into()).await,
@@ -133,9 +133,13 @@ async fn assert_single_deadline(e: &Env, status: u16) {
     );
     let took = started.elapsed();
     assert!(
-        took >= std::time::Duration::from_millis(850)
-            && took < std::time::Duration::from_millis(1500),
-        "request took {took:?}, expected ~0.9s (single deadline): {msg}"
+        e.server.chat_headers_sent.load(Ordering::SeqCst),
+        "the request timed out before the body stalled"
+    );
+    assert!(
+        took >= std::time::Duration::from_millis(950)
+            && took < std::time::Duration::from_millis(1200),
+        "request took {took:?}, expected ~1s (single deadline): {msg}"
     );
 }
 

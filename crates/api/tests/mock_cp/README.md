@@ -59,7 +59,7 @@ ported streaming, billing, privacy and usage route tests send every request thro
   from the environment, and the tests pass both in.
 - Three limits can be shortened so a test can outlast them; nothing else sets them:
   `InferenceProviderPool::set_retry_initial_delay`,
-  `routes::completions::set_usage_recording_limit` and
+  `DomainServices::usage_recording_limit` (`StackOptions::usage_recording_limit`) and
   `RuntimeConfigOptions::poll_interval_override`.
 
 ## The admit fixture

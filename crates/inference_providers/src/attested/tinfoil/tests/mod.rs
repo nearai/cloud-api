@@ -116,6 +116,8 @@ struct TestServer {
     chat_delay_ms: Arc<std::sync::atomic::AtomicU64>,
     /// While set, the chat reply sends its headers and then stalls the body.
     chat_stall_body: Arc<std::sync::atomic::AtomicBool>,
+    /// Set once the headers of a stalled reply have been sent.
+    chat_headers_sent: Arc<std::sync::atomic::AtomicBool>,
     /// Replaces the `/v1/models` body when set.
     models_body: Arc<Mutex<Option<Vec<u8>>>>,
 }
@@ -139,6 +141,7 @@ async fn start_server(pki: &TestPki) -> TestServer {
     let atc_stall = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let chat_delay_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let chat_stall_body = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let chat_headers_sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let models_body: Arc<Mutex<Option<Vec<u8>>>> = Arc::default();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -146,6 +149,7 @@ async fn start_server(pki: &TestPki) -> TestServer {
     let domain2 = atc_domain.clone();
     let (hits2, stall2, delay2) = (hits.clone(), atc_stall.clone(), chat_delay_ms.clone());
     let (body_stall2, models2) = (chat_stall_body.clone(), models_body.clone());
+    let headers_sent2 = chat_headers_sent.clone();
     tokio::spawn(async move {
         while let Ok((tcp, _)) = listener.accept().await {
             let a = acc2.lock().unwrap().clone();
@@ -153,6 +157,7 @@ async fn start_server(pki: &TestPki) -> TestServer {
             let domain = domain2.lock().unwrap().clone();
             let (hits, stall, delay) = (hits2.clone(), stall2.clone(), delay2.clone());
             let (body_stall, models) = (body_stall2.clone(), models2.clone());
+            let headers_sent = headers_sent2.clone();
             tokio::spawn(async move {
                 let Ok(mut tls) = a.accept(tcp).await else {
                     return;
@@ -224,6 +229,9 @@ async fn start_server(pki: &TestPki) -> TestServer {
                 let _ = tls.write_all(resp.as_bytes()).await;
                 if path == "/v1/chat/completions" && body_stall.load(Ordering::SeqCst) {
                     // Headers promised a body that never arrives.
+                    if tls.flush().await.is_ok() {
+                        headers_sent.store(true, Ordering::SeqCst);
+                    }
                     // sleep: the body the headers promised never arrives within the test.
                     tokio::time::sleep(std::time::Duration::from_secs(300)).await;
                     return;
@@ -243,6 +251,7 @@ async fn start_server(pki: &TestPki) -> TestServer {
         atc_stall,
         chat_delay_ms,
         chat_stall_body,
+        chat_headers_sent,
         models_body,
     }
 }

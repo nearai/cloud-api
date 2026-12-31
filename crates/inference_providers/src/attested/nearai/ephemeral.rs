@@ -759,7 +759,7 @@ mod tests {
                 "/slow",
                 request_headers(&key),
                 bytes::Bytes::from_static(br#"{"model":"test-model"}"#),
-                Duration::from_millis(200),
+                Duration::from_millis(500),
             )
             .await
             .unwrap_err();

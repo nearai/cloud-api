@@ -3925,14 +3925,13 @@ impl InferenceProviderPool {
                 &last_error,
                 Some(CompletionError::HttpError { status_code, .. }) if *status_code == 429
             );
+            let initial = self.retry_initial_delay.get().copied();
             let delay = if is_rate_limit {
-                let initial = self.retry_initial_delay.get().copied();
                 let exp = initial
                     .unwrap_or(RATE_LIMIT_INITIAL_DELAY)
                     .saturating_mul(1 << (retry_count - 1).min(3));
                 exp.min(RATE_LIMIT_MAX_DELAY)
             } else {
-                let initial = self.retry_initial_delay.get().copied();
                 let exp = initial
                     .unwrap_or(CONNECTION_INITIAL_DELAY)
                     .saturating_mul(1 << (retry_count - 1).min(3));

@@ -3178,7 +3178,7 @@ impl InferenceProvider for Fleet {
         let route_key = route_lease.route_key();
 
         // Route to the index's verified client, posting at the index's rotation
-        // SNI so completion + signature land on the same backend. Only this
+        // SNI so completion + signature land on the same backend.
         let rotation_url = self.rotation_url(index as u64, "/v1/chat/completions");
         let url =
             rotation_url.unwrap_or_else(|| format!("{}/v1/chat/completions", self.config.base_url));

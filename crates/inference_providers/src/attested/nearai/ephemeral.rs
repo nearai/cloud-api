@@ -1138,6 +1138,61 @@ mod tests {
         backend.verify().await;
     }
     #[tokio::test]
+    async fn ephemeral_chat_lease_counts_its_prefix_on_the_pinned_index() {
+        let backend = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&backend)
+            .await;
+        let address = *backend.address();
+        let provider = Provider::new(Config::new(
+            format!("http://glm.mock.test:{}", address.port()),
+            None,
+            Some(2),
+        ));
+        *provider.fleet.index_clients[2].lock().unwrap() = Some(crate::VerifiedBackendClient {
+            client: reqwest::Client::builder()
+                .resolve("glm-i2.mock.test", address)
+                .build()
+                .unwrap(),
+            verbatim_request: crate::VerbatimRequestSupport::Unknown,
+        });
+        let key = "ab".repeat(32);
+        provider.fleet.ephemeral_routes.write().unwrap().insert(
+            (Some(2), ReceiptAlgorithm::Ed25519, "test-model".into()),
+            key.clone(),
+        );
+        let messages: Vec<crate::ChatMessage> = vec![serde_json::from_value(
+            json!({"role": "user", "content": "synthetic ephemeral prefix"}),
+        )
+        .unwrap()];
+        let route_key = provider.fleet.route_key(&messages);
+
+        let (_response, index, lease) = provider
+            .fleet
+            .send_ephemeral_tracked(
+                "/v1/chat/completions",
+                request_headers(&key),
+                bytes::Bytes::from_static(br#"{"model":"test-model"}"#),
+                DispatchOptions {
+                    timeout: Duration::from_secs(2),
+                    streaming: false,
+                    messages: Some(&messages),
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(index, Some(2));
+        assert_eq!(provider.fleet.prefix_load(route_key, 2), 1);
+        drop(lease);
+        assert_eq!(provider.fleet.prefix_load(route_key, 2), 0);
+        backend.verify().await;
+    }
+
+    #[tokio::test]
     async fn ephemeral_stream_body_outlives_header_timeout() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -595,6 +595,14 @@ impl Fleet {
         lock(&self.prefix_loads).len()
     }
 
+    #[cfg(test)]
+    pub(super) fn prefix_load(&self, route_key: u64, index: usize) -> u32 {
+        lock(&self.prefix_loads)
+            .get(&route_key)
+            .and_then(|counts| counts.get(index).copied())
+            .unwrap_or(0)
+    }
+
     pub(super) fn route_key(&self, messages: &[crate::ChatMessage]) -> u64 {
         if has_conversation_history(messages) {
             self.prefix_router.route_conversation(messages)

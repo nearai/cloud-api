@@ -240,7 +240,7 @@ impl AffinityKey {
         Self(b)
     }
 
-    /// Seed the gateway's replica selection. Keep it in process.
+    /// Seed for choosing a backend. Keep it in process.
     pub fn legacy_route_key(&self) -> u64 {
         let mut bytes = [0; 8];
         bytes.copy_from_slice(&self.0[..8]);

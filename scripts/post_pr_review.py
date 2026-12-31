@@ -2,7 +2,8 @@
 """Handle a model review's answer for `.github/workflows/pr-review.yml`.
 
 `extract OUT CLI_JSON` runs where the model key is: it writes the answer to OUT, withholding one
-that carries the key or a known token shape. It exits 1 when there is no answer.
+that carries the key or a known token shape. It exits 1 when there is no answer, or when the text
+has no verdict and so is not a review.
 
 `post DIR` runs where the write token is: for each reviewer it treats DIR/<reviewer>.json as
 untrusted text, neutralises anything that would link, embed, notify or render as HTML, and posts
@@ -61,7 +62,7 @@ def read_answer(path: str) -> str:
 
 def extract(out: str, source: str, key: str) -> int:
     text = read_answer(source)
-    if not text:
+    if "verdict" not in text.lower():
         return 1
     withheld = has_secret(text, key)
     path = pathlib.Path(out)
